@@ -6,6 +6,73 @@ Kern compilers on identical source. Measure the Go language separately
 using the equivalent generated Go program. Keep fresh checks, debug
 builds and persistent edits separate from release builds.
 
+## Balancing LLVM units
+
+On 31 December 2026 we compared `95e0604` with `f09aca5` on the same
+source tree. The [scheduler](../../selfhost/ir/units.kern) reserves the
+entry point and C bridges first. It assigns remaining functions in
+descending order of estimated work. Counting instructions alone missed
+the cost of optimizing many short inlined calls with large return values.
+Release estimates now include basic blocks, a bounded fraction of each
+eligible callee and a capped allowance for large aggregate results.
+The explicit application cache keeps its stable function-ID layout.
+
+### End-to-end measurements
+
+Median milliseconds with a warm C runtime cache, fresh application
+builds and tracing disabled. The 20,304-line stress release build
+improved in all six pairs on both hosts. Debug builds and compiler
+rebuilds showed no speedup. The M4 Pro still exceeds the 500 ms target.
+
+| Host | Task | Before | Balanced | Change in time |
+| --- | --- | ---: | ---: | ---: |
+| [Linux Ryzen 7 9800X3D](dev/linux-unit-paired.csv) | Stress debug | 168.3 | 169.4 | +0.6% |
+| Clang 18.1.3 | Stress release | 874.7 | 814.5 | −6.9% |
+| | Execute 512 iterations | 34.00 | 33.92 | −0.2% |
+| | [Build Kern itself](dev/linux-unit-self-build.csv) | 2,166.8 | 2,175.6 | +0.4% |
+| [macOS M4 Pro](dev/m4pro-unit-paired.csv) | Stress debug | 262.3 | 268.2 | +2.2% |
+| Clang 23.1.8 | Stress release | 1,014.0 | 852.8 | −15.9% |
+| | Execute 512 iterations | 38.29 | 38.38 | +0.3% |
+| | [Build Kern itself](dev/m4pro-unit-self-build.csv) | 1,584.0 | 1,613.0 | +1.8% |
+
+Use the [paired driver](#reproduce) with the two revisions above for
+the stress program and runtime control. For the compiler we timed
+`build --opt=release --trim-paths -o OUT selfhost/main.kern`, alternating
+launch order over four pairs after one warmup pair. Outside the timer
+each resulting compiler emitted identical trimmed release LLVM for the
+compiler source on its host. Compare within each series because machine
+load differed between experiments.
+
+### Individual Clang jobs
+
+The [profiler](../../bench/dev/llvm_units.py) wraps Clang only for LLVM
+objects, capturing `-ftime-trace` data for each unit. The table shows
+medians across five stress builds and three compiler builds per driver,
+after a warmup. The gap is the slowest minus fastest Clang duration in
+each build. A smaller gap can still leave the slowest job unchanged.
+In particular, the Linux compiler rebuild distributed work more evenly
+without finishing sooner.
+
+| Host and workload | Units | Slowest before → after | Gap before → after |
+| --- | ---: | ---: | ---: |
+| [Linux stress](dev/linux-unit-stress.csv) | 16 | 767 → 698 ms | 413 → 83 ms |
+| [Linux compiler](dev/linux-unit-self.csv) | 16 | 1,728 → 1,756 ms | 596 → 279 ms |
+| [Mac stress](dev/m4pro-unit-stress.csv) | 14 | 758 → 563 ms | 294 → 143 ms |
+| [Mac compiler](dev/m4pro-unit-self.csv) | 14 | 1,307 → 1,433 ms | 351 → 365 ms |
+
+Set `BEFORE` and `AFTER` to absolute compiler paths and generate the
+stress input as [below](#reproduce). Leave `KERN_CODEGEN_JOBS` unset
+to use the host default.
+
+```sh
+export KERN_ROOT="$PWD"
+python3 bench/dev/llvm_units.py "$work/generated/kern/stress.kern" \
+  --reference "$BEFORE" --selfhost "$AFTER" --rounds 5 \
+  --expect checksum=12749891652333117353 > "$work/stress-units.csv"
+python3 bench/dev/llvm_units.py selfhost/main.kern \
+  --reference "$BEFORE" --selfhost "$AFTER" --rounds 3 > "$work/compiler-units.csv"
+```
+
 ## Automatic runtime reuse
 
 On 31 December 2026 we compared `a91b7b4` with `e74543d` on the
@@ -197,9 +264,10 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Time the slowest LLVM units.** Compare the time spent emitting
-   repeated declarations, compiling each unit and linking. Check whether
-   a few large functions keep the other workers waiting on release builds.
+1. **Reduce the work within a unit.** On the balanced Linux stress
+   build, LLVM optimization took about 500 ms of the slowest unit's
+   698 ms. Inspect its inlining and vectorization passes before changing
+   the scheduler again. Check resulting executable speed alongside build time.
 2. **Measure the remaining cost on real projects.** Repeat on the compiler
    itself, a small CLI and a vector-heavy application. Include a one-body
    edit with `kern dev` open. Check generated code, trap locations, bounds
