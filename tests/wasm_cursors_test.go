@@ -3,7 +3,8 @@ package tests
 import "testing"
 
 // Thin extern "C" wrapper scans dynamic linear-memory views in place across
-// wasm32/64 (mode: 0/1 step RunCursor/lines.Cursor, 2/3 loop-count each).
+// wasm32/64 (mode: 0/1 step RunCursor/lines.Cursor, 2/3 loop-count each,
+// 4/6 step and loop-count lines.ReverseCursor).
 const wasmCursorsLibrary = `module lib
 import "std/bytes"
 import "std/lines"
@@ -14,6 +15,17 @@ contract { requires "ptr addresses n readable bytes" }
 func scan_buf(mode: u32, ptr: RawPtr[u8], n: usize, at: usize) -> u64 {
     unsafe {
         with s := ptr_view_seq(ptr, n) {
+            if mode >= 4u32 {
+                cur := lines.ReverseCursor.new(s); expect(cur.at == n); cur.at = at
+                if mode == 4u32 { match cur.next(s) { Some(l) => return pack(cur.at, l.lo, l.hi, u64(l.terminator)); None => return u64(cur.at) << 40u32 } }
+                total := 0u64
+                while true {
+                    end := cur.at
+                    match cur.next(s) { Some(l) => { expect(cur.at == l.lo && l.hi + l.terminator == end); total = total + 1u64 }; None => break }
+                }
+                for i in 0..3 { expect(cur.at == 0usize); match cur.next(s) { Some(l) => expect(false); None => expect(cur.at == 0usize) } }
+                return total
+            }
             if mode == 0u32 || mode == 2u32 {
                 cur := bytes.RunCursor.new(); if at != 0usize { cur.at = at }
                 if mode == 0u32 { match cur.next(s) { Some(r) => return pack(cur.at, r.lo, r.hi, u64(r.value)); None => return u64(cur.at) << 40u32 } }
@@ -116,9 +128,56 @@ const lineBytes = Uint8Array.from(lineBuf);
 for (const align of [0, 1, 4, 7]) assert.deepEqual(walk(LINES, lineBytes, align, 0, 0x0a), refLines(lineBytes));
 for (const at of [0, 1, 2, 7, 15, lineBytes.length - 3, lineBytes.length])
   assert.deepEqual(walk(LINES, lineBytes, at & 7, at, 0x0a), refLines(lineBytes, at));
+
+// ReverseCursor: each step is [cursor after, lo, hi, terminator]. The guard
+// bytes on both sides are terminators, so a read outside the input shows.
+const REVERSE = 4;
+function walkReverse(data, align = 0, at = data.length, guard = 0x0a) {
+  const buf = lib.view(base, data.length + 16); buf.fill(guard); buf.set(data, 1 + align);
+  const ptr = base + word(1 + align), n = word(data.length), res = [];
+  for (let pos = at; ; ) {
+    const v = lib.call("scan", REVERSE, ptr, n, word(pos)), after = Number((v >> 40n) & 0xffffn);
+    if ((v >> 56n) === 0n) {
+      assert.equal(pos, 0, "only the start of input is exhausted");
+      for (let i = 0; i < 3; ++i) assert.equal(lib.call("scan", REVERSE, ptr, n, word(0)), 0n);
+      assert.equal(lib.call("scan", REVERSE + 2, ptr, n, word(at)), BigInt(res.length));
+      return res;
+    }
+    assert.ok(after < pos, "reverse cursor must move towards the start");
+    res.push([after, Number((v >> 24n) & 0xffffn), Number((v >> 8n) & 0xffffn), Number(v & 0xffn)]);
+    pos = after;
+  }
+}
+// From at, the lines are those of the input before at, split forwards here.
+const refReverse = (b, at = b.length) =>
+  refLines(b.subarray(0, at)).reverse().map(([, lo, hi, terminator]) => [lo, lo, hi, terminator]);
+
+for (const [text, want] of [
+  ["", []], ["a", [[0, 0, 1, 0]]], ["\n", [[0, 0, 0, 1]]], ["\r\n", [[0, 0, 0, 2]]], ["\r", [[0, 0, 1, 0]]],
+  ["\n\r", [[1, 1, 2, 0], [0, 0, 0, 1]]], ["a\n\n", [[2, 2, 2, 1], [0, 0, 1, 1]]],
+  ["a\r\n\nb\rc\r\r\n\r\n\r", [[12, 12, 13, 0], [10, 10, 10, 2], [4, 4, 8, 2], [3, 3, 3, 1], [0, 0, 1, 2]]],
+]) for (const align of [0, 1, 7]) for (const guard of [0x0a, 0x0d])
+  assert.deepEqual(walkReverse(utf8(text), align, text.length, guard), want);
+// Set inside a line, and between the CR and LF of a terminator.
+assert.deepEqual(walkReverse(utf8("a\nbcd\r\ne"), 3, 4), [[2, 2, 4, 0], [0, 0, 1, 1]]);
+assert.deepEqual(walkReverse(utf8("a\nbcd\r\ne"), 3, 6), [[2, 2, 6, 0], [0, 0, 1, 1]]);
+for (const n of [0, 5]) {
+  const inst = open(), p = inst.reserve(64);
+  assert.throws(() => inst.call("scan", REVERSE, p + word(1), word(n), word(n + 1)),
+    err => checkCaller(err, "cur.next(s)"));
+}
+
+// Every input of up to five bytes over the terminators and a binary near-LF
+// byte, then long binary lines, from every position.
+for (let len = 0; len <= 5; ++len) for (let code = 0; code < 3 ** len; ++code) {
+  const b = Uint8Array.from({length: len}, (_, i) => [0x0a, 0x0d, 0x8a][Math.trunc(code / 3 ** i) % 3]);
+  for (let at = 0; at <= len; ++at) assert.deepEqual(walkReverse(b, code & 7, at), refReverse(b, at));
+}
+for (let at = 0; at <= lineBytes.length; ++at)
+  assert.deepEqual(walkReverse(lineBytes, at & 7, at), refReverse(lineBytes, at));
 `
 
-// std/bytes RunCursor and std/lines Cursor must produce exact offsets on
+// std/bytes RunCursor and std/lines Cursor and ReverseCursor must produce exact offsets on
 // dynamic unaligned inputs across both Wasm widths in debug and release builds.
 func TestWasmCursors(t *testing.T) {
 	testWasmStdLibrary(t, wasmCursorsLibrary, wasmCursorsHost)
