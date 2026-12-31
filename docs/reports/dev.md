@@ -170,6 +170,36 @@ python3 bench/dev/selfhost_tests.py --before /path/to/previous/kern-self --round
 
 ## Self-hosted debug linking
 
+### System linker selection
+
+On 31 December 2026 we compared `9baee32` with the new self-hosted
+debug linker selection. The numbers below are median milliseconds
+from an edit request to a test result. They include compilation and
+test execution. Release builds keep their previous linker.
+
+| Host and toolchain | 4 tests | 64 tests | 25 property cases |
+| --- | ---: | ---: | ---: |
+| [M4 Pro, Apple Clang 21](dev/m4pro-xcode-link.csv) | 120.98 → 107.57 | 128.04 → 116.92 | 214.69 → 204.71 |
+| [M4 Pro, Homebrew Clang 23](dev/m4pro-homebrew-link.csv) | 120.82 → 117.96 | 123.60 → 120.09 | 210.33 → 207.14 |
+| [Ryzen 7 9800X3D, Ubuntu Clang 18 and Gold](dev/linux-gold-link.csv) | 18.58 → 14.71 | 20.78 → 16.16 | 31.25 → 26.15 |
+
+The [benchmark](../../bench/dev/selfhost_tests.py) alternated two warm
+sessions over 12 edits per workload. Each edit selected one test and
+recompiled one object. All 108 candidate requests used the prepared
+linker command. Apple Clang names Xcode's linker directly. Homebrew
+Clang already used the prepared command, so resolving the macOS
+launcher saved less time.
+
+For [krg](../../bench/dev/realworld.md), we alternated six pairs of
+sessions with one warmup and two measured failure and repair cycles
+each. Every edit shifted line numbers. All three expected failures
+appeared and all four selected tests passed after repair.
+Median repair time fell from 168.47 to 151.47 ms on the
+[M4 Pro with Apple Clang](dev/m4pro-krg-link.csv) and from 84.10 to
+77.18 ms on [Linux with Gold](dev/linux-krg-link.csv).
+
+### Initial direct linking measurements
+
 In a persistent debug session the Kern-built compiler asks Clang for
 the system linker command while compiling changed objects. That hides
 most of the time Clang spends preparing the link. If it cannot use the
@@ -197,8 +227,9 @@ reported `planned_link` on all 60 measured edits.
 The table excludes initial builds and edits that preserve all link
 inputs. The latter can skip the link altogether. For example, replacing
 a comment with another of equal length preserved the executable in the
-[regression test](../../tests/selfhost_objects_test.go). An extra newline
-changed the embedded line table and required a new link.
+[regression test](../../tests/selfhost_objects_test.go). The current compiler
+also reuses the executable after trailing newlines beyond the last
+emitted span. Moving a trap still updates its source location.
 
 ```sh
 python3 bench/dev/selfhost_tests.py --before /path/to/a3788b0/kern-self --rounds 10
