@@ -157,36 +157,9 @@ func write_v4(w: edit[fmt.Writer], buf: edit[]u8, b: view[]u8) -> Result[(), fmt
     return Ok(())
 }
 
-// write_v6 is net.push_v6 for a buffer: lowercase groups without leading
-// zeros, the first longest run of two or more zero groups as `::`, and an
-// IPv4-mapped address with its IPv4 part dotted.
+// write_v6 writes an IPv6 address in its canonical text (net.v6_text).
 func write_v6(w: edit[fmt.Writer], buf: edit[]u8, b: [16]u8) -> Result[(), fmt.Full] {
-    var groups: [8]u64 = zero()
-    for g in 0usize..8usize { groups[g] = u64(b[g * 2usize]) * 256u64 + u64(b[g * 2usize + 1usize]) }
-    // the run starts at run and ends before end; at 8 there is none
-    run := 8usize
-    end := 8usize
-    longest := 1usize
-    for g in 0usize..8usize {
-        e := g
-        while e < 8usize && groups[e] == 0u64 { e = e + 1usize }
-        if e - g > longest {
-            run = g
-            end = e
-            longest = e - g
-        }
-    }
-    if run == 0usize && end == 5usize && groups[5usize] == 65535u64 {
-        w.text(buf, "::ffff:")?
-        return write_v4(w, buf, b[12usize:16usize])
-    }
-    for g in 0usize..8usize {
-        if g == run {
-            w.text(buf, "::")?
-        } else if g < run || g >= end {
-            if g > 0usize && g != end { w.text(buf, ":")? }
-            w.hex(buf, groups[g], fmt.none())?
-        }
-    }
-    return Ok(())
+    var text: [39]u8 = zero()
+    n := net.v6_text(text, b)
+    return w.text(buf, text[0usize:n])
 }

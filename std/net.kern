@@ -408,61 +408,82 @@ func push_v4(dst: edit[Vec[u8]], b: view[]u8) {
     }
 }
 
-// push_v6 appends an IPv6 address in its canonical text: lowercase, no
-// leading zeros, the longest run of two or more zero groups (the first of
-// equals) written `::`, and an IPv4-mapped address (::ffff:a.b.c.d) with
-// its last two groups as the IPv4 address.
-func push_v6(dst: edit[Vec[u8]], b: view[]u8) {
+// v6_text reads the first 16 bytes of b (a shorter input traps).
+// It writes canonical IPv6 text at the front of dst
+// and returns its length, at most 39: lowercase, no leading zeros, the
+// longest run of two or more zero groups (the first of equals) written
+// `::`, and an IPv4-mapped address (::ffff:a.b.c.d) with its last two
+// groups as the IPv4 address. It does not allocate.
+func v6_text(dst: edit[[39]u8], b: view[]u8) -> usize {
     var groups: [8]u16 = zero()
-    for k in 0usize..8usize { groups[k] = u16(b[k * 2usize]) * 256u16 + u16(b[k * 2usize + 1usize]) }
-    var mapped: bool = groups[5usize] == 65535u16
-    for k in 0usize..5usize {
-        if groups[k] != 0u16 { mapped = false }
-    }
-    var shown: usize = 8usize
-    if mapped { shown = 6usize }
-    // the longest run of zero groups among those shown
-    var best: usize = 0usize
-    var best_len: usize = 0usize
-    var k: usize = 0usize
-    while k < shown {
-        if groups[k] == 0u16 {
-            var e: usize = k
-            while e < shown && groups[e] == 0u16 { e = e + 1usize }
-            if e - k > best_len {
-                best = k
-                best_len = e - k
-            }
-            k = e
-        } else {
-            k = k + 1usize
+    for g in 0usize..8usize { groups[g] = u16(b[g * 2usize]) * 256u16 + u16(b[g * 2usize + 1usize]) }
+    // the run starts at run and ends before end; at 8 there is none
+    run := 8usize
+    end := 8usize
+    longest := 1usize
+    from := 0usize
+    while from < 8usize {
+        e := from
+        while e < 8usize && groups[e] == 0u16 { e = e + 1usize }
+        if e - from > longest {
+            run = from
+            end = e
+            longest = e - from
         }
+        from = e + 1usize
     }
-    if best_len < 2usize { best_len = 0usize }
-    var g: usize = 0usize
-    while g < shown {
-        if best_len > 0usize && g == best {
-            dst.push(58u8)
-            dst.push(58u8)
-            g = g + best_len
-        } else {
-            if g > 0usize && !(best_len > 0usize && g == best + best_len) { dst.push(58u8) }
-            // the group in hexadecimal without leading zeros
-            var started: bool = false
-            for shift in 0u32..4u32 {
-                d := truncate[u8]((groups[g] >> (12u32 - shift * 4u32)) & 15u16)
-                if d != 0u8 || started || shift == 3u32 {
-                    started = true
-                    if d < 10u8 { dst.push(48u8 + d) } else { dst.push(87u8 + d) }
-                }
-            }
-            g = g + 1usize
+    mapped := run == 0usize && end == 5usize && groups[5usize] == 65535u16
+    shown := 8usize
+    if mapped { shown = 6usize }
+    n := 0usize
+    for g in 0usize..shown {
+        // a run is `::` at its first group and nothing at the others
+        if g > run && g < end { continue }
+        if g == run || (g > 0usize && g != end) {
+            dst[n] = 58u8
+            n = n + 1usize
+        }
+        if g == run {
+            dst[n] = 58u8
+            n = n + 1usize
+            continue
+        }
+        v := groups[g]
+        shift := 12u32
+        while shift > 0u32 && v >> shift == 0u16 { shift = shift - 4u32 }
+        while true {
+            d := truncate[u8]((v >> shift) & 15u16)
+            if d < 10u8 { dst[n] = 48u8 + d } else { dst[n] = 87u8 + d }
+            n = n + 1usize
+            if shift == 0u32 { break }
+            shift = shift - 4u32
         }
     }
     if mapped {
-        if !(best_len > 0usize && best + best_len == 6usize) { dst.push(58u8) }
-        push_v4(dst, b[12usize : 16usize])
+        for i in 12usize..16usize {
+            v := b[i]
+            if i == 12usize { dst[n] = 58u8 } else { dst[n] = 46u8 }
+            n = n + 1usize
+            if v >= 100u8 {
+                dst[n] = 48u8 + v / 100u8
+                n = n + 1usize
+            }
+            if v >= 10u8 {
+                dst[n] = 48u8 + v / 10u8 % 10u8
+                n = n + 1usize
+            }
+            dst[n] = 48u8 + v % 10u8
+            n = n + 1usize
+        }
     }
+    return n
+}
+
+// push_v6 appends an IPv6 address in its canonical text (v6_text).
+func push_v6(dst: edit[Vec[u8]], b: view[]u8) {
+    var text: [39]u8 = zero()
+    n := v6_text(text, b)
+    dst.extend(text[0usize:n])
 }
 
 // format_ip is an address as text: a.b.c.d, or an IPv6 address in its

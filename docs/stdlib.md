@@ -459,6 +459,11 @@ remain IPv6, even when testing an IPv4 `/0`.
 Reserve `cidr.max_text` bytes (43) for any prefix. If the text does
 not fit, the writer and buffer remain unchanged.
 
+For an IPv6 address without a prefix, `net.v6_text(dst, bytes)` formats
+the first 16 address bytes into a `[39]u8` buffer and returns the number
+of bytes written. It works without a heap, including in Wasm libraries.
+A shorter input traps.
+
 ## Path matching (`std/glob`)
 
 `glob.matches(pattern, path)` matches the entire slash-separated path.
