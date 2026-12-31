@@ -1,13 +1,16 @@
 //! phase: 6
 //! expect: output time_overflow_ok
 //! twin: time_overflow
-// A duration past u64 nanoseconds traps overflow (specs/std-time §2); the
-// twin builds one that fits.
+// Largest whole inputs and exact sums at the nanosecond limit.
 module t
 import "std/time"
 func main() -> i32 {
-    d := time.seconds(5u64)
-    print_u64(d.as_millis())
-    println()
+    print_u64(time.seconds(18446744073u64).ns); println()
+    print_u64(time.millis(18446744073709u64).ns); println()
+    print_u64(time.micros(18446744073709551u64).ns); println()
+    rest := time.nanos(18446744073709551614u64)
+    print_u64(time.nanos(1u64).plus(rest).ns); println()
+    base := time.Instant { ns: 1u64 }
+    print_u64(base.plus(rest).ns); println()
     return 0i32
 }

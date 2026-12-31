@@ -1,0 +1,9 @@
+//! phase: 6
+//! expect: trap overflow
+//! twin: time_overflow_ok
+module t
+import "std/time"
+func main() -> i32 {
+    print_u64(time.after(time.nanos(18446744073709551615u64)).at)
+    return 0i32
+}

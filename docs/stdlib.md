@@ -558,6 +558,9 @@ must fit in a `u64`. Otherwise construction returns `TooFine`.
 For example, `90m` and `1h30m` give the same `time.Duration`.
 `duration.write` normalizes both to `1h30m` and writes zero as `0s`.
 A buffer with `duration.max_text` bytes free fits any duration.
+A successful parse only guarantees that the duration fits. Both
+`Instant.plus` and `time.after` trap if adding it to the starting
+instant exceeds the `u64` nanosecond limit.
 
 `duration.add(a, b)`, `duration.subtract(a, b)` and `duration.scale(d, by)`
 return `Some` with the exact duration or `None` if the result is negative
@@ -574,6 +577,9 @@ requires an exact multiple of the unit.
 Use `write_iec` or `write_si` with a `fmt.Writer` for display. Both round
 fractional counts down to one decimal place, so 1,536 and 1,600 bytes
 both display as `1.5 KiB` with `write_iec`. Keep the byte count for storage.
+Allow `units.max_text` (10) bytes or the requested padding width, whichever
+is larger. For whole units, `parse` accepts zero padding but rejects
+leading spaces.
 
 ## UUIDs (`std/uuid`)
 

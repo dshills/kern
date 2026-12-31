@@ -122,14 +122,19 @@ func parse(s: view[]u8) -> Result[u64, ParseErr] {
     }
 }
 
+// max_text is the largest unpadded output of write_iec or write_si.
+const max_text: usize = 10usize
+
 // write_iec writes bytes in the largest IEC unit that is not larger than it,
 // as "0 B", "1023 B", "1 KiB" or "1.5 KiB". A size that is not a whole number
 // of units gets one decimal, rounded down: 1048575 is "1023.9 KiB". So a
-// number without a decimal is always exact, and parse reads it back.
+// number without a decimal is exact. parse accepts leading zeros but
+// rejects leading spaces.
 // Both 1536 and 1600 display as "1.5 KiB". parse rejects decimals.
 //
 // The size is padded as one text, so spaces line sizes up on the right.
-// The longest is 10 bytes. Full leaves buf and w as they were.
+// Allow max_text bytes or the pad width, whichever is larger.
+// Full leaves buf and w as they were.
 func write_iec(w: edit[fmt.Writer], buf: edit[]u8, bytes: u64, pad: fmt.Pad) -> Result[(), fmt.Full] {
     return write_scaled(w, buf, bytes, [Unit.EiB, Unit.PiB, Unit.TiB, Unit.GiB, Unit.MiB, Unit.KiB], pad)
 }

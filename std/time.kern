@@ -51,10 +51,12 @@ impl Instant {
         if earlier.ns >= self.ns { return Duration { ns: 0u64 } }
         return Duration { ns: self.ns - earlier.ns }
     }
+    // plus traps if the resulting instant exceeds u64 nanoseconds.
     func plus(view self, d: Duration) -> Instant { return Instant { ns: self.ns + d.ns } }
 }
 
-// after is a deadline d from now.
+// after is a deadline d from now. Even a valid duration can overflow
+// when added to the clock reading, in which case after traps.
 func after(d: Duration) -> Deadline { return Deadline { at: now_ns() + d.ns } }
 
 impl Deadline {
