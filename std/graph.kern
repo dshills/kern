@@ -38,6 +38,9 @@
 //     d.measure_many(offsets, targets, sources)?
 //     d.to(2usize)                        // Some(1)
 //
+// distances_into does the work of measure_many in slices of the caller's, and
+// allocates nothing.
+//
 // transpose turns every edge of such a graph around, so that what leads to a
 // node can be followed as what leads from it. The result is a graph in the
 // same form, for Distances, Sorter or a walk of the caller's:
@@ -75,8 +78,8 @@ union GraphErr {
 }
 
 // check validates a graph, reporting offsets before prereqs, and returns
-// its number of nodes. sort, closure, closure_into, measure, measure_many
-// and transpose do this themselves.
+// its number of nodes. sort, closure, closure_into, measure, measure_many,
+// distances_into and transpose do this themselves.
 func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
     if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
     n := len(offsets) - 1usize
@@ -377,6 +380,63 @@ func spread_many(offsets: view[]usize, targets: view[]usize, sources: view[]usiz
             }
         }
     }
+}
+
+// DistanceErr is why distances_into measured nothing.
+union DistanceErr {
+    // The graph or a source is wrong: BadOffset, BadPrereq or BadRoot, and no
+    // other GraphErr.
+    Invalid(GraphErr)
+    // dist or queue has fewer entries than the graph has nodes, which is this
+    // number.
+    Short(usize)
+}
+
+// distances_into finds the distance to every node from the source nearest to
+// it, as Distances.measure_many does, but in the caller's slices: it allocates
+// nothing. After Ok, dist[v] is the number of edges on a shortest path to node
+// v, 0 for a source itself, or graph.unreached if no path leads there.
+//
+//     // room for graphs of up to 64 nodes
+//     var dist: [64]usize = zero()
+//     var queue: [64]usize = zero()
+//     match graph.distances_into(offsets, targets, sources, dist, queue) {
+//         Ok(u) => {
+//             if dist[v] != graph.unreached { near(v, dist[v]) }
+//         }
+//         Err(e) => {
+//             match e {
+//                 Invalid(why) => refuse(why)
+//                 Short(nodes) => grow(nodes)
+//             }
+//         }
+//     }
+//
+// dist and queue each need one entry per node of the graph, reachable or not.
+// They may be longer, and entries past the last node are left alone. What
+// they hold before does not matter, so they may be reused for any graph
+// without being cleared.
+//
+// The whole graph is validated, then each source, then the workspace. Invalid
+// and Short leave both slices as they were.
+//
+// The order of the sources does not matter, and a repeated source counts
+// once. No sources reach no node, which is not an error: every node's entry
+// in dist is then unreached, so the workspace must still be large enough. Only
+// a graph without nodes needs none. What queue holds after Ok is unspecified.
+func distances_into(offsets: view[]usize, targets: view[]usize, sources: view[]usize, dist: edit[]usize, queue: edit[]usize) -> Result[(), DistanceErr] {
+    var n: usize = 0usize
+    match check(offsets, targets) {
+        Ok(nodes) => { n = nodes }
+        Err(e) => return Err(Invalid(e))
+    }
+    for i in 0usize..len(sources) {
+        if sources[i] >= n { return Err(Invalid(BadRoot(i))) }
+    }
+    if len(dist) < n || len(queue) < n { return Err(Short(n)) }
+    for v in 0usize..n { dist[v] = unreached }
+    spread_many(offsets, targets, sources, dist, queue)
+    return Ok(())
 }
 
 // Distances measures how far each node of a directed graph is from one

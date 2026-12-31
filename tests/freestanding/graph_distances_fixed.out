@@ -1,0 +1,7 @@
+bad source first: bad source at 1 [77 77 77 77 77 77], unchanged, guards kept
+from 0 and 4: ok [0 1 2 1 0 -], written, guards kept
+no sources: ok [- - - - - -], written, guards kept
+from 2, 5 and 2: ok [- 2 0 1 - 0], written, guards kept
+bad source: bad source at 1 [- 2 0 1 - 0], unchanged, guards kept
+from 0 and 4 again: ok [0 1 2 1 0 -], written, guards kept
+{"halt":{"code":0}}

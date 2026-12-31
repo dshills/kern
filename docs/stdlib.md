@@ -73,7 +73,9 @@ Each search uses logarithmically many comparisons and allocates nothing.
   queue in Wasm, use `ring.Ring`.
 - `ring.Ring.new(storage)` in `std/ring` queues bytes in a fixed buffer.
   Pass the same storage to each read or write. For a partial writer, use
-  `peek` to copy the next bytes, then `discard` only the number accepted.
+  `peek` to copy the next `n` bytes. Check that the writer accepted at most
+  `n` bytes before calling `discard` with its count. A larger count could
+  remove bytes the writer never saw.
   If the writer blocks, leave the bytes queued and retry later.
   For direct transfers, slice the same storage with `front()` for output
   or `back()` for input. Check each count against the span length, then
@@ -186,11 +188,13 @@ Read `sorted[0:count]` on `Ok(count)` or `path[loop.from:loop.to]` on
 You can reuse all four buffers without clearing them.
 
 Wasm libraries cannot use `Sorter`, `Distances`, `transpose` or `DisjointSets`
-because they need the system allocator. For shortest paths in Wasm, use
-`graph.check(offsets, targets)` to validate the graph and get the node
-count `n`. Check that `source < n`, fill `n` distance entries with
-`graph.unreached`, and provide `n` queue slots. Then call
-`graph.spread(offsets, targets, source, dist, queue)`.
+because they need the system allocator. For shortest paths with caller-owned
+storage, use `graph.distances_into(offsets, targets, sources, dist, queue)`.
+Provide two `usize` buffers with one slot per node. Each search sets
+`dist[v]` to the minimum edge count from any source or `graph.unreached`.
+An empty source list still requires both buffers and marks every node
+unreachable. Invalid graphs, invalid sources and short buffers leave both
+buffers untouched. You can reuse them without clearing them first.
 
 For shortest paths in an unweighted graph, create `d := graph.Distances.new()`
 and call `d.measure(offsets, targets, source)`. The search follows outgoing

@@ -2,49 +2,49 @@ package tests
 
 import "testing"
 
-// check and spread are the allocation-free half of graph.Distances: the host
+// distances_into computes shortest paths without allocating. The host
 // owns the distances and the queue, and reuses both without clearing them.
 const wasmGraphSpreadLibrary = `module lib
 import "std/graph"
 
-// Returns 0 with the distances in dist, 1 or 2 with a bad offset or target
-// index in info[0], or 3 for a source that is not a node.
-func measure(offsets: view[]usize, targets: view[]usize, source: usize, dist: edit[]usize, queue: edit[]usize, info: edit[]usize) -> u32 {
-    match graph.check(offsets, targets) {
-        Ok(n) => {
-            info[0usize] = n
-            if source >= n { return 3u32 }
-            for i in 0usize..n { dist[i] = graph.unreached }
-            graph.spread(offsets, targets, source, dist, queue)
-            return 0u32
-        }
+// Status 1..3 reports a bad offset, target or source index. Status 4
+// reports the number of entries required in each buffer.
+func measure(offsets: view[]usize, targets: view[]usize, sources: view[]usize, dist: edit[]usize, queue: edit[]usize, info: edit[]usize) -> u32 {
+    match graph.distances_into(offsets, targets, sources, dist, queue) {
+        Ok(u) => { info[0usize] = len(offsets) - 1usize; return 0u32 }
         Err(e) => {
             match e {
-                BadOffset(at) => { info[0usize] = at; return 1u32 }
-                BadPrereq(at) => { info[0usize] = at; return 2u32 }
-                BadRoot(at) => return 4u32
-                Cycle => return 5u32
-                NoMemory => return 6u32
+                Short(n) => { info[0usize] = n; return 4u32 }
+                Invalid(why) => {
+                    match why {
+                        BadOffset(at) => { info[0usize] = at; return 1u32 }
+                        BadPrereq(at) => { info[0usize] = at; return 2u32 }
+                        BadRoot(at) => { info[0usize] = at; return 3u32 }
+                        Cycle => return 5u32
+                        NoMemory => return 6u32
+                    }
+                }
             }
         }
     }
 }
 
-contract { requires "offsets and targets address entries and edges usizes; dist and queue address nodes usizes each; info addresses 1 usize; all are aligned and disjoint" }
-func measure_raw(offsets: RawPtr[usize], entries: usize, targets: RawPtr[usize], edges: usize, source: usize, nodes: usize, dist: RawPtr[usize], queue: RawPtr[usize], info: RawPtr[usize]) -> u32 {
+contract { requires "offsets, targets and sources address entries, edges and count usizes; dist and queue address nodes usizes each; info addresses 1 usize; all are aligned and disjoint" }
+func measure_raw(offsets: RawPtr[usize], entries: usize, targets: RawPtr[usize], edges: usize, sources: RawPtr[usize], count: usize, nodes: usize, dist: RawPtr[usize], queue: RawPtr[usize], info: RawPtr[usize]) -> u32 {
     unsafe {
         with o := ptr_view_seq(offsets, entries) {
         with t := ptr_view_seq(targets, edges) {
+        with src := ptr_view_seq(sources, count) {
         with d := ptr_edit_seq(dist, nodes) {
         with q := ptr_edit_seq(queue, nodes) {
         with ou := ptr_edit_seq(info, 1usize) {
-            return measure(o, t, source, d, q, ou)
-        } } } } }
+            return measure(o, t, src, d, q, ou)
+        } } } } } }
     }
 }
 
-extern "C" func graph_spread(offsets: RawPtr[usize], entries: usize, targets: RawPtr[usize], edges: usize, source: usize, nodes: usize, dist: RawPtr[usize], queue: RawPtr[usize], info: RawPtr[usize]) -> u32 {
-    return measure_raw(offsets, entries, targets, edges, source, nodes, dist, queue, info)
+extern "C" func graph_spread(offsets: RawPtr[usize], entries: usize, targets: RawPtr[usize], edges: usize, sources: RawPtr[usize], count: usize, nodes: usize, dist: RawPtr[usize], queue: RawPtr[usize], info: RawPtr[usize]) -> u32 {
+    return measure_raw(offsets, entries, targets, edges, sources, count, nodes, dist, queue, info)
 }
 `
 
@@ -57,25 +57,27 @@ const [path, arch] = process.argv.slice(1);
 const wide = arch === "wasm64", word = wide ? BigInt : Number;
 const Words = wide ? BigUint64Array : Uint32Array;
 const SLOTS = 256, REGION = SLOTS * 8, NONE = wide ? 2n ** 64n - 1n : 2 ** 32 - 1;
-const names = ["offsets", "targets", "dist", "queue", "info"];
+const names = ["offsets", "targets", "sources", "dist", "queue", "info"];
 
-const lib = openLibrary(readFileSync(path), {graph_spread: Array(9).fill("usize")}, arch, {graph_spread: "u32"});
+const lib = openLibrary(readFileSync(path), {graph_spread: Array(10).fill("usize")}, arch, {graph_spread: "u32"});
 const base = lib.reserve(names.length * REGION);
 const at = Object.fromEntries(names.map((name, i) => [name, base + word(i * REGION)]));
 const words = name => { const b = lib.view(at[name], REGION, 8); return new Words(b.buffer, b.byteOffset, SLOTS); };
 for (const name of names) words(name).fill(word(0xa5a5a5a5));
 
 // Calls share dist and queue, which keep whatever the last call left there.
-function run(offsets, targets, source) {
+function run(offsets, targets, source, capacity) {
+  const sources = [source].flat();
+  words("sources").set(sources.map(word));
   words("offsets").set(offsets.map(word));
   words("targets").set(targets.map(word));
   const nodes = Math.max(offsets.length - 1, 0);
   const before = names.map(name => words(name).slice());
   const status = lib.call("graph_spread", at.offsets, word(offsets.length), at.targets, word(targets.length),
-    word(source), word(nodes), at.dist, at.queue, at.info);
+    at.sources, word(sources.length), word(capacity ?? nodes), at.dist, at.queue, at.info);
   // Only the graph's own slots may change, and none of them after an error.
   const used = status === 0 ? nodes : 0;
-  [0, 0, used, used, 1].forEach((from, i) =>
+  [0, 0, 0, used, used, 1].forEach((from, i) =>
     assert.deepEqual(words(names[i]).slice(from), before[i].slice(from), names[i]));
   const info = Number(words("info")[0]);
   if (status !== 0) return {status, at: info};
@@ -91,7 +93,7 @@ const csr = edges => {
 
 // Relaxes every edge until nothing improves: no queue and no visiting order.
 function reference(edges, source) {
-  const dist = edges.map((_, v) => v === source ? 0 : Infinity);
+  const dist = edges.map((_, v) => [source].flat().includes(v) ? 0 : Infinity);
   for (let changed = true; changed;) {
     changed = false;
     edges.forEach((list, v) => list.forEach(w => {
@@ -121,14 +123,23 @@ for (const [offsets, targets, source, want] of [
   [[0, 1, 1], [0, 1], 0, {status: 1, at: 2}],
   [[0, 1, 2], [1, 2], 0, {status: 2, at: 1}],
   [[0], [], 0, {status: 3, at: 0}],
-  [[0, 1, 1], [1], 2, {status: 3, at: 2}],
+  [[0, 1, 1], [1], 2, {status: 3, at: 0}],
 ]) assert.deepEqual(run(offsets, targets, source), want, JSON.stringify([offsets, targets, source]));
 check(plain, 3, [1, 2, 2, 0, 1, null, null]);
+
+// Empty sources reset the previous distances. Validation precedes writes.
+check(plain, [5, 0, 5], [0, 1, 1, 2, 2, 0, 1]);
+check(plain, [], Array(7).fill(null));
+check([], [], []);
+assert.deepEqual(run(...csr(plain), [1, NONE], 0), {status: 3, at: 1});
+assert.deepEqual(run(...csr(plain), [], 6), {status: 4, at: 7});
+assert.deepEqual(run(...csr(plain), [0], 9), reference(plain, 0));
 
 // Every graph on three nodes, from every source.
 for (let bits = 0; bits < 512; ++bits) {
   const edges = [0, 1, 2].map(v => [0, 1, 2].filter(w => bits >> (3 * v + w) & 1));
   for (let source = 0; source < 3; ++source) check(edges, source);
+  check(edges, [0, 2]);
 }
 
 // Larger sparse multigraphs of changing size, each from every source.

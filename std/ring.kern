@@ -17,7 +17,10 @@
 //
 //     n := r.peek(storage, chunk)?
 //     match w.write(chunk[0usize:n]) {
-//         Ok(k) => { r.discard(k) }
+//         Ok(k) => {
+//             expect(k <= n)
+//             r.discard(k)
+//         }
 //         Err(e) => {}  // handle e here, all bytes are still queued
 //     }
 //

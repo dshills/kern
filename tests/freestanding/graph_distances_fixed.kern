@@ -1,0 +1,92 @@
+//! phase: 6
+//! expect: output graph_distances_fixed
+//! env: freestanding
+// graph.distances_into on bare metal with no heap: the workspace is two
+// arrays on the stack, each two entries longer than the graph has nodes. It
+// is never cleared between searches: no sources leave no old distance, a bad
+// source changes nothing, and the search after each is right. The two guard
+// entries of each array stay as main made them throughout. The budgets hold
+// each function here to no allocation sites of its own.
+module fs
+import "std/graph"
+
+const NODES: usize = 6usize
+const ROOM: usize = 8usize
+// Neither a node of the graph nor a distance in it.
+const MARK: usize = 77usize
+
+struct Work nocopy {
+    dist: [8]usize
+    queue: [8]usize
+}
+
+impl Work {
+    budget { allocations 0 }
+    func guarded(view self) -> bool {
+        for i in NODES..ROOM {
+            if self.dist[i] != MARK || self.queue[i] != MARK { return false }
+        }
+        return true
+    }
+}
+
+// measure prints the outcome, the distance to each node with - for unreached,
+// whether the search changed any entry of w, and whether the guards hold.
+budget { allocations 0 }
+func measure(label: view[]u8, w: edit[Work], sources: view[]usize) {
+    // 0 -> 1 -> 2 -> 3 -> 1 and 4 -> 3; 5 is isolated.
+    offsets := [0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 5usize]
+    targets := [1usize, 2usize, 3usize, 1usize, 3usize]
+    old_dist := w.dist
+    old_queue := w.queue
+    r := graph.distances_into(offsets, targets, sources, w.dist, w.queue)
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            match e {
+                Invalid(why) => {
+                    match why {
+                        BadRoot(at) => { print_str("bad source at "); print_u64(u64(at)) }
+                        _ => print_str("bad graph")
+                    }
+                }
+                Short(nodes) => { print_str("short, needs "); print_u64(u64(nodes)) }
+            }
+        }
+    }
+    print_str(" [")
+    for v in 0usize..NODES {
+        if v > 0usize { print_str(" ") }
+        if w.dist[v] == graph.unreached { print_str("-") } else { print_u64(u64(w.dist[v])) }
+    }
+    print_str("]")
+    var same: bool = true
+    for i in 0usize..ROOM {
+        if w.dist[i] != old_dist[i] || w.queue[i] != old_queue[i] { same = false }
+    }
+    if same { print_str(", unchanged") } else { print_str(", written") }
+    if w.guarded() { print_str(", guards kept") } else { print_str(", GUARDS LOST") }
+    println()
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    var w: Work = Work { dist: zero(), queue: zero() }
+    for i in 0usize..ROOM {
+        w.dist[i] = MARK
+        w.queue[i] = MARK
+    }
+    pair := [0usize, 4usize]
+    inner := [2usize, 5usize, 2usize]
+    outside := [0usize, 6usize]
+    var none: [0]usize = zero()
+    measure("bad source first", w, outside)
+    measure("from 0 and 4", w, pair)
+    measure("no sources", w, none)
+    measure("from 2, 5 and 2", w, inner)
+    measure("bad source", w, outside)
+    measure("from 0 and 4 again", w, pair)
+    return 0i32
+}

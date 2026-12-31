@@ -1,0 +1,24 @@
+source 0: [0 1 1 2 3 -]
+sources 5 1 5: [2 0 3 1 1 0]
+sources 1 5: [2 0 3 1 1 0]
+sink: [- - - - 0 -]
+no sources: [- - - - - -]
+exact: [0 1 1 2 3 -]
+smaller: [0 1]
+larger again: [0 1 1 2 3 -]
+dist: short, needs 6
+queue: short, needs 6
+no space: short, needs 6
+no sources, no space: short, needs 6
+no offsets: bad offset at 0
+offset before source: bad offset at 2
+target before source: bad target at 1
+source before space: bad source at 1
+source max: bad source at 0
+no nodes, a source: bad source at 0
+no sources, bad graph: bad target at 1
+no nodes: []
+no nodes, space: []
+arrays: [0 1 1 2 3 -]
+generated: compared
+long: measured
