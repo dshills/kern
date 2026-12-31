@@ -1119,3 +1119,27 @@ pairs won), rerun 1.59 → 1.57. M4 Pro JIT 23.80/23.07 → 21.41/21.40 ms
 on both hosts. The Mac was busy and an earlier pass took 29 ms per edit.
 Both passed exact trap spans, backtraces, cache reuse and worker tests.
 Mac passed JIT and 180 compiler tests. Linux skipped macOS JIT cases.
+
+### Follow-up on packet reductions and split debug objects
+
+The M1 Pro exposed a regression hidden by the other machines. Comparing
+cef6f3ed and 8a31d4a with Apple Clang 21, the scalar packet parser took
+305.9 → 159.5 ms, but explicit SIMD took 156.08 → 173.11 ms (15 of 16
+pairs slower). Both produced 9459311143157445824. This remains open.
+
+* Preventing inlining for all reduced functions cost 18% on scalar and
+  also slowed SIMD. Combining that change with disabling the SIMD rewrite
+  restored SIMD to 154.6 ms but kept the scalar loss. Removing the 8-byte
+  cleanup cost 162.58 → 224.74 ms on scalar. Dropping inlinehint alone
+  produced the same binary.
+* On the M4 Pro, suppressing inlining only on short constant input calls
+  still hurt scalar with both Apple Clang and Homebrew LLVM. Two simpler
+  SIMD loops also lost. One vector per iteration took 87.44 vs 78.96 ms,
+  and a guarded 32-bit partial sum took 90.98 vs 78.62 ms (16 alternating
+  pairs each after two warmups, all checksums matched). The Mac was shared,
+  so compare only within each pair series. None of these experiments landed.
+
+Linux qualification at 4be6cff1 produced identical LLVM across all three
+stages and identical stage 2 and 3 binaries. All 182 compiler tests passed
+with zero live allocations, as did the targeted diagnostic, span, trial,
+object reuse, analysis, LLVM, checker, resolver and hosted runtime tests.
