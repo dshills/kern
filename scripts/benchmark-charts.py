@@ -29,6 +29,7 @@ def rect(x, y, width, height, fill, radius=0):
 def chart(name, height, title, subtitle, description, contents):
     # A miniature Nightline skyline. Paths and local gradients keep the SVG self-contained.
     top, middle, base = {
+        "selfhost": ("#ffeba1", "#ff7390", "#bf49ff"),
         "edit": ("#ffe48b", "#ff7957", "#ff1886"),
         "compile": ("#ffcf97", "#ff5389", "#b82fe2"),
         "runtime": ("#bfffff", "#6aaaff", "#8653ff"),
@@ -77,6 +78,21 @@ def bar(x, y, width, label, caption, fraction, kern):
         rect(x, y+9, width, 11, "#222c4b", 3),
         rect(x, y+9, width*fraction, 11, "url(#teal)" if kern else "url(#blue)", 3),
     ]
+
+
+def selfhost():
+    _, rows = table("Comparing the compilers")
+    project, pairs, fresh, session, unchanged = rows[0]
+    assert project == "Compiler"
+    ratio = float(fresh) / float(session)
+    items = [text(26, 206, f"{ratio:.2f}×", 67, CYAN, 700),
+             text(30, 243, "faster checks", 24, WHITE, 700)]
+    for y, label, value in [(149, "Fresh process", fresh),
+                            (210, "Edit in kern dev", session),
+                            (271, "No further edit", unchanged)]:
+        items += bar(277, y, 456, label, value+" ms", float(value)/float(fresh), value != fresh)
+    chart("selfhost", 316, "Kern checking Kern", f"M4 Pro   ·   {pairs} edits   ·   median time to reply",
+          f"Fresh {fresh} ms, persistent {session} ms, repeated unchanged {unchanged} ms.", items)
 
 
 def edit():
@@ -134,6 +150,7 @@ def runtime():
 
 
 if __name__ == "__main__":
+    selfhost()
     edit()
     compile_times()
     runtime()

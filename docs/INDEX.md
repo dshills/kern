@@ -6,7 +6,8 @@ compiler for the evidence you need to review a change.
 
 | I want to… | Start here | Next step |
 | --- | --- | --- |
-| Write my first program | [Build the CLI, write a test and follow a destructor](getting-started.md) | [Example catalog](../examples/README.md) |
+| Choose a compiler | [Install a native kit or build from source](getting-started.md) | [Check what was tested on each host](reports/selfhost-correctness.md#native-release-candidate-assessment) |
+| Write my first program | [Create a project, write a test and follow a destructor](getting-started.md) | [Example catalog](../examples/README.md) |
 | Give an agent useful feedback | [Run a failing edit and repair it](ai-coding.md) | [Request schema](../tools/agent-api/schema.md) and [JSON Schema](../tools/agent-api/schema.json) |
 | Iterate on a project | [Test on save or over stdin](dev.md) | [Editor setup](editors.md) |
 | Review a performance change | [Catch a new allocation site](../examples/gate/README.md) | [Cost gates](cost-gate.md) and [bounds proofs](bounds-checks.md) |
@@ -45,13 +46,16 @@ and [changelog](../CHANGELOG.md).
 
 ## Experiments and measurements
 
+- [How fast is Kern compiling Kern?](reports/selfhost-benchmarks.md) compares
+  a fresh check with a live edit, times both compilers on the same 20,304
+  lines and tests five self-hosted builds against installed command-line tools.
 - [What helped coding agents?](reports/agent-four-arms.md) compares semantic
   queries, text diagnostics and written proof rules. The [original task results](../bench/agent/REPORT.md)
   use the [revised scoring rule](reports/agent-metric-revision.md).
 - [How quickly does an edit get a result?](reports/dev.md) separates checks,
   interpreter tests, native object reuse and linking.
 - [How fast are the compiled programs?](reports/m1-pro-2026-12-29/README.md)
-  covers the M1 Pro comparison and follow-ups. See also the
+  covers the Go-built reference compiler on the M1 Pro and follow-ups. See also the
   [M4 Pro study](reports/quiet-host-2026-10-31.md), [execution report](../bench/REPORT.md)
   and [compile stress report](../bench/COMPILE_SPEED.md).
 - To reproduce a benchmark, start with the [workloads](workloads/),

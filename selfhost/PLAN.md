@@ -3,8 +3,10 @@
 The compiler in this directory rebuilds itself. On Linux x86-64 and
 macOS arm64, a Kern-built compiler produced the same LLVM as its parent
 and child, and stages 2 and 3 produced identical binaries on each host.
-The hosted compiler still relies on Clang, the C runtime and a subset of
-the language. The Go implementation remains the reference and shipping CLI.
+The [native kit](PACKAGE.md) can check and interpret projects without Go.
+Hosted builds use Clang and the C runtime. The Go implementation remains
+the reference. See the [qualification results](../docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
+and [paired compiler measurements](../docs/reports/selfhost-benchmarks.md).
 
 ## Try it
 

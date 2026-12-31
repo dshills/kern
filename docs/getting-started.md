@@ -2,14 +2,38 @@
 
 [Documentation](INDEX.md) · [AI coding guide](ai-coding.md) · [Examples](../examples/README.md)
 
-Start with the reference compiler. This walkthrough runs on macOS or Linux
-with Go 1.25 or newer. You can write, check, interpret and test your first
-program before installing Clang.
+Kern can compile itself. Choose one route, then use the same shell for
+the rest of this walkthrough. The [starter project](#start-from-a-working-example)
+works outside a checkout. The later examples use files from the repository.
+
+| Starting point | What you need |
+| --- | --- |
+| [Self-hosted kit](#install-a-release) | macOS arm64 or Linux x86-64. Check and interpret the starter without Go or Clang. |
+| [Self-hosted compiler from source](#build-from-source) | A [checkout](https://github.com/dshills/kern), Clang, system headers, a linker, `shasum` and either Go 1.25+ or a trusted Kern compiler. |
+| [Go reference compiler](#go-reference-compiler) | A checkout and Go 1.25+ on macOS or Linux. Native builds need Clang. |
 
 ## Build from source
 
-From the [repository](https://github.com/dshills/kern) root, run the
-following in a shell. Keep using that shell for the examples.
+From the repository root, bootstrap the first Kern compiler with Go,
+then let Kern rebuild itself with Go blocked.
+
+```sh
+scripts/bootstrap.sh && scripts/selfhost-rebuild.sh
+export PATH="$PWD/dist/bootstrap:$PATH"
+kern --version
+kern check selfhost/main.kern
+```
+
+Look for `self-hosted` and a successful check of the compiler's own source.
+The rebuild verifies the generated LLVM and runs the compiler tests before
+installing `dist/bootstrap/kern-self`. Keep the checkout together so it
+can find the standard library and runtime. If you already have a verified
+native compiler, [start without Go](self-hosting.md#choose-a-starting-compiler).
+If the stage 0 hash differs, [build from the pinned sources](self-hosting.md#bootstrap-from-the-pinned-sources).
+
+### Go reference compiler
+
+For the reference implementation, run these commands from the checkout root.
 
 ```sh
 go build -o ./kern ./cmd/kern
@@ -18,35 +42,46 @@ kern --version
 kern run examples/hello/hello.kern
 ```
 
-Expect `hello, kern`. The executable embeds the standard library and
-runtime sources. If a command seems to be missing, check `command -v kern`
-and `kern help`. A tagged binary or a native kit can expose a different CLI.
+Expect a Go version and `hello, kern`. This executable embeds the standard
+library and runtime sources. To switch back, put the desired compiler
+first on `PATH` and check `command -v kern` and `kern --version`.
 
 ## Start from a working example
 
-With the current reference driver on your PATH, choose a new directory.
-The parent must exist. Kern refuses to overwrite an existing directory.
+Work in a directory where `hello` does not exist. Kern refuses to overwrite
+it. Run `kern doctor` and choose **one** of these sequences. Both return to
+the parent directory.
+
+**Self-hosted with Clang, or the Go reference compiler**
 
 ```sh
-kern doctor
-kern new hello
-cd hello
-kern check
-kern dev --once
-kern run
-kern guide --search allocation
+kern new hello && (cd hello && kern check && kern dev --once && kern run)
 ```
 
-The test passes and the program prints 42. Run `kern guide` to list offline
-topics. For automation, `kern doctor --json --target=wasm32` checks for
+**Self-hosted without Clang**
+
+```sh
+kern new hello && (cd hello && kern check && kern dev --once --engine=interp && kern run --engine=interp)
+```
+
+The self-hosted compiler uses Clang for hosted runs and development
+tests by default. The Go reference CLI already interprets both commands
+and rejects these extra flags.
+
+Either route should report one passing test and print `42`. Run
+`kern guide` to list offline topics or `kern guide --search allocation`
+to find the cost guide.
+
+For automation, `kern doctor --json --target=wasm32` checks for
 Clang with that backend and wasm-ld. A missing requested target exits 2.
 Other choices are native and wasm64. Without a target, missing optional
 tools are informational. Discovery does not test linking.
 
 ## Write a program and a test
 
-Make a temporary project. The manifest sets the entry file so the driver
-can run from the project directory without a filename.
+For the remaining examples, use Clang with the self-hosted compiler or
+the Go reference CLI. Make a temporary project. The manifest sets the entry file
+so the driver can run from the project directory without a filename.
 
 ```sh
 project=$(mktemp -d)
@@ -183,24 +218,45 @@ Add `-w` to `format` to write the changes. For editor integration, see
 
 ## Install a release
 
-For a tagged version, use Go or download a matching macOS or Linux archive
-for arm64 or amd64 from [Releases](https://github.com/dshills/kern/releases).
-Use the examples from the same tag. The [changelog](../CHANGELOG.md) lists
-features added since v0.3.0.
+The examples below use the two archive formats for `v0.4.0-rc.1`.
+Look under prereleases on [GitHub Releases](https://github.com/dshills/kern/releases).
+If the kit for your host is unavailable, [build from source](#build-from-source).
+Use examples from the matching source tag. The older v0.3.0 predates
+the self-hosted kit and `kern dev`.
+
+### Self-hosted kit
+
+Download the `kern-self-` archive for your host and its matching
+`.tar.gz.sha256` from the trusted release page into an empty directory.
+For Apple silicon, run the following there. On Linux x86-64 replace
+`darwin-arm64` with `linux-amd64`.
 
 ```sh
-go install github.com/dshills/kern/cmd/kern@v0.3.0
-```
-
-For the archive route, download `SHA256SUMS` alongside the archive.
-This example checks v0.3.0 on Apple silicon before unpacking.
-
-```sh
-grep '  kern-v0\.3\.0-darwin-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c - &&
-  tar -xzf kern-v0.3.0-darwin-arm64.tar.gz &&
-  export PATH="$PWD/kern-v0.3.0-darwin-arm64:$PATH" &&
+kit=kern-self-v0.4.0-rc.1-darwin-arm64
+shasum -a 256 -c "$kit.tar.gz.sha256" &&
+  tar -xzf "$kit.tar.gz" &&
+  export PATH="$PWD/$kit/bin:$PATH" &&
   kern --version
 ```
+
+Look for `self-hosted`. Keep the entire directory together. The kit includes
+the compiler source and selected examples. Try the [starter](#start-from-a-working-example)
+or [rebuild from the bundled seed](../selfhost/PACKAGE.md).
+
+### Go-built archive
+
+The `kern-v` archives cover arm64 and amd64 on macOS and Linux. Download
+the matching archive and `SHA256SUMS`. For example, on macOS arm64 use
+
+```sh
+archive=kern-v0.4.0-rc.1-darwin-arm64
+awk -v name="$archive.tar.gz" '$2 == name' SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "$archive.tar.gz" &&
+  export PATH="$PWD/$archive:$PATH" &&
+  kern --version
+```
+
+## Contribute to the compiler
 
 To work on the compiler itself, run `go test ./... -timeout 20m` from
 the checkout. Freestanding tests can skip without QEMU. See the

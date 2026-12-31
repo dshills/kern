@@ -3,7 +3,8 @@
 The [compiler review](../../selfhost/PLAN.md#full-compiler-review-after-implementation)
 covers the native compiler and the development tools shipped in its kit.
 The [Go compiler](../decisions/ADR-013-self-hosting.md) remains the reference
-and public release driver.
+implementation. See the [paired compiler study](selfhost-benchmarks.md)
+for edit, build and application timings.
 
 This review followed source programs through parsing, module loading, name
 resolution, type and ownership checks, specialization, IR validation, LLVM

@@ -7,6 +7,12 @@ is that people should be able to read the program and agents should be able
 to ask the compiler precise questions about it. Both work on the same
 `.kern` files. There is no model in the compiler.
 
+Start by recording `kern --version`. Keep the same compiler for the
+baseline and the patch. A different optimizer can change a bounds proof
+even when the code is identical. For repeated edits, keep `kern dev --stdio`
+open. In a [self-hosted compiler experiment](reports/selfhost-benchmarks.md),
+the session reused 246 syntax trees after a one-line change.
+
 For a good first task, give your agent a behavior to preserve and a cost
 to check. Here's a review request you can try on this repository.
 

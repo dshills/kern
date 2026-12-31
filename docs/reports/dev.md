@@ -1,6 +1,9 @@
 # Time from an edit to a result
 
-29 December 2026
+For the **31 December 2026** self-hosted run, see [Kern checking its
+own source](selfhost-benchmarks.md). The studies below use different
+compiler revisions and machines. The original 29 December results used
+the Go reference driver.
 
 On a Ryzen 7 9800X3D running Linux, [`kern dev`](../dev.md) checked a change
 inside one function of the 20,304-line stress program in **11.66 ms**,
@@ -103,8 +106,8 @@ python3 bench/dev/selfhost_frontend.py --before "$BEFORE" --rounds 15 > samples.
 On 30 December 2026, the Kern-built driver checked an edit to its own
 `resolve.run_dev` function about seven times faster in a persistent
 session than in a new process on both hosts. Each edited check reused
-123 syntax trees. This measures checking only. An edit still requires a
-full native rebuild for `test`, `run` or `build`.
+123 syntax trees. This measures checking only. Later versions can [reuse native objects](#native-object-reuse)
+or [run with the interpreter](../dev.md) after an edit.
 
 | Host and raw samples | Project | Fresh check (ms) | Body edit (ms) | Unchanged (ms) |
 | --- | --- | ---: | ---: | ---: |

@@ -25,6 +25,21 @@ gate.kern:1484-1498: error [GATE_REGRESSION rule 7.7]: root `gate.checksum` has 
 
 (`--human`; without it the answer is the machine API's JSON.)
 
+## Comparing compilers
+
+Record `kern --version` with benchmark results. The self-hosted and Go
+reference compilers can [prove different bounds checks](reports/selfhost-correctness.md#capability-callbacks-and-diagnostic-replay).
+When evaluating a second compiler, record a separate baseline on the
+unchanged source. Then use that same driver and file to check the patch.
+
+```sh
+(cd examples/gate && kern gate --baseline=self.gate.json --update --opt=release --root=gate.checksum --root=gate.stamp)
+(cd examples/gate && kern gate --baseline=self.gate.json --human)
+```
+
+This leaves the project's `kern.gate.json` intact. Review any difference
+in the reported sites before adopting a new baseline.
+
 ## What is counted
 
 A **root** is named as `show-effects` names a function at `--opt=debug`,

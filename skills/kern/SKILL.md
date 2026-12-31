@@ -5,20 +5,32 @@ description: Write, test and review Kern programs, kern.mod projects and compile
 
 # Working in Kern
 
-Use the project's compiler. Check `kern version` and `kern help` before
-assuming a command is available. These instructions target the Go reference
-driver. From a Kern source checkout, build with Go 1.25 or later.
+Use the project's compiler. Check `kern --version`, `kern version` and
+`kern help` before assuming a command is available. Keep the same driver
+throughout an edit. The self-hosted and Go reference optimizers can
+prove different checks. Keep separate cost baselines.
+
+For a native kit, put its `bin` on PATH and keep the directory together.
+To build the self-hosted driver from a fresh checkout with Go 1.25+,
+Clang, headers, a linker and shasum, run the following at the root.
 
 ```sh
-go build -o ./kern ./cmd/kern
-export PATH="$PWD:$PATH"
-kern doctor
-kern guide start
+scripts/bootstrap.sh && scripts/selfhost-rebuild.sh
+export PATH="$PWD/dist/bootstrap:$PATH"
+kern --version
 ```
+
+Expect `self-hosted`. Follow the [bootstrap guide](../../docs/self-hosting.md)
+if the pin differs or you have a trusted native seed. For the Go reference
+driver use `go build -o ./kern ./cmd/kern` and `export PATH="$PWD:$PATH"`.
+Run `kern doctor` and `kern guide start` for local help.
 
 ## First exercise
 
 Run these commands from a parent directory where hello does not exist.
+With the self-hosted compiler and no Clang, use `kern dev --once --engine=interp`
+and `kern run --engine=interp` in place of their defaults below. The Go
+reference driver already interprets those commands.
 
 ```sh
 kern new hello
@@ -37,7 +49,8 @@ Keep the original case. Use `kern guide --search ownership` for local help.
 
 1. Read kern.mod and nearby tests. Preserve the project's target and budgets.
 2. Start `kern dev --stdio --affected --explain` in the project directory for
-   repeated edits. Send a newline-terminated check or test request after saving.
+   repeated edits. With self-hosted Kern, add `--engine=interp` for tests
+   without Clang. Send a newline-terminated check or test request after saving.
    Read one reply each time. Inspect ok, diagnostics, result.tests and
    result.selection.reasons. A successful process exit can hide a failed request.
 3. Follow the first diagnostic. Use view for reading and edit for exclusive
@@ -47,7 +60,7 @@ Keep the original case. Use `kern guide --search ownership` for local help.
 4. For regressions inspect `kern show-bounds-checks app.kern` and
    `kern show-allocations app.kern`. Use show-reach for transitive costs.
    A site count measures source locations. Benchmark actual runtime effects.
-5. Review the diff. Run the full interpreter suite with `kern dev --once`,
+5. Review the diff. Run the full suite with `kern dev --once`,
    then `kern test --human` where supported. Run `kern gate --human` if a
    baseline exists. Keep baseline updates separate for review. Report failures,
    skipped checks and any new unsafe or foreign calls.

@@ -2,8 +2,11 @@
 
 [Build Kern](../README.md#try-kern) · [First project](../docs/getting-started.md) · [Coding with AI](../docs/ai-coding.md) · [Documentation](../docs/INDEX.md)
 
-Run the commands from the repository root with this checkout's reference
-compiler on `PATH`. Some examples are libraries. Use `kern check` or an
+Run from the repository root with [either compiler](../docs/getting-started.md)
+on `PATH`. Self-hosted `kern run` and `kern dev` use Clang for hosted programs
+by default. For the starter without Clang, use `kern run --engine=interp`
+and `kern dev --once --engine=interp`. The Go reference CLI already uses
+the interpreter for both. Some examples are libraries. Use `kern check` or an
 inspection command for those, and `kern run` for programs with an entry point.
 
 ## Three things to try before installing Clang

@@ -4,10 +4,21 @@ For a first run, [write a small project](getting-started.md). To connect a
 coding agent, [try the complete edit and repair example](ai-coding.md)
 or jump to the [stdin protocol](#editor-and-agent-requests).
 
-This guide describes the Go driver. The [Kern-built driver](../selfhost/PLAN.md#native-development-sessions)
-also supports watch mode, `--once` and `--stdio`. Both drivers accept
-`--affected --explain` in persistent test sessions. The native driver
-uses Clang. After source edits it rechecks the program, regenerates LLVM
+Both compilers support watch mode, `--once` and `--stdio`. Both accept
+`--affected --explain` in persistent test sessions. Check `kern --version`
+before choosing an engine. The [self-hosted compiler](../selfhost/PLAN.md#native-development-sessions)
+can check edits without Clang. A persistent session checked an edit to
+[its own source](reports/selfhost-benchmarks.md) in 18.72 ms on an M4 Pro.
+
+| Request | Self-hosted default | Go reference default |
+| --- | --- | --- |
+| `check` | Check without executing | Check without executing |
+| `test` | Native with Clang | Interpreter |
+| `run` for a hosted app | Native with Clang | Interpreter |
+| `build` | Native with Clang | Native with Clang |
+
+For native builds the self-hosted driver can avoid a full rebuild.
+After source edits it rechecks the program, regenerates LLVM
 and [reuses matching objects](reports/dev.md#native-object-reuse).
 If all build inputs match, it can skip the link and rerun the executable.
 For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
@@ -26,28 +37,31 @@ With the Kern-built driver, request an interpreted application run by
 sending `run {"engine":"interp"}`. The setting applies to one request.
 Plain `run` and `run {"engine":"native"}` use the native toolchain, as does
 `build`. The startup flag `--engine=interp` selects the test engine.
-For a complete session without Clang, run this from the checkout root.
+With self-hosted `kern` on PATH, try this from the checkout root without Clang.
 
 ```sh
 printf '%s\n' check 'run {"engine":"interp"}' test 'run {"engine":"interp"}' |
-    dist/bootstrap/kern-self dev --stdio --engine=interp examples/testing/app.kern
+    kern dev --stdio --engine=interp examples/testing/app.kern
 ```
 
 The second run reuses compiled application code and starts a fresh
 interpreter. Both runs print `12`. The Go driver already interprets
 `run` and rejects the optional `engine` field.
 
-Build the driver from this checkout and start it in a project directory.
+With [either compiler](getting-started.md) on your PATH and Clang
+available for self-hosted tests, start watch mode from the checkout root.
 
 ```sh
-go build -o ./kern ./cmd/kern
-(cd examples/testing && ../../kern dev)
+(cd examples/testing && kern dev)
 ```
 
 Kern runs all four tests immediately. In [app_test.kern](../examples/testing/app_test.kern),
 change the expected product from 12 to 13 and save. The next result names the
 failing test. Undo the edit and save to see the suite recover. Ctrl-C ends
 the session.
+
+The table uses the Go reference defaults for tests and coverage. For
+the equivalent interpreter session with self-hosted Kern, add `--engine=interp`.
 
 | Command | Work after each save |
 | --- | --- |

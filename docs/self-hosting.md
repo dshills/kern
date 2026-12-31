@@ -2,10 +2,21 @@
 
 [Documentation](INDEX.md) · [Implementation and verification](../selfhost/PLAN.md) · [Native kit](../selfhost/PACKAGE.md)
 
-The compiler in [selfhost/](../selfhost/) can compile its own source,
-then ask its child to do it again. The rebuild compares the emitted LLVM,
-compares the two binaries and runs the compiler's own tests before
-installing `dist/bootstrap/kern-self`.
+The [Kern compiler](../selfhost/main.kern) can compile its own source.
+On a new checkout, choose a [starting compiler](#choose-a-starting-compiler).
+To write an application, you can [use the native kit](getting-started.md#install-a-release)
+and skip the bootstrap.
+
+| Stage | What happens |
+| --- | --- |
+| 0 → 1 | [Bootstrap](../scripts/bootstrap.sh) checks the pinned inputs, builds the Go reference compiler and uses it to compile `kern-front`. A trusted native seed can replace this step. |
+| 1 → 2 → 3 | [Rebuild](../scripts/selfhost-rebuild.sh) blocks Go, builds two successive compilers and checks that they emit identical LLVM for the same source. |
+| Install | Stage 3 runs a sample program and builds the compiler test suite. The script requires every test to pass and checks for zero live allocations before installing `dist/bootstrap/kern-self`. |
+
+The same source now doubles as a [benchmark](reports/selfhost-benchmarks.md).
+On an M4 Pro, checking one edit to the compiler took **18.72 ms** with
+the session open. Clean builds are a different workload. Compare the
+two drivers on the same input before picking one for a build pipeline.
 
 The Kern-built driver defaults to Clang for hosted programs.
 For a quick run without a linker, try
@@ -15,7 +26,7 @@ Use [interpreted tests and schedule replay](../selfhost/PLAN.md#interpreted-test
 to reproduce a concurrent test failure with `test --det-seed=N`.
 The [native kit assessment](reports/selfhost-correctness.md#native-release-candidate-assessment)
 records the tested revision, archive checksums, edit and rebuild checks
-and platform limits. Go remains the shipping CLI and reference compiler.
+and platform limits. The Go implementation remains the reference.
 The Kern-built driver can check and build [Wasm32 and Wasm64 libraries](../selfhost/PLAN.md#webassembly-libraries).
 Checking needs no external tools. Building a library requires Clang
 with the selected WebAssembly target and `wasm-ld` on `PATH`.

@@ -6,10 +6,13 @@
 </h1>
 
 <p align="center">
-  <strong>A human-readable systems language designed for fast iteration with AI coding agents.</strong>
+  <strong>A human-readable systems language designed for fast iteration with AI coding agents.</strong><br>
+  Kern now compiles itself. <a href="docs/getting-started.md">Try the self-hosted compiler</a> ·
+  <a href="#comparing-the-compilers">Compare check and build times</a>
 </p>
 
 <p align="center">
+  <a href="#kern-builds-kern">Self-hosting</a> ·
   <a href="#try-kern">Quick start</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
   <a href="#built-with-kern">Built with Kern</a> ·
@@ -35,6 +38,25 @@
   <a href="examples/web-graphics/nightline/README.md">Run the scene</a> ·
   <a href="examples/web-graphics/nightline/main.kern">Read the Kern source</a>
 </p>
+
+## Kern builds Kern
+
+The [compiler](selfhost/main.kern) is now one of the programs you can
+build, edit and test in Kern. Give it its own source, then ask the new
+compiler to do the same. On macOS arm64 and Linux x86-64, the two
+generations produced [identical LLVM and identical binaries on each host](docs/self-hosting.md).
+The rebuild runs with Go blocked.
+
+What happens when an AI coding agent changes the compiler itself?
+We edited the [watch delay](selfhost/resolve/dev.kern) 16 times on an
+M4 Pro. Keeping `kern dev` open cut the median check from **120.43 ms
+to 18.72 ms**. Each edit reused 246 syntax trees.
+
+![Kern checking its own source. Median check time fell from 120.43 ms to 18.72 ms in a persistent session.](docs/images/bench-selfhost.svg)
+
+[Reproduce the measurements](docs/reports/selfhost-benchmarks.md) ·
+[Compare the two compilers](#comparing-the-compilers) ·
+[See what passed on each platform](docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
 
 ## What changed when the tests stayed green?
 
@@ -65,26 +87,38 @@ The compiler runs locally. No AI model is required.
 
 **With an agent** · [Read the Kern skill](skills/kern/SKILL.md) or paste this request.
 
-> Build the reference compiler from https://github.com/dshills/kern.
+> Use the self-hosted Kern compiler from https://github.com/dshills/kern.
 > Read skills/kern/SKILL.md. Create a fresh starter project, test and run
 > it, then show me the compiler evidence for its allocation budget.
 
-**In a terminal** · After the build below, try `kern doctor`, `kern guide start`
-and `kern new hello` to create a [tested starter](cmd/kern/guide/starter/).
+**In a terminal** · With a [native kit](docs/getting-started.md#install-a-release)
+on macOS arm64 or Linux x86-64, put its `bin` directory on your PATH.
+Try [the starter without Go or Clang](docs/getting-started.md#start-from-a-working-example).
 
-On macOS or Linux, install Go 1.25 or newer and run these commands from
-the [repository](https://github.com/dshills/kern) root. Build from source
-for the latest development sessions and Wasm examples. See also
-[installing a release](docs/getting-started.md#install-a-release).
+**From source** · For a fresh [checkout](https://github.com/dshills/kern)
+on macOS or Linux, install Go 1.25+, Clang, system headers,
+a linker and `shasum`. From the repository root, run
 
 ```sh
-go build -o ./kern ./cmd/kern
-export PATH="$PWD:$PATH"
+scripts/bootstrap.sh && scripts/selfhost-rebuild.sh
+export PATH="$PWD/dist/bootstrap:$PATH"
+kern --version
+```
+
+Look for `self-hosted`. Go builds the initial compiler. You can also
+[start from a trusted native seed](docs/self-hosting.md#choose-a-starting-compiler)
+without Go, or [build the Go reference CLI](docs/getting-started.md#go-reference-compiler)
+for a quick start without Clang.
+
+With either compiler on your PATH, try these from the checkout root.
+The self-hosted driver uses Clang for these runs.
+
+```sh
 kern run examples/hello/hello.kern
 (cd examples/gate && kern run && kern gate --human)
 ```
 
-The interpreter prints `hello, kern`. The checksum program prints
+The first program prints `hello, kern`. The checksum program prints
 `checksums 16 2` and `kept 2`. The gate reports **one allocation site
 and one runtime bounds check** for `gate.checksum`. Where are they?
 
@@ -181,14 +215,12 @@ and the compiler’s report on allocation sites and bounds checks.
 | [kzip · Compression](https://kernlang.org/#kzip) | Swap repeated text for random bytes. Flip a checksum bit and see how both `kzip` and `gzip` respond. | [DEFLATE and gzip](examples/kzip/kzip.kern) |
 | [kvm · Bytecode](https://kernlang.org/#kvm) | Step through `6 + 4 * 3`. Add parentheses to get 30 instead of 18 and see which instruction moves. | [Compiler and stack VM](examples/kvm/kvm.kern) |
 
-**How fast are the native tools?** In a [separate M4 Pro study](#real-applications),
-`krg` printed 885 numbered matches in **3.21 ms** against **4.10 ms** for
-ripgrep. `kawk` summed 100,000 rows in **10.56 ms** against **54.09 ms** for macOS
-`awk`. [`ksort`](examples/ksort/ksort.kern) sorted 100,000 log lines in
-**12.48 ms** against **17.87 ms** for macOS `sort`. Decompressing the same
-log took **7.94 ms** with `kzip` and **3.29 ms** with `gzip`. Each pair
-produced identical output.
-These medians cover ten runs including process startup and output hashing.
+**How fast are the native tools?** We used the self-hosted compiler
+to build five [command-line programs](#real-applications) in release mode.
+On an M4 Pro, `kawk` summed 100,000 rows in **11.23 ms** against
+**55.77 ms** for macOS `awk`. [`ksort`](examples/ksort/ksort.kern) sorted
+the log in **18.52 ms** against **21.89 ms** for macOS `sort`.
+System `gzip` decompressed faster. Every pair produced identical output.
 
 <details>
 <summary>Run the six native programs locally</summary>
@@ -282,7 +314,50 @@ a small render in the terminal.
 
 ## Measurements
 
+### Comparing the compilers
+
+**Which part of the build are you waiting for?** On the same 20,304
+lines of Kern, a fresh self-hosted process checked the program in
+**33.16 ms** against **45.97 ms** for the Go-built reference compiler.
+The reference compiler built executables much faster. A clean release
+build took **410 ms** with the reference compiler and **17.45 s**
+with the self-hosted compiler.
+
+For an agent making repeated edits, keep the compiler open for checks
+and run a full build when you need the executable. Use the same compiler
+for both sides of a cost comparison.
+
+<details>
+<summary>Self-hosted edits and paired compiler timings · M4 Pro, median milliseconds</summary>
+
+| Project | Edits | Fresh CLI | Persistent session | Unchanged request |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler | 16 | 120.43 | 18.72 | 5.70 |
+| Stack tests | 16 | 6.21 | 0.64 | 0.21 |
+
+These are **self-hosted checks**. Each edit changes one numeric literal.
+The stack check includes the modified assertion without running it.
+
+| 20,304-line stress program | Self-hosted | Go-built reference |
+| --- | ---: | ---: |
+| Check | **33.16** | 45.97 |
+| Debug build | 1,447.85 | **222.00** |
+| Release build | 17,452.85 | **409.87** |
+
+Six pairs per task after one warmup pair. Every measured build printed
+`checksum=12749891652333117353`. Both compilers came from `b6e2464`.
+
+[Method and reproduction](docs/reports/selfhost-benchmarks.md) ·
+[Edit samples](docs/reports/dev/m4pro-selfhost-rc1.csv) ·
+[Compiler samples](docs/reports/dev/m4pro-drivers.csv)
+
+</details>
+
 ### Iterating with an AI coding agent
+
+The following edit, six-language build and throughput studies used the
+**Go-built reference compiler**. The [self-hosted study](#comparing-the-compilers)
+uses different hardware and a newer revision.
 
 A coding agent can keep [`kern dev`](docs/dev.md) running between edits.
 When one function changed in a 20,304-line program, the session checked
@@ -313,7 +388,7 @@ write and warmup. Both build paths had a warm LLVM object cache.
 
 ### Compile times
 
-On an Apple M1 Pro, **Kern led debug builds at 241.1 ms**. Go led
+On an Apple M1 Pro, **the Go-built Kern compiler led debug builds at 241.1 ms**. Go led
 release builds at 630.2 ms, followed by Kern at 778.0 ms. All six
 programs printed the same checksum. Each chart has its own time scale.
 
@@ -348,7 +423,8 @@ optimizations. The smaller `kdb` example saw little change on Linux.
 
 ### Runtime benchmarks
 
-Kern had the highest mean throughput on **5 of 13 workloads**, including
+On the same M1 Pro, programs built by the Go reference compiler had the
+highest mean throughput on **5 of 13 workloads**, including
 the ring buffer and packet parser. C led on the vector test and C++ led on
 the lock-free queue. Each row below sets its fastest implementation to
 100%. Small differences can fall within measurement noise.
@@ -390,26 +466,28 @@ missed. Hash table and arena AST were inconclusive.
 
 ### Real applications
 
-How long does it take to filter 50,000 JSON records or sort 100,000 lines?
-On an M4 Pro, Kern had lower median times for log search, AWK, JSON and
-sorting. System gzip decompressed faster. Every run produced identical
-stdout within its pair.
+The **self-hosted compiler** built each Kern tool below. On this M4 Pro,
+four of the five finished sooner than their counterparts. Every timed
+pair produced identical stdout. The timer includes process startup and
+hashing the output.
 
 <details>
 <summary>Five application comparisons · median of ten runs, lower is better</summary>
 
-| Task | Kern | Comparison |
+| Task | Self-hosted build | Comparison |
 | --- | ---: | ---: |
-| Sum a column | kawk 10.56 ms | awk 54.09 ms |
-| Filter JSON | kq 9.00 ms | jq 36.02 ms |
-| Print timeout lines | krg 3.21 ms | ripgrep 4.10 ms |
-| Sort lines | ksort 12.48 ms | sort 17.87 ms |
-| Decompress gzip | kzip 7.94 ms | gzip 3.29 ms |
+| Sum a column in 100,000 rows | kawk 11.23 ms | awk 55.77 ms |
+| Filter 50,000 JSON records | kq 10.45 ms | jq 35.80 ms |
+| Print 885 numbered timeout lines | krg 2.79 ms | ripgrep 3.37 ms |
+| Sort 100,000 log lines | ksort 18.52 ms | sort 21.89 ms |
+| Decompress gzip | kzip 13.21 ms | gzip 8.21 ms |
+
+[Raw samples](bench/apps/m4-pro-selfhost.json) ·
+[Earlier reference builds](bench/apps/m4-pro.json) ·
+[Reproduce with `kern bench`](bench/apps/README.md#reproduce)
 
 </details>
 
-[Reproduce with `kern bench`](bench/apps/README.md) ·
-[Raw samples](bench/apps/m4-pro.json) ·
 [Explore a finite model](docs/stateful-testing.md#explore-every-reachable-state) ·
 [Test with a virtual clock](docs/stdlib.md#deterministic-time-in-tests)
 
@@ -419,7 +497,8 @@ stdout within its pair.
 [Sorting study](bench/apps/README.md#sorting-study) ·
 [Gzip study](bench/apps/README.md#gzip-study)
 
-How much did the optimizations save? In separate 12-round M4 Pro studies,
+How much did the optimizations save? In separate 12-round M4 Pro studies
+using the Go reference compiler,
 `ksort` cut the median time to sort the log from **38.78 to 13.68 ms**.
 It beat macOS `sort` on four of five inputs. Only `ksort` had a 256 KiB
 budget in the fifth test, where writing temporary files put it behind.
@@ -460,7 +539,8 @@ Repeated text compressed to 7,035 and 2,944 bytes respectively.
 [Reproduce the study](bench/apps/krg.md) ·
 [Raw samples](bench/apps/krg-phases/5-three-way.json)
 
-The pattern changes the result. In a separate 21-round M4 Pro study,
+The pattern changes the result. In a separate 21-round M4 Pro study
+using the Go reference compiler,
 `krg` matched a full-line regex on all 100,000 rows in **7.39 ms**,
 down from **24.09 ms** before Kern’s [anchored regex optimization](std/regex.kern).
 Rust’s `rg` took **10.09 ms**. For a sparse regex on 1.6 million rows,
@@ -494,7 +574,8 @@ can reflect host load.
 ### Kern and Rattle on Linux
 
 [Rattle](bench/rattle/README.md) targets x86-64 Linux. On a Ryzen 7
-9800X3D, it built the stress program faster in both modes. In the
+9800X3D, it built the stress program faster than Kern's Go reference
+compiler in both modes. In the
 [seven-language Linux runtime study](docs/reports/mutex-contention.md#scaling-and-verification),
 Kern averaged **0.991× Rattle's throughput** across 13 workloads by
 geometric mean. Rattle led on eight. Kern reached 71.7% of Rattle's
@@ -527,8 +608,11 @@ beat their results with structured tools. In a
 
 ## Versioning and stability
 
-The [Go compiler](cmd/kern/) is the reference implementation. The
-[Kern-built compiler](selfhost/PLAN.md) supports a growing hosted subset.
+The [self-hosted compiler](selfhost/PLAN.md) is experimental in
+[v0.4.0-rc.1](CHANGELOG.md#v040-rc1---2026-12-31). The
+[Go implementation](cmd/kern/) remains the reference. Check `kern --version`
+when sharing results. Keep [cost baselines](docs/cost-gate.md) separate
+because the two optimizers can prove different bounds checks.
 The [changelog](CHANGELOG.md) separates checkout features from tagged releases.
 
 Kern follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)

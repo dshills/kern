@@ -1,8 +1,9 @@
 """Build and compare five real CLI applications with checked deterministic inputs."""
-import platform
+import argparse
 import gzip
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,9 +21,12 @@ def run(*args, cwd=ROOT):
     return proc.stdout.strip()
 
 
-def measure(work):
-    kern = work / "kern"
-    run("go", "build", "-buildvcs=false", "-o", kern, "./cmd/kern")
+def measure(work, compiler=None):
+    if compiler is None:
+        kern = work / "kern"
+        run("go", "build", "-buildvcs=false", "-o", kern, "./cmd/kern")
+    else:
+        kern = compiler.resolve(strict=True)
     logs = "".join(
         f"event {i % 97} {'timeout' if i % 113 == 0 else 'complete'} record-{i:06d}\n"
         for i in range(100000)
@@ -43,6 +47,7 @@ def measure(work):
     ]
     result = {"host": [platform.system(), platform.release(), platform.machine()],
               "base": run("git", "rev-parse", "HEAD"), "tools": {}, "cases": {}}
+    result["compiler"] = run(kern, "--version")
     if platform.system() == "Darwin":
         result["cpu"] = run("sysctl", "-n", "machdep.cpu.brand_string")
     result["tools"]["clang"] = run("clang", "--version").splitlines()[0]
@@ -65,5 +70,9 @@ def measure(work):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path,
+                        help="use an existing Kern driver instead of building the Go reference")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        print(json.dumps(measure(Path(directory)), indent=2))
+        print(json.dumps(measure(Path(directory), args.compiler), indent=2))

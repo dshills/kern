@@ -5,19 +5,29 @@ input and produces byte-identical stdout on every run. A mismatch, timeout
 or nonzero exit stops the comparison. The two implementations can still
 agree on an incorrect answer. This checks the selected tasks only.
 
+The **self-hosted compiler** built and timed these programs at
+`b6e2464`. Medians include startup, execution and hashing stdout.
+
 | Task | Kern median | Other program | Median |
 | --- | ---: | --- | ---: |
-| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 10.56 ms | awk | 54.09 ms |
-| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 9.00 ms | jq | 36.02 ms |
-| Print 885 numbered timeout lines, one worker | [krg](../../tools/krg/) 3.21 ms | ripgrep | 4.10 ms |
-| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 12.48 ms | sort | 17.87 ms |
-| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 7.94 ms | gzip | 3.29 ms |
+| Sum column two across 100,000 rows | [kawk](../../examples/kawk/) 11.23 ms | awk | 55.77 ms |
+| Select IDs from 50,000 JSON records | [kq](../../examples/kq/) 10.45 ms | jq | 35.80 ms |
+| Print 885 numbered timeout lines, one worker | [krg](../../tools/krg/) 2.79 ms | ripgrep | 3.37 ms |
+| Sort 100,000 lines bytewise | [ksort](../../examples/ksort/) 18.52 ms | sort | 21.89 ms |
+| Inflate a 392,955-byte gzip stream | [kzip](../../examples/kzip/) 13.21 ms | gzip | 8.21 ms |
 
-[All commands, samples, input sizes and stdout digests](m4-pro.json).
+[Self-hosted samples and digests](m4-pro-selfhost.json) ·
+[Earlier reference run](m4-pro.json) ·
+[Compile times and edit latency](../../docs/reports/selfhost-benchmarks.md)
+
+All five stdout digests match the earlier run. Compare tools **within**
+a run. Host load and the benchmark driver changed between runs, and even
+the system tools recorded different times.
+
 Local Apple M4 Pro, macOS arm64, Darwin 27.2.0, Clang 23.1.8, ripgrep
 16.0.0, jq 1.7.1-apple, awk 20200816, Apple gzip 487.40.2 and Apple sort
 2.3 (201). The reports retain the local revision IDs from measurement.
-The five-application run used the same examples and driver shipped here.
+The separate sorting and gzip studies below used the Go reference driver.
 For both three-way studies, the default comparison revision
 [`902e03d`](https://github.com/dshills/kern/tree/902e03db486d246e80e741a8599500ad66fc61ef)
 contains the same previous ksort and kzip sources as the recorded
@@ -77,13 +87,18 @@ against zlib streams, overlapping copies, concatenated members and bad data.
 
 ## Reproduce
 
-From the repository root with Python 3, Go, Clang and the listed tools on
-PATH, run the following. The script creates fixtures in a temporary
-directory, sets the C locale and compiles the Kern programs in release mode.
+From the repository root with Python 3, Clang and the listed tools on
+PATH, use the [self-hosted compiler](../../docs/getting-started.md#build-from-source).
+The script creates fixtures in a temporary directory, sets the C locale
+and uses the chosen compiler for both release builds and `kern bench`.
 
 ```sh
-python3 bench/apps/run.py > results.json
+python3 bench/apps/run.py --compiler dist/bootstrap/kern-self > results.json
 ```
+
+For an installed kit use `--compiler "$(command -v kern)"`. Omit
+`--compiler` to build the Go reference driver and repeat the earlier
+protocol. That option requires Go 1.25 or newer.
 
 ## Measure your own edit
 
@@ -104,7 +119,7 @@ The median includes process startup, execution and hashing stdout. Stderr is
 discarded. Each invocation has a one-minute timeout. Omit --vs and its
 command to measure one program across repeated runs.
 
-Profile uses the same interpreter as kern run. It leaves the program's
+Both drivers use the interpreter for `kern profile`. It leaves the program's
 stdout intact and appends a JSON array to stderr ranked by basic block
 visits. These are dynamic counts of user code. Intrinsics and separate
 library bodies are excluded. Debug keeps call boundaries. Release inlining
