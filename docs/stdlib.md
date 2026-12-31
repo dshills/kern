@@ -10,8 +10,11 @@ on allocation failure. In a Wasm library, reachable calls that need the
 system allocator fail at compile time with `WASM_UNAVAILABLE`, even when
 the API has a `try_` prefix.
 
-For the exact list of library functions that reach hosted-only runtime entries,
-see [`docs/reports/freestanding-availability.md`](reports/freestanding-availability.md).
+The [freestanding inventory](reports/freestanding-availability.md) lists
+functions that reach hosted-only runtime entries in the test corpus.
+It covers only the code compiled there. A generic function may need a host
+for some element types and work on bare metal for others. Run
+`kern check --env=freestanding` on your program to check its dependencies.
 
 ## Sorting (`std/sort`)
 
@@ -701,14 +704,17 @@ and its count, so the exact value may be unknown. Ranks at or above
 
 ## Prelude (`std/core.kern`)
 
-Implicitly imported in every program.
+Every program imports the prelude implicitly. The target determines which
+operations it can use.
 
 - **Containers**: `Box`, `Vec`, `Pool`, `Arena`, and allocator-parameterized
   `BoxIn`, `VecIn`, `PoolIn`, `ArenaIn`, with in-place initializers
   (`new_with`, `alloc_with`) and fallible `try_*` forms.
-- **Concurrency & synchronization**: `Shared`, `Mutex` (with `try_with`),
-  `Condvar` (with timed `wait_ns`), `Atomic`, `park`, `park_ns`, `unpark_one`, `unpark_all`, and scoped
-  threads (`thread.spawn`, `thread.scope`).
+- **Concurrency and synchronization**. Hosted and bare-metal programs can
+  use `Atomic`. Only hosted programs can use `Shared`, `Mutex` (with `try_with`),
+  `Condvar` (with timed `wait_ns`), `park`, `park_ns`, `unpark_one`, `unpark_all`
+  and threads (`thread.spawn`, `thread.scope`, `thread.available_parallelism`).
+  WebAssembly libraries support none of these operations.
 - **Low-level & numeric intrinsics**: raw pointers (`RawPtr[T]`), `size_of`,
   `align_of`, `needs_drop`, `zero`, `wrapping_add`/`sub`/`mul`,
   `count_leading_zeros`/`count_trailing_zeros`/`count_ones`, IEEE-754 `sqrt`
@@ -723,8 +729,16 @@ WebAssembly libraries have no system allocator. Use caller-owned buffers
 or a container such as `VecIn` with a caller-supplied allocator.
 
 For WebAssembly libraries, the compiler checks the operations reachable
-from exports. An unused hosted helper may remain in a module. A reachable
-call to a hosted service or system allocator fails the [library checks](runtime.md#14-webassembly-libraries).
+from exports, including cleanup. An unused hosted helper may remain in a
+module. A reachable dependency on the system allocator or native runtime
+fails the [library checks](runtime.md#14-webassembly-libraries). This rules
+out some operations that work on bare metal, including `str.parse_f64`,
+`Atomic`, console printing and `time.now`.
+
+For example, `str.String.from("ab")` and `path.join("a", "b")` fit inline
+on native targets. Wasm still rejects them because the reachable code for
+owned strings includes allocator operations. Use borrowed byte views or
+write into a caller-owned buffer instead.
 
 | Module | Environment | Summary |
 |---|---|---|
@@ -756,7 +770,7 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
-| `std/graph` | Hosted & freestanding | `Sorter` for dependency order and cycle reporting, and `closure_into` for allocation-free dependency closure on native and Wasm targets. `Distances` for unweighted shortest paths and `transpose` for reversing edges. `DisjointSets` for incremental undirected connectivity. |
+| `std/graph` | Hosted & freestanding | `closure_into` computes dependency closures and `distances_into` computes unweighted shortest paths in caller-owned storage. Both work in Wasm. `Sorter` (dependency order and cycle reporting), `Distances`, `transpose` (edge reversal) and `DisjointSets` (incremental connectivity) require the system allocator. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |
 | `std/histogram` | Hosted & freestanding | `Histogram`, exact `u64` counts over fixed `i64` buckets with inclusive upper bounds and an overflow bucket. Supports weighted recording, cumulative counts, rank queries and merging. Construction and `try_clone` allocate and report failure. An overflowing operation reports `histogram.HistogramErr.CountOverflow` and changes nothing. |
 | `std/math` | Hosted & freestanding | Classification, magnitude, min, max and clamp for `f32` and `f64`, plus rounding and `lerp` for `f64` |
@@ -779,13 +793,13 @@ call to a hosted service or system allocator fails the [library checks](runtime.
 | `std/time` | Mixed | Durations, and a monotonic clock, deadlines and sleep that also work on bare metal ([`docs/reports/freestanding-clock.md`](reports/freestanding-clock.md)). The wall clock (`wall_nanos`) is hosted only. The `Clock` capability (`time.clock`) has `SystemClock`, whose `wall_nanos` is hosted only, and `FakeClock`, which needs no platform clock ([`docs/capabilities.md`](capabilities.md), [`docs/reports/std-time.md`](reports/std-time.md)). WebAssembly libraries have no platform clock or sleep. |
 | `std/prop` | Mixed | [Shrinkable generators](generators.md) for scalars, bytes, ASCII, Unicode (`rune`, `utf8`), vectors (`vec`, `vec_u64`, `vec_i64`) and optional values (`optional`). Compose callbacks to build records. `Gen.new` reads the test runner's environment and is hosted only. `Gen.from_seed` also works on bare metal. |
 | `std/stateful` | Mixed | [Stateful tests](stateful-testing.md) with named operations and invariant checks. `run` creates a generator with `Gen.new` and is hosted only. `run_with` continues an existing generator and `explore` enumerates a finite state model, and both also work on bare metal. |
-| `std/io` | Mixed | In-memory readers and writers, `BufReader`, `BufWriter`, `FixedReader`, `FixedWriter`, `write_to`, `LineBuf` and `MemFs` work freestanding. Hosted operations include error-code translation and `File` with `OpenOptions`, seeking, `sync`, `set_len`, advisory file/range locks; metadata, links, renames, `canonicalize`, `copy_file`; directories (`read_dir`, `create_dir_all`, `remove_dir_all`) and temporary files; `Reader`/`Writer` interfaces, `BufReader`, `BufWriter`, and non-owning `LineBuf`; standard streams, arguments, portable `ErrKind`, and the `Fs` capability (`io.fs`, `HostFs`, `MemFs`; [`docs/capabilities.md`](capabilities.md), [`docs/reports/runtime-files.md`](reports/runtime-files.md)) |
+| `std/io` | Mixed | The `Reader` and `Writer` interfaces, `BufReader`, `BufWriter`, `FixedReader`, `FixedWriter`, `write_to`, `LineBuf`, the [`Fs` capability](capabilities.md) (`io.fs`) and `MemFs` work freestanding. [Host filesystem operations](reports/runtime-files.md) include `HostFs`, `File`, `OpenOptions`, seeking, locking, `sync`, `set_len`, metadata, links, renames, `canonicalize`, `copy_file`, directories and temporary files. Standard streams, arguments and conversion between `IoErr` and `ErrKind` via `io.kind` and `io.error_of` also require a host. |
 | `std/fs` | Hosted only | `Walker`, a sorted, depth-first directory traversal with `skip_subtree`, over `std/io` |
-| `std/log` | Hosted & freestanding | `Logger` builds JSON-line records in caller-supplied storage and writes them to an `io.Writer`. The writer determines whether a host is required. |
+| `std/log` | Hosted & freestanding | `Logger` takes ownership of a `Vec[u8]` for JSON-line records, so it requires the system allocator and cannot run in Wasm. The `io.Writer` determines whether it also needs a host. |
 | `std/process` | Hosted only | Child processes with arguments, environment edits, working directory, inherited, null or piped streams, and [file-backed stdin](reports/std-process.md#file-backed-stdin). Supports waiting, polling, signals, deadlock-free `output` and process environment. |
 | `std/sync` | Hosted only | `RwLock`, `Once`, `WaitGroup`, and bounded `Channel`, written in kern over the prelude's `park` and `Atomic` ([`docs/reports/runtime-sync.md`](reports/runtime-sync.md)) |
 | `std/mem` | Hosted only | Page size, `PageAllocator` (OS-mapped allocations), and `map_file` ([`docs/reports/runtime-memory.md`](reports/runtime-memory.md)) |
-| `std/net` | Mixed | `parse_ip`, `format_ip` and `format_addr` work freestanding. `parse_addr`, interface lookups, the resolver and sockets require a host. `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
+| `std/net` | Mixed | `parse_ip`, `ip_text` and `v6_text` work on bare metal and in Wasm. Bare-metal programs can also use `format_ip` and `format_addr`. `parse_addr`, interface lookups, the resolver and sockets require a host. `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram` with timed waits, socket options, fd passing, and peer credentials; `Poller` multiplexing sockets and caught signals; streams implement `io.Reader` and `io.Writer` ([`docs/reports/runtime-net.md`](reports/runtime-net.md), [`docs/reports/std-streams.md`](reports/std-streams.md)) |
 | `std/signal` | Hosted only | Signals caught, ignored, reset, and raised; caught signals are queued and delivered synchronously via `wait` or `net.Poller` ([`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
 
 ### Deterministic time in tests
