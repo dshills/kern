@@ -98,6 +98,13 @@ func same_dt(a: calendar.DateTime, b: calendar.DateTime) -> bool {
         a.hour == b.hour && a.minute == b.minute && a.second == b.second
 }
 
+func matches_unix(n: i64, want: calendar.DateTime) -> bool {
+    match calendar.from_unix(n) {
+        Ok(t) => return same_dt(t, want) && holds(n)
+        Err(e) => return false
+    }
+}
+
 func checked(t: calendar.DateTime) {
     match t.check() {
         Ok(v) => {
@@ -238,6 +245,34 @@ func main() {
     unix(calendar.max_unix + 1i64)
     unix(-9223372036854775807i64 - 1i64)
     unix(9223372036854775807i64)
+
+    print_str("-- 400-year clamp\n")
+    unix(-49512816001i64)
+    unix(-49512816000i64)
+    unix(-11644473601i64)
+    unix(-11644473600i64)
+    unix(978220800i64)
+    unix(978307199i64)
+    unix(978307200i64)
+    unix(13601087999i64)
+    unix(13601088000i64)
+    unix(240811142399i64)
+    unix(240811142400i64)
+    cycle_tried := 0u64
+    cycle_broken := 0u64
+    for cycle in 1u32..25u32 {
+        y := cycle * 400u32
+        boundary := calendar.min_unix + i64(cycle) * 146097i64 * 86400i64
+        if !matches_unix(boundary - 86401i64, calendar.DateTime { year: y, month: 12u32, day: 30u32, hour: 23u32, minute: 59u32, second: 59u32 }) { cycle_broken = cycle_broken + 1u64 }
+        if !matches_unix(boundary - 86400i64, calendar.DateTime { year: y, month: 12u32, day: 31u32, hour: 0u32, minute: 0u32, second: 0u32 }) { cycle_broken = cycle_broken + 1u64 }
+        if !matches_unix(boundary - 1i64, calendar.DateTime { year: y, month: 12u32, day: 31u32, hour: 23u32, minute: 59u32, second: 59u32 }) { cycle_broken = cycle_broken + 1u64 }
+        if !matches_unix(boundary, calendar.DateTime { year: y + 1u32, month: 1u32, day: 1u32, hour: 0u32, minute: 0u32, second: 0u32 }) { cycle_broken = cycle_broken + 1u64 }
+        cycle_tried = cycle_tried + 4u64
+    }
+    print_u64(cycle_tried)
+    print_str(" boundary checks, ")
+    print_u64(cycle_broken)
+    print_str(" broken\n")
 
     print_str("-- years\n")
     year_shape(1900u32)
