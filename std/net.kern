@@ -400,12 +400,44 @@ func push_number(dst: edit[Vec[u8]], v: u32) {
     }
 }
 
+// ip_text writes an address as format_ip gives it at the front of dst and
+// returns its length, at most 15 for IPv4 and 39 for IPv6. The rest of dst
+// is left as it was. It does not allocate.
+func ip_text(dst: edit[[39]u8], ip: IpAddr) -> usize {
+    match ip {
+        V4(b) => { return v4_text_at(dst, 0usize, b) }
+        V6(b) => { return v6_text(dst, b) }
+    }
+}
+
+// v4_text_at writes the 4 bytes of b as a.b.c.d from dst[start] on and
+// returns the index after the text.
+func v4_text_at(dst: edit[[39]u8], start: usize, b: view[]u8) -> usize {
+    n := start
+    for v in b {
+        if n > start {
+            dst[n] = 46u8
+            n = n + 1usize
+        }
+        if v >= 100u8 {
+            dst[n] = 48u8 + v / 100u8
+            n = n + 1usize
+        }
+        if v >= 10u8 {
+            dst[n] = 48u8 + v / 10u8 % 10u8
+            n = n + 1usize
+        }
+        dst[n] = 48u8 + v % 10u8
+        n = n + 1usize
+    }
+    return n
+}
+
 // push_v4 appends a.b.c.d.
 func push_v4(dst: edit[Vec[u8]], b: view[]u8) {
-    for i in 0usize..4usize {
-        if i > 0usize { dst.push(46u8) }
-        push_number(dst, u32(b[i]))
-    }
+    var text: [39]u8 = zero()
+    n := v4_text_at(text, 0usize, b[0usize:4usize])
+    dst.extend(text[0usize:n])
 }
 
 // v6_text reads the first 16 bytes of b (a shorter input traps).
@@ -460,21 +492,8 @@ func v6_text(dst: edit[[39]u8], b: view[]u8) -> usize {
         }
     }
     if mapped {
-        for i in 12usize..16usize {
-            v := b[i]
-            if i == 12usize { dst[n] = 58u8 } else { dst[n] = 46u8 }
-            n = n + 1usize
-            if v >= 100u8 {
-                dst[n] = 48u8 + v / 100u8
-                n = n + 1usize
-            }
-            if v >= 10u8 {
-                dst[n] = 48u8 + v / 10u8 % 10u8
-                n = n + 1usize
-            }
-            dst[n] = 48u8 + v % 10u8
-            n = n + 1usize
-        }
+        dst[n] = 58u8
+        n = v4_text_at(dst, n + 1usize, b[12usize:16usize])
     }
     return n
 }
@@ -489,11 +508,10 @@ func push_v6(dst: edit[Vec[u8]], b: view[]u8) {
 // format_ip is an address as text: a.b.c.d, or an IPv6 address in its
 // canonical form.
 func format_ip(ip: IpAddr) -> Vec[u8] {
+    var buf: [39]u8 = zero()
+    n := ip_text(buf, ip)
     text := Vec[u8].new()
-    match ip {
-        V4(b) => { push_v4(text, b) }
-        V6(b) => { push_v6(text, b) }
-    }
+    text.extend(buf[0usize:n])
     return text
 }
 

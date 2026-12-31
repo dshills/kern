@@ -62,6 +62,23 @@ func text_into(src: RawPtr[u8], dst: RawPtr[u8]) -> usize {
     }
 }
 
+contract { requires "src holds 4 or 16 address bytes, dst holds 39 writable bytes, and the buffers are disjoint" }
+func address_into(src: RawPtr[u8], dst: RawPtr[u8], family: u32) -> usize {
+    unsafe {
+        var ip: net.IpAddr = net.v4(0u8, 0u8, 0u8, 0u8)
+        if family == 4u32 {
+            ip = net.IpAddr.V4(ptr_load(ptr_cast[[4]u8, u8](src)))
+        } else {
+            ip = net.IpAddr.V6(ptr_load(ptr_cast[[16]u8, u8](src)))
+        }
+        with text := ptr_edit(ptr_cast[[39]u8, u8](dst)) { return net.ip_text(text, ip) }
+    }
+}
+
+extern "C" func ip_text(src: RawPtr[u8], dst: RawPtr[u8], family: u32) -> usize {
+    return address_into(src, dst, family)
+}
+
 extern "C" func v6_text(src: RawPtr[u8], dst: RawPtr[u8]) -> usize {
     return text_into(src, dst)
 }
@@ -76,9 +93,9 @@ const [path, arch] = process.argv.slice(1);
 const word = arch === "wasm64" ? BigInt : Number;
 const lib = openLibrary(
   new WebAssembly.Module(readFileSync(path)),
-  {parse_ip: ["usize", "usize", "usize"], v6_text: ["usize", "usize"]},
+  {parse_ip: ["usize", "usize", "usize"], v6_text: ["usize", "usize"], ip_text: ["usize", "usize", "u32"]},
   arch,
-  {parse_ip: "u32", v6_text: "usize"},
+  {parse_ip: "u32", v6_text: "usize", ip_text: "usize"},
 );
 
 const SENTINEL = 0xa5;
@@ -107,22 +124,22 @@ function checkParse(inputBytes, wantKind, wantBytes, label) {
   }
 }
 
-// v6_text's 39-byte buffer lies between two guards. Everything outside the
+// Each formatter's 39-byte buffer lies between two guards. Everything outside the
 // returned length, in the buffer and the guards, must keep the sentinel.
 const GUARD = 16;
 const TEXT_CAP = 39;
 const guardPtr = dstPtr + word(32);
 
-function checkText(addr, canon) {
-  lib.view(srcPtr, 16).set(addr);
+function checkText(name, addr, canon, ...args) {
+  lib.view(srcPtr, addr.length).set(addr);
   const region = lib.view(guardPtr, GUARD + TEXT_CAP + GUARD);
   region.fill(SENTINEL);
-  const n = Number(lib.call("v6_text", srcPtr, guardPtr + word(GUARD)));
-  assert.equal(n, canon.length, "v6_text length for " + canon);
+  const n = Number(lib.call(name, srcPtr, guardPtr + word(GUARD), ...args));
+  assert.equal(n, canon.length, name + " length for " + canon);
   const want = Buffer.alloc(region.length, SENTINEL);
   want.write(canon, GUARD, "latin1");
-  assert.deepEqual(Buffer.from(region), want, "v6_text bytes and guards for " + canon);
-  assert.deepEqual(Buffer.from(lib.view(srcPtr, 16)), addr, "v6_text source for " + canon);
+  assert.deepEqual(Buffer.from(region), want, name + " bytes and guards for " + canon);
+  assert.deepEqual(Buffer.from(lib.view(srcPtr, addr.length)), addr, name + " source for " + canon);
 }
 
 for (const tc of CASES) {
@@ -133,7 +150,8 @@ for (const tc of CASES) {
     // Go net/netip's canonical form must also parse to the identical address.
     const canon = Buffer.from(tc.canon, "latin1");
     checkParse(canon, tc.kind, want, "canon " + tc.canon);
-    if (tc.kind === 6) checkText(want, tc.canon);
+    checkText("ip_text", want, tc.canon, tc.kind);
+    if (tc.kind === 6) checkText("v6_text", want, tc.canon);
   }
 }
 `

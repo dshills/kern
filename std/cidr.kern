@@ -111,10 +111,9 @@ func write(w: edit[fmt.Writer], buf: edit[]u8, p: Prefix) -> Result[(), fmt.Full
     // The parts are joined here first, so that buf gets all or none.
     var text: [43]u8 = zero()
     joined := fmt.Writer.new()
-    match mask(p.ip, p.bits) {
-        V4(b) => { write_v4(joined, text, b)? }
-        V6(b) => { write_v6(joined, text, b)? }
-    }
+    var ip: [39]u8 = zero()
+    n := net.ip_text(ip, mask(p.ip, p.bits))
+    joined.text(text, ip[0usize:n])?
     bits := p.bits
     if bits > width(p.ip) { bits = width(p.ip) }
     joined.text(text, "/")?

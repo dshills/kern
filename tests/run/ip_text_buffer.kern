@@ -1,0 +1,99 @@
+//! phase: 6
+//! expect: output ip_text_buffer
+//! test-hooks: true
+// net.ip_text over one reused buffer: the length and text of the shortest
+// and longest addresses of both families, every octet value in an IPv4 and
+// an IPv4-mapped address, agreement with net.format_ip, the bytes after the
+// text left as they were, and allocation refusal proving it never allocates.
+module t
+import "std/net"
+
+// fits writes ip over a buffer of `#` and returns the text's length, or 0
+// unless the text is format_ip's and the rest is still `#`.
+func fits(ip: net.IpAddr, dst: edit[[39]u8]) -> usize {
+    for i in 0usize..39usize { dst[i] = 35u8 }
+    n := net.ip_text(dst, ip)
+    want := net.format_ip(ip)
+    if want.len() != n { return 0usize }
+    with text := want.as_view() {
+        for i in 0usize..n { if dst[i] != text[i] { return 0usize } }
+    }
+    for i in n..39usize { if dst[i] != 35u8 { return 0usize } }
+    return n
+}
+
+func show(text: view[]u8) {
+    match net.parse_ip(text) {
+        Some(ip) => {
+            var buf: [39]u8 = zero()
+            print_u64(u64(fits(ip, buf)))
+            print_str(" ")
+            print_str(buf)
+        }
+        None => print_str("bad address")
+    }
+    println()
+}
+
+// octets counts the byte values whose text is wrong at either end of an
+// IPv4 address or of an IPv4-mapped one.
+func octets() -> usize {
+    var bad: usize = 0usize
+    var buf: [39]u8 = zero()
+    for k in 0u32..256u32 {
+        v := truncate[u8](k)
+        digits := 1usize
+        if k > 9u32 { digits = 2usize }
+        if k > 99u32 { digits = 3usize }
+        if fits(net.v4(v, 0u8, 255u8, v), buf) != 2usize * digits + 7usize { bad = bad + 1usize }
+        var b: [16]u8 = zero()
+        b[10usize] = 255u8
+        b[11usize] = 255u8
+        b[12usize] = v
+        b[14usize] = 255u8
+        b[15usize] = v
+        if fits(net.IpAddr.V6(b), buf) != 2usize * digits + 14usize { bad = bad + 1usize }
+    }
+    return bad
+}
+
+budget { allocations 0 }
+func quiet(buf: edit[[39]u8], a: net.IpAddr, b: net.IpAddr) -> usize {
+    return net.ip_text(buf, a) * 100usize + net.ip_text(buf, b)
+}
+
+func probe_alloc() -> bool {
+    match Box[u8].try_new(0u8) {
+        Ok(b) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    show("0.0.0.0")
+    show("192.0.2.10")
+    show("255.255.255.255")
+    show("::")
+    show("::1")
+    show("2001:db8::1:0:0:1")
+    show("::ffff:0.0.0.0")
+    show("::ffff:255.255.255.255")
+    show("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+    print_str("bad octets: ")
+    print_u64(u64(octets()))
+    println()
+
+    var buf: [39]u8 = zero()
+    var ones: [16]u8 = zero()
+    for i in 0usize..16usize { ones[i] = 255u8 }
+    testing.fail_next_alloc()
+    n := quiet(buf, net.v4(255u8, 255u8, 255u8, 255u8), net.IpAddr.V6(ones))
+    armed := !probe_alloc()
+    recovered := probe_alloc()
+    print_u64(u64(n))
+    print_str(" still_armed=")
+    print_bool(armed)
+    print_str(" recovered=")
+    print_bool(recovered)
+    println()
+}
