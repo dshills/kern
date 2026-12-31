@@ -75,7 +75,7 @@ func show(line: view[]u8) {
         cli.flag(Id.Help, "h", "help"),
         cli.value(Id.Color, "", "color"),
     ]
-    show_with(line, opts)
+    show_with(line, opts, false)
 }
 
 // repeats shows a line with options that share names. Each pair differs in
@@ -89,10 +89,31 @@ func repeats(line: view[]u8) {
         cli.flag(Id.Help, "h", "help"),
         cli.value(Id.Color, "h", "help"),
     ]
-    show_with(line, opts)
+    show_with(line, opts, false)
 }
 
-func show_with(line: view[]u8, opts: view[]cli.Opt[Id]) {
+// spans shows where each item and error is as well, as argument:lo..hi. The
+// text alone cannot place an empty span or tell equal letters apart.
+func spans(line: view[]u8) {
+    opts := [
+        cli.value(Id.File, "f", "file"),
+        cli.value(Id.Jobs, "j", "jobs"),
+        cli.flag(Id.Dry, "n", "dry-run"),
+        cli.flag(Id.Help, "h", "help"),
+    ]
+    show_with(line, opts, true)
+}
+
+func place(at: cli.Span) {
+    print_str(" at ")
+    print_u64(u64(at.arg))
+    print_str(":")
+    print_u64(u64(at.lo))
+    print_str("..")
+    print_u64(u64(at.hi))
+}
+
+func show_with(line: view[]u8, opts: view[]cli.Opt[Id], places: bool) {
     quoted(line)
     println()
     owned := split(line)
@@ -104,12 +125,19 @@ func show_with(line: view[]u8, opts: view[]cli.Opt[Id]) {
                     Some(it) => {
                         print_str("  ")
                         item(args, it)
+                        if places {
+                            match it {
+                                Opt(id, value) => place(value)
+                                Positional(arg) => place(arg)
+                            }
+                        }
                     }
                     None => break
                 }
                 Err(e) => {
                     print_str("  ")
                     error(args, e)
+                    if places { place(e.name) }
                 }
             }
             println()
@@ -221,6 +249,11 @@ func main() -> i32 {
     repeats("forge -h app --help lib -hfd")
     repeats("forge --help=app")
     repeats("forge --dry-run -B app")
+
+    print_str("-- spans\n")
+    spans("forge -nnfa -nf  -n --file= --file  --help")
+    spans("forge - -f - -- - --  -n")
+    spans("forge -nxx- --bogus= --= ---=x --help= -nj")
 
     print_str("-- settings\n")
     apply("forge")

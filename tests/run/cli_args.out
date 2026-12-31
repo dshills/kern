@@ -124,6 +124,35 @@
   dry=''
   force=''
   'app'
+-- spans
+'forge -nnfa -nf  -n --file= --file  --help'
+  dry='' at 1:2..2
+  dry='' at 1:3..3
+  file='a' at 1:4..5
+  dry='' at 2:2..2
+  file='' at 3:0..0
+  dry='' at 4:2..2
+  file='' at 5:7..7
+  file='' at 7:0..0
+  help='' at 8:6..6
+'forge - -f - -- - --  -n'
+  '-' at 1:0..1
+  file='-' at 3:0..1
+  '-' at 5:0..1
+  '--' at 6:0..2
+  '' at 7:0..0
+  '-n' at 8:0..2
+'forge -nxx- --bogus= --= ---=x --help= -nj'
+  dry='' at 1:2..2
+  unknown option 'x' in '-nxx-' at 1:2..3
+  unknown option 'x' in '-nxx-' at 1:3..4
+  unknown option '-' in '-nxx-' at 1:4..5
+  unknown option 'bogus' in '--bogus=' at 2:2..7
+  unknown option '' in '--=' at 3:2..2
+  unknown option '-' in '---=x' at 4:2..3
+  unexpected value for 'help' in '--help=' at 5:2..6
+  dry='' at 6:2..2
+  missing value for 'j' in '-nj' at 6:2..3
 -- settings
 'forge'
   file='' jobs=4 dry=false targets=0
