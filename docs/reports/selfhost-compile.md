@@ -1,10 +1,50 @@
 # Self-hosted compile speed after RC1
 
-The 20,304-line compile stress program now builds in **377 ms** on the
-Linux Ryzen 7 9800X3D with a warm C runtime cache. All 12 measured
-builds finished in 368.6–385.3 ms. The M4 Pro median was **480 ms**.
-The 512-iteration runtime control recovered the performance lost in the
-previous inlining change on both hosts.
+With an empty user cache, a locally rebuilt Kern compiler now builds
+the 20,304-line compile stress program in **377 ms** on the Linux
+Ryzen 7 9800X3D. This uses a verified runtime installed during the
+compiler rebuild. Compiling the runtime from source in the same timed
+build took **731 ms** in the reference series.
+
+## First release build after a local compiler rebuild
+
+On 31 December 2026 we compared `c1a3fe6` with `0807f29`.
+The [rebuild script](../../scripts/selfhost-rebuild.sh) saves the runtime
+object from the example it compiles and executes before publishing the
+compiler. Ordinary release builds can use it after checking the Clang
+job, preprocessed source and object checksum. A mismatch falls back to
+source compilation. The compiler kit omits this machine-specific file
+when packaged for distribution.
+
+| Median time | Pairs | Linux, Clang 18.1.3 | M4 Pro, Clang 23.1.8 |
+| --- | ---: | ---: | ---: |
+| Empty cache, stress | 12 | [730.89 → 377.39 ms](dev/linux-installed-cold.csv) | [625.97 → 493.37 ms](dev/m4pro-installed-cold.csv) |
+| Empty cache, repeat | 12 | [731.66 → 377.33 ms](dev/linux-installed-repeat.csv) | [652.37 → 519.19 ms](dev/m4pro-installed-repeat.csv) |
+| Empty cache, sum example | 6 | [562.98 → 44.53 ms](dev/linux-installed-matrix.csv) | [462.49 → 170.07 ms](dev/m4pro-installed-matrix.csv) |
+| Run 512 iterations | 24 | [33.86 → 33.86 ms](dev/linux-installed-runtime.csv) | [35.98 → 35.90 ms](dev/m4pro-installed-runtime.csv) |
+
+Across both 12-pair series, Linux release builds took 373.2–391.7 ms
+with the installed runtime. The Mac remained above 400 ms. On each
+host the reference and new compilers produced byte-identical executables
+in the stress and runtime controls.
+
+Each stress pair used fresh processes, output paths and absolute
+`XDG_CACHE_HOME` paths. We discarded one warmup pair, alternated launch
+order and verified every program's output outside the timer. The reference
+stored one new runtime object per build. The new compiler left each
+runtime directory empty. Neither stored application objects. The sum
+example used the [six-order comparison](#automatic-runtime-reuse).
+
+To repeat the stress measurement, set `BEFORE` to a saved compiler from
+`c1a3fe6`, generate the input as [below](#reproduce) and run the following
+from the checkout root. Rebuild time is outside the measurement.
+
+```sh
+KERN_FRONT="$BEFORE" scripts/selfhost-rebuild.sh --trim-paths
+KERN_ROOT="$PWD" python3 bench/dev/runtime_reuse.py \
+  "$work/generated/kern/stress.kern" --reference "$BEFORE" \
+  --selfhost "$PWD/dist/bootstrap/kern-self" --installed
+```
 
 ## Unrolling short fixed-array loops
 
@@ -600,9 +640,9 @@ Instruction combining remains a bigger cost there.
 
 ## Next experiments
 
-1. **Reduce the first build cost.** Measure shipping precompiled runtime
-   objects in native kits. Check toolchain compatibility and fall back to
-   compiling from source whenever the runtime inputs differ.
+1. **Reduce first-build time for downloaded kits.** Measure whether an
+   install step can build the runtime locally without rebuilding the
+   compiler or weakening the toolchain and source checks.
 2. **Profile repeated helper definitions.** Measure how much Clang work
    goes to generated drop and collection helpers in each unit before
    deciding whether to specialize their emission.

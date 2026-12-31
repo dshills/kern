@@ -24,11 +24,44 @@ def build(driver, source, level, output, cache, expected):
     return elapsed
 
 
+def runtime_entries(cache):
+    support = cache / "kern-runtime-v1"
+    if not support.is_dir() or (cache / "kern-llvm-v1").exists():
+        raise ValueError(f"unexpected cache contents in {cache}")
+    return len(list(support.glob("*.obj")))
+
+
+def installed(writer, drivers, directory, source, expected):
+    """Compare the source fallback and a locally installed release runtime."""
+    writer.writerow(["pair", "reference_ns", "selfhost_ns"])
+    samples = []
+    for i in range(13):
+        values = [0, 0]
+        for j in ((0, 1) if i % 2 == 0 else (1, 0)):
+            cache = directory / f"cache-{i}-{j}"
+            out = directory / f"app-{i}-{j}"
+            values[j] = build(drivers[j], source, "release", out, cache, expected)
+            # The reference must build and store the runtime. The local
+            # installation should leave the new runtime directory empty.
+            if runtime_entries(cache) != 1 - j:
+                raise ValueError(f"expected source then installed runtime, check {drivers[j]}")
+        if i:
+            writer.writerow([i, *values])
+            samples.append(values)
+    print("release median ms (source, installed)",
+          *[round(statistics.median(v) / 1e6, 3) for v in zip(*samples)], file=sys.stderr)
+
+
 def measure(writer, drivers, directory, name, source, expected, level):
     # Prime the warm case separately. A fresh output path and no --cache
     # force a new application compilation and link on every invocation.
     warm = directory / "warm"
     build(drivers[1], source, level, directory / "prime", warm, expected)
+    count = runtime_entries(warm)
+    if level == "release" and count == 0:
+        print(name, "release uses installed runtime in both cache states", file=sys.stderr)
+    elif count != 1:
+        raise ValueError(f"unexpected cache contents in {warm}")
     samples = []
     for i, order in enumerate(itertools.permutations(range(3))):
         values = [0, 0, 0]
@@ -36,10 +69,8 @@ def measure(writer, drivers, directory, name, source, expected, level):
         for j in order:
             out = directory / f"app-{i}-{j}"
             values[j] = build(drivers[j], source, level, out, caches[j], expected)
-            if j:
-                entries = list((caches[j] / "kern-runtime-v1").glob("*.obj"))
-                if len(entries) != 1 or (caches[j] / "kern-llvm-v1").exists():
-                    raise ValueError(f"unexpected cache contents in {caches[j]}")
+            if j and runtime_entries(caches[j]) != count:
+                raise ValueError(f"unexpected cache contents in {caches[j]}")
         writer.writerow([name, level, i + 1, *values])
         samples.append(values)
     print(name, level, "median ms (reference, cold, warm)",
@@ -51,9 +82,15 @@ def main():
     parser.add_argument("stress", type=Path)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--selfhost", type=Path, required=True)
+    parser.add_argument("--installed", action="store_true",
+                        help="compare 12 empty-cache release builds with a pre-installation compiler")
     args = parser.parse_args()
     drivers = [args.reference.resolve(), args.selfhost.resolve(), args.selfhost.resolve()]
     writer = csv.writer(sys.stdout, lineterminator="\n")
+    if args.installed:
+        with tempfile.TemporaryDirectory() as tmp:
+            installed(writer, drivers, Path(tmp), args.stress, b"checksum=12749891652333117353")
+        return
     writer.writerow(["program", "opt", "round", "reference_ns", "cold_ns", "warm_ns"])
     for name, source, expected in [
         ("sum", Path("examples/selfhost_ir/main.kern"), b"sum = 50"),
