@@ -511,3 +511,25 @@ trapped in both debug and release on an external gzip stream. Applying
 only the existing final-match slack fix, retaining the large return by
 value, passed check_zip.py in both modes. No historical application
 source or second lowering was added to main.
+
+## 2026-12-31 · Borrow the incremental checker in place
+
+Two Linux function traces put DevSession.try_fast_check at 790.13 ms
+of work, including 588.06 ms of instruction selection. This one function
+was on the slowest unit. Moving the full checker out of its option meant
+every fallback and success path moved it back. Matching the option in
+place removes 17 restores and leaves the same edits in the cached value.
+A separate helper with explicit edit parameters also worked but needed
+a much larger diff. The smaller change took 58.44 ms in the new traces,
+including 9.90 ms of instruction selection. Slowest unit times fell
+from 2406/2495 to 1898/1913 ms. Tracing is excluded from wall timings.
+
+Six alternating clean release pairs after a warmup, with the candidate
+JIT test support present on both sides. All binaries checked the compiler
+source and had stable digests per variant. Linux median fell from
+2748.36 to 2138.48 ms and M4 Pro from 2312.33 to 1920.20 ms. Both won
+all six pairs. The Mac had other builds running. Linux repeated the
+independent compiler rebuild benchmark with the rebuilt compiler itself,
+2137.60 ms Kern vs 1310.18 ms Go, or 1.63×. Focused Mac cache tests and
+Linux dev, property and observation tests passed. Program.dump_function
+is now the largest individual LLVM cost in the Linux trace.

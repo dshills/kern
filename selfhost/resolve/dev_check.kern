@@ -601,32 +601,30 @@ impl DevSession {
     // and actual file bytes without reconstructing Graph, NameTables or import
     // edges. Falls back to the full cycle on any structural or I/O change.
     func try_fast_check(edit self, cfg: view[Driver], cwd: view[]u8, started: time.Instant) -> Result[Option[i32], io.IoErr] {
-        match replace(self.check_cache, None) {
+        // Borrow the cache in place. Moving the entire checker back into
+        // its option on every early exit makes LLVM expand each copy.
+        match self.check_cache {
             None => return Ok(None)
             Some(cache) => {
                 if !cache.fast_ready || cache.file_headers_ready.len() != self.last.len() || self.last.len() == 0usize {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 first := str.String.new()
                 if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
                 root := root_dir(cwd, first.as_view())
                 if !cache.root.equals(root.as_view()) {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 if cache.has_manifest {
                     match read_regular_file_into(cache.manifest_path.as_view(), cache.scratch) {
-                        Err(e) => { self.check_cache = Some(cache); return Ok(None) }
+                        Err(e) => { return Ok(None) }
                         Ok(u) => {
                             if !self.config.equals(cache.scratch.as_view()) {
-                                self.check_cache = Some(cache)
                                 return Ok(None)
                             }
                         }
                     }
                 } else if regular(cache.manifest_path.as_view()) {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 dirs_ok := true
@@ -637,7 +635,6 @@ impl DevSession {
                     }
                 }
                 if !dirs_ok {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 changed_src := Vec[ChangedSource].new()
@@ -669,7 +666,6 @@ impl DevSession {
                     scan_ok = scan_file_range_into(self.last, cache.core_raw.as_view(), 0usize, n_files, cache.scratch, changed_src)
                 }
                 if !scan_ok {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 if changed_src.len() == 0usize {
@@ -679,7 +675,6 @@ impl DevSession {
                     initializers := Vec[str.String].new()
                     errors := new_diagnostics()
                     modules := cache.modules
-                    self.check_cache = Some(cache)
                     code := write_dev_reply(cfg, self.seq, "check", started, modules, rechecked, names, initializers,
                         self.last.len(), "", 0i32, errors)?
                     return Ok(Some(code))
@@ -696,7 +691,6 @@ impl DevSession {
                     with flag := is_changed.at(file) { flag = true }
                     ast := syntax.ParseFile(take(changed_src.at(ci).data), false)
                     if !ast.valid() {
-                        self.check_cache = Some(cache)
                         return Ok(None)
                     }
                     ok_change := false
@@ -713,17 +707,15 @@ impl DevSession {
                         }
                     }
                     if !ok_change {
-                        self.check_cache = Some(cache)
                         return Ok(None)
                     }
                     unit := Unit { partial: true, dirty: Vec[usize].new(),
                         dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false,
                         path: path_copy, ast: ast, mid: mid, standard: false }
                     match self.last.get(file) {
-                        None => { self.check_cache = Some(cache); return Ok(None) }
+                        None => { return Ok(None) }
                         Some(old) => {
                             if !unit.changes(old, names, initializers, instances) {
-                                self.check_cache = Some(cache)
                                 return Ok(None)
                             }
                         }
@@ -742,16 +734,14 @@ impl DevSession {
                 same_instances := false
                 if instances {
                     if initializers.len() != 0usize {
-                        self.check_cache = Some(cache)
                         return Ok(None)
                     }
                     for ci in 0usize..changed_units.len() {
                         file := changed_files.as_view()[ci]
                         match self.last.get(file) {
-                            None => { self.check_cache = Some(cache); return Ok(None) }
+                            None => { return Ok(None) }
                             Some(old) => {
                                 if !numeric_edits(old.ast, changed_units.get(ci).ast) {
-                                    self.check_cache = Some(cache)
                                     return Ok(None)
                                 }
                             }
@@ -761,7 +751,6 @@ impl DevSession {
                 }
                 errors := new_diagnostics()
                 if !cache.check_partial_units(self.last, changed_files, changed_units, same_instances, errors) {
-                    self.check_cache = Some(cache)
                     return Ok(None)
                 }
                 rechecked := Vec[str.String].new()
@@ -801,7 +790,6 @@ impl DevSession {
                     }
                 }
                 modules := cache.modules
-                self.check_cache = Some(cache)
                 code := write_dev_reply(cfg, self.seq, "check", started, modules, rechecked, names, initializers,
                     reused, "", 0i32, errors)?
                 return Ok(Some(code))
