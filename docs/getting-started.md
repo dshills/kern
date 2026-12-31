@@ -259,7 +259,9 @@ awk -v name="$archive.tar.gz" '$2 == name' SHA256SUMS | shasum -a 256 -c - &&
 ## Contribute to the compiler
 
 To work on the compiler itself, run `go test ./... -timeout 40m` from
-the checkout. Freestanding tests can skip without QEMU. See the
+the checkout. Set `KERN_REQUIRE_QEMU=1` to require bare-metal boots and
+`KERN_REQUIRE_TSAN=1` to require ThreadSanitizer for annotated concurrency
+fixtures. Without those flags, missing tools can cause skips. See the
 [Linux](../.github/workflows/ci.yml) and [macOS](../.github/workflows/macos.yml)
 workflows for full toolchain requirements.
 

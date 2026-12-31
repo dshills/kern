@@ -70,6 +70,16 @@ func parseHeader(t *testing.T, f *source.File) header {
 	return h
 }
 
+func TestTSanHeader(t *testing.T) {
+	for _, val := range []string{"clean", "race", "claen", ""} {
+		h, err := readHeader(&source.File{Name: "fixture.kern", Bytes: []byte("//! tsan: " + val + "\n")})
+		valid := val == "clean" || val == "race"
+		if (err == nil) != valid || (valid && h.tsan != val) {
+			t.Errorf("tsan %q parsed as %q with error %v", val, h.tsan, err)
+		}
+	}
+}
+
 // readHeader is parseHeader for a caller that is not the fixture's test.
 func readHeader(f *source.File) (header, error) {
 	h := header{phase: -1}
@@ -132,6 +142,9 @@ func readHeader(f *source.File) (header, error) {
 		case "env":
 			h.env = val
 		case "tsan":
+			if val != "clean" && val != "race" {
+				return h, fmt.Errorf("%s: tsan must be clean or race, got %q", f.Name, val)
+			}
 			h.tsan = val
 		case "target":
 			h.target = val
@@ -799,14 +812,11 @@ func haltCode(t *testing.T, transcript []byte) int {
 // appears exactly when the fixture declares a deliberate race (PLAN.md 3.3).
 func tsanRun(t *testing.T, files []*source.File, h header) {
 	t.Helper()
-	if !native.Available() {
-		t.Skip("clang not available")
-	}
 	if !tsanSupported(t) {
-		if os.Getenv("KERN_REQUIRE_QEMU") != "" {
-			t.Fatal("KERN_REQUIRE_QEMU is set but ThreadSanitizer is not supported by this toolchain")
+		if os.Getenv("KERN_REQUIRE_TSAN") != "" {
+			t.Fatal("KERN_REQUIRE_TSAN is set but clang with ThreadSanitizer is unavailable")
 		}
-		t.Skip("ThreadSanitizer is not supported by this toolchain")
+		t.Skip("clang with ThreadSanitizer is unavailable")
 	}
 	exe := filepath.Join(t.TempDir(), "prog")
 	ds, err := native.Build(files, exe, native.Options{TSan: true, TestHooks: h.testHooks})

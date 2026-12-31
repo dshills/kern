@@ -58,6 +58,7 @@ docker run --rm \
   -e GOFLAGS=-buildvcs=false -e GOTOOLCHAIN=local \
   -e KERN_SANITIZE="${KERN_SANITIZE:-}" -e LINUX_CHECK_RUNS="$groups" \
   -e KERN_REQUIRE_QEMU=1 \
+  -e KERN_REQUIRE_TSAN=1 \
   -w /src "$image" bash -c '
 set -uo pipefail
 mkdir -p "$HOME"
