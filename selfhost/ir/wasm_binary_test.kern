@@ -1,0 +1,92 @@
+module ir
+import "std/str"
+
+// Match compiler/backend/wasm/inspect_test.go. Function zero is the trap
+// import, and function one exports the second type as twice(i32) -> i32.
+func wasm_sample() -> Vec[u8] {
+    data := Vec[u8].new()
+    data.extend("\x00asm\x01\x00\x00\x00")
+    data.extend("\x01\x0d\x02\x60\x04\x7f\x7e\x7e\x7e\x00\x60\x01\x7f\x01\x7f")
+    data.extend("\x02\x11\x01\x03env\x09kern_trap\x00\x00")
+    data.extend("\x03\x02\x01\x01")
+    data.extend("\x05\x03\x01\x04\x02")
+    data.extend("\x07\x12\x02\x06memory\x02\x00\x05twice\x00\x01")
+    data.extend("\x0a\x06\x01\x04\x00\x20\x00\x0b")
+    return data
+}
+
+func wasm_twice() -> WasmExport {
+    ex := WasmExport { Name: str.String.from("twice"), Params: Vec[u8].new(), Results: Vec[u8].new() }
+    ex.Params.push(127u8)
+    ex.Results.push(127u8)
+    return ex
+}
+
+func wasm_change(src: view[]u8, old: view[]u8, replacement: view[]u8) -> Vec[u8] {
+    result := Vec[u8].new()
+    match str.find(src, old) {
+        Some(i) => {
+            result.extend(src[:i])
+            result.extend(replacement)
+            result.extend(src[i + len(old):])
+        }
+        None => { trap() }
+    }
+    return result
+}
+
+func test_wasm_binary() {
+    exports := Vec[WasmExport].new()
+    data := wasm_sample()
+    expect(!WasmFinalize(data, exports, 65552u64))
+    exports.push(wasm_twice())
+    expect(!WasmFinalize(data, exports, 131073u64))
+    expect(WasmFinalize(data, exports, 65552u64))
+    expect(str.ends_with(data.as_view(), "\x00\x0a\x08kern.abi\x01"))
+    expect(!WasmFinalize(data, exports, 65552u64))
+    for i in 0usize..data.len() {
+        expect(!wasm_inspect(data.as_view()[:i], exports, 65552u64, 0usize))
+    }
+    data.extend("\x00\x03\x02ok")
+    expect(wasm_inspect(data.as_view(), exports, 65552u64, 0usize))
+    // A malformed custom section claims the next twelve bytes as payload.
+    partial := copy(data)
+    partial.extend("\x00\x0d\x00")
+    expect(!WasmFinalize(partial, exports, 65552u64))
+    exports.push(wasm_twice())
+    expect(!wasm_inspect(data.as_view(), exports, 65552u64, 0usize))
+}
+
+func test_wasm_binary_sections() {
+    exports := Vec[WasmExport].new()
+    exports.push(wasm_twice())
+    original := wasm_sample()
+    data := wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x05\x04\x01\x05\x02\x02")
+    expect(WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x05\x04\x01\x05\x02\x01")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x05\x03\x01\x00\x02")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x05\x03\x01\x06\x02")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x05\x03\x01\x04\x02\x05\x03\x01\x04\x02")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x05\x03\x01\x04\x02", "\x08\x01\x00\x05\x03\x01\x04\x02")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "kern_trap", "kern_heap")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x7e\x7e\x7e", "\x7e\x7e\x7f")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x7f\x01\x7f", "\x7f\x01\x7e")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "twice\x00\x01", "twice\x00\x00")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "memory\x02\x00", "memory\x02\x01")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x03\x02\x01\x01", "\x03\x01\x80")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    data = wasm_change(original.as_view(), "\x20\x00\x0b", "\x20\x00\x01")
+    expect(!WasmFinalize(data, exports, 65552u64))
+    original.extend("\x00\x80\x80\x80\x80\x10")
+    expect(!WasmFinalize(original, exports, 65552u64))
+}

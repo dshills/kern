@@ -1,0 +1,155 @@
+module resolve
+import "ir"
+import "syntax"
+import "std/str"
+
+func wasm64(target: view[]u8) -> bool { return str.equal(target, "wasm64-unknown-unknown") }
+
+func canonical_target(target: view[]u8) -> str.String {
+    if str.equal(target, "wasm64") { return str.String.from("wasm64-unknown-unknown") }
+    return str.String.from(target)
+}
+
+func image_inputs(image: view[ImageOptions]) -> bool {
+    return image.unchecked || image.heap != 0u64 || image.board.len() != 0usize ||
+        image.startup.len() != 0usize || image.linker.len() != 0usize
+}
+
+func configure_wasm(cfg: edit[Driver], defaults: view[Defaults], entries: view[Vec[str.String]]) -> bool {
+    if (cfg.image.selected && !cfg.image.wasm) || image_inputs(cfg.image) || image_inputs(defaults.image) ||
+        cfg.run || cfg.test || cfg.emit == EMIT_TESTS || cfg.emit == GATE || cfg.emit == EMIT_IR ||
+        cfg.companions.len() != 0usize || cfg.backtrace || cfg.hooks || cfg.arguments.len() != 0usize ||
+        (cfg.build && cfg.cache.len() != 0usize) { return false }
+    if cfg.codegen() {
+        for path in entries.as_view() {
+            if str.ends_with(path.as_view(), "_test.kern") { return false }
+        }
+    }
+    if cfg.stack == 0u64 { cfg.stack = defaults.stack }
+    if cfg.stack == 0u64 { cfg.stack = 1048576u64 }
+    cfg.stack = (cfg.stack + 15u64) / 16u64 * 16u64
+    return true
+}
+
+func wasm_reserved(name: view[]u8) -> bool {
+    return ir.ReservedSymbol(name) || str.starts_with(name, "__") || str.equal(name, "memory") ||
+        str.equal(name, "_start") || str.equal(name, "_initialize") || str.equal(name, "fmod") ||
+        str.equal(name, "fmodf") || str.equal(name, "memcpy") || str.equal(name, "memmove") ||
+        str.equal(name, "memset") || str.equal(name, "memcmp") || str.equal(name, "bcmp") ||
+        str.equal(name, "memchr") || str.equal(name, "bzero")
+}
+
+func wasm_signature(f: view[Unit], n: usize, ex: view[ir.WasmExport], errors: edit[Diagnostics]) {
+    for i in 0usize..ex.Params.len() {
+        if ex.Params.as_view()[i] == 0u8 {
+            p := f.ast.child(f.ast.child(n, 2usize), i)
+            f.error(f.ast.child(p, 0usize), "WASM_ABI", "Wasm export parameters require i32, u32, i64, u64, isize, usize, f32, f64 or RawPtr[T]", errors)
+            return
+        }
+    }
+    if ex.Results.len() != 0usize && ex.Results.as_view()[0usize] == 0u8 {
+        f.error(f.ast.child(f.ast.child(n, 3usize), 0usize), "WASM_ABI", "Wasm export result requires i32, u32, i64, u64, isize, usize, f32, f64 or RawPtr[T]", errors)
+    }
+}
+
+// Inspect the unoptimized graph. A dead helper may use the hosted runtime,
+// but an indirect callee or destructor reachable from any export may not.
+func check_wasm_library(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view[Lowering], program: view[ir.Program], libraries: view[]bool, entry: usize, errors: edit[Diagnostics]) -> Vec[bool] {
+    roots := Vec[usize].new()
+    for i in 0usize..program.Funcs.len() {
+        if program.Funcs.get(i).Root { roots.push(i) }
+    }
+    if entry != 0usize && c.symbols.as_view()[entry].kind == syntax.N_FUNC {
+        at := idx.decls.as_view()[entry - 1usize].at
+        if !str.ends_with(g.files.get(at.file).path.as_view(), "_test.kern") {
+            g.files.get(at.file).error(at.node, "WASM_ENTRY", "a Wasm library needs an extern \"C\" definition and no main function", errors)
+            return Vec[bool].new()
+        }
+    }
+    if roots.len() == 0usize {
+        errors.add(g.files.get(1usize).path.as_view(), 0usize, 0usize, "WASM_ENTRY", "a Wasm library needs an extern \"C\" definition and no main function")
+        return Vec[bool].new()
+    }
+    signatures := c.reach_signatures(ctx, program.Layouts.len())
+    graph := program.reach_graph(signatures.as_view(), libraries)
+    live := graph.members(roots.as_view())
+    // Diagnose duplicate names at the later declaration in source order,
+    // independent of which file was used to discover the project.
+    foreign := Vec[Template].new()
+    for i in 0usize..program.Funcs.len() {
+        if !live.as_view()[i] || program.Funcs.get(i).CName.len() == 0usize { continue }
+        def := ctx.templates.as_view()[ctx.work.as_view()[i].scope]
+        j := foreign.len()
+        foreign.push(def)
+        while j > 0usize {
+            prev := foreign.as_view()[j - 1usize]
+            if prev.file == def.file {
+                if g.files.get(prev.file).ast.start(prev.node) <= g.files.get(def.file).ast.start(def.node) { break }
+            } else if !bytes_before(g.files.get(def.file).path.as_view(), g.files.get(prev.file).path.as_view()) { break }
+            swap_at(foreign.as_edit(), j, j - 1usize)
+            j = j - 1usize
+        }
+    }
+    seen := NameTable.new()
+    for i in 0usize..foreign.len() {
+        def := foreign.as_view()[i]
+        name := str.String.from(g.files.get(def.file).ast.spelling(def.node))
+        span := binding_span(g.files.get(def.file), def.node)
+        bad := wasm_reserved(name.as_view())
+        for ch in name.as_view() { if ch >= 128u8 { bad = true } }
+        prior := lookup(seen, name.as_view())
+        if bad {
+            errors.add(g.files.get(def.file).path.as_view(), span.Start, span.End, "WASM_SYMBOL", "Wasm requires an unreserved ASCII C identifier")
+        } else if prior != 0usize {
+            prev := foreign.as_view()[prior - 1usize]
+            msg := str.String.from("Wasm symbol already declared at ")
+            position(g.files.get(prev.file).path.as_view(), g.files.get(prev.file).ast.name_start(prev.node), g.files.get(prev.file).ast.name_end(prev.node), msg)
+            errors.add(g.files.get(def.file).path.as_view(), span.Start, span.End, "WASM_SYMBOL", msg.as_view())
+        } else {
+            seen.insert(name.as_view(), i + 1usize)
+        }
+    }
+    if errors.len() != 0usize { return live }
+    for id in roots.as_view() {
+        def := ctx.templates.as_view()[ctx.work.as_view()[id].scope]
+        ex := program.Funcs.get(id).wasm_export(program.Layouts)
+        wasm_signature(g.files.get(def.file), def.node, ex, errors)
+    }
+    if errors.len() != 0usize { return live }
+    declarations := Vec[ir.Span].new()
+    for d in idx.decls.as_view() { declarations.push(owner_span(g.files.get(d.at.file), d.at.node)) }
+    uses := program.wasm_uses(libraries, declarations.as_view(), live.as_view(), signatures.as_view())
+    for site in uses.as_view() {
+        first := 0usize
+        for i in 1usize..site.Entries.len() {
+            if bytes_before(site.Entries.get(i).as_view(), site.Entries.get(first).as_view()) { first = i }
+        }
+        msg := str.String.from("operation requires ")
+        msg.push_str(site.Entries.get(first).as_view())
+        if site.Entries.get(first).equals("thread_local") {
+            for binding in idx.bindings.as_view() {
+                use := binding.use_site
+                if use.file != site.File + 1usize || binding.id == 0usize { continue }
+                d := idx.decls.as_view()[binding.id - 1usize]
+                if d.kind != syntax.N_GLOBAL { continue }
+                span := ir_span(g.files.get(use.file), use.node)
+                if span.Start != site.At.Start || span.End != site.At.End { continue }
+                with source := g.files.get(d.at.file) {
+                    msg.push(32u8)
+                    msg.push_str(source.ast.module_name())
+                    msg.push(46u8)
+                    msg.push_str(source.ast.spelling(d.at.node))
+                }
+                break
+            }
+        }
+        if site.Entries.len() > 1usize {
+            msg.push_str(" and ")
+            msg.push_u64(u64(site.Entries.len() - 1usize))
+            msg.push_str(" more")
+        }
+        msg.push_str(", unavailable on wasm64-unknown-unknown")
+        errors.add(g.files.get(site.File + 1usize).path.as_view(), site.At.Start, site.At.End, "WASM_UNAVAILABLE", msg.as_view())
+    }
+    return live
+}

@@ -107,7 +107,7 @@ impl DevCycle {
                 }
                 Err(e) => {}
             }
-            if !valid || (cfg.files.len() == 0usize && entries.len() == 0usize) {
+            if !valid || defaults.image.wasm || (cfg.files.len() == 0usize && entries.len() == 0usize) {
                 self.errors.add("kern.mod", 0usize, 0usize, "PROJECT_INVALID", "invalid manifest or missing entry")
                 return
             }

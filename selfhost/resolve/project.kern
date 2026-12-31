@@ -152,7 +152,7 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                     }
                 } else if allow_target && field.key.equals("target") {
                     match field.value {
-                        Text(triple) => { defaults.target = str.String.from(triple.as_view()) }
+                        Text(triple) => { defaults.target = canonical_target(triple.as_view()) }
                         _ => return false
                     }
                 } else if hosted && field.key.equals("output") {
@@ -166,7 +166,8 @@ func manifest(v: view[json.Value], root: view[]u8, entries: edit[Vec[str.String]
                 } else if hosted && field.key.equals("env") {
                     match field.value {
                         Text(env) => {
-                            if defaults.allow_image && env.equals("freestanding") { defaults.image.enabled = true } else if !env.equals("hosted") { return false }
+                            defaults.image.selected = true
+                            if env.equals("wasm") { defaults.image.wasm = true } else if defaults.allow_image && env.equals("freestanding") { defaults.image.enabled = true } else if !env.equals("hosted") { return false }
                         }
                         _ => return false
                     }

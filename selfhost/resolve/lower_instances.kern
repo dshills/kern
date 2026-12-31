@@ -299,7 +299,12 @@ impl Typing {
         if !dtor && f.ast.child(n, 6usize) != 0usize {
             fn.CName = str.String.from(f.ast.spelling(n))
             fn.Imported = body == 0usize
-            if ir.ReservedSymbol(fn.CName.as_view()) {
+            // Wasm links only live declarations. Keep each symbol distinct
+            // through IR validation, then check and restore exported names.
+            if ctx.wasm {
+                fn.CName = str.String.from("wasm_decl_")
+                fn.CName.push_u64(u64(program.Funcs.len()))
+            } else if ir.ReservedSymbol(fn.CName.as_view()) {
                 f.error(n, "IR_UNSUPPORTED", "external symbol is reserved by the runtime", errors)
                 return
             }

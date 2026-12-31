@@ -1,0 +1,124 @@
+// Rule 6.11 checks the export closure before optimization. Traps are
+// implemented by the Wasm module itself and need no runtime entry.
+module ir
+import "std/str"
+
+impl Program {
+    func wasm_uses(view self, libraries: view[]bool, declarations: view[]Span, live: view[]bool, signatures: view[]usize) -> Vec[RuntimeUse] {
+        return self.runtime_uses(libraries, declarations, live, signatures, true)
+    }
+
+    // Match reach_graph's source signatures. A creation outside the live
+    // set still contributes a possible callee to a live indirect call.
+    func wasm_callbacks(view self, callers: edit[Vec[Vec[RuntimeCaller]]], standard: view[]bool, live: view[]bool, signatures: view[]usize) {
+        candidates := Vec[Vec[usize]].new()
+        for i in 0usize..len(signatures) { candidates.push(Vec[usize].new()) }
+        for fn in self.Funcs.as_view() {
+            for s in fn.code.as_view() {
+                if s.op != FunctionRef && s.op != MakeClosure { continue }
+                if !live[s.x] || !standard[s.x] { continue }
+                key := signatures[s.ty - Aggregate]
+                candidates.at(key).push(s.x)
+            }
+        }
+        for id in 0usize..self.Funcs.len() {
+            if !live[id] { continue }
+            with fn := self.Funcs.get(id) {
+                for i in 0usize..fn.code.len() {
+                    s := fn.code.as_view()[i]
+                    callback := 0usize
+                    if indirect_call(s.op) || (s.op == BoxBuild && s.z != BoxTry) {
+                        callback = s.x
+                    } else if s.op == PtrInit {
+                        callback = s.y
+                    } else if s.op == Spawn {
+                        callback = fn.Args.as_view()[s.y]
+                    }
+                    if callback == 0usize { continue }
+                    key := signatures[fn.step_type(callback) - Aggregate]
+                    for target in candidates.get(key).as_view() {
+                        callers.at(target).push(RuntimeCaller { id: id, step: s })
+                    }
+                }
+            }
+        }
+    }
+}
+
+func wasm_atomic(op: usize) -> str.String {
+    if op == AtomicNew { return str.String.from("Atomic.new") }
+    if op == AtomicLoad { return str.String.from("Atomic.load") }
+    if op == AtomicStore { return str.String.from("Atomic.store") }
+    if op == AtomicSwap { return str.String.from("Atomic.swap") }
+    if op == AtomicAdd { return str.String.from("Atomic.fetch_add") }
+    if op == AtomicSub { return str.String.from("Atomic.fetch_sub") }
+    if op == AtomicAnd { return str.String.from("Atomic.fetch_and") }
+    if op == AtomicOr { return str.String.from("Atomic.fetch_or") }
+    if op == AtomicXor { return str.String.from("Atomic.fetch_xor") }
+    if op == AtomicCas { return str.String.from("Atomic.compare_exchange") }
+    return str.String.from("Atomic.compare_exchange_weak")
+}
+
+impl Function {
+    // A vector keeps its buffer when it shrinks. Only the removed elements
+    // need destruction. A boxed value also needs its own cleanup on failure.
+    func wasm_cleanup_targets(view self, layouts: view[Vec[Layout]], count: usize, s: Step, targets: edit[Vec[usize]]) {
+        if s.op == VecClear || s.op == VecRemovePrefix || s.op == VecResize || s.op == BoxNew {
+            targets.clear()
+            ty := self.step_type(s.x)
+            if s.op != BoxNew { ty = layouts.get(ty - Aggregate).Fields.as_view()[0usize] }
+            if Owns(layouts, ty) { targets.push(count + (ty - Aggregate)) }
+            return
+        }
+        self.cleanup_targets(layouts, count, s, targets)
+    }
+
+    // Host calls and handle operations use the same runtime symbols as
+    // freestanding images. These are the additional Wasm restrictions.
+    func wasm_symbols(view self, tables: view[]Table, s: Step, symbols: edit[Vec[str.String]]) {
+        op := s.op
+        if op == Print {
+            ty := self.step_type(s.x)
+            if ty == Bool { symbols.push(str.String.from("print_bool")); return }
+            if ty == U64 { symbols.push(str.String.from("print_u64")); return }
+            symbols.push(str.String.from("print_i64"))
+        } else if op == Newline {
+            symbols.push(str.String.from("println"))
+        } else if op == PrintBytes && s.y == 1usize {
+            symbols.push(str.String.from("eprint_str"))
+        } else if op == PrintBytes || op == Text {
+            symbols.push(str.String.from("print_str"))
+        } else if op == TableAddr && tables[s.x].ThreadLocal {
+            symbols.push(str.String.from("thread_local"))
+        } else if op == InlineAsm {
+            symbols.push(str.String.from("asm"))
+        } else if op == Fence {
+            symbols.push(str.String.from("fence"))
+        } else if op >= AtomicNew && op <= AtomicWeak {
+            symbols.push(wasm_atomic(op))
+        } else if op >= SimdAdd && op <= SimdReduce {
+            name := str.String.from("simd_")
+            if op == SimdReduce { name.push_str("reduce_add") } else { simd_name(name, op) }
+            symbols.push(name)
+        } else if op == SysNew {
+            symbols.push(str.String.from("kern_sysalloc_new"))
+        } else if op == SysAlloc {
+            symbols.push(str.String.from("kern_sysalloc_alloc"))
+        } else if op == SysZeroed {
+            symbols.push(str.String.from("kern_sysalloc_alloc_zeroed"))
+        } else if op == SysRealloc {
+            symbols.push(str.String.from("kern_sysalloc_realloc"))
+        } else if op == SysFree {
+            symbols.push(str.String.from("kern_sysalloc_free"))
+        } else if op == Unbox {
+            symbols.push(str.String.from("kern_sysalloc_new"))
+            symbols.push(str.String.from("kern_sysalloc_free"))
+        } else if op == BoxNew || op == BoxBuild || op == VecPush || op == VecExtend || op == VecReserve || op == VecResize {
+            symbols.push(str.String.from("kern_sysalloc_new"))
+            symbols.push(str.String.from("kern_sysalloc_alloc"))
+            if op != BoxNew && op != BoxBuild { symbols.push(str.String.from("kern_sysalloc_realloc")) }
+            if op == VecResize { symbols.push(str.String.from("kern_sysalloc_alloc_zeroed")) }
+            if op == BoxBuild && s.z != BoxTry { symbols.push(str.String.from("kern_sysalloc_free")) }
+        }
+    }
+}

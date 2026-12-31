@@ -121,14 +121,29 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
     if cfg.build && cfg.output.len() == 0usize {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "build needs -o FILE or a manifest output", 2i32)
     }
-    if cfg.build && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {
+    if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
+    wasm := wasm64(cfg.target.as_view())
+    if cfg.build && !wasm && (cfg.output.equals(cfg.llvm.as_view()) || cfg.output.equals(m.as_view()) || cfg.llvm.equals(m.as_view())) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "output paths must be distinct from each other and kern.mod", 2i32)
     }
-    if cfg.target.len() == 0usize { cfg.target = replace(defaults.target, str.String.new()) }
-    if !configure_image(cfg, defaults.image) {
+    if !cfg.image.selected {
+        cfg.image.wasm = defaults.image.wasm
+        cfg.image.selected = defaults.image.selected
+        cfg.image.enabled = defaults.image.enabled
+    }
+    if wasm {
+        if !configure_wasm(cfg, defaults, entries) {
+            return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm libraries require a Wasm host and compatible library build options", 2i32)
+        }
+        if cfg.build && manifest_found && wasm_output_conflict(cfg, m.as_view()) {
+            return wasm_output_error(cfg, "output aliases input", m.as_view())
+        }
+    } else if cfg.image.wasm || str.starts_with(cfg.target.as_view(), "wasm") {
+        return problem(cfg, "", "CLI_INVALID_FLAGS", "Wasm requires --target=wasm64", 2i32)
+    } else if !configure_image(cfg, defaults.image) {
         return problem(cfg, "", "CLI_INVALID_FLAGS", "invalid freestanding target, board inputs or build options", 2i32)
     }
-    if !cfg.image.enabled && (cfg.codegen() || cfg.emit == EMIT_IR) {
+    if !wasm && !cfg.image.enabled && (cfg.codegen() || cfg.emit == EMIT_IR) {
         if cfg.emit == EMIT_ASM && cfg.target.len() == 0usize { cfg.target = host_target()? }
         if cfg.target.len() != 0usize && !hosted_triple(cfg.target.as_view()) {
             return problem(cfg, "", "CLI_INVALID_FLAGS", "emission requires a supported 64-bit Linux or macOS target", 2i32)
@@ -140,12 +155,8 @@ func project(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> Resu
             return problem(cfg, "", "CLI_INVALID_FLAGS", "run and test require the host target", 2i32)
         }
     }
-    if (cfg.check || cfg.emit == GATE) && (str.starts_with(cfg.target.as_view(), "wasm32") || str.starts_with(cfg.target.as_view(), "wasm64")) {
-        if cfg.emit == GATE { return problem(cfg, "", "CLI_INVALID_FLAGS", "gate supports only hosted targets", 2i32) }
-        return problem(cfg, "", "CLI_INVALID_FLAGS", "check supports only hosted targets", 2i32)
-    }
     if cfg.emit == GATE { return run_gate(cfg, cwd, root.as_view(), entries) }
-    if cfg.check || cfg.build || cfg.run || cfg.test { cfg.rules = replace(defaults.rules, NameTable.new()) }
+    if cfg.check || cfg.build || cfg.run || cfg.test || (wasm && cfg.emit == EMIT_ASM) { cfg.rules = replace(defaults.rules, NameTable.new()) }
     if cfg.stack == 0u64 { cfg.stack = defaults.stack }
     if cfg.opt == 0usize { cfg.opt = defaults.opt }
     if cfg.guided && cfg.opt == 0usize { cfg.opt = DEBUG_BUILD }
@@ -174,7 +185,8 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g := new_graph()
     for name in cfg.reach_roots.as_view() { g.reach_roots.push(str.String.from(name.as_view())) }
     if emit == EMIT_IR && cfg.machine { emit = EMIT_IR_JSON }
-    if cfg.codegen() { g.codegen_target = str.String.from(cfg.target.as_view()) }
+    wasm := wasm64(cfg.target.as_view())
+    if cfg.codegen() || wasm { g.codegen_target = str.String.from(cfg.target.as_view()) }
     // Ownership queries describe the original declarations before inlining.
     g.release = release && emit != EXPLAIN_OWNERSHIP
     g.supervised = cfg.test
@@ -182,7 +194,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     g.guided = cfg.guided
     g.legacy_effects = cfg.wire.equals("0.2") || cfg.wire.equals("0.3")
     g.legacy_checks = g.legacy_effects || cfg.wire.equals("0.4")
-    g.enforce_budgets = cfg.check || cfg.build
+    g.enforce_budgets = cfg.check || cfg.build || (wasm && emit == EMIT_ASM)
     g.freestanding = cfg.image.enabled
     g.stack_check = g.freestanding && !cfg.image.unchecked
     if !g.freestanding { g.stack_bytes = cfg.stack }
@@ -204,7 +216,10 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if cfg.build {
         for source in g.files.as_view() {
-            if output_conflict(cfg, source.path.as_view()) {
+            if wasm && wasm_output_conflict(cfg, source.path.as_view()) {
+                return wasm_output_error(cfg, "output aliases input", source.path.as_view())
+            }
+            if !wasm && output_conflict(cfg, source.path.as_view()) {
                 return problem(cfg, "", "CLI_INVALID_FLAGS", "output would replace a source file", 2i32)
             }
         }
@@ -249,7 +264,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
                 }
                 cfg.interp_tests = true
             }
-            if emit == INTERPRET || cfg.interp_tests {
+            if emit == INTERPRET || cfg.interp_tests || wasm {
                 gate := new_gate_baseline()
                 c := new_typing(g, idx, errors)
                 check_into(g, idx, c, false, emit, report, tests, cfg.filter, errors, false, units, gate, executable)
@@ -272,8 +287,10 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if cfg.machine && (errors.len() != 0usize || cfg.check) { return respond(cfg, errors, g.sources) }
     if errors.len() != 0usize {
+        if wasm { prepare_diagnostics(cfg, errors) }
         msg := str.String.new()
         errors.text(msg)
+        if wasm { io.write_stdout(msg.as_view())?; return Ok(2i32) }
         io.write_stderr(msg.as_view())?
         return Ok(1i32)
     }
@@ -286,6 +303,10 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     }
     if emit == INTERPRET { return run_interpreted(cfg, executable, ir.NoCoverage()) }
     if inspection(emit) { return report_analysis(cfg, report.as_view()) }
+    if wasm && (cfg.build || emit == EMIT_ASM) {
+        exports := executable.wasm_exports()
+        return wasm_link(cfg, report.as_view(), exports, release)
+    }
     if emit == EMIT_ASM { return assembly(cfg, report.as_view(), release) }
     if emit == EMIT_IR || emit == EMIT_IR_JSON { return report_emission(cfg, report.as_view()) }
     if cfg.debugger { return debug_session(cfg, report.as_view(), g, release) }

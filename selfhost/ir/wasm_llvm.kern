@@ -1,0 +1,100 @@
+module ir
+import "std/str"
+
+impl HostedCode {
+    // wasm-ld puts the stack first, above a 16-byte null guard. Wrapping
+    // subtraction catches both frames below the guard and SP underflow.
+    // Static allocas precede this check, all frame accesses follow it.
+    func wasm_stack(view self, o: edit[str.String], file: usize, at: Span, glue: bool) {
+        o.push_str("  %wasm.sp = call ptr @llvm.stacksave.p0()\n  %wasm.addr = ptrtoint ptr %wasm.sp to i64\n")
+        o.push_str("  %wasm.offset = sub i64 %wasm.addr, 16\n  %wasm.exhausted = icmp ugt i64 %wasm.offset, ")
+        o.push_u64(self.StackBytes)
+        o.push_str("\n  br i1 %wasm.exhausted, label %wasm.trap, label %")
+        if glue {
+            o.push_str("entry\nwasm.trap:\n  call void @kern_trap(i32 10, i64 0, i64 0, ptr null)\n  unreachable\nentry:\n")
+        } else {
+            o.push_str("frame\nwasm.trap:\n")
+            trap_call(o, file, at, 10usize)
+            o.push_str("frame:\n")
+        }
+    }
+
+    // Keep %entry as the incoming block for loop phis in generated glue.
+    func glue_header(view self, o: edit[str.String]) {
+        if self.Wasm { o.push_str(" #0 {\nwasm.check:\n") } else { o.push_str(" {\nentry:\n") }
+    }
+
+    func glue_check(view self, o: edit[str.String]) {
+        if self.Wasm { self.wasm_stack(o, 0usize, zero[Span](), true) }
+    }
+}
+
+impl Program {
+    // Unreachable native code can have TLS, heap-backed types and
+    // destructors whose bodies were omitted from the Wasm module.
+    func wasm_helpers(view self, o: edit[str.String], unaligned: bool, options: HostedCode) {
+        tables := Vec[bool].new()
+        tables.resize(self.Tables.len(), false)
+        helpers := Vec[bool].new()
+        helpers.resize(self.Layouts.len(), false)
+        drops := Vec[bool].new()
+        drops.resize(self.Layouts.len(), false)
+        targets := Vec[usize].new()
+        n := self.Funcs.len()
+        for fn in self.Funcs.as_view() {
+            if fn.Omitted { continue }
+            for j in 0usize..fn.code.len() {
+                step := fn.code.as_view()[j]
+                if step.op == TableAddr { with bit := tables.at(step.x) { bit = true } }
+                if step.ty >= Aggregate && self.Layouts.get(step.ty - Aggregate).Kind == Tagged {
+                    with bit := helpers.at(step.ty - Aggregate) { bit = true }
+                }
+                // A borrowed vector can shrink without freeing its buffer.
+                if step.op == VecClear || step.op == VecRemovePrefix {
+                    with bit := helpers.at(fn.step_type(step.x) - Aggregate) { bit = true }
+                }
+                fn.wasm_cleanup_targets(self.Layouts, n, step, targets)
+                for id in targets.as_view() {
+                    if id >= n { with bit := drops.at(id - n) { bit = true } }
+                }
+                // cleanup_targets records a release guard by hook id.
+                if step.op == Drop {
+                    with bit := drops.at(fn.Slots.as_view()[step.x].ty - Aggregate) { bit = true }
+                }
+            }
+        }
+        for i in 0usize..tables.len() {
+            if !tables.as_view()[i] { continue }
+            table := self.Tables.as_view()[i]
+            ref(o, "@table.", i)
+            o.push_str(" = private constant ")
+            type_name(o, table.Ty, true)
+            o.push(32u8)
+            self.initializer(o, table.Root, true)
+            o.push(10u8)
+        }
+        // Inline fields have smaller indices than their owners.
+        i := self.Layouts.len()
+        while i > 0usize {
+            i = i - 1usize
+            kind := self.Layouts.get(i).Kind
+            if helpers.as_view()[i] {
+                if kind == Tagged {
+                    self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options)
+                } else if kind == Vector {
+                    elem := self.Layouts.get(i).Fields.as_view()[0usize]
+                    clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned, options)
+                }
+            }
+            if !drops.as_view()[i] { continue }
+            self.Layouts.get(i).drop_glue(o, i + Aggregate, self.Layouts, unaligned, options)
+            // Match cleanup_graph. A guard borrows its receiver, and a
+            // zero-length array never invokes its element destructor.
+            if kind == ReleaseGuard || kind == Guard || (kind == Fixed && self.Layouts.get(i).Count == 0usize) { continue }
+            for j in 0usize..self.Layouts.get(i).Fields.len() {
+                field := self.Layouts.get(i).Fields.as_view()[j]
+                if Owns(self.Layouts, field) { with bit := drops.at(field - Aggregate) { bit = true } }
+            }
+        }
+    }
+}

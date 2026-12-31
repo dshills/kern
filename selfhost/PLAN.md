@@ -1459,7 +1459,22 @@ independently recorded digest.
 The tested hosts are macOS arm64 and Linux x86-64. Building requires the
 host Clang toolchain and system headers. The scripts use Bash, `shasum`,
 tar and gzip. Reproducibility here means two builds on the same host
-with the same sources and toolchain. Use the Go CLI for Wasm.
+with the same sources and toolchain.
+
+## Wasm64 libraries
+
+The self-hosted driver accepts `--target=wasm64` and
+`wasm64-unknown-unknown` for library checks, assembly and builds. It selects
+the entry module's C definitions before inlining. The reachability graph
+includes indirect calls and destructors. Only live code can introduce an
+unavailable operation or a conflicting external symbol. The compiler
+checks the linked module's imports, exports, signatures and memory before
+adding the version 1 ABI marker. The kit ships the C arithmetic helpers.
+
+To exercise a rebuilt compiler, run `tests/wasm64/build.sh "$PWD/dist/bootstrap/kern-self" /tmp/kern-wasm64`
+and then `tests/wasm64/verify.sh /tmp/kern-wasm64` from the repository root.
+The second step needs Memory64 support in Node, Chrome and Python Wasmtime.
+The 32-bit layout and version 2 ABI still require the Go CLI.
 
 ## Running without Clang
 

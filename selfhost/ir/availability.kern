@@ -1,4 +1,4 @@
-// Rule 6.8 is checked on the original module before inlining or pruning.
+// Rules 6.8 and 6.11 are checked before inlining or pruning.
 // Only library-to-library edges propagate requirements. A program caller
 // of another user function should see the error inside that function.
 module ir
@@ -102,18 +102,34 @@ func runtime_spelling(op: usize, symbol: view[]u8) -> str.String {
 struct RuntimeCaller { id: usize; step: Step }
 struct RuntimeNeed { id: usize; index: usize }
 
+func require_symbol(needs: edit[Vec[Vec[str.String]]], queue: edit[Vec[RuntimeNeed]], id: usize, symbol: view[]u8) {
+    if add_symbol(needs.at(id), symbol) {
+        queue.push(RuntimeNeed { id: id, index: needs.get(id).len() - 1usize })
+    }
+}
+
 impl Program {
     func hosted_uses(view self, libraries: view[]bool, declarations: view[]Span) -> Vec[RuntimeUse] {
+        live := Vec[bool].new()
+        signatures := Vec[usize].new()
+        return self.runtime_uses(libraries, declarations, live.as_view(), signatures.as_view(), false)
+    }
+
+    func runtime_uses(view self, libraries: view[]bool, declarations: view[]Span, live: view[]bool, signatures: view[]usize, wasm: bool) -> Vec[RuntimeUse] {
         uses := Vec[RuntimeUse].new()
         callers := Vec[Vec[RuntimeCaller]].new()
         needs := Vec[Vec[str.String]].new()
         queue := Vec[RuntimeNeed].new()
         standard := Vec[bool].new()
         for i in 0usize..self.Funcs.len() {
-            standard.push(libraries[self.Funcs.get(i).File])
+            standard.push(libraries[self.Funcs.get(i).File] || (wasm && self.Funcs.get(i).Imported))
             callers.push(Vec[RuntimeCaller].new())
             needs.push(Vec[str.String].new())
+            if wasm && live[i] && self.Funcs.get(i).Imported {
+                require_symbol(needs, queue, i, self.Funcs.get(i).symbol_name())
+            }
         }
+        if wasm { self.wasm_callbacks(callers, standard.as_view(), live, signatures) }
         // Reuse the effect checker's layout edges so a handle inside an
         // Option, record or collection needs its drop entry too.
         n := self.Funcs.len()
@@ -126,10 +142,13 @@ impl Program {
             kind := self.Layouts.get(i).Kind
             if sync_handle(kind) || worker_handle(kind) {
                 symbol := drop_entry(kind)
-                if !image_provides(symbol.as_view()) {
-                    needs.at(n + i).push(str.String.from(symbol.as_view()))
-                    queue.push(RuntimeNeed { id: n + i, index: 0usize })
+                if wasm || !image_provides(symbol.as_view()) {
+                    require_symbol(needs, queue, n + i, symbol.as_view())
                 }
+            }
+            if wasm && (kind == Heap || kind == Vector) {
+                require_symbol(needs, queue, n + i, "kern_sysalloc_new")
+                require_symbol(needs, queue, n + i, "kern_sysalloc_free")
             }
         }
         for target in 0usize..cleanup.callers.len() {
@@ -138,14 +157,18 @@ impl Program {
                 callers.at(target).push(RuntimeCaller { id: parent, step: zero[Step]() })
             }
         }
+        symbols := Vec[str.String].new()
         for id in 0usize..self.Funcs.len() {
+            if wasm && !live[id] { continue }
             with fn := self.Funcs.get(id) {
                 for i in 0usize..fn.code.len() {
                     s := fn.code.as_view()[i]
                     if s.op == Call || s.op == CallAddr || s.op == FunctionRef || s.op == MakeClosure || s.op == ArrayClone {
                         if standard.as_view()[s.x] { callers.at(s.x).push(RuntimeCaller { id: id, step: s }) }
                     }
-                    fn.cleanup_targets(self.Layouts, n, s, targets)
+                    if wasm {
+                        fn.wasm_cleanup_targets(self.Layouts, n, s, targets)
+                    } else { fn.cleanup_targets(self.Layouts, n, s, targets) }
                     // An implicit drop runs at scope exit. Attribute it to
                     // the owner so separate bindings keep distinct sites.
                     if s.op == Drop && s.internal && targets.len() != 0usize {
@@ -157,16 +180,21 @@ impl Program {
                     for target in targets.as_view() {
                         if standard.as_view()[target] { callers.at(target).push(RuntimeCaller { id: id, step: s }) }
                     }
-                    if !runtime_op(s.op) || (s.op == GuardPtr && fn.locked_data(i) != 0usize) { continue }
-                    symbol := fn.runtime_symbol(s, self.Layouts)
-                    if image_provides(symbol.as_view()) { continue }
-                    if libraries[fn.File] {
-                        if add_symbol(needs.at(id), symbol.as_view()) {
-                            queue.push(RuntimeNeed { id: id, index: needs.get(id).len() - 1usize })
+                    if s.op == GuardPtr && fn.locked_data(i) != 0usize { continue }
+                    symbols.clear()
+                    if runtime_op(s.op) {
+                        symbols.push(fn.runtime_symbol(s, self.Layouts))
+                    } else if wasm { fn.wasm_symbols(self.Tables.as_view(), s, symbols) }
+                    for symbol in symbols.as_view() {
+                        if !wasm && image_provides(symbol.as_view()) { continue }
+                        if libraries[fn.File] {
+                            require_symbol(needs, queue, id, symbol.as_view())
+                        } else if wasm {
+                            report_use(uses, fn, s, "an operation", symbol.as_view())
+                        } else {
+                            name := runtime_spelling(s.op, symbol.as_view())
+                            report_use(uses, fn, s, name.as_view(), symbol.as_view())
                         }
-                    } else {
-                        name := runtime_spelling(s.op, symbol.as_view())
-                        report_use(uses, fn, s, name.as_view(), symbol.as_view())
                     }
                 }
             }
@@ -185,9 +213,7 @@ impl Program {
             }
             for caller in callers.get(need.id).as_view() {
                 if standard.as_view()[caller.id] {
-                    if add_symbol(needs.at(caller.id), symbol.as_view()) {
-                        queue.push(RuntimeNeed { id: caller.id, index: needs.get(caller.id).len() - 1usize })
-                    }
+                    require_symbol(needs, queue, caller.id, symbol.as_view())
                 } else {
                     report_use(uses, self.Funcs.get(caller.id), caller.step, name.as_view(), symbol.as_view())
                 }

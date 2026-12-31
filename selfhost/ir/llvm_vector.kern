@@ -79,16 +79,20 @@ func vector_helpers(o: edit[str.String], unaligned: bool) {
     o.push_str("}\n")
 }
 
-func clear_vector(o: edit[str.String], ty: usize, elem: usize, owned: bool, unaligned: bool) {
+func clear_vector(o: edit[str.String], ty: usize, elem: usize, owned: bool, unaligned: bool, options: HostedCode) {
     ref(o, "define internal void @vec.clear", ty)
-    o.push_str("(ptr %v) {\nentry:\n")
+    o.push_str("(ptr %v)")
+    options.glue_header(o)
+    options.glue_check(o)
     ref(o, "  %size = getelementptr %t", ty)
     o.push_str(", ptr %v, i32 0, i32 1\n")
     header_op(o, "  %n = load i64, ptr %size", unaligned)
     ref(o, "  call void @vec.remove", ty)
     o.push_str("(ptr %v, i64 %n)\n  ret void\n}\n")
     ref(o, "define internal void @vec.remove", ty)
-    o.push_str("(ptr %v, i64 %n) {\nentry:\n")
+    o.push_str("(ptr %v, i64 %n)")
+    options.glue_header(o)
+    options.glue_check(o)
     o.push_str("  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %done, label %begin\nbegin:\n")
     ref(o, "  %size = getelementptr %t", ty)
     o.push_str(", ptr %v, i32 0, i32 1\n")

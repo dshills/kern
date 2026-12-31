@@ -128,10 +128,12 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     cfg.flag_error = str.String.from("--target requires a value")
                     return false
                 }
-                cfg.target = str.String.from(arg[9usize:])
+                cfg.target = canonical_target(arg[9usize:])
+            } else if !cfg.dev && (cfg.query() || cfg.codegen()) && str.equal(arg, "--env=wasm") {
+                cfg.image.selected = true; cfg.image.enabled = false; cfg.image.wasm = true
             } else if !cfg.dev && (cfg.check || cfg.build || cfg.run) && str.equal(arg, "--env=freestanding") {
                 cfg.image.selected = true
-                cfg.image.enabled = true
+                cfg.image.enabled = true; cfg.image.wasm = false
             } else if cfg.build && !cfg.dev && str.starts_with(arg, "--board=") {
                 if len(arg) == 8usize { return false }
                 cfg.image.board = absolute(cwd, arg[8usize:])
@@ -186,7 +188,7 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
                     None => return false
                 }
             } else if (cfg.test || cfg.query() || cfg.codegen()) && str.equal(arg, "--env=hosted") {
-                cfg.image.selected = true; cfg.image.enabled = false
+                cfg.image.selected = true; cfg.image.enabled = false; cfg.image.wasm = false
             } else if cfg.test && str.equal(arg, "--fuzz") {
                 cfg.guided = true
             } else if cfg.test && str.equal(arg, "--capture") {

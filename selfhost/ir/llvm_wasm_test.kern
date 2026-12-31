@@ -1,0 +1,106 @@
+module ir
+import "std/str"
+
+func llvm_position(text: view[]u8, needle: view[]u8) -> usize {
+    match str.find(text, needle) {
+        Some(i) => return i
+        None => return len(text)
+    }
+}
+
+func test_llvm_wasm_stack() {
+    p := New()
+    p.Files.push(Source("demo.kern", "func frame() {}"))
+    array := NewLayout(Fixed, "bytes", 131072usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    // A dead heap type must not pull in allocator declarations or drop glue.
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+    fn := NewFunction(str.String.from("demo.frame"), 0usize, Void, 1usize)
+    fn.Root = true
+    fn.CName.push_str("frame")
+    at := Span { Start: 0usize, End: 15usize }
+    fn.Declaration = at
+    fn.slot(1usize, U64)
+    dst := fn.slot(2usize, Aggregate)
+    entry := fn.label()
+    fn.start(entry, at)
+    bytes := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, dst, bytes, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    p.Entry = p.Funcs.len()
+    expect(p.validate_module(false))
+
+    options := zero[HostedCode]()
+    options.Wasm = true
+    options.StackBytes = 65536u64
+    buffer := str.String.new()
+    p.llvm(buffer, options, "", "wasm64-unknown-unknown")
+    with text := buffer.as_view() {
+        n := len(text)
+        expect(llvm_position(text, "define void @\"frame\"(i64 %p0) #0") < n)
+        expect(llvm_position(text, "@kern_start") == n)
+        expect(llvm_position(text, "@kern_sysalloc") == n)
+        expect(llvm_position(text, "@drop.") == n)
+        expect(llvm_position(text, "freeze") == n)
+        expect(llvm_position(text, "call void @llvm.memset.p0.i64") < n)
+        alloc := llvm_position(text, "%s1 = alloca")
+        store := llvm_position(text, "store i64 %p0")
+        expect(alloc < store && store < n)
+        expect(llvm_position(text[alloc:store], "icmp ugt i64 %wasm.offset, 65536") < store - alloc)
+        expect(llvm_position(text[alloc:store], "call void @kern_trap(i32 10, i64 0, i64 15, ptr @file.0)") < store - alloc)
+    }
+}
+
+func test_llvm_zero_multiple_uses() {
+    layouts := Vec[Layout].new()
+    array := NewLayout(Fixed, "bytes", 4usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(layouts)
+    layouts.push(array)
+    fn := NewFunction(str.String.from("demo.copy"), 0usize, Aggregate, 0usize)
+    at := zero[Span]()
+    dst := fn.slot(1usize, Aggregate)
+    entry := fn.label()
+    fn.start(entry, at)
+    bytes := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, dst, bytes, 0usize, at)
+    fn.effect(Return, bytes, 0usize, 0usize, at)
+    expect(!fn.memset_only(layouts).as_view()[bytes])
+}
+
+// [0]Box still gets a drop instruction, but no Box can be destroyed.
+func test_llvm_wasm_empty_array() {
+    p := New()
+    box := NewLayout(Heap, "Box", 1usize, true)
+    box.Fields.push(U64)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+    empty := NewLayout(Fixed, "empty", 0usize, true)
+    empty.Fields.push(Aggregate)
+    empty.ABI = empty.measure(p.Layouts)
+    p.Layouts.push(empty)
+    ty := Aggregate + 1usize
+    fn := NewFunction(str.String.from("demo.empty"), 0usize, Void, 0usize)
+    at := zero[Span]()
+    dst := fn.slot(1usize, ty)
+    entry := fn.label()
+    fn.start(entry, at)
+    value := fn.emit(Op(Construct, ty, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, dst, value, 0usize, at)
+    fn.effect(Drop, dst, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    options := zero[HostedCode]()
+    options.Wasm = true
+    options.StackBytes = 65536u64
+    buffer := str.String.new()
+    p.wasm_helpers(buffer, false, options)
+    expect(llvm_position(buffer.as_view(), "@drop.") < buffer.len())
+    expect(llvm_position(buffer.as_view(), "@box.free") == buffer.len())
+}

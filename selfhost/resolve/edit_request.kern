@@ -115,7 +115,7 @@ func decode_request(v: view[json.Value], req: edit[MachineRequest], cfg: edit[Dr
                         Text(s) => {
                             if field.key.equals("schema_version") { req.version = str.String.from(s.as_view()) }
                             if field.key.equals("command") { req.command = str.String.from(s.as_view()) }
-                            if field.key.equals("target") { req.target = str.String.from(s.as_view()) }
+                            if field.key.equals("target") { req.target = canonical_target(s.as_view()) }
                         }
                         Null => {}
                         _ => return false

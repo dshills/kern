@@ -77,9 +77,11 @@ impl Layout {
 
     // The destructor observes the intact object. Recursively destroy
     // children in reverse order, including the last array element first.
-    func drop_glue(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], unaligned: bool) {
+    func drop_glue(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], unaligned: bool, options: HostedCode) {
         ref(o, "define internal void @drop.", ty)
-        o.push_str("(ptr %p) {\nentry:\n")
+        o.push_str("(ptr %p)")
+        options.glue_header(o)
+        options.glue_check(o)
         if self.Kind == ReleaseGuard {
             o.push_str("  %receiver = load ptr, ptr %p\n")
             ref(o, "  call void @f.", self.Destructor - 1usize)
@@ -154,7 +156,7 @@ impl Layout {
 }
 
 impl Program {
-    func emit_layouts(view self, o: edit[str.String], unaligned: bool) {
+    func emit_layouts(view self, o: edit[str.String], unaligned: bool, options: HostedCode) {
         o.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
         o.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
         o.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
@@ -165,15 +167,16 @@ impl Program {
             if self.Layouts.get(i).Kind == Vector { vectors = true }
             if self.Layouts.get(i).Kind == Heap || self.Layouts.get(i).Kind == System { heap = true }
         }
+        if options.Wasm { self.wasm_helpers(o, unaligned, options); return }
         if heap || vectors { allocator(o) }
         if vectors { vector_helpers(o, unaligned) }
         for i in 0usize..self.Layouts.len() {
-            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts) }
+            if self.Layouts.get(i).Kind == Tagged { self.Layouts.get(i).variant_helpers(o, i + Aggregate, self.Layouts, options) }
             if self.Layouts.get(i).Kind == Vector {
                 elem := self.Layouts.get(i).Fields.as_view()[0usize]
-                clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned)
+                clear_vector(o, i + Aggregate, elem, Owns(self.Layouts, elem), unaligned, options)
             }
-            if self.Layouts.get(i).Owned { self.Layouts.get(i).drop_glue(o, i + Aggregate, self.Layouts, unaligned) }
+            if self.Layouts.get(i).Owned { self.Layouts.get(i).drop_glue(o, i + Aggregate, self.Layouts, unaligned, options) }
         }
     }
 }

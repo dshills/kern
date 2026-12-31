@@ -1,0 +1,254 @@
+// The probe and the real library use the same tool flags and ABI checks.
+module resolve
+import "ir"
+import "std/io"
+import "std/process"
+import "std/str"
+
+func wasm_clang(cfg: view[Driver]) -> process.Command {
+    cmd := process.Command.new("clang")
+    target := str.String.from("--target=")
+    target.push_str(cfg.target.as_view())
+    cmd.arg(target.as_view())
+    cmd.arg("-Werror=override-module")
+    cmd.arg("-mcpu=mvp")
+    cmd.arg("-mbulk-memory")
+    cmd.arg("-mmutable-globals")
+    cmd.arg("-msign-ext")
+    cmd.arg("-mnontrapping-fptoint")
+    cmd.arg("-mreference-types")
+    // LLVM 18 otherwise lowers checked multiplication to a two-result
+    // __multi3. The C helper takes its result slot as the first argument.
+    cmd.arg("-mno-multivalue")
+    return cmd
+}
+
+func wasm_input(cmd: edit[process.Command], language: view[]u8, path: view[]u8) {
+    cmd.arg("-x")
+    cmd.arg(language)
+    cmd.arg("-")
+    cmd.arg("-o")
+    cmd.arg(path)
+}
+
+func wasm_level(cmd: edit[process.Command], release: bool) {
+    if release { cmd.arg("-O2") } else { cmd.arg("-O0") }
+}
+
+func wasm_contains(data: view[]u8, needle: view[]u8) -> bool {
+    match str.find(data, needle) {
+        Some(i) => return true
+        None => return false
+    }
+}
+
+func wasm_failure(cfg: view[Driver], stage: view[]u8, detail: view[]u8) -> Result[i32, io.IoErr] {
+    msg := str.String.from(stage)
+    msg.push_str(" for ")
+    msg.push_str(cfg.target.as_view())
+    msg.push_str(": ")
+    bounds := str.trim(detail)
+    if bounds.lo < bounds.hi && str.utf8_valid(detail) {
+        msg.push_str(detail[bounds.lo:bounds.hi])
+    } else {
+        msg.push_str("tool failed")
+    }
+    // Once the probe succeeds, missing symbols or signature mismatches
+    // indicate a compiler bug. Never widen the import allowlist to link.
+    if str.equal(stage, "wasm-ld link") && (wasm_contains(detail, "undefined symbol") || wasm_contains(detail, "signature mismatch")) {
+        return problem(cfg, "", "INTERNAL", msg.as_view(), 3i32)
+    }
+    return problem(cfg, "", "WASM_TOOLCHAIN", msg.as_view(), 2i32)
+}
+
+func wasm_tool(cfg: view[Driver], cmd: view[process.Command], stage: view[]u8,
+               input: view[]u8, dst: edit[Vec[u8]]) -> Result[i32, io.IoErr] {
+    match cmd.output(input) {
+        Err(e) => return wasm_failure(cfg, stage, "could not run tool, check PATH and executable permissions")
+        Ok(result) => {
+            if !result.status.success() {
+                if result.stderr.len() == 0usize { return wasm_failure(cfg, stage, result.stdout.as_view()) }
+                if str.equal(stage, "wasm-ld link") && result.stdout.len() > 0usize {
+                    result.stderr.push(10u8)
+                    result.stderr.extend(result.stdout.as_view())
+                }
+                return wasm_failure(cfg, stage, result.stderr.as_view())
+            }
+            dst.extend(result.stdout.as_view())
+            return Ok(0i32)
+        }
+    }
+}
+
+// Assemble exactly the text inspected here. An unchecked linear stack
+// frame or a recursive multiplication helper breaks the library ABI.
+func wasm_recursive_mul(data: view[]u8) -> bool {
+    start := 0usize
+    while start < len(data) {
+        end := start
+        while end < len(data) && data[end] != 10u8 { end = end + 1usize }
+        i := start
+        while i < end && str.is_space(data[i]) { i = i + 1usize }
+        op := i
+        while i < end && !str.is_space(data[i]) { i = i + 1usize }
+        if str.equal(data[op:i], "call") {
+            while i < end && str.is_space(data[i]) { i = i + 1usize }
+            arg := i
+            while i < end && !str.is_space(data[i]) { i = i + 1usize }
+            if str.equal(data[arg:i], "__multi3") { return true }
+        }
+        start = end + 1usize
+    }
+    return false
+}
+
+func wasm_support(cfg: view[Driver], obj: view[]u8) -> Result[i32, io.IoErr] {
+    path := io.join(cfg.home.as_view(), "compiler/backend/llvm/wasm/support.c")
+    cmd := wasm_clang(cfg)
+    cmd.arg("-O2")
+    cmd.arg("-ffreestanding")
+    cmd.arg("-fno-builtin")
+    cmd.arg("-nostdlib")
+    cmd.arg("-S")
+    wasm_input(cmd, "c", "-")
+    assembly := Vec[u8].new()
+    match io.read_file(path.as_view()) {
+        Err(e) => return wasm_failure(cfg, "clang compile support", "cannot read compiler/backend/llvm/wasm/support.c")
+        Ok(source) => {
+            code := wasm_tool(cfg, cmd, "clang compile support", source.as_view(), assembly)?
+            if code != 0i32 { return Ok(code) }
+        }
+    }
+    if assembly.len() == 0usize { return wasm_failure(cfg, "clang compile support", "no assembly emitted") }
+    if wasm_contains(assembly.as_view(), "__stack_pointer") {
+        return wasm_failure(cfg, "clang compile support", "arithmetic helpers require an unchecked stack frame")
+    }
+    if wasm_recursive_mul(assembly.as_view()) {
+        return wasm_failure(cfg, "clang compile support", "arithmetic helpers require recursive __multi3")
+    }
+    assemble := wasm_clang(cfg)
+    assemble.arg("-c")
+    wasm_input(assemble, "assembler", obj)
+    ignored := Vec[u8].new()
+    return wasm_tool(cfg, assemble, "clang compile support", assembly.as_view(), ignored)
+}
+
+func wasm_library(cfg: view[Driver], dir: view[]u8, imports: view[]u8, text: view[]u8,
+                  exports: view[Vec[ir.WasmExport]], release: bool, probe: bool) -> Result[i32, io.IoErr] {
+    obj := io.join(dir, "library.o")
+    output := io.join(dir, "library.wasm")
+    support := io.join(dir, "support.o")
+    cc := wasm_clang(cfg)
+    if probe {
+        obj = io.join(dir, "probe.o")
+        output = io.join(dir, "probe.wasm")
+    } else {
+        wasm_level(cc, release)
+    }
+    cc.arg("-c")
+    wasm_input(cc, "ir", obj.as_view())
+    ignored := Vec[u8].new()
+    code := 0i32
+    if probe {
+        code = wasm_tool(cfg, cc, "clang capability probe", text, ignored)?
+    } else {
+        code = wasm_tool(cfg, cc, "clang compile", text, ignored)?
+    }
+    if code != 0i32 { return Ok(code) }
+    if !probe {
+        code = wasm_support(cfg, support.as_view())?
+        if code != 0i32 { return Ok(code) }
+    }
+
+    top := cfg.stack + 16u64
+    stack := str.String.from("stack-size=")
+    stack.push_u64(top)
+    allow := str.String.from("--allow-undefined-file=")
+    allow.push_str(imports)
+    ld := process.Command.new("wasm-ld")
+    ld.arg("-mwasm64")
+    ld.arg("--no-entry")
+    ld.arg("--stack-first")
+    ld.arg("-z")
+    ld.arg(stack.as_view())
+    ld.arg("--export-memory")
+    ld.arg("--fatal-warnings")
+    ld.arg(allow.as_view())
+    ld.arg("--strip-all")
+    ld.arg("-o")
+    ld.arg(output.as_view())
+    for i in 0usize..exports.len() {
+        flag := str.String.from("--export=")
+        flag.push_str(exports.get(i).Name.as_view())
+        ld.arg(flag.as_view())
+    }
+    ld.arg(obj.as_view())
+    if probe {
+        code = wasm_tool(cfg, ld, "wasm-ld capability probe", "", ignored)?
+    } else {
+        ld.arg(support.as_view())
+        code = wasm_tool(cfg, ld, "wasm-ld link", "", ignored)?
+    }
+    if code != 0i32 { return Ok(code) }
+    match io.read_file(output.as_view()) {
+        Err(e) => {
+            if probe { return wasm_failure(cfg, "wasm-ld capability probe", "no readable module") }
+            return problem(cfg, "", "INTERNAL", "wasm-ld did not produce a readable module", 3i32)
+        }
+        Ok(data) => {
+            if !ir.WasmFinalize(data, exports, top) {
+                if probe { return wasm_failure(cfg, "wasm-ld capability probe", "invalid Wasm64 module or ABI") }
+                return problem(cfg, "", "INTERNAL", "linked Wasm64 module failed ABI validation", 3i32)
+            }
+            if probe { return Ok(0i32) }
+            return wasm_publish(cfg, dir, data.as_view(), text)
+        }
+    }
+}
+
+func wasm_build(cfg: view[Driver], dir: view[]u8, text: view[]u8,
+                exports: view[Vec[ir.WasmExport]], release: bool) -> Result[i32, io.IoErr] {
+    imports := io.join(dir, "imports")
+    match io.write_file(imports.as_view(), "kern_trap\n") {
+        Err(e) => return wasm_output_error(cfg, "cannot write import allowlist", imports.as_view())
+        Ok(done) => {}
+    }
+    probe := str.String.from("target triple = \"")
+    probe.push_str(cfg.target.as_view())
+    probe.push_str("\"\ndeclare void @kern_trap(i32, i64, i64, ptr)\ndefine void @probe() {\n")
+    probe.push_str("  call void @kern_trap(i32 1, i64 0, i64 0, ptr null)\n  unreachable\n}\n")
+    names := Vec[ir.WasmExport].new()
+    names.push(ir.WasmExport { Name: str.String.from("probe"), Params: Vec[u8].new(), Results: Vec[u8].new() })
+    code := wasm_library(cfg, dir, imports.as_view(), probe.as_view(), names, false, true)?
+    if code != 0i32 { return Ok(code) }
+    return wasm_library(cfg, dir, imports.as_view(), text, exports, release, false)
+}
+
+func wasm_link(cfg: view[Driver], text: view[]u8, exports: view[Vec[ir.WasmExport]],
+               release: bool) -> Result[i32, io.IoErr] {
+    if cfg.emit == EMIT_ASM {
+        cc := wasm_clang(cfg)
+        wasm_level(cc, release)
+        cc.arg("-S")
+        wasm_input(cc, "ir", "-")
+        assembly := Vec[u8].new()
+        code := wasm_tool(cfg, cc, "clang assembly", text, assembly)?
+        if code != 0i32 { return Ok(code) }
+        if assembly.len() == 0usize || !str.utf8_valid(assembly.as_view()) {
+            return wasm_failure(cfg, "clang assembly", "no valid assembly emitted")
+        }
+        return report_emission(cfg, assembly.as_view())
+    }
+    code := wasm_check_outputs(cfg)?
+    if code != 0i32 { return Ok(code) }
+    match io.make_temp_dir("kern-wasm-") {
+        Err(e) => return wasm_output_error(cfg, "cannot create temporary directory for", cfg.output.as_view())
+        Ok(dir) => {
+            result := wasm_build(cfg, dir.as_view(), text, exports, release)
+            // Publication is the commit point. Preserve its result even
+            // if the host cannot remove a temporary file afterwards.
+            match io.remove_dir_all(dir.as_view()) { Ok(done) => {}; Err(e) => {} }
+            return result
+        }
+    }
+}

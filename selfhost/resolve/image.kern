@@ -5,12 +5,12 @@ import "std/process"
 import "std/str"
 
 struct ImageOptions nocopy {
-    enabled: bool; selected: bool; unchecked: bool
+    enabled: bool; wasm: bool; selected: bool; unchecked: bool
     board: str.String; startup: str.String; linker: str.String; heap: u64
 }
 
 func new_image() -> ImageOptions {
-    return ImageOptions { enabled: false, selected: false, unchecked: false,
+    return ImageOptions { enabled: false, wasm: false, selected: false, unchecked: false,
         board: str.String.new(), startup: str.String.new(), linker: str.String.new(), heap: 0u64 }
 }
 

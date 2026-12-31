@@ -49,6 +49,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         return
     }
     production := emit == CHECK_ONLY && costs == ProgramCosts
+    wasm := wasm64(g.codegen_target.as_view()) && (production || emit == EMIT_LLVM || emit == EMIT_ASM)
     ctx := lowering(g, c)
     if emit == EXPLAIN_OWNERSHIP { ctx.report.select(g.files.get(g.ownership.file), g.ownership, idx, c) }
     ctx.source_effects = inspection(emit) || emit == CHECK_POLICY
@@ -96,7 +97,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     scope := ctx.targets.as_view()[entry]
     inspect := emit == CHECK_ONLY || emit == CHECK_POLICY || inspection(emit)
-    missing := !inspect && emit != EMIT_TESTS && scope == 0usize
+    missing := wasm || (!inspect && emit != EMIT_TESTS && scope == 0usize)
     if !inspect && emit != EMIT_TESTS && !missing {
         main := ctx.templates.as_view()[scope]
         with f := g.files.get(main.file) {
@@ -128,7 +129,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         if errors.len() != 0usize { return }
         // Checking has no executable entry or synthetic test driver.
         // Keep main if present, just as the reference show module does.
-        if inspect && g.release && item.scope == scope {
+        if !wasm && inspect && g.release && item.scope == scope {
             with fn := program.Funcs.at(program.Funcs.len() - 1usize) { fn.Root = true }
         }
     }
@@ -140,8 +141,15 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     program.Layouts = replace(ctx.layouts, Vec[ir.Layout].new())
     // A library has no process entry. Retain its concrete definitions
     // across release inlining and omit the executable startup wrapper.
-    library := missing && (emit == EMIT_ASM || emit == EMIT_IR_JSON)
-    if library {
+    library := wasm || (missing && (emit == EMIT_ASM || emit == EMIT_IR_JSON))
+    if wasm {
+        program.Entry = program.Funcs.len()
+        for id in 0usize..program.Funcs.len() {
+            with fn := program.Funcs.at(id) {
+                fn.Root = !fn.Imported && fn.CName.len() != 0usize && g.files.get(fn.File + 1usize).mid == g.files.get(1usize).mid
+            }
+        }
+    } else if library {
         program.Entry = program.Funcs.len()
         for id in 0usize..program.Funcs.len() {
             with fn := program.Funcs.at(id) {
@@ -182,10 +190,15 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     sites := inspection(emit) && emit != SHOW_EFFECTS
     check_image := g.freestanding && (production || emit == EMIT_LLVM || emit == INTERPRET)
-    if check_image || sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
+    live_wasm := Vec[bool].new()
+    wasm_errors := new_diagnostics()
+    if wasm || check_image || sites || g.release || (costs != NoCosts && ctx.budgets.len() != 0usize) {
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true) // The implicit prelude follows the explicit files.
+        if wasm {
+            live_wasm = check_wasm_library(g, idx, c, ctx, program, libraries.as_view(), entry, wasm_errors)
+        }
         if check_image {
             hosted_errors(g, idx, program, libraries.as_view(), errors)
             if errors.len() != 0usize { return }
@@ -208,6 +221,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         }
         if errors.len() != 0usize { return }
     }
+    if wasm_errors.len() != 0usize { errors.append_all(wasm_errors); return }
     if emit == CHECK_ONLY { return }
     if emit == SHOW_EFFECTS { effect_rows(g, ctx, program, text); return }
     if missing && !library {
@@ -270,7 +284,19 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             }
         }
     }
-    options := ir.HostedCode { Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
+    if wasm {
+        // Keep indices stable for calls, closures and drop glue.
+        for id in 0usize..program.Funcs.len() {
+            with fn := program.Funcs.at(id) {
+                if !live_wasm.as_view()[id] { fn.Omitted = true }
+                if fn.Root {
+                    def := ctx.templates.as_view()[ctx.work.as_view()[id].scope]
+                    fn.CName = str.String.from(g.files.get(def.file).ast.spelling(def.node))
+                }
+            }
+        }
+    }
+    options := ir.HostedCode { Wasm: wasm, Freestanding: g.freestanding, StackCheck: g.stack_check, DebugInfo: g.debugger, Optimized: g.release, StackBytes: g.stack_bytes, ExtendC: !actual.equals("aarch64-unknown-linux-gnu"),
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
     if split {
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view())

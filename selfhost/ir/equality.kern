@@ -74,20 +74,25 @@ impl Layout {
         o.push_str("  ret i1 true\n")
     }
 
-    func equality(view self, o: edit[str.String], ty: usize) {
+    func equality(view self, o: edit[str.String], ty: usize, options: HostedCode) {
         ref(o, "define internal i1 @equal.", ty)
         ref(o, "(%t", ty)
         ref(o, " %a, %t", ty)
-        o.push_str(" %b) {\nentry:\n")
+        o.push_str(" %b)")
+        options.glue_header(o)
+        if self.Kind == Fixed || self.Kind == Tagged {
+            ref(o, "  %a.base = alloca %t", ty)
+            ref(o, "\n  %b.base = alloca %t", ty)
+            o.push(10u8)
+        }
+        options.glue_check(o)
         if self.Kind == Callback || self.Kind == Raw {
             ref(o, "  %left = extractvalue %t", ty)
             ref(o, " %a, 0\n  %right = extractvalue %t", ty)
             o.push_str(" %b, 0\n  %same = icmp eq ptr %left, %right\n  ret i1 %same\n")
         } else if self.Kind == Fixed {
             elem := self.Fields.as_view()[0usize]
-            ref(o, "  %a.base = alloca %t", ty)
-            ref(o, "\n  %b.base = alloca %t", ty)
-            ref(o, "\n  store %t", ty)
+            ref(o, "  store %t", ty)
             ref(o, " %a, ptr %a.base\n  store %t", ty)
             o.push_str(" %b, ptr %b.base\n  br label %test\ntest:\n")
             o.push_str("  %index = phi i64 [ 0, %entry ], [ %inc, %next0 ]\n")
@@ -98,9 +103,7 @@ impl Layout {
             compare_pair(o, elem, 0usize)
             o.push_str("  %inc = add i64 %index, 1\n  br label %test\nyes:\n  ret i1 true\n")
         } else if self.Kind == Tagged {
-            ref(o, "  %a.base = alloca %t", ty)
-            ref(o, "\n  %b.base = alloca %t", ty)
-            ref(o, "\n  store %t", ty)
+            ref(o, "  store %t", ty)
             ref(o, " %a, ptr %a.base\n  store %t", ty)
             ref(o, " %b, ptr %b.base\n  %left.raw = extractvalue %t", ty)
             ref(o, " %a, 0\n  %right.raw = extractvalue %t", ty)
@@ -129,10 +132,11 @@ impl Layout {
 }
 
 impl Program {
-    func emit_equality(view self, o: edit[str.String]) {
+    func emit_equality(view self, o: edit[str.String], options: HostedCode) {
         needed := Vec[bool].new()
         needed.resize(self.Layouts.len(), false)
         for fn in self.Funcs.as_view() {
+            if options.Wasm && fn.Omitted { continue }
             for i in 0usize..fn.code.len() {
                 step := fn.code.as_view()[i]
                 if step.op == Eq || step.op == Ne {
@@ -147,7 +151,7 @@ impl Program {
             j = j - 1usize
             if !needed.as_view()[j] { continue }
             with layout := self.Layouts.get(j) {
-                layout.equality(o, j + Aggregate)
+                layout.equality(o, j + Aggregate, options)
                 if layout.Kind == Raw { continue }
                 for field in layout.Fields.as_view() {
                     if field >= Aggregate { with bit := needed.at(field - Aggregate) { bit = true } }

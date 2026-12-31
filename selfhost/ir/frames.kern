@@ -6,6 +6,7 @@ import "std/str"
 
 struct HostedCode {
     Freestanding: bool; StackCheck: bool
+    Wasm: bool
     StackBytes: u64
     ExtendC: bool
     Arm64: bool
@@ -20,6 +21,7 @@ struct HostedCode {
 impl HostedCode {
     // Slots are one-based here. The runtime uses -1 for library code.
     func marker(view self, o: edit[str.String], slot: usize) {
+        if self.Wasm { o.push_str(" #0"); return }
         if self.Freestanding { return }
         if self.KeepFrames && slot != 0usize {
             o.push_str(" noinline \"disable-tail-calls\"=\"true\"")

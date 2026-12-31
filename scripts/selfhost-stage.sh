@@ -7,7 +7,7 @@ fi
 tree=$1
 cd "$(dirname "$0")/.."
 mkdir "$tree"
-mkdir -p "$tree"/{scripts,examples/selfhost_ir,examples/properties,examples/property_lab,examples/selfhost_parser/syntax,examples/testing/stack,selfhost/ir,selfhost/resolve,runtime/hosted/src,runtime/freestanding/src,std,tests/run,tests/ffi}
+mkdir -p "$tree"/{scripts,compiler/backend/llvm/wasm,examples/selfhost_ir,examples/properties,examples/property_lab,examples/selfhost_parser/syntax,examples/testing/stack,selfhost/ir,selfhost/resolve,runtime/hosted/src,runtime/freestanding/src,std,tests/run,tests/ffi}
 for dir in selfhost selfhost/ir selfhost/resolve examples/selfhost_parser/syntax examples/selfhost_ir examples/properties examples/property_lab examples/testing examples/testing/stack std; do
     cp "$dir"/*.kern "$tree/$dir/"
 done
@@ -21,6 +21,7 @@ cp cmd/kern/guide/starter/{app.kern,app_test.kern,kern.mod} "$tree/cmd/kern/guid
 cp selfhost/{test_runner.c,profile.c,PACKAGE.md} "$tree/selfhost/"
 ln -s ../examples/selfhost_parser/syntax "$tree/selfhost/syntax"
 cp runtime/freestanding/src/*.[chS] runtime/freestanding/src/*.ld "$tree/runtime/freestanding/src/"
+cp compiler/backend/llvm/wasm/support.c "$tree/compiler/backend/llvm/wasm/"
 cp runtime/hosted/src/*.[ch] "$tree/runtime/hosted/src/"
 cp scripts/selfhost-{build,rebuild,recovery,stage,package}.sh "$tree/scripts/"
 cp tests/run/capability_stdlib.{kern,out} "$tree/tests/run/"

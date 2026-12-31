@@ -1,0 +1,192 @@
+// Check the actual linker output before publishing it. The engine validates
+// instruction streams. Here we check section boundaries and the library ABI.
+module ir
+import "std/str"
+
+struct WasmExport nocopy { Name: str.String; Params: Vec[u8]; Results: Vec[u8] }
+struct WasmSignature { params: Span; results: Span }
+
+// Each reader is confined to a single section. Lengths, names and signatures
+// refer to offsets in the original module, avoiding copies of function bodies.
+struct WasmReader { pos: usize; end: usize; failed: bool }
+
+impl WasmReader {
+    func octet(edit self, data: view[]u8) -> u8 {
+        if self.failed || self.pos == self.end { self.failed = true; return 0u8 }
+        b := data[self.pos]
+        self.pos = self.pos + 1usize
+        return b
+    }
+
+    // Section lengths and indices are u32 even on Memory64. Only page
+    // counts use u64, bounded to 2^48 pages of 64 KiB each.
+    func leb(edit self, data: view[]u8, wide: bool) -> u64 {
+        n := 0u64
+        shift := 0u32
+        while !self.failed {
+            b := self.octet(data)
+            if (!wide && shift == 28u32 && b > 15u8) || (shift == 63u32 && b > 1u8) { break }
+            n = n | (u64(b & 127u8) << shift)
+            if b < 128u8 {
+                if wide && n > (1u64 << 48u32) { break }
+                return n
+            }
+            shift = shift + 7u32
+        }
+        self.failed = true
+        return 0u64
+    }
+
+    func index(edit self, data: view[]u8) -> usize { return usize(self.leb(data, false)) }
+
+    func vector(edit self, data: view[]u8) -> Span {
+        size := self.index(data)
+        if self.failed || size > self.end - self.pos { self.failed = true; return zero[Span]() }
+        start := self.pos
+        self.pos = start + size
+        return Span { Start: start, End: self.pos }
+    }
+
+    func name(edit self, data: view[]u8) -> Span {
+        at := self.vector(data)
+        if !str.utf8_valid(data[at.Start:at.End]) { self.failed = true }
+        return at
+    }
+}
+
+impl WasmSignature {
+    func matches(view self, data: view[]u8, params: view[]u8, results: view[]u8) -> bool {
+        return str.equal(data[self.params.Start:self.params.End], params) &&
+            str.equal(data[self.results.Start:self.results.End], results)
+    }
+}
+
+// The DataCount section precedes Code despite having a larger ID.
+func wasm_rank(id: u8) -> u8 {
+    if id == 12u8 { return 10u8 }
+    if id == 10u8 || id == 11u8 { return id + 1u8 }
+    if id > 12u8 { return 0u8 }
+    return id
+}
+
+func wasm_inspect(data: view[]u8, exports: view[Vec[WasmExport]], top: u64, marker_at: usize) -> bool {
+    if !str.starts_with(data, "\x00asm\x01\x00\x00\x00") || exports.len() == 0usize { return false }
+    types := Vec[WasmSignature].new()
+    funcs := Vec[usize].new()
+    seen := Vec[bool].new()
+    seen.resize(exports.len(), false)
+    imported := 0usize
+    bodies := 0usize
+    marker := false
+    memory := false
+    memory_export := false
+    last := 0u8
+    module_bytes := WasmReader { pos: 8usize, end: len(data), failed: false }
+    while module_bytes.pos < module_bytes.end {
+        start := module_bytes.pos
+        id := module_bytes.octet(data)
+        section := module_bytes.vector(data)
+        if module_bytes.failed { return false }
+        s := WasmReader { pos: section.Start, end: section.End, failed: false }
+        if id == 0u8 {
+            name := s.name(data)
+            if s.failed { return false }
+            if str.equal(data[name.Start:name.End], "kern.abi") {
+                // The new section must begin at the original end of the file.
+                // An earlier marker and a truncated section must not absorb it.
+                if marker_at != 0usize && start != marker_at { return false }
+                if marker || s.end - s.pos != 1usize || data[s.pos] != 1u8 { return false }
+                marker = true
+            }
+            continue
+        }
+        rank := wasm_rank(id)
+        if rank <= last || id == 8u8 { return false }
+        last = rank
+        n := s.index(data)
+        if s.failed || (id != 12u8 && n > s.end - s.pos) { return false }
+        if id == 1u8 {
+            for i in 0usize..n {
+                if s.octet(data) != 96u8 { return false }
+                params := s.vector(data)
+                results := s.vector(data)
+                if s.failed { return false }
+                types.push(WasmSignature { params: params, results: results })
+            }
+        } else if id == 2u8 {
+            if n > 1usize { return false }
+            imported = n
+            if n == 1usize {
+                ns := s.name(data)
+                name := s.name(data)
+                kind := s.octet(data)
+                idx := s.index(data)
+                if s.failed || kind != 0u8 || idx >= types.len() ||
+                    !str.equal(data[ns.Start:ns.End], "env") || !str.equal(data[name.Start:name.End], "kern_trap") ||
+                    !types.get(idx).matches(data, "\x7f\x7e\x7e\x7e", "") { return false }
+                funcs.push(idx)
+            }
+        } else if id == 3u8 {
+            for i in 0usize..n {
+                idx := s.index(data)
+                if s.failed || idx >= types.len() { return false }
+                funcs.push(idx)
+            }
+        } else if id == 5u8 {
+            flags := s.octet(data)
+            if n != 1usize || (flags != 4u8 && flags != 5u8) { return false }
+            minimum := s.leb(data, true)
+            pages := top / 65536u64
+            if top % 65536u64 != 0u64 { pages = pages + 1u64 }
+            if minimum < pages || (flags == 5u8 && s.leb(data, true) < minimum) { return false }
+            memory = true
+        } else if id == 7u8 {
+            if n != exports.len() + 1usize { return false }
+            for i in 0usize..n {
+                name := s.name(data)
+                kind := s.octet(data)
+                idx := s.index(data)
+                if s.failed { return false }
+                if str.equal(data[name.Start:name.End], "memory") {
+                    if memory_export || kind != 2u8 || idx != 0usize { return false }
+                    memory_export = true
+                    continue
+                }
+                if kind != 0u8 || idx < imported || idx >= funcs.len() { return false }
+                found := false
+                for j in 0usize..exports.len() {
+                    with ex := exports.get(j) {
+                        if ex.Name.equals(data[name.Start:name.End]) {
+                            if seen.as_view()[j] || !types.get(funcs.as_view()[idx]).matches(data, ex.Params.as_view(), ex.Results.as_view()) { return false }
+                            with slot := seen.at(j) { slot = true }
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if !found { return false }
+            }
+        } else if id == 10u8 {
+            bodies = n
+            for i in 0usize..n {
+                body := s.vector(data)
+                if s.failed || body.End - body.Start < 2usize || data[body.End - 1usize] != 11u8 { return false }
+            }
+        } else if id != 12u8 {
+            // Tables, globals, elements and data have no interface entries.
+            continue
+        }
+        if s.failed || s.pos != s.end { return false }
+    }
+    // The export count, unique names and one memory imply all expected
+    // functions appeared exactly once.
+    return marker && memory && memory_export && funcs.len() == imported + bodies
+}
+
+func WasmFinalize(data: edit[Vec[u8]], exports: view[Vec[WasmExport]], top: u64) -> bool {
+    size := data.len()
+    data.extend("\x00\x0a\x08kern.abi\x01")
+    if wasm_inspect(data.as_view(), exports, top, size) { return true }
+    data.resize(size, 0u8)
+    return false
+}

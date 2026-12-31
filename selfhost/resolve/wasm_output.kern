@@ -1,0 +1,185 @@
+module resolve
+import "std/io"
+import "std/process"
+import "std/str"
+
+func wasm_output_error(cfg: view[Driver], operation: view[]u8, path: view[]u8) -> Result[i32, io.IoErr] {
+    msg := str.String.from(operation)
+    msg.push_str(" ")
+    msg.push_str(path)
+    return problem(cfg, "", "WASM_OUTPUT", msg.as_view(), 2i32)
+}
+
+// Metadata lacks device and inode numbers. Ask the host for file identity
+// only when a hard link is possible. Fail closed on an inconclusive test.
+func wasm_same_file(a: view[]u8, b: view[]u8) -> bool {
+    if str.equal(a, b) { return true }
+    cmd := process.Command.new("/bin/test")
+    if !regular("/bin/test") { cmd = process.Command.new("/usr/bin/test") }
+    cmd.arg(a)
+    cmd.arg("-ef")
+    cmd.arg(b)
+    match cmd.output("") {
+        Err(e) => return true
+        Ok(result) => {
+            match result.status {
+                Exited(code) => return code != 1i32
+                Signaled(signal) => return true
+            }
+        }
+    }
+}
+
+func wasm_alias(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) == 0usize || len(b) == 0usize { return false }
+    if str.equal(a, b) { return true }
+    match io.metadata(a) {
+        Err(e) => return false
+        Ok(first) => {
+            match io.metadata(b) {
+                Err(e) => return true
+                Ok(second) => {
+                    if first.size != second.size || first.modified_ns != second.modified_ns { return false }
+                    return wasm_same_file(a, b)
+                }
+            }
+        }
+    }
+}
+
+func wasm_output_conflict(cfg: view[Driver], path: view[]u8) -> bool {
+    return wasm_alias(cfg.output.as_view(), path) || wasm_alias(cfg.llvm.as_view(), path)
+}
+
+func wasm_siblings(cfg: view[Driver]) -> bool {
+    a := base(cfg.output.as_view())
+    b := base(cfg.llvm.as_view())
+    return wasm_same_file(cfg.output.as_view()[0usize:a], cfg.llvm.as_view()[0usize:b])
+}
+
+func wasm_destination(path: view[]u8) -> bool {
+    cut := base(path)
+    if cut == len(path) { return false }
+    if cut > 0usize {
+        match io.metadata(path[0usize:cut]) {
+            Err(e) => return false
+            Ok(parent) => {
+                match parent.kind { Directory => {}; _ => return false }
+            }
+        }
+    }
+    match io.symlink_metadata(path) {
+        Err(e) => {
+            match io.kind(e) { NotFound => return true; _ => return false }
+        }
+        Ok(info) => {
+            match info.kind { RegularFile => return true; _ => return false }
+        }
+    }
+}
+
+func wasm_check_outputs(cfg: view[Driver]) -> Result[i32, io.IoErr] {
+    if !wasm_destination(cfg.output.as_view()) {
+        return wasm_output_error(cfg, "invalid module destination", cfg.output.as_view())
+    }
+    // The self-hosted compiler reads this source from its installation.
+    support := io.join(cfg.home.as_view(), "compiler/backend/llvm/wasm/support.c")
+    if regular(support.as_view()) && wasm_output_conflict(cfg, support.as_view()) {
+        return wasm_output_error(cfg, "output aliases input", support.as_view())
+    }
+    if cfg.llvm.len() > 0usize {
+        if !wasm_destination(cfg.llvm.as_view()) {
+            return wasm_output_error(cfg, "invalid LLVM destination", cfg.llvm.as_view())
+        }
+        a := base(cfg.output.as_view())
+        b := base(cfg.llvm.as_view())
+        same := str.equal(cfg.output.as_view()[a:cfg.output.len()], cfg.llvm.as_view()[b:cfg.llvm.len()])
+        if (same && wasm_siblings(cfg)) ||
+            (regular(cfg.llvm.as_view()) && wasm_alias(cfg.output.as_view(), cfg.llvm.as_view())) {
+            return wasm_output_error(cfg, "LLVM output aliases module output", cfg.llvm.as_view())
+        }
+    }
+    return Ok(0i32)
+}
+
+func wasm_stage(path: view[]u8, data: view[]u8) -> Result[(), io.IoErr] {
+    opts := io.options()
+    opts.write = true
+    opts.create_new = true
+    file := io.open(path, opts)?
+    file.write_all(data)?
+    file.close()?
+    return io.set_mode(path, 384u32)
+}
+
+// Stage both outputs before publishing either. Use the actual basenames in
+// the same staging directory for sibling outputs, so exclusive creation also
+// detects aliases on filesystems with case or Unicode normalization.
+func wasm_replace(cfg: view[Driver], binary: view[]u8, llvm: view[]u8,
+                  data: view[]u8, text: view[]u8) -> Result[i32, io.IoErr] {
+    match wasm_stage(binary, data) {
+        Err(e) => return wasm_output_error(cfg, "cannot stage", cfg.output.as_view())
+        Ok(done) => {}
+    }
+    if cfg.llvm.len() > 0usize {
+        match wasm_stage(llvm, text) {
+            Err(e) => return wasm_output_error(cfg, "cannot stage", cfg.llvm.as_view())
+            Ok(done) => {}
+        }
+        match io.rename(llvm, cfg.llvm.as_view()) {
+            Err(e) => return wasm_output_error(cfg, "cannot publish", cfg.llvm.as_view())
+            Ok(done) => {}
+        }
+    }
+    match io.rename(binary, cfg.output.as_view()) {
+        Err(e) => return wasm_output_error(cfg, "cannot publish", cfg.output.as_view())
+        Ok(done) => return Ok(0i32)
+    }
+}
+
+func wasm_stage_dir(path: view[]u8, scratch: view[]u8) -> str.String {
+    dir := str.String.from(path[0usize:base(path)])
+    dir.push(46u8)
+    dir.push_str(scratch[base(scratch):len(scratch)])
+    return dir
+}
+
+func wasm_mkdir(path: view[]u8) -> bool {
+    match io.make_dir(path) {
+        Err(e) => return false
+        Ok(done) => {}
+    }
+    match io.set_mode(path, 448u32) {
+        Err(e) => {
+            match io.remove_dir(path) { Ok(done) => {}; Err(err) => {} }
+            return false
+        }
+        Ok(done) => return true
+    }
+}
+
+func wasm_discard_dir(path: view[]u8) {
+    match io.remove_dir(path) { Ok(done) => {}; Err(e) => {} }
+}
+
+func wasm_publish(cfg: view[Driver], scratch: view[]u8, data: view[]u8, text: view[]u8) -> Result[i32, io.IoErr] {
+    dir := wasm_stage_dir(cfg.output.as_view(), scratch)
+    separate := cfg.llvm.len() > 0usize && !wasm_siblings(cfg)
+    ll_dir := str.String.from(dir.as_view())
+    if separate { ll_dir = wasm_stage_dir(cfg.llvm.as_view(), scratch) }
+    cut := base(cfg.output.as_view())
+    ll_cut := base(cfg.llvm.as_view())
+    if !wasm_mkdir(dir.as_view()) { return wasm_output_error(cfg, "cannot stage", cfg.output.as_view()) }
+    if separate && !wasm_mkdir(ll_dir.as_view()) {
+        wasm_discard_dir(dir.as_view())
+        return wasm_output_error(cfg, "cannot stage", cfg.llvm.as_view())
+    }
+    binary := io.join(dir.as_view(), cfg.output.as_view()[cut:cfg.output.len()])
+    llvm := io.join(ll_dir.as_view(), cfg.llvm.as_view()[ll_cut:cfg.llvm.len()])
+    result := wasm_replace(cfg, binary.as_view(), llvm.as_view(), data, text)
+    discard_file(binary.as_view())
+    if cfg.llvm.len() > 0usize { discard_file(llvm.as_view()) }
+    if separate { wasm_discard_dir(ll_dir.as_view()) }
+    wasm_discard_dir(dir.as_view())
+    return result
+}

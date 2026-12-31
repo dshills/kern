@@ -140,7 +140,10 @@ impl Function {
             if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         } else { o.push_str("define ") }
         self.bridge_signature(id, o, !self.Imported, false, layouts, options)
-        o.push_str(" {\nentry:\n")
+        if options.Wasm {
+            o.push_str(" #0 {\nentry:\n")
+            options.wasm_stack(o, self.File, self.Declaration, false)
+        } else { o.push_str(" {\nentry:\n") }
         ret := c_shape(layouts, self.Result, options.Arm64)
         regs := ret.registers(options)
         if self.Imported && ret.indirect {

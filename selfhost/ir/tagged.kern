@@ -15,7 +15,7 @@ impl Layout {
         if self.Count > 256usize { o.push_str("i16") } else { o.push_str("i8") }
     }
 
-    func variant_helpers(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]]) {
+    func variant_helpers(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], options: HostedCode) {
         for which in 0usize..self.Count {
             first := self.Starts.as_view()[which]
             end := self.Starts.as_view()[which + 1usize]
@@ -28,8 +28,12 @@ impl Layout {
                 type_name(o, self.Fields.as_view()[j], true)
                 ref(o, " %p", j)
             }
-            ref(o, ") {\nentry:\n  %storage = alloca %t", ty)
-            ref(o, "\n  store %t", ty)
+            o.push(41u8)
+            options.glue_header(o)
+            ref(o, "  %storage = alloca %t", ty)
+            o.push(10u8)
+            options.glue_check(o)
+            ref(o, "  store %t", ty)
             o.push_str(" zeroinitializer, ptr %storage\n  store ")
             self.tag_type(o)
             ref(o, " ", which)
