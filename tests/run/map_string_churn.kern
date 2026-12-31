@@ -1,0 +1,191 @@
+//! phase: 6
+//! expect: output map_string_churn
+// String-keyed maps against a model that does not hash: long runs of
+// inserts, replacements, removals and lookups on a Map and a MapIn, checked
+// step by step against two arrays indexed by key number. Every result must
+// match the model, and a lookup by String, by its bytes borrowed from
+// another buffer, and by contains must agree, across growth, rebuilds that
+// drop tombstones, and keys that come back after removal. The keys share
+// prefixes, include the empty text and bytes 0 and 255, and lie on both
+// sides of the 23 bytes a String holds inline. A mismatch traps. The
+// output is the model's own tally, so it does not depend on the hash.
+module t
+import "std/map"
+import "std/str"
+
+const keys: u64 = 160u64
+
+struct Model { live: [160]bool; val: [160]u64; len: u64; added: u64; replaced: u64; removed: u64; absent: u64 }
+
+func push_key(k: edit[str.String], id: u64) {
+    if id == 0u64 { return }
+    shape := id % 5u64
+    if shape == 1u64 { k.push_str("key") }
+    if shape == 2u64 { k.push_str("abcdefghijklmnopqrstu") }
+    if shape == 3u64 { k.push_str("/api/v1/users/accounts/by-name/") }
+    if shape == 4u64 { k.push(0u8); k.push(255u8) }
+    k.push_u64(id / 5u64)
+}
+
+func key(id: u64) -> str.String {
+    k := str.String.new()
+    push_key(k, id)
+    return k
+}
+
+func next(x: u64) -> u64 {
+    y := x ^ wrapping_shl(x, 13u32)
+    y = y ^ (y >> 7u32)
+    return y ^ wrapping_shl(y, 17u32)
+}
+
+func want(got: Option[u64], live: bool, val: u64) {
+    match got {
+        Some(v) => { if !live || v != val { trap() } }
+        None => { if live { trap() } }
+    }
+}
+
+func slot_of(s: Option[usize], live: bool) -> usize {
+    match s {
+        Some(i) => { if !live { trap() }; return i }
+        None => { if live { trap() }; return 0usize }
+    }
+}
+
+// look checks one key in both maps, by String and by bytes that start at
+// some offset in a buffer of their own.
+func look(m: view[map.Map[str.String, u64]], n: view[map.MapIn[str.String, u64, SystemAllocator]], w: view[Model], id: u64) {
+    at := usize(id)
+    live := w.live[at]
+    k := key(id)
+    buf := str.String.new()
+    for i in 0u64..id % 9u64 { buf.push(35u8) }
+    from := buf.len()
+    push_key(buf, id)
+    a := slot_of(m.find(k), live)
+    b := slot_of(n.find(k), live)
+    with all := buf.as_view() {
+        if slot_of(map.find_text(m, all[from:len(all)]), live) != a { trap() }
+        if slot_of(map.find_text_in(n, all[from:len(all)]), live) != b { trap() }
+    }
+    if live {
+        if m.value_at(a) != w.val[at] || n.value_at(b) != w.val[at] { trap() }
+        if !m.key_at(a).equals(k.as_view()) || !n.key_at(b).equals(k.as_view()) { trap() }
+    }
+    if n.contains(k.clone()) != live { trap() }
+    if m.contains(k) != live { trap() }
+}
+
+// audit checks every key, then compares the count and sum from each iterator.
+func audit(m: view[map.Map[str.String, u64]], n: view[map.MapIn[str.String, u64, SystemAllocator]], w: view[Model]) {
+    sum := 0u64
+    for id in 0u64..keys {
+        look(m, n, w, id)
+        if w.live[usize(id)] { sum = sum + w.val[usize(id)] }
+    }
+    count := 0u64
+    seen := 0u64
+    for k, v in m { count = count + 1u64; seen = seen + v }
+    if count != w.len || seen != sum { trap() }
+    count = 0u64
+    seen = 0u64
+    for k, v in n { count = count + 1u64; seen = seen + v }
+    if count != w.len || seen != sum { trap() }
+}
+
+// put stores val under a key in both maps and the model.
+func put(m: edit[map.Map[str.String, u64]], n: edit[map.MapIn[str.String, u64, SystemAllocator]], w: edit[Model], id: u64, val: u64) {
+    at := usize(id)
+    live := w.live[at]
+    want(m.insert(key(id), val), live, w.val[at])
+    match n.try_insert(key(id), val) {
+        Ok(old) => want(old, live, w.val[at])
+        Err(e) => trap()
+    }
+    if live { w.replaced = w.replaced + 1u64 } else { w.added = w.added + 1u64; w.len = w.len + 1u64 }
+    w.live[at] = true
+    w.val[at] = val
+    if u64(m.len()) != w.len || u64(n.len()) != w.len { trap() }
+}
+
+// take_key removes a key from both maps and the model in one of three ways:
+// by its bytes, by a borrowed String and by an owned one.
+func take_key(m: edit[map.Map[str.String, u64]], n: edit[map.MapIn[str.String, u64, SystemAllocator]], w: edit[Model], id: u64, how: u64) {
+    at := usize(id)
+    live := w.live[at]
+    val := w.val[at]
+    k := key(id)
+    if how == 0u64 {
+        want(map.remove_text(m, k.as_view()), live, val)
+        want(map.remove_text_in(n, k.as_view()), live, val)
+    } else if how == 1u64 {
+        want(m.remove_ref(k), live, val)
+        want(n.remove_ref(k), live, val)
+    } else {
+        want(m.remove(k.clone()), live, val)
+        want(n.remove(k.clone()), live, val)
+    }
+    // the borrowed key is still the caller's
+    if !k.equals(key(id).as_view()) { trap() }
+    if live { w.removed = w.removed + 1u64; w.len = w.len - 1u64 } else { w.absent = w.absent + 1u64 }
+    w.live[at] = false
+    if u64(m.len()) != w.len || u64(n.len()) != w.len { trap() }
+}
+
+func tally(label: view[]u8, w: view[Model]) {
+    print_str(label)
+    print_str(": added ")
+    print_u64(w.added)
+    print_str(" replaced ")
+    print_u64(w.replaced)
+    print_str(" removed ")
+    print_u64(w.removed)
+    print_str(" absent ")
+    print_u64(w.absent)
+    print_str(" len ")
+    print_u64(w.len)
+    println()
+}
+
+func main() -> i32 {
+    var m: map.Map[str.String, u64] = map.with_bits(1u32)
+    n := map.MapIn[str.String, u64, SystemAllocator].new_in(SystemAllocator.new())
+    var w: Model = zero()
+    // random keys, in rounds of 400 steps: mostly inserts, then mostly removals
+    x := 88172645463325252u64
+    for step in 1u64..2401u64 {
+        x = next(x)
+        id := (x >> 8u32) % keys
+        inserts := 7u64
+        if (step / 400u64) % 2u64 == 1u64 { inserts = 3u64 }
+        if (x >> 40u32) % 10u64 < inserts { put(m, n, w, id, step) } else { take_key(m, n, w, id, step % 3u64) }
+        look(m, n, w, id)
+        look(m, n, w, (x >> 20u32) % keys)
+        if step % 400u64 == 0u64 { audit(m, n, w) }
+    }
+    tally("random", w)
+    // every key removed, and the tables made small
+    for id in 0u64..keys { take_key(m, n, w, id, id % 3u64) }
+    audit(m, n, w)
+    m.rebuild(4u32)
+    match n.try_rebuild(5u32) {
+        Ok(u) => { }
+        Err(e) => trap()
+    }
+    // keep ten live keys after each step by removing the oldest: the
+    // tombstones use up the table, which is rebuilt at the same size
+    for step in 0u64..480u64 {
+        id := step % keys
+        put(m, n, w, id, step)
+        look(m, n, w, id)
+        if step >= 10u64 {
+            old := (step - 10u64) % keys
+            take_key(m, n, w, old, step % 3u64)
+            look(m, n, w, old)
+        }
+        if step % 40u64 == 39u64 { audit(m, n, w) }
+    }
+    tally("window", w)
+    return 0i32
+}
