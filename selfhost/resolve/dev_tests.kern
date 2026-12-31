@@ -37,15 +37,27 @@ func dev_runtime(cfg: view[Driver], testing: bool, key: edit[str.String]) -> boo
         dev_part(key, "interp")
         return true
     }
-    dir := io.join(cfg.home.as_view(), "runtime/hosted/src")
+    return runtime_sources(cfg.home.as_view(), testing, key)
+}
+
+func runtime_sources(home: view[]u8, testing: bool, key: edit[str.String]) -> bool {
+    dir := io.join(home, "runtime/hosted/src")
     if !dev_directory(dir.as_view(), false, key) { return false }
     if !testing { return true }
-    helper := io.join(cfg.home.as_view(), "selfhost/test_runner.c")
+    helper := io.join(home, "selfhost/test_runner.c")
     match io.read_file(helper.as_view()) {
         Ok(data) => dev_part(key, data.as_view())
         Err(e) => return false
     }
     return true
+}
+
+func test_runtime(home: view[]u8) -> str.String {
+    // A complete test key includes the framed runner, even when empty.
+    // Leave no partial key behind on an I/O error.
+    key := str.String.new()
+    if !runtime_sources(home, true, key) { key.clear() }
+    return key
 }
 
 impl DevSession {
@@ -69,9 +81,9 @@ impl DevSession {
         }
         if testing || application {
             if testing { cfg.emit = EMIT_TESTS } else if self.interpret { cfg.emit = INTERPRET } else { cfg.emit = EMIT_LLVM }
-            key := str.String.new()
+            key := replace(c.runtime_key, str.String.new())
             cacheable := true
-            if self.interpret { dev_part(key, "interp") } else { cacheable = dev_runtime(cfg, testing, key) }
+            if self.interpret { dev_part(key, "interp") } else if key.len() == 0usize { cacheable = dev_runtime(cfg, testing, key) }
             incremental = cacheable && !cfg.once
             if self.jit && !incremental {
                 c.errors.add("", 0usize, 0usize, "BUILD_LINK", "engine jit could not read the runtime sources")

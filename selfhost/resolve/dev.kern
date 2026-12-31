@@ -21,7 +21,7 @@ struct DevCycle nocopy {
     action: str.String; started: time.Instant; root: str.String; manifest_data: str.String
     graph: Graph; errors: Diagnostics; names: Vec[str.String]; modules: usize; rechecked: Vec[str.String]
     next: TestBaseline; mode: str.String; initializers: Vec[str.String]
-    extra: str.String; status: i32; cached: bool; retain_image: bool
+    runtime_key: str.String; extra: str.String; status: i32; cached: bool; retain_image: bool
 }
 
 func new_dev(opt: usize) -> DevSession {
@@ -252,8 +252,20 @@ impl DevSession {
         c := DevCycle { action: str.String.from(action), started: started, root: root_dir(cwd, first.as_view()),
             graph: g, manifest_data: str.String.new(), errors: new_diagnostics(), names: Vec[str.String].new(),
             next: new_baseline(), mode: str.String.new(), initializers: Vec[str.String].new(),
-            modules: 0usize, rechecked: Vec[str.String].new(), extra: str.String.new(), status: 0i32, cached: false, retain_image: false }
-        c.read_project(cfg, host, self.opt, self.interpret)
+            modules: 0usize, rechecked: Vec[str.String].new(), runtime_key: str.String.new(), extra: str.String.new(), status: 0i32, cached: false, retain_image: false }
+        // Read independent test inputs concurrently on repeat requests.
+        // A failed read or spawn falls back to the normal validation path.
+        if cfg.stdio && self.current && !self.interpret && !cfg.interp_tests && c.action.equals("test") {
+            home := str.String.from(cfg.home.as_view())
+            with scope := thread.scope() {
+                worker := scope.spawn(test_runtime, home.as_view())
+                c.read_project(cfg, host, self.opt, self.interpret)
+                match move worker {
+                    Ok(h) => c.runtime_key = h.get()
+                    Err(e) => {}
+                }
+            }
+        } else { c.read_project(cfg, host, self.opt, self.interpret) }
         if watch {
             key := c.key()
             if !c.action.equals("check") {

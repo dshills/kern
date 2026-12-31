@@ -1338,3 +1338,41 @@ all 409,767 output bytes before and after on both hosts.
 Linux and M4 Pro passed the optimizer, analysis and CLI packages and
 the native/interpreter differential tests for random programs, non-strict
 boundaries and ordered lengths in debug and release.
+
+### Read runtime inputs alongside project discovery
+
+On repeat native and JIT test requests in a stdio session, start a scoped
+reader while loading the project. Join before checking the cache. Frame
+all runtime and runner bytes exactly as before. Retry serially on a failed
+read or spawn. Every requested test still executes. The runtime-input test
+now changes a header without changing its size or modification time.
+
+Four-test M4 Pro instrumentation put runtime discovery around 0.44 ms.
+Reusing a scratch key, streaming files through one vector and packing the
+inherited process environment without per-entry vectors each produced
+mixed end-to-end results. Discarded all three. Concurrent discovery also
+had a noisy first M4 run under load (four-test reruns 10.22 → 11.31 ms).
+Reversing order on a quieter host gave 3.98 → 3.69 ms.
+
+Alternating pairs using bench/dev/jit_tests.py workloads with identical
+edits in two persistent sessions, two warmups, normalized replies compared
+on every request. Medians in ms. Linux native (30 pairs) and M4 Pro JIT
+(36 pairs) used the final scoped join. M1 Pro JIT used the first version
+with project loading inside the spawn result branches, 30 pairs per order.
+
+| Workload | Linux | M4 Pro | M1 Pro forward | M1 Pro reverse |
+| --- | --- | --- | --- | --- |
+| Four tests, edit | 4.81 → 4.79 | 6.55 → 6.19 | 7.51 → 7.23 | 7.51 → 7.23 |
+| Four tests, rerun | 0.87 → 0.83 | 3.65 → 3.39 | 4.41 → 4.10 | 4.41 → 4.09 |
+| krg break | 21.21 → 21.03 | 20.96 → 20.50 | 26.62 → 26.49 | 26.52 → 25.66 |
+| krg repair | 20.77 → 20.57 | 20.70 → 20.34 | 26.41 → 25.83 | 25.87 → 26.06 |
+| krg rerun | 1.57 → 1.52 | 6.40 → 6.09 | 9.94 → 9.60 | 10.22 → 9.62 |
+| 64 tests, edit | 8.57 → 8.53 | 26.43 → 24.54 | 28.96 → 28.71 | 28.89 → 28.71 |
+| 64 tests, rerun | 2.39 → 2.37 | 20.97 → 20.69 | 23.93 → 23.77 | 23.88 → 23.67 |
+
+Four-test reruns won 29/30, 31/36 and 60/60 respectively. Both Macs
+still miss 3 ms and M1 krg repair remains mixed. M4 instrumentation put
+roughly 2.5 ms inside observation alone for four tests. Linux and M4
+passed the dev, guided and applicable JIT tests. Linux passed all 183
+compiler tests in each mode, all 184 debug allocation reports balanced,
+no release reports.

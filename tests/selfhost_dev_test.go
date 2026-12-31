@@ -668,7 +668,20 @@ func TestSelfhostDevRuntimeInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+	if err := os.WriteFile(path, append(data, "\n// A\n"...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	test(true, false)
+	test(true, true)
+	// A warm session still checks bytes when both size and mtime match.
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, "\n// B\n"...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	test(true, false)
