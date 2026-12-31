@@ -3,9 +3,10 @@
 //! test-hooks: true
 // std/log's records: the severity filter at every pair of levels, fields in
 // order, escapes, text that is not UTF-8, storage one byte too small at
-// every length, writers that write short, fail and stall, a record begun
-// over an unfinished one, and no allocation from begin to emit. Each line
-// is also read back with std/json.
+// every length, writers that write short, fail and stall, a torn line that
+// the caller ends before using the writer again, a record begun over an
+// unfinished one, and no allocation from begin to emit. Each line is also
+// read back with std/json.
 module t
 import "std/io"
 import "std/json"
@@ -19,10 +20,11 @@ func must(what: view[]u8, ok: bool) {
 
 // Sink is a Writer over storage reserved up front, so that it does not
 // allocate. It takes at most step bytes a call and room bytes in all; then
-// it fails with BrokenPipe, or takes nothing if stall is set.
-struct Sink nocopy { got: Vec[u8]; step: usize; room: usize; stall: bool; writes: u64; flushes: u64 }
+// it fails with BrokenPipe, or WouldBlock if busy is set, or takes nothing
+// if stall is set.
+struct Sink nocopy { got: Vec[u8]; step: usize; room: usize; stall: bool; busy: bool; writes: u64; flushes: u64 }
 func sink(step: usize, room: usize) -> Sink {
-    return Sink { got: Vec[u8].with_capacity(1024usize), step: step, room: room, stall: false, writes: 0u64, flushes: 0u64 }
+    return Sink { got: Vec[u8].with_capacity(1024usize), step: step, room: room, stall: false, busy: false, writes: 0u64, flushes: 0u64 }
 }
 impl io.Writer for Sink {
     func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
@@ -30,6 +32,7 @@ impl io.Writer for Sink {
         n := len(data)
         if n > self.step { n = self.step }
         if n > self.room - self.got.len() { n = self.room - self.got.len() }
+        if n == 0usize && self.busy { return Err(io.error_of(io.ErrKind.WouldBlock)) }
         if n == 0usize && !self.stall { return Err(io.error_of(io.ErrKind.BrokenPipe)) }
         self.got.extend(data[0usize:n])
         return Ok(n)
@@ -65,6 +68,7 @@ func outcome(r: Result[bool, log.LogErr]) {
             InvalidUtf8 => say("InvalidUtf8")
             Write(cause) => match io.kind(cause) {
                 BrokenPipe => say("Write BrokenPipe")
+                WouldBlock => say("Write WouldBlock")
                 Other => say("Write Other")
                 _ => say("Write, another kind")
             }
@@ -170,6 +174,56 @@ func spaces() {
     whole.show()
 }
 
+// after_torn checks that got is a torn line of taken bytes, ended, and then
+// one whole record.
+func after_torn(got: view[]u8, taken: usize) {
+    match str.find_byte(got, 10u8) {
+        Some(at) => {
+            must("the torn line ends where it was cut", at == taken)
+            reads_back(got[at + 1usize:len(got)], "after")
+        }
+        None => must("the torn line ended", false)
+    }
+}
+
+// torn emits to a writer that would block after taken bytes of the line,
+// ends that line as std/log's Recovery says, and uses the writer and the
+// logger again. The next record must be a whole line of its own.
+func torn(taken: usize) {
+    lg := logger(256usize, log.Level.Info)
+    dst := sink(5usize, taken)
+    dst.busy = true
+    lg.begin(log.Level.Error, "cut off")
+    lg.field("k", "v")
+    outcome(lg.emit(dst))
+    must("the start of the line was taken", dst.got.len() == taken)
+    match str.find_byte(dst.got.as_view(), 10u8) {
+        Some(at) => must("no line feed was taken", false)
+        None => {}
+    }
+
+    // still full: the repair fails as well, and takes nothing
+    match io.write_to(dst, "\n") {
+        Ok(u) => must("the writer is full", false)
+        Err(e) => match io.kind(e) {
+            WouldBlock => {}
+            _ => must("the repair would block", false)
+        }
+    }
+    must("a failed repair takes nothing", dst.got.len() == taken)
+
+    dst.room = 1024usize
+    match io.write_to(dst, "\n") {
+        Ok(u) => {}
+        Err(e) => must("the repair is written", false)
+    }
+    lg.begin(log.Level.Info, "after")
+    lg.field("k", "w")
+    outcome(lg.emit(dst))
+    after_torn(dst.got.as_view(), taken)
+    dst.show()
+}
+
 func main() {
     say("filter")
     filter()
@@ -241,6 +295,12 @@ func main() {
     lg.begin(log.Level.Error, "stalled")
     outcome(lg.emit(stalled))
     stalled.show()
+
+    // {"level":"error","msg":"cut off","fields":{"k":"v"}} is 52 bytes
+    say("torn")
+    torn(0usize)
+    torn(12usize)
+    torn(52usize)
 
     say("reuse")
     lg.begin(log.Level.Error, "abandoned")

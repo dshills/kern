@@ -182,10 +182,18 @@ record is a single JSON line. Keep field names unique because readers
 can disagree on how to interpret duplicate keys.
 
 A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
-storage fails before writing. A writer failure can leave a partial line.
+storage fails before writing.
 The caller handles flushing and synchronization. Calling `field` or
 `emit` without `begin` traps. Emitting requires a hosted runtime even
 when the writer uses an in-memory buffer.
+
+After `Write(e)`, the writer may hold part of a JSON line. This can
+happen with `WouldBlock` on a nonblocking standard error stream. Once
+the writer is ready, call `io.write_to(dst, "\n")` successfully before
+sending another record to it, or switch to a fresh stream. Otherwise
+the next record may be appended to the fragment and lost. Readers
+should skip empty or malformed lines. If only the newline was missing,
+retrying the record can create a duplicate.
 
 ## Formatting into fixed storage
 

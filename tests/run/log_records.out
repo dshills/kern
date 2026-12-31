@@ -54,6 +54,22 @@ Write BrokenPipe
   4 writes [{"level":"er]
 Write Other
   1 writes []
+torn
+Write WouldBlock
+written
+  13 writes [
+{"level":"info","msg":"after","fields":{"k":"w"}}
+]
+Write WouldBlock
+written
+  16 writes [{"level":"er
+{"level":"info","msg":"after","fields":{"k":"w"}}
+]
+Write WouldBlock
+written
+  24 writes [{"level":"error","msg":"cut off","fields":{"k":"v"}}
+{"level":"info","msg":"after","fields":{"k":"w"}}
+]
 reuse
 written
   1 writes [{"level":"info","msg":"kept"}
