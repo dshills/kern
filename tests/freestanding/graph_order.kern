@@ -1,0 +1,100 @@
+//! phase: 6
+//! expect: output graph_order
+//! env: freestanding
+// std/graph.Sorter over transposed graphs on bare metal: one workspace,
+// reserved before the first walk, orders a graph and its reverse, closes over
+// what a node needs and over what needs it, names a cycle in each direction,
+// and is used again after each failure, also for a smaller graph.
+module fs
+import "std/graph"
+
+func put_ids(what: view[]u8, ids: view[]usize) {
+    print_str(what); print_str("[")
+    for i in 0usize..len(ids) {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(ids[i]))
+    }
+    print_str("]")
+}
+
+// show prints the outcome with the order and the cycle, so that either one
+// left over from an earlier walk would be seen.
+func show(label: view[]u8, s: view[graph.Sorter], r: Result[(), graph.GraphErr]) {
+    print_str(label); print_str(": ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            match e {
+                BadOffset(at) => print_str("bad offset")
+                BadPrereq(at) => print_str("bad prereq")
+                BadRoot(at) => { print_str("bad root at "); print_u64(u64(at)) }
+                Cycle => print_str("cycle")
+                NoMemory => print_str("no memory")
+            }
+        }
+    }
+    put_ids(" order=", s.order()); put_ids(" cycle=", s.cycle()); println()
+}
+
+func sort(label: view[]u8, s: edit[graph.Sorter], offsets: view[]usize, prereqs: view[]usize) {
+    r := s.sort(offsets, prereqs)
+    show(label, s, r)
+}
+
+func closure(label: view[]u8, s: edit[graph.Sorter], offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) {
+    r := s.closure(offsets, prereqs, roots)
+    show(label, s, r)
+}
+
+func run(s: edit[graph.Sorter]) -> Result[(), graph.GraphErr] {
+    // 0 needs 2 and 1, 1 and 2 need 3, 4 needs 2; 5 is isolated.
+    offsets := [0usize, 2usize, 3usize, 4usize, 4usize, 5usize, 5usize]
+    prereqs := [2usize, 1usize, 3usize, 3usize, 2usize]
+    users := graph.transpose(offsets, prereqs)?
+    put_ids("users: ", users.offsets()); put_ids(" ", users.targets()); println()
+    two := [2usize]
+    four_one := [4usize, 1usize]
+    sort("sort", s, offsets, prereqs)
+    sort("sort users", s, users.offsets(), users.targets())
+    closure("2 needs", s, offsets, prereqs, two)
+    closure("2 is used by", s, users.offsets(), users.targets(), two)
+    closure("4 or 1 is used by", s, users.offsets(), users.targets(), four_one)
+
+    // Reversed twice, the prerequisites of 0 are sorted: 1 now precedes 2.
+    again := graph.transpose(users.offsets(), users.targets())?
+    sort("sort twice reversed", s, again.offsets(), again.targets())
+
+    // The same graph, but 3 needs 4: 2, 3 and 4 need each other in turn, and
+    // the reversed cycle runs the other way.
+    looped := [0usize, 2usize, 3usize, 4usize, 5usize, 6usize, 6usize]
+    around := [2usize, 1usize, 3usize, 3usize, 4usize, 2usize]
+    back := graph.transpose(looped, around)?
+    one := [1usize]
+    outside := [1usize, 6usize]
+    sort("cycle", s, looped, around)
+    sort("cycle of users", s, back.offsets(), back.targets())
+    closure("1 is used by, no cycle", s, back.offsets(), back.targets(), one)
+    closure("2 is used by, cycle", s, back.offsets(), back.targets(), two)
+    closure("outside", s, back.offsets(), back.targets(), outside)
+
+    // 1 needs 0 alone, reversed after a cycle; then the larger graph again.
+    small_offsets := [0usize, 0usize, 1usize]
+    small_prereqs := [0usize]
+    small := graph.transpose(small_offsets, small_prereqs)?
+    sort("cycle", s, looped, around)
+    sort("smaller users", s, small.offsets(), small.targets())
+    sort("larger again", s, users.offsets(), users.targets())
+    return Ok(())
+}
+
+func main() -> i32 {
+    s := graph.Sorter.new()
+    match s.try_reserve(6usize) {
+        Ok(u) => { }
+        Err(e) => { print_str("reserve failed"); println(); return 1i32 }
+    }
+    match run(s) {
+        Ok(u) => return 0i32
+        Err(e) => { print_str("transpose failed"); println(); return 1i32 }
+    }
+}
