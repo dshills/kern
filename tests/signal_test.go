@@ -18,7 +18,7 @@ import (
 // std/signal as a process outside the program sees it (specs/runtime
 // RI1): signals sent to a running program, which a fixture cannot do.
 
-// A program that catches three signals and prints each as it arrives.
+// A program that catches signals and prints each as it arrives.
 const signalWaiter = `module t
 import "std/signal"
 import "std/io"
@@ -34,12 +34,14 @@ func main() -> i32 {
     with sigs := signal.catch(signal.Signal.Terminate) {
         sigs.add(signal.Signal.Interrupt)
         sigs.add(signal.Signal.Hangup)
+        sigs.add(signal.Signal.User2)
         say("ready")
-        for i in 0u64..3u64 {
+        for i in 0u64..4u64 {
             match sigs.wait() {
                 Interrupt => say("Interrupt")
                 Terminate => say("Terminate")
                 Hangup => say("Hangup")
+                User2 => say("User2")
                 _ => say("another signal")
             }
         }
@@ -136,7 +138,7 @@ func TestSignalsFromOutside(t *testing.T) {
 			for _, s := range []struct {
 				sig  syscall.Signal
 				name string
-			}{{syscall.SIGTERM, "Terminate"}, {syscall.SIGHUP, "Hangup"}, {syscall.SIGINT, "Interrupt"}} {
+			}{{syscall.SIGTERM, "Terminate"}, {syscall.SIGHUP, "Hangup"}, {syscall.SIGINT, "Interrupt"}, {syscall.SIGUSR2, "User2"}} {
 				if err := cmd.Process.Signal(s.sig); err != nil {
 					t.Fatal(err)
 				}
@@ -146,6 +148,43 @@ func TestSignalsFromOutside(t *testing.T) {
 				t.Errorf("the program did not end in order: %v", err)
 			}
 		})
+	}
+}
+
+// A caught User2 must not also reach the default handler after the
+// catch closes. Repeat in a child process so a late delivery is visible
+// in its exit status even if it has already printed the expected output.
+func TestSignalCaughtOnce(t *testing.T) {
+	const src = `module t
+import "std/signal"
+func main() -> i32 {
+    for i in 0u64..256u64 {
+        with caught := signal.catch(signal.Signal.User2) {
+            match caught.try_next() {
+                Some(s) => return 1i32
+                None => { }
+            }
+            signal.raise(signal.Signal.User2)
+            match caught.wait() {
+                User2 => { }
+                _ => return 1i32
+            }
+            // Closing discards this pending delivery.
+            signal.raise(signal.Signal.User2)
+        }
+        signal.ignore(signal.Signal.User2)
+        signal.raise(signal.Signal.User2)
+        signal.reset(signal.Signal.User2)
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+`
+	cmd, _, out := started(t, src, true)
+	expectLine(t, out, "done")
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
 

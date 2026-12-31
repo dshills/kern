@@ -76,6 +76,14 @@ check that a guest worker can [wake a blocked poller](../../tests/concurrency/si
 and a blocked `Signals.wait`. The interpreter exposes the runtime's signal
 pipe to the poller while keeping it out of the table of guest-owned files.
 
+The [process tests](../../tests/signal_test.go) cover a race in the Go
+interpreter. Two subscriptions could deliver one `User2` to a waiter and
+then terminate the program after the catch closed. The interpreter now
+handles each external delivery on one channel and records a self-raise
+under the current disposition. The regression checks that closing a catch
+discards pending signals and that resetting an ignored signal cannot
+revive an earlier raise.
+
 The [worker tests](../../tests/selfhost_interpreter_test.go) also compare
 29 programs from [tests/concurrency](../../tests/concurrency) against
 their expected output in both modes. They cover scoped handles that move

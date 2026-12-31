@@ -104,26 +104,47 @@ func defaultSignals(sh *sharedState) {
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	if sigs.dflt == nil {
-		sigs.dflt = make(chan os.Signal, 8)
-		go func() {
-			for s := range sigs.dflt {
-				sigs.mu.Lock()
-				fatal := sigs.own
-				for i, n := range sigNumbers {
-					if s == n && (sigs.held|sigs.ignored)&(1<<i) != 0 {
-						fatal = false
-					}
-				}
-				sigs.mu.Unlock()
-				if fatal {
-					dieBySignal(s.(syscall.Signal))
-				}
-			}
-		}()
+		sigs.dflt = make(chan os.Signal, 64)
+		go receiveSignals(sigs.dflt, true)
 	}
 	sigs.owner = sh
 	sigs.own = true
 	signal.Notify(sigs.dflt, sigFatal...)
+}
+
+// receiveSignals decides the disposition once per delivery. Signals with
+// an interpreter-supplied default stay on sigs.dflt even during a catch.
+// A second subscription could classify the same signal as fatal after
+// the first subscription woke the waiter and the catch closed.
+func receiveSignals(ch <-chan os.Signal, defaults bool) {
+	for s := range ch {
+		sigs.mu.Lock()
+		fatal := false
+		for i, n := range sigNumbers {
+			if s == n {
+				if sigs.held&(1<<i) != 0 {
+					recordSignal(i)
+				} else {
+					fatal = defaults && sigs.own && sigs.ignored&(1<<i) == 0
+				}
+				break
+			}
+		}
+		sigs.mu.Unlock()
+		if fatal {
+			dieBySignal(s.(syscall.Signal))
+		}
+	}
+}
+
+// recordSignal wakes both pollers and direct waiters. The caller holds sigs.mu.
+func recordSignal(i int) {
+	sigs.pending |= 1 << i
+	sigNote()
+	select {
+	case sigs.wake <- struct{}{}:
+	default:
+	}
 }
 
 // dieBySignal ends the process as the system's default for the signal
@@ -218,22 +239,7 @@ func signalOpen(it *Interp, _ []Value, _ callCtx) []Value {
 	if sigs.ch == nil {
 		sigs.ch = make(chan os.Signal, 64)
 		sigs.wake = make(chan struct{}, 1)
-		go func() {
-			for s := range sigs.ch {
-				sigs.mu.Lock()
-				for i, n := range sigNumbers {
-					if s == n && sigs.held&(1<<i) != 0 {
-						sigs.pending |= 1 << i
-						sigNote()
-					}
-				}
-				sigs.mu.Unlock()
-				select {
-				case sigs.wake <- struct{}{}:
-				default:
-				}
-			}
-		}()
+		go receiveSignals(sigs.ch, false)
 	}
 	return i32Val(0)
 }
@@ -248,7 +254,9 @@ func signalCatch(_ *Interp, a []Value, _ callCtx) []Value {
 	if sigs.held&(1<<i) != 0 {
 		return i32Val(0)
 	}
-	signal.Notify(sigs.ch, sigNumbers[i])
+	if !ownDefault(sigNumbers[i]) {
+		signal.Notify(sigs.ch, sigNumbers[i])
+	}
 	sigs.held |= 1 << i
 	return i32Val(0)
 }
@@ -348,29 +356,21 @@ func signalRaise(_ *Interp, a []Value, _ callCtx) []Value {
 		return i32Val(-int32(syscall.EINVAL))
 	}
 	sigs.mu.Lock()
-	held := sigs.held&(1<<i) != 0
-	fatal := sigs.own && !held && sigs.ignored&(1<<i) == 0 && sigNumbers[i] != syscall.SIGCHLD
+	// Apply a self-raise under the current disposition. Going through
+	// os/signal could deliver it after the catch closed or ignore was reset.
+	if sigs.held&(1<<i) != 0 {
+		recordSignal(i)
+		sigs.mu.Unlock()
+		return i32Val(0)
+	}
+	ignored := sigs.ignored&(1<<i) != 0
+	fatal := sigs.own && !ignored && sigNumbers[i] != syscall.SIGCHLD
 	sigs.mu.Unlock()
 	if fatal {
 		// the system's default ends the program before raise returns
 		dieBySignal(sigNumbers[i])
 	}
-	if sigNumbers[i] == syscall.SIGPIPE {
-		// The Go runtime keeps a SIGPIPE that kill sends: it reaches no
-		// channel. A raise of a caught Pipe is recorded here instead.
-		sigs.mu.Lock()
-		if held {
-			sigs.pending |= 1 << i
-			sigNote()
-		}
-		wake := sigs.wake
-		sigs.mu.Unlock()
-		if held {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
+	if ignored || sigNumbers[i] == syscall.SIGPIPE {
 		return i32Val(0)
 	}
 	if err := syscall.Kill(syscall.Getpid(), sigNumbers[i]); err != nil {
