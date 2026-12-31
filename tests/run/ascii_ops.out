@@ -1,0 +1,61 @@
+is_ascii count=128 bad=0
+is_digit count=10 bad=0
+is_hex_digit count=22 bad=0
+is_alpha count=52 bad=0
+is_alnum count=62 bad=0
+is_whitespace count=6 bad=0
+is_upper count=26 bad=0
+is_lower count=26 bad=0
+is_printable count=95 bad=0
+to_lower count=26 bad=0
+to_upper count=26 bad=0
+high_bytes_128_255 bad=0
+case_laws bad=0
+byte 0: a=true d=false x=false al=false an=false ws=false u=false l=false p=false lo=0 hi=0
+byte 8: a=true d=false x=false al=false an=false ws=false u=false l=false p=false lo=8 hi=8
+byte 9: a=true d=false x=false al=false an=false ws=true u=false l=false p=false lo=9 hi=9
+byte 10: a=true d=false x=false al=false an=false ws=true u=false l=false p=false lo=10 hi=10
+byte 11: a=true d=false x=false al=false an=false ws=true u=false l=false p=false lo=11 hi=11
+byte 12: a=true d=false x=false al=false an=false ws=true u=false l=false p=false lo=12 hi=12
+byte 13: a=true d=false x=false al=false an=false ws=true u=false l=false p=false lo=13 hi=13
+byte 14: a=true d=false x=false al=false an=false ws=false u=false l=false p=false lo=14 hi=14
+byte 31: a=true d=false x=false al=false an=false ws=false u=false l=false p=false lo=31 hi=31
+byte 32: a=true d=false x=false al=false an=false ws=true u=false l=false p=true lo=32 hi=32
+byte 47: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=47 hi=47
+byte 48: a=true d=true x=true al=false an=true ws=false u=false l=false p=true lo=48 hi=48
+byte 57: a=true d=true x=true al=false an=true ws=false u=false l=false p=true lo=57 hi=57
+byte 58: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=58 hi=58
+byte 64: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=64 hi=64
+byte 65: a=true d=false x=true al=true an=true ws=false u=true l=false p=true lo=97 hi=65
+byte 70: a=true d=false x=true al=true an=true ws=false u=true l=false p=true lo=102 hi=70
+byte 71: a=true d=false x=false al=true an=true ws=false u=true l=false p=true lo=103 hi=71
+byte 90: a=true d=false x=false al=true an=true ws=false u=true l=false p=true lo=122 hi=90
+byte 91: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=91 hi=91
+byte 96: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=96 hi=96
+byte 97: a=true d=false x=true al=true an=true ws=false u=false l=true p=true lo=97 hi=65
+byte 102: a=true d=false x=true al=true an=true ws=false u=false l=true p=true lo=102 hi=70
+byte 103: a=true d=false x=false al=true an=true ws=false u=false l=true p=true lo=103 hi=71
+byte 122: a=true d=false x=false al=true an=true ws=false u=false l=true p=true lo=122 hi=90
+byte 123: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=123 hi=123
+byte 126: a=true d=false x=false al=false an=false ws=false u=false l=false p=true lo=126 hi=126
+byte 127: a=true d=false x=false al=false an=false ws=false u=false l=false p=false lo=127 hi=127
+byte 128: a=false d=false x=false al=false an=false ws=false u=false l=false p=false lo=128 hi=128
+byte 160: a=false d=false x=false al=false an=false ws=false u=false l=false p=false lo=160 hi=160
+byte 193: a=false d=false x=false al=false an=false ws=false u=false l=false p=false lo=193 hi=193
+byte 225: a=false d=false x=false al=false an=false ws=false u=false l=false p=false lo=225 hi=225
+byte 255: a=false d=false x=false al=false an=false ws=false u=false l=false p=false lo=255 hi=255
+slice_empty bad=0
+slice_single_lower bad=0
+slice_single_upper bad=0
+slice_lower_text hello, world! 09@[`{ azza
+slice_lower_idem bad=0
+slice_upper_text HELLO, WORLD! 09@[`{ AZZA
+slice_upper_idem bad=0
+slice_ws_lower bad=0
+slice_ws_upper bad=0
+slice_nul_high_lower bad=0
+slice_nul_high_upper bad=0
+slice_all_256_lower bad=0
+slice_all_256_upper bad=0
+slice_sub_lower bad=0
+slice_sub_upper bad=0

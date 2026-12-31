@@ -1,0 +1,68 @@
+filter
+min debug: debug info warn error
+min info: info warn error
+min warn: warn error
+min error: error
+fields
+written
+  1 writes [{"level":"info","msg":"started"}
+]
+written
+  1 writes [{"level":"warn","msg":"slow request","fields":{"path":"/a","ms":"912","level":"debug","ms":"again","":""}}
+]
+escapes
+written
+  1 writes [{"level":"info","msg":"","fields":{"":""}}
+]
+written
+  1 writes [{"level":"info","msg":"say \"hi\" to C:\\dir/","fields":{"say \"hi\" to C:\\dir/":"say \"hi\" to C:\\dir/"}}
+]
+written
+  1 writes [{"level":"info","msg":"\u0000\u0001\b\t\n\u000b\f\r\u001b[31m\u001f \u007f","fields":{"\u0000\u0001\b\t\n\u000b\f\r\u001b[31m\u001f \u007f":"\u0000\u0001\b\t\n\u000b\f\r\u001b[31m\u001f \u007f"}}
+]
+written
+  1 writes [{"level":"info","msg":"é 漢 😀 \u0080\u009f  ‧\u2028\u2029‪","fields":{"é 漢 😀 \u0080\u009f  ‧\u2028\u2029‪":"é 漢 😀 \u0080\u009f  ‧\u2028\u2029‪"}}
+]
+not UTF-8
+InvalidUtf8
+  0 writes []
+InvalidUtf8
+  0 writes []
+InvalidUtf8
+  0 writes []
+InvalidUtf8
+  0 writes []
+InvalidUtf8
+InvalidUtf8
+filtered
+  0 writes []
+storage
+written
+  1 writes [{"level":"error","msg":"a\u0001b","fields":{"k":"v\n","é":""}}
+]
+NoSpace
+written
+  1 writes [{"level":"info","msg":"fits"}
+]
+writers
+written
+  5 writes [{"level":"info","msg":"in pieces"}
+]
+Write BrokenPipe
+  1 writes []
+Write BrokenPipe
+  4 writes [{"level":"er]
+Write Other
+  1 writes []
+reuse
+written
+  1 writes [{"level":"info","msg":"kept"}
+]
+filtered
+  0 writes []
+allocation
+none
+written
+NoSpace
+  1 writes [{"level":"error","msg":"no \"allocation\"\n","fields":{"k":"é\u007f"}}
+]

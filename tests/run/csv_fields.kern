@@ -1,0 +1,389 @@
+//! phase: 6
+//! expect: output csv_fields
+// std/csv: fields, record ends and errors of literal inputs; unescape and
+// Writer with buffers one byte short and exactly large enough; every input
+// of up to five bytes over `a , " CR LF` against a state machine written
+// separately; and every such field of up to four bytes written and read back.
+module t
+import "std/csv"
+import "std/str"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+// shown prints s with CR, LF and tab made visible.
+func shown(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else if s[i] == 9u8 {
+            print_str("\\t")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+}
+
+func error(e: csv.Error) {
+    match e.kind {
+        StrayQuote => print_str("stray quote")
+        AfterQuote => print_str("text after quote")
+        Unterminated => print_str("unterminated")
+        BareReturn => print_str("bare return")
+    }
+    print_str(" at ")
+    num(e.at)
+}
+
+// show prints each field in brackets: q marks a quoted one, e an escaped
+// one, and | the end of a record.
+func show(label: view[]u8, input: view[]u8, delimiter: u8) {
+    print_str(label)
+    print_str(" {")
+    shown(input)
+    print_str("}")
+    scan := csv.Reader.new(delimiter)
+    while true {
+        match scan.next(input) {
+            Ok(found) => match found {
+                Some(f) => {
+                    print_str(" ")
+                    if f.quoted { print_str("q") }
+                    if f.escaped { print_str("e") }
+                    print_str("[")
+                    shown(csv.text(input, f))
+                    print_str("]")
+                    if f.last { print_str(" |") }
+                }
+                None => break
+            }
+            Err(e) => {
+                print_str(" ")
+                error(e)
+                // the same call again reports the same error
+                match scan.next(input) {
+                    Err(again) => { if again.at != e.at { print_str(" MOVED") } }
+                    Ok(f) => print_str(" RECOVERED")
+                }
+                break
+            }
+        }
+    }
+    println()
+}
+
+func unescaped(raw: view[]u8, room: usize) {
+    buf := Vec[u8].new()
+    buf.resize(room, 46u8)
+    print_str("unescape {")
+    print_str(raw)
+    print_str("} into ")
+    num(room)
+    var done: Option[usize] = None
+    with dst := buf.as_edit() { done = csv.unescape(raw, dst) }
+    match done {
+        Some(n) => {
+            print_str(": ")
+            num(n)
+        }
+        None => print_str(": none")
+    }
+    print_str(" {")
+    print_str(buf.as_view())
+    print_str("}")
+    println()
+}
+
+// wrote prints a write's result and the writer's position.
+func wrote(r: Result[(), csv.Full], at: usize) {
+    match r {
+        Ok(u) => print_str("ok")
+        Err(full) => {
+            print_str("needs ")
+            num(full.need)
+        }
+    }
+    print_str(" at ")
+    num(at)
+    println()
+}
+
+// token appends a field to a transcript: its bytes, then 1 at a record end
+// or 0 before another field. Neither value is in the alphabet.
+func token(log: edit[Vec[u8]], bytes: view[]u8, last: bool) {
+    log.extend(bytes)
+    if last { log.push(1u8) } else { log.push(0u8) }
+}
+
+func fault(log: edit[Vec[u8]], code: u8, at: usize) {
+    log.push(code)
+    log.push(truncate[u8](at))
+}
+
+// read_all is the reader's transcript of input.
+func read_all(input: view[]u8, delimiter: u8) -> Vec[u8] {
+    log := Vec[u8].new()
+    var scratch: [32]u8 = zero()
+    scan := csv.Reader.new(delimiter)
+    while true {
+        match scan.next(input) {
+            Ok(found) => match found {
+                Some(f) => {
+                    match csv.unescape(csv.text(input, f), scratch) {
+                        Some(n) => token(log, scratch[0usize:n], f.last)
+                        None => log.push(99u8)
+                    }
+                    // escaped is set exactly when unescaping shortens
+                    if f.escaped != (csv.unescaped_len(csv.text(input, f)) < f.hi - f.lo) { log.push(98u8) }
+                }
+                None => break
+            }
+            Err(e) => {
+                match e.kind {
+                    StrayQuote => fault(log, 2u8, e.at)
+                    AfterQuote => fault(log, 3u8, e.at)
+                    Unterminated => fault(log, 4u8, e.at)
+                    BareReturn => fault(log, 5u8, e.at)
+                }
+                break
+            }
+        }
+    }
+    return log
+}
+
+union State { Start; Bare; Quoted; Closed; Return }
+
+// machine is the same transcript from a byte-at-a-time state machine.
+func machine(input: view[]u8) -> Vec[u8] {
+    log := Vec[u8].new()
+    word := Vec[u8].new()
+    state := State.Start
+    pending := false  // a record has begun and not ended
+    opened := 0usize
+    for i in 0usize..len(input) {
+        b := input[i]
+        match state {
+            Quoted => {
+                if b == 34u8 { state = State.Closed } else { word.push(b) }
+                continue
+            }
+            Return => {
+                if b != 10u8 {
+                    fault(log, 5u8, i - 1usize)
+                    return log
+                }
+            }
+            Closed => {
+                if b == 34u8 {
+                    word.push(b)
+                    state = State.Quoted
+                    continue
+                }
+                if b == 97u8 {
+                    fault(log, 3u8, i)
+                    return log
+                }
+            }
+            Start => {
+                if b == 34u8 {
+                    opened = i
+                    pending = true
+                    state = State.Quoted
+                    continue
+                }
+            }
+            Bare => {
+                if b == 34u8 {
+                    fault(log, 2u8, i)
+                    return log
+                }
+            }
+        }
+        if b == 13u8 {
+            state = State.Return
+        } else if b == 44u8 || b == 10u8 {
+            token(log, word.as_view(), b == 10u8)
+            word.clear()
+            pending = b == 44u8
+            state = State.Start
+        } else {
+            word.push(b)
+            pending = true
+            state = State.Bare
+        }
+    }
+    match state {
+        Quoted => fault(log, 4u8, opened)
+        Return => fault(log, 5u8, len(input) - 1usize)
+        Start => { if pending { token(log, word.as_view(), true) } }
+        Bare => token(log, word.as_view(), true)
+        Closed => token(log, word.as_view(), true)
+    }
+    return log
+}
+
+// spell makes s the code'th string of n bytes over the alphabet.
+func spell(s: edit[Vec[u8]], n: usize, code: usize) {
+    letters := [97u8, 44u8, 34u8, 13u8, 10u8]
+    rest := code
+    s.clear()
+    for i in 0usize..n {
+        s.push(letters[rest % 5usize])
+        rest = rest / 5usize
+    }
+}
+
+func sweep_reader() {
+    s := Vec[u8].new()
+    total := 0usize
+    wrong := 0usize
+    count := 1usize
+    for n in 0usize..6usize {
+        for code in 0usize..count {
+            spell(s, n, code)
+            got := read_all(s.as_view(), 44u8)
+            want := machine(s.as_view())
+            if !str.equal(got.as_view(), want.as_view()) {
+                wrong = wrong + 1usize
+                if wrong < 5usize {
+                    print_str("differs {")
+                    shown(s.as_view())
+                    print_str("}")
+                    println()
+                }
+            }
+            total = total + 1usize
+        }
+        count = count * 5usize
+    }
+    print_str("reader sweep: ")
+    num(total)
+    print_str(" inputs, ")
+    num(wrong)
+    print_str(" wrong")
+    println()
+}
+
+// trip writes the records (x), (x, y) and (y, "", x) and reads them back.
+func trip(x: view[]u8, y: view[]u8, crlf: bool, buf: edit[]u8) -> Result[bool, csv.Full] {
+    w := csv.Writer.new(44u8, crlf)
+    w.field(buf, x)?
+    w.end_record(buf)?
+    w.field(buf, x)?
+    w.field(buf, y)?
+    w.end_record(buf)?
+    w.field(buf, y)?
+    w.field(buf, "")?
+    w.field(buf, x)?
+    w.end_record(buf)?
+    want := Vec[u8].new()
+    token(want, x, true)
+    token(want, x, false)
+    token(want, y, true)
+    token(want, y, false)
+    token(want, "", false)
+    token(want, x, true)
+    got := read_all(buf[0usize:w.written()], 44u8)
+    return Ok(str.equal(got.as_view(), want.as_view()))
+}
+
+func sweep_writer() {
+    x := Vec[u8].new()
+    y := Vec[u8].new()
+    var buf: [96]u8 = zero()
+    total := 0usize
+    wrong := 0usize
+    count := 1usize
+    for n in 0usize..5usize {
+        for code in 0usize..count {
+            spell(x, n, code)
+            spell(y, n, count - 1usize - code)
+            match trip(x.as_view(), y.as_view(), code % 2usize == 1usize, buf) {
+                Ok(same) => { if !same { wrong = wrong + 1usize } }
+                Err(full) => { wrong = wrong + 1usize }
+            }
+            total = total + 1usize
+        }
+        count = count * 5usize
+    }
+    print_str("writer sweep: ")
+    num(total)
+    print_str(" fields, ")
+    num(wrong)
+    print_str(" wrong")
+    println()
+}
+
+func main() -> i32 {
+    show("empty", "", 44u8)
+    show("one", "a", 44u8)
+    show("lf", "a,b\nc,d\n", 44u8)
+    show("crlf", "a,b\r\nc,d\r\n", 44u8)
+    show("mixed", "a\r\nb\nc", 44u8)
+    show("no final newline", "a,b\nc,d", 44u8)
+    show("empty fields", ",,\n,x,", 44u8)
+    show("trailing", "a,\nb,\r\n", 44u8)
+    show("blank lines", "\n\r\na\n\n", 44u8)
+    show("quoted", "\"a,b\",\"\",\"c\"", 44u8)
+    show("quoted end", "a,\"\"\n\"b\"\r\n", 44u8)
+    show("escaped", "\"say \"\"hi\"\"\",\"\"\"\"", 44u8)
+    show("embedded", "\"a\nb\r\nc\rd\",e\n", 44u8)
+    show("spaces", " a , b ", 44u8)
+    show("tab", "a,b\t\"c\td\"\t\n", 9u8)
+    show("pipe", "a|\"b|c\"|d,e", 124u8)
+
+    show("stray", "ab,c\"d\"", 44u8)
+    show("space before quote", "a, \"b\"", 44u8)
+    show("after", "\"a\"b,c", 44u8)
+    show("after space", "x\n\"a\" ,c", 44u8)
+    show("unterminated", "a,\"bc\nd", 44u8)
+    show("unterminated escape", "\"a\"\"", 44u8)
+    show("lone quote", "a\n\"", 44u8)
+    show("bare return", "a\rb", 44u8)
+    show("return at end", "a,b\r", 44u8)
+    show("return after quote", "\"a\"\r", 44u8)
+
+    unescaped("a\"\"b\"\"", 6usize)
+    unescaped("a\"\"b\"\"", 4usize)
+    unescaped("a\"\"b\"\"", 3usize)
+    unescaped("", 0usize)
+
+    print_str("delimiters")
+    for b in [44u8, 9u8, 0u8, 255u8, 34u8, 13u8, 10u8] { print_str(" "); print_bool(csv.valid_delimiter(b)) }
+    println()
+
+    var buf: [64]u8 = zero()
+    w := csv.Writer.new(9u8, true)
+    wrote(w.field(buf, "a,b"), w.written())
+    wrote(w.field(buf, ""), w.written())
+    wrote(w.field(buf, "c\td"), w.written())
+    wrote(w.field(buf, "\"q\"\n"), w.written())
+    wrote(w.end_record(buf), w.written())
+    wrote(w.field(buf, ""), w.written())
+    wrote(w.end_record(buf), w.written())
+    wrote(w.end_record(buf), w.written())
+    shown(buf[0usize:w.written()])
+    println()
+
+    // A buffer of eight bytes: the second field needs seven and four are left,
+    // so it goes in after the first is taken out, delimiter included.
+    var small: [8]u8 = zero()
+    for b in small { b = 46u8 }
+    v := csv.Writer.new(44u8, false)
+    wrote(v.field(small, "abcd"), v.written())
+    wrote(v.field(small, "x\"y"), v.written())
+    shown(small)
+    println()
+    v.rewind()
+    wrote(v.field(small, "x\"y"), v.written())
+    wrote(v.end_record(small), v.written())
+    shown(small)
+    println()
+    wrote(v.end_record(small), v.written())
+
+    sweep_reader()
+    sweep_writer()
+    return 0i32
+}

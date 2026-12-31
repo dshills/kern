@@ -1,0 +1,71 @@
+enc empty into empty 0
+enc_up empty into empty 0
+dec empty into empty 0
+enc empty sentinel 0
+enc empty sentinel intact true
+enc_up empty sentinel 0
+enc_up empty sentinel intact true
+dec empty sentinel 0
+dec empty sentinel intact true
+vec f lo 2 66 tail=true
+vec fo lo 4 666f tail=true
+vec foo lo 6 666f6f tail=true
+vec foob lo 8 666f6f62 tail=true
+vec fooba lo 10 666f6f6261 tail=true
+vec foobar lo 12 666f6f626172 tail=true
+vec foobar up 12 666F6F626172 tail=true
+dec exact foobar 6
+dec exact foobar eq true
+dec mixed 12
+dec mixed eq true
+dec mixed tail intact true
+nul single lo 2 00 tail=true
+nul triple up 6 000000 tail=true
+nul mixed lo 14 000100ff006100 tail=true
+nul mixed up 14 000100FF006100 tail=true
+nul enc exact 14
+nul dec 7
+nul dec eq true
+nul dec tail intact true
+all enc lo 512
+all enc up 512
+all lo bad 0
+all up bad 0
+all lo head 000102030405060708090a0b0c0d0e0f
+all lo tail f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+all up head 000102030405060708090A0B0C0D0E0F
+all up tail F0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF
+all dec lo 256
+all dec up 256
+all dec alt 256
+all dec lo eq true
+all dec up eq true
+all dec alt eq true
+err enc cap 0 none
+err enc cap 1 none
+err enc cap 1 intact true
+err enc cap 7 none
+err enc cap 7 intact true
+err enc_up cap 1 none
+err enc_up cap 1 intact true
+err enc_up cap 7 none
+err enc_up cap 7 intact true
+err dec cap 0 none
+err dec cap 3 none
+err dec cap 3 intact true
+err dec odd 1 none
+err dec odd 1 intact true
+err dec odd 3 none
+err dec odd 3 intact true
+err dec odd 7 none
+err dec odd 7 intact true
+err dec late bad none
+err dec late bad intact true
+err dec late nul none
+err dec late nul intact true
+err dec 0x prefix none
+err dec 0x intact true
+err dec spaces none
+err dec spaces intact true
+exhaustive valid bad 0
+exhaustive mut bad 0

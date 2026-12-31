@@ -1,0 +1,217 @@
+// std/url: lexical splitting of URI references and percent-encoding, by
+// RFC 3986. Imported with `import "std/url"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is a scan of bytes. Nothing allocates, uses the network,
+// or interprets a component: hosts are neither validated nor resolved,
+// international names are not converted, and case, dot segments and escapes
+// are left as written.
+//
+//     parts := url.split(s)
+//     print_str(url.text(s, parts.path))
+//     match parts.query {
+//         Some(q) => print_str(url.text(s, q)) // may be empty: "a?"
+//         None => println()                    // no "?" at all: "a"
+//     }
+//
+// Split first and decode each component after: an escape can stand for a
+// delimiter ("a%2Fb" is one path segment), and decoding first loses that.
+module url
+
+import "std/ascii"
+import "std/str"
+
+// Span is the bytes lo..hi of the reference that was split.
+struct Span { lo: usize; hi: usize }
+
+// text reads a span from s, which must be the reference that was split.
+func text(s: view[]u8, at: Span) -> view[]u8 { return s[at.lo:at.hi] }
+
+// Parts is a reference in its five components, without the delimiters
+// around them. None is a component that is absent, and an empty span one
+// that is present and empty: "a?" has an empty query and "a" has none. The
+// path is always present, though it may be empty.
+struct Parts {
+    scheme: Option[Span]    // before ":"
+    authority: Option[Span] // after "//"; user, host and port undivided
+    path: Span              // begins with its "/", if it has one
+    query: Option[Span]     // after "?"
+    fragment: Option[Span]  // after "#"
+}
+
+// split divides an absolute URI or a relative reference. Every byte string
+// has exactly one division, so there is no error, and a result does not
+// mean that s is a valid URI: bytes RFC 3986 forbids, such as a space, a
+// NUL or a malformed escape, stay in the component they are found in.
+//
+//   - The first "#" begins the fragment and the first "?" before it the
+//     query. Later ones are part of the component they are in.
+//   - A scheme is a letter, then letters, digits, "+", "-" or ".", up to a
+//     ":". Anything else before a ":" belongs to the path: "1a:b" and ":b"
+//     are paths. "localhost:80" has the scheme "localhost".
+//   - "//" at the front, or right after the scheme, begins the authority,
+//     which ends at the next "/". Brackets are not matched: "[::1]:80" is
+//     returned whole. "\" is not a "/".
+//
+// Writing the present components back with their delimiters gives s again,
+// byte for byte.
+func split(s: view[]u8) -> Parts {
+    end := len(s)
+    var fragment: Option[Span] = None
+    match str.find_byte(s, 35u8) {
+        Some(k) => {
+            fragment = Some(Span { lo: k + 1usize, hi: end })
+            end = k
+        }
+        None => {}
+    }
+    var query: Option[Span] = None
+    match str.find_byte(s[0usize:end], 63u8) {
+        Some(k) => {
+            query = Some(Span { lo: k + 1usize, hi: end })
+            end = k
+        }
+        None => {}
+    }
+    at := 0usize
+    var scheme: Option[Span] = None
+    colon := scheme_end(s[0usize:end])
+    if colon > 0usize {
+        scheme = Some(Span { lo: 0usize, hi: colon })
+        at = colon + 1usize
+    }
+    var authority: Option[Span] = None
+    if str.starts_with(s[at:end], "//") {
+        lo := at + 2usize
+        at = end
+        match str.find_byte(s[lo:end], 47u8) {
+            Some(k) => at = lo + k
+            None => {}
+        }
+        authority = Some(Span { lo: lo, hi: at })
+    }
+    return Parts { scheme: scheme, authority: authority, path: Span { lo: at, hi: end }, query: query, fragment: fragment }
+}
+
+// Error is why encode or decode wrote nothing.
+union Error {
+    NoSpace           // dst is shorter than the result
+    BadEscape(usize)  // src has a "%" at this index without two hex digits
+}
+
+// is_unreserved reports whether b is an ASCII letter or digit, "-", ".",
+// "_" or "~": the bytes that mean the same escaped or not.
+func is_unreserved(b: u8) -> bool {
+    return ascii.is_alpha(b) || ascii.is_digit(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+// encoded_len reports NoSpace if the encoded length cannot fit in usize.
+func encoded_len(src: view[]u8) -> Result[usize, Error] {
+    n := len(src)
+    for b in src {
+        if !is_unreserved(b) {
+            match checked_add(n, 2usize) {
+                Some(size) => n = size
+                None => return Err(NoSpace)
+            }
+        }
+    }
+    return Ok(n)
+}
+
+// encode writes src to the front of dst as the text of one component and
+// returns the length written. Unreserved bytes are kept and every other
+// byte becomes "%" and two uppercase hex digits. That includes "/", "%" and
+// a space ("%20", never "+"), so pass one path segment or one query name or
+// value, not a whole path or URL, and nothing already encoded.
+//
+// If dst is too short the result is Err(NoSpace) and dst is unchanged. Bytes
+// of dst past the length returned are never touched.
+func encode(src: view[]u8, dst: edit[]u8) -> Result[usize, Error] {
+    if encoded_len(src)? > len(dst) { return Err(NoSpace) }
+    at := 0usize
+    for b in src {
+        if is_unreserved(b) {
+            dst[at] = b
+            at = at + 1usize
+        } else {
+            dst[at] = 37u8
+            dst[at + 1usize] = hex_digit(b >> 4u32)
+            dst[at + 2usize] = hex_digit(b & 15u8)
+            at = at + 3usize
+        }
+    }
+    return Ok(at)
+}
+
+// decoded_len is the length of src decoded, or Err(BadEscape) at the first
+// "%" that two hex digits do not follow.
+func decoded_len(src: view[]u8) -> Result[usize, Error] {
+    n := 0usize
+    i := 0usize
+    while i < len(src) {
+        if src[i] == 37u8 {
+            if len(src) - i < 3usize { return Err(BadEscape(i)) }
+            if hex_value(src[i + 1usize]) > 15u8 || hex_value(src[i + 2usize]) > 15u8 { return Err(BadEscape(i)) }
+            i = i + 2usize
+        }
+        i = i + 1usize
+        n = n + 1usize
+    }
+    return Ok(n)
+}
+
+// decode writes src to the front of dst with each escape replaced by the
+// byte it names, in either case of hex digit, and returns the length
+// written. Every other byte is copied, "+" too: a form's "+" for a space is
+// not part of RFC 3986. It decodes once ("%2541" is "%41"), and the result
+// is any bytes at all, with NUL, "/" or invalid UTF-8 among them.
+//
+// On an error dst is unchanged. A malformed escape anywhere in src is
+// reported before a dst that is too short. Bytes of dst past the length
+// returned are never touched.
+func decode(src: view[]u8, dst: edit[]u8) -> Result[usize, Error] {
+    if decoded_len(src)? > len(dst) { return Err(NoSpace) }
+    at := 0usize
+    i := 0usize
+    while i < len(src) {
+        b := src[i]
+        if b == 37u8 {
+            b = hex_value(src[i + 1usize]) << 4u32 | hex_value(src[i + 2usize])
+            i = i + 2usize
+        }
+        dst[at] = b
+        at = at + 1usize
+        i = i + 1usize
+    }
+    return Ok(at)
+}
+
+// scheme_end is the index of the ":" that ends the scheme at the front of
+// s, or 0 when there is no scheme.
+func scheme_end(s: view[]u8) -> usize {
+    if len(s) == 0usize || !ascii.is_alpha(s[0usize]) { return 0usize }
+    i := 1usize
+    while i < len(s) {
+        b := s[i]
+        if b == 58u8 { return i }
+        if !(ascii.is_alpha(b) || ascii.is_digit(b) || b == 43u8 || b == 45u8 || b == 46u8) { return 0usize }
+        i = i + 1usize
+    }
+    return 0usize
+}
+
+
+// hex_digit is the uppercase digit for a value below 16.
+func hex_digit(v: u8) -> u8 {
+    if v < 10u8 { return v + 48u8 }
+    return v + 55u8
+}
+
+// hex_value is the value of a hex digit, or 255 for any other byte.
+func hex_value(b: u8) -> u8 {
+    if ascii.is_digit(b) { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    return 255u8
+}

@@ -1,0 +1,95 @@
+// std/ascii: safe, allocation-free byte-level ASCII classification and case
+// conversion on u8 and in-place ASCII case conversion on edit[]u8.
+// Imported with `import "std/ascii"`; every declaration is exported
+// (spec/types.md §1).
+//
+// All predicates operate strictly on 7-bit US-ASCII byte values (0..=127):
+// non-ASCII high bytes (128..=255) return false from every classification
+// function and are left unchanged by every case-conversion function.
+module ascii
+
+// is_ascii reports whether b is a 7-bit ASCII byte (0..=127, 0x00..=0x7f).
+func is_ascii(b: u8) -> bool {
+    return b <= 127u8
+}
+
+// is_digit reports whether b is an ASCII decimal digit ('0'..'9', 48..=57).
+func is_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8
+}
+
+// is_hex_digit reports whether b is an ASCII hexadecimal digit:
+// '0'..'9' (48..=57), 'A'..'F' (65..=70), or 'a'..'f' (97..=102).
+func is_hex_digit(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+// is_alpha reports whether b is an ASCII letter:
+// 'A'..'Z' (65..=90) or 'a'..'z' (97..=122).
+func is_alpha(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+// is_alnum reports whether b is an ASCII letter or decimal digit:
+// '0'..'9' (48..=57), 'A'..'Z' (65..=90), or 'a'..'z' (97..=122).
+func is_alnum(b: u8) -> bool {
+    return is_alpha(b) || is_digit(b)
+}
+
+// is_whitespace reports whether b is an ASCII whitespace byte:
+// space (' ', 32), horizontal tab (HT, 9), line feed (LF, 10),
+// vertical tab (VT, 11), form feed (FF, 12), or carriage return (CR, 13).
+func is_whitespace(b: u8) -> bool {
+    return b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+// is_upper reports whether b is an ASCII uppercase letter ('A'..'Z', 65..=90).
+func is_upper(b: u8) -> bool {
+    return b >= 65u8 && b <= 90u8
+}
+
+// is_lower reports whether b is an ASCII lowercase letter ('a'..'z', 97..=122).
+func is_lower(b: u8) -> bool {
+    return b >= 97u8 && b <= 122u8
+}
+
+// is_printable reports whether b is a printable ASCII byte:
+// space (' ', 32) through tilde ('~', 126), inclusive. Control bytes
+// (0..=31), DEL (127), and non-ASCII high bytes (128..=255) return false.
+func is_printable(b: u8) -> bool {
+    return b >= 32u8 && b <= 126u8
+}
+
+// to_lower folds an ASCII uppercase letter ('A'..'Z', 65..=90) to its
+// lowercase counterpart ('a'..'z', 97..=122). All other bytes, including
+// control bytes and non-ASCII high bytes (128..=255), are returned unchanged.
+func to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    return b
+}
+
+// to_upper folds an ASCII lowercase letter ('a'..'z', 97..=122) to its
+// uppercase counterpart ('A'..'Z', 65..=90). All other bytes, including
+// control bytes and non-ASCII high bytes (128..=255), are returned unchanged.
+func to_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { return b - 32u8 }
+    return b
+}
+
+// lowercase folds every ASCII uppercase byte ('A'..'Z', 65..=90) in s to
+// lowercase ('a'..'z', 97..=122) in place. All other bytes, including NUL
+// and non-ASCII high bytes (128..=255), are left unchanged.
+func lowercase(s: edit[]u8) {
+    for b in s {
+        if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+    }
+}
+
+// uppercase folds every ASCII lowercase byte ('a'..'z', 97..=122) in s to
+// uppercase ('A'..'Z', 65..=90) in place. All other bytes, including NUL
+// and non-ASCII high bytes (128..=255), are left unchanged.
+func uppercase(s: edit[]u8) {
+    for b in s {
+        if b >= 97u8 && b <= 122u8 { b = b - 32u8 }
+    }
+}

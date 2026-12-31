@@ -1,0 +1,278 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph: topological order, dependency closure and cycles over CSR
+// graphs, malformed input, allocation failure, a chain far deeper than the
+// native stack, and generated graphs compared with a naive reachability.
+module run
+import "std/graph"
+
+func print_ids(ids: view[]usize) {
+    print_str("[")
+    for i in 0usize..len(ids) {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(ids[i]))
+    }
+    print_str("]")
+}
+
+func print_at(what: view[]u8, at: usize) {
+    print_str(what)
+    print_str(" at ")
+    print_u64(u64(at))
+}
+
+func show(label: view[]u8, s: view[graph.Sorter], r: Result[(), graph.GraphErr]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(u) => print_str("ok")
+        Err(e) => {
+            match e {
+                BadOffset(at) => print_at("bad offset", at)
+                BadPrereq(at) => print_at("bad prereq", at)
+                BadRoot(at) => print_at("bad root", at)
+                Cycle => print_str("cycle")
+                NoMemory => print_str("no memory")
+            }
+        }
+    }
+    print_str(" order=")
+    print_ids(s.order())
+    print_str(" cycle=")
+    print_ids(s.cycle())
+    println()
+}
+
+func sort(label: view[]u8, s: edit[graph.Sorter], offsets: view[]usize, prereqs: view[]usize) {
+    r := s.sort(offsets, prereqs)
+    show(label, s, r)
+}
+
+func closure(label: view[]u8, s: edit[graph.Sorter], offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) {
+    r := s.closure(offsets, prereqs, roots)
+    show(label, s, r)
+}
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func needs(offsets: view[]usize, prereqs: view[]usize, v: usize, w: usize) -> bool {
+    for e in offsets[v]..offsets[v + 1usize] {
+        if prereqs[e] == w { return true }
+    }
+    return false
+}
+
+// check_order: each node once, after everything it needs. Returns whether
+// each node is in the order.
+func check_order(offsets: view[]usize, prereqs: view[]usize, order: view[]usize) -> Vec[bool] {
+    placed := Vec[bool].new()
+    placed.resize(len(offsets) - 1usize, false)
+    for v in order {
+        check(!placed.as_view()[v], "a node is ordered twice")
+        for e in offsets[v]..offsets[v + 1usize] {
+            check(placed.get(prereqs[e]), "a node precedes its prerequisite")
+        }
+        placed.at(v) = true
+    }
+    return placed
+}
+
+func check_cycle(offsets: view[]usize, prereqs: view[]usize, cycle: view[]usize) {
+    n := len(cycle)
+    check(n > 0usize, "a cycle is empty")
+    for i in 0usize..n {
+        check(needs(offsets, prereqs, cycle[i], cycle[(i + 1usize) % n]), "a cycle's edge is missing")
+        for j in 0usize..i { check(cycle[i] != cycle[j], "a cycle repeats a node") }
+    }
+}
+
+// reach marks what the marked nodes need, by repeating until nothing changes.
+func reach(offsets: view[]usize, prereqs: view[]usize, marks: edit[Vec[bool]]) {
+    var changed: bool = true
+    while changed {
+        changed = false
+        for v in 0usize..len(offsets) - 1usize {
+            if marks.get(v) {
+                for e in offsets[v]..offsets[v + 1usize] {
+                    if !marks.as_view()[prereqs[e]] {
+                        marks.at(prereqs[e]) = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// cyclic: some marked node can be reached from one of its prerequisites.
+func cyclic(offsets: view[]usize, prereqs: view[]usize, marks: view[Vec[bool]]) -> bool {
+    n := len(offsets) - 1usize
+    for v in 0usize..n {
+        if marks.get(v) {
+            from := Vec[bool].new()
+            from.resize(n, false)
+            for e in offsets[v]..offsets[v + 1usize] { from.at(prereqs[e]) = true }
+            reach(offsets, prereqs, from)
+            if from.get(v) { return true }
+        }
+    }
+    return false
+}
+
+func roll(seed: edit[u64], bound: usize) -> usize {
+    seed = wrapping_add(wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    return usize((seed >> 33u32) % u64(bound))
+}
+
+func generated(s: edit[graph.Sorter]) {
+    var seed: u64 = 7u64
+    var sorted: usize = 0usize
+    var refused: usize = 0usize
+    for round in 0usize..80usize {
+        n := 1usize + roll(seed, 7usize)
+        offsets := Vec[usize].new()
+        prereqs := Vec[usize].new()
+        offsets.push(0usize)
+        for v in 0usize..n {
+            for k in 0usize..roll(seed, 3usize) { prereqs.push(roll(seed, n)) }
+            offsets.push(prereqs.len())
+        }
+        for whole in 0usize..2usize {
+            marks := Vec[bool].new()
+            marks.resize(n, whole == 1usize)
+            var ok: bool = false
+            if whole == 1usize {
+                match s.sort(offsets.as_view(), prereqs.as_view()) {
+                    Ok(u) => { ok = true }
+                    Err(e) => { }
+                }
+            } else {
+                root := roll(seed, n)
+                roots := [root, root]
+                marks.at(root) = true
+                match s.closure(offsets.as_view(), prereqs.as_view(), roots) {
+                    Ok(u) => { ok = true }
+                    Err(e) => { }
+                }
+            }
+            reach(offsets.as_view(), prereqs.as_view(), marks)
+            check(ok != cyclic(offsets.as_view(), prereqs.as_view(), marks), "wrong verdict")
+            if ok {
+                sorted = sorted + 1usize
+                placed := check_order(offsets.as_view(), prereqs.as_view(), s.order())
+                for v in 0usize..n { check(placed.get(v) == marks.get(v), "wrong nodes ordered") }
+                check(len(s.cycle()) == 0usize, "a cycle after success")
+            } else {
+                refused = refused + 1usize
+                check_cycle(offsets.as_view(), prereqs.as_view(), s.cycle())
+                check(len(s.order()) == 0usize, "an order after a cycle")
+            }
+        }
+    }
+    print_str("generated: ordered=")
+    print_u64(u64(sorted))
+    print_str(" cyclic=")
+    print_u64(u64(refused))
+    println()
+}
+
+// deep: 0 needs 1 needs 2 and so on; then the last node needs the first.
+func deep(s: edit[graph.Sorter]) {
+    n := 20000usize
+    offsets := Vec[usize].new()
+    prereqs := Vec[usize].new()
+    offsets.push(0usize)
+    for v in 1usize..n {
+        prereqs.push(v)
+        offsets.push(prereqs.len())
+    }
+    offsets.push(prereqs.len())
+    match s.sort(offsets.as_view(), prereqs.as_view()) {
+        Ok(u) => { }
+        Err(e) => check(false, "a deep chain is refused")
+    }
+    check(len(s.order()) == n, "a deep chain is cut short")
+    for i in 0usize..len(s.order()) { check(s.order()[i] == n - 1usize - i, "a deep chain is out of order") }
+
+    prereqs.push(0usize)
+    offsets.at(n) = n
+    match s.sort(offsets.as_view(), prereqs.as_view()) {
+        Ok(u) => check(false, "a deep cycle is accepted")
+        Err(e) => { }
+    }
+    print_str("deep: cycle of ")
+    print_u64(u64(len(s.cycle())))
+    println()
+}
+
+func main() {
+    s := graph.Sorter.new()
+    none := Vec[usize].new()
+
+    // 0 needs 3 and 1, 1 needs 3 (twice) and 2, 4 is isolated, 5 needs 0.
+    offsets := [0usize, 2usize, 5usize, 5usize, 5usize, 5usize, 6usize]
+    prereqs := [3usize, 1usize, 3usize, 3usize, 2usize, 0usize]
+    one := [1usize]
+    repeated := [4usize, 1usize, 4usize]
+    outside := [0usize, 6usize, 7usize]
+    show("fresh", s, Ok(()))
+    sort("sort", s, offsets, prereqs)
+    closure("closure 1", s, offsets, prereqs, one)
+    closure("closure 4 1 4", s, offsets, prereqs, repeated)
+    closure("closure none", s, offsets, prereqs, none.as_view())
+    closure("bad root", s, offsets, prereqs, outside)
+
+    empty := [0usize]
+    apart := [0usize, 0usize, 0usize, 0usize]
+    sort("no nodes", s, empty, none.as_view())
+    sort("isolated", s, apart, none.as_view())
+
+    // 0 needs 1; 1, 2 and 3 need each other in turn; 4 needs itself; 5 nothing.
+    looped := [0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 5usize]
+    back := [1usize, 2usize, 3usize, 1usize, 4usize]
+    five_three := [5usize, 3usize]
+    four := [4usize]
+    five := [5usize]
+    sort("cycle", s, looped, back)
+    closure("cycle from 3", s, looped, back, five_three)
+    closure("self", s, looped, back, four)
+    closure("cycle not reached", s, looped, back, five)
+
+    two := [0usize, 1usize]
+    late := [1usize, 2usize]
+    falling := [0usize, 2usize, 1usize, 2usize]
+    past := [0usize, 3usize, 1usize, 2usize]
+    short := [0usize, 1usize, 1usize]
+    single := [0usize, 2usize]
+    sort("no offsets", s, none.as_view(), none.as_view())
+    sort("first offset", s, late, two)
+    sort("decreasing", s, falling, two)
+    sort("past the end", s, past, two)
+    sort("edges left over", s, short, two)
+    sort("prereq", s, single, two)
+    sort("no nodes, edges", s, empty, two)
+
+    small := graph.Sorter.new()
+    testing.fail_next_alloc()
+    sort("oom", small, offsets, prereqs)
+    sort("after oom", small, offsets, prereqs)
+    // The workspace is large enough now, so the failure stays pending until
+    // try_reserve asks for more.
+    testing.fail_next_alloc()
+    closure("reused", small, offsets, prereqs, five)
+    match small.try_reserve(1000usize) {
+        Ok(u) => check(false, "try_reserve did not allocate")
+        Err(e) => { }
+    }
+    show("kept", small, Ok(()))
+
+    generated(s)
+    deep(s)
+}

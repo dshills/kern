@@ -1,0 +1,224 @@
+// std/graph: dependency order over dense node ids.
+// Imported with `import "std/graph"`.
+//
+// A graph of n nodes, named 0..n, is two arrays in compressed sparse row
+// form. prereqs[offsets[v]:offsets[v + 1]] are the nodes that node v needs
+// before it. offsets therefore has n + 1 entries: it starts at 0, never
+// decreases and ends at len(prereqs). A graph without nodes is offsets
+// [0]. A node may need nothing, and may name the same prerequisite twice.
+//
+//     // 0 needs 1 and 2; 1 needs 2; 2 needs nothing
+//     offsets := [0usize, 2usize, 3usize, 3usize]
+//     prereqs := [1usize, 2usize, 2usize]
+//     s := graph.Sorter.new()
+//     match s.sort(offsets, prereqs) {
+//         Ok(u) => run(s.order())         // 2, 1, 0
+//         Err(e) => report(e, s.cycle())
+//     }
+//
+// Every operation is iterative, so depth is limited by memory and not by
+// the native stack, and takes O(V + E) time and O(V) space.
+module graph
+
+// GraphErr is why a graph could not be ordered.
+union GraphErr {
+    // offsets[at] is wrong: absent (offsets is empty), not 0 at the start,
+    // smaller than the entry before it, past the end of prereqs, or, for
+    // the last entry, not len(prereqs). at is the first such index.
+    BadOffset(usize)
+    // prereqs[at] is not a node. at is the first such index.
+    BadPrereq(usize)
+    // roots[at] is not a node. at is the first such index.
+    BadRoot(usize)
+    // The nodes to be ordered need each other; Sorter.cycle names them.
+    Cycle
+    // The workspace could not be allocated.
+    NoMemory
+}
+
+// check validates a graph, reporting offsets before prereqs, and returns
+// its number of nodes. sort and closure do this themselves.
+func check(offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
+    if len(offsets) == 0usize { return Err(BadOffset(0usize)) }
+    n := len(offsets) - 1usize
+    edges := len(prereqs)
+    if offsets[0usize] != 0usize { return Err(BadOffset(0usize)) }
+    var before: usize = 0usize
+    for i in 0usize..len(offsets) {
+        at := offsets[i]
+        if at < before || at > edges { return Err(BadOffset(i)) }
+        before = at
+    }
+    if before != edges { return Err(BadOffset(n)) }
+    for i in 0usize..edges {
+        if prereqs[i] >= n { return Err(BadPrereq(i)) }
+    }
+    return Ok(n)
+}
+
+// Loop is the part of the walk's path, path[from:to], that is a cycle.
+struct Loop { from: usize; to: usize }
+
+// The states of a node during a walk.
+const FRESH: u8 = 0u8
+const ON_PATH: u8 = 1u8
+const ORDERED: u8 = 2u8
+
+// walk writes root and all it needs, less what is already ordered, to sorted
+// from index done on, and returns the new number of ordered nodes. It is a
+// depth-first walk with path as its stack: each node on the path needs the
+// one after it, and next[v] is the first edge of v not yet followed. A node
+// is on the path at most once, so a path of one slot per node is enough.
+func walk(offsets: view[]usize, prereqs: view[]usize, root: usize, done: usize, state: edit[]u8, next: edit[]usize, path: edit[]usize, sorted: edit[]usize) -> Result[usize, Loop] {
+    var count: usize = done
+    if state[root] != FRESH { return Ok(count) }
+    state[root] = ON_PATH
+    path[0usize] = root
+    var depth: usize = 1usize
+    while depth > 0usize {
+        node := path[depth - 1usize]
+        edge := next[node]
+        if edge == offsets[node + 1usize] {
+            state[node] = ORDERED
+            sorted[count] = node
+            count = count + 1usize
+            depth = depth - 1usize
+            continue
+        }
+        next[node] = edge + 1usize
+        need := prereqs[edge]
+        if state[need] == ON_PATH {
+            var from: usize = 0usize
+            while path[from] != need { from = from + 1usize }
+            return Err(Loop { from: from, to: depth })
+        }
+        if state[need] == FRESH {
+            state[need] = ON_PATH
+            path[depth] = need
+            depth = depth + 1usize
+        }
+    }
+    return Ok(count)
+}
+
+// Sorter orders graphs. It owns the workspace and the last result, and may
+// be used again for any graph: memory is allocated only for a graph with
+// more nodes than any before it.
+//
+// The buffers' lengths are those of the last graph walked. The result is
+// sorted[0:count], and the cycle path[loop_from:loop_to]; at most one of the
+// two is not empty.
+struct Sorter nocopy {
+    state: Vec[u8]
+    next: Vec[usize]
+    path: Vec[usize]
+    sorted: Vec[usize]
+    count: usize
+    loop_from: usize
+    loop_to: usize
+}
+
+impl Sorter {
+    // new is a sorter with no workspace; it allocates nothing.
+    func new() -> Sorter {
+        return Sorter {
+            state: Vec[u8].new(), next: Vec[usize].new(), path: Vec[usize].new(), sorted: Vec[usize].new(),
+            count: 0usize, loop_from: 0usize, loop_to: 0usize
+        }
+    }
+
+    // try_reserve allocates the workspace for graphs of up to nodes nodes,
+    // after which sort and closure do not allocate for them. On Err the
+    // sorter is still usable, and so is its last result.
+    func try_reserve(edit self, nodes: usize) -> Result[(), AllocErr] {
+        self.state.try_reserve(nodes)?
+        self.next.try_reserve(nodes)?
+        self.path.try_reserve(nodes)?
+        self.sorted.try_reserve(nodes)?
+        return Ok(())
+    }
+
+    // sort orders every node, each after all of its prerequisites; order
+    // returns the result.
+    //
+    // The order depends on nothing but the arguments. It is the depth-first
+    // one: nodes are taken from 0 up, and each is preceded by those of its
+    // prerequisites not yet ordered, in the order prereqs lists them.
+    //
+    // On Err the order is empty.
+    func sort(edit self, offsets: view[]usize, prereqs: view[]usize) -> Result[(), GraphErr] {
+        n := self.begin(offsets, prereqs)?
+        for v in 0usize..n { self.visit(offsets, prereqs, v)? }
+        return Ok(())
+    }
+
+    // closure orders the roots and everything they need, directly or not,
+    // and no other node; order returns the result. Roots are taken in the
+    // order given, and prerequisites as in sort. A repeated root counts
+    // once, and no roots give an empty order.
+    //
+    // The whole graph is validated, but only a cycle that the roots reach
+    // is an error: use sort to look for one anywhere. On Err the order is
+    // empty.
+    func closure(edit self, offsets: view[]usize, prereqs: view[]usize, roots: view[]usize) -> Result[(), GraphErr] {
+        n := self.begin(offsets, prereqs)?
+        for i in 0usize..len(roots) {
+            if roots[i] >= n { return Err(BadRoot(i)) }
+        }
+        for i in 0usize..len(roots) { self.visit(offsets, prereqs, roots[i])? }
+        return Ok(())
+    }
+
+    // order is the result of the last sort or closure, prerequisites first;
+    // empty if it failed.
+    func order(view self) -> view[]usize { return self.sorted.as_view()[0usize:self.count] }
+
+    // cycle is the cycle that made the last sort or closure fail with
+    // Cycle, and is empty after any other outcome. Each node needs the one
+    // after it and the last needs the first; no node is repeated, so a node
+    // that needs itself is a cycle of one. It is the first cycle the walk
+    // closes, starting from the node of it that the walk reached first: not
+    // necessarily the shortest, nor the only one.
+    func cycle(view self) -> view[]usize { return self.path.as_view()[self.loop_from:self.loop_to] }
+
+    // begin forgets the last result, validates the graph and prepares the
+    // workspace for a walk of it, returning the number of nodes.
+    func begin(edit self, offsets: view[]usize, prereqs: view[]usize) -> Result[usize, GraphErr] {
+        self.count = 0usize
+        self.loop_from = 0usize
+        self.loop_to = 0usize
+        n := check(offsets, prereqs)?
+        match self.prepare(offsets[0usize:n]) {
+            Ok(u) => return Ok(n)
+            Err(e) => return Err(NoMemory)
+        }
+    }
+
+    // prepare marks every node fresh with all its edges to follow. starts
+    // holds each node's first edge.
+    func prepare(edit self, starts: view[]usize) -> Result[(), AllocErr] {
+        n := len(starts)
+        self.try_reserve(n)?
+        self.state.try_resize(0usize, FRESH)?
+        self.state.try_resize(n, FRESH)?
+        self.next.try_resize(0usize, 0usize)?
+        self.next.try_extend(starts)?
+        self.path.try_resize(n, 0usize)?
+        self.sorted.try_resize(n, 0usize)?
+        return Ok(())
+    }
+
+    // visit orders root and what it needs, or records the cycle met.
+    func visit(edit self, offsets: view[]usize, prereqs: view[]usize, root: usize) -> Result[(), GraphErr] {
+        match walk(offsets, prereqs, root, self.count, self.state.as_edit(), self.next.as_edit(), self.path.as_edit(), self.sorted.as_edit()) {
+            Ok(count) => { self.count = count }
+            Err(found) => {
+                self.count = 0usize
+                self.loop_from = found.from
+                self.loop_to = found.to
+                return Err(Cycle)
+            }
+        }
+        return Ok(())
+    }
+}

@@ -1,0 +1,271 @@
+// std/csv: a lexical reader and writer for delimiter-separated text (CSV,
+// TSV and the like). Imported with `import "std/csv"`. It turns bytes into
+// fields and fields into bytes; headers, column counts and types are the
+// caller's, and nothing here reads files or allocates.
+//
+// The reader returns each field as offsets (Field) into the input. Text
+// borrows the bytes from there, and only a field that holds a doubled quote
+// has to be copied, by unescape, to be read:
+//
+//     scan := csv.Reader.new(44u8) // ',', or 9u8 for tabs
+//     while true {
+//         match scan.next(input)? {
+//             Some(f) => {
+//                 if f.escaped {
+//                     // scratch of len(csv.text(input, f)) bytes is enough
+//                     match csv.unescape(csv.text(input, f), scratch) {
+//                         Some(n) => use_field(scratch[0usize:n])
+//                         None => grow_scratch()
+//                     }
+//                 } else {
+//                     use_field(csv.text(input, f))
+//                 }
+//                 if f.last { end_of_record() }
+//             }
+//             None => break
+//         }
+//     }
+//
+// The format is RFC 4180's, with any delimiter and either line ending:
+//
+//   - A record ends at LF, at CRLF or at the end of the input, and one input
+//     may mix them. A line ending at the end of the input starts no further
+//     record, so "a\n" and "a" are both one record; empty input has none.
+//   - An empty line is a record of one empty field, not skipped.
+//   - A delimiter always has a field on both sides: "a," is "a" and "".
+//   - A field whose first byte is `"` runs to the closing `"`. Between them
+//     delimiters, CR and LF are ordinary bytes and `""` stands for one `"`.
+//   - Every other byte is data: spaces are kept, bytes need not be UTF-8,
+//     and a byte order mark is part of the first field, so slice it off.
+//
+// Anything else is an error; see ErrKind.
+module csv
+
+import "std/str"
+
+// valid_delimiter reports whether b can separate fields: any byte except
+// `"`, CR and LF. Reader.new and Writer.new trap on those three, so check a
+// delimiter that comes from a user first.
+func valid_delimiter(b: u8) -> bool { return b != 34u8 && b != 13u8 && b != 10u8 }
+
+// Field is one field, the bytes lo..hi of the input without its enclosing
+// quotes.
+struct Field {
+    lo: usize
+    hi: usize
+    quoted: bool  // written in quotes, which tells `""` from nothing at all
+    escaped: bool  // lo..hi has doubled quotes: read it through unescape
+    last: bool  // ends its record: the next field, if any, starts another
+}
+
+// text is the field's bytes, borrowed from the input it was read from. When
+// f.escaped is set its quotes are still doubled.
+func text(input: view[]u8, f: Field) -> view[]u8 { return input[f.lo:f.hi] }
+
+// unescape copies raw, a field's text, to the front of dst with each doubled
+// quote made one, and returns the number of bytes written. That is never
+// more than len(raw). If dst is too small it returns None and writes nothing.
+func unescape(raw: view[]u8, dst: edit[]u8) -> Option[usize] {
+    if len(dst) < len(raw) && len(dst) < unescaped_len(raw) { return None }
+    i := 0usize
+    n := 0usize
+    while i < len(raw) {
+        b := raw[i]
+        dst[n] = b
+        n = n + 1usize
+        i = i + 1usize
+        if b == 34u8 && i < len(raw) && raw[i] == 34u8 { i = i + 1usize }
+    }
+    return Some(n)
+}
+
+// unescaped_len is the number of bytes unescape writes for raw.
+func unescaped_len(raw: view[]u8) -> usize {
+    i := 0usize
+    n := 0usize
+    while i < len(raw) {
+        b := raw[i]
+        n = n + 1usize
+        i = i + 1usize
+        if b == 34u8 && i < len(raw) && raw[i] == 34u8 { i = i + 1usize }
+    }
+    return n
+}
+
+union ErrKind {
+    StrayQuote  // a `"` inside a field that did not start with one
+    AfterQuote  // a byte other than a delimiter or line ending after a closing `"`
+    Unterminated  // no closing `"` before the end of the input
+    BareReturn  // a CR outside quotes without an LF after it
+}
+
+// Error is malformed input. at is the offset of the byte at fault; for
+// Unterminated, that is the opening quote.
+struct Error { kind: ErrKind; at: usize }
+
+// Reader is a position in an input. Pass every call of next the same input.
+struct Reader nocopy {
+    at: usize  // the byte to read next
+    delimiter: u8
+    open: bool  // a delimiter was just read, so a field follows even at the end
+}
+
+impl Reader {
+    // new starts at the front of an input. It traps unless
+    // valid_delimiter(delimiter).
+    func new(delimiter: u8) -> Reader {
+        expect_msg(valid_delimiter(delimiter), "a CSV delimiter cannot be a quote, CR or LF")
+        return Reader { at: 0usize, delimiter: delimiter, open: false }
+    }
+
+    // next returns the next field, or None after the last record. An error
+    // is final: the reader does not move past it, and every later call
+    // returns it again.
+    func next(edit self, input: view[]u8) -> Result[Option[Field], Error] {
+        start := self.at
+        if start >= len(input) {
+            if !self.open { return Ok(None) }
+            self.open = false
+            return Ok(Some(Field { lo: start, hi: start, quoted: false, escaped: false, last: true }))
+        }
+        f := Field { lo: start, hi: start, quoted: false, escaped: false, last: true }
+        end := start  // the first byte after the field, closing quote included
+        if input[start] == 34u8 {
+            f.quoted = true
+            f.lo = start + 1usize
+            end = f.lo
+            while true {
+                match str.find_byte(input[end:len(input)], 34u8) {
+                    Some(k) => { end = end + k + 1usize }
+                    None => return Err(Error { kind: ErrKind.Unterminated, at: start })
+                }
+                if end >= len(input) || input[end] != 34u8 { break }
+                f.escaped = true
+                end = end + 1usize
+            }
+            f.hi = end - 1usize
+        } else {
+            while end < len(input) {
+                b := input[end]
+                if b == self.delimiter || b == 10u8 || b == 13u8 { break }
+                if b == 34u8 { return Err(Error { kind: ErrKind.StrayQuote, at: end }) }
+                end = end + 1usize
+            }
+            f.hi = end
+        }
+        if end < len(input) {
+            b := input[end]
+            if b == self.delimiter {
+                f.last = false
+            } else if b == 13u8 {
+                if end + 1usize >= len(input) || input[end + 1usize] != 10u8 {
+                    return Err(Error { kind: ErrKind.BareReturn, at: end })
+                }
+                end = end + 1usize
+            } else if b != 10u8 {
+                return Err(Error { kind: ErrKind.AfterQuote, at: end })
+            }
+            end = end + 1usize
+        }
+        self.at = end
+        self.open = !f.last
+        return Ok(Some(f))
+    }
+}
+
+// Full reports a buffer without room for a write. need is the number of free
+// bytes the write takes.
+struct Full { need: usize }
+
+// Writer writes records to the front of a caller's buffer, one field at a
+// time, adding the delimiters, line endings and quotes:
+//
+//     w := csv.Writer.new(44u8, false)
+//     w.field(buf, "id")?
+//     w.field(buf, "say \"hi\"")?
+//     w.end_record(buf)?
+//     // buf[0:w.written()] is `id,"say ""hi"""` and an LF
+//
+// A field is quoted only when it has to be: when it holds the delimiter, a
+// quote, CR or LF, or when it is empty and alone in its record, which would
+// otherwise be an empty line, and many readers skip those. What Writer
+// writes, a Reader with the same delimiter reads back as the same fields.
+//
+// A write that does not fit returns Full and changes neither the buffer nor
+// the writer. To go on, use buf[0:w.written()], call rewind and repeat the write.
+struct Writer nocopy {
+    at: usize  // the number of bytes written
+    delimiter: u8
+    crlf: bool
+    first: bool  // no field of this record is written yet
+    blank: bool  // this record has put no byte in the buffer yet
+}
+
+impl Writer {
+    // new writes records that end in CRLF if crlf is set and in LF if not.
+    // It traps unless valid_delimiter(delimiter).
+    func new(delimiter: u8, crlf: bool) -> Writer {
+        expect_msg(valid_delimiter(delimiter), "a CSV delimiter cannot be a quote, CR or LF")
+        return Writer { at: 0usize, delimiter: delimiter, crlf: crlf, first: true, blank: true }
+    }
+
+    // field writes value as the next field of the current record.
+    func field(edit self, buf: edit[]u8, value: view[]u8) -> Result[(), Full] {
+        quote := false
+        need := len(value)
+        for i in 0usize..len(value) {
+            b := value[i]
+            if b == 34u8 { need = need + 1usize }
+            if b == 34u8 || b == 10u8 || b == 13u8 || b == self.delimiter { quote = true }
+        }
+        if quote { need = need + 2usize }
+        if !self.first { need = need + 1usize }
+        self.room(len(buf), need)?
+        if !self.first { self.put(buf, self.delimiter) }
+        if quote { self.put(buf, 34u8) }
+        for i in 0usize..len(value) {
+            if value[i] == 34u8 { self.put(buf, 34u8) }
+            self.put(buf, value[i])
+        }
+        if quote { self.put(buf, 34u8) }
+        self.first = false
+        if need > 0usize { self.blank = false }
+        return Ok(())
+    }
+
+    // end_record ends the current record. One without fields is written like
+    // one with a single empty field, as CSV has no record of none.
+    func end_record(edit self, buf: edit[]u8) -> Result[(), Full] {
+        need := 1usize
+        if self.crlf { need = need + 1usize }
+        if self.blank { need = need + 2usize }
+        self.room(len(buf), need)?
+        if self.blank {
+            self.put(buf, 34u8)
+            self.put(buf, 34u8)
+        }
+        if self.crlf { self.put(buf, 13u8) }
+        self.put(buf, 10u8)
+        self.first = true
+        self.blank = true
+        return Ok(())
+    }
+
+    // written is the number of bytes at the front of the buffer that hold
+    // output, counted from the last rewind.
+    func written(view self) -> usize { return self.at }
+
+    // rewind makes the next write go to the front of the buffer again, in
+    // the middle of a record too.
+    func rewind(edit self) { self.at = 0usize }
+
+    func room(view self, size: usize, need: usize) -> Result[(), Full] {
+        if self.at > size || size - self.at < need { return Err(Full { need: need }) }
+        return Ok(())
+    }
+
+    func put(edit self, buf: edit[]u8, b: u8) {
+        buf[self.at] = b
+        self.at = self.at + 1usize
+    }
+}

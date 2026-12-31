@@ -1,0 +1,227 @@
+// std/log: structured log records as lines of JSON. Imported with
+// `import "std/log"`. A record has a severity, a message and text fields
+// in the order they were added, and is written to any io.Writer as one
+// line:
+//
+//     {"level":"warn","msg":"slow request","fields":{"path":"/a","ms":"912"}}
+//
+// A Logger builds a record in storage its caller made, and the writer is
+// passed to emit:
+//
+//     lg := log.Logger.new(Vec[u8].with_capacity(1024usize), log.Level.Info)
+//     dst := io.stderr()
+//     lg.begin(log.Level.Warn, "slow request")
+//     lg.field("path", path)
+//     lg.field("ms", "912")
+//     written := lg.emit(dst)?
+//
+// Rules:
+//   - begin, field and emit never allocate: the storage's capacity is the
+//     longest line there can be, its line feed included. No byte of a
+//     record reaches the writer until the whole line has been built, so a
+//     record that does not fit, or is not UTF-8, writes nothing.
+//   - A field that fails is remembered, and emit returns the first failure.
+//     Only emit has a result to check.
+//   - Messages, keys and values must be well-formed UTF-8. Nothing is
+//     replaced: other bytes make the record fail with InvalidUtf8.
+//   - `"`, `\`, every control character (U+0000 to U+001F and U+007F to
+//     U+009F) and the separators U+2028 and U+2029 are escaped, so text
+//     cannot start a line of its own or send a terminal a command. All
+//     other text is written as it is.
+//   - "fields" is left out of a record without any. Fields are an object of
+//     their own, so a key named "level" cannot pass for the severity. Keys
+//     are not compared: one added twice is written twice, and most JSON
+//     readers keep only the last.
+//   - There is no clock and no global logger. A program that wants a time
+//     adds it as a field.
+module log
+
+import "std/io"
+import "std/str"
+
+// Level is a record's severity, from the least to the most severe. In a
+// record it is "debug", "info", "warn" or "error".
+union Level { Debug; Info; Warn; Error }
+
+func rank(l: Level) -> u8 {
+    match l {
+        Debug => return 0u8
+        Info => return 1u8
+        Warn => return 2u8
+        Error => return 3u8
+    }
+}
+
+// LogErr is why emit failed. After NoSpace and InvalidUtf8 nothing was
+// written. After Write the writer may have taken the start of the line,
+// as it may in io.write_to.
+union LogErr {
+    NoSpace         // the line is longer than the storage's capacity
+    InvalidUtf8     // the message, a key or a value is not UTF-8
+    Write(io.IoErr) // the writer's own error
+}
+
+// State is where a Logger is between begin and emit.
+union State {
+    Idle           // no record was begun
+    Filtered       // the record is below the minimum severity
+    Building       // buf holds the start of the line
+    Failed(LogErr) // the record cannot be written
+}
+
+// Logger builds one record at a time.
+struct Logger nocopy {
+    min: Level    // the least severity written
+    buf: Vec[u8]
+    state: State
+    fields: usize // how many the record has so far
+}
+
+impl Logger {
+    // new takes the storage records are built in, whose contents are
+    // discarded, and the least severity to write.
+    func new(storage: own Vec[u8], min: Level) -> Logger {
+        return Logger { min: min, buf: storage, state: State.Idle, fields: 0usize }
+    }
+
+    // set_level changes the least severity to write, from the next begin.
+    func set_level(edit self, min: Level) { self.min = min }
+
+    // enabled reports whether a record of severity l would be written: for
+    // skipping the work of making its fields.
+    func enabled(view self, l: Level) -> bool { return rank(l) >= rank(self.min) }
+
+    // begin starts a record. One that was begun and not emitted is
+    // discarded. In a filtered record nothing is stored or checked.
+    func begin(edit self, l: Level, msg: view[]u8) {
+        self.buf.clear()
+        self.fields = 0usize
+        if !self.enabled(l) {
+            self.state = State.Filtered
+            return
+        }
+        self.state = State.Building
+        self.put("{\"level\":\"")
+        match l {
+            Debug => self.put("debug")
+            Info => self.put("info")
+            Warn => self.put("warn")
+            Error => self.put("error")
+        }
+        self.put("\",\"msg\":")
+        self.put_string(msg)
+    }
+
+    // field adds a key and its text to the record. It traps when no record
+    // was begun.
+    func field(edit self, key: view[]u8, value: view[]u8) {
+        match self.state {
+            Idle => { expect_msg(false, "log: field without begin"); trap() }
+            Filtered => return
+            Building => {}
+            Failed(e) => return
+        }
+        if self.fields == 0usize { self.put(",\"fields\":{") } else { self.put(",") }
+        self.fields = self.fields + 1usize
+        self.put_string(key)
+        self.put(":")
+        self.put_string(value)
+    }
+
+    // emit ends the record and writes its line to w, returning whether it
+    // was written: Ok(false) is a filtered record, for which w is not
+    // called. It does not flush w. Whatever it returns, the record is over
+    // and the next begin starts afresh. It traps when no record was begun.
+    func emit[W: io.Writer](edit self, w: edit[W]) -> Result[bool, LogErr] {
+        if self.fields > 0usize { self.put("}") }
+        self.put("}\n")
+        ended := self.state
+        self.state = State.Idle
+        match ended {
+            Idle => { expect_msg(false, "log: emit without begin"); trap() }
+            Filtered => return Ok(false)
+            Building => {}
+            Failed(e) => return Err(e)
+        }
+        match io.write_to(w, self.buf.as_view()) {
+            Ok(u) => return Ok(true)
+            Err(e) => return Err(Write(e))
+        }
+    }
+
+    // put appends s to a record being built, or fails the record when s
+    // does not fit. It is the only place buf grows, never past its capacity.
+    func put(edit self, s: view[]u8) {
+        match self.state {
+            Building => {}
+            _ => return
+        }
+        if len(s) > self.buf.capacity() - self.buf.len() {
+            self.state = State.Failed(LogErr.NoSpace)
+            return
+        }
+        self.buf.extend(s)
+    }
+
+    // put_string appends s as a JSON string. Text that needs no escape is
+    // copied in runs: from is where the current one began.
+    func put_string(edit self, s: view[]u8) {
+        self.put("\"")
+        from := 0usize
+        i := 0usize
+        while i < len(s) {
+            b := s[i]
+            if b >= 32u8 && b < 127u8 && b != 34u8 && b != 92u8 {
+                i = i + 1usize
+                continue
+            }
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    if escaped(r.code) {
+                        self.put(s[from:i])
+                        self.put_escape(r.code)
+                        from = i + r.len
+                    }
+                    i = i + r.len
+                }
+                None => {
+                    match self.state {
+                        Building => { self.state = State.Failed(LogErr.InvalidUtf8) }
+                        _ => {}
+                    }
+                    return
+                }
+            }
+        }
+        self.put(s[from:len(s)])
+        self.put("\"")
+    }
+
+    // put_escape appends the escape of a code that escaped accepts, all of
+    // which are below U+10000: the short form if JSON has one, or \uXXXX.
+    func put_escape(edit self, code: u32) {
+        if code == 34u32 { self.put("\\\""); return }
+        if code == 92u32 { self.put("\\\\"); return }
+        if code == 8u32 { self.put("\\b"); return }
+        if code == 9u32 { self.put("\\t"); return }
+        if code == 10u32 { self.put("\\n"); return }
+        if code == 12u32 { self.put("\\f"); return }
+        if code == 13u32 { self.put("\\r"); return }
+        self.put("\\u")
+        self.put_hex(code >> 12u32)
+        self.put_hex(code >> 8u32)
+        self.put_hex(code >> 4u32)
+        self.put_hex(code)
+    }
+
+    // put_hex appends the hexadecimal digit of n's low four bits.
+    func put_hex(edit self, n: u32) {
+        d := usize(n & 15u32)
+        self.put("0123456789abcdef"[d:d + 1usize])
+    }
+}
+
+// escaped reports whether a scalar value is written as an escape.
+func escaped(code: u32) -> bool {
+    return code < 32u32 || code == 34u32 || code == 92u32 || (code >= 127u32 && code < 160u32) || code == 8232u32 || code == 8233u32
+}

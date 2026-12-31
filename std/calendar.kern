@@ -1,0 +1,170 @@
+// std/calendar: UTC dates and times in the Gregorian calendar, Unix
+// seconds, and the text form YYYY-MM-DDTHH:MM:SSZ. Imported with
+// `import "std/calendar"`.
+//
+//     match calendar.parse("2000-02-29T12:00:00Z") {
+//         Ok(t) => schedule(t.year, t.month, t.day)
+//         Err(e) => reject(e)
+//     }
+//
+// Everything here is arithmetic on its arguments: nothing allocates, reads
+// a clock or knows a time zone other than UTC. std/time's wall clock gives
+// nanoseconds since the epoch; divide them by 1000000000 for from_unix.
+//
+// Years run from 1 to 9999, which is what four digits can write. The
+// Gregorian rules apply to all of them, including the years before the
+// calendar was adopted (the proleptic calendar, as ISO 8601 has it). Unix
+// time has no leap seconds, so a second is 0 to 59 and :60 is refused.
+module calendar
+
+// Error is why a time was refused.
+union Error {
+    Syntax  // the text is not in the form YYYY-MM-DDTHH:MM:SSZ
+    Invalid // no such date or time of day, as February 30 or 24:00:00
+    Range   // the year is not 1 to 9999
+}
+
+// min_unix and max_unix are 0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z
+// in Unix seconds, the first and last times there are here.
+const min_unix: i64 = -62135596800i64
+const max_unix: i64 = 253402300799i64
+
+const day_seconds: u64 = 86400u64
+
+// DateTime is a UTC date and time of day, to the second. month and day
+// count from 1. new, from_unix and parse return only valid ones. A program
+// can also set the fields itself, so to_unix and format check them again.
+struct DateTime { year: u32; month: u32; day: u32; hour: u32; minute: u32; second: u32 }
+
+// is_leap_year reports whether a year has a February 29: every fourth
+// year, except a century that 400 does not divide.
+func is_leap_year(year: u32) -> bool {
+    return year % 4u32 == 0u32 && (year % 100u32 != 0u32 || year % 400u32 == 0u32)
+}
+
+// days_in_month is the number of days in a month of a year, or 0 when
+// month is not 1 to 12.
+func days_in_month(year: u32, month: u32) -> u32 {
+    if month < 1u32 || month > 12u32 { return 0u32 }
+    if month == 2u32 {
+        if is_leap_year(year) { return 29u32 }
+        return 28u32
+    }
+    if month == 4u32 || month == 6u32 || month == 9u32 || month == 11u32 { return 30u32 }
+    return 31u32
+}
+
+// new is the time with these fields. A year outside 1 to 9999 is Range,
+// whatever the other fields are, and any other impossible field is Invalid.
+func new(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Result[DateTime, Error] {
+    if year < 1u32 || year > 9999u32 { return Err(Error.Range) }
+    if day < 1u32 || day > days_in_month(year, month) { return Err(Error.Invalid) }
+    if hour > 23u32 || minute > 59u32 || second > 59u32 { return Err(Error.Invalid) }
+    return Ok(DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second })
+}
+
+// from_unix is the time a number of seconds after 1970-01-01T00:00:00Z, or
+// before it when negative. Seconds outside min_unix to max_unix are Range.
+func from_unix(seconds: i64) -> Result[DateTime, Error] {
+    if seconds < min_unix || seconds > max_unix { return Err(Error.Range) }
+    // counted from year 1, nothing is negative and division rounds down
+    since := u64(seconds - min_unix)
+    clock := truncate[u32](since % day_seconds)
+    days := truncate[u32](since / day_seconds)
+
+    // 400, 100, 4 and 1 years are 146097, 36524, 1461 and 365 days. The
+    // last century of 400 years and the last year of 4 are a day longer,
+    // which the two limits to 3 allow for.
+    year := days / 146097u32 * 400u32 + 1u32
+    days = days % 146097u32
+    centuries := days / 36524u32
+    if centuries > 3u32 { centuries = 3u32 }
+    days = days - centuries * 36524u32
+    year = year + centuries * 100u32 + days / 1461u32 * 4u32
+    days = days % 1461u32
+    years := days / 365u32
+    if years > 3u32 { years = 3u32 }
+    days = days - years * 365u32
+    year = year + years
+
+    month := 1u32
+    while month < 12u32 && days >= days_in_month(year, month) {
+        days = days - days_in_month(year, month)
+        month = month + 1u32
+    }
+    return new(year, month, days + 1u32, clock / 3600u32, clock / 60u32 % 60u32, clock % 60u32)
+}
+
+// parse reads exactly the 20 bytes YYYY-MM-DDTHH:MM:SSZ. Every field has
+// all its digits, T and Z are capitals, and nothing may surround the text:
+// no spaces, signs, fractions or offsets such as +00:00. Text in that form
+// is then judged as new judges its fields.
+func parse(s: view[]u8) -> Result[DateTime, Error] {
+    if !has_form(s, "0000-00-00T00:00:00Z") { return Err(Error.Syntax) }
+    year := two_digits(s, 0usize) * 100u32 + two_digits(s, 2usize)
+    return new(year, two_digits(s, 5usize), two_digits(s, 8usize),
+        two_digits(s, 11usize), two_digits(s, 14usize), two_digits(s, 17usize))
+}
+
+impl DateTime {
+    // check is self when its fields are valid, and otherwise new's error.
+    func check(view self) -> Result[DateTime, Error] {
+        return new(self.year, self.month, self.day, self.hour, self.minute, self.second)
+    }
+
+    // to_unix is the time in Unix seconds, negative before 1970. It fails
+    // only for fields that new would refuse.
+    func to_unix(view self) -> Result[i64, Error] {
+        t := self.check()?
+        before := t.year - 1u32
+        days := before * 365u32 + before / 4u32 - before / 100u32 + before / 400u32 + t.day - 1u32
+        for month in 1u32..t.month { days = days + days_in_month(t.year, month) }
+        clock := t.hour * 3600u32 + t.minute * 60u32 + t.second
+        return Ok(i64(u64(days) * day_seconds + u64(clock)) + min_unix)
+    }
+
+    // format is the time as the 20 bytes YYYY-MM-DDTHH:MM:SSZ, which parse
+    // reads back. It fails only for fields that new would refuse.
+    func format(view self) -> Result[[20]u8, Error] {
+        t := self.check()?
+        var text: [20]u8 = zero()
+        put_two(text, 0usize, t.year / 100u32)
+        put_two(text, 2usize, t.year % 100u32)
+        text[4usize] = 45u8
+        put_two(text, 5usize, t.month)
+        text[7usize] = 45u8
+        put_two(text, 8usize, t.day)
+        text[10usize] = 84u8
+        put_two(text, 11usize, t.hour)
+        text[13usize] = 58u8
+        put_two(text, 14usize, t.minute)
+        text[16usize] = 58u8
+        put_two(text, 17usize, t.second)
+        text[19usize] = 90u8
+        return Ok(text)
+    }
+}
+
+// has_form reports whether s is form with any digit for each of its 0s.
+func has_form(s: view[]u8, form: view[]u8) -> bool {
+    if len(s) != len(form) { return false }
+    for i in 0usize..len(form) {
+        if form[i] == 48u8 {
+            if s[i] < 48u8 || s[i] > 57u8 { return false }
+        } else if s[i] != form[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// two_digits is the number written by the digits s[at] and s[at + 1].
+func two_digits(s: view[]u8, at: usize) -> u32 {
+    return u32(s[at] - 48u8) * 10u32 + u32(s[at + 1usize] - 48u8)
+}
+
+// put_two writes v, which is below 100, as two digits at dst[at].
+func put_two(dst: edit[]u8, at: usize, v: u32) {
+    dst[at] = 48u8 + truncate[u8](v / 10u32)
+    dst[at + 1usize] = 48u8 + truncate[u8](v % 10u32)
+}

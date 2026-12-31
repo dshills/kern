@@ -103,6 +103,81 @@ index below `len()`. `next_set(i)` returns the first set index at or after
 `i`, or `None` if no such index exists. `count()` counts the set bits and
 `clear_all()` resets them without changing the length.
 
+## Dependency graphs (`std/graph`)
+
+`graph.Sorter.new()` creates reusable storage for iterative dependency walks.
+Node `i` needs the nodes in `prereqs[offsets[i]:offsets[i + 1]]`.
+The offsets start at zero and end at the number of edges. Both calls check
+the entire representation and report malformed indices.
+
+- `sort(offsets, prereqs)` visits every node, including disconnected components.
+- `closure(offsets, prereqs, roots)` visits only the nodes needed by the given roots.
+
+Read `order()` after success to get prerequisites first. After a cycle
+error, `cycle()` lists the loop without repeating its first node. A cycle
+outside the requested closure is only reported by a full sort. To reject
+all cycles before planning selected targets, run the full sort first.
+
+## ASCII and hexadecimal bytes
+
+`std/ascii` tests individual bytes for letters, digits, whitespace and
+printable characters. `to_lower` and `to_upper` return a single byte.
+`lowercase` and `uppercase` modify an editable slice in place. All four
+leave non-ASCII bytes unchanged.
+
+`std/hex` encodes to lowercase with `encode` or uppercase with
+`encode_upper`. The decoder accepts either case and requires two digits
+per byte with no whitespace. All three operations return the number of
+bytes written. Invalid input or insufficient output space returns `None`
+and leaves the destination untouched.
+
+## CSV records (`std/csv`)
+
+Create a `Reader` with a delimiter byte and pass the same complete input
+to each `next` call. A field's `last` flag ends a record. Borrow its
+contents with `csv.text` and use `csv.unescape` for doubled quotes when
+`escaped` is true. Blank lines produce one empty field. Parsing errors
+carry byte offsets. The reader accepts LF and CRLF.
+
+`Writer.new(delimiter, crlf)` writes fields into a caller-supplied buffer.
+After a successful `end_record`, use `written()` to select the output.
+If a write reports `Full`, flush the existing bytes, rewind the writer
+and retry with at least `need` bytes available. Validate user-supplied
+delimiters with `valid_delimiter` before constructing a reader or writer.
+
+## Calendar dates and UTC
+
+`std/calendar` uses Gregorian dates for years 0001 through 9999.
+`calendar.parse` accepts exactly `YYYY-MM-DDTHH:MM:SSZ`. The inverse
+`DateTime.format()` returns a 20-byte array. `calendar.from_unix` and
+`DateTime.to_unix()` convert signed seconds relative to midnight UTC on
+1970-01-01. Negative seconds represent earlier dates. The module rejects
+leap seconds, fractional seconds and timezone offsets.
+
+## URL components
+
+`url.split` separates the scheme, authority, path, query and fragment into
+spans. Read them with `url.text` against the same bytes. An absent query
+differs from an empty query after a trailing question mark. Splitting
+preserves the input without validating the host or resolving references.
+
+`url.encode` percent-encodes one component into a caller buffer.
+`url.decode` rejects malformed escapes and treats a plus sign literally.
+Check `encoded_len` or `decoded_len` before reserving space. Both return a
+result. Encoding and decoding leave the destination untouched on error.
+
+## Structured logging
+
+`log.Logger.new(storage, minimum)` takes ownership of a byte vector and
+filters records below the selected severity. Start a record with `begin`,
+add text fields with `field` and call `emit` with an `io.Writer`. Each
+record is a single JSON line. Keep field names unique because readers
+can disagree on how to interpret duplicate keys.
+
+A filtered record returns `Ok(false)`. Invalid UTF-8 or insufficient
+storage fails before writing. A writer failure can leave a partial line.
+The caller handles flushing and synchronization.
+
 ## Prelude (`std/core.kern`)
 
 Implicitly imported in every program.

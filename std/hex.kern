@@ -1,0 +1,119 @@
+// std/hex: safe, allocation-free hexadecimal byte encoding and decoding.
+// Imported with `import "std/hex"`; every declaration is exported
+// (spec/types.md §1).
+//
+// All functions operate directly on caller-provided byte views (`view[]u8`)
+// and mutable slices (`edit[]u8`), allocate nothing, and never trap. Every
+// error returns `None` without modifying any byte of `dst`.
+module hex
+
+// encode writes the lowercase ASCII hexadecimal representation (`0`-`9`,
+// `a`-`f`) of `src` into `dst`, two bytes per input byte (high nibble first),
+// and returns `Some(2 * len(src))` on success.
+//
+// Returns `None` without modifying `dst` if `2 * len(src)` overflows `usize`
+// or `len(dst) < 2 * len(src)`. An empty `src` writes 0 bytes and returns
+// `Some(0)` even when `dst` is empty. Trailing bytes in `dst` beyond the
+// written range are left untouched.
+func encode(src: view[]u8, dst: edit[]u8) -> Option[usize] {
+    n := len(src)
+    var out_len: usize = 0usize
+    match checked_mul(n, 2usize) {
+        Some(need) => out_len = need
+        None => return None
+    }
+    if len(dst) < out_len { return None }
+    var i: usize = 0usize
+    var j: usize = 0usize
+    while i < n {
+        b := src[i]
+        hi := b >> 4u32
+        lo := b & 15u8
+        if hi < 10u8 { dst[j] = 48u8 + hi } else { dst[j] = 87u8 + hi }
+        if lo < 10u8 { dst[j + 1usize] = 48u8 + lo } else { dst[j + 1usize] = 87u8 + lo }
+        i = i + 1usize
+        j = j + 2usize
+    }
+    return Some(out_len)
+}
+
+// encode_upper writes the uppercase ASCII hexadecimal representation
+// (`0`-`9`, `A`-`F`) of `src` into `dst`, two bytes per input byte (high
+// nibble first), and returns `Some(2 * len(src))` on success.
+//
+// Returns `None` without modifying `dst` if `2 * len(src)` overflows `usize`
+// or `len(dst) < 2 * len(src)`. An empty `src` writes 0 bytes and returns
+// `Some(0)` even when `dst` is empty. Trailing bytes in `dst` beyond the
+// written range are left untouched.
+func encode_upper(src: view[]u8, dst: edit[]u8) -> Option[usize] {
+    n := len(src)
+    var out_len: usize = 0usize
+    match checked_mul(n, 2usize) {
+        Some(need) => out_len = need
+        None => return None
+    }
+    if len(dst) < out_len { return None }
+    var i: usize = 0usize
+    var j: usize = 0usize
+    while i < n {
+        b := src[i]
+        hi := b >> 4u32
+        lo := b & 15u8
+        if hi < 10u8 { dst[j] = 48u8 + hi } else { dst[j] = 55u8 + hi }
+        if lo < 10u8 { dst[j + 1usize] = 48u8 + lo } else { dst[j + 1usize] = 55u8 + lo }
+        i = i + 1usize
+        j = j + 2usize
+    }
+    return Some(out_len)
+}
+
+// decode parses pairs of ASCII hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`,
+// including mixed case) from `src` into `dst`, one byte per pair (first digit
+// as high nibble, second as low nibble), and returns `Some(len(src) / 2)` on
+// success.
+//
+// Returns `None` without modifying `dst` if `len(src)` is odd, if
+// `len(dst) < len(src) / 2`, or if any byte in `src` is not a valid ASCII
+// hexadecimal digit (whitespace, prefixes such as `0x`, NUL, and non-ASCII
+// bytes are rejected). Input validation completes before any write to `dst`.
+// An empty `src` writes 0 bytes and returns `Some(0)` even when `dst` is
+// empty. Trailing bytes in `dst` beyond the written range are left untouched.
+func decode(src: view[]u8, dst: edit[]u8) -> Option[usize] {
+    n := len(src)
+    if (n & 1usize) != 0usize { return None }
+    out_len := n / 2usize
+    if len(dst) < out_len { return None }
+    var k: usize = 0usize
+    while k < n {
+        c := src[k]
+        ok := (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return None }
+        k = k + 1usize
+    }
+    var i: usize = 0usize
+    var j: usize = 0usize
+    while j < out_len {
+        c0 := src[i]
+        var hi: u8 = 0u8
+        if c0 <= 57u8 {
+            hi = c0 - 48u8
+        } else if c0 <= 70u8 {
+            hi = c0 - 55u8
+        } else {
+            hi = c0 - 87u8
+        }
+        c1 := src[i + 1usize]
+        var lo: u8 = 0u8
+        if c1 <= 57u8 {
+            lo = c1 - 48u8
+        } else if c1 <= 70u8 {
+            lo = c1 - 55u8
+        } else {
+            lo = c1 - 87u8
+        }
+        dst[j] = (hi << 4u32) | lo
+        i = i + 2usize
+        j = j + 1usize
+    }
+    return Some(out_len)
+}

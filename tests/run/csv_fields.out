@@ -1,0 +1,49 @@
+empty {}
+one {a} [a] |
+lf {a,b\nc,d\n} [a] [b] | [c] [d] |
+crlf {a,b\r\nc,d\r\n} [a] [b] | [c] [d] |
+mixed {a\r\nb\nc} [a] | [b] | [c] |
+no final newline {a,b\nc,d} [a] [b] | [c] [d] |
+empty fields {,,\n,x,} [] [] [] | [] [x] [] |
+trailing {a,\nb,\r\n} [a] [] | [b] [] |
+blank lines {\n\r\na\n\n} [] | [] | [a] | [] |
+quoted {"a,b","","c"} q[a,b] q[] q[c] |
+quoted end {a,""\n"b"\r\n} [a] q[] | q[b] |
+escaped {"say ""hi""",""""} qe[say ""hi""] qe[""] |
+embedded {"a\nb\r\nc\rd",e\n} q[a\nb\r\nc\rd] [e] |
+spaces { a , b } [ a ] [ b ] |
+tab {a,b\t"c\td"\t\n} [a,b] q[c\td] [] |
+pipe {a|"b|c"|d,e} [a] q[b|c] [d,e] |
+stray {ab,c"d"} [ab] stray quote at 4
+space before quote {a, "b"} [a] stray quote at 3
+after {"a"b,c} text after quote at 3
+after space {x\n"a" ,c} [x] | text after quote at 5
+unterminated {a,"bc\nd} [a] unterminated at 2
+unterminated escape {"a""} unterminated at 0
+lone quote {a\n"} [a] | unterminated at 2
+bare return {a\rb} bare return at 1
+return at end {a,b\r} [a] bare return at 3
+return after quote {"a"\r} bare return at 3
+unescape {a""b""} into 6: 4 {a"b"..}
+unescape {a""b""} into 4: 4 {a"b"}
+unescape {a""b""} into 3: none {...}
+unescape {} into 0: 0 {}
+delimiters true true true true false false false
+ok at 3
+ok at 4
+ok at 10
+ok at 19
+ok at 21
+ok at 21
+ok at 25
+ok at 29
+a,b\t\t"c\td"\t"""q""\n"\r\n""\r\n""\r\n
+ok at 4
+needs 7 at 4
+abcd....
+ok at 7
+ok at 8
+,"x""y"\n
+needs 3 at 8
+reader sweep: 3906 inputs, 0 wrong
+writer sweep: 781 fields, 0 wrong

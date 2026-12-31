@@ -1,0 +1,306 @@
+//! phase: 6
+//! expect: output ascii_ops
+// std/ascii: exhaustive verification of all 256 u8 values for every
+// classification predicate and byte case fold, plus in-place slice
+// lowercase/uppercase across empty, single-byte, mixed, embedded-NUL,
+// high-byte (0x80..0xff), full 256-byte, and subslice-boundary buffers.
+module t
+import "std/ascii"
+
+func stat(label: view[]u8, count: u64, bad: u64) {
+    print_str(label)
+    print_str(" count=")
+    print_u64(count)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func check_val(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func check_all_256() {
+    var c_ascii: u64 = 0u64
+    var c_digit: u64 = 0u64
+    var c_hex: u64 = 0u64
+    var c_alpha: u64 = 0u64
+    var c_alnum: u64 = 0u64
+    var c_ws: u64 = 0u64
+    var c_upper: u64 = 0u64
+    var c_lower: u64 = 0u64
+    var c_print: u64 = 0u64
+    var c_lowered: u64 = 0u64
+    var c_uppered: u64 = 0u64
+
+    var b_ascii: u64 = 0u64
+    var b_digit: u64 = 0u64
+    var b_hex: u64 = 0u64
+    var b_alpha: u64 = 0u64
+    var b_alnum: u64 = 0u64
+    var b_ws: u64 = 0u64
+    var b_upper: u64 = 0u64
+    var b_lower: u64 = 0u64
+    var b_print: u64 = 0u64
+    var b_to_lower: u64 = 0u64
+    var b_to_upper: u64 = 0u64
+    var b_high: u64 = 0u64
+    var b_laws: u64 = 0u64
+
+    for i in 0usize..256usize {
+        b := truncate[u8](i)
+
+        exp_ascii := i < 128usize
+        exp_digit := i >= 48usize && i <= 57usize
+        exp_hex := exp_digit || (i >= 65usize && i <= 70usize) || (i >= 97usize && i <= 102usize)
+        exp_upper := i >= 65usize && i <= 90usize
+        exp_lower := i >= 97usize && i <= 122usize
+        exp_alpha := exp_upper || exp_lower
+        exp_alnum := exp_alpha || exp_digit
+        exp_ws := i == 32usize || i == 9usize || i == 10usize || i == 11usize || i == 12usize || i == 13usize
+        exp_print := i >= 32usize && i <= 126usize
+
+        got_ascii := ascii.is_ascii(b)
+        got_digit := ascii.is_digit(b)
+        got_hex := ascii.is_hex_digit(b)
+        got_alpha := ascii.is_alpha(b)
+        got_alnum := ascii.is_alnum(b)
+        got_ws := ascii.is_whitespace(b)
+        got_upper := ascii.is_upper(b)
+        got_lower := ascii.is_lower(b)
+        got_print := ascii.is_printable(b)
+
+        if got_ascii { c_ascii = c_ascii + 1u64 }
+        if got_digit { c_digit = c_digit + 1u64 }
+        if got_hex { c_hex = c_hex + 1u64 }
+        if got_alpha { c_alpha = c_alpha + 1u64 }
+        if got_alnum { c_alnum = c_alnum + 1u64 }
+        if got_ws { c_ws = c_ws + 1u64 }
+        if got_upper { c_upper = c_upper + 1u64 }
+        if got_lower { c_lower = c_lower + 1u64 }
+        if got_print { c_print = c_print + 1u64 }
+
+        if got_ascii != exp_ascii { b_ascii = b_ascii + 1u64 }
+        if got_digit != exp_digit { b_digit = b_digit + 1u64 }
+        if got_hex != exp_hex { b_hex = b_hex + 1u64 }
+        if got_alpha != exp_alpha { b_alpha = b_alpha + 1u64 }
+        if got_alnum != exp_alnum { b_alnum = b_alnum + 1u64 }
+        if got_ws != exp_ws { b_ws = b_ws + 1u64 }
+        if got_upper != exp_upper { b_upper = b_upper + 1u64 }
+        if got_lower != exp_lower { b_lower = b_lower + 1u64 }
+        if got_print != exp_print { b_print = b_print + 1u64 }
+
+        var exp_lo: u8 = b
+        if exp_upper { exp_lo = truncate[u8](i + 32usize) }
+        var exp_hi: u8 = b
+        if exp_lower { exp_hi = truncate[u8](i - 32usize) }
+
+        lo := ascii.to_lower(b)
+        hi := ascii.to_upper(b)
+        if lo != b { c_lowered = c_lowered + 1u64 }
+        if hi != b { c_uppered = c_uppered + 1u64 }
+        if lo != exp_lo || ascii.to_lower(lo) != lo { b_to_lower = b_to_lower + 1u64 }
+        if hi != exp_hi || ascii.to_upper(hi) != hi { b_to_upper = b_to_upper + 1u64 }
+
+        if got_upper && (!ascii.is_lower(lo) || ascii.to_upper(lo) != b) { b_laws = b_laws + 1u64 }
+        if got_lower && (!ascii.is_upper(hi) || ascii.to_lower(hi) != b) { b_laws = b_laws + 1u64 }
+        if !got_alpha && (lo != b || hi != b) { b_laws = b_laws + 1u64 }
+
+        if i >= 128usize {
+            if got_ascii || got_digit || got_hex || got_alpha || got_alnum || got_ws || got_upper || got_lower || got_print || lo != b || hi != b {
+                b_high = b_high + 1u64
+            }
+        }
+    }
+
+    stat("is_ascii", c_ascii, b_ascii)
+    stat("is_digit", c_digit, b_digit)
+    stat("is_hex_digit", c_hex, b_hex)
+    stat("is_alpha", c_alpha, b_alpha)
+    stat("is_alnum", c_alnum, b_alnum)
+    stat("is_whitespace", c_ws, b_ws)
+    stat("is_upper", c_upper, b_upper)
+    stat("is_lower", c_lower, b_lower)
+    stat("is_printable", c_print, b_print)
+    stat("to_lower", c_lowered, b_to_lower)
+    stat("to_upper", c_uppered, b_to_upper)
+    check_val("high_bytes_128_255", b_high)
+    check_val("case_laws", b_laws)
+}
+
+func show_probe(b: u8) {
+    print_str("byte ")
+    print_u64(u64(b))
+    print_str(": a=")
+    print_bool(ascii.is_ascii(b))
+    print_str(" d=")
+    print_bool(ascii.is_digit(b))
+    print_str(" x=")
+    print_bool(ascii.is_hex_digit(b))
+    print_str(" al=")
+    print_bool(ascii.is_alpha(b))
+    print_str(" an=")
+    print_bool(ascii.is_alnum(b))
+    print_str(" ws=")
+    print_bool(ascii.is_whitespace(b))
+    print_str(" u=")
+    print_bool(ascii.is_upper(b))
+    print_str(" l=")
+    print_bool(ascii.is_lower(b))
+    print_str(" p=")
+    print_bool(ascii.is_printable(b))
+    print_str(" lo=")
+    print_u64(u64(ascii.to_lower(b)))
+    print_str(" hi=")
+    print_u64(u64(ascii.to_upper(b)))
+    println()
+}
+
+func check_boundaries() {
+    probes := [
+        0u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+        31u8, 32u8, 47u8, 48u8, 57u8, 58u8,
+        64u8, 65u8, 70u8, 71u8, 90u8, 91u8,
+        96u8, 97u8, 102u8, 103u8, 122u8, 123u8,
+        126u8, 127u8, 128u8, 160u8, 193u8, 225u8, 255u8
+    ]
+    for b in probes {
+        show_probe(b)
+    }
+}
+
+func equal_bytes(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func copy_bytes(dst: edit[]u8, src: view[]u8) {
+    for i in 0usize..len(src) {
+        if i < len(dst) { dst[i] = src[i] }
+    }
+}
+
+func check_slices() {
+    // Empty slice is a no-op and leaves surrounding sentinel bytes intact.
+    var empty_guard: [2]u8 = [65u8, 122u8]
+    ascii.lowercase(empty_guard[0usize:0usize])
+    ascii.uppercase(empty_guard[1usize:1usize])
+    var empty_bad: u64 = 0u64
+    if empty_guard[0usize] != 65u8 || empty_guard[1usize] != 122u8 {
+        empty_bad = 1u64
+    }
+    check_val("slice_empty", empty_bad)
+
+    // Single-byte slices across all 256 byte values.
+    var single_lo_bad: u64 = 0u64
+    var single_hi_bad: u64 = 0u64
+    var one: [1]u8 = [0u8]
+    for i in 0usize..256usize {
+        b := truncate[u8](i)
+        one[0usize] = b
+        ascii.lowercase(one[0usize:1usize])
+        if one[0usize] != ascii.to_lower(b) { single_lo_bad = single_lo_bad + 1u64 }
+        one[0usize] = b
+        ascii.uppercase(one[0usize:1usize])
+        if one[0usize] != ascii.to_upper(b) { single_hi_bad = single_hi_bad + 1u64 }
+    }
+    check_val("slice_single_lower", single_lo_bad)
+    check_val("slice_single_upper", single_hi_bad)
+
+    // Mixed ASCII with digits, punctuation, spaces, and boundaries (@ [ ` {).
+    var msg: [25]u8 = zero()
+    copy_bytes(msg, "Hello, World! 09@[`{ AzZa")
+    ascii.lowercase(msg)
+    print_str("slice_lower_text ")
+    print_str(msg)
+    println()
+    ascii.lowercase(msg)
+    var msg_lo_idem_bad: u64 = 0u64
+    if !equal_bytes(msg, "hello, world! 09@[`{ azza") {
+        msg_lo_idem_bad = 1u64
+    }
+    check_val("slice_lower_idem", msg_lo_idem_bad)
+
+    ascii.uppercase(msg)
+    print_str("slice_upper_text ")
+    print_str(msg)
+    println()
+    ascii.uppercase(msg)
+    var msg_hi_idem_bad: u64 = 0u64
+    if !equal_bytes(msg, "HELLO, WORLD! 09@[`{ AZZA") {
+        msg_hi_idem_bad = 1u64
+    }
+    check_val("slice_upper_idem", msg_hi_idem_bad)
+
+    // Whitespace/control bytes (HT, LF, VT, FF, CR, space) unchanged by case fold.
+    var ws_buf: [10]u8 = [9u8, 65u8, 10u8, 98u8, 11u8, 12u8, 13u8, 32u8, 90u8, 122u8]
+    ascii.lowercase(ws_buf)
+    want_ws_lo := [9u8, 97u8, 10u8, 98u8, 11u8, 12u8, 13u8, 32u8, 122u8, 122u8]
+    var ws_lo_bad: u64 = 0u64
+    if !equal_bytes(ws_buf, want_ws_lo) { ws_lo_bad = 1u64 }
+    check_val("slice_ws_lower", ws_lo_bad)
+
+    ascii.uppercase(ws_buf)
+    want_ws_hi := [9u8, 65u8, 10u8, 66u8, 11u8, 12u8, 13u8, 32u8, 90u8, 90u8]
+    var ws_hi_bad: u64 = 0u64
+    if !equal_bytes(ws_buf, want_ws_hi) { ws_hi_bad = 1u64 }
+    check_val("slice_ws_upper", ws_hi_bad)
+
+    // Embedded NULs, DEL, and non-ASCII high bytes (0x80, 0xa0, 0xc1, 0xe1, 0xff).
+    var raw: [12]u8 = [0u8, 65u8, 97u8, 127u8, 128u8, 160u8, 193u8, 225u8, 255u8, 90u8, 122u8, 0u8]
+    ascii.lowercase(raw)
+    want_raw_lo := [0u8, 97u8, 97u8, 127u8, 128u8, 160u8, 193u8, 225u8, 255u8, 122u8, 122u8, 0u8]
+    var raw_lo_bad: u64 = 0u64
+    if !equal_bytes(raw, want_raw_lo) { raw_lo_bad = 1u64 }
+    check_val("slice_nul_high_lower", raw_lo_bad)
+
+    ascii.uppercase(raw)
+    want_raw_hi := [0u8, 65u8, 65u8, 127u8, 128u8, 160u8, 193u8, 225u8, 255u8, 90u8, 90u8, 0u8]
+    var raw_hi_bad: u64 = 0u64
+    if !equal_bytes(raw, want_raw_hi) { raw_hi_bad = 1u64 }
+    check_val("slice_nul_high_upper", raw_hi_bad)
+
+    // Full 256-byte buffer in place for both lowercase and uppercase.
+    var all: [256]u8 = zero()
+    for i in 0usize..256usize { all[i] = truncate[u8](i) }
+    ascii.lowercase(all)
+    var all_lo_bad: u64 = 0u64
+    for i in 0usize..256usize {
+        if all[i] != ascii.to_lower(truncate[u8](i)) { all_lo_bad = all_lo_bad + 1u64 }
+    }
+    check_val("slice_all_256_lower", all_lo_bad)
+
+    for i in 0usize..256usize { all[i] = truncate[u8](i) }
+    ascii.uppercase(all)
+    var all_hi_bad: u64 = 0u64
+    for i in 0usize..256usize {
+        if all[i] != ascii.to_upper(truncate[u8](i)) { all_hi_bad = all_hi_bad + 1u64 }
+    }
+    check_val("slice_all_256_upper", all_hi_bad)
+
+    // Interior subslice isolation: bytes outside [lo:hi] must stay untouched.
+    var sub: [8]u8 = [65u8, 66u8, 99u8, 68u8, 101u8, 70u8, 103u8, 90u8]
+    ascii.lowercase(sub[2usize:6usize])
+    want_sub_lo := [65u8, 66u8, 99u8, 100u8, 101u8, 102u8, 103u8, 90u8]
+    var sub_lo_bad: u64 = 0u64
+    if !equal_bytes(sub, want_sub_lo) { sub_lo_bad = 1u64 }
+    check_val("slice_sub_lower", sub_lo_bad)
+
+    ascii.uppercase(sub[2usize:6usize])
+    want_sub_hi := [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 103u8, 90u8]
+    var sub_hi_bad: u64 = 0u64
+    if !equal_bytes(sub, want_sub_hi) { sub_hi_bad = 1u64 }
+    check_val("slice_sub_upper", sub_hi_bad)
+}
+
+func main() {
+    check_all_256()
+    check_boundaries()
+    check_slices()
+}

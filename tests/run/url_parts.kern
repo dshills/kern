@@ -1,0 +1,298 @@
+//! phase: 6
+//! expect: output url_parts
+//! test-hooks: true
+// std/url as its comments state it. Splitting: absolute and relative
+// references, absent components against empty ones, IPv6 authorities, what
+// is and is not a scheme, and bytes no URI may hold. Every reference must
+// also be rebuilt exactly from its parts. Percent-encoding: all 256 bytes
+// both ways, every pair of bytes as an escape, exact and short buffers, and
+// malformed escapes, with dst checked for a write on failure or past the
+// result. An allocation failure armed first and still pending at the end
+// shows that nothing between them allocated.
+module t
+import "std/str"
+import "std/url"
+
+func say(s: view[]u8) { print_str(s); println() }
+func must(what: view[]u8, ok: bool) {
+    if !ok { print_str("  BROKEN "); say(what) }
+}
+
+func part(label: view[]u8, s: view[]u8, p: Option[url.Span]) {
+    print_str(label)
+    match p {
+        Some(at) => { print_str("["); print_str(url.text(s, at)); print_str("]") }
+        None => print_str("-")
+    }
+}
+
+// eat checks that s has want at index at, and returns the index after it.
+func eat(s: view[]u8, at: usize, want: view[]u8) -> usize {
+    must("rebuilt", str.starts_with(s[at:len(s)], want))
+    return at + len(want)
+}
+
+func rebuild(s: view[]u8) {
+    p := url.split(s)
+    at := 0usize
+    match p.scheme {
+        Some(x) => { at = eat(s, at, url.text(s, x)); at = eat(s, at, ":") }
+        None => {}
+    }
+    match p.authority {
+        Some(x) => { at = eat(s, at, "//"); at = eat(s, at, url.text(s, x)) }
+        None => {}
+    }
+    at = eat(s, at, url.text(s, p.path))
+    match p.query {
+        Some(x) => { at = eat(s, at, "?"); at = eat(s, at, url.text(s, x)) }
+        None => {}
+    }
+    match p.fragment {
+        Some(x) => { at = eat(s, at, "#"); at = eat(s, at, url.text(s, x)) }
+        None => {}
+    }
+    must("rebuilt whole", at == len(s))
+}
+
+func show(s: view[]u8) {
+    p := url.split(s)
+    print_str("<"); print_str(s); print_str(">")
+    part(" s", s, p.scheme)
+    part(" a", s, p.authority)
+    part(" p", s, Some(p.path))
+    part(" q", s, p.query)
+    part(" f", s, p.fragment)
+    println()
+    rebuild(s)
+}
+
+// quoted prints s with each byte outside printable ASCII as "\" and hex.
+func quoted(s: view[]u8) {
+    digits := [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    for i in 0usize..len(s) {
+        if s[i] >= 32u8 && s[i] < 127u8 {
+            print_str(s[i:i + 1usize])
+        } else {
+            hi := usize(s[i] >> 4u32)
+            lo := usize(s[i] & 15u8)
+            print_str("\\")
+            print_str(digits[hi:hi + 1usize])
+            print_str(digits[lo:lo + 1usize])
+        }
+    }
+}
+
+// result prints an outcome, and checks that dst, filled with 0xEE before,
+// was written only as far as the result reaches.
+func result(r: Result[usize, url.Error], dst: view[]u8) {
+    n := 0usize
+    match r {
+        Ok(k) => { n = k; print_str("["); quoted(dst[0usize:k]); say("]") }
+        Err(e) => match e {
+            NoSpace => say("no space")
+            BadEscape(at) => { print_str("bad escape at "); print_u64(u64(at)); println() }
+        }
+    }
+    for i in n..len(dst) { must("untouched", dst[i] == 238u8) }
+}
+
+func fill(dst: edit[]u8) {
+    for i in 0usize..len(dst) { dst[i] = 238u8 }
+}
+
+func enc(src: view[]u8, room: usize) {
+    var buf: [64]u8 = zero()
+    fill(buf[0usize:64usize])
+    r := url.encode(src, buf[0usize:room])
+    print_str("encode <"); quoted(src); print_str("> in "); print_u64(u64(room)); print_str(" ")
+    result(r, buf[0usize:64usize])
+}
+
+func dec(src: view[]u8, room: usize) {
+    var buf: [64]u8 = zero()
+    fill(buf[0usize:64usize])
+    r := url.decode(src, buf[0usize:room])
+    print_str("decode <"); quoted(src); print_str("> in "); print_u64(u64(room)); print_str(" ")
+    result(r, buf[0usize:64usize])
+}
+
+func hex_digit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 70u8 || b >= 97u8 && b <= 102u8
+}
+
+func every_byte() {
+    var all: [256]u8 = zero()
+    for i in 0usize..256usize { all[i] = truncate[u8](i) }
+    var text: [640]u8 = zero()
+    fill(text[0usize:640usize])
+    // 66 unreserved bytes and 190 escapes
+    match url.encoded_len(all[0usize:256usize]) {
+        Ok(n) => must("encoded_len", n == 636usize)
+        Err(e) => must("encoded_len", false)
+    }
+    match url.encode(all[0usize:256usize], text[0usize:640usize]) {
+        Ok(n) => must("encoded all", n == 636usize)
+        Err(e) => must("encode all", false)
+    }
+    for i in 636usize..640usize { must("past the text", text[i] == 238u8) }
+    var back: [256]u8 = zero()
+    fill(back[0usize:256usize])
+    match url.decode(text[0usize:636usize], back[0usize:256usize]) {
+        Ok(n) => must("decoded all", n == 256usize)
+        Err(e) => must("decode all", false)
+    }
+    must("round trip", str.equal(back[0usize:256usize], all[0usize:256usize]))
+    kept := 0u64
+    for i in 0usize..256usize {
+        if url.is_unreserved(all[i]) { kept = kept + 1u64; print_str(all[i:i + 1usize]) }
+    }
+    print_str(" kept "); print_u64(kept); println()
+    say(text[0usize:33usize])
+    say(text[603usize:636usize])
+
+    // raw bytes other than "%" decode to themselves
+    for i in 0usize..256usize {
+        var one: [1]u8 = zero()
+        fill(one[0usize:1usize])
+        match url.decode(all[i:i + 1usize], one[0usize:1usize]) {
+            Ok(n) => must("raw byte", i != 37usize && n == 1usize && one[0usize] == all[i])
+            Err(e) => must("raw percent", i == 37usize && one[0usize] == 238u8)
+        }
+    }
+}
+
+// every_escape decodes "%" with each of the 65,536 pairs of bytes after it.
+func every_escape() {
+    good := 0u64
+    var src: [3]u8 = zero()
+    src[0usize] = 37u8
+    for hi in 0usize..256usize {
+        src[1usize] = truncate[u8](hi)
+        for lo in 0usize..256usize {
+            src[2usize] = truncate[u8](lo)
+            want := hex_digit(src[1usize]) && hex_digit(src[2usize])
+            match url.decoded_len(src[0usize:3usize]) {
+                Ok(n) => { good = good + 1u64; if !want || n != 1usize { must("escape accepted", false) } }
+                Err(e) => { if want { must("escape refused", false) } }
+            }
+        }
+    }
+    print_str("escapes accepted "); print_u64(good); println()
+}
+
+func pending() -> Result[bool, AllocErr] {
+    v := Vec[u8].try_with_capacity(100usize)?
+    return Ok(v.len() == 0usize)
+}
+
+func raw_parts(raw: view[]u8) {
+    rebuild(raw)
+    p := url.split(raw)
+    must("raw path", str.equal(url.text(raw, p.path), "/\x80\x00"))
+    match p.authority {
+        Some(a) => must("raw authority", str.equal(url.text(raw, a), "\x00\xff"))
+        None => must("raw authority", false)
+    }
+}
+
+func main() {
+    testing.fail_next_alloc()
+    say("absolute")
+    show("http://user:pw@example.com:8080/a/b?x=1&y=2#top")
+    show("mailto:a@b.example")
+    show("urn:isbn:0451450523")
+    show("file:///etc/hosts")
+    show("a+b-c.9:rest")
+    show("HTTP://EXAMPLE.com/%7Ea/../b")
+    say("relative")
+    show("")
+    show("a")
+    show("../a/./b")
+    show("/a//b")
+    show("//host/a")
+    show("//host")
+    show("?q")
+    show("#f")
+    show("./a:b")
+    show("a/b:c")
+    say("IPv6 authority")
+    show("http://[2001:db8::7]:80/c?d")
+    show("//[::1]")
+    show("ldap://[fe80::1%25en0]/x#[y]")
+    show("http://[::1")
+    say("empty parts")
+    show("//")
+    show("///")
+    show("////a")
+    show("?")
+    show("#")
+    show("?#")
+    show("s:")
+    show("s:?#")
+    show("s://?#")
+    show("s:///?q#")
+    show("//?q")
+    show("//#f")
+    say("delimiters inside components")
+    show("a?b?c/d:e//f#g?h#i/j")
+    show("a#b?c")
+    show("//u?a@h/p")
+    show("/a?//b")
+    say("not a scheme")
+    show(":")
+    show(":a")
+    show("1a:b")
+    show("+a:b")
+    show("a_b:c")
+    show("a b:c")
+    show("a%41:b")
+    show("1a://h/p")
+    show("a?b:c")
+    show("localhost:80")
+    say("bytes no URI may hold")
+    show("http:\\\\h\\p")
+    show("//h h/%zz%?% #%4")
+    raw_parts("s://\x00\xff/\x80\x00?\xfe#\x01\xc3")
+    rebuild("\xff:\x00//")
+
+    say("encode")
+    enc("", 0usize)
+    enc("AZaz09-._~", 10usize)
+    enc("AZaz09-._~", 9usize)
+    enc("a b+c%20/d?e#f:@", 64usize)
+    enc("caf\xc3\xa9", 9usize)
+    enc("caf\xc3\xa9", 8usize)
+    enc("\x00\x0f\xf0\xff", 12usize)
+    enc("a/", 3usize)
+    enc("/", 0usize)
+    say("decode")
+    dec("", 0usize)
+    dec("a+b%2Bc%20d", 7usize)
+    dec("a+b%2Bc%20d", 6usize)
+    dec("%2f%2F%7e%7E", 4usize)
+    dec("%2541", 3usize)
+    dec("a b/?#", 6usize)
+    dec("%00%fF%C3\x00\x80%0a", 6usize)
+    dec("%41", 0usize)
+    say("malformed escapes")
+    dec("%", 64usize)
+    dec("%4", 64usize)
+    dec("ab%", 64usize)
+    dec("ab%4", 64usize)
+    dec("abc%4g", 64usize)
+    dec("abc%g4", 64usize)
+    dec("%%41", 64usize)
+    dec("%4%41", 64usize)
+    dec("%+1", 64usize)
+    dec("%41%zz%", 64usize)
+    dec("long enough%", 0usize)
+    say("every byte")
+    every_byte()
+    every_escape()
+    say("allocation")
+    match pending() {
+        Ok(b) => say("the armed failure was used up")
+        Err(e) => say("none")
+    }
+}

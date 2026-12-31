@@ -1,0 +1,93 @@
+absolute
+<http://user:pw@example.com:8080/a/b?x=1&y=2#top> s[http] a[user:pw@example.com:8080] p[/a/b] q[x=1&y=2] f[top]
+<mailto:a@b.example> s[mailto] a- p[a@b.example] q- f-
+<urn:isbn:0451450523> s[urn] a- p[isbn:0451450523] q- f-
+<file:///etc/hosts> s[file] a[] p[/etc/hosts] q- f-
+<a+b-c.9:rest> s[a+b-c.9] a- p[rest] q- f-
+<HTTP://EXAMPLE.com/%7Ea/../b> s[HTTP] a[EXAMPLE.com] p[/%7Ea/../b] q- f-
+relative
+<> s- a- p[] q- f-
+<a> s- a- p[a] q- f-
+<../a/./b> s- a- p[../a/./b] q- f-
+</a//b> s- a- p[/a//b] q- f-
+<//host/a> s- a[host] p[/a] q- f-
+<//host> s- a[host] p[] q- f-
+<?q> s- a- p[] q[q] f-
+<#f> s- a- p[] q- f[f]
+<./a:b> s- a- p[./a:b] q- f-
+<a/b:c> s- a- p[a/b:c] q- f-
+IPv6 authority
+<http://[2001:db8::7]:80/c?d> s[http] a[[2001:db8::7]:80] p[/c] q[d] f-
+<//[::1]> s- a[[::1]] p[] q- f-
+<ldap://[fe80::1%25en0]/x#[y]> s[ldap] a[[fe80::1%25en0]] p[/x] q- f[[y]]
+<http://[::1> s[http] a[[::1] p[] q- f-
+empty parts
+<//> s- a[] p[] q- f-
+<///> s- a[] p[/] q- f-
+<////a> s- a[] p[//a] q- f-
+<?> s- a- p[] q[] f-
+<#> s- a- p[] q- f[]
+<?#> s- a- p[] q[] f[]
+<s:> s[s] a- p[] q- f-
+<s:?#> s[s] a- p[] q[] f[]
+<s://?#> s[s] a[] p[] q[] f[]
+<s:///?q#> s[s] a[] p[/] q[q] f[]
+<//?q> s- a[] p[] q[q] f-
+<//#f> s- a[] p[] q- f[f]
+delimiters inside components
+<a?b?c/d:e//f#g?h#i/j> s- a- p[a] q[b?c/d:e//f] f[g?h#i/j]
+<a#b?c> s- a- p[a] q- f[b?c]
+<//u?a@h/p> s- a[u] p[] q[a@h/p] f-
+</a?//b> s- a- p[/a] q[//b] f-
+not a scheme
+<:> s- a- p[:] q- f-
+<:a> s- a- p[:a] q- f-
+<1a:b> s- a- p[1a:b] q- f-
+<+a:b> s- a- p[+a:b] q- f-
+<a_b:c> s- a- p[a_b:c] q- f-
+<a b:c> s- a- p[a b:c] q- f-
+<a%41:b> s- a- p[a%41:b] q- f-
+<1a://h/p> s- a- p[1a://h/p] q- f-
+<a?b:c> s- a- p[a] q[b:c] f-
+<localhost:80> s[localhost] a- p[80] q- f-
+bytes no URI may hold
+<http:\\h\p> s[http] a- p[\\h\p] q- f-
+<//h h/%zz%?% #%4> s- a[h h] p[/%zz%] q[% ] f[%4]
+encode
+encode <> in 0 []
+encode <AZaz09-._~> in 10 [AZaz09-._~]
+encode <AZaz09-._~> in 9 no space
+encode <a b+c%20/d?e#f:@> in 64 [a%20b%2Bc%2520%2Fd%3Fe%23f%3A%40]
+encode <caf\c3\a9> in 9 [caf%C3%A9]
+encode <caf\c3\a9> in 8 no space
+encode <\00\0f\f0\ff> in 12 [%00%0F%F0%FF]
+encode <a/> in 3 no space
+encode </> in 0 no space
+decode
+decode <> in 0 []
+decode <a+b%2Bc%20d> in 7 [a+b+c d]
+decode <a+b%2Bc%20d> in 6 no space
+decode <%2f%2F%7e%7E> in 4 [//~~]
+decode <%2541> in 3 [%41]
+decode <a b/?#> in 6 [a b/?#]
+decode <%00%fF%C3\00\80%0a> in 6 [\00\ff\c3\00\80\0a]
+decode <%41> in 0 no space
+malformed escapes
+decode <%> in 64 bad escape at 0
+decode <%4> in 64 bad escape at 0
+decode <ab%> in 64 bad escape at 2
+decode <ab%4> in 64 bad escape at 2
+decode <abc%4g> in 64 bad escape at 3
+decode <abc%g4> in 64 bad escape at 3
+decode <%%41> in 64 bad escape at 0
+decode <%4%41> in 64 bad escape at 0
+decode <%+1> in 64 bad escape at 0
+decode <%41%zz%> in 64 bad escape at 3
+decode <long enough%> in 0 bad escape at 11
+every byte
+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~ kept 66
+%00%01%02%03%04%05%06%07%08%09%0A
+%F5%F6%F7%F8%F9%FA%FB%FC%FD%FE%FF
+escapes accepted 484
+allocation
+none

@@ -1,0 +1,272 @@
+//! phase: 6
+//! expect: output log_records
+//! test-hooks: true
+// std/log's records: the severity filter at every pair of levels, fields in
+// order, escapes, text that is not UTF-8, storage one byte too small at
+// every length, writers that write short, fail and stall, a record begun
+// over an unfinished one, and no allocation from begin to emit. Each line
+// is also read back with std/json.
+module t
+import "std/io"
+import "std/json"
+import "std/log"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+func must(what: view[]u8, ok: bool) {
+    if !ok { print_str("  BROKEN "); say(what) }
+}
+
+// Sink is a Writer over storage reserved up front, so that it does not
+// allocate. It takes at most step bytes a call and room bytes in all; then
+// it fails with BrokenPipe, or takes nothing if stall is set.
+struct Sink nocopy { got: Vec[u8]; step: usize; room: usize; stall: bool; writes: u64; flushes: u64 }
+func sink(step: usize, room: usize) -> Sink {
+    return Sink { got: Vec[u8].with_capacity(1024usize), step: step, room: room, stall: false, writes: 0u64, flushes: 0u64 }
+}
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        self.writes = self.writes + 1u64
+        n := len(data)
+        if n > self.step { n = self.step }
+        if n > self.room - self.got.len() { n = self.room - self.got.len() }
+        if n == 0usize && !self.stall { return Err(io.error_of(io.ErrKind.BrokenPipe)) }
+        self.got.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] {
+        self.flushes = self.flushes + 1u64
+        return Ok(())
+    }
+}
+impl Sink {
+    // show prints what was written, and how, and forgets it.
+    func show(edit self) {
+        print_str("  ")
+        print_u64(self.writes)
+        print_str(" writes [")
+        print_str(self.got.as_view())
+        say("]")
+        must("emit flushed", self.flushes == 0u64)
+        self.got.clear()
+        self.writes = 0u64
+    }
+}
+
+func logger(room: usize, min: log.Level) -> log.Logger {
+    return log.Logger.new(Vec[u8].with_capacity(room), min)
+}
+
+func outcome(r: Result[bool, log.LogErr]) {
+    match r {
+        Ok(written) => { if written { say("written") } else { say("filtered") } }
+        Err(e) => match e {
+            NoSpace => say("NoSpace")
+            InvalidUtf8 => say("InvalidUtf8")
+            Write(cause) => match io.kind(cause) {
+                BrokenPipe => say("Write BrokenPipe")
+                Other => say("Write Other")
+                _ => say("Write, another kind")
+            }
+        }
+    }
+}
+
+// reads_back checks that line is one line of JSON whose message is msg.
+func reads_back(line: view[]u8, msg: view[]u8) {
+    match str.find_byte(line, 10u8) {
+        Some(at) => must("one line", at + 1usize == len(line))
+        None => must("a line feed", false)
+    }
+    match json.parse(line) {
+        Ok(v) => match v {
+            Object(members) => {
+                must("msg is second", members.as_view()[1usize].key.equals("msg"))
+                match members.as_view()[1usize].value {
+                    Text(t) => must("msg reads back", t.equals(msg))
+                    _ => must("msg is text", false)
+                }
+            }
+            _ => must("an object", false)
+        }
+        Err(e) => must("valid JSON", false)
+    }
+}
+
+// message emits a record of one text used as message, key and value.
+func message(s: view[]u8) {
+    lg := logger(512usize, log.Level.Debug)
+    dst := sink(1024usize, 1024usize)
+    lg.begin(log.Level.Info, s)
+    lg.field(s, s)
+    r := lg.emit(dst)
+    outcome(r)
+    match r {
+        Ok(written) => reads_back(dst.got.as_view(), s)
+        Err(e) => {}
+    }
+    dst.show()
+}
+
+func print_level(l: log.Level) {
+    match l {
+        Debug => print_str("debug")
+        Info => print_str("info")
+        Warn => print_str("warn")
+        Error => print_str("error")
+    }
+}
+
+func filter() {
+    levels := [log.Level.Debug, log.Level.Info, log.Level.Warn, log.Level.Error]
+    for min in levels {
+        print_str("min ")
+        print_level(min)
+        print_str(":")
+        lg := logger(128usize, min)
+        for l in levels {
+            dst := sink(1024usize, 1024usize)
+            lg.begin(l, "m")
+            lg.field("k", "v")
+            match lg.emit(dst) {
+                Ok(written) => {
+                    must("enabled agrees", written == lg.enabled(l))
+                    must("a filtered record calls no writer", written == (dst.writes > 0u64))
+                    if written { print_str(" "); print_level(l) }
+                }
+                Err(e) => must("filter emits", false)
+            }
+        }
+        println()
+    }
+}
+
+// spaces emits one record with every capacity below its length, which must
+// write nothing, and with exactly its length.
+func spaces() {
+    whole := sink(1024usize, 1024usize)
+    big := logger(512usize, log.Level.Info)
+    big.begin(log.Level.Error, "a\x01b")
+    big.field("k", "v\n")
+    big.field("é", "")
+    outcome(big.emit(whole))
+    n := whole.got.len()
+    for room in 0usize..n + 1usize {
+        storage := Vec[u8].with_capacity(room)
+        must("exact storage", storage.capacity() == room)
+        lg := log.Logger.new(storage, log.Level.Info)
+        dst := sink(1024usize, 1024usize)
+        lg.begin(log.Level.Error, "a\x01b")
+        lg.field("k", "v\n")
+        lg.field("é", "")
+        match lg.emit(dst) {
+            Ok(written) => must("fits only whole", written && room == n && str.equal(dst.got.as_view(), whole.got.as_view()))
+            Err(e) => match e {
+                NoSpace => must("nothing written", room < n && dst.writes == 0u64)
+                _ => must("NoSpace", false)
+            }
+        }
+    }
+    whole.show()
+}
+
+func main() {
+    say("filter")
+    filter()
+
+    say("fields")
+    lg := logger(256usize, log.Level.Info)
+    dst := sink(1024usize, 1024usize)
+    lg.begin(log.Level.Info, "started")
+    outcome(lg.emit(dst))
+    dst.show()
+    lg.begin(log.Level.Warn, "slow request")
+    lg.field("path", "/a")
+    lg.field("ms", "912")
+    lg.field("level", "debug")
+    lg.field("ms", "again")
+    lg.field("", "")
+    outcome(lg.emit(dst))
+    dst.show()
+
+    say("escapes")
+    message("")
+    message("say \"hi\" to C:\\dir/")
+    message("\x00\x01\x08\t\n\x0b\x0c\r\x1b[31m\x1f \x7f")
+    message("é 漢 😀 \xc2\x80\xc2\x9f\xc2\xa0 \xe2\x80\xa7\xe2\x80\xa8\xe2\x80\xa9\xe2\x80\xaa")
+
+    say("not UTF-8")
+    message("ok\xff")
+    message("\xc3")
+    message("\xed\xa0\x80")
+    message("\xc0\xaf")
+    lg.begin(log.Level.Info, "bad key")
+    lg.field("\x80", "v")
+    lg.field("k", "v")
+    outcome(lg.emit(dst))
+    lg.begin(log.Level.Info, "bad value")
+    lg.field("k", "\x80")
+    outcome(lg.emit(dst))
+    lg.begin(log.Level.Debug, "filtered, so not checked \xff")
+    lg.field("k", "\x80")
+    outcome(lg.emit(dst))
+    dst.show()
+
+    say("storage")
+    spaces()
+    small := logger(48usize, log.Level.Info)
+    small.begin(log.Level.Info, "too long")
+    small.field("k", "0123456789012345678901234567890123456789")
+    small.field("later", "\xff")
+    outcome(small.emit(dst))
+    small.begin(log.Level.Info, "fits")
+    outcome(small.emit(dst))
+    dst.show()
+
+    say("writers")
+    short := sink(7usize, 1024usize)
+    lg.begin(log.Level.Info, "in pieces")
+    outcome(lg.emit(short))
+    short.show()
+    broken := sink(1024usize, 0usize)
+    lg.begin(log.Level.Error, "lost")
+    outcome(lg.emit(broken))
+    broken.show()
+    midway := sink(5usize, 12usize)
+    lg.begin(log.Level.Error, "cut off")
+    outcome(lg.emit(midway))
+    midway.show()
+    stalled := sink(1024usize, 0usize)
+    stalled.stall = true
+    lg.begin(log.Level.Error, "stalled")
+    outcome(lg.emit(stalled))
+    stalled.show()
+
+    say("reuse")
+    lg.begin(log.Level.Error, "abandoned")
+    lg.field("k", "\xff")
+    lg.begin(log.Level.Info, "kept")
+    outcome(lg.emit(dst))
+    dst.show()
+    lg.set_level(log.Level.Error)
+    lg.begin(log.Level.Warn, "quiet now")
+    outcome(lg.emit(dst))
+    dst.show()
+
+    // The hook fails the next allocation: it must still be waiting when the
+    // records are done.
+    say("allocation")
+    testing.fail_next_alloc()
+    lg.begin(log.Level.Error, "no \"allocation\"\n")
+    lg.field("k", "é\x7f")
+    first := lg.emit(dst)
+    small.begin(log.Level.Error, "a message that is longer than its storage")
+    second := small.emit(dst)
+    match Vec[u8].try_with_capacity(8usize) {
+        Ok(v) => must("a record allocated", false)
+        Err(e) => say("none")
+    }
+    outcome(first)
+    outcome(second)
+    dst.show()
+}
