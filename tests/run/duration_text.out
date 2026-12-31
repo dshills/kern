@@ -41,6 +41,20 @@
 [1n] syntax
 [1µs] syntax
 [1s	] syntax
+-- bytes
+[] overflows 0
+[0123456789] overflows 0
+[0123456789mnu] overflows 0
+[hms] overflows 0
+[] overflows 0
+syntax
+syntax
+syntax
+syntax
+syntax
+syntax
+syntax
+overflow
 -- limits
 [18446744073709551615ns] 18446744073709551615 5124095h34m33s709ms551us615ns
 [18446744073709551616ns] overflow
@@ -61,6 +75,10 @@ ok 7 t=1h30m.
 ok 7 t=1h30m.
 full need 5 2 t=......
 full need 5 2 t=......
+-- past the buffer
+full need 5 4 abc=...... then 9 abc=1h30m.
+full need 5 4 abc=...... then 9 abc=1h30m.
+full need 2 4 abc=...... then 6 abc=0s....
 -- round trip
 bad 0
 longest is max_text true

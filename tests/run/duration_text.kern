@@ -4,7 +4,9 @@
 // missing numbers and units, signs, fractions, spaces and capitals. Overflow
 // is met in a number, in its scaling and in the sum, each beside the largest
 // value that fits. Writing gives normalized exact text, up to max_text
-// bytes, or Full with nothing changed; a sweep reads back what it writes.
+// bytes, or Full with nothing changed, even from a position past the buffer;
+// a sweep reads back what it writes. Every byte, NUL and invalid UTF-8 too,
+// is tried in each place of a term.
 module t
 import "std/duration"
 import "std/fmt"
@@ -77,6 +79,74 @@ func fit(size: usize) {
     println()
 }
 
+// refusal names the outcome of a text whose raw bytes are not printed.
+func refusal(s: view[]u8) {
+    match duration.parse(s) {
+        Ok(d) => print_str("ok\n")
+        Err(e) => {
+            match e {
+                Syntax => print_str("syntax\n")
+                Overflow => print_str("overflow\n")
+            }
+        }
+    }
+}
+
+// accepted puts every byte at place at of s and prints those parse takes;
+// each of the others must be Syntax.
+func accepted(s: view[]u8, at: usize) {
+    var text: [3]u8 = zero()
+    for i in 0usize..len(s) { text[i] = s[i] }
+    print_str("[")
+    overflows := 0u64
+    for b in 0u64..256u64 {
+        text[at] = truncate[u8](b)
+        match duration.parse(text[0usize:len(s)]) {
+            Ok(d) => print_str(text[at:at + 1usize])
+            Err(e) => {
+                match e {
+                    Syntax => { }
+                    Overflow => overflows = overflows + 1u64
+                }
+            }
+        }
+    }
+    print_str("] overflows ")
+    print_u64(overflows)
+    println()
+}
+
+// past writes d with the writer at 4 and only size bytes of the buffer, then
+// with all of it: a refusal must have moved and stored nothing.
+func past(size: usize, d: time.Duration) {
+    var buf: [10]u8 = zero()
+    for i in 0usize..10usize { buf[i] = 46u8 }
+    w := fmt.Writer.new()
+    match w.text(buf, "abc=") {
+        Ok(done) => { }
+        Err(e) => print_str("no prefix ")
+    }
+    match duration.write(w, buf[0usize:size], d) {
+        Ok(done) => print_str("ok ")
+        Err(e) => {
+            print_str("full need ")
+            print_u64(u64(e.need))
+            print_str(" ")
+        }
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(buf)
+    match duration.write(w, buf, d) {
+        Ok(done) => print_str(" then ")
+        Err(e) => print_str(" FULL ")
+    }
+    print_u64(u64(w.written()))
+    print_str(" ")
+    print_str(buf)
+    println()
+}
+
 func main() {
     print_str("-- read\n")
     read("1h30m")
@@ -123,6 +193,22 @@ func main() {
     read("1µs")
     read("1s\t")
 
+    print_str("-- bytes\n")
+    accepted("?", 0usize)
+    accepted("?1s", 0usize)
+    accepted("1?s", 1usize)
+    accepted("1?", 1usize)
+    accepted("1s?", 2usize)
+    refusal("\0")
+    refusal("1s\0")
+    refusal("1h\030m")
+    refusal("1\xc2s")
+    refusal("1\xed\xa0\x80")
+    refusal("\xff\xfe1s")
+    // a stray byte spoils its own term, not an overflow before it
+    refusal("5124096h\0")
+    refusal("5124096h1\xff")
+
     print_str("-- limits\n")
     read("18446744073709551615ns")
     read("18446744073709551616ns")
@@ -145,6 +231,11 @@ func main() {
     fit(7usize)
     fit(6usize)
     fit(2usize)
+
+    print_str("-- past the buffer\n")
+    past(3usize, time.seconds(5400u64))
+    past(0usize, time.seconds(5400u64))
+    past(3usize, time.nanos(0u64))
 
     print_str("-- round trip\n")
     bad := 0u64
