@@ -687,11 +687,9 @@ func execute(t *testing.T, path string, files []*source.File, h header, ahead *a
 
 // freestandingRun executes a freestanding fixture in the interpreter's
 // freestanding emulation (console device, halt line) against its expected
-// console output, then builds the bare-metal image: with ld.lld and QEMU on
-// the PATH the image runs under `qemu-system-aarch64 -M virt -cpu cortex-a72
-// -serial stdio -display none -no-reboot` and its console must match too;
-// otherwise the build is an object archive and only compilation is checked.
-// Setting KERN_REQUIRE_QEMU turns that fallback into a failure (CI sets it).
+// console output, then builds each applicable target. Even without QEMU
+// we check compilation. Without ld.lld the build produces an archive.
+// KERN_REQUIRE_QEMU makes missing build or boot tools fatal.
 func freestandingRun(t *testing.T, path string, files []*source.File, h header, mod *ir.Module) {
 	t.Helper()
 	var out, errb bytes.Buffer
@@ -714,10 +712,12 @@ func freestandingRun(t *testing.T, path string, files []*source.File, h header, 
 		t.Fatalf("freestanding emulation wrote to standard error: %q", errb.String())
 	}
 	if !native.Available() {
-		t.Log("clang not available: freestanding build skipped")
-		return
+		if os.Getenv("KERN_REQUIRE_QEMU") != "" {
+			t.Fatal("KERN_REQUIRE_QEMU is set but clang is missing")
+		}
+		t.Skip("clang not available for freestanding build")
 	}
-	for _, triple := range []string{native.FreestandingTriple, native.FreestandingTripleX8664} {
+	for _, triple := range fsTriples {
 		if h.target != "" && !strings.HasPrefix(triple, h.target) {
 			continue // the fixture drives a device only this machine has
 		}
@@ -729,11 +729,10 @@ func freestandingRun(t *testing.T, path string, files []*source.File, h header, 
 		if len(ds) > 0 {
 			t.Fatalf("freestanding build diagnostics for %s: %s", triple, render(ds))
 		}
-		if !native.Linkable() || !native.QEMUAvailable(triple) {
-			t.Logf("ld.lld or QEMU for %s not available: freestanding image compiled, not run", triple)
-			continue
-		}
-		qemuRun(t, triple, img, want)
+		t.Run(triple, func(t *testing.T) {
+			bootable(t, triple)
+			qemuRun(t, triple, img, want)
+		})
 	}
 }
 

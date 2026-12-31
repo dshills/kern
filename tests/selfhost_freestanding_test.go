@@ -222,9 +222,10 @@ func TestSelfhostFreestandingOptions(t *testing.T) {
 		}
 	}
 	checkGuard(true)
-	if native.Linkable() && native.QEMUAvailable(native.FreestandingTriple) {
+	t.Run("boot", func(t *testing.T) {
+		bootable(t, native.FreestandingTriple)
 		qemuRunCode(t, native.FreestandingTriple, filepath.Join(dir, "image"), []byte("up\n| hello from a board of the program's own\n| an hour's sleep returns at once without a clock; the time is 0\n| {\"halt\":{\"code\":7}}\n"), 7)
-	}
+	})
 	sourceCommand(t, dir, nil, 0, "build", "--emit-llvm=app.ll", "--unsafe-no-stack-check")
 	checkGuard(false)
 }

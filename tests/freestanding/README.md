@@ -30,8 +30,16 @@ link with the matching script:
 ld.lld -nostdlib -static -T runtime/freestanding/src/virt.ld -o image image.a
 ```
 
-The harness builds every fixture for both targets and runs each image when
-`ld.lld` and that target's emulator are installed. AArch64 (the guest powers
+The harness builds each fixture for its supported targets and runs each
+image when `ld.lld` and that target's emulator are installed. Use
+`go test -v` to see skipped boots. To require Clang, the linker and
+each applicable emulator, run the following from the repository root.
+
+```sh
+KERN_REQUIRE_QEMU=1 go test -count=1 -v ./tests -run '^TestFixtures$/^freestanding$'
+```
+
+AArch64 (the guest powers
 off through PSCI `SYSTEM_OFF`, so QEMU exits 0):
 
 ```
