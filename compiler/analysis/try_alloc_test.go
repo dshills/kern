@@ -80,6 +80,8 @@ func mapins() -> Result[(), AllocErr] {
     k := 1u64
     n := m.len()
     with a := m.allocator() { }
+    // Lookup now takes probe_find. Exercise the insertion slot path too.
+    slot := m.slot(k)
     b := m.contains(1u64)
     with g := m.get(1u64) { x := g }
     with g := m.at(1u64) { g = 3u64 }
@@ -177,7 +179,7 @@ var fallibleForms = []string{
 	"MapIn.place", "MapIn.contains", "MapIn.get", "MapIn.at", "MapIn.find", "MapIn.check_slot",
 	"MapIn.key_at", "MapIn.value_at", "MapIn.value_at_mut", "MapIn.remove", "MapIn.live_from",
 	"MapIn.cursor_first", "MapIn.cursor_next", "MapIn.cursor_end", "MapIn.cursor_entry",
-	"MapIn.cursor_entry_mut", "MapIn.release", "map.probe_in",
+	"MapIn.cursor_entry_mut", "MapIn.release", "map.probe_in", "map.probe_hashed", "map.probe_find",
 	"PoolIn.get2",
 }
 
