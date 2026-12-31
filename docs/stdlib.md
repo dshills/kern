@@ -142,8 +142,9 @@ returns just the remaining bytes of that run.
 
 `bitset.BitSet.new(n)` creates a fixed-length set of cleared bits.
 `try_new` reports allocation failure. `get`, `set` and `clear` require an
-index below `len()`. `next_set(i)` returns the first set index at or after
-`i`, or `None` if no such index exists. `count()` counts the set bits and
+index below `len()`. Starting at `i`, `next_set(i)` finds the first set bit
+and `next_clear(i)` finds the first clear bit. Both include `i` and return
+`None` if no matching index exists. `count()` counts the set bits and
 `clear_all()` resets them without changing the length. Use
 `count_range(lo, hi)` to count set bits from `lo` up to but excluding `hi`.
 An empty range returns zero. Reversed ranges and endpoints beyond `len()`

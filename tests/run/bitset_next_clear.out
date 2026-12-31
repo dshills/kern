@@ -1,0 +1,70 @@
+len=0 pattern=0 clear=0 wrong=0
+len=0 pattern=1 clear=0 wrong=0
+len=0 pattern=2 clear=0 wrong=0
+len=0 pattern=3 clear=0 wrong=0
+len=0 pattern=4 clear=0 wrong=0
+len=0 pattern=5 clear=0 wrong=0
+holes len=0 wrong=0
+len=1 pattern=0 clear=1 wrong=0
+len=1 pattern=1 clear=0 wrong=0
+len=1 pattern=2 clear=0 wrong=0
+len=1 pattern=3 clear=1 wrong=0
+len=1 pattern=4 clear=1 wrong=0
+len=1 pattern=5 clear=0 wrong=0
+holes len=1 wrong=0
+len=63 pattern=0 clear=63 wrong=0
+len=63 pattern=1 clear=0 wrong=0
+len=63 pattern=2 clear=62 wrong=0
+len=63 pattern=3 clear=1 wrong=0
+len=63 pattern=4 clear=62 wrong=0
+len=63 pattern=5 clear=33 wrong=0
+holes len=63 wrong=0
+len=64 pattern=0 clear=64 wrong=0
+len=64 pattern=1 clear=0 wrong=0
+len=64 pattern=2 clear=62 wrong=0
+len=64 pattern=3 clear=2 wrong=0
+len=64 pattern=4 clear=63 wrong=0
+len=64 pattern=5 clear=33 wrong=0
+holes len=64 wrong=0
+len=65 pattern=0 clear=65 wrong=0
+len=65 pattern=1 clear=0 wrong=0
+len=65 pattern=2 clear=62 wrong=0
+len=65 pattern=3 clear=3 wrong=0
+len=65 pattern=4 clear=64 wrong=0
+len=65 pattern=5 clear=34 wrong=0
+holes len=65 wrong=0
+len=127 pattern=0 clear=127 wrong=0
+len=127 pattern=1 clear=0 wrong=0
+len=127 pattern=2 clear=124 wrong=0
+len=127 pattern=3 clear=3 wrong=0
+len=127 pattern=4 clear=126 wrong=0
+len=127 pattern=5 clear=67 wrong=0
+holes len=127 wrong=0
+len=128 pattern=0 clear=128 wrong=0
+len=128 pattern=1 clear=0 wrong=0
+len=128 pattern=2 clear=124 wrong=0
+len=128 pattern=3 clear=4 wrong=0
+len=128 pattern=4 clear=127 wrong=0
+len=128 pattern=5 clear=67 wrong=0
+holes len=128 wrong=0
+len=129 pattern=0 clear=129 wrong=0
+len=129 pattern=1 clear=0 wrong=0
+len=129 pattern=2 clear=124 wrong=0
+len=129 pattern=3 clear=5 wrong=0
+len=129 pattern=4 clear=128 wrong=0
+len=129 pattern=5 clear=67 wrong=0
+holes len=129 wrong=0
+len=193 pattern=0 clear=193 wrong=0
+len=193 pattern=1 clear=0 wrong=0
+len=193 pattern=2 clear=186 wrong=0
+len=193 pattern=3 clear=7 wrong=0
+len=193 pattern=4 clear=191 wrong=0
+len=193 pattern=5 clear=103 wrong=0
+holes len=193 wrong=0
+len=256 pattern=0 clear=256 wrong=0
+len=256 pattern=1 clear=0 wrong=0
+len=256 pattern=2 clear=248 wrong=0
+len=256 pattern=3 clear=8 wrong=0
+len=256 pattern=4 clear=253 wrong=0
+len=256 pattern=5 clear=136 wrong=0
+holes len=256 wrong=0

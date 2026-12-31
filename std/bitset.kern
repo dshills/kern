@@ -215,4 +215,32 @@ impl BitSet {
         }
         return None
     }
+
+    // next_clear returns the smallest clear bit index >= start, or None if
+    // every bit from start on is set (including when start >= self.len()).
+    // Reads a word at a time and does not allocate.
+    func next_clear(view self, start: usize) -> Option[usize] {
+        if start >= self.nbits { return None }
+        with words := self.words.as_view() {
+            nwords := len(words)
+            wi := start >> 6u32
+            bit := truncate[u32](start & 63usize)
+            shifted := (words[wi] ^ 18446744073709551615u64) >> bit
+            found := start
+            if shifted == 0u64 {
+                wi = wi + 1usize
+                while wi < nwords && words[wi] == 18446744073709551615u64 {
+                    wi = wi + 1usize
+                }
+                if wi >= nwords { return None }
+                shifted = words[wi] ^ 18446744073709551615u64
+                found = wi << 6u32
+            }
+            found = found + usize(count_trailing_zeros(shifted))
+            // The zero padding of the final word reads as clear bits, all of
+            // them past every real one.
+            if found < self.nbits { return Some(found) }
+        }
+        return None
+    }
 }

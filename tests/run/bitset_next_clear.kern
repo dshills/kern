@@ -1,0 +1,107 @@
+//! phase: 6
+//! expect: output bitset_next_clear
+// std/bitset: BitSet.next_clear from every start of sets whose lengths sit on
+// and beside word boundaries. The expected value is found by walking the
+// pattern that filled the set, one bit at a time, so it shares no code with
+// the packed representation.
+module run
+import "std/bitset"
+
+// pattern decides bit i of the filling: none, all, only the bits beside word
+// boundaries, all but those, one bit in 97, or an irregular mix.
+func pattern(kind: usize, i: usize) -> bool {
+    edge := i % 64usize == 0usize || i % 64usize == 63usize
+    if kind == 0usize { return false }
+    if kind == 1usize { return true }
+    if kind == 2usize { return edge }
+    if kind == 3usize { return !edge }
+    if kind == 4usize { return i % 97usize == 40usize }
+    return (i * i + i / 3usize) % 5usize < 2usize
+}
+
+// scan is the independent answer; n stands for None.
+func scan(n: usize, kind: usize, start: usize) -> usize {
+    var i: usize = start
+    while i < n {
+        if !pattern(kind, i) { return i }
+        i = i + 1usize
+    }
+    return n
+}
+
+// matches reports whether next_clear(start) is Some(want), or None when want
+// is the set's length.
+func matches(bits: view[bitset.BitSet], start: usize, want: usize) -> bool {
+    match bits.next_clear(start) {
+        Some(i) => return i == want && want < bits.len()
+        None => return want == bits.len()
+    }
+}
+
+func check(n: usize, kind: usize) {
+    bits := bitset.BitSet.new(n)
+    for i in 0usize..n {
+        if pattern(kind, i) { bits.set(i) }
+    }
+    var wrong: usize = 0usize
+    for start in 0usize..n {
+        if !matches(bits, start, scan(n, kind, start)) { wrong = wrong + 1usize }
+    }
+    // Starts at and past the end, up to the largest usize.
+    most := wrapping_sub(0usize, 1usize)
+    past := [n, n + 1usize, n + 64usize, most - 63usize, most]
+    for start in past {
+        if !matches(bits, start, n) { wrong = wrong + 1usize }
+    }
+    // Walking the clear bits visits each one once.
+    var clear: usize = 0usize
+    var cur: usize = 0usize
+    while true {
+        match bits.next_clear(cur) {
+            Some(i) => {
+                clear = clear + 1usize
+                cur = i + 1usize
+            }
+            None => break
+        }
+    }
+    if clear + bits.count() != n { wrong = wrong + 1usize }
+    print_str("len=")
+    print_u64(u64(n))
+    print_str(" pattern=")
+    print_u64(u64(kind))
+    print_str(" clear=")
+    print_u64(u64(clear))
+    print_str(" wrong=")
+    print_u64(u64(wrong))
+    println()
+}
+
+// holes opens each bit of a full set in turn: it is the only answer from every
+// start up to it, and there is none after it.
+func holes(n: usize) {
+    bits := bitset.BitSet.new(n)
+    for i in 0usize..n { bits.set(i) }
+    var wrong: usize = 0usize
+    for hole in 0usize..n {
+        bits.clear(hole)
+        if !matches(bits, 0usize, hole) { wrong = wrong + 1usize }
+        if !matches(bits, hole, hole) { wrong = wrong + 1usize }
+        if !matches(bits, hole + 1usize, n) { wrong = wrong + 1usize }
+        bits.set(hole)
+    }
+    print_str("holes len=")
+    print_u64(u64(n))
+    print_str(" wrong=")
+    print_u64(u64(wrong))
+    println()
+}
+
+func main() -> i32 {
+    lengths := [0usize, 1usize, 63usize, 64usize, 65usize, 127usize, 128usize, 129usize, 193usize, 256usize]
+    for n in lengths {
+        for kind in 0usize..6usize { check(n, kind) }
+        holes(n)
+    }
+    return 0
+}
