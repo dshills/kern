@@ -418,6 +418,38 @@ program without running it. Adding `--expect TEXT` runs each executable
 and checks its output. Trace times overlap across workers and exclude
 Kern's front end and final link. Measure whole builds without tracing.
 
+For a ranked profile of the compiler's own functions use
+
+```sh
+KERN_ROOT="$PWD" python3 bench/dev/llvm_units.py selfhost/main.kern \
+  --selfhost dist/bootstrap/kern-self --rounds 5 --functions functions.csv > units.csv
+```
+
+The optional [function profiler](../bench/dev/llvm_functions.py) requests
+Clang's full trace, including very short passes. It reads the names,
+source paths and line offsets already present in unit zero. Match the
+`largest_symbol` in a slow unit to `symbol` in the same driver's
+function CSV. Symbol IDs are local to a build. Use source locations to
+compare revisions. Generated bodies without declarations have blank
+source fields.
+
+Each function row gives medians in microseconds after a warmup.
+`unit` is the defining unit. `work_us` covers the definition and all
+imported copies, with `owner_us` and `import_us` reporting those costs
+separately. The profiler combines overlapping spans on a thread before
+summing work across workers. Individual pass columns overlap the totals.
+Medians are independent, so the columns need not add up. The unit CSV
+keeps each round separate. Its `owner_work_us` and `import_work_us`
+count only work performed in that unit.
+
+The profiler tracks function pass managers, single-function inliner
+groups, instruction combining, SLP, loop vectorization and machine
+code generation. It attributes instruction selection and greedy
+register allocation to the enclosing machine function on the same
+thread. Zero can mean that Clang omitted a pass. Module passes,
+multi-function inliner groups and LLVM helpers outside `@f.N` have no
+individual Kern attribution. See the [self-build results](../docs/reports/selfhost-compile.md#profiling-the-compiler-by-function).
+
 ### Reusing objects across builds
 
 Ordinary hosted `build`, native `run` and native `test` automatically
