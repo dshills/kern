@@ -2356,7 +2356,7 @@ records the bugs behind these checks and the remaining coverage gaps.
 
 ```sh
 (cd selfhost && ../dist/bootstrap/kern0 test)
-KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 -v ./tests -run '^TestSelfhost'
+KERN_FRONT="$PWD/dist/bootstrap/kern-self" go test -count=1 -v ./tests -run '^Test(Selfhost|Wasm)'
 scripts/selfhost-coverage.sh
 scripts/selfhost-fixtures.sh
 ```

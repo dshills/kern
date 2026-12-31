@@ -262,3 +262,14 @@ To work on the compiler itself, run `go test ./... -timeout 40m` from
 the checkout. Freestanding tests can skip without QEMU. See the
 [Linux](../.github/workflows/ci.yml) and [macOS](../.github/workflows/macos.yml)
 workflows for full toolchain requirements.
+
+Without Wasm tools the standard library tests can skip, and without a
+compatible Node.js engine they can build modules without executing them.
+Use the following command with Wasm-capable Clang, `wasm-ld` and Node.js
+with Memory64 support to require execution on both widths.
+
+```sh
+KERN_REQUIRE_WASM32=1 KERN_REQUIRE_WASM64=1 go test -count=1 -v ./tests -run '^Test(Selfhost)?Wasm'
+```
+
+For cross-engine qualification, follow the [release guide](releasing.md).

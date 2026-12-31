@@ -12,7 +12,8 @@
 # (specs/std-timeouts) and tests/ffi/process*, with the cmd/kern
 # subprocess tests of the timeouts.
 # The gate fails when a `go test` command fails, when any test fails, or
-# when a named test has no pass event (it was skipped or never ran).
+# when a named test has no pass event or its subtree skips or only builds.
+# This image lacks Node.js. Use scripts/test-wasm64.sh to execute Wasm.
 #
 #   scripts/linux-check.sh --run "<go test arguments>" [--run "..."]... [TestName...]
 #
@@ -87,8 +88,12 @@ if [ -n "$failed" ]; then
   status=1
 fi
 for name in "$@"; do
-  if ! jq -e -s --arg n "$name" "any(.[]; .Action == \"pass\" and .Test == \$n)" /tmp/events.json >/dev/null; then
-    echo "no pass event for $name"; status=1
+  if ! jq -e -s --arg n "$name" "
+    any(.[]; .Action == \"pass\" and .Test == \$n) and
+    all(.[] | select(.Test == \$n or ((.Test // \"\") | startswith(\$n + \"/\")));
+        .Action != \"skip\" and ((.Output // \"\") | contains(\"built but not run\") | not))
+  " /tmp/events.json >/dev/null; then
+    echo "missing, skipped or build-only test under $name"; status=1
   fi
 done
 passed=$(jq -r "select(.Action == \"pass\" and .Test != null) | .Test" /tmp/events.json | sort -u | wc -l)

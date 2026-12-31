@@ -111,7 +111,16 @@ KERN_FRONT=/path/to/kit/bin/kern scripts/test-wasm64.sh --selfhost
 The self-hosted mode blocks Go on PATH and checks the Wasm rejection
 fixtures and their valid counterparts using the Kern fixture runner.
 It requires all four combinations of target width and optimization level
-for each source. The default invocation retains the Go package tests.
+for each source. The default invocation also runs Go-driven tests,
+including standard library suites that use the self-hosted compiler.
+The `--selfhost` mode omits those suites. To run them with an extracted
+compiler and Go installed, use the following command from the checkout.
+It tests the checkout's standard library because the harness sets `KERN_ROOT`.
+
+```sh
+KERN_FRONT=/path/to/kit/bin/kern KERN_REQUIRE_WASM32=1 KERN_REQUIRE_WASM64=1 \
+  go test -count=1 -v ./tests -run '^Test(Selfhost)?Wasm'
+```
 
 Record the tool versions, compiler revision, debug and release module
 sizes and hashes, engine results and any failures in the
