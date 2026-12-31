@@ -1,0 +1,9 @@
+thirds yes no yes no yes yes 0
+wait 0/3 0 1 1 2 2 3 3 3 4 4
+wait 1/3 yes 0 1 1 2 2 2 3 3 4 4
+wait 2/3 yes 0 1 1 1 2 2 3 3 4 4
+capacity 9 never
+backward back back back yes 3
+horizon yes 3 never yes 0 never back
+largest yes 7905747460161236407 18446744073709551614 18446744073709551615 18446744073709551615
+{"halt":{"code":0}}

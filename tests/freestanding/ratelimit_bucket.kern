@@ -1,0 +1,129 @@
+//! phase: 6
+//! expect: output ratelimit_bucket
+//! env: freestanding
+// A token bucket on bare metal, timed by numbers instead of a clock. It
+// gains 7 tokens per 3 ns, so each nanosecond earns two whole tokens and a
+// third of another: the thirds must add up, and a wait must round up to the
+// first nanosecond that has enough. The whole program has a budget of zero
+// allocations. The hosted run/ratelimit_bucket.kern covers configuration
+// errors, other rates and a reference model.
+module fs
+import "std/ratelimit"
+import "std/time"
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+func at(ns: u64) -> time.Instant { return time.Instant { ns: ns } }
+
+// drained is a 7 per 3 ns bucket emptied at start.
+budget { allocations 0 }
+func drained(capacity: u64, start: u64) -> ratelimit.Bucket {
+    match ratelimit.Bucket.new(7u64, time.nanos(3u64), capacity, at(start)) {
+        Ok(b) => {
+            grab(b, start, capacity)
+            return b
+        }
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+budget { allocations 0 }
+func grab(b: edit[ratelimit.Bucket], now: u64, n: u64) {
+    match b.try_take(at(now), n) {
+        Ok(taken) => { if taken { print_str(" yes") } else { print_str(" no") } }
+        Err(e) => print_str(" back")
+    }
+}
+
+budget { allocations 0 }
+func have(b: view[ratelimit.Bucket], now: u64) {
+    print_str(" ")
+    match b.available(at(now)) {
+        Ok(n) => print_u64(n)
+        Err(e) => print_str("back")
+    }
+}
+
+budget { allocations 0 }
+func until(b: view[ratelimit.Bucket], now: u64, n: u64) {
+    print_str(" ")
+    match b.wait(at(now), n) {
+        Ok(found) => {
+            match found {
+                Some(d) => print_u64(d.as_nanos())
+                None => print_str("never")
+            }
+        }
+        Err(e) => print_str("back")
+    }
+}
+
+budget { allocations 0 }
+func waits(b: view[ratelimit.Bucket], now: u64) {
+    for n in 0u64..10u64 { until(b, now, n) }
+    println()
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    // Three grabs a nanosecond apart get 2, 2 and 3 tokens. Dropping the
+    // third left by each would refuse the last one.
+    print_str("thirds")
+    b := drained(20u64, 1000u64)
+    grab(b, 1001u64, 3u64)
+    grab(b, 1001u64, 2u64)
+    grab(b, 1002u64, 3u64)
+    grab(b, 1002u64, 2u64)
+    grab(b, 1003u64, 3u64)
+    have(b, 1003u64)
+    println()
+
+    // Waits for 0 to 9 tokens from an empty bucket, then from one holding
+    // one third, which brings the fifth token a nanosecond sooner, and from
+    // one holding two thirds, which does so for the third as well.
+    print_str("wait 0/3")
+    waits(b, 1003u64)
+    print_str("wait 1/3")
+    grab(b, 1004u64, 2u64)
+    waits(b, 1004u64)
+    print_str("wait 2/3")
+    grab(b, 1005u64, 2u64)
+    waits(b, 1005u64)
+    print_str("capacity")
+    until(b, 1005u64, 20u64)
+    until(b, 1005u64, 21u64)
+    println()
+
+    // An earlier timestamp is refused even for no tokens. The two thirds
+    // survive it: the same instant is accepted and the next has 3 tokens.
+    print_str("backward")
+    grab(b, 1004u64, 0u64)
+    have(b, 1004u64)
+    until(b, 1004u64, 0u64)
+    grab(b, 1005u64, 0u64)
+    have(b, 1006u64)
+    println()
+
+    // Three nanoseconds before the last Instant there is time for 7 tokens
+    // and no more. At the last one nothing further can arrive.
+    print_str("horizon")
+    last := drained(20u64, U64_MAX - 3u64)
+    until(last, U64_MAX - 3u64, 7u64)
+    until(last, U64_MAX - 3u64, 8u64)
+    grab(last, U64_MAX, 7u64)
+    until(last, U64_MAX, 0u64)
+    until(last, U64_MAX, 1u64)
+    grab(last, U64_MAX - 1u64, 0u64)
+    println()
+
+    // The largest bucket: U64_MAX is 7 * 2635249153387078802 + 1, so it
+    // fills one nanosecond after that many periods.
+    print_str("largest")
+    big := drained(U64_MAX, 0u64)
+    until(big, 0u64, U64_MAX)
+    have(big, 7905747460161236406u64)
+    have(big, 7905747460161236407u64)
+    have(big, U64_MAX)
+    println()
+    return 0i32
+}
