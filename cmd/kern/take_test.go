@@ -42,3 +42,30 @@ func TestTakeDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestGenericZero(t *testing.T) {
+	inProject(t, map[string]string{"kern.mod": `{"entry":"app.kern"}`})
+	cache := "--cache=" + t.TempDir()
+	for _, expr := range []string{"zero[T]()", "zero()"} {
+		const head = "module app\nstruct Hooks { run: func() }\nfunc clear[T:Copy]() -> T { return "
+		for _, typ := range []string{"func()", "Option[func()]", "[2]Hooks", "RawPtr[Hooks]", "[2]Option[u8]"} {
+			src := head + expr + " }\nfunc main() { x := clear[" + typ + "]() }\n"
+			if err := os.WriteFile("app.kern", []byte(src), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"check"}, {"check", cache}, {"emit-ir"}} {
+				code, out, _ := invoke(t, "", args...)
+				if typ == "RawPtr[Hooks]" || typ == "[2]Option[u8]" {
+					if code != 0 {
+						t.Fatalf("%s %v: %d %s", typ, args, code, out)
+					}
+					continue
+				}
+				ds := response(t, out).Diagnostics
+				if code != 2 || len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].Span != (diag.Span{Start: len(head), End: len(head) + len(expr)}) {
+					t.Fatalf("%s %v: %d %s", typ, args, code, out)
+				}
+			}
+		}
+	}
+}

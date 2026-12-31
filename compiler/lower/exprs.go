@@ -734,6 +734,10 @@ func (fl *fnLower) call(x *ast.CallExpr, want resolve.Type) operand {
 	}
 	// zero[T]() is the Zero instruction
 	if info.Fn != nil && info.Fn.Module == "core" && info.Fn.Name == "zero" && info.Fn.Receiver == nil {
+		// Copy parameters can become function values after substitution.
+		if !resolve.IsZeroable(t) {
+			panic(lowerError{code: "CONSTRAINT_UNSATISFIED", file: fl.file, pos: x.Pos, msg: "zero cannot initialize " + t.String() + " because it contains a function value"})
+		}
 		v := fl.newValue(t)
 		fl.emit(&ir.Zero{Dst: v})
 		return operand{val: v}

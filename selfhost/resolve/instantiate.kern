@@ -312,6 +312,8 @@ impl Typing {
                 if str.equal(f.ast.spelling(name), "zero") {
                     if !self.has_marker(v.actual, NO_FUNCTION) {
                         f.error(n, "CONSTRAINT_UNSATISFIED", "zero cannot initialize a function value", errors)
+                    } else if !f.standard && self.uses_parameter(v.actual) && self.shape(v.actual).tag != PTR {
+                        self.generic_default = true
                     }
                 }
             }

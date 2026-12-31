@@ -266,6 +266,29 @@ has a callback returning that record. Both programs must print `42`.
 The [validator tests](../../selfhost/ir/validate_test.kern) reject
 out-of-range references and cycles between callback signatures.
 
+## Defaults after generic specialization
+
+Both compilers used to accept `take(x)` when the type of `x` had no
+default. A later build could fail with an internal error. The checker now
+points to the call and suggests `replace` for types such as `Box[u8]`.
+The [execution tests](../../tests/selfhost_take_test.go) verify what
+remains in the slot after a successful generic `take`. An `Option[u8]`
+holds `Some(0)`, an `Option[func()]` holds `None`, and a vector is empty.
+
+The related case `zero[T]()` can fail even with a `T: Copy` constraint.
+A callback can be copied, but all-zero bits cannot initialize it. The
+[Go reference](../../cmd/kern/take_test.go) and Kern now check the concrete
+type after substitution. The [Kern IR validator](../../selfhost/ir/constants.kern)
+also checks inline fields, array elements and every union variant. A raw
+pointer to a record containing a callback can still be zeroed because
+the pointer stores no part of the record.
+
+Changing only a caller can invalidate an unchanged generic body. The
+regressions change a valid type argument to an invalid one and back again
+in a single `kern dev` session and with the on-disk check cache. When a
+generic body may require a default, Kern conservatively rechecks the
+specializations after edits. This can add work to an incremental check.
+
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)

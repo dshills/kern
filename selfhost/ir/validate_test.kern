@@ -1566,3 +1566,46 @@ func test_ir_callback_access_group() {
     local := fn.slot(3usize, Aggregate + 2usize)
     expect(!fn.validate(p))
 }
+
+// Both global initializers and executable code must reject a zero
+// callback, even inside an inactive variant or a repeated field.
+func test_ir_zero_callbacks() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    callback := NewLayout(Callback, "fn", 0usize, false)
+    callback.ABI = callback.measure(p.Layouts)
+    p.Layouts.push(callback)
+    raw := NewLayout(Raw, "ptr", 1usize, false)
+    raw.Fields.push(Aggregate)
+    raw.ABI = raw.measure(p.Layouts)
+    p.Layouts.push(raw)
+    choice := NewLayout(Tagged, "Choice", 2usize, false)
+    choice.Starts.push(0usize)
+    choice.Starts.push(0usize)
+    choice.Starts.push(1usize)
+    choice.Fields.push(Aggregate)
+    choice.ABI = choice.measure(p.Layouts)
+    p.Layouts.push(choice)
+    array := NewLayout(Fixed, "Row", 2usize, false)
+    array.Fields.push(Aggregate + 2usize)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    pair := NewLayout(Record, "Pair", 2usize, false)
+    pair.Fields.push(Aggregate + 3usize)
+    pair.Fields.push(Aggregate + 3usize)
+    pair.ABI = pair.measure(p.Layouts)
+    p.Layouts.push(pair)
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    first := fn.label()
+    fn.start(first, at)
+    init := fn.emit(Op(Zero, Aggregate + 4usize, 0usize, 0usize, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Data.Values.push(Op(Zero, Aggregate + 4usize, 0usize, 0usize, 0usize, at))
+    expect(!fn.validate(p))
+    expect(!p.Data.valid(p.Layouts))
+    // A pointer to a callback is a plain zeroable address.
+    p.Layouts.at(2usize).Fields.as_edit()[0usize] = Aggregate + 1usize
+    expect(fn.validate(p))
+    expect(p.Data.valid(p.Layouts))
+}

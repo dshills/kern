@@ -296,8 +296,8 @@ impl Typing {
         }
         if count == 0usize && self.symbol(name).prelude && self.symbol(name).intrinsic && str.equal(f.ast.spelling(name), "zero") {
             ty := self.lower_type(f, n, actual, ctx, errors)
-            if ir.Owns(ctx.layouts, ty) {
-                f.error(n, "IR_UNSUPPORTED", "cannot zero initialize an owner", errors)
+            if ir.Owns(ctx.layouts, ty) || !self.has_marker(actual, NO_FUNCTION) {
+                f.error(n, "CONSTRAINT_UNSATISFIED", "zero requires a Copy type without function values", errors)
                 return 0usize
             }
             return fn.emit(ir.Op(ir.Zero, ty, 0usize, 0usize, 0usize, at))

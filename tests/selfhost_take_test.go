@@ -85,3 +85,62 @@ func TestSelfhostTakeRecheck(t *testing.T) {
 		}
 	}
 }
+
+// Copy permits a function, but the all-zero value cannot initialize one.
+// Changing only the caller must recheck the unchanged generic body.
+func TestSelfhostGenericZero(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	const prefix = `module app
+struct Hooks { run: func() }
+func clear[T: Copy]() -> T { return zero[T]() }
+func relay[T: Copy]() -> T { return clear[T]() }
+`
+	cache := "--cache=" + t.TempDir()
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	for _, tc := range []struct {
+		typ   string
+		valid bool
+	}{
+		{"u8", true}, {"func()", false}, {"Option[func()]", false}, {"[2]Hooks", false},
+		{"RawPtr[Hooks]", true}, {"[2]Option[u64]", true},
+	} {
+		src := prefix + "func main() { x := relay[" + tc.typ + "]() }\n"
+		write("app.kern", src)
+		start := strings.Index(src, "zero[T]()")
+		validate := func(ds []diag.Diagnostic) {
+			t.Helper()
+			if tc.valid {
+				if len(ds) != 0 {
+					t.Fatalf("%s: %v", tc.typ, ds)
+				}
+				return
+			}
+			if len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].Span != (diag.Span{Start: start, End: start + len("zero[T]()")}) {
+				t.Fatalf("%s: %v", tc.typ, ds)
+			}
+		}
+		validate(dev("check").Diagnostics)
+		status := 2
+		if tc.valid {
+			status = 0
+		}
+		validate(run(status, &diag.CheckResult{}, "check", cache, "app.kern"))
+		if !tc.valid {
+			validate(run(2, nil, "emit-ir", "--json", "--opt=release", "app.kern"))
+		}
+	}
+	// Inferred zero in a generic implementation is checked after binding
+	// the owner, even when the constructor is used only from a test file.
+	const owner = `module app
+struct Cell[T: Copy] { data: T }
+impl[T: Copy] Cell[T] { func clear(edit self) { self.data = zero() } }
+func work() {}
+func main() {}
+`
+	write("app.kern", owner)
+	write("app_test.kern", "module app\nfunc test_reset() { c := Cell[func()] { data: work }; c.clear() }\n")
+	ds := run(2, &diag.CheckResult{}, "check", "app.kern")
+	if len(ds) != 1 || ds[0].Code != "CONSTRAINT_UNSATISFIED" || ds[0].Span.Start != strings.Index(owner, "zero()") {
+		t.Fatal(ds)
+	}
+}

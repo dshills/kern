@@ -75,7 +75,32 @@ impl StaticData {
 }
 
 func zero_type(layouts: view[Vec[Layout]], ty: usize) -> bool {
-    return ty != Void && (ty < Aggregate || layouts.get(ty - Aggregate).Kind != Callback && !closure_type(layouts, ty)) && !sequence(layouts, ty) && !access_group(layouts, ty) && !Owns(layouts, ty)
+    if ty < Aggregate { return ty != Void }
+    if ty - Aggregate >= layouts.len() { return false }
+    // All inline children precede their parent. Visit shared children once
+    // and inspect every variant. A raw pointer does not embed its pointee.
+    pending := Vec[usize].new()
+    seen := Vec[bool].new()
+    current := ty
+    while true {
+        with l := layouts.get(current - Aggregate) {
+            if l.Owned || l.Kind == Callback || l.Kind == Closure || l.Kind == Sequence || l.Kind == AccessGroup { return false }
+            if l.Kind == Record || l.Kind == Tagged || l.Kind == Fixed {
+                for child in l.Fields.as_view() {
+                    if child == Void || child >= current { return false }
+                    if child < Aggregate { continue }
+                    if seen.len() == 0usize { seen.resize(ty - Aggregate, false) }
+                    if seen.as_view()[child - Aggregate] { continue }
+                    seen.as_edit()[child - Aggregate] = true
+                    pending.push(child)
+                }
+            }
+        }
+        match pending.pop() {
+            None => return true
+            Some(next) => current = next
+        }
+    }
 }
 
 // LLVM wants an exactly representable float constant. A normal Kern
