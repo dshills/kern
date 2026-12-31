@@ -1,0 +1,55 @@
+relay
+  read [abc]
+  offer [abc]
+  wrote [ab]
+  read would block
+  write would block
+  read [de]
+  offer [cde]
+  wrote []
+  read [fg]
+  offer [cde]
+  wrote [c]
+  read [h]
+  write would block
+  full, no read
+  offer [de]
+  wrote [de]
+  read [ij]
+  offer [fghij]
+  wrote [f]
+  read [k]
+  offer [ghij]
+  wrote [ghij]
+  read [lm]
+  offer [klm]
+  wrote [klm]
+  read []
+  storage [klmij]
+  sink [abcdefghijklm]
+  turns 10 reads 9 writes 9 left 0
+reader over-reports
+  read [abc]
+  offer [abc]
+  wrote [ab]
+  read refused 3 of 2
+  storage [abc..]
+  sink [ab]
+  turns 2 reads 2 writes 1 left 1
+writer over-reports
+  read [abcd]
+  offer [abcd]
+  wrote [abc]
+  read [e]
+  write refused 3 of 2
+  storage [abcde]
+  sink [abc]
+  turns 2 reads 2 writes 2 left 2
+no input
+  read would block
+  read []
+  storage [.....]
+  sink []
+  turns 2 reads 2 writes 0 left 0
+capacity 0: front 0 back 0 free 0
+sweep: 231 cases, 0 differences

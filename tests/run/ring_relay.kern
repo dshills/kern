@@ -1,0 +1,258 @@
+//! phase: 6
+//! expect: output ring_relay
+// std/ring spans: a relay whose reader fills back() and whose writer drains
+// front() in the ring's own storage, with no chunk between them. Scripts give
+// short reads, partial writes, writes of nothing and WouldBlock on both
+// sides. A count larger than its span is refused before it moves the ring.
+// Then every state of every capacity to 5 is checked position by position.
+module t
+import "std/io"
+import "std/ring"
+
+func num(n: usize) { print_u64(u64(n)) }
+
+func line(what: view[]u8, b: view[]u8) {
+    print_str("  ")
+    print_str(what)
+    print_str(" [")
+    print_str(b)
+    print_str("]")
+    println()
+}
+
+// Scripts are one byte a call: a digit moves at most that many bytes, 'w' is
+// WouldBlock, and '!' reports one byte more than it was given room for. After
+// the script every call moves all it can.
+const block: u8 = 119u8
+const lie: u8 = 33u8
+
+func turn(script: view[]u8, at: usize) -> u8 {
+    if at < len(script) { return script[at] }
+    return 57u8
+}
+
+func limit(step: u8, room: usize) -> usize {
+    n := usize(step - 48u8)
+    if n < room { return n }
+    return room
+}
+
+struct Source nocopy { text: Vec[u8]; pos: usize; script: Vec[u8]; calls: usize }
+
+impl io.Reader for Source {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        step := turn(self.script.as_view(), self.calls)
+        self.calls = self.calls + 1usize
+        if step == block { return Err(io.error_of(io.ErrKind.WouldBlock)) }
+        if step == lie { return Ok(len(buf) + 1usize) }
+        n := limit(step, limit(57u8, len(buf)))
+        var i: usize = 0usize
+        while i < n && self.pos < self.text.len() {
+            buf[i] = self.text.as_view()[self.pos]
+            self.pos = self.pos + 1usize
+            i = i + 1usize
+        }
+        return Ok(i)
+    }
+}
+
+struct Sink nocopy { got: Vec[u8]; script: Vec[u8]; calls: usize }
+
+impl io.Writer for Sink {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        step := turn(self.script.as_view(), self.calls)
+        self.calls = self.calls + 1usize
+        if step == block { return Err(io.error_of(io.ErrKind.WouldBlock)) }
+        if step == lie { return Ok(len(data) + 1usize) }
+        n := limit(step, len(data))
+        self.got.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+func bytes(s: view[]u8) -> Vec[u8] {
+    v := Vec[u8].new()
+    v.extend(s)
+    return v
+}
+
+union Step { Moved; Ended; Blocked; Failed }
+
+func failed(what: view[]u8, e: view[io.IoErr]) -> Step {
+    print_str("  ")
+    print_str(what)
+    match io.kind(e) {
+        WouldBlock => { print_str(" would block"); println(); return Blocked }
+        _ => { print_str(" failed"); println(); return Failed }
+    }
+}
+
+func refused(what: view[]u8, n: usize, room: usize) -> Step {
+    print_str("  ")
+    print_str(what)
+    print_str(" refused ")
+    num(n)
+    print_str(" of ")
+    num(room)
+    println()
+    return Failed
+}
+
+func fill[R: io.Reader](r: edit[ring.Ring], storage: edit[]u8, src: edit[R]) -> Step {
+    b := r.back()
+    room := b.hi - b.lo
+    match src.read(storage[b.lo:b.hi]) {
+        Ok(n) => {
+            if n > room { return refused("read", n, room) }
+            line("read", storage[b.lo:b.lo + n])
+            r.commit(n)
+            if n == 0usize { return Ended }
+            return Moved
+        }
+        Err(e) => { return failed("read", e) }
+    }
+}
+
+func drain[W: io.Writer](r: edit[ring.Ring], storage: view[]u8, dst: edit[W]) -> Step {
+    f := r.front()
+    room := f.hi - f.lo
+    match dst.write(storage[f.lo:f.hi]) {
+        Ok(n) => {
+            if n > room { return refused("write", n, room) }
+            line("offer", storage[f.lo:f.hi])
+            line("wrote", storage[f.lo:f.lo + n])
+            r.discard(n)
+            return Moved
+        }
+        Err(e) => { return failed("write", e) }
+    }
+}
+
+func stops(s: Step) -> bool {
+    match s {
+        Failed => { return true }
+        _ => { return false }
+    }
+}
+
+// relay turns the ring until the input has ended and the queue is empty. The
+// bound on turns stops a relay that makes no progress.
+func relay(name: view[]u8, size: usize, text: view[]u8, reads: view[]u8, writes: view[]u8) {
+    print_str(name)
+    println()
+    var buf: [5]u8 = [46u8, 46u8, 46u8, 46u8, 46u8]
+    r := ring.Ring.new(buf[0usize:size])
+    src := Source { text: bytes(text), pos: 0usize, script: bytes(reads), calls: 0usize }
+    dst := Sink { got: Vec[u8].new(), script: bytes(writes), calls: 0usize }
+    var ended: bool = false
+    var turns: usize = 0usize
+    while turns < 20usize && !(ended && r.available() == 0usize) {
+        turns = turns + 1usize
+        if !ended {
+            if r.free() == 0usize {
+                print_str("  full, no read")
+                println()
+            } else {
+                match fill(r, buf[0usize:size], src) {
+                    Ended => { ended = true }
+                    Failed => { break }
+                    _ => { }
+                }
+            }
+        }
+        if r.available() > 0usize && stops(drain(r, buf[0usize:size], dst)) { break }
+    }
+    line("storage", buf[0usize:size])
+    line("sink", dst.got.as_view())
+    print_str("  turns ")
+    num(turns)
+    print_str(" reads ")
+    num(src.calls)
+    print_str(" writes ")
+    num(dst.calls)
+    print_str(" left ")
+    num(r.available())
+    println()
+}
+
+// place is the storage position i places after head.
+func place(head: usize, i: usize, size: usize) -> usize {
+    if size == 0usize { return 0usize }
+    return (head + i) % size
+}
+
+// run is the length of the contiguous run of n places from place start.
+func run(start: usize, n: usize, size: usize) -> usize {
+    var k: usize = 0usize
+    while k < n && start + k < size { k = k + 1usize }
+    return k
+}
+
+func same(s: ring.Span, lo: usize, n: usize) -> usize {
+    if s.lo == lo && s.hi == lo + n { return 0usize }
+    return 1usize
+}
+
+// sweep commits every allowed count in every state, checking both spans
+// before and after, and that a discard of front() leads to the rest.
+func sweep() {
+    var buf: [5]u8 = zero()
+    var cases: usize = 0usize
+    var bad: usize = 0usize
+    for size in 0usize..6usize {
+        for moves in 0usize..size + 1usize {
+            for count in 0usize..size + 1usize {
+                head := place(0usize, moves, size)
+                tail := place(head, count, size)
+                room := run(tail, size - count, size)
+                for n in 0usize..room + 1usize {
+                    r := ring.Ring.new(buf[0usize:size])
+                    for i in 0usize..moves { r.commit(1usize); r.discard(1usize) }
+                    for i in 0usize..count { r.commit(1usize) }
+                    first := run(head, count, size)
+                    bad = bad + same(r.front(), head, first)
+                    bad = bad + same(r.back(), tail, room)
+                    r.commit(n)
+                    have := count + n
+                    if r.available() != have { bad = bad + 1usize }
+                    next := place(head, have, size)
+                    bad = bad + same(r.back(), next, run(next, size - have, size))
+                    // At most two spans hold everything queued.
+                    f := r.front()
+                    one := r.discard(f.hi - f.lo)
+                    g := r.front()
+                    two := r.discard(g.hi - g.lo)
+                    if one + two != have || r.available() != 0usize { bad = bad + 1usize }
+                    cases = cases + 1usize
+                }
+            }
+        }
+    }
+    print_str("sweep: ")
+    num(cases)
+    print_str(" cases, ")
+    num(bad)
+    print_str(" differences")
+    println()
+}
+
+func main() -> i32 {
+    relay("relay", 5usize, "abcdefghijklm", "3w4", "2w01w31")
+    relay("reader over-reports", 5usize, "abcdef", "3!", "2")
+    relay("writer over-reports", 5usize, "abcdef", "4", "3!")
+    relay("no input", 5usize, "", "w", "")
+    // A ring of capacity 0 is always full, so it never reads.
+    var none: [1]u8 = zero()
+    r := ring.Ring.new(none[0usize:0usize])
+    r.commit(0usize)
+    print_str("capacity 0: front ")
+    num(r.front().hi)
+    print_str(" back ")
+    num(r.back().hi)
+    print_str(" free ")
+    num(r.free())
+    println()
+    sweep()
+    return 0i32
+}

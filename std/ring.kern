@@ -27,12 +27,36 @@
 // just as it does at the end of the input. So a 0 then means that the ring
 // needs draining, not that the input has ended.
 //
+// To do without the chunks, let the reader and the writer work on the storage
+// itself. back is the next free span and front the oldest queued one. Move
+// the ring on by exactly the count each call returned, once it is known to
+// fit the span:
+//
+//     if r.free() > 0usize {  // skip the read while full, as above
+//         b := r.back()
+//         n := src.read(storage[b.lo:b.hi])?  // 0 is the end of the input
+//         expect(n <= b.hi - b.lo)
+//         r.commit(n)
+//     }
+//     f := r.front()
+//     if f.lo < f.hi {
+//         k := w.write(storage[f.lo:f.hi])?  // on an error all stay queued
+//         expect(k <= f.hi - f.lo)
+//         r.discard(k)
+//     }
+//
+// Always slice the storage given to new: a Span is only two positions, and
+// nothing checks which buffer they are used on. Ask for a new Span after any
+// write, commit, read or discard, since the old one may then cover bytes that
+// have changed sides. When the queued or free bytes go round the end of the
+// storage, a span stops there, so commit or discard that span before asking for the rest.
+//
 // A ring is only positions: a struct cannot hold an edit, so every call that
 // moves bytes takes the storage. The whole of it is the capacity, and its
 // length must be the one given to new; any other is WrongSize, and that call
 // changes nothing. Another buffer of the same length cannot be told apart. It
-// is safe, but reads then give that buffer's bytes. Do not change the storage
-// while bytes are queued in it.
+// is safe, but reads then give that buffer's bytes. Do not change queued bytes
+// in the storage; only the free ones, which back gives, are the caller's.
 //
 // For a queue that owns its storage, grows, or holds other types, see
 // std/deque.
@@ -41,6 +65,11 @@ module ring
 // WrongSize reports storage whose length is not the ring's capacity: want is
 // the capacity and have the length passed.
 struct WrongSize { want: usize; have: usize }
+
+// Span is the positions lo up to, but not including, hi in a ring's storage,
+// with lo <= hi <= capacity: storage[lo:hi]. It is empty when lo is hi. It
+// holds only until the ring next changes.
+struct Span { lo: usize; hi: usize }
 
 // Use new and the methods below to maintain these invariants.
 // count <= size; head < size, or 0 when size is 0; and the queued byte i
@@ -109,6 +138,38 @@ impl Ring {
         self.head = self.after(gone)
         self.count = self.count - gone
         return gone
+    }
+
+    // front is the longest contiguous span of queued bytes that starts at the
+    // oldest. It is empty only when the ring is. It is shorter than
+    // available() when the queue goes round the end of the storage: the rest
+    // is the front after a discard of this one. Discard only as many bytes as
+    // the sink took, and check that count against the span first, since
+    // discard clamps to available() and not to the span.
+    func front(view self) -> Span {
+        n := least(self.count, self.size - self.head)
+        return Span { lo: self.head, hi: self.head + n }
+    }
+
+    // back is the longest contiguous span of free bytes that starts where the
+    // next byte goes. It is empty only when the ring is full. It is shorter
+    // than free() when the free bytes go round the end of the storage: the
+    // rest is the back after a commit of this one. Put bytes at its start,
+    // then commit them.
+    func back(view self) -> Span {
+        lo := self.after(self.count)
+        n := least(self.size - self.count, self.size - lo)
+        return Span { lo: lo, hi: lo + n }
+    }
+
+    // commit queues the first n bytes of back(), which the caller has put in
+    // the storage. Pass exactly the number put there: the ring cannot tell
+    // unwritten bytes from new ones. It traps if n is more than the length of
+    // back(), even if free() is larger, and the ring is then unchanged.
+    func commit(edit self, n: usize) {
+        b := self.back()
+        if n > b.hi - b.lo { trap() }
+        self.count = self.count + n
     }
 
     // read moves the oldest bytes to the front of dst and returns how many,
