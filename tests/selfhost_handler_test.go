@@ -23,6 +23,10 @@ func main() {
 }
 `)
 		out := sourceCommand(t, dir, nil, 134, "run", "--opt=debug", "--trim-paths", "app.kern")
+		interpreted := sourceCommand(t, dir, nil, 134, "run", "--engine=interp", "--opt=debug", "--trim-paths", "app.kern")
+		if !bytes.Equal(interpreted, out) {
+			t.Fatalf("restored handler differs in interpreter: %s vs native: %s", interpreted, out)
+		}
 		bt, _ := parseBacktrace(t, string(out))
 		if parseTrap(t, string(out)).Trap.Kind != "explicit" || functions(bt) != "app.main" {
 			t.Fatalf("default handler did not resume: %s", out)
@@ -51,6 +55,10 @@ func main() {
 				dir, write, _ := selfhostJSONProject(t)
 				write("app.kern", string(src))
 				out := sourceCommand(t, dir, nil, status, "run", "--backtrace", "--opt="+level, "app.kern")
+				interpreted := sourceCommand(t, dir, nil, status, "run", "--engine=interp", "--backtrace", "--opt="+level, "app.kern")
+				if string(interpreted) != want {
+					t.Errorf("interpreter handler output %q, want %q", interpreted, want)
+				}
 				if string(out) != want {
 					t.Fatalf("handler output %q, want %q", out, want)
 				}

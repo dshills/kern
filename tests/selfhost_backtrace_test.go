@@ -110,7 +110,8 @@ func Fail() { v := Cell { x: 1u8 }; v.stop() }
 					t.Errorf("%s frames %q, want %q", engine, got, tc.want)
 				}
 			}
-			check("interpreter", interpTrap(t, files, "debug", true))
+			check("Go interpreter", interpTrap(t, files, "debug", true))
+			check("Kern interpreter", string(sourceCommand(t, dir, nil, 134, append([]string{"run", "--engine=interp"}, args[1:]...)...)))
 			check("Go native", nativeTrap(t, files, native.Options{Backtrace: true}))
 			check("Kern native", string(sourceCommand(t, dir, nil, 134, args...)))
 		})
@@ -187,6 +188,8 @@ func main() { print_u64(first(7usize)) }
 	for _, level := range []string{"debug", "release"} {
 		t.Run(level, func(t *testing.T) {
 			out := sourceCommand(t, dir, nil, 134, "run", "--trim-paths", "--backtrace", "--opt="+level)
+			check(t, string(out), true, level == "debug")
+			out = sourceCommand(t, dir, nil, 134, "run", "--engine=interp", "--trim-paths", "--backtrace", "--opt="+level)
 			check(t, string(out), true, level == "debug")
 		})
 	}

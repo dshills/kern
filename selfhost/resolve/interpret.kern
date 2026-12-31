@@ -27,7 +27,16 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     arguments := Vec[str.String].new()
     arguments.push(display_name(cfg, program.entry_path()))
     for arg in cfg.arguments.as_view() { arguments.push(str.String.from(arg.as_view())) }
-    result := program.interpret(stack, cfg.hooks, arguments)
+    trace := cfg.backtrace
+    match process.env("KERN_BACKTRACE") {
+        Some(v) => {
+            if str.equal(v.as_view(), "0") { trace = false }
+            if str.equal(v.as_view(), "1") { trace = true }
+        }
+        None => {}
+    }
+    if cfg.image.enabled { trace = false }
+    result := program.interpret(stack, cfg.hooks, arguments, cfg.prefix.as_view(), cfg.trim_prefix.as_view(), trace)
     if result.Kind == ir.NormalReturn { return interpreted_status(cfg, result.Status) }
     if result.Kind == ir.VmUnsupported {
         msg := str.String.from("--engine=interp does not yet support ")
@@ -40,11 +49,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     record := str.String.from("{\"trap\":{\"kind\":\"")
     record.push_str(name.as_view())
     record.push_str("\",")
-    path := display_name(cfg, result.Path.as_view())
-    if cfg.trim_prefix.len() != 0usize && str.starts_with(result.Path.as_view(), cfg.trim_prefix.as_view()) {
-        path = str.String.from(result.Path.as_view()[cfg.trim_prefix.len():])
-    }
-    json_location(path.as_view(), result.At.Start, result.At.End, record)
+    json_location(result.Path.as_view(), result.At.Start, result.At.End, record)
     record.push_str(",\"line\":")
     record.push_u64(u64(result.Line))
     record.push_str(",\"col\":")
@@ -52,6 +57,21 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program]) -> Result[i32
     record.push_str(",\"thread\":")
     record.push_u64(u64(result.Thread))
     record.push_str("}}\n")
+    if trace {
+        observed := ObservedTrace { thread: u64(result.Thread), frames: Vec[ObservedFrame].new(), truncated: result.Truncated }
+        for id in result.Frames.as_view() {
+            with fn := program.Funcs.get(id) {
+                with file := program.Files.get(fn.File) {
+                    name := str.String.from(fn.symbol_name())
+                    source := file.trace_path(cfg.prefix.as_view(), cfg.trim_prefix.as_view())
+                    observed.frames.push(ObservedFrame { name: name, file: source, line: u64(file.debug_line(fn.Declaration.Start)) })
+                }
+            }
+        }
+        record.push(123u8)
+        observed.write_trace(record)
+        record.push_str("}\n")
+    }
     if cfg.image.enabled { print_str(record.as_view()) } else { io.write_stderr(record.as_view())? }
     return interpreted_status(cfg, result.Status)
 }

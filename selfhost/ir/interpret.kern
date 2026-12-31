@@ -1,13 +1,18 @@
 // Execute validated IR without generating a host executable. Calls push
-// explicit activations. A trap or return unwinds the guest, never the host.
+// explicit activations. A trap stops the guest without unwinding its frames.
 module ir
 import "std/str"
 
 const VmUnsupported: usize = 14usize
-struct Execution { Kind: usize; Status: i32; Path: str.String; At: Span; Line: usize; Column: usize; Operation: usize; Thread: usize }
+struct Execution {
+    Kind: usize; Status: i32; Path: str.String; At: Span; Line: usize; Column: usize
+    Operation: usize; Thread: usize; Frames: Vec[usize]; Truncated: bool
+}
 
 func vm_exit(status: i32) -> Execution {
-    return Execution { Kind: NormalReturn, Status: status, Path: str.String.new(), At: zero[Span](), Line: 0usize, Column: 0usize, Operation: 0usize, Thread: 0usize }
+    return Execution { Kind: NormalReturn, Status: status, Path: str.String.new(), At: zero[Span](),
+        Line: 0usize, Column: 0usize, Operation: 0usize, Thread: 0usize,
+        Frames: Vec[usize].new(), Truncated: false }
 }
 
 impl Program {
@@ -238,12 +243,24 @@ impl Machine {
     }
 
     func execute(edit self, p: view[Program], arguments: view[Vec[str.String]]) -> Execution {
+        // Callback indices start at zero. The index just past the last
+        // function denotes the default handler, including on restoration.
+        self.handler = p.Funcs.len()
         entry := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(p.Entry).Declaration)
         if !self.prepare(p) { return p.vm_failure(p.Entry, entry, 9usize) }
         if !self.enter(p, p.Entry) { return p.vm_failure(p.Entry, entry, 10usize) }
+        return self.dispatch(p, arguments, 0usize)
+    }
+
+    // A trap handler runs to completion on the trapping thread. Its root
+    // return and any nested trap terminate dispatch without resuming the
+    // interrupted frame or scheduling another worker.
+    func dispatch(edit self, p: view[Program], arguments: view[Vec[str.String]], handler_depth: usize) -> Execution {
         while true {
-            if self.quantum == 0usize { self.reschedule() }
-            self.quantum = self.quantum - 1usize
+            if handler_depth == 0usize {
+                if self.quantum == 0usize { self.reschedule() }
+                self.quantum = self.quantum - 1usize
+            }
             f := self.active.frames.as_view()[self.active.frames.len() - 1usize]
             if self.active.actions.len() != 0usize {
                 task := self.active.actions.as_view()[self.active.actions.len() - 1usize]
@@ -282,7 +299,10 @@ impl Machine {
                 self.point(base, src)
             } else if invocation(op) {
                 id := s.x
-                if indirect_call(op) { id = self.word(f, s.x) }
+                if indirect_call(op) {
+                    id = self.word(f, s.x)
+                    if id >= p.Funcs.len() { return p.vm_trap(self.active.frames.as_view(), s, 12usize) }
+                }
                 if !self.invoke(p, f, s, id) {
                     call := Op(Call, Void, 0usize, 0usize, 0usize, p.Funcs.get(id).Declaration)
                     return p.vm_failure(id, call, 10usize)
@@ -296,6 +316,7 @@ impl Machine {
             } else if op == WorkerJoin {
                 self.join_worker(p.Layouts, f, s)
             } else if op == Return {
+                if self.active.frames.len() == handler_depth { return vm_exit(134i32) }
                 if self.active.frames.len() == 1usize && self.current != 0usize {
                     self.worker_return(p, f, s)
                     continue
@@ -356,22 +377,51 @@ func new_machine(limit: usize, hooks: bool) -> Machine {
         initial: Vec[usize].new(), active: vm_stack(limit), suspended: suspended, workers: workers, vacant: Vec[usize].new(),
         requests: Vec[VmRequest].new(), running: 1usize, current: 0usize, next_thread: 1usize, quantum: VmQuantum, fail_spawn: false, free: Vec[VmRange].new(),
         mappings: Vec[VmMapping].new(), map_fault: NormalReturn,
-        blocks: Vec[VmBlock].new(), host: new_host(), identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
+        blocks: Vec[VmBlock].new(), host: new_host(), handler: 0usize, identity: 1u32, next_mutex: 1usize, hooks: hooks, fail_next: false }
 }
 
 impl Program {
     func entry_path(view self) -> view[]u8 { return self.Files.get(0usize).path.as_view() }
 
-    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]]) -> Execution {
+    func interpret(view self, stack: u64, hooks: bool, arguments: view[Vec[str.String]], prefix: view[]u8, trim: view[]u8, trace: bool) -> Execution {
         check := self.vm_check()
         if check.Kind != NormalReturn { return check }
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
         vm := new_machine(limit, hooks)
         result := vm.execute(self, arguments)
+        if result.Kind == NormalReturn { return result }
         result.Thread = vm.workers.as_view()[vm.current].id
+        // The handler and the default JSON record use the same filename.
+        result.Path = vm_path(result.Path.as_view(), prefix, trim)
+        if vm.handler < self.Funcs.len() {
+            vm.report_trap(self, arguments, result)
+            return vm_exit(134i32)
+        }
+        if trace {
+            i := vm.active.frames.len()
+            while i != 0usize {
+                i = i - 1usize
+                id := vm.active.frames.as_view()[i].id
+                if !self.Funcs.get(id).has_location() { continue }
+                if result.Frames.len() == 64usize { result.Truncated = true; break }
+                result.Frames.push(id)
+            }
+        }
         return result
     }
+}
+
+impl File {
+    func trace_path(view self, prefix: view[]u8, trim: view[]u8) -> str.String {
+        return vm_path(self.path.as_view(), prefix, trim)
+    }
+}
+
+func vm_path(path: view[]u8, prefix: view[]u8, trim: view[]u8) -> str.String {
+    if len(trim) != 0usize && str.starts_with(path, trim) { return str.String.from(path[len(trim):]) }
+    if len(prefix) != 0usize && str.starts_with(path, prefix) { return str.String.from(path[len(prefix):]) }
+    return str.String.from(path)
 }
 
 func VmFeature(op: usize) -> str.String {

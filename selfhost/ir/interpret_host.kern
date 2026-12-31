@@ -23,7 +23,7 @@ func new_host() -> VmHost {
 }
 
 func vm_host_supported(id: usize) -> bool {
-    return (id >= IoOpen && id <= RandFill) || (id >= NetTcpListen && id <= NetResolve) || id == SeedSharedCount
+    return (id >= IoOpen && id <= RandFill) || (id >= NetTcpListen && id <= SeedSharedCount)
 }
 
 // A span contains an offset and an element count. Integer arguments
@@ -80,7 +80,11 @@ impl Machine {
         if async {
             return self.start_io(id, args, self.operand(f, f.pc), representation(layouts, s.ty).Size)
         }
-        if id >= MemPageSize && id <= MemSync {
+        if id == SetHandler {
+            // One instruction does the entire exchange for all guest threads.
+            value = u64(self.handler)
+            self.handler = usize(args[0usize].bits)
+        } else if id >= MemPageSize && id <= MemSync {
             result := self.map_call(id, args)
             if result.trap != NormalReturn { return result.trap }
             value = result.bits

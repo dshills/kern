@@ -13,15 +13,15 @@ accepted it. Agreement alone would have missed the bug.
 ## Interpreted execution
 
 On macOS arm64 and Linux x86-64, the [Kern interpreter](../../selfhost/ir/interpret.kern)
-matched the Go reference for 286 of 298 single-file hosted fixtures in
+matched the Go reference for 291 of 298 single-file hosted fixtures in
 `tests/run` and `tests/trap` in debug. The release comparison excluded 29
-fixtures that require debug test hooks and matched 257 of 269. Both modes
-rejected the same 12 programs before execution. Eleven need signals or
-trap handlers. One uses inline assembly.
+fixtures that require debug test hooks and matched 262 of 269. Both modes
+rejected the same seven programs before execution. Six need signals.
+One uses inline assembly.
 These counts apply to interpreted execution only.
 
 The [regression tests](../../tests/selfhost_interpreter_test.go) pin the
-180 run and 106 trap fixtures, three freestanding examples and 48 generated
+180 run and 111 trap fixtures, three freestanding examples and 48 generated
 arithmetic programs. They use the suite's build modes for each fixture.
 The identity trap, for example, is a debug check. The tests compare exit
 status and both output streams, including trap locations. The compiler
@@ -29,6 +29,15 @@ runs with an empty `PATH` except for process fixtures that need a private
 directory of command links. A separate case checks that reachable inline
 assembly prevents even the first print while an unused function containing
 that assembly leaves execution unaffected.
+
+The [handler tests](../../tests/selfhost_handler_test.go) caught a panic in
+the Go interpreter when a program restored the default handler and then
+trapped. Both interpreters now restore the default diagnostic. A separate
+worker test checks the handler's thread-local storage, thread ID, filename
+and source span. The [backtrace tests](../../tests/selfhost_backtrace_test.go)
+check source names for generic methods, nested closures, imported code
+and destructors against explicit expectations. Deep recursion keeps the
+64 most recent source frames and sets the truncation flag.
 
 Separate checks pin integer-to-float rounding just past a midpoint,
 signed zero in SIMD reductions, NaN comparisons and the source line of

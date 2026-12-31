@@ -167,7 +167,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     // A copied closure still belongs to the declaration that wrote it.
     // Assign lexical names once before a caller also holds its creation.
-    hosted := emit == EMIT_LLVM || emit == EMIT_ASM || emit == EMIT_TESTS
+    hosted := emit == EMIT_LLVM || emit == EMIT_ASM || emit == EMIT_TESTS || emit == INTERPRET
     if hosted { c.name_frames(g, idx, ctx, program) }
     if emit == SHOW_EFFECTS || hosted {
         roots := Vec[usize].new()

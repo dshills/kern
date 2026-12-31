@@ -76,7 +76,12 @@ func decode_trace(cfg: view[Driver], v: view[json.Value], id: u64) -> Option[Obs
 
 impl ObservedTrace {
     func write_frames(view self, o: edit[str.String]) {
-        o.push_str(",\"backtrace\":{\"thread\":")
+        o.push(44u8)
+        self.write_trace(o)
+    }
+
+    func write_trace(view self, o: edit[str.String]) {
+        o.push_str("\"backtrace\":{\"thread\":")
         o.push_u64(self.thread)
         o.push_str(",\"frames\":[")
         for i in 0usize..self.frames.len() {

@@ -56,6 +56,11 @@ func guestUtilities(t *testing.T, name string) string {
 
 func interpretWithPath(t *testing.T, bin, dir, path string, status int, args ...string) ([]byte, []byte) {
 	t.Helper()
+	return interpretEnv(t, bin, dir, path, "0", status, args...)
+}
+
+func interpretEnv(t *testing.T, bin, dir, path, trace string, status int, args ...string) ([]byte, []byte) {
+	t.Helper()
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +69,7 @@ func interpretWithPath(t *testing.T, bin, dir, path string, status int, args ...
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, append([]string{"run", "--engine=interp"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PATH="+path, "KERN_ROOT="+root, "KERN_STACK_BYTES=", "KERN_BACKTRACE=0", "KERN_ALLOC_REPORT=0")
+	cmd.Env = append(os.Environ(), "PATH="+path, "KERN_ROOT="+root, "KERN_STACK_BYTES=", "KERN_BACKTRACE="+trace, "KERN_ALLOC_REPORT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -142,13 +147,14 @@ func TestSelfhostInterpreter(t *testing.T) {
         condvar_mismatch condvar_mismatch_ok condvar_wait_ns_mismatch
         condvar_wait_ns_mismatch_ok conversion conversion_ok destructor_traps disjoint
         disjoint_ok div_zero div_zero_ok div_zero_rem div_zero_signed expect_false
-        explicit explicit_ok generation generation_ok identity identity_ok inlined_bounds
-        inlined_bounds_ok load_order_bounds load_order_bounds_ok map_value_at_past
-        map_value_at_vacant map_with_bits_over map_with_bits_zero mem_map_readonly_mut
-        mem_map_readonly_ok mutex_recursive mutex_recursive_ok oom oom_condvar_new
-        oom_mutex_new oom_ok oom_scope oom_shared_new oom_vec_grow overflow
-        overflow_add_signed overflow_min_div overflow_min_rem overflow_mul overflow_neg
-        overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
+        explicit explicit_ok generation generation_ok handler_nested handler_nested_ok
+        handler_overflow handler_overflow_ok handler_previous identity identity_ok
+        inlined_bounds inlined_bounds_ok load_order_bounds load_order_bounds_ok
+        map_value_at_past map_value_at_vacant map_with_bits_over map_with_bits_zero
+        mem_map_readonly_mut mem_map_readonly_ok mutex_recursive mutex_recursive_ok oom
+        oom_condvar_new oom_mutex_new oom_ok oom_scope oom_shared_new oom_vec_grow
+        overflow overflow_add_signed overflow_min_div overflow_min_rem overflow_mul
+        overflow_neg overflow_ok overflow_sub pool_alloc_with_stale pool_foreign_bounds
         pool_free_reused pool_get2_first_vacant pool_get2_same_vacant
         pool_get2_second_stale pool_get_freed pool_slot_retired poolin_get2_same
         poolin_get2_stale poolin_stale rand_below_zero rand_below_zero_ok
@@ -173,7 +179,11 @@ func TestSelfhostInterpreter(t *testing.T) {
 				tools := guestUtilities(t, name)
 				for _, level := range nativeLevels(h) {
 					status, stdout, stderr := referenceExecution(t, path, level, files, group == "freestanding", h.testHooks)
-					if h.expect == "trap" {
+					if h.expect == "trap" && h.noRecord {
+						if status != 134 || len(stderr) != 0 {
+							t.Fatalf("custom handler: status %d, stderr %q", status, stderr)
+						}
+					} else if h.expect == "trap" {
 						if status != 134 || parseTrap(t, string(stderr)).Trap.Kind != h.code {
 							t.Fatalf("expected %s trap, got %d: %s", h.code, status, string(stderr))
 						}
@@ -746,6 +756,131 @@ func main() { match run() { Ok(u) => {}; Err(e) => trap() } }
 		got, err := os.ReadFile(filepath.Join(dir, "data"))
 		if err != nil || string(out) != want || string(got) != want || len(errs) != 0 {
 			t.Fatalf("%s shared memory: stdout %q, file %q (%v), stderr %q", level, out, got, err, errs)
+		}
+	}
+}
+
+func TestSelfhostInterpreterHandlers(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const worker = `module app
+thread_local marker: u64 = 0u64
+struct Token nocopy { n: u64 }
+impl Token {
+    destructor(edit self) { print_str("unexpected cleanup") }
+}
+contract { requires "the runtime supplies a NUL-terminated filename" }
+func report(info: view[TrapInfo]) {
+    match info.kind {
+        explicit => print_str("explicit ")
+        _ => print_str("wrong ")
+    }
+    unsafe {
+        ptr := info.file
+        while ptr_load(ptr) != 0u8 {
+            print_str(ptr_view_seq(ptr, 1usize))
+            ptr = ptr_offset(ptr, 1isize)
+        }
+    }
+    print_str(" "); print_u64(u64(info.start)); print_str(" "); print_u64(u64(info.end))
+    print_str(" "); print_u64(info.thread_id); print_str(" "); print_u64(marker)
+}
+func work() -> u64 {
+    token := Token { n: 1u64 }
+    marker = 42u64
+    trap()
+    return token.n
+}
+func main() {
+    old := trap.set_handler(report)
+    match thread.spawn(work) {
+        Ok(w) => print_u64(w.join())
+        Err(e) => trap()
+    }
+}
+`
+	const stack = `module app
+func report(info: view[TrapInfo]) {
+    match info.kind {
+        stack => print_str("stack")
+        _ => print_str("other")
+    }
+}
+func down(n: u64) -> u64 { return down(n + 1u64) + 1u64 }
+func main() {
+    old := trap.set_handler(report)
+    print_u64(down(0u64))
+}
+`
+	const restore = `module app
+func report(info: view[TrapInfo]) { print_str("unexpected handler") }
+func main() {
+    old := trap.set_handler(report)
+    replaced := trap.set_handler(old)
+    trap()
+}
+`
+	write("worker.kern", worker)
+	write("stack.kern", stack)
+	write("restore.kern", restore)
+	start := strings.Index(worker, "trap()")
+	want := fmt.Sprintf("explicit worker.kern %d %d 1 42", start, start+len("trap()"))
+	for _, level := range []string{"debug", "release"} {
+		out, errs := interpretEnv(t, bin, dir, "", "1", 134, "--opt="+level, "--trim-paths", filepath.Join(dir, "worker.kern"))
+		if string(out) != want || len(errs) != 0 {
+			t.Fatalf("%s worker: got %q %q, want %q", level, out, errs, want)
+		}
+		out, errs = interpretEnv(t, bin, dir, "", "", 134, "--opt="+level, "--stack-bytes=65536", "--backtrace", "stack.kern")
+		if string(out) != "stack" || len(errs) != 0 {
+			t.Fatalf("%s stack: %q %q", level, out, errs)
+		}
+		out, errs = interpretSource(t, bin, dir, 134, "--opt="+level, "restore.kern")
+		tr := parseTrap(t, string(errs)).Trap
+		if len(out) != 0 || tr.Kind != "explicit" || tr.Line != 6 || tr.File != "restore.kern" {
+			t.Fatalf("%s default: %q %q", level, out, errs)
+		}
+	}
+}
+
+func TestSelfhostInterpreterBacktrace(t *testing.T) {
+	bin := frontBinary(t)
+	dir, write, _ := selfhostJSONProject(t)
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("chain.kern", chainProgram)
+	write("deep.kern", deepChainProgram)
+	for _, level := range []string{"debug", "release"} {
+		flags := []string{"--opt=" + level, "--backtrace", "--trim-paths", filepath.Join(dir, "chain.kern")}
+		out, errs := interpretEnv(t, bin, dir, "", "", 134, flags...)
+		rec, _ := parseBacktrace(t, string(errs))
+		if len(out) != 0 || rec.Backtrace.Thread != 0 || rec.Backtrace.Truncated || !strings.HasSuffix(functions(rec), "t.main") {
+			t.Fatalf("%s trace: %q %q", level, out, errs)
+		}
+		if level == "debug" {
+			want := interpTrap(t, []*source.File{{Name: "chain.kern", Bytes: []byte(chainProgram)}}, level, true)
+			if string(errs) != want {
+				t.Fatalf("debug trace: got %q, want %q", errs, want)
+			}
+		}
+		_, errs = interpretEnv(t, bin, dir, "", "0", 134, flags...)
+		if strings.Count(string(errs), "\n") != 1 || parseTrap(t, string(errs)).Trap.Kind != "bounds" {
+			t.Fatalf("KERN_BACKTRACE=0: %q", errs)
+		}
+		_, errs = interpretEnv(t, bin, dir, "", "1", 134, "--opt="+level, "deep.kern")
+		rec, _ = parseBacktrace(t, string(errs))
+		if !rec.Backtrace.Truncated || len(rec.Backtrace.Frames) != 64 || rec.Backtrace.Thread != 1 {
+			t.Fatalf("%s deep worker trace: %q", level, errs)
+		}
+		for _, frame := range rec.Backtrace.Frames {
+			if frame.Function != "t.down" || frame.File != "deep.kern" || frame.Line != 2 {
+				t.Fatalf("%s unexpected frame: %+v", level, frame)
+			}
 		}
 	}
 }

@@ -262,8 +262,8 @@ func parse_flags(args: view[Vec[Vec[u8]]], cwd: view[]u8, cfg: edit[Driver]) -> 
         }
     }
     if cfg.run && cfg.image.enabled && cfg.emit != INTERPRET { return false }
-    if cfg.emit == INTERPRET && (cfg.companions.len() != 0usize || cfg.backtrace) {
-        cfg.flag_error = str.String.from("the interpreter does not yet support C sources or backtraces")
+    if cfg.emit == INTERPRET && cfg.companions.len() != 0usize {
+        cfg.flag_error = str.String.from("the interpreter does not yet support C sources")
         return false
     }
     if cfg.dev {

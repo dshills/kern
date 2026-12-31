@@ -1,0 +1,42 @@
+module ir
+import "std/str"
+
+impl Machine {
+    // TrapInfo.file is a guest pointer to a NUL-terminated byte string.
+    // Reporting a trap must not consume a pending guest allocation failure.
+    func trap_path(edit self, path: view[]u8) -> usize {
+        if len(path) == 0usize { return 0usize }
+        size := len(path) + 1usize
+        addr := self.allocate(size, 1usize)
+        if addr == 0usize { return 0usize }
+        for i in 0usize..len(path) {
+            with b := self.memory.at(addr + i) { b = path[i] }
+        }
+        // allocate zeroes the final byte, including on reused storage.
+        return self.track_block(addr, size, 1usize, false)
+    }
+
+    func report_trap(edit self, p: view[Program], arguments: view[Vec[str.String]], failure: view[Execution]) {
+        id := self.handler
+        // Keep the interrupted stack and thread-local storage in place.
+        // The handler needs headroom even when the trap was stack overflow.
+        self.active.limit = self.active.limit + 65536usize
+        self.map_fault = NormalReturn
+        ty := p.Funcs.get(id).Slots.as_view()[0usize].ty
+        abi := representation(p.Layouts, ty)
+        info := self.allocate(abi.Size, abi.Alignment)
+        if info == 0usize { return }
+        file := self.trap_path(failure.Path.as_view())
+        tag := p.Layouts.get(ty - Aggregate).Fields.as_view()[0usize]
+        vm_write(self.memory.as_edit(), info, representation(p.Layouts, tag).Size, u64(failure.Kind))
+        self.put_pointer(info + self.offset(p.Layouts, ty, 1usize), file)
+        self.put_pointer(info + self.offset(p.Layouts, ty, 2usize), failure.At.Start)
+        self.put_pointer(info + self.offset(p.Layouts, ty, 3usize), failure.At.End)
+        self.put_pointer(info + self.offset(p.Layouts, ty, 4usize), failure.Thread)
+        base := self.active.locations.len()
+        if !self.enter(p, id) { return }
+        self.point(base, info)
+        depth := self.active.frames.len()
+        self.dispatch(p, arguments, depth)
+    }
+}

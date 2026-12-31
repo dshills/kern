@@ -105,10 +105,11 @@ func test_interpreter_host_signatures() {
         if !vm_host_supported(id) { continue }
         sig := signature(id)
         expect((sig.result < Aggregate && (!Floating(sig.result) || id == StrParseF64)) ||
-            (id == MemMap && sig.result == BytePointer))
+            (id == MemMap && sig.result == BytePointer) || (id == SetHandler && sig.result == HandlerPointer))
         for arg in sig.args {
             expect((arg < Aggregate && (!Floating(arg) || id == StrF64Digits)) || span_element(arg) != Void ||
-                ((id == MemUnmap || id == MemSync) && arg == BytePointer) || (id == SeedSharedCount && arg == SharedBorrow))
+                ((id == MemUnmap || id == MemSync) && arg == BytePointer) || (id == SeedSharedCount && arg == SharedBorrow) ||
+                (id == SetHandler && arg == HandlerPointer))
         }
     }
     expect(!vm_host_supported(0usize) && !vm_host_supported(Hosts))
@@ -150,4 +151,17 @@ func test_interpreter_page_lifetime() {
     expect(!vm.unmap(c, page) && vm.exact_block(c, page, 4096usize))
     vm.heap_free(c)
     expect(vm.memory.len() == 1usize)
+}
+
+func test_interpreter_trap_path() {
+    vm := new_machine(65536usize, true)
+    vm.memory.push(0u8)
+    vm.fail_next = true
+    expect(vm.trap_path("") == 0usize)
+    addr := vm.trap_path("a.k")
+    expect(addr != 0usize && vm.contains_bytes(addr, 4usize))
+    expect(vm.memory.as_view()[addr] == 97u8 && vm.memory.as_view()[addr + 2usize] == 107u8)
+    expect(vm.memory.as_view()[addr + 3usize] == 0u8 && vm.fail_next)
+    vm.heap_free(addr)
+    expect(vm.memory.len() == 1usize && vm.blocks.len() == 0usize)
 }

@@ -1462,10 +1462,25 @@ through the others before `sync()`. The interpreter reserves the length
 of each mapping in its guest storage budget. It copies the affected bytes
 between the file mapping and guest storage on access.
 
+For hosted programs, `run --engine=interp --backtrace` prints a second
+JSON record after the default trap diagnostic. Set `KERN_BACKTRACE=1`
+to enable traces or `KERN_BACKTRACE=0` to suppress them even with the flag.
+The trace includes up to 64 source frames from the trapping thread.
+Release inlining can remove frames.
+
+A [custom trap handler](ir/interpret_trap.kern) runs on the trapping
+thread with its thread-local storage intact. It owns all output. Returning
+or trapping again ends execution with status 134 without a default record,
+backtrace or guest cleanup. Pass the original value from `trap.set_handler`
+back to it to restore the default behavior. Follow the [handler safety
+rules](../docs/decisions/ADR-012-trap-handler-obligation.md) for every
+trap kind. Stick to unbuffered output, atomics and computation on existing
+data. The interpreter does not enforce these restrictions.
+
 The interpreter checks reachable functions before execution. Unsupported
 instructions produce `CLI_INVALID_FLAGS` with a source location. There is
-no automatic fallback. Use native execution for inline assembly, signals,
-trap handlers, C companions and backtraces.
+no automatic fallback. Use native execution for inline assembly, signals
+and C companions.
 The interpreter is available only for `run`. See the [coverage report](../docs/reports/selfhost-correctness.md#interpreted-execution).
 
 The interpreter limits guest storage for static data, frames and heap
