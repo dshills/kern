@@ -8,7 +8,10 @@ import (
 
 func testWasmStdLibrary(t *testing.T, library, host string) {
 	for _, arch := range []string{"wasm32", "wasm64"} {
-		t.Run(arch, func(t *testing.T) { testWasmStdTarget(t, arch, library, host) })
+		t.Run(arch, func(t *testing.T) {
+			t.Parallel()
+			testWasmStdTarget(t, arch, library, host)
+		})
 	}
 }
 
