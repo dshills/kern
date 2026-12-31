@@ -78,6 +78,16 @@ impl Typing {
         return zero[Overlap]()
     }
 
+    // A with, match or for binding freezes its subject's underlying place
+    // for the scope body. Raw-memory projections (ptr_view, ptr_edit, etc.)
+    // have no underlying Kern place to freeze; disjointness is governed by
+    // the unsafe raw-pointer contract (Rule 6.6), while each binding gets
+    // its own root for derived-access checking (Rules 5.4.2, 5.4.4).
+    func freeze(edit self, f: view[Unit], st: edit[Flow], path: usize, site: usize, mode: usize, mark: usize, errors: edit[Diagnostics]) {
+        if self.local_root(f, path) == 0usize { return }
+        self.hold(f, st, path, site, mode, mark, errors)
+    }
+
     func hold(edit self, f: view[Unit], st: edit[Flow], path: usize, site: usize, mode: usize, mark: usize, errors: edit[Diagnostics]) {
         if errors.len() != 0usize { return }
         root := self.local_root(f, path)

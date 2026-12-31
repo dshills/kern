@@ -110,7 +110,7 @@ impl Typing {
         } else if k == syntax.N_WITH {
             self.flow_expr(f, b, READ, st, errors)
             held := st.active.len()
-            if self.access_result(self.fact(b)) { self.hold(f, st, b, b, FREEZE, held, errors) }
+            if self.access_result(self.fact(b)) { self.freeze(f, st, b, b, FREEZE, held, errors) }
             mark := st.slots.len()
             i := 0usize
             while i < f.ast.child_count(a) {
@@ -229,7 +229,7 @@ impl Typing {
             if !nested && f.ast.kind(iter) != syntax.N_RANGE {
                 hold := FREEZE
                 if sharing { hold = LOOP_VIEW }
-                self.hold(f, body, iter, iter, hold, st.active.len(), errors)
+                self.freeze(f, body, iter, iter, hold, st.active.len(), errors)
             }
         }
         self.flow_statement(f, f.ast.child(n, 1usize), body, jumps, errors)
@@ -298,7 +298,7 @@ impl Typing {
             }
             if freeze {
                 mark := branch.active.len()
-                self.hold(f, branch, subject, subject, FREEZE, mark, errors)
+                self.freeze(f, branch, subject, subject, FREEZE, mark, errors)
                 if !noncopy && branch.active.len() > mark {
                     with held := branch.active.at(mark) { held.binding = first_edit }
                 }
