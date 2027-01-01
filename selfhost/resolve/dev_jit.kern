@@ -163,7 +163,7 @@ func trial_limit_for(cfg: view[Driver]) -> usize {
     }
     jobs := cfg.jobs
     if jobs == 0usize { jobs = thread.available_parallelism() }
-    if jobs > 8usize { return 8usize }
+    if jobs > 16usize { return 16usize }
     return jobs
 }
 

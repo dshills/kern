@@ -453,6 +453,11 @@ func jitTestSession(t *testing.T, engine string, app func(int, int) string, src 
 
 func TestSelfhostJITStandbyBudget(t *testing.T) {
 	t.Setenv("REAL_JIT_RUNNER", jitRunner(t))
+	t.Run("job limit", func(t *testing.T) { checkStandbyBudget(t, 5, 7, 5) })
+	t.Run("idle limit", func(t *testing.T) { checkStandbyBudget(t, 20, 18, 16) })
+}
+
+func checkStandbyBudget(t *testing.T, jobs, count, warm int) {
 	runner := filepath.Join(t.TempDir(), "runner")
 	// Count only on-demand starts. Speculative starts for the next round
 	// can race the reply, but every on-demand child has already exited.
@@ -462,6 +467,7 @@ if [ "$1" = --kern-observed ]; then
     echo kern-test-ready >&2
     exit 0
 fi
+echo x >> started
 export KERN_DEV_JIT="$REAL_JIT_RUNNER"
 exec "$REAL_JIT_RUNNER" "$@"
 `
@@ -472,14 +478,14 @@ exec "$REAL_JIT_RUNNER" "$@"
 	t.Setenv("KERN_DEV_JIT_PREWARM", "1")
 	var src strings.Builder
 	src.WriteString("module app\nthread_local n: u64 = 0u64\n")
-	for i := range 7 {
+	for i := range count {
 		fmt.Fprintf(&src, "func test_%d() { n = n + 1u64; expect(n == 1u64) }\n", i)
 	}
 	const app = "module app\nfunc main() {}\n"
-	dir, write, dev := jitTests(t, app, src.String(), "--jobs=5", "--engine=jit")
-	// An odd limit splits the refill unevenly. Exactly two of seven
-	// tests must still start on demand after each refill.
-	for round, want := range []int{7, 9, 11} {
+	dir, write, dev := jitTests(t, app, src.String(), fmt.Sprintf("--jobs=%d", jobs), "--engine=jit")
+	// The first request is cold. Each refill serves at most warm tests.
+	for round := range 3 {
+		want := count + round*(count-warm)
 		if round == 2 {
 			// A failed request must leave the outstanding refill intact.
 			write("app.kern", "module app\nfunc main(\n")
@@ -491,8 +497,23 @@ exec "$REAL_JIT_RUNNER" "$@"
 				t.Fatal(r.Diagnostics)
 			}
 		}
+		// A fresh shell wrapper can take longer to launch than the
+		// handshake timeout. Measure the pool size once it has started.
+		if round > 0 {
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				started, err := os.ReadFile(filepath.Join(dir, "started"))
+				if err == nil && string(started) == strings.Repeat("x\n", round*warm) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("round %d: standby starts %q, want %d, err %v", round, started, round*warm, err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
 		r := dev("test")
-		if !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != 7 {
+		if !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != count {
 			t.Fatalf("round %d: %+v", round, r)
 		}
 		got, err := os.ReadFile(filepath.Join(dir, "observed"))

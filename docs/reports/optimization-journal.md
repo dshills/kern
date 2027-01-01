@@ -2681,3 +2681,53 @@ The Mac rebuild matched LLVM across all three stages and produced
 identical stage 2 and 3 binaries. All 191 compiler tests passed with
 zero live allocations. The installed compiler passed the JIT suite,
 dev checks, test series and native prewarm tests.
+
+### JIT linker phases and the idle process cap after asynchronous refill
+
+The previous eight-helper limit was based on synchronous refill cost.
+After b0136573, repeated the cap comparison on the M4 Pro with 14
+available jobs. Raise the ceiling to 16 for opt-in prewarming. Actual
+starts still respect the job count and previous ordinary test demand.
+A full krg request now uses 12 fresh standbys instead of eight standbys
+and four cold launches. This spends up to eight more idle process slots
+per session. No tests or project code run between requests.
+
+The new bench/dev/jit_phases.py builds a temporary instrumented runner.
+For 30 unchanged krg-all requests per compiler, the median spread from
+first to last start of bundle mapping fell from 1.940 to 1.428 ms. First
+map to last ready fell from 2.361 to 1.851 ms. The last-ready runner's
+own total time was 403 → 416 µs, including 145 → 162 µs in resolution.
+The remaining delay is mostly outside that runner's link. Per-process
+times overlap and cannot be summed. Ordinary builds omit tracing.
+
+Uninstrumented jit_standby.py with the LLVM worker, matching compiler
+builds from the same source snapshot except for the cap, two warmups,
+ten measured rounds in four alternating blocks. Normalized replies
+matched. Median wall ms for back-to-back requests.
+
+| Workload | Phase | Cap 8 | Cap 16 | Cap 16 wins |
+| --- | --- | ---: | ---: | ---: |
+| krg affected | Fail | 16.519 | 16.757 | 17/40 |
+| krg affected | Repair | 16.346 | 16.370 | 18/40 |
+| krg affected | Rerun | 5.286 | 4.915 | 25/40 |
+| krg full | Repair | 17.354 | 16.525 | 39/40 |
+| krg full | Rerun | 4.548 | 4.153 | 29/40 |
+| 64 tests | Edit | 17.678 | 17.608 | 22/40 |
+| 64 tests | Rerun | 13.735 | 13.755 | 19/40 |
+| Four tests | Edit | 4.092 | 4.080 | 23/40 |
+| Four tests | Rerun | 2.372 | 2.385 | 17/40 |
+
+An earlier reversed comparison with 25 ms pauses gave full krg reruns
+of 4.876 → 4.051 ms (20/20) but affected reruns of 5.132 → 5.293.
+A separate rerun-only burst gave full krg 4.327 → 3.953 and affected
+krg 4.412 → 3.936. The 3 ms goal remains open. A scratch variant that
+sent speculative links for ordinary tests before starting observation
+threads regressed four-test reruns from 2.838 to 5.405 ms in a noisy
+run. Dropped that variant.
+
+The budget fixture first raced a shell wrapper's initial launch.
+It now waits for the expected standby starts and separately checks
+on-demand starts under the job and idle limits. Ten repetitions passed,
+as did Mac JIT, series and native prewarm tests, Go vet, the bootstrap
+with matching stages and 191 compiler tests, and focused Linux shared
+driver checks. Only the M4 measured this Apple silicon change.

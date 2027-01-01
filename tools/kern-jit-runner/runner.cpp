@@ -53,6 +53,33 @@
 #error "kern-jit-runner supports macOS on arm64"
 #endif
 
+// Only the benchmark build records timestamps. Use the same clock
+// across processes so the harness can measure overlap within a request.
+#ifdef KERN_JIT_PROFILE
+#include <time.h>
+enum Phase { Map, Parse, Symbols, Slots, Place, Resolve, Fill, Protect, Monitor, Ready };
+static uint64_t times_ns[Ready + 1];
+static void mark_phase(Phase p) { times_ns[p] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static void report_phases(bool standby) {
+    const char *path = getenv("KERN_JIT_PROFILE_LOG");
+    if (!path) return;
+    int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    // One append per ordinary test. Missing or partial rows fail the benchmark.
+    char line[32 * (Ready + 2)];
+    int n = snprintf(line, sizeof line, "%d", standby);
+    for (auto t : times_ns)
+        n += snprintf(line + n, sizeof line - n, " %llu", (unsigned long long)t);
+    line[n++] = '\n';
+    (void)write(fd, line, n);
+    close(fd);
+}
+#else
+#define mark_phase(p) ((void)0)
+#define report_phases(standby) ((void)0)
+#endif
+
 // ---- Thread-local storage ----
 //
 // Compiled code calls the first word of a variable's descriptor with the
@@ -304,10 +331,15 @@ public:
         while (buckets < names * 2) buckets *= 2;
         table = allocate<uint32_t>(buckets);
         for (unsigned i = 0; i < count; i++) read_symbols(objects[i]);
+        mark_phase(Slots);
         for (unsigned i = 0; i < count; i++) reserve_slots(objects[i]);
+        mark_phase(Place);
         place();
+        mark_phase(Resolve);
         resolve();
+        mark_phase(Fill);
         for (unsigned i = 0; i < count; i++) fill(objects[i]);
+        mark_phase(Protect);
         protect();
         for (uint32_t i = table[hash("_main") & (buckets - 1)]; i; i = symbols[i].next)
             if (strcmp(symbols[i].name, "_main") == 0 && symbols[i].state == Defined && !symbols[i].external)
@@ -850,13 +882,17 @@ int main(int argc, char **argv) {
     // Confirm protocol support before potentially expensive linking.
     if (prepare && write(STDOUT_FILENO, "P", 1) != 1) return 125;
     if (!prepare) self = path;
+    mark_phase(Map);
     Bytes bundle = read_bundle(beside(path, ".objects"));
+    mark_phase(Parse);
     bool testing = bundle.size >= 9 && !memcmp(bundle.data, "KERNTST1\n", 9);
     if (standby && !testing) fail("expected a test bundle");
     if (!testing && (bundle.size < 9 || memcmp(bundle.data, "KERNJIT1\n", 9))) fail("not a Kern object bundle");
     Program &linker = *new (allocate<Program>(1)) Program;
     linker.read({bundle.data + 9, bundle.size - 9});
+    mark_phase(Symbols);
     int (*program)(int, char **) = linker.link();
+    mark_phase(Monitor);
     if (thread_source && pthread_key_create(&thread_key, free) != 0) fail("cannot create a thread key");
     if (prepare) {
         if (write(STDOUT_FILENO, "2", 1) != 1) return 125;
@@ -871,8 +907,10 @@ int main(int argc, char **argv) {
         if (argc == 3 && strcmp(argv[1], "--kern-observed") == 0) {
             if (setpgid(0, 0) != 0) fail("cannot isolate test: %s", strerror(errno));
             watch_driver(parent);
+            mark_phase(Ready);
             if (write(STDERR_FILENO, ready, sizeof ready - 1) != (ssize_t)(sizeof ready - 1))
                 fail("cannot start a test: %s", strerror(errno));
+            if (!prepare) report_phases(standby);
         }
     } else {
         int fd = open(beside(path, ".entered"), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);

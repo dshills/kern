@@ -325,7 +325,7 @@ helpers ahead of time. Rebuild the runner alongside the compiler.
 KERN_DEV_JIT_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=jit --affected
 ```
 
-After a test reply the session can keep up to eight idle processes,
+After a test reply the session can keep up to sixteen idle processes,
 bounded by the job count. When four or more helpers need to start,
 Kern can read the next command and check the project while they start.
 They load no project code until the next validated test request.
@@ -361,6 +361,15 @@ To measure consecutive requests against a fixed project, use
 The first request builds a passing suite. Each later request must reuse
 the binary and execute tests. Add `--gap-ms 25` to leave time between
 requests for idle helpers to start. The delay is outside the timer.
+
+To see where launch time goes on Apple silicon, run
+`python3 bench/dev/jit_phases.py --workload krg-all`. It builds a temporary
+profiling runner and measures each step from opening the object bundle
+to signaling test readiness. Compare `--cold` or `--gap-ms 25`. The
+last-ready row follows the last helper to become ready in each request.
+The per-request times show overlap between helpers. Use the uninstrumented
+standby benchmark for performance comparisons because tracing adds a
+file write to each test.
 
 To compare two builds with prewarming enabled on both, supply
 `--baseline-compiler PATH`, `--baseline-runner PATH`, or both. The
