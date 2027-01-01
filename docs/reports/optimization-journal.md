@@ -3437,20 +3437,27 @@ release 243.55 ms (238.00–270.03). Generated scale one debug/release
 took Kern 106.51/308.31 ms and Go 210.17/414.88 ms. Search output
 and generated checksums passed. Plain native krg shifted failure/repair
 took 64.53/64.77 ms. In a separate traced repair Clang ran for 45 ms
-before linking. With the LLVM worker alone, 12 rounds after two warmups
-gave 30.56/30.70 ms. The arm64 macOS JIT is unavailable here.
+before linking. Correction: an older worker rejected KERNLLVM2. The prior 30.56/30.70
+ms with that helper configured and 26.77/26.82 ms with LLD added both
+used Clang fallback. A process trace showed four protocol errors. After
+rebuilding the LLVM 18 helper from matching source, 12 rounds after two
+warmups with only this helper gave 22.12/22.28 ms. The arm64 macOS JIT is unavailable here.
 
-With both LLVM and LLD helpers, compared 32 and 56 units in four
+With both matching helpers, compared 32 and 56 units in four
 alternating pairs of fresh sessions, two warmups and ten measured
 failure/repair cycles per session. Median of session medians in ms.
 
 | Units | Initial suite | Failure | Repair | Objects reused |
 | --- | ---: | ---: | ---: | ---: |
-| 32 | 112.30 | 26.77 | 26.82 | 31/32 |
-| 56 | 119.48 | 31.05 | 31.19 | 54/56 |
+| 32 | 119.78 | 18.97 | 18.99 | 31/32 |
+| 56 | 118.09 | 21.98 | 22.02 | 54/56 |
 
 Both omitted eight unaffected tests. More partitions made two objects
 dirty and lost every pair. A 64-unit scratch variant trapped before
 timing because the all-units destructor mask shifts 1usize by the unit
 count. Keep 32. A future 64-unit experiment needs a full-width mask.
-The 25 ms edit target remains open even with both helpers.
+Every session required worker emission for all changed program units
+including initial and warmup requests via --require-llvm-worker. The stale
+worker failed this check at 0/32. Both variants cleared 25 ms on Linux.
+The local Mac passed a strict smoke run but took 159/151 ms for one
+native edit pair. That single sample warrants a separate investigation.

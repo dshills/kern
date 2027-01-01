@@ -667,6 +667,19 @@ def make_krg_repair_edit(original: str, round_index: int) -> str:
     return original.replace(KRG_LITERAL_ANCHOR, replacement, 1)
 
 
+def require_worker_emission(objects: Dict[str, Any], phase: str) -> None:
+    # Runtime support is compiled separately and is excluded from units and hits.
+    units, hits = objects.get("units"), objects.get("hits")
+    emitted = objects.get("worker_units")
+    if (type(units) is not int or type(hits) is not int or not 0 <= hits < units
+            or type(emitted) is not int or emitted != units - hits):
+        raise RuntimeError(
+            f"krg {phase} requires LLVM worker emission for every changed unit "
+            f"(units={units}, hits={hits}, worker_units={emitted}). "
+            "Check KERN_LLVM_WORKER and rebuild the helper for this compiler."
+        )
+
+
 def run_krg_edit_test(
     compiler: Path,
     kern_root_override: Optional[Path],
@@ -675,6 +688,7 @@ def run_krg_edit_test(
     rounds: int,
     warmups: int,
     engine: str = "native",
+    require_worker: bool = False,
 ) -> Dict[str, Any]:
     work = scratch / "krg-edit-test"
     work.mkdir(parents=True, exist_ok=True)
@@ -722,6 +736,8 @@ def run_krg_edit_test(
         if init_pass <= 0 or int(init_tests.get("fail", 0)) != 0 or int(init_res.get("omitted", 0)) != 0:
             raise RuntimeError("Unexpected krg initial test counts: %r" % (init_res,))
         init_obj = init_res.get("objects") or {}
+        if require_worker:
+            require_worker_emission(init_obj, "initial")
         initial_record = {
             "elapsed_ns": init_ns,
             "ok": True,
@@ -773,6 +789,8 @@ def run_krg_edit_test(
                 if not runs or not all(r.get("engine") == engine for r in runs):
                     raise RuntimeError("Expected %s engine failure record: %r" % (engine, failure))
             f_obj = fail_res.get("objects") or {}
+            if require_worker:
+                require_worker_emission(f_obj, "failure")
             fail_row = {
                 "round": run_num,
                 "phase": "fail",
@@ -820,6 +838,8 @@ def run_krg_edit_test(
             if rep_res.get("function") != "krg.ascii_lower":
                 raise RuntimeError("Expected single-function repair krg.ascii_lower, got: %r" % (rep_res,))
             r_obj = rep_res.get("objects") or {}
+            if require_worker:
+                require_worker_emission(r_obj, "repair")
             rep_row = {
                 "round": run_num,
                 "phase": "repair",
@@ -898,6 +918,7 @@ def run_krg_edit_test(
         "status": "ok",
         "source_dir": "tools/krg",
         "engine": engine,
+        "required_llvm_worker": require_worker,
         "edit_file": "literal.kern",
         "edit_function": "krg.ascii_lower",
         "initial": initial_record,
@@ -1433,6 +1454,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--require-llvm-worker", action="store_true",
+                        help="reject krg-edit-test samples with missing or partial LLVM worker emission")
     parser.add_argument("--test-engine", choices=("native", "jit"), default="native",
                         help="engine for krg-edit-test (jit requires KERN_DEV_JIT on Apple silicon)")
     parser.add_argument(
@@ -1565,6 +1588,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     workloads = parse_workloads(args.workloads)
+    if args.require_llvm_worker and "krg-edit-test" not in workloads:
+        parser.error("--require-llvm-worker needs the krg-edit-test workload")
     rounds = args.rounds if args.rounds is not None else (1 if args.quick else 5)
     warmups = args.warmups if args.warmups is not None else 1
     if rounds < 1:
@@ -1669,7 +1694,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if "krg-edit-test" in workloads:
             report["workloads"]["krg-edit-test"] = run_krg_edit_test(
                 compiler, kern_root_override, clang_bin_dir, scratch_path,
-                rounds, warmups, args.test_engine,
+                rounds, warmups, args.test_engine, args.require_llvm_worker,
             )
 
         if "go-kern" in workloads:

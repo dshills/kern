@@ -21,6 +21,19 @@ import realworld_gen  # noqa: E402
 ROOT = SCRIPT_DIR.parents[1]
 
 
+class TestWorkerEmission(unittest.TestCase):
+    def test_changed_program_units_only(self):
+        realworld.require_worker_emission(
+            dict(units=32, hits=31, worker_units=1, support_units=2, support_hits=0), "repair"
+        )
+
+    def test_rejects_missing_partial_and_vacuous_emission(self):
+        for objects in ({}, dict(units=32, hits=31), dict(units=32, hits=31, worker_units=0),
+                        dict(units=32, hits=30, worker_units=1), dict(units=32, hits=32, worker_units=0)):
+            with self.subTest(objects=objects), self.assertRaisesRegex(RuntimeError, "krg failure"):
+                realworld.require_worker_emission(objects, "failure")
+
+
 class TestPython39Compatibility(unittest.TestCase):
     def test_no_post_39_syntax_or_stdlib(self):
         for filename in ("realworld.py", "realworld_gen.py", "test_realworld.py"):
