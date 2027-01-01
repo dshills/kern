@@ -63,8 +63,8 @@ dec_err cap3_multi_pad2 true
 dec_err cap4_multi_pad1 true
 dec_err cap5_multi_pad0 true
 roundtrips bad 0
-alphabet early 64
-alphabet tail 64
+alphabet early 256
+alphabet tail 256
 pad2 accepted 4
 pad1 accepted 16
 exhaustive dirty bad 0

@@ -237,41 +237,37 @@ func check_exhaustive_rules() {
     var src4: [4]u8 = zero()
     var dst: [8]u8 = zero()
 
-    // Exhaustive 256-byte alphabet check in non-final quantum ("<b\>AAAAAAA")
-    // and final quantum ("<b\>AAA"): exactly 64 accepted, 192 rejected with
-    // dst untouched.
+    // Vary every position in both quanta. Only the final byte can also
+    // be '=' here, since the other three 'A' symbols have zero pad bits.
     var accept_early: u64 = 0u64
     var accept_tail: u64 = 0u64
     var dirty_bad: u64 = 0u64
-    var k: usize = 0usize
-    while k < 8usize { src8[k] = 65u8; k = k + 1usize }
-    k = 0usize
-    while k < 4usize { src4[k] = 65u8; k = k + 1usize }
-
-    var b: usize = 0usize
-    while b < 256usize {
-        src8[0usize] = truncate[u8](b)
-        fill_sentinel(dst[0usize:8usize], 204u8)
-        match base64.decode(src8[0usize:8usize], dst[0usize:8usize]) {
-            Some(n) => {
-                if n == 6usize { accept_early = accept_early + 1u64 } else { dirty_bad = dirty_bad + 1u64 }
-            }
-            None => {
-                if !all_eq(dst[0usize:8usize], 204u8) { dirty_bad = dirty_bad + 1u64 }
-            }
-        }
-
-        src4[0usize] = truncate[u8](b)
-        fill_sentinel(dst[0usize:8usize], 204u8)
-        match base64.decode(src4[0usize:4usize], dst[0usize:8usize]) {
-            Some(n) => {
-                if n == 3usize { accept_tail = accept_tail + 1u64 } else { dirty_bad = dirty_bad + 1u64 }
-            }
-            None => {
-                if !all_eq(dst[0usize:8usize], 204u8) { dirty_bad = dirty_bad + 1u64 }
+    fill_sentinel(src8[0usize:8usize], 65u8)
+    for pos in 0usize..8usize {
+        for b in 0usize..256usize {
+            src8[pos] = truncate[u8](b)
+            alpha := (b >= 65usize && b <= 90usize) || (b >= 97usize && b <= 122usize) ||
+                     (b >= 48usize && b <= 57usize) || b == 43usize || b == 47usize
+            padded := pos == 7usize && b == 61usize
+            fill_sentinel(dst[0usize:8usize], 204u8)
+            match base64.decode(src8[0usize:8usize], dst[0usize:8usize]) {
+                Some(n) => {
+                    if padded {
+                        if n != 5usize { dirty_bad = dirty_bad + 1u64 }
+                    } else if !alpha || n != 6usize {
+                        dirty_bad = dirty_bad + 1u64
+                    } else if pos < 4usize {
+                        accept_early = accept_early + 1u64
+                    } else {
+                        accept_tail = accept_tail + 1u64
+                    }
+                }
+                None => {
+                    if alpha || padded || !all_eq(dst[0usize:8usize], 204u8) { dirty_bad = dirty_bad + 1u64 }
+                }
             }
         }
-        b = b + 1usize
+        src8[pos] = 65u8
     }
 
     // Exhaustive pad-bit check across all 64 alphabet symbols:
