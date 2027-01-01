@@ -189,23 +189,44 @@ func march(grid: Grid, samples: view[]f64, vertices: edit[]scene.Vertex, indices
     if !grid.has_cells() { return Ok(size) }
     layer := grid.nx * grid.ny
     if len(work) / work_per_sample < layer { return Err(Error.Capacity) }
-    for s in 0usize..slots * layer { work[s] = 0u32 }
+    half := slots * layer
+    for s in 0usize..2usize * half { work[s] = 0u32 }
+    // How many vertices there were when each half of work was last cleared.
+    // A half is still clear if there are no more now.
+    cleared := [0usize, 0usize]
     for k in 0usize..grid.nz - 1usize {
-        above := slots * layer * ((k + 1usize) % 2usize)
-        for s in above..above + slots * layer { work[s] = 0u32 }
+        above := (k + 1usize) % 2usize
+        if cleared[above] != size.vertices {
+            for s in above * half..(above + 1usize) * half { work[s] = 0u32 }
+            cleared[above] = size.vertices
+        }
         for j in 0usize..grid.ny - 1usize {
+            at := (k * grid.ny + j) * grid.nx
+            left := column(samples, at, grid.nx, layer)
             for i in 0usize..grid.nx - 1usize {
-                cell := Cell { i: i, j: j, k: k, values: zero[[8]f64]() }
-                inside := 0usize
-                for c in 0usize..8usize {
-                    cell.values[c] = samples[sample_of(grid, cell, c)]
-                    if solid(cell.values[c]) { inside = inside + 1usize }
+                right := column(samples, at + i + 1usize, grid.nx, layer)
+                // The surface misses a cell whose corners are on one side.
+                if left != right || (left != 0u32 && left != 15u32) {
+                    cell := Cell { i: i, j: j, k: k, values: zero[[8]f64]() }
+                    for c in 0usize..8usize { cell.values[c] = samples[sample_of(grid, cell, c)] }
+                    cube(grid, cell, size, vertices, indices, work, write)?
                 }
-                if inside != 0usize && inside != 8usize { cube(grid, cell, size, vertices, indices, work, write)? }
+                left = right
             }
         }
     }
     return Ok(size)
+}
+
+// column has a bit for each solid sample among the four with the same x in
+// a row of cells: at, one further in y, one in z, and one in both.
+func column(samples: view[]f64, at: usize, row: usize, layer: usize) -> u32 {
+    bits := 0u32
+    if solid(samples[at]) { bits = 1u32 }
+    if solid(samples[at + row]) { bits = bits + 2u32 }
+    if solid(samples[at + layer]) { bits = bits + 4u32 }
+    if solid(samples[at + layer + row]) { bits = bits + 8u32 }
+    return bits
 }
 
 func sample_of(grid: Grid, cell: Cell, corner: usize) -> usize {

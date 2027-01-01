@@ -79,7 +79,30 @@ winding, vertices at the middle of edges, one wrong tetrahedron case, a
 missing pair of tetrahedra, mixed-up layers, a snapping distance of a quarter
 edge, swapped axes, and skipped cells.
 
-## Results
+## Skipping inactive cells
+
+The extractor now shares a four-bit sign mask between neighboring cells and
+only gathers the eight field values when a cell crosses the surface. It also
+skips clearing scratch layers that have stayed empty.
+
+On the M4 Pro, 12 interleaved release rounds gave the following median
+extraction times. The ratio is the median of the paired ratios.
+
+| Model | Cells | Baseline | With masks | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Sphere | 32³ | 1.86 ms | 1.43 ms | 0.776 |
+| Sphere | 64³ | 9.67 ms | 6.27 ms | 0.664 |
+| Sphere | 128³ | 56.7 ms | 29.7 ms | 0.524 |
+| Bracket | 32³ | 1.94 ms | 1.52 ms | 0.791 |
+| Bracket | 64³ | 10.2 ms | 6.69 ms | 0.661 |
+| Bracket | 128³ | 59.0 ms | 31.4 ms | 0.538 |
+
+A separate six-round check gave 29.4 ms and 31.1 ms for the two 128³
+models. Dense noise and checkerboard grids at 32³ took about 1–2% longer
+in the paired run. These measurements cover extraction only. Evaluating
+the bracket's field still dominates its total cost.
+
+## Baseline before skipping inactive cells
 
 Measured on an Apple M4 Pro with Homebrew Clang 23.1.8 and the Go-built release
 compiler at `0887c4e5`. The one-minute load was 11.3 before and 5.8 after, on
@@ -143,7 +166,7 @@ the bracket's column does not compare like with like.
 | bracket | medium | 1.98x (1.97 to 2.04) |
 | bracket | large | 1.96x (1.90 to 2.00) |
 
-What stands out:
+Observations from the baseline run follow.
 
 - **The model decides the cost of sampling.** The bracket takes about 50 times
   as long per sample as the sphere. On the large grid, sampling it takes

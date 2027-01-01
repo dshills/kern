@@ -1,0 +1,84 @@
+//! phase: 6
+//! expect: output isosurface_layers
+// std/isosurface on solids far apart in one grid. Extraction passes over the
+// cells and layers between them, and must not mix up what it kept from one
+// solid with the next.
+module t
+import "std/geometry"
+import "std/isosurface"
+import "std/scene"
+
+const nx: usize = 6usize
+const ny: usize = 5usize
+const nz: usize = 16usize
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func apart(a: f32, b: f64) -> f64 {
+    if f64(a) < b { return b - f64(a) }
+    return f64(a) - b
+}
+
+// lone makes the samples at the given x, y and heights solid, one at a time,
+// with nothing else around. Each must get its own 14 vertices and 24
+// triangles, in order of height.
+func lone(label: view[]u8, outside: f64, i: usize, j: usize, heights: view[]usize) {
+    var samples: [480]f64 = zero()
+    var work: [480]u32 = zero()
+    var vertices: [70]scene.Vertex = zero()
+    var indices: [360]u32 = zero()
+    for s in 0usize..len(samples) { samples[s] = outside }
+    for s in 0usize..len(work) { work[s] = 3u32 }
+    for k in heights { samples[(k * ny + j) * nx + i] = -1.0f64 }
+    grid := isosurface.Grid { origin: geometry.vec3(0.0f64, 0.0f64, 0.0f64), spacing: geometry.vec3(1.0f64, 1.0f64, 1.0f64), nx: nx, ny: ny, nz: nz }
+    ok := false
+    match isosurface.extract(grid, samples, vertices, indices, work) {
+        Ok(size) => ok = size == isosurface.Size { vertices: 14usize * len(heights), indices: 72usize * len(heights), open: 0usize }
+        Err(e) => { }
+    }
+    for n in 0usize..len(heights) {
+        for v in vertices[14usize * n:14usize * n + 14usize] {
+            p := v.position
+            if apart(p.x, f64(i)) > 1.0f64 || apart(p.y, f64(j)) > 1.0f64 || apart(p.z, f64(heights[n])) > 1.0f64 { ok = false }
+        }
+        for v in indices[72usize * n:72usize * n + 72usize] { if usize(v) / 14usize != n { ok = false } }
+    }
+    check(label, ok)
+}
+
+// edge is the size of the mesh around one solid sample, which is cut open
+// where the sample is on the outside of the grid.
+func edge(i: usize, j: usize, k: usize) -> isosurface.Size {
+    var samples: [480]f64 = zero()
+    var work: [480]u32 = zero()
+    for s in 0usize..len(samples) { samples[s] = 1.0f64 }
+    samples[(k * ny + j) * nx + i] = -1.0f64
+    grid := isosurface.Grid { origin: geometry.vec3(0.0f64, 0.0f64, 0.0f64), spacing: geometry.vec3(1.0f64, 1.0f64, 1.0f64), nx: nx, ny: ny, nz: nz }
+    match isosurface.measure(grid, samples, work) {
+        Ok(size) => return size
+        Err(e) => return isosurface.Size { vertices: 0usize, indices: 0usize, open: 0usize }
+    }
+}
+
+func main() {
+    // Gaps of an even and an odd number of layers, and none.
+    a := [7usize]
+    lone("one", 1.0f64, 2usize, 2usize, a)
+    b := [2usize, 6usize, 14usize]
+    lone("even gaps", 1.0f64, 2usize, 2usize, b)
+    c := [1usize, 4usize, 9usize, 14usize]
+    lone("odd gaps", 1.0f64, 2usize, 2usize, c)
+    d := [1usize, 3usize, 5usize, 8usize, 10usize]
+    lone("neighbours", 1.0f64, 2usize, 2usize, d)
+    // At the ends of a row, next to where the following row starts.
+    e := [1usize, 4usize, 8usize]
+    lone("first cells", 1.0f64, 1usize, 1usize, e)
+    lone("last cells", 1.0f64, 4usize, 3usize, e)
+    // Every vertex snaps to a sample, so some lie one layer above the solid.
+    f := [2usize, 5usize, 9usize, 13usize]
+    lone("snapped", 0.000001f64, 2usize, 2usize, f)
+    // A cube is cut the same way seen from either end of its diagonal, so the
+    // first and the last sample of a row have the same triangles.
+    first := edge(0usize, 2usize, 7usize)
+    check("row starts solid", first.indices == 36usize && first.open == 1usize && first == edge(nx - 1usize, 2usize, 8usize))
+}
