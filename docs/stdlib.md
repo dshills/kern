@@ -817,6 +817,7 @@ write into a caller-owned buffer instead.
 | `std/mesh` | Hosted & freestanding | [Normals, tangents and quality checks](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
 | `std/mass` | Hosted & freestanding | [Surface area, signed volume and centroid](mass.md) of closed, consistently wound triangle meshes. |
 | `std/edges` | Hosted & freestanding | [Mesh edges and silhouettes](edges.md) with optional vertex welding and reusable adjacency for moving cameras. |
+| `std/section` | Hosted & freestanding | [Plane sections](section.md) of indexed meshes, with directed segments and caller-selected tolerance. |
 | `std/projectshadow` | Hosted & freestanding | [Planar shadows](projectshadow.md) from convex polygons with directional lighting, clipping and coverage in caller-owned storage. |
 | `std/triangulate` | Hosted & freestanding | [Triangulation](triangulate.md) for simple concave polygons in either winding, retaining collinear boundary vertices. |
 | `std/extrude` | Hosted & freestanding | [Closed building meshes](extrude.md) from concave footprints with hard edges and continuous wall UVs. |

@@ -1,0 +1,74 @@
+middle: segments 8 points 0 coplanar 0 closed true area true
+quarter
+ 0: 100 25 25 to 100 100 25
+ 1: 100 0 25 to 100 25 25
+ 2: 0 25 25 to 0 0 25
+ 3: 0 100 25 to 0 25 25
+ 4: 25 100 25 to 0 100 25
+ 5: 100 100 25 to 25 100 25
+ 6: 25 0 25 to 100 0 25
+ 7: 0 0 25 to 25 0 25
+top: segments 4 points 4 coplanar 2 closed true area true
+bottom: segments 0 points 0 coplanar 2 closed true area true
+bottom from below: segments 4 points 4 coplanar 2 closed true area true
+top from above: segments 0 points 0 coplanar 2 closed true area true
+above: segments 0 points 0 coplanar 0 closed true area true
+below: segments 0 points 0 coplanar 0 closed true area true
+hexagon: segments 12 points 0 coplanar 0 closed true area true
+corner triangle: segments 6 points 0 coplanar 0 closed true area true
+three corners: segments 6 points 0 coplanar 0 closed true area true
+touching a corner: segments 0 points 6 coplanar 0 closed true area true
+touching an edge: segments 2 points 6 coplanar 0 closed true area true
+through two edges: segments 4 points 2 coplanar 0 closed true area true
+tilted: segments 8 points 0 coplanar 0 closed true area true
+long normal: segments 8 points 0 coplanar 0 closed true area true
+walls: segments 16 points 0 coplanar 0 closed true area true
+floor of the hole: segments 8 points 0 coplanar 2 closed true area true
+top of the hole: segments 12 points 4 coplanar 2 closed true area true
+edge, triangle above: segments 0 points 0 coplanar 0 closed true area true
+edge, triangle below
+ 0: 0 0 0 to 200 0 0
+triangle on the plane: segments 0 points 0 coplanar 1 closed true area true
+edge between above and below
+ 1: 0 0 0 to 200 0 0
+edge between flat and below
+ 1: 0 0 0 to 200 0 0
+corner, others on both sides
+ 0: 100 0 0 to 100 100 0
+corner, others above: segments 0 points 0 coplanar 0 closed true area true
+corner, others below: segments 0 points 1 coplanar 0 closed true area true
+reversed winding true
+reversed normal true
+seams true
+translated true
+no negative zero true
+without tolerance closed true
+without tolerance coplanar 0
+with tolerance segments 4 coplanar 2
+with tolerance closed true
+with tolerance at vertices true
+repeated corner: segments 0 points 1 coplanar 0 closed true area true
+collinear across: segments 0 points 1 coplanar 0 closed true area true
+collinear on the plane: segments 0 points 0 coplanar 1 closed true area true
+one point: segments 0 points 0 coplanar 0 closed true area true
+nothing: segments 0 points 0 coplanar 0 closed true area true
+rounded away: segments 0 points 1 coplanar 0 closed true area true
+largest true
+smallest true
+length length; kept true
+index index; kept true
+nan non-finite; kept true
+infinity non-finite; kept true
+zero normal plane; kept true
+nan normal plane; kept true
+infinite normal plane; kept true
+nan point plane; kept true
+infinite point plane; kept true
+far point plane; kept true
+negative tolerance tolerance; kept true
+nan tolerance tolerance; kept true
+infinite tolerance tolerance; kept true
+one short capacity; kept true
+no room capacity; kept true
+exact room true
+tolerance

@@ -1,0 +1,360 @@
+//! phase: 6
+//! expect: output section_cut
+// std/section: cubes cut across, through corners and along faces, the policy
+// for vertices, edges and triangles on the plane, closed loops, seams,
+// winding, translation, tolerance, thin triangles and rejected inputs.
+module t
+import "std/geometry"
+import "std/math"
+import "std/scene"
+import "std/section"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func name(e: section.Error) {
+    match e {
+        Length => print_str("length")
+        Index => print_str("index")
+        NonFinite => print_str("non-finite")
+        Plane => print_str("plane")
+        Tolerance => print_str("tolerance")
+        Capacity => print_str("capacity")
+    }
+}
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
+
+func plane(px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64) -> section.Plane {
+    return section.Plane { point: geometry.vec3(px, py, pz), normal: geometry.vec3(nx, ny, nz) }
+}
+
+func level(z: f64) -> section.Plane { return plane(0.0f64, 0.0f64, z, 0.0f64, 0.0f64, 1.0f64) }
+
+func flipped(p: section.Plane) -> section.Plane { return section.Plane { point: p.point, normal: p.normal.scale(-1.0f64) } }
+
+// A box from lo to hi, counter-clockwise seen from outside.
+func box(lo: f32, hi: f32) -> [8]scene.Vertex {
+    return [at(lo, lo, lo), at(hi, lo, lo), at(lo, hi, lo), at(hi, hi, lo), at(lo, lo, hi), at(hi, lo, hi), at(lo, hi, hi), at(hi, hi, hi)]
+}
+
+func box_indices() -> [36]u32 {
+    return [1u32, 3u32, 7u32, 1u32, 7u32, 5u32, 0u32, 4u32, 6u32, 0u32, 6u32, 2u32, 2u32, 6u32, 7u32, 2u32, 7u32, 3u32, 0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 4u32, 5u32, 7u32, 4u32, 7u32, 6u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+}
+
+func none() -> section.Segment { return section.Segment { start: scene.uniform(9.0f32), end: scene.uniform(9.0f32), triangle: 9u32 } }
+
+struct Out { segments: [32]section.Segment; report: section.Report }
+
+func run(vertices: view[]scene.Vertex, indices: view[]u32, p: section.Plane, tolerance: f64) -> Out {
+    var made: Out = zero()
+    match section.cut(vertices, indices, p, tolerance, made.segments) {
+        Ok(r) => made.report = r
+        Err(e) => { name(e); trap() }
+    }
+    match section.measure(vertices, indices, p, tolerance) {
+        Ok(r) => if r != made.report { check("measured", false) }
+        Err(e) => trap()
+    }
+    for s in made.segments[0usize:made.report.count] { if s.start == s.end { check("length above 0", false) } }
+    return made
+}
+
+// closed: as many segments end at every point as start there.
+func closed(segments: view[]section.Segment) -> bool {
+    for s in segments {
+        balance := 0i32
+        for r in segments {
+            if r.start == s.start { balance = balance + 1i32 }
+            if r.end == s.start { balance = balance - 1i32 }
+        }
+        if balance != 0i32 { return false }
+    }
+    return true
+}
+
+// area is positive for loops counter-clockwise seen from the normal's side.
+func area(segments: view[]section.Segment, p: section.Plane) -> f64 {
+    var sum: geometry.Vec3 = zero()
+    for s in segments { sum = sum.add(section.wide(s.start).subtract(p.point).cross(section.wide(s.end).subtract(p.point))) }
+    match p.normal.normalized() {
+        Some(n) => return 0.5f64 * sum.dot(n)
+        None => trap()
+    }
+}
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) < 0.000001f64 }
+
+func show(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, p: section.Plane, want: f64) {
+    made := run(vertices, indices, p, 0.0f64)
+    print_str(label)
+    put(": segments ", made.report.count)
+    put(" points ", made.report.points)
+    put(" coplanar ", made.report.coplanar)
+    print_str(" closed ")
+    print_bool(closed(made.segments[0usize:made.report.count]))
+    print_str(" area ")
+    print_bool(near(area(made.segments[0usize:made.report.count], p), want))
+    println()
+}
+
+// In hundredths, which every coordinate listed here is a multiple of.
+func number(x: f32) { print_str(" "); print_i64(i64(x * 100.0f32)) }
+
+func list(label: view[]u8, made: Out) {
+    print_str(label)
+    println()
+    for s in made.segments[0usize:made.report.count] {
+        put(" ", usize(s.triangle))
+        print_str(":")
+        number(s.start.x)
+        number(s.start.y)
+        number(s.start.z)
+        print_str(" to")
+        number(s.end.x)
+        number(s.end.y)
+        number(s.end.z)
+        println()
+    }
+}
+
+func cubes() {
+    cube := box(0.0f32, 1.0f32)
+    indices := box_indices()
+    show("middle", cube, indices, level(0.5f64), 1.0f64)
+    list("quarter", run(cube, indices, level(0.25f64), 0.0f64))
+    show("top", cube, indices, level(1.0f64), 1.0f64)
+    show("bottom", cube, indices, level(0.0f64), 0.0f64)
+    show("bottom from below", cube, indices, flipped(level(0.0f64)), 1.0f64)
+    show("top from above", cube, indices, flipped(level(1.0f64)), 0.0f64)
+    show("above", cube, indices, level(1.5f64), 0.0f64)
+    show("below", cube, indices, level(-0.5f64), 0.0f64)
+    root_2 := sqrt(2.0f64)
+    root_3 := sqrt(3.0f64)
+    half := 0.5f64
+    show("hexagon", cube, indices, plane(half, half, half, 1.0f64, 1.0f64, 1.0f64), 0.75f64 * root_3)
+    show("corner triangle", cube, indices, plane(half, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64), root_3 / 8.0f64)
+    show("three corners", cube, indices, plane(1.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64), root_3 / 2.0f64)
+    show("touching a corner", cube, indices, plane(1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64), 0.0f64)
+    show("touching an edge", cube, indices, plane(1.0f64, 1.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64), 0.0f64)
+    show("through two edges", cube, indices, plane(0.0f64, 0.0f64, 0.0f64, 1.0f64, -1.0f64, 0.0f64), root_2)
+    show("tilted", cube, indices, plane(half, half, half, 0.0f64, 1.0f64, 2.0f64), sqrt(1.25f64))
+    show("long normal", cube, indices, plane(half, half, half, 0.0f64, 0.0f64, 100000000000000000000000.0f64), 1.0f64)
+}
+
+// A room: a box within a box, the inner one wound inside made.
+func hole() {
+    outer := box(0.0f32, 4.0f32)
+    inner := box(1.0f32, 3.0f32)
+    var vertices: [16]scene.Vertex = zero()
+    var indices: [72]u32 = zero()
+    faces := box_indices()
+    for i in 0usize..8usize {
+        vertices[i] = outer[i]
+        vertices[8usize + i] = inner[i]
+    }
+    for i in 0usize..36usize {
+        indices[i] = faces[i]
+        indices[36usize + i] = 8u32 + faces[35usize - i]
+    }
+    show("walls", vertices, indices, level(2.0f64), 12.0f64)
+    show("floor of the hole", vertices, indices, level(1.0f64), 16.0f64)
+    show("top of the hole", vertices, indices, level(3.0f64), 12.0f64)
+}
+
+// Triangles that share an edge on the plane, and their mirror images.
+func policy() {
+    a := at(0.0f32, 0.0f32, 0.0f32)
+    b := at(2.0f32, 0.0f32, 0.0f32)
+    up := at(1.0f32, 0.0f32, 1.0f32)
+    down := at(1.0f32, 0.0f32, -1.0f32)
+    flat := at(1.0f32, 1.0f32, 0.0f32)
+    vertices := [a, b, up, down, flat]
+    above := [0u32, 1u32, 2u32]
+    below := [1u32, 0u32, 3u32]
+    lying := [0u32, 1u32, 4u32]
+    p := level(0.0f64)
+    show("edge, triangle above", vertices, above, p, 0.0f64)
+    list("edge, triangle below", run(vertices, below, p, 0.0f64))
+    show("triangle on the plane", vertices, lying, p, 0.0f64)
+    both := [0u32, 1u32, 2u32, 1u32, 0u32, 3u32]
+    list("edge between above and below", run(vertices, both, p, 0.0f64))
+    roof := [0u32, 1u32, 4u32, 1u32, 0u32, 3u32]
+    list("edge between flat and below", run(vertices, roof, p, 0.0f64))
+    // One corner on the plane, the others on both sides, above or below.
+    fan := [up, down, flat, at(0.0f32, 0.0f32, 1.0f32), at(0.0f32, 0.0f32, -1.0f32)]
+    through := [2u32, 0u32, 1u32]
+    list("corner, others on both sides", run(fan, through, p, 0.0f64))
+    over := [2u32, 0u32, 3u32]
+    show("corner, others above", fan, over, p, 0.0f64)
+    under := [2u32, 1u32, 4u32]
+    show("corner, others below", fan, under, p, 0.0f64)
+}
+
+// The same points whatever the numbers, order and winding.
+func sharing() {
+    cube := box(0.1f32, 0.7f32)
+    indices := box_indices()
+    p := plane(0.3f64, 0.37f64, 0.41f64, 0.3f64, -0.7f64, 0.9f64)
+    one := run(cube, indices, p, 0.0f64)
+    n := one.report.count
+
+    var reversed: [36]u32 = zero()
+    for t in 0usize..12usize { for j in 0usize..3usize { reversed[3usize * t + j] = indices[3usize * t + 2usize - j] } }
+    two := run(cube, reversed, p, 0.0f64)
+    ok := two.report == one.report && n > 2usize
+    for i in 0usize..n { ok = ok && one.segments[i].start == two.segments[i].end && one.segments[i].end == two.segments[i].start }
+    check("reversed winding", ok)
+
+    three := run(cube, indices, flipped(p), 0.0f64)
+    ok = three.report == one.report
+    for i in 0usize..n { ok = ok && one.segments[i].start == three.segments[i].end && one.segments[i].end == three.segments[i].start }
+    check("reversed normal", ok)
+
+    // Every corner a vertex of its own.
+    var separate: [36]scene.Vertex = zero()
+    var single: [36]u32 = zero()
+    for i in 0usize..36usize {
+        separate[i] = cube[usize(indices[i])]
+        single[i] = u32(i)
+    }
+    four := run(separate, single, p, 0.0f64)
+    ok = four.report == one.report && closed(four.segments[0usize:n])
+    for i in 0usize..n { ok = ok && one.segments[i] == four.segments[i] }
+    check("seams", ok)
+
+    // By amounts that f32 holds exactly, so that the results can be equal.
+    base := box(0.0f32, 1.0f32)
+    moved := box(1024.0f32, 1025.0f32)
+    q := plane(0.5f64, 0.5f64, 0.25f64, 1.0f64, 1.0f64, 2.0f64)
+    far := section.Plane { point: q.point.add(geometry.vec3(1024.0f64, 1024.0f64, 1024.0f64)), normal: q.normal }
+    five := run(base, indices, q, 0.0f64)
+    six := run(moved, indices, far, 0.0f64)
+    ok = five.report == six.report && closed(six.segments[0usize:six.report.count])
+    for i in 0usize..five.report.count {
+        d := section.wide(six.segments[i].start).subtract(section.wide(five.segments[i].start)).subtract(geometry.vec3(1024.0f64, 1024.0f64, 1024.0f64))
+        ok = ok && d.length() < 0.0002f64
+    }
+    check("translated", ok)
+
+    zeros := [at(-0.0f32, -1.0f32, -1.0f32), at(-0.0f32, 1.0f32, 1.0f32), at(-0.0f32, 2.0f32, -1.0f32)]
+    face := [0u32, 1u32, 2u32]
+    seven := run(zeros, face, level(0.0f64), 0.0f64)
+    s := seven.segments[0usize]
+    check("no negative zero", seven.report.count == 1usize && !math.negative_zero_f32(s.start.x) && !math.negative_zero_f32(s.end.x) && !math.negative_zero_f32(s.end.z))
+}
+
+func tolerances() {
+    // A roof almost at 1, whose corners are on both sides of it.
+    cube := box(0.0f32, 1.0f32)
+    cube[4usize].position.z = 1.00001f32
+    cube[7usize].position.z = 0.99999f32
+    indices := box_indices()
+    exact := run(cube, indices, level(1.0f64), 0.0f64)
+    check("without tolerance closed", closed(exact.segments[0usize:exact.report.count]))
+    put("without tolerance coplanar ", exact.report.coplanar)
+    println()
+    loose := run(cube, indices, level(1.0f64), 0.0001f64)
+    put("with tolerance segments ", loose.report.count)
+    put(" coplanar ", loose.report.coplanar)
+    println()
+    check("with tolerance closed", closed(loose.segments[0usize:loose.report.count]))
+    // Points on the plane by tolerance are the vertices themselves.
+    ok := true
+    for s in loose.segments[0usize:loose.report.count] {
+        found := false
+        for v in cube { found = found || v.position == s.start }
+        ok = ok && found
+    }
+    check("with tolerance at vertices", ok)
+}
+
+func thin() {
+    vertices := [at(0.0f32, 0.0f32, -1.0f32), at(0.0f32, 0.0f32, 1.0f32), at(0.0f32, 0.0f32, 3.0f32), at(5.0f32, 0.0f32, 0.0f32), at(6.0f32, 0.0f32, 0.0f32)]
+    p := level(0.0f64)
+    repeated := [0u32, 0u32, 1u32]
+    show("repeated corner", vertices, repeated, p, 0.0f64)
+    line := [0u32, 1u32, 2u32]
+    show("collinear across", vertices, line, p, 0.0f64)
+    lying := [3u32, 4u32, 3u32]
+    show("collinear on the plane", vertices, lying, p, 0.0f64)
+    point := [0u32, 0u32, 0u32]
+    show("one point", vertices, point, p, 0.0f64)
+    var nothing: [0]u32 = zero()
+    show("nothing", vertices[0usize:0usize], nothing, p, 0.0f64)
+    // So near the plane that both ends round to one f32.
+    sliver := [at(1.0f32, 5.0f32, 0.0f32), at(-1.0f32, 6.0f32, 1000000000000.0f32), at(-1.0f32, 4.0f32, 1000000000000.0f32)]
+    face := [0u32, 1u32, 2u32]
+    show("rounded away", sliver, face, level(0.001f64), 0.0f64)
+    big := 300000000000000000000000000000000000000.0f32
+    wide := [at(-big, 0.0f32, -big), at(big, 0.0f32, -big), at(0.0f32, 0.0f32, big)]
+    made := run(wide, face, level(0.0f64), 0.0f64)
+    s := made.segments[0usize]
+    check("largest", made.report.count == 1usize && s.start == scene.xyz(-big / 2.0f32, 0.0f32, 0.0f32) && s.end == scene.xyz(big / 2.0f32, 0.0f32, 0.0f32))
+    tiny := 0.00000000000000000000000000000000000001f32
+    small := [at(-tiny, 0.0f32, -tiny), at(tiny, 0.0f32, -tiny), at(0.0f32, 0.0f32, tiny)]
+    least := run(small, face, level(0.0f64), 0.0f64)
+    check("smallest", least.report.count == 1usize && least.segments[0usize].end == scene.xyz(tiny / 2.0f32, 0.0f32, 0.0f32))
+}
+
+func reject(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, p: section.Plane, tolerance: f64, room: usize) {
+    results := [none(), none(), none(), none(), none(), none(), none(), none()]
+    print_str(label)
+    match section.cut(vertices, indices, p, tolerance, results[0usize:room]) {
+        Ok(r) => print_str(" accepted")
+        Err(e) => { print_str(" "); name(e) }
+    }
+    kept := true
+    for r in results { kept = kept && r == none() }
+    print_str("; kept ")
+    print_bool(kept)
+    println()
+}
+
+func rejected() {
+    cube := box(0.0f32, 1.0f32)
+    indices := box_indices()
+    p := level(0.5f64)
+    nan := 0.0f64 / 0.0f64
+    infinite := 1.0f64 / 0.0f64
+    reject("length", cube, indices[0usize:35usize], p, 0.0f64, 8usize)
+    reject("index", cube[0usize:7usize], indices, p, 0.0f64, 8usize)
+    bad := box(0.0f32, 1.0f32)
+    bad[7usize].position.y = f32(nan)
+    reject("nan", bad, indices, p, 0.0f64, 8usize)
+    bad[7usize].position.y = f32(infinite)
+    reject("infinity", bad, indices, p, 0.0f64, 8usize)
+    reject("zero normal", cube, indices, plane(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64), 0.0f64, 8usize)
+    reject("nan normal", cube, indices, plane(0.0f64, 0.0f64, 0.0f64, nan, 0.0f64, 1.0f64), 0.0f64, 8usize)
+    reject("infinite normal", cube, indices, plane(0.0f64, 0.0f64, 0.0f64, infinite, 0.0f64, 0.0f64), 0.0f64, 8usize)
+    reject("nan point", cube, indices, level(nan), 0.0f64, 8usize)
+    reject("infinite point", cube, indices, level(infinite), 0.0f64, 8usize)
+    reject("far point", cube, indices, level(1000000000000000000000000000000000000000.0f64), 0.0f64, 8usize)
+    reject("negative tolerance", cube, indices, p, -0.5f64, 8usize)
+    reject("nan tolerance", cube, indices, p, nan, 8usize)
+    reject("infinite tolerance", cube, indices, p, infinite, 8usize)
+    reject("one short", cube, indices, p, 0.0f64, 7usize)
+    reject("no room", cube, indices, p, 0.0f64, 0usize)
+    var exact: [8]section.Segment = zero()
+    match section.cut(cube, indices, p, 0.0f64, exact) {
+        Ok(r) => check("exact room", r.count == 8usize)
+        Err(e) => check("exact room", false)
+    }
+    match section.measure(cube, indices, p, nan) {
+        Ok(r) => print_str("accepted")
+        Err(e) => name(e)
+    }
+    println()
+}
+
+func main() -> i32 {
+    cubes()
+    hole()
+    policy()
+    sharing()
+    tolerances()
+    thin()
+    rejected()
+    return 0i32
+}

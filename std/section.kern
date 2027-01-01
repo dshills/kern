@@ -1,0 +1,202 @@
+// std/section: the line segments where a plane cuts indexed triangles, for
+// floor plans, contours and slices. Imported with `import "std/section"`;
+// every declaration is exported (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes, and the arithmetic is f64, as in std/mesh.
+//
+//     plane := section.Plane { point: geometry.vec3(0.0f64, 1.2f64, 0.0f64), normal: geometry.vec3(0.0f64, 1.0f64, 0.0f64) }
+//     match section.cut(vertices, indices, plane, 0.0f64, results) {
+//         Ok(r) => for s in results[0usize:r.count] { line(s.start, s.end) }
+//         Err(e) => report(e)
+//     }
+//
+// Every vertex is either below the plane or not. Below is the side the
+// normal points away from, and a vertex on the plane is not below it. Each
+// triangle with vertices of both kinds gives one segment, and no other
+// triangle gives any. So the section is the one just below the plane, moved
+// onto it:
+//
+//   - An edge on the plane is a segment of the triangles that hang below it,
+//     and not of those above it or in the plane. Between one above and one
+//     below it therefore appears once. A ridge that touches the plane from
+//     below has two such triangles and appears twice, once each way.
+//   - A triangle in the plane gives nothing itself. The flat top of a solid is
+//     outlined by the sides below it. A flat bottom has nothing below it and
+//     gives nothing. Reverse the normal to get the bottom instead.
+//   - A triangle that only touches the plane, at a corner, gives nothing.
+//
+// The crossing of an edge depends on the positions of its ends, and not on
+// their numbers, their order or the triangle. Triangles that share an edge,
+// or repeat its positions along a seam, get exactly equal points there. So
+// the segments of a closed mesh form closed loops, without a tolerance.
+//
+// Segments have a direction. With triangles counter-clockwise seen from
+// outside, the solid is on the left of each, seen from the side the normal
+// points to: outlines are counter-clockwise there and holes clockwise.
+//
+// docs/section.md describes the module and its numerical limits.
+module section
+
+import "std/geometry"
+import "std/math"
+import "std/scene"
+
+// Error reports an input that no mesh can have, a plane or tolerance without
+// a meaning, or too little storage.
+union Error {
+    Length  // the index count is not a multiple of 3
+    Index  // an index is not below the vertex count
+    NonFinite  // a position is infinite or NaN
+    Plane  // the normal is zero or not finite, or the point is not in the range of f32
+    Tolerance  // the tolerance is negative, infinite or NaN
+    Capacity  // results is too short, or a triangle number does not fit in u32
+}
+
+// Plane passes through point. normal need not be a unit vector.
+struct Plane { point: geometry.Vec3; normal: geometry.Vec3 }
+
+// Segment is where the plane cuts one triangle, indices 3 * triangle to
+// 3 * triangle + 2. start and end are never equal.
+struct Segment { start: scene.Vec3; end: scene.Vec3; triangle: u32 }
+
+// Report counts the triangles that matter to the section.
+struct Report {
+    count: usize  // segments
+    points: usize  // cut triangles without a segment, because both ends were equal
+    coplanar: usize  // triangles with all corners on the plane
+}
+
+// Cut is what the plane does to one triangle.
+union Cut { Miss; Coplanar; Point; Line(Segment) }
+
+// max_f32 is the largest finite f32. Coordinates up to it leave room for
+// every product in f64.
+const max_f32: f64 = 340282346638528859811704183484516925440.0f64
+
+// Level is a checked plane with a unit normal.
+struct Level { point: geometry.Vec3; normal: geometry.Vec3; tolerance: f64 }
+
+func wide(v: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(v.x), f64(v.y), f64(v.z)) }
+
+// height is the distance from the plane: negative below it, and exactly 0
+// within the tolerance.
+func height(level: Level, p: geometry.Vec3) -> f64 {
+    h := p.subtract(level.point).dot(level.normal)
+    if math.abs(h) <= level.tolerance { return 0.0f64 }
+    return h
+}
+
+// narrow rounds to f32. Adding 0 turns -0 into 0, so that equal points also
+// have equal bits.
+func narrow(x: f64) -> f32 { return f32(x) + 0.0f32 }
+
+// crossing is where the edge from p, below the plane, to q meets it. p_height
+// is negative and q_height is not. The formula gives exactly q when q_height
+// is 0, and the same result when both the ends and their signs are swapped,
+// as when the normal is reversed. Each coordinate is between those of the
+// ends, because these are themselves f32.
+func crossing(p: geometry.Vec3, p_height: f64, q: geometry.Vec3, q_height: f64) -> scene.Vec3 {
+    // Scaled so that the larger is 1, the weights cannot both be tiny.
+    larger := math.max(-p_height, q_height)
+    from_p := q_height / larger
+    from_q := -p_height / larger
+    sum := from_p + from_q
+    return scene.xyz(narrow((p.x * from_p + q.x * from_q) / sum), narrow((p.y * from_p + q.y * from_q) / sum), narrow((p.z * from_p + q.z * from_q) / sum))
+}
+
+// cut_triangle requires checked indices.
+func cut_triangle(vertices: view[]scene.Vertex, indices: view[]u32, t: usize, level: Level) -> Cut {
+    var corners: [3]geometry.Vec3 = zero()
+    var heights: [3]f64 = zero()
+    below := 0usize
+    on := 0usize
+    for j in 0usize..3usize {
+        corners[j] = wide(vertices[usize(indices[3usize * t + j])].position)
+        heights[j] = height(level, corners[j])
+        if heights[j] < 0.0f64 { below = below + 1usize }
+        if heights[j] == 0.0f64 { on = on + 1usize }
+    }
+    if on == 3usize { return Cut.Coplanar }
+    if below == 0usize || below == 3usize { return Cut.Miss }
+    // Around the triangle, one side goes down through the plane and one up.
+    segment := Segment { start: scene.uniform(0.0f32), end: scene.uniform(0.0f32), triangle: u32(t) }
+    for j in 0usize..3usize {
+        k := (j + 1usize) % 3usize
+        if heights[j] >= 0.0f64 && heights[k] < 0.0f64 {
+            segment.start = crossing(corners[k], heights[k], corners[j], heights[j])
+        } else if heights[j] < 0.0f64 && heights[k] >= 0.0f64 {
+            segment.end = crossing(corners[j], heights[j], corners[k], heights[k])
+        }
+    }
+    if segment.start == segment.end { return Cut.Point }
+    return Cut.Line(segment)
+}
+
+func in_range(x: f64) -> bool { return math.abs(x) <= max_f32 }
+
+func check(vertices: view[]scene.Vertex, indices: view[]u32, plane: Plane, tolerance: f64) -> Result[Level, Error] {
+    // A NaN fails every comparison, so these reject it too.
+    if !(tolerance >= 0.0f64) || !math.is_finite(tolerance) { return Err(Error.Tolerance) }
+    if !in_range(plane.point.x) || !in_range(plane.point.y) || !in_range(plane.point.z) { return Err(Error.Plane) }
+    if len(indices) % 3usize != 0usize { return Err(Error.Length) }
+    if len(indices) / 3usize > 4294967295usize { return Err(Error.Capacity) }
+    for i in indices { if usize(i) >= len(vertices) { return Err(Error.Index) } }
+    for v in vertices { if !scene.finite3(v.position) { return Err(Error.NonFinite) } }
+    match plane.normal.normalized() {
+        Some(n) => return Ok(Level { point: plane.point, normal: n, tolerance: tolerance })
+        None => return Err(Error.Plane)
+    }
+}
+
+func tally(report: edit[Report], found: Cut) {
+    match found {
+        Miss => { }
+        Coplanar => report.coplanar = report.coplanar + 1usize
+        Point => report.points = report.points + 1usize
+        Line(segment) => report.count = report.count + 1usize
+    }
+}
+
+func count_all(vertices: view[]scene.Vertex, indices: view[]u32, level: Level) -> Report {
+    report := Report { count: 0usize, points: 0usize, coplanar: 0usize }
+    for t in 0usize..len(indices) / 3usize { tally(report, cut_triangle(vertices, indices, t, level)) }
+    return report
+}
+
+// measure returns the Report that cut will, for sizing results exactly. To
+// skip it, allow one segment per triangle, which is always enough.
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, plane: Plane, tolerance: f64) -> Result[Report, Error] {
+    level := check(vertices, indices, plane, tolerance)?
+    return Ok(count_all(vertices, indices, level))
+}
+
+// cut writes the segments where plane cuts the triangles, in the order of
+// the triangles, and at most one for each. Report.count is their number.
+//
+// Vertices within tolerance of the plane, in the units of the mesh, count as
+// on it. 0 is enough for closed loops. Use a little more where faces should
+// lie in a slanted plane, whose corners rounding puts on either side.
+//
+// Everything is checked before anything is written. After an Err, results is
+// as it was. If it is shorter than one segment per triangle, the segments
+// are first counted, which doubles the work.
+func cut(vertices: view[]scene.Vertex, indices: view[]u32, plane: Plane, tolerance: f64, results: edit[]Segment) -> Result[Report, Error] {
+    level := check(vertices, indices, plane, tolerance)?
+    triangles := len(indices) / 3usize
+    if len(results) < triangles {
+        needed := count_all(vertices, indices, level)
+        if len(results) < needed.count { return Err(Error.Capacity) }
+    }
+    report := Report { count: 0usize, points: 0usize, coplanar: 0usize }
+    for t in 0usize..triangles {
+        found := cut_triangle(vertices, indices, t, level)
+        match found {
+            Line(segment) => results[report.count] = segment
+            _ => { }
+        }
+        tally(report, found)
+    }
+    return Ok(report)
+}
