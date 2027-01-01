@@ -99,8 +99,9 @@ through every heading, so a fainter pair stands between them.
 Each palette has its own studio, which takes over the fill that its ambient
 light gave. The directional lights are less than half as strong as before, and
 the ribs and deck are more metallic. The host does no tone mapping, so light
-above white is cut off. In twelve views, one or more color channels were cut
-off in at most 2.8% of the pixels, down from 9.2%.
+above white is cut off. Use the [highlight diagnostic](../../../tests/web-graphics/spline-exposure/README.md)
+to compare the same view across lighting changes. It measures saturated color
+channels and pure white separately, excluding the page controls and backdrop.
 
 The host needs [scene op 17](../../../specs/web-graphics/PROTOCOL.md#environment-lighting).
 The 24,604-byte map replaces a 32-byte ambient light record. Setup now takes
