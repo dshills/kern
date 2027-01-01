@@ -3,6 +3,7 @@
 // tells us what to upload. An empty cache rebuilds everything, which is
 // also how a restored context recovers.
 import {NDC_WEBGL} from '../projection.mjs';
+import {glslShading, viewRays} from './pbr.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const vertexSource = `#version 300 es
@@ -37,15 +38,49 @@ void main() {
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
 }`;
 
-export function createRenderer(canvas, {projector} = {}) {
+// The opt-in physically based shading. webgpu.mjs has the same entry points.
+const pbrSource = `#version 300 es
+precision highp float;
+precision highp int;
+in vec3 worldPosition, shadingNormal;
+uniform vec3 albedo, ambient, eye;
+uniform float metalness, roughness;
+uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
+out vec4 color;
+${glslShading}
+void main() {
+  vec3 n = normalize(shadingNormal), v = normalize(eye-worldPosition);
+  float r = max(roughness,.05);
+  vec3 light = indirect(n,v,ambient,albedo,metalness,r);
+  for (int i=0; i<${MAX_SUNS}; i++) light += direct(n,v,toSun[i],sun[i],albedo,metalness,r);
+  color = vec4(display(light),1.);
+}`;
+const skyVertexSource = `#version 300 es
+uniform vec4 rays[3];
+out vec3 ray;
+void main() {
+  // One triangle covers the screen.
+  vec2 p = vec2(gl_VertexID == 1 ? 3. : -1.,gl_VertexID == 2 ? 3. : -1.);
+  ray = rays[0].xyz+p.x*rays[1].xyz+p.y*rays[2].xyz;
+  gl_Position = vec4(p,0.,1.);
+}`;
+const skySource = `#version 300 es
+precision highp float;
+precision highp int;
+in vec3 ray;
+out vec4 color;
+${glslShading}
+void main() { color = vec4(display(backdrop(ray)),1.); }`;
+
+export function createRenderer(canvas, {projector, pbr = false} = {}) {
   if (!projector?.viewProjection) throw Error('WebGL 2 diagnostic requires a Kern projector');
   const gl = canvas.getContext('webgl2',{alpha:false,antialias:true});
   if (!gl) throw Error('WebGL 2 is unavailable');
-  let program, uniforms, geometry, nodes, single;
+  let program, uniforms, sky, rays, geometry, nodes, single;
   const uploads = {count:0,bytes:0};
   const vp = new Float32Array(16);
 
-  function compile(type, source) {
+  function compile(program, type, source) {
     const shader = gl.createShader(type);
     gl.shaderSource(shader,source);
     gl.compileShader(shader);
@@ -61,15 +96,24 @@ export function createRenderer(canvas, {projector} = {}) {
     uploads.count++;
     uploads.bytes += data.byteLength;
   }
-  function build() {
-    program = gl.createProgram();
-    const shaders = [compile(gl.VERTEX_SHADER,vertexSource),compile(gl.FRAGMENT_SHADER,fragmentSource)];
+  function link(vertex, fragment) {
+    const program = gl.createProgram();
+    const shaders = [compile(program,gl.VERTEX_SHADER,vertex),compile(program,gl.FRAGMENT_SHADER,fragment)];
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program,gl.LINK_STATUS) && !gl.isContextLost()) {
       throw Error([gl.getProgramInfoLog(program),...shaders.map(s => gl.getShaderInfoLog(s))].filter(Boolean).join('\n'));
     }
     for (const shader of shaders) gl.deleteShader(shader);
-    uniforms = Object.fromEntries(['viewProjection','world','worldNormal','albedo','ambient','eye','toSun','sun']
+    return program;
+  }
+  function build() {
+    program = link(vertexSource,pbr ? pbrSource : fragmentSource);
+    if (pbr) {
+      sky = link(skyVertexSource,skySource);
+      rays = gl.getUniformLocation(sky,'rays');
+    }
+    const material = pbr ? ['metalness','roughness'] : [];
+    uniforms = Object.fromEntries(['viewProjection','world','worldNormal','albedo','ambient','eye','toSun','sun',...material]
       .map(name => [name,gl.getUniformLocation(program,name)]));
     geometry = new Map();
     nodes = new Map();
@@ -121,6 +165,19 @@ export function createRenderer(canvas, {projector} = {}) {
     }
     return item;
   }
+  // Drawn first and without depth, so the hardware covers it.
+  function drawSky(stats) {
+    gl.bindVertexArray(null);
+    gl.useProgram(sky);
+    gl.uniform4fv(rays,viewRays(vp));
+    gl.disable(gl.DEPTH_TEST);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(program);
+    stats.draws++;
+    stats.instances++;
+    stats.triangles++;
+  }
   function sweep(objects) {
     for (const [id,item] of nodes) if (!objects.has(id)) {
       gl.deleteVertexArray(item.array);
@@ -152,11 +209,16 @@ export function createRenderer(canvas, {projector} = {}) {
       gl.uniformMatrix4fv(uniforms.viewProjection,false,
         projector.viewProjection(camera,{width,height},{ndcMode:NDC_WEBGL,out:vp}));
       sweep(objects);
-      for (const {node,geometry,instances,world,worldNormal,albedo} of draws) {
+      if (pbr) drawSky(stats);
+      for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
         gl.bindVertexArray(syncNode(node,syncGeometry(geometry)).array);
         gl.uniformMatrix4fv(uniforms.world,false,world);
         gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
         gl.uniform3fv(uniforms.albedo,albedo);
+        if (pbr) {
+          gl.uniform1f(uniforms.metalness,metalness);
+          gl.uniform1f(uniforms.roughness,roughness);
+        }
         gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
       }
       return stats;

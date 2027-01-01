@@ -5,7 +5,7 @@ export const MAX_SUNS = 4;
 export const background = [.13,.17,.23]; // sRGB. Dark hardware must still have an outline.
 
 export const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
-const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+export const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
 const unit = v => v.map(x => x/Math.hypot(...v));
 
 function multiply(a, b) {
@@ -62,7 +62,8 @@ export function collectDraws(objects) {
     if (r.op === 1) { worlds.set(r.id,world); continue; }
     if (r.op === 10) throw Error('The diagnostic does not draw model assets');
     const geometry = objects.get(r.geometry), instances = r.matrices ? r.matrices.length/16 : 1;
-    draws.push({node:r,geometry,instances,world,worldNormal:normals(world),albedo:objects.get(r.material).color});
+    const {color:albedo,metalness,roughness} = objects.get(r.material);
+    draws.push({node:r,geometry,instances,world,worldNormal:normals(world),albedo,metalness,roughness});
     stats.draws++;
     stats.instances += instances;
     stats.triangles += instances*geometry.indices.length/3;

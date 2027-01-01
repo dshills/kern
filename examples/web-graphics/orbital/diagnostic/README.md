@@ -23,6 +23,30 @@ Changing backends reloads the page and restarts the flight. WebGL 2 is the
 default. The header names the API in use. A request for WebGPU reports an
 error if the browser cannot provide it and never falls back to WebGL 2.
 
+## Physically based shading
+
+Choose **PBR shading** in the header or add `?shading=pbr` to the address,
+alone or with `renderer`. Flat shading stays the default, and its shaders
+are unchanged. An unknown shading mode is an error.
+
+The mode uses the color, metalness and roughness already in the registry:
+
+- Each directional light has GGX highlights with Smith masking, Schlick
+  Fresnel and Lambert diffuse. The weak light at the eye is gone.
+- Surfaces reflect black space above and a sunlit planet below, blurred to
+  suit their roughness. The same environment adds diffuse light.
+- One more draw call fills the background with a procedural planet, clouds
+  and stars. It uses rays derived from Kern's `viewProjection` matrix.
+- Lighting stays linear until the end of each fragment, which applies
+  exposure, an ACES curve and the sRGB transfer function. Antialiasing then
+  averages the encoded samples, as in flat shading.
+
+[pbr.mjs](pbr.mjs) holds the lighting once, in a small part of GLSL, and
+translates it to WGSL so the two APIs cannot drift apart. There are no
+textures and no extra buffers or uploads.
+
+## How it works
+
 [scene.mjs](scene.mjs) walks the registry and computes node transforms and
 lights for both backends, [renderer.mjs](renderer.mjs) for WebGL 2 and
 [webgpu.mjs](webgpu.mjs) for WebGPU. Camera `viewProjection` matrices come
@@ -42,7 +66,9 @@ and WebAssembly prototypes. They verify that each frame obtains its
 `viewProjection` matrix from the shared Kern session extension without
 growing Wasm memory, and compare every pixel in six views at two sizes
 with an independent software rasterizer that takes its transforms and
-camera from the host's Three.js view. They need Chrome with a WebGPU
+camera from the host's Three.js view. For PBR shading they compare the
+hardware with a separate double precision reference, and every pixel,
+including the sky, between the two APIs. They need Chrome with a WebGPU
 adapter, as described in the [host README](../../README.md).
 
 ## Camera math
@@ -61,9 +87,11 @@ and normal matrices.
 
 ## Differences from Orbital
 
-- Surfaces use the flat Kern material color with diffuse light from the
-  scene's lights and a weak light at the eye. There are no textures,
-  roughness, metalness, reflections, shadows, glows or sky.
+- By default, surfaces use the flat Kern material color with diffuse light
+  from the scene's lights and a weak light at the eye. There is no
+  roughness, metalness, reflection or sky without `?shading=pbr`.
+- Neither shading mode has textures, shadows or glows. With PBR shading,
+  sunlight still passes through hardware, and lamps do not emit light.
 - Exhaust cones are opaque and can hide the nozzle behind them.
 - There is no docking overlay, coast forecast, touch thruster or picking.
 - Model assets are unsupported. ORB1 does not use any.

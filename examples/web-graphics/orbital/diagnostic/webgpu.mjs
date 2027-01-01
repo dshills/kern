@@ -1,21 +1,23 @@
 // The same geometry view in plain WebGPU. Record identity decides what to
 // upload, as in renderer.mjs. All uniforms go up in one write per frame.
 import {NDC_WEBGPU} from '../projection.mjs';
+import {wgslShading, viewRays} from './pbr.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const SAMPLES = 4;
-const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 32;
+// The flat shader ignores the sky rays and the last two node values.
+const RAYS = 24+8*MAX_SUNS, NODE_FLOATS = 36;
 
 // Keep the lighting in step with the GLSL in renderer.mjs.
-const code = `
+const code = pbr => `
 struct Frame {
   viewProjection: mat4x4f,
   eye: vec3f,
   ambient: vec3f,
   toSun: array<vec4f,${MAX_SUNS}>,
-  sun: array<vec4f,${MAX_SUNS}>,
+  sun: array<vec4f,${MAX_SUNS}>,${pbr ? '\n  rays: array<vec4f,3>,' : ''}
 }
-struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f }
+struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f, metalness: f32, roughness: f32 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> node: Node;
 
@@ -32,6 +34,9 @@ struct Varyings {
   let n = a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c));
   return Varyings(frame.viewProjection*p,p.xyz,node.worldNormal*n);
 }
+${pbr ? pbrCode : flatCode}`;
+
+const flatCode = `
 @fragment fn fragment(in: Varyings) -> @location(0) vec4f {
   let n = normalize(in.shadingNormal);
   var light = frame.ambient+.25*max(dot(n,normalize(frame.eye-in.worldPosition)),0);
@@ -40,12 +45,33 @@ struct Varyings {
   return vec4f(mix(12.92*c,1.055*pow(c,vec3f(1/2.4))-.055,step(vec3f(.0031308),c)),1);
 }`;
 
+// The same entry points as the GLSL in renderer.mjs.
+const pbrCode = `
+${wgslShading}
+@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+  let n = normalize(in.shadingNormal);
+  let v = normalize(frame.eye-in.worldPosition);
+  let r = max(node.roughness,.05);
+  var light = indirect(n,v,frame.ambient,node.albedo,node.metalness,r);
+  for (var i = 0; i < ${MAX_SUNS}; i++) {
+    light += direct(n,v,frame.toSun[i].xyz,frame.sun[i].xyz,node.albedo,node.metalness,r);
+  }
+  return vec4f(display(light),1);
+}
+struct Sky { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
+@vertex fn skyVertex(@builtin(vertex_index) i: u32) -> Sky {
+  // One triangle covers the screen.
+  let p = vec2f(select(-1.,3.,i == 1),select(-1.,3.,i == 2));
+  return Sky(vec4f(p,0,1),frame.rays[0].xyz+p.x*frame.rays[1].xyz+p.y*frame.rays[2].xyz);
+}
+@fragment fn skyFragment(in: Sky) -> @location(0) vec4f { return vec4f(display(backdrop(in.ray)),1); }`;
+
 // A lost device takes every resource with it. Start again on a new one, then
 // call restored. Errors that arrive between frames go to fail.
-export async function createRenderer(canvas, {restored, fail, projector} = {}) {
+export async function createRenderer(canvas, {restored, fail, projector, pbr = false} = {}) {
   if (!projector?.viewProjection) throw Error('WebGPU diagnostic requires a Kern projector');
-  const uploads = {count:0,bytes:0};
-  let context, device, format, module, layout, pipelineLayout, pipelines, geometry, nodes, single;
+  const uploads = {count:0,bytes:0}, FRAME_FLOATS = RAYS+(pbr ? 12 : 0);
+  let context, device, format, module, layout, pipelineLayout, pipelines, sky, geometry, nodes, single;
   let uniforms, bindings, values, targets;
 
   async function build() {
@@ -67,7 +93,7 @@ export async function createRenderer(canvas, {restored, fail, projector} = {}) {
     }).catch(fail);
     format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device,format,alphaMode:'opaque'});
-    module = device.createShaderModule({code});
+    module = device.createShaderModule({code:code(pbr)});
     const {VERTEX,FRAGMENT} = GPUShaderStage;
     layout = device.createBindGroupLayout({entries:[
       {binding:0,visibility:VERTEX|FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
@@ -75,6 +101,14 @@ export async function createRenderer(canvas, {restored, fail, projector} = {}) {
     ]});
     pipelineLayout = device.createPipelineLayout({bindGroupLayouts:[layout]});
     pipelines = new Map();
+    // Drawn first and without depth, so the hardware covers it.
+    if (pbr) sky = device.createRenderPipeline({
+      layout:pipelineLayout,
+      vertex:{module,entryPoint:'skyVertex'},
+      fragment:{module,entryPoint:'skyFragment',targets:[{format}]},
+      depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'always'},
+      multisample:{count:SAMPLES},
+    });
     geometry = new Map();
     nodes = new Map();
     uniforms = values = targets = undefined;
@@ -96,12 +130,12 @@ export async function createRenderer(canvas, {restored, fail, projector} = {}) {
   function pipeline(stride) {
     if (!pipelines.has(stride)) pipelines.set(stride,device.createRenderPipeline({
       layout:pipelineLayout,
-      vertex:{module,buffers:[
+      vertex:{module,entryPoint:'vertex',buffers:[
         {arrayStride:4*stride,attributes:[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'}))},
         {arrayStride:64,stepMode:'instance',
           attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))},
       ]},
-      fragment:{module,targets:[{format}]},
+      fragment:{module,entryPoint:'fragment',targets:[{format}]},
       primitive:{topology:'triangle-list',cullMode:'back'},
       depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'},
       multisample:{count:SAMPLES},
@@ -162,11 +196,14 @@ export async function createRenderer(canvas, {restored, fail, projector} = {}) {
       values.set(toSun.subarray(3*i,3*i+3),24+4*i);
       values.set(sun.subarray(3*i,3*i+3),24+4*(MAX_SUNS+i));
     }
-    draws.forEach(({world,worldNormal,albedo},i) => {
+    if (pbr) values.set(viewRays(values),RAYS);
+    draws.forEach(({world,worldNormal,albedo,metalness,roughness},i) => {
       const at = start+stride*i;
       values.set(world,at);
       for (let c = 0; c < 3; c++) values.set(worldNormal.slice(3*c,3*c+3),at+16+4*c);
       values.set(albedo,at+28);
+      values[at+31] = metalness;
+      values[at+32] = roughness;
     });
     device.queue.writeBuffer(uniforms,0,values,0,length);
     return i => 4*(start+stride*i);
@@ -200,6 +237,14 @@ export async function createRenderer(canvas, {restored, fail, projector} = {}) {
       sweep(objects);
       const offset = writeUniforms(draws,lights,camera,width,height);
       const encoder = device.createCommandEncoder(), pass = encoder.beginRenderPass(attachments(width,height));
+      if (pbr) {
+        pass.setPipeline(sky);
+        pass.setBindGroup(0,bindings,[offset(0)]); // The sky reads only the frame.
+        pass.draw(3);
+        stats.draws++;
+        stats.instances++;
+        stats.triangles++;
+      }
       draws.forEach(({node,geometry,instances},i) => {
         const shape = syncGeometry(geometry);
         pass.setPipeline(pipeline(geometry.stride));

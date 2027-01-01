@@ -6,6 +6,7 @@ import {readFileSync, writeFileSync, mkdirSync} from 'node:fs';
 import {openScene} from '../../../examples/web-graphics/scene-session.mjs';
 import {openChrome} from '../../../examples/web-graphics/test/launch.mjs';
 import {createOracle, compare} from './diagnostic-oracle.mjs';
+import {shade} from './diagnostic-pbr-oracle.mjs';
 
 const dist = new URL('../../../dist/web-graphics/orbital/diagnostic/',import.meta.url);
 const captures = new URL('captures/',dist);
@@ -77,7 +78,11 @@ function pointSample() {
   };
 }
 
-async function open(t, backend, width, height, ...scripts) {
+function open(t, backend, width, height, ...scripts) {
+  // WebGL 2 is the default, so open it as a visitor would.
+  return openQuery(t,backend === 'webgpu' ? '?renderer=webgpu' : '',backend,width,height,...scripts);
+}
+async function openQuery(t, query, backend, width, height, ...scripts) {
   const page = await browser.newPage({viewport:{width,height}});
   const problems = [];
   page.on('pageerror',e => problems.push(e.message));
@@ -85,8 +90,7 @@ async function open(t, backend, width, height, ...scripts) {
   page.on('request',r => { if (!/^(file|data|blob):/.test(r.url())) problems.push(r.url()); });
   t.after(async () => { await page.close(); });
   for (const script of [instrument,...scripts]) await page.addInitScript(script);
-  // WebGL 2 is the default, so open it as a visitor would.
-  await page.goto(new URL('index.html'+(backend === 'webgpu' ? '?renderer=webgpu' : ''),dist).href);
+  await page.goto(new URL('index.html'+query,dist).href);
   await page.waitForFunction(() => window.diagnostic?.asleep || !document.querySelector('#failure').hidden,null,{timeout:15000});
   assert.equal(await page.textContent('#failure'),'');
   assert.equal(await page.textContent('#backend'),{webgl2:'WebGL 2',webgpu:'WebGPU'}[backend]);
@@ -128,8 +132,8 @@ const views = {
 };
 
 // Mirror the page in Node with the same module, then render with the oracle.
-function mirror(width, height) {
-  const session = openScene(wasm,{profile:'ORB1'}), oracle = createOracle(width,height);
+function mirror(width, height, shade) {
+  const session = openScene(wasm,{profile:'ORB1'}), oracle = createOracle(width,height,shade);
   const step = (delta,controls) => {
     const staged = session.step({width,height,delta,controls});
     oracle.apply(staged.records);
@@ -334,4 +338,92 @@ test('a WebGPU validation error reaches the page',async t => {
 test('the page holds no Three.js and refers to nothing external',() => {
   const html = readFileSync(new URL('index.html',dist),'utf8');
   assert.doesNotMatch(html,/three|https?:|<link|<script src/i);
+});
+
+// The opt-in physically based shading.
+const openPBR = (t,backend,...rest) => openQuery(t,'?renderer='+backend+'&shading=pbr',backend,...rest);
+
+// Largest channel difference at a pixel of two images.
+function apart(a, b, i) {
+  return Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]));
+}
+
+for (const [width,height] of [[640,400],[300,480]]) test('pbr matches the reference lighting and the other API at '+width+'x'+height,async t => {
+  const pages = await Promise.all(['webgl2','webgpu'].map(backend => openPBR(t,backend,width,height,pointSample)));
+  const {session,oracle,step} = mirror(width,height,shade);
+  for (const [name,steps] of Object.entries(views)) {
+    const images = await Promise.all(pages.map(({page}) => advance(page,steps)));
+    for (const [delta,controls] of steps) step(delta,controls);
+    const {owner,color} = oracle.render(), [gl,gpu] = images.map(image => image.pixels);
+    const r = {covered:0,webgl2:0,webgpu:0,apis:0};
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const i = y*width+x, j = 4*((height-1-y)*width+x);
+      if (apart(gl,gpu,j) > 3) r.apis++; // Includes the sky.
+      if (!owner[i]) continue;
+      r.covered++;
+      const expected = color.subarray(3*i,3*i+3);
+      for (const [key,pixels] of [['webgl2',gl],['webgpu',gpu]]) {
+        if (apart(pixels.subarray(j,j+3),expected,0) > 3) r[key]++;
+      }
+    }
+    t.diagnostic(name+' '+JSON.stringify(r));
+    assert.ok(r.covered > 250,name+' shows hardware');
+    for (const key of ['webgl2','webgpu']) assert.ok(r[key] <= Math.max(8,.005*r.covered),name+' '+key+' lighting');
+    assert.ok(r.apis <= .002*width*height,name+' APIs agree');
+  }
+  for (const {problems} of pages) assert.deepEqual(problems,[]);
+  oracle.dispose();
+  session.dispose();
+});
+
+for (const backend of ['webgl2','webgpu']) {
+  test(backend+' pbr adds one sky draw and no uploads, and survives a loss',async t => {
+    const {page,problems} = await openPBR(t,backend,640,400);
+    const before = await page.evaluate(() => ({...calls}));
+    const steps = burn(32|4,20), first = await advance(page,steps);
+    const now = await page.evaluate(() => ({...calls,reported:diagnostic.stats}));
+    assert.equal(now.draws-before.draws,20*now.reported.draws);
+    assert.equal(now.reported.draws,51);
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','pipelines','wasmGrows']) {
+      assert.equal(now[key],before[key],key);
+    }
+    assert.ok(first.summary.ticks);
+    const image = (await advance(page,views.chase)).pixels;
+    if (backend === 'webgpu') {
+      await page.evaluate(() => { window.old = diagnostic.renderer.device; old.destroy(); });
+      await page.waitForFunction(() => diagnostic.renderer.device && diagnostic.renderer.device !== old && diagnostic.stats.draws);
+    } else await page.evaluate(() => new Promise(done => {
+      const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
+      gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
+      gl.canvas.addEventListener('webglcontextrestored',() => done());
+      extension.loseContext();
+    }));
+    const again = (await advance(page,views.chase)).pixels;
+    let changed = 0;
+    for (let i = 0; i < image.length; i += 4) if (apart(image,again,i) > 4) changed++;
+    assert.ok(changed <= 100,changed+' pixels changed');
+    assert.deepEqual(problems,[]);
+  });
+}
+
+test('pbr is opt-in, survives an API switch and refuses unknown shading',async t => {
+  const {page,problems} = await open(t,'webgl2',1440,900);
+  const press = async (name, query) => {
+    await page.getByRole('button',{name}).click();
+    await page.waitForURL('**/index.html'+query);
+    await page.waitForFunction(() => window.diagnostic?.asleep,null,{timeout:15000});
+  };
+  const flat = await page.screenshot();
+  await press('PBR shading','?renderer=webgl2&shading=pbr');
+  for (const [backend,name,other] of [['webgl2','chase','WebGPU'],['webgpu','chase','WebGL 2']]) {
+    const image = await page.screenshot();
+    assert.ok(!image.equals(flat));
+    writeFileSync(new URL('pbr-'+name+'-'+backend+'.png',captures),image);
+    await advance(page,views.contact);
+    writeFileSync(new URL('pbr-contact-'+backend+'.png',captures),await page.screenshot());
+    await press('Use '+other,'?renderer='+(backend === 'webgl2' ? 'webgpu' : 'webgl2')+'&shading=pbr');
+  }
+  await press('Flat shading','?renderer=webgl2');
+  assert.deepEqual(problems,[]);
+  assert.deepEqual(await refused(t,'?shading=toon'),{message:'Unknown shading mode',contexts:[]});
 });

@@ -8,7 +8,8 @@ import {createSceneView} from '../../../examples/web-graphics/scene-view.mjs';
 const require = createRequire(new URL('../../../examples/web-graphics/package.json',import.meta.url));
 const T = await import(pathToFileURL(require.resolve('three/webgpu')));
 
-export function createOracle(width, height) {
+// 'shade' replaces the flat lighting. See diagnostic-pbr-oracle.mjs.
+export function createOracle(width, height, shade) {
   const view = createSceneView();
   const {scene, camera} = view;
   const srgb = x => 255*(x <= .0031308 ? 12.92*x : 1.055*x**(1/2.4)-.055);
@@ -33,7 +34,8 @@ export function createOracle(width, height) {
     let surface = 0;
     const matrix = new T.Matrix4(), v = new T.Vector4(), n = new T.Vector3();
 
-    function triangle(a, b, c, albedo) {
+    function triangle(a, b, c, material) {
+      const albedo = material.color.toArray();
       const inv = [a,b,c].map(p => 1/p.clip[3]);
       const [[ax,ay],[bx,by],[cx,cy]] = [a,b,c].map((p,i) =>
         [(p.clip[0]*inv[i]+1)*width/2,(1-p.clip[1]*inv[i])*height/2]);
@@ -52,6 +54,13 @@ export function createOracle(width, height) {
         const at = (key,k) => w*(a[key][k]*weights[0]+b[key][k]*weights[1]+c[key][k]*weights[2]);
         const normal = [0,1,2].map(k => at('normal',k)), eye = camera.position.toArray().map((e,k) => e-at('world',k));
         const size = Math.hypot(...normal), dot = d => Math.max(0,normal[0]*d[0]+normal[1]*d[1]+normal[2]*d[2])/size;
+        if (shade) {
+          const scale = (v, size) => v.map(x => x/size);
+          color.set(shade({normal:scale(normal,size),view:scale(eye,Math.hypot(...eye)),albedo,
+            metalness:material.metalness,roughness:material.roughness,ambient:ambient.toArray(),
+            suns:suns.map(sun => ({to:sun.to.toArray(),color:sun.color}))}).map(x => 255*x),3*i);
+          continue;
+        }
         const fill = .25*dot(eye)/Math.hypot(...eye), lit = suns.map(sun => dot(sun.to.toArray()));
         for (let k = 0; k < 3; k++) {
           const light = ambient.toArray()[k]+fill+suns.reduce((sum,sun,j) => sum+sun.color[k]*lit[j],0);
@@ -60,7 +69,7 @@ export function createOracle(width, height) {
       }
     }
     // Clip against the near plane only. Pixel bounds handle the others.
-    function clipped(points, albedo) {
+    function clipped(points, material) {
       const near = p => p.clip[2]+p.clip[3], out = [];
       for (let i = 0; i < 3; i++) {
         const a = points[i], b = points[(i+1)%3], da = near(a), db = near(b);
@@ -70,7 +79,7 @@ export function createOracle(width, height) {
           out.push({clip:mix(a.clip,b.clip),world:mix(a.world,b.world),normal:mix(a.normal,b.normal)});
         }
       }
-      for (let i = 2; i < out.length; i++) triangle(out[0],out[i-1],out[i],albedo);
+      for (let i = 2; i < out.length; i++) triangle(out[0],out[i-1],out[i],material);
     }
 
     scene.traverse(node => {
@@ -92,7 +101,7 @@ export function createOracle(width, height) {
           points.push({world,normal:n.toArray(),clip:v.applyMatrix4(viewProjection).toArray()});
         }
         for (let i = 0; i < index.length; i += 3) {
-          clipped([points[index[i]],points[index[i+1]],points[index[i+2]]],node.material.color.toArray());
+          clipped([points[index[i]],points[index[i+1]],points[index[i+2]]],node.material);
         }
       }
     });

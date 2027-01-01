@@ -18,21 +18,29 @@ function fail(error) {
 }
 
 async function start() {
-  const mode = new URLSearchParams(location.search).get('renderer') || 'webgl2';
+  const query = new URLSearchParams(location.search);
+  const mode = query.get('renderer') || 'webgl2', shading = query.get('shading') || 'flat';
   const names = {webgl2:'WebGL 2',webgpu:'WebGPU'};
   if (!Object.hasOwn(names,mode)) throw Error('Unknown rendering mode');
+  if (!['flat','pbr'].includes(shading)) throw Error('Unknown shading mode');
+  const pbr = shading === 'pbr';
+  const address = (mode, pbr) => '?renderer='+mode+(pbr ? '&shading=pbr' : '');
   const name = names[mode], other = mode === 'webgpu' ? 'webgl2' : 'webgpu';
   // Keep the way back available even when device creation fails.
   const toggle = document.querySelector('#switch');
   toggle.textContent = 'Use '+names[other];
-  toggle.onclick = () => { location.search = '?renderer='+other; };
+  toggle.onclick = () => { location.search = address(other,pbr); };
   toggle.hidden = false;
+  const shade = document.querySelector('#shading');
+  shade.textContent = pbr ? 'Flat shading' : 'PBR shading';
+  shade.onclick = () => { location.search = address(mode,!pbr); };
+  shade.hidden = false;
   const bytes = Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0));
   const session = openScene(bytes,{profile:'ORB1',createExtension:openProjector});
   // An explicit request never falls back to the other API.
   const renderer = mode === 'webgpu'
-    ? await createWebGPU(canvas,{restored,fail,projector:session.extension})
-    : createRenderer(canvas,{projector:session.extension});
+    ? await createWebGPU(canvas,{restored,fail,projector:session.extension,pbr})
+    : createRenderer(canvas,{projector:session.extension,pbr});
   document.querySelector('#backend').textContent = name;
 
   function draw() {
