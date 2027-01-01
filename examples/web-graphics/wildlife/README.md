@@ -32,6 +32,11 @@ updates including replays and builds direct draw lists for both backends.
    Each range has its own local indices. Only the actor group moves
    in world space. The host receives the five replacement meshes via v1.
 
-This is the CPU deformation baseline. The terrain and close-up attachment
-checks are still in progress. The render uses overlapping surfaces at
-the neck and leg joints.
+The [clearing](clearing/clearing.kern) uses the same 8% grade as the
+hoof targets. The trail, leaf litter, grasses, ferns, stones and firs are
+sent once at setup. Run `uv run tests/skeletal-animation/clearing/run.py`
+to check slope, stack and payload limits independently.
+
+This is the CPU deformation baseline. The neck and legs use overlapping
+surfaces. The toe targets stay fixed during stance, but the actual heel
+can lift too early. Full-mesh contact qualification is still open.

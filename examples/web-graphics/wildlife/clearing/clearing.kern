@@ -1,0 +1,308 @@
+// Metres, +Y up. The tracking camera looks from +X across the path.
+module clearing
+import "std/scene"
+import "std/linalg"
+
+struct Seed { value: u64 }
+func sample(r: edit[Seed]) -> f32 {
+    r.value = (48271u64 * r.value) % 2147483647u64
+    return f32(r.value) / 2147483648.0f32
+}
+
+func plus(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
+    return scene.xyz(a.x+b.x, a.y+b.y, a.z+b.z)
+}
+func delta(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
+    return scene.xyz(a.x-b.x, a.y-b.y, a.z-b.z)
+}
+func polar(angle: f32, radius: f32, y: f32) -> scene.Vec3 {
+    q := linalg.sin_cos(f64(angle))
+    return scene.xyz(radius*f32(q.cos), y, radius*f32(q.sin))
+}
+
+// Separate vertices preserve the facets. Largest prototype is the fern
+// (7 fronds × 9 double-sided triangles).
+struct Shape { v: [384]scene.Vertex; ix: [384]u32; n: usize }
+func face(m: edit[Shape], a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) {
+    normal := scene.normalized(scene.cross(delta(b, a), delta(c, a)))
+    i := m.n
+    m.v[i] = scene.vertex(a, normal)
+    m.v[i+1usize] = scene.vertex(b, normal)
+    m.v[i+2usize] = scene.vertex(c, normal)
+    m.n = i+3usize
+}
+func leaf(m: edit[Shape], a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) {
+    face(m, a, b, c)
+    face(m, c, b, a)
+}
+func emit(s: edit[scene.Writer], m: edit[Shape], id: u32) -> Result[(), scene.Error] {
+    for i in 0usize..m.n { m.ix[i] = u32(i) }
+    return s.indexed(scene.geometry(id), m.v[0usize:m.n], m.ix[0usize:m.n])
+}
+
+func ground(x: f32, z: f32, slope: f64) -> scene.Vec3 {
+    return scene.xyz(x, f32(-f64(z)*slope), z)
+}
+
+// Compute shared edges from the same samples so the strips meet exactly.
+func edge(k: usize, j: usize, slope: f64) -> scene.Vec3 {
+    z := 6.0f32 - 0.5f32*f32(j)
+    if k == 0usize { return ground(-26.0f32, z, slope) }
+    if k == 3usize { return ground(6.0f32, z, slope) }
+    sign := 1.0f32
+    if k == 1usize { sign = -1.0f32 }
+    wave := linalg.sin_cos(f64(z)*1.7f64 + f64(k))
+    r := Seed { value: 17239u64 + 134671u64*u64(j) + 7291u64*u64(k) }
+    return ground(sign*(0.70f32 + 0.07f32*f32(wave.sin) + 0.11f32*sample(r)), z, slope)
+}
+func floor_strip(s: edit[scene.Writer], slope: f64, k: usize) -> Result[(), scene.Error] {
+    var m: Shape = zero()
+    for j in 0usize..48usize {
+        a := edge(k, j, slope)
+        b := edge(k+1usize, j, slope)
+        c := edge(k+1usize, j+1usize, slope)
+        d := edge(k, j+1usize, slope)
+        face(m, a, b, c)
+        face(m, c, d, a)
+    }
+    // Continue the forest floor under the outer trees beyond the walk.
+    if k == 0usize {
+        for end in 0usize..2usize {
+            z := 14.0f32
+            if end == 1usize { z = -18.0f32 }
+            a := ground(-26.0f32, z, slope)
+            b := ground(-3.0f32, z, slope)
+            c := ground(-3.0f32, z-18.0f32, slope)
+            if end == 0usize { c = ground(-3.0f32, 6.0f32, slope) }
+            d := ground(-26.0f32, c.z, slope)
+            face(m, a, b, c)
+            face(m, c, d, a)
+        }
+    }
+    id := 1010u32 + u32(k)
+    emit(s, m, id)?
+    return s.mesh(scene.node(id+10u32), scene.root(), scene.geometry(id), scene.material(1000u32+u32(k)))
+}
+
+func plants(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var m: Shape = zero()
+    r := Seed { value: 37181u64 }
+    for i in 0usize..11usize {
+        a := 2.40f32*f32(i)
+        root := polar(a, 0.30f32*sample(r), -0.11f32)
+        w := polar(a+1.57f32, 0.066f32, 0.0f32)
+        reach := 0.18f32+0.75f32*sample(r)
+        tip := polar(a, reach, 1.27f32-reach*0.68f32)
+        leaf(m, delta(root, w), plus(root, w), tip)
+    }
+    emit(s, m, 1030u32)?
+    m.n = 0usize
+    for i in 0usize..7usize {
+        a := f32(i)*2.40f32
+        h := 0.48f32+0.47f32*sample(r)
+        w := polar(a+1.57f32, 0.025f32, 0.0f32)
+        leaf(m, w, polar(a, 1.0f32, h), scene.xyz(-w.x, 0.0f32, -w.z))
+        for j in 0usize..4usize {
+            t := 0.17f32+0.18f32*f32(j)
+            p := polar(a, t, h*t)
+            q := polar(a, t+0.19f32, h*(t+0.19f32))
+            mid := polar(a, t+0.26f32, h*(t+0.22f32))
+            wing := polar(a+1.57f32, 0.22f32-0.17f32*t, 0.0f32)
+            leaf(m, p, q, plus(mid, wing))
+            leaf(m, p, q, delta(mid, wing))
+        }
+    }
+    return emit(s, m, 1031u32)
+}
+
+// A broken rim and off-centre summit give the stones a different profile
+// from each angle. The fir uses overlapping whorls with hanging tips.
+func solids(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var m: Shape = zero()
+    r := Seed { value: 4281u64 }
+    var rim: [8]scene.Vec3 = zero()
+    for i in 0usize..8usize {
+        radius := 0.69f32+0.31f32*sample(r)
+        rim[i] = polar(0.7853982f32*f32(i), radius, 0.24f32+0.39f32*sample(r))
+    }
+    for i in 0usize..8usize {
+        a := rim[i]
+        b := rim[(i+1usize)%8usize]
+        c := scene.xyz(a.x*1.13f32, -0.48f32, a.z*1.13f32)
+        d := scene.xyz(b.x*1.13f32, -0.48f32, b.z*1.13f32)
+        face(m, a, scene.xyz(0.19f32, 0.94f32, -0.13f32), b)
+        face(m, c, a, b)
+        face(m, c, b, d)
+    }
+    emit(s, m, 1032u32)?
+    m.n = 0usize
+    var skirt: [12]scene.Vec3 = zero()
+    for tier in 0usize..5usize {
+        t := f32(tier)
+        for i in 0usize..12usize {
+            radius := (1.0f32-0.15f32*t)*(0.79f32+0.27f32*sample(r))
+            y := 0.11f32+0.155f32*t+0.045f32*sample(r)
+            a := 0.523599f32*f32(i)+0.72f32*t
+            skirt[i] = polar(a, radius, y)
+        }
+        for i in 0usize..12usize {
+            left := skirt[i]
+            right := skirt[(i+1usize)%12usize]
+            face(m, left, scene.xyz(0.0f32, 0.48f32+0.13f32*t, 0.0f32), right)
+            face(m, left, right, scene.xyz(0.0f32, 0.21f32+0.155f32*t, 0.0f32))
+        }
+    }
+    return emit(s, m, 1033u32)
+}
+
+func place(p: scene.Vec3, a: f32, size: scene.Vec3) -> scene.Matrix {
+    q := linalg.sin_cos(f64(a)*0.5f64)
+    return scene.matrix(scene.trs(p, scene.quat(0.0f32, f32(q.sin), 0.0f32, f32(q.cos)), size))
+}
+
+// Bank selects the side of the trail (+1 foreground, -1 far verge).
+// A more negative value starts the understory at that X coordinate.
+func scatter(s: edit[scene.Writer], slope: f64, id: u32, shape: u32, tint: u32, count: usize, bank: f32, scale: f32) -> Result[(), scene.Error] {
+    var batch: [192]scene.Matrix = zero()
+    r := Seed { value: u64(id)*13267u64 }
+    centre := 0.0f32
+    distance := 0.0f32
+    for i in 0usize..count {
+        // Loose colonies leave gaps between clumps. Keep foreground low.
+        if i%6usize == 0usize {
+            centre = 5.6f32-23.2f32*sample(r)
+            distance = 0.89f32+3.8f32*sample(r)*sample(r)
+        }
+        if bank < -1.0f32 { distance = -bank+4.4f32*sample(r) }
+        z := centre+0.78f32*(sample(r)-0.5f32)
+        x := distance+0.42f32*(sample(r)-0.5f32)
+        if bank < 0.0f32 { x = -x }
+        h := scale*(0.38f32+0.70f32*sample(r))
+        w := h*(0.66f32+0.55f32*sample(r))
+        if shape == 1032u32 { w = w*1.68f32 }
+        size := scene.xyz(w, h, w*(0.58f32+0.62f32*sample(r)))
+        batch[i] = place(ground(x, z, slope), 6.28f32*sample(r), size)
+    }
+    return s.instances(scene.node(id), scene.root(), scene.geometry(shape), scene.material(tint), batch[0usize:count])
+}
+
+// Small flecks of leaf litter, concentrated at the margins of the path.
+// Bake the slope into the prototype and scale uniformly to avoid floating.
+func litter(s: edit[scene.Writer], slope: f64) -> Result[(), scene.Error] {
+    var m: Shape = zero()
+    a := ground(-0.48f32, 0.1f32, slope)
+    b := ground(0.08f32, 0.98f32, slope)
+    c := ground(0.61f32, 0.0f32, slope)
+    d := ground(-0.16f32, -0.78f32, slope)
+    face(m, a, b, c)
+    face(m, c, d, a)
+    return emit(s, m, 1035u32)
+}
+
+func flecks(s: edit[scene.Writer], slope: f64, id: u32, tint: u32) -> Result[(), scene.Error] {
+    var batch: [160]scene.Matrix = zero()
+    r := Seed { value: u64(id)*7919u64 }
+    for i in 0usize..160usize {
+        t := sample(r)
+        x := 0.81f32-0.81f32*t*t
+        if i%2usize == 0usize { x = -x }
+        p := ground(x, 5.95f32-23.9f32*sample(r), slope)
+        p.y = p.y+0.0015f32
+        batch[i] = place(p, 0.0f32, scene.uniform(0.008f32+0.034f32*sample(r)))
+    }
+    return s.instances(scene.node(id), scene.root(), scene.geometry(1035u32), scene.material(tint), batch)
+}
+
+func grove(s: edit[scene.Writer], slope: f64, layer: u32) -> Result[(), scene.Error] {
+    var crowns: [32]scene.Matrix = zero()
+    var trunks: [32]scene.Matrix = zero()
+    r := Seed { value: 79317u64+u64(layer)*9871u64 }
+    count := 32usize
+    if layer == 0u32 { count = 16usize }
+    for i in 0usize..count {
+        x := -5.4f32-6.3f32*f32(layer)-4.3f32*sample(r)
+        z := 12.0f32-49.6f32/f32(count)*(f32(i)+sample(r))
+        h := 4.2f32+5.1f32*sample(r)+1.7f32*f32(layer)
+        w := 0.75f32+1.24f32*sample(r)
+        a := sample(r)*6.28f32
+        p := ground(x, z, slope)
+        crowns[i] = place(p, a, scene.xyz(w, h, w))
+        trunks[i] = place(plus(p, scene.xyz(0.0f32, 0.14f32*h, 0.0f32)), a, scene.xyz(w*0.13f32, h*0.36f32, w*0.13f32))
+    }
+    id := 1200u32+2u32*layer
+    s.instances(scene.node(id), scene.root(), scene.geometry(1033u32), scene.material(1050u32+layer), crowns[0usize:count])?
+    return s.instances(scene.node(id+1u32), scene.root(), scene.geometry(1034u32), scene.material(1053u32+layer), trunks[0usize:count])
+}
+
+func matte(s: edit[scene.Writer], id: u32, r: f32, g: f32, b: f32) -> Result[(), scene.Error] {
+    return s.standard(scene.material(id), scene.rgb(r, g, b), 0.94f32, 0.0f32)
+}
+
+func Setup(s: edit[scene.Writer], slope: f64) -> Result[(), scene.Error] {
+    matte(s, 1000u32, 0.087f32, 0.129f32, 0.047f32)?
+    matte(s, 1001u32, 0.304f32, 0.188f32, 0.084f32)?
+    matte(s, 1002u32, 0.14f32, 0.17f32, 0.053f32)?
+    for k in 0usize..3usize { floor_strip(s, slope, k)? }
+    plants(s)?
+    solids(s)?
+    s.box(scene.geometry(1034u32), 1.0f32, 1.0f32, 1.0f32)?
+    matte(s, 1040u32, 0.045f32, 0.114f32, 0.029f32)?
+    matte(s, 1041u32, 0.19f32, 0.266f32, 0.053f32)?
+    matte(s, 1042u32, 0.53f32, 0.319f32, 0.065f32)?
+    matte(s, 1043u32, 0.118f32, 0.285f32, 0.061f32)?
+    matte(s, 1044u32, 0.171f32, 0.158f32, 0.122f32)?
+    matte(s, 1045u32, 0.292f32, 0.255f32, 0.19f32)?
+    matte(s, 1046u32, 0.221f32, 0.128f32, 0.047f32)?
+    matte(s, 1047u32, 0.387f32, 0.252f32, 0.117f32)?
+    litter(s, slope)?
+    for i in 0u32..8u32 { flecks(s, slope, 1170u32+i, 1046u32+i%2u32)? }
+    for i in 0u32..24u32 {
+        scatter(s, slope, 1100u32+i, 1030u32, 1040u32+i%3u32, 192usize, -1.0f32, 0.21f32)?
+        scatter(s, slope, 1130u32+i, 1030u32, 1040u32+i%3u32, 192usize, 1.0f32, 0.073f32)?
+    }
+    scatter(s, slope, 1160u32, 1031u32, 1043u32, 72usize, -1.0f32, 0.39f32)?
+    scatter(s, slope, 1161u32, 1032u32, 1044u32, 54usize, -1.0f32, 0.26f32)?
+    scatter(s, slope, 1162u32, 1032u32, 1045u32, 96usize, -1.0f32, 0.094f32)?
+    scatter(s, slope, 1163u32, 1032u32, 1045u32, 120usize, 1.0f32, 0.047f32)?
+    matte(s, 1048u32, 0.062f32, 0.108f32, 0.037f32)?
+    matte(s, 1049u32, 0.092f32, 0.148f32, 0.043f32)?
+    for i in 0u32..6u32 {
+        scatter(s, slope, 1180u32+i, 1030u32, 1048u32+i%2u32, 192usize, -3.3f32, 0.52f32)?
+    }
+    // Lift the black point and cool the hues with distance.
+    matte(s, 1050u32, 0.023f32, 0.073f32, 0.046f32)?
+    matte(s, 1051u32, 0.065f32, 0.134f32, 0.113f32)?
+    matte(s, 1052u32, 0.148f32, 0.224f32, 0.216f32)?
+    matte(s, 1053u32, 0.068f32, 0.045f32, 0.023f32)?
+    matte(s, 1054u32, 0.094f32, 0.105f32, 0.079f32)?
+    matte(s, 1055u32, 0.16f32, 0.19f32, 0.161f32)?
+    for layer in 0u32..3u32 { grove(s, slope, layer)? }
+    return Ok(())
+}
+
+// One metre in horizontal projection. Lift the ribbons 3 mm above the path.
+func Grid(s: edit[scene.Writer], slope: f64) -> Result[(), scene.Error] {
+    var m: Shape = zero()
+    for i in 0usize..30usize {
+        x := -2.0f32
+        z := 6.0f32-f32(i)
+        width := 4.0f32
+        depth := 0.009f32
+        if i >= 25usize {
+            x = f32(i)-27.0f32
+            z = 6.0f32
+            width = 0.009f32
+            depth = 24.0f32
+        }
+        lift := scene.xyz(0.0f32, 0.003f32, 0.0f32)
+        a := plus(ground(x, z, slope), lift)
+        b := plus(ground(x+width, z, slope), lift)
+        c := plus(ground(x+width, z-depth, slope), lift)
+        d := plus(ground(x, z-depth, slope), lift)
+        face(m, a, b, c)
+        face(m, c, d, a)
+    }
+    emit(s, m, 1900u32)?
+    matte(s, 1901u32, 0.91f32, 0.78f32, 0.46f32)?
+    return s.mesh(scene.node(1902u32), scene.root(), scene.geometry(1900u32), scene.material(1901u32))
+}

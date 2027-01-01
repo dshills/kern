@@ -1,0 +1,22 @@
+module probe
+import "std/scene"
+import "clearing"
+
+// The smoke host supplies slope via pointer X and requests the grid with Y.
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    if !frame.setup { return Ok(()) }
+    slope := f64(frame.x)
+    clearing.Setup(s, slope)?
+    if frame.y > 0.0f32 { clearing.Grid(s, slope)? }
+    s.ambient(scene.node(1u32), scene.white(), 1.1f32)?
+    s.directional(scene.node(2u32), scene.white(), 2.6f32, scene.xyz(-0.48f32, -0.64f32, -0.6f32))?
+    return s.camera(scene.node(3u32), scene.xyz(5.0f32, 1.38f32, 0.0f32),
+        scene.xyz(0.0f32, 0.88f32, 0.0f32), 0.64f32, 0.03f32, 80.0f32)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 1572864u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

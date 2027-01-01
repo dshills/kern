@@ -95,3 +95,18 @@ step, restarting every 180 steps. Each held 4,259,840 Wasm bytes and
 307,920 retained registry payload bytes with a peak update of 308,164
 bytes after setup. These are scene and draw-list checks, not frame
 timings. Physical hoof and attachment checks remain separate.
+
+## P5 · Clearing and CPU measurements
+
+The clearing passed the slope and capacity probes with both drivers.
+Chrome passed auto (WebGPU), WebGPU and WebGL 2 playback, pause and
+replay. The two wasm32 builds each completed another 10,000 updates.
+The clearing raised retained registry payload to 1,135,464 bytes.
+Wasm memory stayed at 4,259,840 bytes and peak update size at 308,164
+bytes. The scene has no dynamic contact shadows in the shared viewer.
+
+The [synthetic benchmark](../../bench/skeletal-animation/README.md)
+measures 20,000 vertices per actor. On the M4 Pro, one wasm32 actor
+took 0.958 ms median to deform and 0.929 ms to write to the scene.
+A separate GPU palette experiment is justified. Display timing and
+the smaller wildlife mesh must be measured independently.
