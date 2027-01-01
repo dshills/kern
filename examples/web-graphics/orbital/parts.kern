@@ -3,11 +3,13 @@ import "std/scene"
 
 // Profiles run around local Z. Each pair of stations gets its own normals,
 // including at lips, shoulders and the inside of an open engine bell.
+// U runs once around the axis and ends at 1 on the seam. V follows Z.
 struct Section { r: f32; z: f32 }
 func at(r: f32, z: f32) -> Section { return Section { r: r, z: z } }
 
 func lathe(s: edit[scene.Writer], id: u32, profile: view[]Section) -> Result[(),scene.Error] {
     var verts: [2048]scene.Vertex = zero()
+    var uvs: [2048]scene.Vec2 = zero()
     var indices: [3072]u32 = zero()
     k := 0usize
     for j in 1usize..len(profile) {
@@ -25,6 +27,12 @@ func lathe(s: edit[scene.Writer], id: u32, profile: view[]Section) -> Result[(),
             verts[h+1usize] = scene.vertex(scene.xyz(u*a.r,v*a.r,a.z),m)
             verts[h+2usize] = scene.vertex(scene.xyz(u*b.r,v*b.r,b.z),m)
             verts[h+3usize] = scene.vertex(scene.xyz(x*b.r,y*b.r,b.z),n)
+            left := f32(i)/48.0f32
+            right := f32(i+1usize)/48.0f32
+            uvs[h] = scene.vec2(left,a.z+0.5f32)
+            uvs[h+1usize] = scene.vec2(right,a.z+0.5f32)
+            uvs[h+2usize] = scene.vec2(right,b.z+0.5f32)
+            uvs[h+3usize] = scene.vec2(left,b.z+0.5f32)
             for t in 0usize..6usize {
                 corners := [0u32,1u32,2u32,0u32,2u32,3u32]
                 indices[k*6usize+t] = u32(h)+corners[t]
@@ -34,7 +42,30 @@ func lathe(s: edit[scene.Writer], id: u32, profile: view[]Section) -> Result[(),
             y = v
         }
     }
-    return s.indexed(scene.geometry(id),verts[:k*4usize],indices[:k*6usize])
+    return s.indexed_uv(scene.geometry(id),verts[:k*4usize],indices[:k*6usize],uvs[:k*4usize])
+}
+
+// A unit box textured by projecting every face along local Z, which keeps
+// labels and solar cells upright on the two large faces of a thin panel.
+func cube(s: edit[scene.Writer], id: u32) -> Result[(),scene.Error] {
+    var verts: [24]scene.Vertex = zero()
+    var uvs: [24]scene.Vec2 = zero()
+    var indices: [36]u32 = zero()
+    half := scene.uniform(0.5f32)
+    x := point(1.0f32,0.0f32,0.0f32)
+    y := point(0.0f32,1.0f32,0.0f32)
+    z := point(0.0f32,0.0f32,1.0f32)
+    scene.face(verts,indices,0usize,x,y,z,half)
+    scene.face(verts,indices,1usize,y,z,x,half)
+    scene.face(verts,indices,2usize,z,x,y,half)
+    scene.face(verts,indices,3usize,point(-1.0f32,0.0f32,0.0f32),z,y,half)
+    scene.face(verts,indices,4usize,point(0.0f32,-1.0f32,0.0f32),x,z,half)
+    scene.face(verts,indices,5usize,point(0.0f32,0.0f32,-1.0f32),y,x,half)
+    for i in 0usize..24usize {
+        p := verts[i].position
+        uvs[i] = scene.vec2(p.x+0.5f32,p.y+0.5f32)
+    }
+    return s.indexed_uv(scene.geometry(id),verts,indices,uvs)
 }
 
 const block: u32 = 10u32
@@ -57,7 +88,7 @@ const label: u32 = 30u32
 const fabric: u32 = 31u32
 
 func library(s: edit[scene.Writer]) -> Result[(),scene.Error] {
-    s.box(scene.geometry(block),1.0f32,1.0f32,1.0f32)?
+    cube(s,block)?
     barrelProfile := [at(0.0f32,-0.5f32),at(0.91f32,-0.5f32),at(1.0f32,-0.46f32),at(1.0f32,0.46f32),at(0.91f32,0.5f32),at(0.0f32,0.5f32)]
     lathe(s,barrel,barrelProfile)?
     rimProfile := [at(0.81f32,-0.5f32),at(0.97f32,-0.5f32),at(1.0f32,-0.39f32),at(1.0f32,0.39f32),at(0.97f32,0.5f32),at(0.81f32,0.5f32),at(0.79f32,0.4f32),at(0.79f32,-0.4f32),at(0.81f32,-0.5f32)]

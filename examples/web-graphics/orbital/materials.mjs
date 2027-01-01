@@ -55,18 +55,6 @@ export function finishes(view) {
     if(bump) { material.bumpMap=map;material.bumpScale=bump }
     cleanup.push(map);
   };
-  const box=view.get(10);
-  const pos=box.attributes.position,uv=[];
-  for(let i=0;i<pos.count;i++) uv.push(pos.getX(i)+.5,pos.getY(i)+.5);
-  box.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
-  for(let id=11;id<=15;id++){
-    const g=view.get(id),uv=[];
-    for(let i=0;i<g.attributes.position.count;i++){
-      const u=(Math.floor(i/4)%48+Number(i%4===1||i%4===2))/48;
-      uv.push(u,g.attributes.position.getZ(i)+.5);
-    }
-    g.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
-  }
   view.get(24).color.setScalar(1);
   wrap(24,surface(640,640,panels));
   wrap(30,surface(384,512,(c,w,h)=>{
