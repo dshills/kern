@@ -60,7 +60,11 @@ rotation and weight calculations at 45°, 90°, 135° and rest. Both drivers
 passed. Direct frame generation passed for both backends. The shared
 Chrome viewer passed mouse picks at all four angles in auto (WebGPU),
 explicit WebGPU and WebGL 2. The sharp bend shows the expected inside
-pinch. Direct GPU drawing and Safari remain unverified for this example.
+pinch. The [direct renderer test](../../tests/skeletal-animation/articulation-render/README.md)
+passed in Chrome 159 on M4 Pro with WebGL 2 and WebGPU. The forearm color
+and picked ID agreed at all four angles. At 90°, a paused step emitted
+16 bytes with no geometry uploads or pixel changes above tolerance.
+A test backdrop received the moving shadow. Safari remains unverified.
 
 ```sh
 KERN_ROOT="$PWD" KERN_FRONT="$(command -v kern)" go test -count=1 ./tests/skeletal-animation/skin

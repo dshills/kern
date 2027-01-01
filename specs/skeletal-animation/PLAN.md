@@ -72,7 +72,7 @@ attached to the elbow follows the expected arc on both targets.
   tapered sleeve with rings around the elbow. Show joint axes, switch
   between bind and bent poses, pause, orbit and pick the forearm. Include
   a single-joint rigid cylinder as a comparison.
-- [ ] Replace geometry through v1 and verify stable IDs, unchanged
+- [x] Replace geometry through v1 and verify stable IDs, unchanged
   topology, command sizes, lighting, shadow and pick locations. Compare
   the shared and direct hosts. Add a paused no-op assertion.
 
