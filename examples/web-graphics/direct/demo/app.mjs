@@ -85,7 +85,9 @@ function tint(delta) {
 function draw() {
   const {width,height} = canvas, {objects,environment,camera} = orbit.view(session.registry);
   const picture = directFrame({objects,environment,camera:cameraFor(camera,width/height,opened)},width,height,renderer.backend,
-    {shading:$('pbr').checked ? 'pbr' : 'diffuse'});
+    {shading:$('pbr').checked ? 'pbr' : 'diffuse',
+      // The drafting ribbons are annotations, including hidden edges.
+      shadow:$('shadow').checked && {casters:[30,31,32,33,34,35]}});
   try { renderer.draw({...picture,background:sheet}); }
   catch (error) { recover(error).catch(stop); }
 }
@@ -164,7 +166,7 @@ function select(hit) {
   request();
 }
 
-$('pbr').onchange = invalidate;
+$('pbr').onchange = $('shadow').onchange = invalidate;
 function onTap(x,y) {
   if (!renderer || !session.registry.camera) return;
   const {width,height} = canvas, {objects,camera} = orbit.view(session.registry);

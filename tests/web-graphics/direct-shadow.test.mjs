@@ -1,0 +1,119 @@
+// Placement of the directional shadow map. Pixels are in
+// direct-shadow.browser.mjs.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
+import {directFrame} from '../../examples/web-graphics/direct/frame.mjs';
+import {camera, floats, frame, material, matrices, record, triangle, words} from './protocol-fixtures.mjs';
+
+const sun = (id, ...direction) => record(8,id,floats(1,1,1,2,...direction));
+const move = (id, at, scale = [1,1,1]) => record(6,id,floats(...at,0,0,0,1,...scale));
+function scene(...extra) {
+  const registry = new SceneRegistry();
+  const step = (...records) => registry.stage(frame(...records)).commit();
+  step(camera,triangle,material,record(1,1,words(0)),record(4,4,words(1,2,3)),record(4,5,words(0,2,3)),
+    sun(20,.6,0,-.8),...extra);
+  return {step,draw:(shadow, width = 64, backend = 'webgpu') => directFrame(registry,width,48,backend,{shadow})};
+}
+const apply = (m, p) => [0,1,2].map(k => m[k]*p[0]+m[4+k]*p[1]+m[8+k]*p[2]+m[12+k]);
+const scaleOf = ({matrix:m}) => Math.hypot(m[0],m[4],m[8]);
+
+test('a frame has a shadow only on request and with something to cast it', () => {
+  const {step,draw} = scene();
+  for (const off of [undefined,false]) assert.ok(!('shadow' in draw(off)));
+  assert.deepEqual(draw(true).shadow,draw({}).shadow);
+  assert.equal(draw(true).shadow.size,2048);
+  step(record(11,4),record(11,5));
+  assert.ok(!('shadow' in draw(true)));
+  const dark = scene();
+  dark.step(record(11,20));
+  assert.ok(!('shadow' in dark.draw(true)));
+});
+
+test('a light ID selects the same sun as the lighting', () => {
+  const {draw} = scene(sun(21,0,-1,0),sun(22,-1,0,0));
+  assert.deepEqual([draw(true),draw({light:20}),draw({light:21}),draw({light:22})].map(f => f.shadow.sun),[0,0,1,2]);
+  for (const light of [20,21,22]) {
+    const {shadow:{sun,matrix:m},toSun} = draw({light});
+    const z = [m[2],m[6],m[10]].map(x => x/scaleOf({matrix:m}));
+    z.forEach((x,k) => assert.ok(Math.abs(x-toSun[3*sun+k]) < 1e-6));
+  }
+  assert.throws(() => draw({light:4}),/No directional light has ID 4/);
+});
+
+test('the map covers every instance, nearest to the sun at the smallest depth', () => {
+  const {step,draw} = scene(record(5,6,words(1,2,3,40),matrices(40,-3)),move(1,[2,-1,4],[.5,2,3]));
+  for (const direction of [[.6,0,-.8],[0,-1,0],[0,1,0],[1,0,0],[-.36,-.48,.8]]) {
+    step(sun(20,...direction));
+    const {draws,shadow:{matrix,depth,size}} = draw(true), limit = 1-2*6/size;
+    for (const {node,world,geometry} of draws) for (let at = 0; at < (node.matrices?.length ?? 16); at += 16) {
+      for (let i = 0; i < geometry.vertices.length; i += geometry.stride) {
+        let p = geometry.vertices.slice(i,i+3);
+        if (node.matrices) p = apply(node.matrices.slice(at,at+16),p);
+        const [x,y,z] = apply(matrix,apply(world,p)), d = depth[0]-depth[1]*z;
+        assert.ok(Math.abs(x) < limit && Math.abs(y) < limit && d > 0 && d < 1,[x,y,d].join());
+      }
+    }
+    // Right-handed, or the shaders would flip the normal.
+    const [x,y,z] = [0,1,2].map(k => [matrix[k],matrix[4+k],matrix[8+k]]);
+    assert.ok(x[0]*(y[1]*z[2]-y[2]*z[1])+x[1]*(y[2]*z[0]-y[0]*z[2])+x[2]*(y[0]*z[1]-y[1]*z[0]) > 0);
+  }
+});
+
+test('the camera never moves the map, and animation moves it by whole texels', () => {
+  const {step,draw} = scene(move(1,[9,0,0]));
+  const first = draw(true).shadow;
+  step(record(9,8,floats(3,7,-2,1,0,0,.4,.5,90)));
+  assert.deepEqual(draw(true,200,'webgl2').shadow,first);
+  let moved = 0;
+  for (let i = 1; i <= 50; i++) {
+    step(move(1,[9+.0037*i,.0021*i,0]));
+    const {matrix,size} = draw(true).shadow;
+    assert.deepEqual(matrix.slice(0,12),first.matrix.slice(0,12));
+    for (const k of [12,13]) {
+      const texels = (matrix[k]-first.matrix[k])*size/2;
+      assert.ok(Math.abs(texels-Math.round(texels)) < 2e-3,'Moved '+texels+' texels');
+      if (Math.round(texels)) moved++;
+    }
+  }
+  assert.ok(moved > 10,'The test must cross texels');
+  // Growth changes the scale only in steps, and never by more than one.
+  const scales = new Set();
+  for (let i = 0; i < 100; i++) { step(move(1,[9+.09*i,0,0])); scales.add(scaleOf(draw(true).shadow)); }
+  assert.ok(scales.size > 4 && scales.size < 12,scales.size+' scales');
+  // A change of the light keeps the scale.
+  step(sun(20,0,-.6,-.8));
+  assert.ok(Math.abs(scaleOf(draw(true).shadow)/[...scales].at(-1)-1) < 1e-6);
+});
+
+test('bounds fix the map, but its depth still covers the scene', () => {
+  const {step,draw} = scene(), bounds = {center:[.5,.2,.1],radius:2};
+  const first = draw({bounds,size:512}).shadow;
+  assert.ok(Math.abs(1/scaleOf(first)-2*512/496) < 1e-6);
+  step(move(1,[-60,0,80]));
+  const next = draw({bounds,size:512}).shadow, z = apply(next.matrix,[-60,0,80])[2], d = next.depth[0]-next.depth[1]*z;
+  assert.deepEqual(next.matrix,first.matrix);
+  assert.ok(d > 0 && d < 1);
+});
+
+test('changed geometry and instances replace cached boxes', () => {
+  const {step,draw} = scene(record(5,6,words(0,2,3,2),matrices(2,0)));
+  const scale = () => scaleOf(draw(true).shadow), first = scale();
+  step(record(12,6,words(2),matrices(2,50)));
+  const batch = scale();
+  assert.ok(batch < first/10);
+  step(record(2,2,words(3,3),floats(0,0,0,0,0,1,500,0,0,0,0,1,0,1,0,0,0,1),words(0,1,2)));
+  assert.ok(scale() < batch/4);
+});
+
+test('rejects bad options and scales that f32 cannot hold', () => {
+  const {step,draw} = scene();
+  for (const size of [0,63,100.5,8193,NaN,'512']) assert.throws(() => draw({size}),/map size/);
+  for (const bias of [-1,NaN,Infinity]) assert.throws(() => draw({bias}),/bias/);
+  for (const bounds of [{},{radius:1},{center:[0,0,0],radius:0},{center:[0,0],radius:1},{center:[0,NaN,0],radius:1}]) {
+    assert.throws(() => draw({bounds}),/bounds/);
+  }
+  step(move(1,[0,0,0],[2**100,2**100,2**100]));
+  assert.ok(draw(true).shadow);
+  assert.throws(() => draw({bounds:{center:[0,0,0],radius:1e-45}}),/f32/);
+});

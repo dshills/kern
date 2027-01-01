@@ -61,6 +61,10 @@ to `directFrame`. It adds GGX highlights and uniform ambient reflections
 using the scene's metalness and roughness. Roughness is clamped to at least
 0.05. The first use compiles the shaders. Bright highlights clip to white.
 
+Pass `{shadow:true}` to `directFrame` to cast [directional shadows](shadow.md)
+in either shading mode. Use `{shading:'pbr', shadow:{casters:[30,31]}}`
+to limit casting to two nodes while keeping other geometry visible.
+
 Model assets, normal maps on drawn materials and HDR environments are
 unsupported. The [Orbital diagnostic](../orbital/diagnostic/README.md) uses
 the same draw list with its own projection and specialized shading.
@@ -74,4 +78,5 @@ compares both backends and exercises fallback after a failed WebGPU setup.
 node --test tests/web-graphics/direct*.test.mjs
 node tests/web-graphics/direct.browser.mjs
 node tests/web-graphics/direct-material.browser.mjs
+node tests/web-graphics/direct-shadow.browser.mjs
 ```

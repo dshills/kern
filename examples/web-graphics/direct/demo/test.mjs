@@ -149,7 +149,13 @@ async function controls(browser, mode, expected) {
   await page.locator('#reset').click();
   assert.ok((await look(page,contours)).png.equals(first.png),'reset restores the scene camera');
   await page.locator('#pbr').check();
-  assert.ok(!(await look(page,contours,label+'-pbr')).png.equals(first.png),'PBR changes shading');
+  const shaded = await look(page,contours,label+'-pbr');
+  assert.ok(!shaded.png.equals(first.png),'PBR changes shading');
+  await page.locator('#shadow').check();
+  const shadowed = await look(page,contours,label+'-shadow');
+  assert.ok(!shadowed.png.equals(shaded.png),'solid parts cast shadows');
+  assert.ok(shadowed.counts[0] > shaded.counts[0]*.9,'contours stay visible');
+  await page.locator('#shadow').uncheck();
   await page.locator('#pbr').uncheck();
   assert.ok((await look(page,contours)).png.equals(first.png),'diffuse restored');
 

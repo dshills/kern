@@ -11,15 +11,19 @@
 // the ambient light share the energy with the diffuse part. The first such
 // frame compiles the shaders. Maps have no effect in either.
 //
+// If the frame has a shadow from shadow.mjs, then a depth pass over the same
+// draws comes first. Its map lives until a frame has none or another size.
+//
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
+import {glslShadow} from './shadow.mjs';
 
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
-const vertexSource = pbr => `#version 300 es
+const vertexSource = (pbr, shadow) => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -27,11 +31,10 @@ layout(location=2) in mat4 instance;
 uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
 out vec3 shadingNormal;
-${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
+${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}${shadow ? 'uniform mat4 toLight;\nout vec3 inLight;\n' : ''}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
 void main() {
-${pbr ? `  vec4 p = world*(instance*vec4(position,1.));
-  toEye = eye-p.xyz;
-  gl_Position = viewProjection*p;` :
+${pbr || shadow ? `  vec4 p = world*(instance*vec4(position,1.));
+${pbr ? '  toEye = eye-p.xyz;\n' : ''}${shadow ? '  inLight = (toLight*p).xyz;\n' : ''}  gl_Position = viewProjection*p;` :
 '  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));'}
   // Instances are right-handed, so cofactors are the inverse transpose up to
   // a positive factor. Rescale first to keep tiny and huge scales in range.
@@ -42,25 +45,39 @@ ${pbr ? `  vec4 p = world*(instance*vec4(position,1.));
   shadingNormal = worldNormal*(n*normal);
 }`;
 
-const fragmentSource = pbr => `#version 300 es
+const fragmentSource = (pbr, shadow) => `#version 300 es
 precision highp float;
 in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${pbr ? pbrLight : ''}void main() {
-${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
+${shadow ? glslShadow : ''}${pbr ? pbrLight(shadow) : ''}void main() {
+${shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
   vec3 c = min(shade(normalize(shadingNormal),normalize(toEye/far)),1.);` : `  vec3 n = normalize(shadingNormal), light = ambient;
-  for (int i = 0; i < ${MAX_SUNS}; i++) light += sun[i]*max(dot(n,toSun[i]),0.);
+  for (int i = 0; i < ${MAX_SUNS}; i++) light += ${shadow ? 'lit(i)' : 'sun[i]'}*max(dot(n,toSun[i]),0.);
   vec3 c = min(albedo*light,1.);`}
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
 }`;
+
+// Depth as the light sees it. Both sides of a surface cast a shadow.
+const depthVertexSource = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 position;
+layout(location=2) in mat4 instance;
+uniform mat4 toLight, world;
+uniform vec4 shadow;
+void main() {
+  vec3 p = (toLight*(world*(instance*vec4(position,1.)))).xyz;
+  gl_Position = vec4(p.xy,2.*(shadow.x-shadow.y*p.z)-1.,1.);
+}`;
+const depthFragmentSource = `#version 300 es
+void main() {}`;
 
 // GLSL needs a decimal point in every number.
 const glsl = numbers => numbers.map(x => Number.isInteger(x) ? x+'.' : x);
 // Keep in step with the WGSL in webgpu.mjs. The lights are irradiance over pi,
 // so the pi in the GGX distribution and in the diffuse term cancels.
-const pbrLight = `
+const pbrLight = shadow => `
 in vec3 toEye;
 uniform float metalness, roughness;
 // Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
@@ -98,7 +115,7 @@ vec3 shade(vec3 n, vec3 v) {
     float d = a2*nh*nh+dot(off,off);
     float masking = .5/(nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2));
     vec3 fresnel = f0+(1.-f0)*pow(1.-clamp(dot(v,h),0.,1.),5.);
-    light += sun[i]*nl*(diffuse*(1.-reflectance(vec3(.04),bounce(nl,r)).x)
+    light += ${shadow ? 'lit(i)' : 'sun[i]'}*nl*(diffuse*(1.-reflectance(vec3(.04),bounce(nl,r)).x)
       +fresnel*rebound(f0,e.x)*(a2/(d*d)*masking));
   }
   return light;
@@ -129,16 +146,16 @@ export async function createRenderer(canvas) {
   // Scene IDs to GPU objects. The registry replaces a record or its matrices
   // when they change, so their identity decides what to upload.
   const geometries = new Map(), nodes = new Map(), programs = new Map();
-  let single, tick = 0, allocated = false, failure;
+  let single, map, tick = 0, allocated = false, failure;
 
   function alive(object) {
     if (!object) throw Error('WebGL 2 could not create a resource');
     return object;
   }
-  function link(program, pbr) {
+  function link(program, vertex, fragment) {
     const shaders = [];
     try {
-      for (const [type,source] of [[gl.VERTEX_SHADER,vertexSource(pbr)],[gl.FRAGMENT_SHADER,fragmentSource(pbr)]]) {
+      for (const [type,source] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]) {
         const shader = alive(gl.createShader(type));
         shaders.push(shader);
         gl.shaderSource(shader,source);
@@ -154,20 +171,23 @@ export async function createRenderer(canvas) {
       for (const shader of shaders) gl.deleteShader(shader);
     }
   }
-  // Select the program for a kind of shading. The first use compiles it.
-  function use(shading = 'diffuse') {
-    const pbr = shading === 'pbr';
-    if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
-    let item = programs.get(shading);
+  // Select a program. The first use compiles it.
+  function select(key, sources, uniforms) {
+    let item = programs.get(key);
     if (!item) {
       item = {program:alive(gl.createProgram())};
-      programs.set(shading,item);
-      link(item.program,pbr);
-      item.uniforms = Object.fromEntries([...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : []]
-        .map(name => [name,gl.getUniformLocation(item.program,name)]));
+      programs.set(key,item);
+      link(item.program,...sources());
+      item.uniforms = Object.fromEntries(uniforms.map(name => [name,gl.getUniformLocation(item.program,name)]));
     }
     gl.useProgram(item.program);
     return item.uniforms;
+  }
+  function use(shading = 'diffuse', shadow = false) {
+    const pbr = shading === 'pbr';
+    if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
+    return select(shading+(shadow ? ' with shadow' : ''),() => [vertexSource(pbr,shadow),fragmentSource(pbr,shadow)],
+      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? ['toLight','shadow','shadowSun'] : []]);
   }
   function build() {
     while (gl.getError()); // An earlier renderer may have left some.
@@ -249,6 +269,55 @@ export async function createRenderer(canvas) {
     gl.vertexAttribPointer(location,size,gl.FLOAT,false,4*stride,4*offset);
   }
 
+  function dropMap() {
+    gl.deleteFramebuffer(map?.target ?? null);
+    gl.deleteTexture(map?.texture ?? null);
+    map = undefined;
+  }
+  // Leaves the map bound for the color pass.
+  function drawMap({draws, shadow}) {
+    const {size} = shadow;
+    if (map?.size !== size) {
+      dropMap();
+      const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      if (size > limit) throw Error('WebGL 2 cannot draw a shadow map of size '+size+'. The limit is '+limit);
+      map = {size};
+      map.texture = alive(gl.createTexture());
+      gl.bindTexture(gl.TEXTURE_2D,map.texture);
+      gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT32F,size,size);
+      allocated = true;
+      for (const [name,value] of [['COMPARE_MODE','COMPARE_REF_TO_TEXTURE'],['COMPARE_FUNC','LEQUAL'],
+        ['MIN_FILTER','LINEAR'],['MAG_FILTER','LINEAR'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE']]) {
+        gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+name],gl[value]);
+      }
+      map.target = alive(gl.createFramebuffer());
+      gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map.texture,0);
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      if (status !== gl.FRAMEBUFFER_COMPLETE) throw Error('WebGL 2 cannot draw a shadow map. Status '+status);
+    }
+    const uniforms = select('depth',() => [depthVertexSource,depthFragmentSource],['toLight','world','shadow']);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
+    gl.viewport(0,0,size,size);
+    gl.disable(gl.CULL_FACE);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    setShadow(uniforms,shadow);
+    for (const {node,geometry,instances,world} of draws) {
+      if (shadow.casters && !shadow.casters.has(node.id)) continue;
+      syncNode(node,syncGeometry(geometry));
+      gl.uniformMatrix4fv(uniforms.world,false,world);
+      gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
+    }
+    gl.enable(gl.CULL_FACE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.bindTexture(gl.TEXTURE_2D,map.texture);
+  }
+  function setShadow(uniforms, {matrix, depth, size, bias}) {
+    gl.uniformMatrix4fv(uniforms.toLight,false,matrix);
+    gl.uniform4f(uniforms.shadow,...depth,size,bias);
+  }
+
   // Deleting null or an object of a lost context does nothing.
   function sweep(all) {
     for (const [id,item] of nodes) if (all || item.tick !== tick) {
@@ -267,6 +336,7 @@ export async function createRenderer(canvas) {
     failure = reason;
     canvas.removeEventListener('webglcontextlost',lost);
     sweep(true);
+    dropMap();
     gl.useProgram(null); // WebGL keeps a deleted program that is in use.
     gl.deleteBuffer(single ?? null);
     for (const {program} of programs.values()) gl.deleteProgram(program);
@@ -284,10 +354,13 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function render({draws, ambient, toSun, sun, viewProjection, eye, background, shading}) {
+  function render(frame) {
+    const {draws, ambient, toSun, sun, viewProjection, eye, background, shading, shadow} = frame;
     if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
-    const uniforms = use(shading), pbr = shading === 'pbr';
     tick++;
+    if (shadow) drawMap(frame);
+    else if (map) dropMap();
+    const uniforms = use(shading,!!shadow), pbr = shading === 'pbr';
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.clearColor(...background,1);
@@ -297,6 +370,10 @@ export async function createRenderer(canvas) {
     gl.uniform3fv(uniforms.toSun,toSun);
     gl.uniform3fv(uniforms.sun,sun);
     if (pbr) gl.uniform3fv(uniforms.eye,eye);
+    if (shadow) { // The sampler reads texture unit 0, like every new sampler.
+      setShadow(uniforms,shadow);
+      gl.uniform1i(uniforms.shadowSun,shadow.sun);
+    }
     for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
       syncNode(node,syncGeometry(geometry));
       gl.uniformMatrix4fv(uniforms.world,false,world);
@@ -309,6 +386,7 @@ export async function createRenderer(canvas) {
       gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
     }
     gl.bindVertexArray(null);
+    if (shadow) gl.bindTexture(gl.TEXTURE_2D,null);
     sweep(false);
     // Reading the error waits for the GPU process. Do so only after new
     // allocations, which can run out of memory. WebGL keeps other errors.

@@ -24,6 +24,7 @@ one. Open `dist/web-graphics/direct/flange-assembly.html` from disk.
 - Tap a bolt or washer to toggle the exploded view. Tap another solid to cycle styles.
 - Drag to orbit, scroll or pinch to zoom, and choose **Reset view** to restore the camera.
 - **PBR shading** uses roughness and metalness for highlights. The original drawing uses diffuse shading.
+- **Shadows** lets the solid parts cast shadows. Drafting lines stay out of the shadow map.
 - **Line style** picks one of the four styles.
 - **Take apart** and **Put together** move the parts.
 - **Pause** holds the picture. While paused, other changes take effect at

@@ -1,6 +1,7 @@
 // A camera record uses a right-handed world with +Y up, looking down -Z
 // in view space. The two browser APIs disagree on the near clip plane.
 import {background, collectDraws, collectLights, cross, multiply} from './scene.mjs';
+import {directionalShadow} from './shadow.mjs';
 
 function unit(v) {
   const length = Math.hypot(...v);
@@ -34,9 +35,10 @@ export function project({eye, target, fov, near, far}, aspect, backend) {
 }
 
 // Diffuse shading is the default. Pass {shading:'pbr'} to light materials by
-// their metalness and roughness too. Reject resources that require a separate
+// their metalness and roughness too, and {shadow:true} to let one directional
+// light cast shadows, as in shadow.md. Reject resources that require a separate
 // texture or environment pass.
-export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse'} = {}) {
+export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse', shadow} = {}) {
   if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
   if (!camera) throw Error('Commit the scene before drawing');
   if (environment) throw Error('Direct lighting does not support HDR environments');
@@ -45,6 +47,7 @@ export function directFrame({objects, camera, environment}, width, height, backe
   for (const {node} of frame.draws) {
     if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
   }
-  return {...frame, ...collectLights(objects), background, shading, eye:camera.eye,
-    viewProjection:project(camera, width/height, backend)};
+  const lights = collectLights(objects), cast = shadow && directionalShadow(objects, frame.draws, shadow);
+  return {...frame, ...lights, background, shading, eye:camera.eye,
+    viewProjection:project(camera, width/height, backend), ...cast && {shadow:cast}};
 }
