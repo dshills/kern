@@ -1,7 +1,7 @@
 // Opens the built flange assembly from disk, offline and without a server, in
 // desktop Chrome: auto, webgpu and webgl2 side by side. Checks the backend in
-// the page header, the depth test of the lines pixel by pixel, picks by
-// mouse, dragging, frame times and disposal.
+// the page header, the depth test of the lines pixel by pixel, near and from
+// far away, picks by mouse, dragging, frame times and disposal.
 // Captures go to dist/web-graphics/technical/captures.
 import assert from 'node:assert/strict';
 import {mkdirSync} from 'node:fs';
@@ -12,6 +12,9 @@ import {withBrowser} from '../../examples/web-graphics/test/launch.mjs';
 const site = new URL('../../dist/web-graphics/technical/', import.meta.url);
 const captures = join(fileURLToPath(site), 'captures');
 mkdirSync(captures, {recursive: true});
+
+// Eyes 60 units away that find many lines close behind thin parts.
+const FAR = [[-15, 12, 28], [8, 6, 2], [-4, 9, 5]].map(v => v.map(x => 60 * x / Math.hypot(...v)));
 
 async function open(browser, file, {mode = 'auto', benchmark, ...options} = {}) {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, offline: true, ...options});
@@ -107,6 +110,130 @@ function depthTest(page, png) {
   }, png.toString('base64'));
 }
 
+// Sorts the contours of a far view by what the parts do to them, without
+// trusting how far the ribbons were lifted: each ribbon is traced back to the
+// edge of a part that it stands for. Seen ones are in the open. Covered ones
+// lie behind a part by more than 0.1, yet by less than 0.35% of their distance:
+// a lift that grows with the distance would carry them through it.
+// Leaves window.only, which shows the ribbons of one kind alone. So any ink is
+// theirs, though from afar every line has others beside it.
+function sortFarLines(page) {
+  return page.evaluate(() => {
+    const {camera, scene} = host.view, V = camera.position.constructor, {width, height} = host.renderer().domElement;
+    scene.updateMatrixWorld();
+    const eye = camera.position.clone(), pieces = [], edges = [];
+    const place = at => {
+      const p = at.clone().project(camera);
+      return [(p.x + 1) / 2 * width, (1 - p.y) / 2 * height];
+    };
+    for (let id = 30; id < 36; id++) {
+      const mesh = host.view.get(id), {geometry} = mesh, {position} = geometry.attributes, names = new Map();
+      const local = Array.from(geometry.index.array, i => new V().fromBufferAttribute(position, i));
+      const name = local.map(v => {
+        const key = v.toArray().join();
+        if (!names.has(key)) names.set(key, names.size);
+        return names.get(key);
+      });
+      for (let n = 0; n < mesh.count; n++) {
+        const m = camera.matrix.clone(), faces = new Map();
+        mesh.getMatrixAt(n, m);
+        const p = local.map(v => v.clone().applyMatrix4(m).sub(eye));  // from the eye
+        const center = geometry.boundingSphere.center.clone().applyMatrix4(m).sub(eye);
+        pieces.push({center, radius: 1.001 * geometry.boundingSphere.radius, p});
+        for (let i = 0; i < p.length; i += 3) {
+          const sees = p[i + 1].clone().sub(p[i]).cross(p[i + 2].clone().sub(p[i])).dot(p[i]) < 0;
+          for (let j = 0; j < 3; j++) {
+            const a = i + j, b = i + (j + 1) % 3, key = [name[a], name[b]].sort().join();
+            if (!faces.has(key)) faces.set(key, sees);
+            else if (faces.get(key) !== sees) {
+              const middle = p[a].clone().add(p[b]).multiplyScalar(0.5);
+              edges.push({distance: middle.length(), along: p[b].clone().sub(p[a]).normalize(), at: place(middle.add(eye))});
+            }
+          }
+        }
+      }
+    }
+    // The distance to the nearest part behind a place in the picture.
+    const u = new V(), v = new V(), s = new V(), q = new V();
+    const reach = ([x, y]) => {
+      const ray = new V(2 * x / width - 1, 1 - 2 * y / height, 0.5).unproject(camera).sub(eye).normalize();
+      let best = Infinity;
+      for (const {center, radius, p} of pieces) {
+        if (center.lengthSq() - center.dot(ray) ** 2 > radius ** 2) continue;
+        for (let i = 0; i < p.length; i += 3) {
+          u.subVectors(p[i + 1], p[i]);
+          v.subVectors(p[i + 2], p[i]);
+          q.crossVectors(ray, v);
+          const det = u.dot(q), a = -p[i].dot(q) / det;
+          if (!(a >= 0 && a <= 1)) continue;
+          s.copy(p[i]).negate().cross(u);
+          const b = ray.dot(s) / det, t = v.dot(s) / det;
+          if (b >= 0 && a + b <= 1 && t > 0 && t < best) best = t;
+        }
+      }
+      return best;
+    };
+    const found = {seen: [], covered: []};
+    for (let id = 100; host.view.get(id)?.isInstancedMesh; id++) {
+      const {array} = host.view.get(id).instanceMatrix;
+      for (let i = 0; i < array.length; i += 16) {
+        const along = new V().fromArray(array, i), middle = new V().fromArray(array, i + 12);
+        if (along.length() < 1e-5) continue;
+        const at = place(middle), distance = middle.distanceTo(eye), direction = along.clone().normalize();
+        // Edges at several depths can share a picture. What hides the nearest
+        // of them hides the others, and what shows the farthest shows all.
+        const from = edges.filter(e => Math.hypot(e.at[0] - at[0], e.at[1] - at[1]) < 2.5 && Math.abs(e.along.dot(direction)) > 0.999 &&
+          e.distance > distance && e.distance - distance < 0.0035 * e.distance + 0.03).map(e => e.distance);
+        if (!from.length) continue;
+        const nearest = Math.min(...from), farthest = Math.max(...from);
+        const kind = r => farthest - r < 0.02 ? 'seen' : nearest - r > 0.1 && nearest - r < 0.0035 * nearest - 0.02 ? 'covered' : undefined;
+        const first = kind(reach(at));
+        if (!first) continue;
+        // The same along all of it, and a pixel to each side of its middle.
+        const around = [-0.5, -0.25, 0.25, 0.5].map(k => place(middle.clone().addScaledVector(along, k)))
+          .concat([[-1, 0], [1, 0], [0, -1], [0, 1]].map(([x, y]) => [at[0] + x, at[1] + y]));
+        if (around.every(p => kind(reach(p)) === first)) found[first].push({id, i, at, lift: 0.9965 * nearest / distance});
+      }
+    }
+    const before = new Map();
+    for (let id = 100; id < 400; id++) {
+      const mesh = host.view.get(id);
+      if (mesh?.isInstancedMesh) before.set(id, mesh.instanceMatrix.array.slice());
+    }
+    window.only = (kind, uncapped) => {
+      for (const [id, was] of before) {
+        const {instanceMatrix} = host.view.get(id);
+        if (kind) instanceMatrix.array.fill(0); else instanceMatrix.array.set(was);
+        instanceMatrix.needsUpdate = true;
+      }
+      for (const {id, i, lift} of found[kind] ?? []) {
+        const m = camera.matrix.clone().fromArray(before.get(id), i);
+        // Scaled about the eye, to 0.35% of the distance from the edge.
+        if (uncapped) m.premultiply(camera.matrix.clone().makeScale(lift, lift, lift).setPosition(eye.clone().multiplyScalar(1 - lift)));
+        m.toArray(host.view.get(id).instanceMatrix.array, i);
+      }
+      host.pause(true);  // asks for a frame
+    };
+    return Object.fromEntries(Object.entries(found).map(([kind, list]) => [kind, list.map(r => r.at)]));
+  });
+}
+
+// How many of these places in the picture have the color of a contour.
+function countInked(page, png, places) {
+  return page.evaluate(async ([data, places]) => {
+    const image = new Image();
+    image.src = 'data:image/png;base64,' + data;
+    await image.decode();
+    const c = Object.assign(document.createElement('canvas'), {width: image.width, height: image.height}).getContext('2d');
+    c.drawImage(image, 0, 0);
+    const k = image.width / host.renderer().domElement.width;
+    return places.filter(([x, y]) => {
+      const [r, g, b] = c.getImageData(Math.floor(k * x), Math.floor(k * y), 1, 1).data;
+      return g > 130 && g > r + 35 && g > b + 8;
+    }).length;
+  }, [png.toString('base64'), places]);
+}
+
 async function check(browser, mode) {
   const {page, healthy, header, backend} = await open(browser, 'scene-test.html', {mode, reducedMotion: 'reduce'});
   const stage = page.locator('#stage');
@@ -152,6 +279,31 @@ async function check(browser, mode) {
   }
   assert.equal(new Set(colors).size, 4, 'four line styles');
   const depth = [await depthTest(page, images.contours)];
+
+  // From 60 units away, where 0.35% of the distance is 0.21.
+  const far = [];
+  for (const [i, eye] of FAR.entries()) {
+    await page.evaluate(eye => host.focus(eye, [0, 0, 0]), eye);
+    await shot(`far-${i}`);
+    const {seen, covered} = await sortFarLines(page);
+    const inked = async (places, name, ...kind) => {
+      await page.evaluate(kind => only(...kind), kind);
+      return countInked(page, await shot(`far-${i}-${name}`), places);
+    };
+    far.push({seen: seen.length, drawn: await inked(seen, 'seen', 'seen'),
+      covered: covered.length, leaked: await inked(covered, 'covered', 'covered'),
+      uncapped: await inked(covered, 'uncapped', 'covered', true)});
+    await page.evaluate(() => only());
+  }
+  for (const f of far) {
+    assert.ok(f.seen > 200 && f.covered >= 10, JSON.stringify(f));
+    assert.ok(f.drawn >= 0.95 * f.seen, `visible far contours are drawn: ${JSON.stringify(f)}`);
+    assert.equal(f.leaked, 0, `covered far contours are not: ${JSON.stringify(f)}`);
+    // The same lines without the limit: this check can see a leak.
+    assert.ok(f.uncapped >= 0.8 * f.covered, `the limit is what hides them: ${JSON.stringify(f)}`);
+  }
+  await page.evaluate(() => host.home());
+  await settled();
   await tap(await find(34));
   assert.equal(await color(), colors[3], 'a bolt does not change the style');
   depth.push(await depthTest(page, await shot('contours-apart')));
@@ -179,7 +331,7 @@ async function check(browser, mode) {
   assert.equal(await page.evaluate(() => host.stats.liveObjects), 0);
   await healthy();
   await page.close();
-  return `${mode}: ${header}, drawn ${depth.map(d => `${d.drawn} of ${d.seen}`).join(' and ')}, leaked ${depth.map(d => `${d.leaked} of ${d.hidden}`).join(' and ')}`;
+  return `${mode}: ${header}, drawn ${depth.map(d => `${d.drawn} of ${d.seen}`).join(' and ')}, leaked ${depth.map(d => `${d.leaked} of ${d.hidden}`).join(' and ')}, far ${far.map(f => `${f.drawn} of ${f.seen} drawn, ${f.leaked} of ${f.covered} leaked (${f.uncapped} uncapped)`).join('; ')}`;
 }
 
 // Runs alone. Frame times of the slowest style, hidden lines, and the first.

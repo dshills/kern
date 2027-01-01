@@ -90,6 +90,12 @@ offline, in auto, WebGPU and WebGL 2 mode. It looks up contours in the
 picture to check the depth test, taps and drags with the mouse, measures
 frame times and saves captures in `dist/web-graphics/technical/captures`.
 
+Three more views place the camera 60 units from the assembled parts.
+The test traces contours back to the original edges and draws visible and
+covered lines separately. It then restores the old uncapped lift as a
+control. On both backends, 1,666 of 1,671 visible contours appeared and
+none of the 154 covered contours leaked. All 154 appeared with the old lift.
+
 On 31 December 2026 both passed on an Apple silicon Mac in headless Chrome.
 Auto mode chose WebGPU. All 406 sampled contours that should show were
 drawn. None of the 2,195 that should be covered, and lie apart from every
