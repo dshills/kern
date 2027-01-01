@@ -3261,3 +3261,43 @@ and all 196 release compiler tests passed. All 16 independent i32, u32,
 i64 and u64 sum cases emitted vector loops and matched native debug results,
 including exact overflow spans for scalar tails and signed cancellation.
 This run measured correctness only.
+
+### Linux release partition trial rejected
+
+On 0597c0c, three Linux x86-64 Clang traces showed krg's slowest of nine
+units taking 199 ms each time. Detailed tracing attributed about 119 ms
+of work to krg.main. Reducing the target from 2,500 to 1,800 IR steps
+per unit took krg to 12 units with maxima of 210, 184 and 215 ms.
+Uncapped splitting also raised ksim build time from 179.71 to 192.76 ms.
+
+Tried finer splitting only on Linux x86-64 release programs already
+using two through seven units, capped at eight and respecting job limits.
+Twelve alternating clean build pairs after two warmups, warm runtime
+cache, no program cache. Median ms and candidate wins.
+
+| Program | Current | Trial | Wins |
+| --- | ---: | ---: | ---: |
+| ksort | 227.51 | 211.50 | 12 |
+| kvm | 202.71 | 189.14 | 12 |
+| kq | 165.64 | 161.45 | 12 |
+| ksim | 180.02 | 179.40 | 6 |
+| kzip | 155.70 | 157.19 | 3 |
+| ksearch | 161.07 | 161.66 | 3 |
+
+An initial sort execution accidentally ran the demo. The oracle rejected
+its output. Discarded that sample and passed a file for the repeat.
+With execution pinned to CPU 2 for 40 alternating pairs, ksearch improved
+21.90 → 20.57 ms on 250,000 lines. Sorting that file regressed 16.21 →
+16.42 ms (one win), kq filtering 200,000 records regressed 23.29 →
+24.04 ms and ksim 4.83 → 4.93 ms (both zero wins). A two-million-step
+VM loop took 59.67 → 59.78 ms. Outputs matched. Both hosts passed 196
+compiler tests and parallel codegen checks. Linux also passed cache,
+trap location, external sort and gzip checks. Retain existing partitioning.
+Changing unit boundaries changes LLVM inlining opportunities. Investigate
+ways to reduce the largest individual function costs instead.
+
+Five realworld.py rounds after one warmup with the capped trial on the
+Ryzen 7 9800X3D (Clang 18.1.3, Go 1.27.3) measured krg release at 250.63 ms.
+Scale one debug took 120.41 ms in Kern and 211.36 ms in Go, release
+313.89 and 408.93 ms. These larger workloads fall outside the changed
+release partitions. This is a target check, not evidence for the policy.
