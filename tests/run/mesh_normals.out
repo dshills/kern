@@ -1,0 +1,38 @@
+cube skipped 0 fallbacks 0 mixed 0
+cube diagonals true
+cube skipped 0 fallbacks 0 mixed 0
+cube diagonals true
+cube skipped 0 fallbacks 0 mixed 0
+cube diagonals true
+sharp skipped 0 fallbacks 0 mixed 0
+sharp faces true
+positions 8
+groups name the first vertex true
+smooth skipped 0 fallbacks 0 mixed 0
+smooth diagonals true
+one sharp face skipped 0 fallbacks 0 mixed 0
+top is flat true
+negative zero welds true
+degenerate skipped 3 fallbacks 3 mixed 0
+good triangle true
+zero normal replaced true
+unit normal kept true
+two-sided skipped 0 fallbacks 3 mixed 0
+no triangles skipped 0 fallbacks 6 mixed 0
+empty skipped 0 fallbacks 0 mixed 0
+smallest subnormal true
+extreme skipped 0 fallbacks 0 mixed 0
+extreme normal true
+extreme skipped 0 fallbacks 0 mixed 0
+extreme normal true
+partial triangle length
+index past the end index
+largest index index
+short work capacity
+group past the end index
+short groups length
+untouched true
+short keys true
+nan position non-finite
+infinite position non-finite
+untouched true

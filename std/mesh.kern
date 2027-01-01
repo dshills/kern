@@ -1,0 +1,420 @@
+// std/mesh: smooth normals and tangents for indexed triangles.
+// Imported with `import "std/mesh"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices, indices and texture
+// coordinates have the types std/scene writes. Arithmetic is f64, wide
+// enough that no finite f32 mesh overflows or underflows it.
+//
+// Conventions, the same for every function:
+//   - Three indices make a triangle, counter-clockwise seen from outside,
+//     so its normal is (b - a) cross (c - a).
+//   - A triangle counts at each of its vertices by the angle it makes
+//     there. The result does not depend on how a flat polygon was cut up.
+//   - All inputs are checked before anything is written. After an Err, the
+//     vertices, indices and results are as they were.
+//   - Triangles without a direction are skipped, and vertices left without
+//     one get a unit vector anyway. A Report counts both.
+module mesh
+
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/sort"
+
+// Error reports an input that no mesh can have, or too little storage.
+union Error {
+    Length  // the index count is not a multiple of 3, or a slice does not match the vertices
+    Index  // an index or group is not below the vertex count
+    NonFinite  // a position or texture coordinate is infinite or NaN
+    Normal  // tangents was given a vertex normal that is not a unit vector
+    Capacity  // storage is too short, or a vertex number does not fit in u32
+}
+
+// Tangent is a unit vector along increasing u, perpendicular to the normal,
+// and w, the handedness: 1, or -1 where the texture is mirrored.
+struct Tangent { x: f32; y: f32; z: f32; w: f32 }
+
+// Sum is the storage for one running total. Its contents before a call do
+// not matter, and after it they have no meaning.
+struct Sum { direction: geometry.Vec3; weight: f64 }
+
+// Key is the storage weld sorts.
+struct Key { position: scene.Vec3; vertex: u32 }
+
+// Report counts what had no answer. All zero means every triangle and
+// vertex was ordinary.
+struct Report {
+    skipped: usize  // triangles too thin to have a direction
+    fallbacks: usize  // vertices given a stand-in, for lack of triangles or because they cancelled
+    mixed: usize  // vertices where mirrored and unmirrored triangles meet; see split_mirrored
+}
+
+// flat is 2^-20, a few times the relative rounding of f32. A triangle whose
+// height is at most this fraction of its longest edge has no usable
+// direction: three f32 points meant to be collinear often miss by about
+// that much. Sums that cancel to this fraction are noise in the same way.
+const flat: f64 = 0.00000095367431640625f64
+
+// Positive and Negative are the signs of a triangle's area in texture space.
+union Side { Positive; Negative }
+
+// Triangle holds the edges from the first corner and the normal, with the
+// longest edge scaled to 1, and the angle at each corner.
+struct Triangle { ab: geometry.Vec3; ac: geometry.Vec3; normal: geometry.Vec3; angles: [3]f64 }
+
+// Along is the direction of increasing u across a triangle.
+struct Along { direction: geometry.Vec3; side: Side }
+
+func wide(v: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(v.x), f64(v.y), f64(v.z)) }
+
+func narrow(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+func larger(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    return b
+}
+
+// triangle is None when the three points are equal, collinear, or so close
+// to it that rounding decides the direction.
+func triangle(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> Option[Triangle] {
+    p := wide(a)
+    ab := wide(b).subtract(p)
+    ac := wide(c).subtract(p)
+    bc := ac.subtract(ab)
+    longest := sqrt(larger(ab.dot(ab), larger(ac.dot(ac), bc.dot(bc))))
+    if longest == 0.0f64 { return None }
+    ab = ab.over(longest)
+    ac = ac.over(longest)
+    bc = bc.over(longest)
+    normal := ab.cross(ac)
+    area := normal.length()
+    if area <= flat { return None }
+    return Some(Triangle {
+        ab: ab,
+        ac: ac,
+        normal: normal.over(area),
+        angles: [linalg.atan2_f64(area, ab.dot(ac)), linalg.atan2_f64(area, -ab.dot(bc)), linalg.atan2_f64(area, ac.dot(bc))],
+    })
+}
+
+// along is None when the texture coordinates are equal, collinear or nearly
+// so: u then increases in no particular direction.
+func along(t: Triangle, a: scene.Vec2, b: scene.Vec2, c: scene.Vec2) -> Option[Along] {
+    bu := f64(b.x) - f64(a.x)
+    bv := f64(b.y) - f64(a.y)
+    cu := f64(c.x) - f64(a.x)
+    cv := f64(c.y) - f64(a.y)
+    du := cu - bu
+    dv := cv - bv
+    longest := larger(bu * bu + bv * bv, larger(cu * cu + cv * cv, du * du + dv * dv))
+    area := bu * cv - cu * bv
+    sign := 1.0f64
+    side := Side.Positive
+    if area < 0.0f64 {
+        sign = -1.0f64
+        side = Side.Negative
+    }
+    if sign * area <= flat * longest { return None }
+    match t.ab.scale(sign * cv).subtract(t.ac.scale(sign * bv)).normalized() {
+        Some(d) => return Some(Along { direction: d, side: side })
+        None => return None
+    }
+}
+
+// check_positions and check_indices make every later access valid.
+func check_positions(vertices: view[]scene.Vertex) -> Result[(), Error] {
+    if len(vertices) > 4294967295usize { return Err(Error.Capacity) }
+    for v in vertices { if !scene.finite3(v.position) { return Err(Error.NonFinite) } }
+    return Ok(())
+}
+
+func check_indices(indices: view[]u32, count: usize) -> Result[(), Error] {
+    if len(indices) % 3usize != 0usize { return Err(Error.Length) }
+    for i in indices { if usize(i) >= count { return Err(Error.Index) } }
+    return Ok(())
+}
+
+func check_uvs(uvs: view[]scene.Vec2, count: usize) -> Result[(), Error] {
+    if len(uvs) != count { return Err(Error.Length) }
+    for uv in uvs { if !scene.finite(uv.x) || !scene.finite(uv.y) { return Err(Error.NonFinite) } }
+    return Ok(())
+}
+
+func clear(work: edit[]Sum, count: usize) {
+    for i in 0usize..count { work[i] = Sum { direction: geometry.vec3(0.0f64, 0.0f64, 0.0f64), weight: 0.0f64 } }
+}
+
+func accumulate(sum: edit[Sum], direction: geometry.Vec3, weight: f64) {
+    sum.direction = sum.direction.add(direction.scale(weight))
+    sum.weight = sum.weight + weight
+}
+
+// settled is the direction of a sum, or None when it is empty or cancelled.
+func settled(sum: Sum) -> Option[geometry.Vec3] {
+    if sum.direction.length() <= flat * sum.weight { return None }
+    return sum.direction.normalized()
+}
+
+// normals gives every vertex the average normal of the triangles that index
+// it. Vertices at one position but with different indices stay separate, so
+// duplicated edges stay sharp; smooth_normals joins them.
+//
+// A vertex with no usable triangle, or whose triangles cancel, keeps its
+// normal if that is a unit vector, as scene.Writer requires, and otherwise
+// gets (0, 0, 1). work holds one Sum per vertex.
+func normals(vertices: edit[]scene.Vertex, indices: view[]u32, work: edit[]Sum) -> Result[Report, Error] {
+    var none: [0]u32 = zero()
+    return grouped_normals(vertices, indices, none, work)
+}
+
+// smooth_normals is normals over groups of vertices. Vertex i joins group
+// groups[i], and all of a group get the same average. weld makes one group
+// for each position, which hides texture seams. A vertex moved to another
+// group, such as groups[i] = i, leaves the average.
+func smooth_normals(vertices: edit[]scene.Vertex, indices: view[]u32, groups: view[]u32, work: edit[]Sum) -> Result[Report, Error] {
+    if len(groups) != len(vertices) { return Err(Error.Length) }
+    return grouped_normals(vertices, indices, groups, work)
+}
+
+func group_of(groups: view[]u32, i: usize) -> usize {
+    if len(groups) == 0usize { return i }
+    return usize(groups[i])
+}
+
+// An empty groups puts each vertex in its own.
+func grouped_normals(vertices: edit[]scene.Vertex, indices: view[]u32, groups: view[]u32, work: edit[]Sum) -> Result[Report, Error] {
+    count := len(vertices)
+    check_positions(vertices)?
+    check_indices(indices, count)?
+    for g in groups { if usize(g) >= count { return Err(Error.Index) } }
+    if len(work) < count { return Err(Error.Capacity) }
+    clear(work, count)
+    report := Report { skipped: 0usize, fallbacks: 0usize, mixed: 0usize }
+    for t in 0usize..len(indices) / 3usize {
+        corners := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
+        match triangle(vertices[corners[0usize]].position, vertices[corners[1usize]].position, vertices[corners[2usize]].position) {
+            Some(face) => {
+                for j in 0usize..3usize { accumulate(work[group_of(groups, corners[j])], face.normal, face.angles[j]) }
+            }
+            None => report.skipped = report.skipped + 1usize
+        }
+    }
+    for i in 0usize..count {
+        match settled(work[group_of(groups, i)]) {
+            Some(n) => vertices[i].normal = narrow(n)
+            None => {
+                report.fallbacks = report.fallbacks + 1usize
+                if !scene.unit(vertices[i].normal) { vertices[i].normal = scene.xyz(0.0f32, 0.0f32, 1.0f32) }
+            }
+        }
+    }
+    return Ok(report)
+}
+
+func before(a: Key, b: Key) -> bool {
+    if a.position.x != b.position.x { return a.position.x < b.position.x }
+    if a.position.y != b.position.y { return a.position.y < b.position.y }
+    if a.position.z != b.position.z { return a.position.z < b.position.z }
+    return a.vertex < b.vertex
+}
+
+// weld sets groups[i] to the first vertex at the same position as vertex i,
+// and returns the number of distinct positions. Positions must be equal, not
+// just close; -0 equals 0. groups must be as long as vertices, and work
+// holds one Key per vertex. It takes O(n log n) time.
+func weld(vertices: view[]scene.Vertex, groups: edit[]u32, work: edit[]Key) -> Result[usize, Error] {
+    count := len(vertices)
+    if len(groups) != count { return Err(Error.Length) }
+    check_positions(vertices)?
+    if len(work) < count { return Err(Error.Capacity) }
+    for i in 0usize..count { work[i] = Key { position: vertices[i].position, vertex: u32(i) } }
+    sort.by(work[0usize:count], before)
+    distinct := 0usize
+    first := 0u32
+    for i in 0usize..count {
+        key := work[i]
+        if i == 0usize || key.position != work[i - 1usize].position {
+            first = key.vertex
+            distinct = distinct + 1usize
+        }
+        groups[usize(key.vertex)] = first
+    }
+    return Ok(distinct)
+}
+
+func side_of(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, a: usize, b: usize, c: usize) -> Option[Side] {
+    match triangle(vertices[a].position, vertices[b].position, vertices[c].position) {
+        Some(face) => {
+            match along(face, uvs[a], uvs[b], uvs[c]) {
+                Some(d) => return Some(d.side)
+                None => return None
+            }
+        }
+        None => return None
+    }
+}
+
+// split_mirrored gives mirrored triangles vertices of their own wherever
+// they share one with an unmirrored triangle, because one vertex cannot hold
+// both handednesses. It returns the number of vertices to add: new vertex
+// len(vertices) + k is a copy of vertex sources[k]. indices already refers to
+// the new vertices, so the caller must append them, and their texture
+// coordinates, before using it.
+//
+// At most len(vertices) are needed, and work holds one u32 per vertex. With
+// too few sources the result is Err(Capacity) and indices is unchanged.
+func split_mirrored(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: edit[]u32, sources: edit[]u32, work: edit[]u32) -> Result[usize, Error] {
+    count := len(vertices)
+    check_positions(vertices)?
+    check_uvs(uvs, count)?
+    check_indices(indices, count)?
+    if len(work) < count { return Err(Error.Capacity) }
+    // First the sides each vertex is used on: bit 0 positive, bit 1 negative.
+    for i in 0usize..count { work[i] = 0u32 }
+    for t in 0usize..len(indices) / 3usize {
+        corners := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
+        bit := 0u32
+        match side_of(vertices, uvs, corners[0usize], corners[1usize], corners[2usize]) {
+            Some(side) => {
+                match side {
+                    Positive => bit = 1u32
+                    Negative => bit = 2u32
+                }
+            }
+            None => { }
+        }
+        for c in corners { work[c] = work[c] | bit }
+    }
+    added := 0usize
+    for i in 0usize..count { if work[i] == 3u32 { added = added + 1usize } }
+    if added > len(sources) || added > 4294967295usize - count { return Err(Error.Capacity) }
+    // Then the vertex that stands for each one on the negative side.
+    next := 0usize
+    for i in 0usize..count {
+        if work[i] == 3u32 {
+            sources[next] = u32(i)
+            work[i] = u32(count + next)
+            next = next + 1usize
+        } else {
+            work[i] = u32(i)
+        }
+    }
+    for t in 0usize..len(indices) / 3usize {
+        match side_of(vertices, uvs, usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])) {
+            Some(side) => {
+                match side {
+                    Positive => { }
+                    Negative => {
+                        for j in 3usize * t..3usize * t + 3usize { indices[j] = work[usize(indices[j])] }
+                    }
+                }
+            }
+            None => { }
+        }
+    }
+    return Ok(added)
+}
+
+// any_perpendicular is some unit vector at a right angle to the unit vector n.
+func any_perpendicular(n: geometry.Vec3) -> geometry.Vec3 {
+    // The axis furthest from n loses the least to the projection.
+    x := larger(n.x, -n.x)
+    y := larger(n.y, -n.y)
+    z := larger(n.z, -n.z)
+    axis := geometry.vec3(0.0f64, 0.0f64, 1.0f64)
+    if x <= y && x <= z {
+        axis = geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+    } else if y <= z {
+        axis = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    }
+    p := axis.subtract(n.scale(axis.dot(n)))
+    return p.over(p.length())
+}
+
+// unit_normal rescales a normal that scene.unit accepted.
+func unit_normal(v: scene.Vertex) -> geometry.Vec3 {
+    n := wide(v.normal)
+    return n.over(n.length())
+}
+
+// tangents fills results, one per vertex, from unit vertex normals and
+// texture coordinates. Each is the average direction of increasing u, laid
+// into the plane of the vertex normal. Triangles whose texture coordinates
+// have no area are skipped like those whose positions have none.
+//
+// Mirrored and unmirrored triangles are never averaged together. Where both
+// use a vertex, it takes the side with the larger total angle, unmirrored on
+// a tie, and counts as mixed; call split_mirrored first to avoid that. A
+// vertex without a direction gets some perpendicular to its normal, with
+// w = 1. work holds two Sums per vertex.
+func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, results: edit[]Tangent, work: edit[]Sum) -> Result[Report, Error] {
+    count := len(vertices)
+    if len(results) != count { return Err(Error.Length) }
+    check_positions(vertices)?
+    check_uvs(uvs, count)?
+    check_indices(indices, count)?
+    for v in vertices { if !scene.unit(v.normal) { return Err(Error.Normal) } }
+    if len(work) / 2usize < count { return Err(Error.Capacity) }
+    clear(work, 2usize * count)
+    report := Report { skipped: 0usize, fallbacks: 0usize, mixed: 0usize }
+    for t in 0usize..len(indices) / 3usize {
+        corners := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
+        used := false
+        match triangle(vertices[corners[0usize]].position, vertices[corners[1usize]].position, vertices[corners[2usize]].position) {
+            Some(face) => {
+                match along(face, uvs[corners[0usize]], uvs[corners[1usize]], uvs[corners[2usize]]) {
+                    Some(d) => {
+                        used = true
+                        offset := 0usize
+                        match d.side {
+                            Positive => { }
+                            Negative => offset = 1usize
+                        }
+                        for j in 0usize..3usize {
+                            n := unit_normal(vertices[corners[j]])
+                            p := d.direction.subtract(n.scale(d.direction.dot(n)))
+                            size := p.length()
+                            // A normal along the direction leaves nothing to add.
+                            if size > flat { accumulate(work[2usize * corners[j] + offset], p.over(size), face.angles[j]) }
+                        }
+                    }
+                    None => { }
+                }
+            }
+            None => { }
+        }
+        if !used { report.skipped = report.skipped + 1usize }
+    }
+    for i in 0usize..count {
+        positive := work[2usize * i]
+        negative := work[2usize * i + 1usize]
+        if positive.weight > 0.0f64 && negative.weight > 0.0f64 { report.mixed = report.mixed + 1usize }
+        n := unit_normal(vertices[i])
+        sum := positive
+        w := 1.0f32
+        if negative.weight > positive.weight {
+            sum = negative
+            w = -1.0f32
+        }
+        d := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+        match settled(sum) {
+            Some(s) => d = s
+            None => {
+                report.fallbacks = report.fallbacks + 1usize
+                d = any_perpendicular(n)
+                w = 1.0f32
+            }
+        }
+        results[i] = Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: w }
+    }
+    return Ok(report)
+}
+
+// bitangent is the direction of increasing v that a shader rebuilds from a
+// normal and a tangent: w * (normal cross tangent).
+func bitangent(normal: scene.Vec3, tangent: Tangent) -> scene.Vec3 {
+    b := scene.cross(normal, scene.xyz(tangent.x, tangent.y, tangent.z))
+    return scene.xyz(tangent.w * b.x, tangent.w * b.y, tangent.w * b.z)
+}

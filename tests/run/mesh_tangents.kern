@@ -1,0 +1,302 @@
+//! phase: 6
+//! expect: output mesh_tangents
+// std/mesh tangents: direction and handedness, mirrored texture coordinates
+// before and after split_mirrored, seams, coordinates with no area, vertices
+// left without a direction, and rejected inputs that must change nothing.
+module t
+import "std/mesh"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func show(label: view[]u8, r: Result[mesh.Report, mesh.Error]) {
+    print_str(label)
+    match r {
+        Ok(report) => {
+            print_str(" skipped ")
+            print_u64(u64(report.skipped))
+            print_str(" fallbacks ")
+            print_u64(u64(report.fallbacks))
+            print_str(" mixed ")
+            print_u64(u64(report.mixed))
+        }
+        Err(e) => show_error(e)
+    }
+    println()
+}
+
+func show_count(label: view[]u8, r: Result[usize, mesh.Error]) {
+    print_str(label)
+    match r {
+        Ok(n) => { print_str(" "); print_u64(u64(n)) }
+        Err(e) => show_error(e)
+    }
+    println()
+}
+
+func show_error(e: mesh.Error) {
+    match e {
+        Length => print_str(" length")
+        Index => print_str(" index")
+        NonFinite => print_str(" non-finite")
+        Normal => print_str(" normal")
+        Capacity => print_str(" capacity")
+    }
+}
+
+func near(a: f32, b: f32) -> bool {
+    d := a - b
+    return d <= 0.0000005f32 && -d <= 0.0000005f32
+}
+
+func near3(a: scene.Vec3, x: f32, y: f32, z: f32) -> bool { return near(a.x, x) && near(a.y, y) && near(a.z, z) }
+
+func is(t: mesh.Tangent, x: f32, y: f32, z: f32, w: f32) -> bool {
+    return near3(scene.xyz(t.x, t.y, t.z), x, y, z) && t.w == w
+}
+
+func up(x: f32, y: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, 0.0f32), scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
+
+// usable is a unit vector perpendicular to the normal with w = 1 or -1.
+func usable(v: scene.Vertex, t: mesh.Tangent) -> bool {
+    d := scene.xyz(t.x, t.y, t.z)
+    return scene.unit(d) && near(scene.dot(d, v.normal), 0.0f32) && (t.w == 1.0f32 || t.w == -1.0f32)
+}
+
+// One square under each of the ways its texture can lie.
+func square() {
+    vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(1.0f32, 1.0f32), up(0.0f32, 1.0f32)]
+    indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    var tangents: [4]mesh.Tangent = zero()
+    var work: [8]mesh.Sum = zero()
+
+    plain := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32), scene.vec2(0.0f32, 1.0f32)]
+    show("plain", mesh.tangents(vertices, plain, indices, tangents, work))
+    ok := true
+    for t in tangents { if !is(t, 1.0f32, 0.0f32, 0.0f32, 1.0f32) { ok = false } }
+    check("plain is +x", ok)
+    check("plain bitangent is +y", near3(mesh.bitangent(vertices[0usize].normal, tangents[0usize]), 0.0f32, 1.0f32, 0.0f32))
+
+    mirrored := [scene.vec2(1.0f32, 0.0f32), scene.vec2(0.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32), scene.vec2(1.0f32, 1.0f32)]
+    show("mirrored", mesh.tangents(vertices, mirrored, indices, tangents, work))
+    ok = true
+    for t in tangents { if !is(t, -1.0f32, 0.0f32, 0.0f32, -1.0f32) { ok = false } }
+    check("mirrored is -x", ok)
+    check("mirrored bitangent is +y", near3(mesh.bitangent(vertices[0usize].normal, tangents[0usize]), 0.0f32, 1.0f32, 0.0f32))
+
+    // A quarter turn, and u a thousand times denser than v.
+    turned := [scene.vec2(0.0f32, 0.0f32), scene.vec2(0.0f32, -1.0f32), scene.vec2(1000.0f32, -1.0f32), scene.vec2(1000.0f32, 0.0f32)]
+    show("turned", mesh.tangents(vertices, turned, indices, tangents, work))
+    check("turned is +y", is(tangents[0usize], 0.0f32, 1.0f32, 0.0f32, 1.0f32) && is(tangents[2usize], 0.0f32, 1.0f32, 0.0f32, 1.0f32))
+
+    // A leaning normal: the tangent leans with it.
+    vertices[0usize].normal = scene.xyz(0.6f32, 0.0f32, 0.8f32)
+    show("leaning", mesh.tangents(vertices, plain, indices, tangents, work))
+    check("leaning", is(tangents[0usize], 0.8f32, 0.0f32, -0.6f32, 1.0f32))
+
+    // A normal along the only direction of u leaves nothing to project.
+    vertices[1usize].normal = scene.xyz(1.0f32, 0.0f32, 0.0f32)
+    show("normal along u", mesh.tangents(vertices, plain, indices, tangents, work))
+    check("normal along u usable", usable(vertices[1usize], tangents[1usize]))
+
+    // The same, but for the rounding of 0.6 and 0.8: what is left is noise.
+    n := scene.xyz(0.6f32, 0.8f32, 0.0f32)
+    slanted := [scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(3.0f32, 4.0f32, 0.0f32), n), scene.vertex(scene.xyz(-4.0f32, 3.0f32, 0.0f32), n)]
+    legs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32)]
+    show("normal nearly along u", mesh.tangents(slanted, legs, indices[0usize:3usize], tangents[0usize:3usize], work))
+}
+
+// Two squares side by side, the right one a mirror image of the left, sharing
+// the vertices 1 and 2 on the line between them.
+func mirror() {
+    var vertices: [12]scene.Vertex = zero()
+    var uvs: [12]scene.Vec2 = zero()
+    for i in 0usize..3usize {
+        vertices[i] = up(f32(i), 0.0f32)
+        vertices[i + 3usize] = up(f32(i), 1.0f32)
+        u := 0.0f32
+        if i == 1usize { u = 1.0f32 }
+        uvs[i] = scene.vec2(u, 0.0f32)
+        uvs[i + 3usize] = scene.vec2(u, 1.0f32)
+    }
+    indices := [0u32, 1u32, 4u32, 0u32, 4u32, 3u32, 1u32, 2u32, 5u32, 1u32, 5u32, 4u32]
+    original := indices
+    var tangents: [12]mesh.Tangent = zero()
+    var work: [24]mesh.Sum = zero()
+    show("shared", mesh.tangents(vertices[0usize:6usize], uvs[0usize:6usize], indices, tangents[0usize:6usize], work))
+    check("left and right", is(tangents[0usize], 1.0f32, 0.0f32, 0.0f32, 1.0f32) && is(tangents[2usize], -1.0f32, 0.0f32, 0.0f32, -1.0f32))
+    check("equal angles choose unmirrored", is(tangents[1usize], 1.0f32, 0.0f32, 0.0f32, 1.0f32))
+
+    var sources: [6]u32 = zero()
+    var sides: [8]u32 = zero()
+    show_count("too few sources", mesh.split_mirrored(vertices[0usize:6usize], uvs[0usize:6usize], indices, sources[0usize:1usize], sides))
+    check("indices untouched", indices == original)
+    n := 6usize
+    match mesh.split_mirrored(vertices[0usize:n], uvs[0usize:n], indices, sources, sides) {
+        Ok(added) => {
+            for k in 0usize..added {
+                from := usize(sources[k])
+                print_str("vertex ")
+                print_u64(u64(n + k))
+                print_str(" copies ")
+                print_u64(u64(from))
+                println()
+                vertices[n + k] = vertices[from]
+                uvs[n + k] = uvs[from]
+            }
+            n = n + added
+        }
+        Err(e) => check("split", false)
+    }
+    print_str("indices")
+    for i in indices { print_str(" "); print_u64(u64(i)) }
+    println()
+    show("split", mesh.tangents(vertices[0usize:n], uvs[0usize:n], indices, tangents[0usize:n], work))
+    check("both sides of the line", is(tangents[1usize], 1.0f32, 0.0f32, 0.0f32, 1.0f32) && is(tangents[6usize], -1.0f32, 0.0f32, 0.0f32, -1.0f32))
+    show_count("split again", mesh.split_mirrored(vertices[0usize:n], uvs[0usize:n], indices, sources, sides))
+}
+
+// The larger angle wins at a shared vertex, whatever the triangle order.
+func larger_side() {
+    vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(1.0f32, 1.0f32), up(-1.0f32, 1.0f32)]
+    // 45 degrees unmirrored, then 90 degrees mirrored, at vertex 0.
+    uvs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32), scene.vec2(3.0f32, 1.0f32)]
+    indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    var tangents: [4]mesh.Tangent = zero()
+    var work: [8]mesh.Sum = zero()
+    show("unequal", mesh.tangents(vertices, uvs, indices, tangents, work))
+    check("mirrored side wins", is(tangents[0usize], -1.0f32, 0.0f32, 0.0f32, -1.0f32))
+}
+
+// A tube of 16 flat sides. The first and last columns share positions but
+// have u = 0 and u = 1, so the seam must not show in either direction.
+func tube() {
+    var vertices: [34]scene.Vertex = zero()
+    var uvs: [34]scene.Vec2 = zero()
+    var indices: [96]u32 = zero()
+    var groups: [34]u32 = zero()
+    var keys: [34]mesh.Key = zero()
+    var work: [68]mesh.Sum = zero()
+    var tangents: [34]mesh.Tangent = zero()
+    x := 1.0f32
+    y := 0.0f32
+    for i in 0usize..17usize {
+        // The last column repeats the first exactly.
+        if i == 16usize {
+            x = 1.0f32
+            y = 0.0f32
+        }
+        for j in 0usize..2usize {
+            vertices[2usize * i + j].position = scene.xyz(x, y, f32(j))
+            uvs[2usize * i + j] = scene.vec2(f32(i) / 16.0f32, f32(j))
+        }
+        nx := 0.9238795f32 * x - 0.38268343f32 * y
+        y = 0.38268343f32 * x + 0.9238795f32 * y
+        x = nx
+    }
+    for i in 0usize..16usize {
+        a := 2u32 * u32(i)
+        corners := [a, a + 2u32, a + 3u32, a, a + 3u32, a + 1u32]
+        for j in 0usize..6usize { indices[6usize * i + j] = corners[j] }
+    }
+    show("open seam", mesh.normals(vertices, indices, work))
+    check("normals differ at the seam", vertices[0usize].normal != vertices[32usize].normal)
+    show_count("tube positions", mesh.weld(vertices, groups, keys))
+    show("closed seam", mesh.smooth_normals(vertices, indices, groups, work))
+    check("normals agree at the seam", vertices[0usize].normal == vertices[32usize].normal && vertices[1usize].normal == vertices[33usize].normal)
+    show("tube", mesh.tangents(vertices, uvs, indices, tangents, work))
+    ok := true
+    for i in 0usize..34usize {
+        v := vertices[i]
+        // Around the axis: z cross the normal, and v runs along z.
+        if !is(tangents[i], -v.normal.y, v.normal.x, 0.0f32, 1.0f32) { ok = false }
+        if !near3(mesh.bitangent(v.normal, tangents[i]), 0.0f32, 0.0f32, 1.0f32) { ok = false }
+    }
+    check("tangents run around", ok)
+}
+
+func degenerate() {
+    vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(0.0f32, 1.0f32)]
+    indices := [0u32, 1u32, 2u32]
+    var tangents: [3]mesh.Tangent = zero()
+    var work: [6]mesh.Sum = zero()
+    point := [scene.vec2(0.5f32, 0.5f32), scene.vec2(0.5f32, 0.5f32), scene.vec2(0.5f32, 0.5f32)]
+    // Collinear but for rounding.
+    line := [scene.vec2(0.1f32, 0.3f32), scene.vec2(0.2f32, 0.6f32), scene.vec2(0.3f32, 0.9f32)]
+    normals := [scene.xyz(1.0f32, 0.0f32, 0.0f32), scene.xyz(0.0f32, 1.0f32, 0.0f32), scene.xyz(0.0f32, 0.0f32, -1.0f32), scene.xyz(0.57735026f32, -0.57735026f32, 0.57735026f32), scene.xyz(0.0f32, 0.6f32, 0.8f32)]
+    ok := true
+    for n in normals {
+        for i in 0usize..3usize { vertices[i].normal = n }
+        match mesh.tangents(vertices, point, indices, tangents, work) {
+            Ok(r) => { if r.skipped != 1usize || r.fallbacks != 3usize { ok = false } }
+            Err(e) => ok = false
+        }
+        for i in 0usize..3usize { if !usable(vertices[i], tangents[i]) || tangents[i].w != 1.0f32 { ok = false } }
+    }
+    check("fallbacks usable", ok)
+    show("texture on a line", mesh.tangents(vertices, line, indices, tangents, work))
+    flat := [0u32, 1u32, 1u32]
+    show("no area", mesh.tangents(vertices, point, flat, tangents, work))
+}
+
+// Positions and texture coordinates at the ends of the f32 range.
+func extremes() {
+    tiny := 1.0f32
+    for i in 0usize..149usize { tiny = tiny * 0.5f32 }
+    large := 1.0f32
+    for i in 0usize..127usize { large = large * 2.0f32 }
+    indices := [0u32, 1u32, 2u32]
+    var tangents: [3]mesh.Tangent = zero()
+    var work: [6]mesh.Sum = zero()
+    ok := true
+    for p in [tiny, large] {
+        for t in [tiny, large] {
+            vertices := [up(-p, 0.0f32), up(p, 0.0f32), up(-p, p)]
+            uvs := [scene.vec2(t, 0.0f32), scene.vec2(-t, 0.0f32), scene.vec2(t, t)]
+            match mesh.tangents(vertices, uvs, indices, tangents, work) {
+                Ok(r) => { if r != (mesh.Report { skipped: 0usize, fallbacks: 0usize, mixed: 0usize }) { ok = false } }
+                Err(e) => ok = false
+            }
+            for a in tangents { if !is(a, -1.0f32, 0.0f32, 0.0f32, -1.0f32) { ok = false } }
+        }
+    }
+    check("extremes", ok)
+}
+
+func rejected() {
+    vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(0.0f32, 1.0f32)]
+    uvs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32)]
+    indices := [0u32, 1u32, 2u32]
+    past := [0u32, 1u32, 2u32, 0u32, 1u32, 3u32]
+    var tangents: [3]mesh.Tangent = zero()
+    var work: [6]mesh.Sum = zero()
+    var sources: [3]u32 = zero()
+    var sides: [3]u32 = zero()
+    show("short uvs", mesh.tangents(vertices, uvs[0usize:2usize], indices, tangents, work))
+    show("short results", mesh.tangents(vertices, uvs, indices, tangents[0usize:2usize], work))
+    show("short work", mesh.tangents(vertices, uvs, indices, tangents, work[0usize:5usize]))
+    show("partial triangle", mesh.tangents(vertices, uvs, past[0usize:5usize], tangents, work))
+    show("index past the end", mesh.tangents(vertices, uvs, past, tangents, work))
+    show_count("split past the end", mesh.split_mirrored(vertices, uvs, past, sources, sides))
+    show_count("split short work", mesh.split_mirrored(vertices, uvs, indices, sources, sides[0usize:2usize]))
+    vertices[1usize].normal = scene.uniform(0.0f32)
+    show("zero normal", mesh.tangents(vertices, uvs, indices, tangents, work))
+    vertices[1usize].normal = vertices[0usize].normal
+    zero32 := 0.0f32
+    uvs[1usize].x = zero32 / zero32
+    show("nan uv", mesh.tangents(vertices, uvs, indices, tangents, work))
+    show_count("split nan uv", mesh.split_mirrored(vertices, uvs, indices, sources, sides))
+    var untouched: [3]mesh.Tangent = zero()
+    check("untouched", tangents == untouched)
+}
+
+func main() -> i32 {
+    square()
+    mirror()
+    larger_side()
+    tube()
+    degenerate()
+    extremes()
+    rejected()
+    return 0i32
+}

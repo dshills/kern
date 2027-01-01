@@ -1,0 +1,48 @@
+plain skipped 0 fallbacks 0 mixed 0
+plain is +x true
+plain bitangent is +y true
+mirrored skipped 0 fallbacks 0 mixed 0
+mirrored is -x true
+mirrored bitangent is +y true
+turned skipped 0 fallbacks 0 mixed 0
+turned is +y true
+leaning skipped 0 fallbacks 0 mixed 0
+leaning true
+normal along u skipped 0 fallbacks 1 mixed 0
+normal along u usable true
+normal nearly along u skipped 0 fallbacks 3 mixed 0
+shared skipped 0 fallbacks 0 mixed 2
+left and right true
+equal angles choose unmirrored true
+too few sources capacity
+indices untouched true
+vertex 6 copies 1
+vertex 7 copies 4
+indices 0 1 4 0 4 3 6 2 5 6 5 7
+split skipped 0 fallbacks 0 mixed 0
+both sides of the line true
+split again 0
+unequal skipped 0 fallbacks 0 mixed 2
+mirrored side wins true
+open seam skipped 0 fallbacks 0 mixed 0
+normals differ at the seam true
+tube positions 32
+closed seam skipped 0 fallbacks 0 mixed 0
+normals agree at the seam true
+tube skipped 0 fallbacks 0 mixed 0
+tangents run around true
+fallbacks usable true
+texture on a line skipped 1 fallbacks 3 mixed 0
+no area skipped 1 fallbacks 3 mixed 0
+extremes true
+short uvs length
+short results length
+short work capacity
+partial triangle length
+index past the end index
+split past the end index
+split short work capacity
+zero normal normal
+nan uv non-finite
+split nan uv non-finite
+untouched true
