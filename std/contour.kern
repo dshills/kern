@@ -1,0 +1,311 @@
+// std/contour: joins the segments of std/section into ordered loops and open
+// paths, for outlines, fills and toolpaths. Imported with
+// `import "std/contour"`; every declaration is exported (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host.
+//
+//     made := section.cut(vertices, indices, plane, 0.0f64, segments)?
+//     match contour.join(segments[0usize:made.count], results, paths, work) {
+//         Ok(r) => for p in paths[0usize:r.loops] { outline(results[p.first:p.first + p.count]) }
+//         Err(e) => report(e)
+//     }
+//
+// A segment follows another when it starts exactly where the other ends, by
+// `==`. There is no tolerance, because std/section gives triangles that share
+// an edge equal points there. No point is moved and no segment is reversed,
+// so the solid stays on the left of each.
+//
+//   - Two segments with the same ends in opposite directions cancel, and
+//     neither is in the result. They enclose nothing. A roof ridge that
+//     touches the plane gives such a pair, and so can two solids that share a
+//     wall.
+//   - A point where one segment ends and one starts joins them. Where more
+//     meet, there are several ways to go on, and the segments do not say
+//     which is right. Such a point is a junction: every path there ends, and
+//     none is chosen. A path that returns to the junction it left is a loop.
+//   - The result depends on the segments, and not on their order.
+//
+// docs/contour.md describes the module and its limits.
+module contour
+
+import "std/scene"
+import "std/section"
+import "std/sort"
+
+// Error reports an input that no section can have, or too little storage.
+union Error {
+    NonFinite  // a coordinate is infinite or NaN
+    Capacity  // work, results or paths is too short, or a segment number does not fit in u32
+}
+
+// End is what a path meets at its first or last point.
+union End {
+    Joined  // its own other end, and nothing else
+    Free  // nothing: the section has a gap, or the mesh an open edge
+    Junction  // several segments that start there, or several that end there
+}
+
+// Path is results[first] to results[first + count - 1], each of which starts
+// where the one before it ends. If closed, the first also starts where the
+// last ends. A closed path has at least 3 segments.
+struct Path { first: usize; count: usize; closed: bool; start: End; finish: End }
+
+// Report counts what became of the segments. count, cancelled and points add
+// up to the number given.
+struct Report {
+    count: usize  // segments written
+    paths: usize  // paths written, the closed ones first
+    loops: usize  // closed paths
+    cancelled: usize  // segments left out because another is their reverse, always an even number
+    points: usize  // segments left out because their ends are equal
+    junctions: usize  // distinct points where paths end because several segments meet
+    gaps: usize  // ends of paths that are Free
+}
+
+// Role is the part of a link in its path, once known.
+union Role { Inner; Loop; Open }
+
+// Link is the storage for one segment. Its contents before a call do not
+// matter, and after it they have no meaning.
+struct Link {
+    segment: section.Segment
+    next: u32  // the link that follows, or none
+    arrivals: u32  // segments that end where this one does
+    counted: bool  // another link with the same end stands for it
+    entered: bool  // some segment ends where this one starts, in the first link from there
+    joined: bool  // this is the next of another link
+    start: End
+    finish: End
+    role: Role  // Loop or Open in the first link of a path
+}
+
+const none: u32 = 4294967295u32
+
+// clean turns -0 into 0, so that equal points also have equal bits.
+func clean(v: scene.Vec3) -> scene.Vec3 { return scene.xyz(v.x + 0.0f32, v.y + 0.0f32, v.z + 0.0f32) }
+
+// before orders points by x, then y, then z.
+func before(a: scene.Vec3, b: scene.Vec3) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    return a.z < b.z
+}
+
+func by_end(a: Link, b: Link) -> bool {
+    if a.segment.end != b.segment.end { return before(a.segment.end, b.segment.end) }
+    if a.segment.start != b.segment.start { return before(a.segment.start, b.segment.start) }
+    return a.segment.triangle < b.segment.triangle
+}
+
+func by_start(a: Link, b: Link) -> bool {
+    if a.segment.start != b.segment.start { return before(a.segment.start, b.segment.start) }
+    if a.segment.end != b.segment.end { return before(a.segment.end, b.segment.end) }
+    return a.segment.triangle < b.segment.triangle
+}
+
+// count_between counts the links from start to end, in links sorted by_end.
+func count_between(links: view[]Link, start: scene.Vec3, end: scene.Vec3) -> usize {
+    low := 0usize
+    high := len(links)
+    while low < high {
+        middle := low + (high - low) / 2usize
+        s := links[middle].segment
+        if before(s.end, end) || (s.end == end && before(s.start, start)) { low = middle + 1usize } else { high = middle }
+    }
+    first := low
+    high = len(links)
+    while low < high {
+        middle := low + (high - low) / 2usize
+        s := links[middle].segment
+        if s.end == end && s.start == start { low = middle + 1usize } else { high = middle }
+    }
+    return low - first
+}
+
+// first_from is the first link that starts at p or after it, in links sorted
+// by_start.
+func first_from(links: view[]Link, p: scene.Vec3) -> usize {
+    low := 0usize
+    high := len(links)
+    while low < high {
+        middle := low + (high - low) / 2usize
+        if before(links[middle].segment.start, p) { low = middle + 1usize } else { high = middle }
+    }
+    return low
+}
+
+// cancel marks the links that an opposite one cancels, in links sorted
+// by_end, and returns how many. Of several equal links, those with the lowest
+// triangles stay.
+func cancel(links: edit[]Link) -> usize {
+    cancelled := 0usize
+    start := 0usize
+    while start < len(links) {
+        s := links[start].segment
+        end := start + 1usize
+        while end < len(links) && links[end].segment.end == s.end && links[end].segment.start == s.start { end = end + 1usize }
+        opposite := count_between(links, s.end, s.start)
+        kept := 0usize
+        if opposite < end - start { kept = end - start - opposite }
+        for i in start + kept..end {
+            // join drops these before next gets its meaning.
+            links[i].next = 0u32
+            cancelled = cancelled + 1usize
+        }
+        start = end
+    }
+    return cancelled
+}
+
+// count_arrivals needs links sorted by_end.
+func count_arrivals(links: edit[]Link) {
+    start := 0usize
+    while start < len(links) {
+        point := links[start].segment.end
+        end := start + 1usize
+        while end < len(links) && links[end].segment.end == point { end = end + 1usize }
+        for i in start..end {
+            links[i].arrivals = u32(end - start)
+            links[i].counted = i != start
+        }
+        start = end
+    }
+}
+
+// connect finds what each link meets at both ends, in links sorted by_start.
+func connect(links: edit[]Link, report: edit[Report]) {
+    for i in 0usize..len(links) {
+        point := links[i].segment.end
+        to := first_from(links, point)
+        if to == len(links) || links[to].segment.start != point {
+            // Nothing starts here.
+            if links[i].arrivals == 1u32 {
+                links[i].finish = End.Free
+                report.gaps = report.gaps + 1usize
+            } else {
+                links[i].finish = End.Junction
+                if !links[i].counted { report.junctions = report.junctions + 1usize }
+            }
+            continue
+        }
+        links[to].entered = true
+        single := to + 1usize == len(links) || links[to + 1usize].segment.start != point
+        if single && links[i].arrivals == 1u32 {
+            links[i].next = u32(to)
+            links[to].joined = true
+        } else {
+            links[i].finish = End.Junction
+        }
+    }
+    start := 0usize
+    while start < len(links) {
+        point := links[start].segment.start
+        end := start + 1usize
+        while end < len(links) && links[end].segment.start == point { end = end + 1usize }
+        if end - start == 1usize && !links[start].entered {
+            links[start].start = End.Free
+            report.gaps = report.gaps + 1usize
+        } else if !links[start].joined {
+            for i in start..end { links[i].start = End.Junction }
+            report.junctions = report.junctions + 1usize
+        }
+        start = end
+    }
+}
+
+// follow marks the links after the first of a path, and returns the last.
+func follow(links: edit[]Link, first: usize) -> usize {
+    at := first
+    while links[at].next != none && usize(links[at].next) != first {
+        at = usize(links[at].next)
+        links[at].joined = false
+    }
+    return at
+}
+
+func begin_path(links: edit[]Link, first: usize, report: edit[Report]) {
+    last := follow(links, first)
+    report.paths = report.paths + 1usize
+    if links[last].segment.end == links[first].segment.start {
+        links[first].role = Role.Loop
+        report.loops = report.loops + 1usize
+    } else {
+        links[first].role = Role.Open
+    }
+}
+
+// find_paths gives the first link of each path its role. Afterwards joined
+// is false everywhere.
+func find_paths(links: edit[]Link, report: edit[Report]) {
+    for i in 0usize..len(links) {
+        if links[i].start != End.Joined { begin_path(links, i, report) }
+    }
+    // What is left are loops without a junction. The first link found of each
+    // is the one that starts at its least point.
+    for i in 0usize..len(links) {
+        if links[i].joined {
+            links[i].joined = false
+            begin_path(links, i, report)
+        }
+    }
+}
+
+// join writes the segments to results, path after path, and a Path for each
+// to paths. Loops come first, then open paths, each in increasing order of
+// the first segment's start, by x, then y, then z. A loop without a junction
+// starts at its least point.
+//
+// work holds one Link per segment, and as many results and paths are always
+// enough. It takes O(n log n) time, whatever the segments are.
+//
+// After an Err, results and paths are as they were.
+func join(segments: view[]section.Segment, results: edit[]section.Segment, paths: edit[]Path, work: edit[]Link) -> Result[Report, Error] {
+    for s in segments { if !scene.finite3(s.start) || !scene.finite3(s.end) { return Err(Error.NonFinite) } }
+    if len(segments) > 4294967295usize || len(work) < len(segments) { return Err(Error.Capacity) }
+
+    report := Report { count: 0usize, paths: 0usize, loops: 0usize, cancelled: 0usize, points: 0usize, junctions: 0usize, gaps: 0usize }
+    used := 0usize
+    for s in segments {
+        if s.start == s.end {
+            report.points = report.points + 1usize
+            continue
+        }
+        segment := section.Segment { start: clean(s.start), end: clean(s.end), triangle: s.triangle }
+        work[used] = Link { segment: segment, next: none, arrivals: 0u32, counted: false, entered: false, joined: false, start: End.Joined, finish: End.Joined, role: Role.Inner }
+        used = used + 1usize
+    }
+    sort.by(work[0usize:used], by_end)
+    report.cancelled = cancel(work[0usize:used])
+    for i in 0usize..used {
+        if work[i].next == none {
+            work[report.count] = work[i]
+            report.count = report.count + 1usize
+        }
+    }
+    if report.count > len(results) { return Err(Error.Capacity) }
+    count_arrivals(work[0usize:report.count])
+    sort.by(work[0usize:report.count], by_start)
+    connect(work[0usize:report.count], report)
+    find_paths(work[0usize:report.count], report)
+    if report.paths > len(paths) { return Err(Error.Capacity) }
+
+    next := 0usize
+    path := 0usize
+    for role in [Role.Loop, Role.Open] {
+        for i in 0usize..report.count {
+            if work[i].role != role { continue }
+            first := next
+            at := i
+            while true {
+                results[next] = work[at].segment
+                next = next + 1usize
+                if work[at].next == none || usize(work[at].next) == i { break }
+                at = usize(work[at].next)
+            }
+            paths[path] = Path { first: first, count: next - first, closed: role == Role.Loop, start: work[i].start, finish: work[at].finish }
+            path = path + 1usize
+        }
+    }
+    return Ok(report)
+}

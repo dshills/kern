@@ -1,0 +1,407 @@
+//! phase: 6
+//! expect: output contour_join
+// std/contour: loops, holes and open paths in any order of segments, opposite
+// and repeated segments, junctions, sliced solids, rejected inputs and
+// storage of exactly the right size.
+module t
+import "std/contour"
+import "std/geometry"
+import "std/scene"
+import "std/section"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func blank_segment() -> section.Segment { return section.Segment { start: scene.uniform(9.0f32), end: scene.uniform(9.0f32), triangle: 9u32 } }
+
+func blank_path() -> contour.Path { return contour.Path { first: 9usize, count: 9usize, closed: false, start: contour.End.Free, finish: contour.End.Free } }
+
+struct Made { results: [64]section.Segment; paths: [64]contour.Path; report: contour.Report }
+
+func run(segments: view[]section.Segment) -> Made {
+    var made: Made = zero()
+    var work: [64]contour.Link = zero()
+    for i in 0usize..64usize {
+        made.results[i] = blank_segment()
+        made.paths[i] = blank_path()
+    }
+    match contour.join(segments, made.results, made.paths, work) {
+        Ok(r) => made.report = r
+        Err(e) => trap()
+    }
+    return made
+}
+
+// sound checks what every result must satisfy.
+func sound(segments: view[]section.Segment, made: view[Made]) -> bool {
+    r := made.report
+    if r.count + r.cancelled + r.points != len(segments) || r.cancelled % 2usize != 0usize { return false }
+    next := 0usize
+    gaps := 0usize
+    for i in 0usize..r.paths {
+        p := made.paths[i]
+        if p.first != next || p.count == 0usize || p.closed != (i < r.loops) { return false }
+        next = next + p.count
+        for j in p.first + 1usize..next { if made.results[j].start != made.results[j - 1usize].end { return false } }
+        if p.closed != (made.results[p.first].start == made.results[next - 1usize].end) { return false }
+        if p.closed && p.count < 3usize { return false }
+        if (p.start == contour.End.Joined) != (p.finish == contour.End.Joined) { return false }
+        if p.start == contour.End.Joined && !p.closed { return false }
+        if p.start == contour.End.Free { gaps = gaps + 1usize }
+        if p.finish == contour.End.Free { gaps = gaps + 1usize }
+    }
+    return next == r.count && gaps == r.gaps && made.results[next] == blank_segment() && made.paths[r.paths] == blank_path()
+}
+
+func shuffle(segments: edit[]section.Segment, state: edit[u32]) {
+    for i in 1usize..len(segments) {
+        state = wrapping_add(wrapping_mul(state, 1664525u32), 1013904223u32)
+        swap_at(segments, i, usize(state >> 8u32) % (i + 1usize))
+    }
+}
+
+func end_name(e: contour.End) {
+    match e {
+        Joined => print_str("joined")
+        Free => print_str("free")
+        Junction => print_str("junction")
+    }
+}
+
+func number(x: f32) { print_i64(i64(x * 100.0f32)) }
+
+func point(v: scene.Vec3) {
+    print_str(" ")
+    number(v.x)
+    print_str(",")
+    number(v.y)
+    if v.z != 0.0f32 { print_str(","); number(v.z) }
+}
+
+func show(label: view[]u8, segments: view[]section.Segment) -> Made {
+    made := run(segments)
+    r := made.report
+    print_str(label)
+    put(": ", r.count)
+    put(" in ", r.paths)
+    put(" paths, loops ", r.loops)
+    put(" cancelled ", r.cancelled)
+    put(" points ", r.points)
+    put(" junctions ", r.junctions)
+    put(" gaps ", r.gaps)
+    println()
+    for p in made.paths[0usize:r.paths] {
+        if p.closed { print_str("  loop ") } else { print_str("  open ") }
+        end_name(p.start)
+        print_str(" ")
+        end_name(p.finish)
+        for s in made.results[p.first:p.first + p.count] { point(s.start) }
+        if !p.closed { point(made.results[p.first + p.count - 1usize].end) }
+        println()
+    }
+    if !sound(segments, made) { check("  sound", false) }
+    var mixed: [64]section.Segment = zero()
+    copy_into(mixed, segments)
+    state := 1u32
+    for i in 0usize..12usize {
+        shuffle(mixed[0usize:len(segments)], state)
+        again := run(mixed[0usize:len(segments)])
+        if again.report != r || again.results != made.results || again.paths != made.paths { check("  same in any order", false) }
+    }
+    return made
+}
+
+func copy_into(to: edit[]section.Segment, from: view[]section.Segment) { for i in 0usize..len(from) { to[i] = from[i] } }
+
+func flat(x0: f32, y0: f32, x1: f32, y1: f32, t: u32) -> section.Segment {
+    return section.Segment { start: scene.xyz(x0, y0, 0.0f32), end: scene.xyz(x1, y1, 0.0f32), triangle: t }
+}
+
+struct List { items: [64]section.Segment; count: usize }
+
+func empty() -> List { return zero[List]() }
+
+func add(list: edit[List], x0: f32, y0: f32, x1: f32, y1: f32) {
+    list.items[list.count] = flat(x0, y0, x1, y1, u32(list.count))
+    list.count = list.count + 1usize
+}
+
+// Counter-clockwise, or clockwise for a hole.
+func square(list: edit[List], x: f32, y: f32, size: f32, hole: bool) {
+    a := x + size
+    b := y + size
+    if hole {
+        add(list, x, y, x, b)
+        add(list, x, b, a, b)
+        add(list, a, b, a, y)
+        add(list, a, y, x, y)
+    } else {
+        add(list, x, y, a, y)
+        add(list, a, y, a, b)
+        add(list, a, b, x, b)
+        add(list, x, b, x, y)
+    }
+}
+
+func show_list(label: view[]u8, list: view[List]) { made := show(label, list.items[0usize:list.count]) }
+
+func plain() {
+    var l: List = empty()
+    show_list("nothing", l)
+    square(l, 0.0f32, 0.0f32, 4.0f32, false)
+    show_list("square", l)
+    square(l, 1.0f32, 1.0f32, 2.0f32, true)
+    show_list("with a hole", l)
+    square(l, 1.5f32, 1.5f32, 1.0f32, false)
+    square(l, -9.0f32, 0.0f32, 1.0f32, false)
+    show_list("with an island and a neighbour", l)
+
+    l = empty()
+    add(l, 5.0f32, 0.0f32, 6.0f32, 0.0f32)
+    show_list("one segment", l)
+    add(l, 6.0f32, 0.0f32, 3.0f32, 1.0f32)
+    add(l, 2.0f32, 0.0f32, 1.0f32, 0.0f32)
+    add(l, 3.0f32, 0.0f32, 2.0f32, 0.0f32)
+    square(l, 8.0f32, 0.0f32, 1.0f32, false)
+    show_list("two open paths and a loop", l)
+}
+
+func opposites() {
+    var l: List = empty()
+    add(l, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    add(l, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    show_list("ridge", l)
+    add(l, 1.0f32, 0.0f32, 2.0f32, 0.0f32)
+    add(l, 2.0f32, 0.0f32, 1.0f32, 0.0f32)
+    show_list("longer ridge", l)
+
+    l = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    square(l, 1.0f32, 0.0f32, 1.0f32, false)
+    show_list("shared wall", l)
+    square(l, 0.0f32, 1.0f32, 1.0f32, false)
+    square(l, 1.0f32, 1.0f32, 1.0f32, false)
+    show_list("four rooms", l)
+
+    l = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    square(l, 0.0f32, 0.0f32, 1.0f32, true)
+    show_list("square and its reverse", l)
+
+    // Three one way and one the other leave two, with the lowest triangles.
+    l = empty()
+    for i in 0usize..3usize { add(l, 0.0f32, 0.0f32, 1.0f32, 0.0f32) }
+    add(l, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    made := show("three against one", l.items[0usize:l.count])
+    check("lowest triangles", made.results[0usize].triangle == 0u32 && made.results[1usize].triangle == 1u32)
+
+    // The reverse covers only half, which is not a coincident edge.
+    l = empty()
+    add(l, 0.0f32, 0.0f32, 2.0f32, 0.0f32)
+    add(l, 2.0f32, 0.0f32, 1.0f32, 0.0f32)
+    show_list("partial overlap", l)
+}
+
+func junctions() {
+    var l: List = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    square(l, 1.0f32, 1.0f32, 1.0f32, false)
+    show_list("touching at a corner", l)
+    square(l, 2.0f32, 0.0f32, 1.0f32, false)
+    show_list("touching at two corners", l)
+    square(l, 1.0f32, -1.0f32, 1.0f32, false)
+    show_list("ring of four", l)
+
+    l = empty()
+    add(l, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    add(l, 1.0f32, 0.0f32, 2.0f32, 1.0f32)
+    add(l, 1.0f32, 0.0f32, 2.0f32, -1.0f32)
+    show_list("fork", l)
+    l = empty()
+    add(l, 0.0f32, 1.0f32, 1.0f32, 0.0f32)
+    add(l, 0.0f32, -1.0f32, 1.0f32, 0.0f32)
+    add(l, 1.0f32, 0.0f32, 2.0f32, 0.0f32)
+    show_list("merge", l)
+    l = empty()
+    add(l, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    add(l, 2.0f32, 0.0f32, 1.0f32, 0.0f32)
+    show_list("head to head", l)
+    l = empty()
+    add(l, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    add(l, 1.0f32, 0.0f32, 2.0f32, 0.0f32)
+    show_list("back to back", l)
+    l = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    add(l, 1.0f32, 1.0f32, 2.0f32, 2.0f32)
+    show_list("loop with a tail", l)
+    l = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    show_list("the same square twice", l)
+}
+
+func zeros() {
+    nothing := 0.0f32
+    minus := -nothing
+    var l: List = empty()
+    add(l, minus, 1.0f32, 0.0f32, minus)
+    add(l, minus, 0.0f32, 1.0f32, 0.0f32)
+    add(l, 1.0f32, minus, 0.0f32, 1.0f32)
+    add(l, minus, 0.0f32, 0.0f32, minus)
+    add(l, 7.0f32, 7.0f32, 7.0f32, 7.0f32)
+    made := show("signed zeros and points", l.items[0usize:l.count])
+    signs := true
+    for s in made.results[0usize:made.report.count] {
+        for x in [s.start.x, s.start.y, s.end.x, s.end.y] { if x == 0.0f32 && 1.0f32 / x < 0.0f32 { signs = false } }
+    }
+    check("zeros are positive", signs)
+}
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
+
+struct Solid { vertices: [32]scene.Vertex; indices: [144]u32; vertex_count: usize; index_count: usize }
+
+// A box, counter-clockwise seen from outside, or from inside for a cavity.
+func add_box(solid: edit[Solid], lo: scene.Vec3, hi: scene.Vec3, cavity: bool) {
+    corners := [at(lo.x, lo.y, lo.z), at(hi.x, lo.y, lo.z), at(lo.x, hi.y, lo.z), at(hi.x, hi.y, lo.z), at(lo.x, lo.y, hi.z), at(hi.x, lo.y, hi.z), at(lo.x, hi.y, hi.z), at(hi.x, hi.y, hi.z)]
+    sides := [1u32, 3u32, 7u32, 1u32, 7u32, 5u32, 0u32, 4u32, 6u32, 0u32, 6u32, 2u32, 2u32, 6u32, 7u32, 2u32, 7u32, 3u32, 0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 4u32, 5u32, 7u32, 4u32, 7u32, 6u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32]
+    base := u32(solid.vertex_count)
+    for i in 0usize..36usize {
+        from := i
+        if cavity { from = 35usize - i }
+        solid.indices[solid.index_count + i] = base + sides[from]
+    }
+    for i in 0usize..8usize { solid.vertices[solid.vertex_count + i] = corners[i] }
+    solid.vertex_count = solid.vertex_count + 8usize
+    solid.index_count = solid.index_count + 36usize
+}
+
+// area is positive for loops counter-clockwise seen from the normal's side.
+func area(loop: view[]section.Segment, normal: geometry.Vec3) -> f64 {
+    var sum: geometry.Vec3 = zero()
+    for s in loop { sum = sum.add(section.wide(s.start).cross(section.wide(s.end))) }
+    return 0.5f64 * sum.dot(normal)
+}
+
+func slice(label: view[]u8, solid: view[Solid], point: geometry.Vec3, normal: geometry.Vec3) {
+    var segments: [64]section.Segment = zero()
+    plane := section.Plane { point: point, normal: normal }
+    match section.cut(solid.vertices[0usize:solid.vertex_count], solid.indices[0usize:solid.index_count], plane, 0.0f64, segments) {
+        Ok(r) => {
+            made := show(label, segments[0usize:r.count])
+            match normal.normalized() {
+                Some(n) => {
+                    print_str("  areas in hundredths")
+                    for p in made.paths[0usize:made.report.loops] {
+                        x := area(made.results[p.first:p.first + p.count], n) * 100.0f64
+                        print_str(" ")
+                        if x < 0.0f64 { print_i64(i64(x - 0.5f64)) } else { print_i64(i64(x + 0.5f64)) }
+                    }
+                    println()
+                }
+                None => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func solids() {
+    up := geometry.vec3(0.0f64, 0.0f64, 1.0f64)
+    middle := geometry.vec3(0.0f64, 0.0f64, 0.5f64)
+    var room: Solid = zero()
+    add_box(room, scene.uniform(0.0f32), scene.xyz(4.0f32, 4.0f32, 2.0f32), false)
+    slice("box", room, middle, up)
+    slice("box from below", room, middle, up.scale(-1.0f64))
+    slice("box on a slant", room, geometry.vec3(2.0f64, 2.0f64, 1.0f64), geometry.vec3(1.0f64, 1.0f64, 1.0f64))
+    slice("top of the box", room, up.scale(2.0f64), up)
+    slice("above the box", room, up.scale(3.0f64), up)
+    add_box(room, scene.xyz(1.0f32, 1.0f32, 0.25f32), scene.xyz(2.0f32, 3.0f32, 1.5f32), true)
+    slice("hollow box", room, middle, up)
+    add_box(room, scene.xyz(4.0f32, 0.0f32, 0.0f32), scene.xyz(5.0f32, 4.0f32, 2.0f32), false)
+    slice("against another", room, middle, up)
+    add_box(room, scene.xyz(5.0f32, 4.0f32, 0.0f32), scene.xyz(6.0f32, 5.0f32, 2.0f32), false)
+    slice("corner to corner", room, middle, up)
+
+    // Without its last side the box has a gap.
+    var open: Solid = zero()
+    add_box(open, scene.uniform(0.0f32), scene.uniform(1.0f32), false)
+    for i in 18usize..30usize { open.indices[i] = open.indices[i + 6usize] }
+    open.index_count = 30usize
+    slice("box without a side", open, middle, up)
+
+    // A roof that the plane touches along its ridge.
+    vertices := [at(0.0f32, 0.0f32, 0.0f32), at(4.0f32, 0.0f32, 0.0f32), at(4.0f32, 2.0f32, 0.0f32), at(0.0f32, 2.0f32, 0.0f32), at(0.0f32, 1.0f32, 1.0f32), at(4.0f32, 1.0f32, 1.0f32)]
+    indices := [0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 2u32, 3u32, 4u32, 2u32, 4u32, 5u32, 1u32, 2u32, 5u32, 3u32, 0u32, 4u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    var roof: Solid = zero()
+    for i in 0usize..6usize { roof.vertices[i] = vertices[i] }
+    for i in 0usize..24usize { roof.indices[i] = indices[i] }
+    roof.vertex_count = 6usize
+    roof.index_count = 24usize
+    slice("roof ridge", roof, up, up)
+    slice("roof below the ridge", roof, middle, up)
+}
+
+// attempt also checks that an Err leaves the results as they were.
+func attempt(label: view[]u8, segments: view[]section.Segment, results: usize, paths: usize, work: usize) {
+    var r: [16]section.Segment = zero()
+    var p: [16]contour.Path = zero()
+    for i in 0usize..16usize {
+        r[i] = blank_segment()
+        p[i] = blank_path()
+    }
+    var w: [16]contour.Link = zero()
+    print_str(label)
+    match contour.join(segments, r[0usize:results], p[0usize:paths], w[0usize:work]) {
+        Ok(report) => print_str(" ok")
+        Err(e) => {
+            match e {
+                NonFinite => print_str(" non-finite")
+                Capacity => print_str(" capacity")
+            }
+            written := false
+            for i in 0usize..16usize { if r[i] != blank_segment() || p[i] != blank_path() { written = true } }
+            if written { print_str(", but written") }
+        }
+    }
+    println()
+}
+
+func rejected() {
+    // 8 segments, of which 6 remain, in 1 loop.
+    var l: List = empty()
+    square(l, 0.0f32, 0.0f32, 1.0f32, false)
+    square(l, 1.0f32, 0.0f32, 1.0f32, false)
+    attempt("exact storage", l.items[0usize:8usize], 6usize, 1usize, 8usize)
+    attempt("short results", l.items[0usize:8usize], 5usize, 1usize, 8usize)
+    attempt("short paths", l.items[0usize:8usize], 6usize, 0usize, 8usize)
+    attempt("short work", l.items[0usize:8usize], 6usize, 1usize, 7usize)
+    attempt("nothing at all", l.items[0usize:0usize], 0usize, 0usize, 0usize)
+    large := 100000000000000000000000000000000000000.0f32
+    infinite := large * large
+    for bad in [infinite, -infinite, infinite - infinite] {
+        for place in 0usize..6usize {
+            broken := l
+            last := broken.items[7usize]
+            if place == 0usize { last.start.x = bad }
+            if place == 1usize { last.start.y = bad }
+            if place == 2usize { last.start.z = bad }
+            if place == 3usize { last.end.x = bad }
+            if place == 4usize { last.end.y = bad }
+            if place == 5usize { last.end.z = bad }
+            broken.items[7usize] = last
+            attempt("not finite", broken.items[0usize:8usize], 16usize, 16usize, 16usize)
+        }
+    }
+}
+
+func main() -> i32 {
+    plain()
+    opposites()
+    junctions()
+    zeros()
+    solids()
+    rejected()
+    return 0i32
+}

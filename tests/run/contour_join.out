@@ -1,0 +1,134 @@
+nothing: 0 in 0 paths, loops 0 cancelled 0 points 0 junctions 0 gaps 0
+square: 4 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0 400,0 400,400 0,400
+with a hole: 8 in 2 paths, loops 2 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0 400,0 400,400 0,400
+  loop joined joined 100,100 100,300 300,300 300,100
+with an island and a neighbour: 16 in 4 paths, loops 4 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined -900,0 -800,0 -800,100 -900,100
+  loop joined joined 0,0 400,0 400,400 0,400
+  loop joined joined 100,100 100,300 300,300 300,100
+  loop joined joined 150,150 250,150 250,250 150,250
+one segment: 1 in 1 paths, loops 0 cancelled 0 points 0 junctions 0 gaps 2
+  open free free 500,0 600,0
+two open paths and a loop: 8 in 3 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 4
+  loop joined joined 800,0 900,0 900,100 800,100
+  open free free 300,0 200,0 100,0
+  open free free 500,0 600,0 300,100
+ridge: 0 in 0 paths, loops 0 cancelled 2 points 0 junctions 0 gaps 0
+longer ridge: 0 in 0 paths, loops 0 cancelled 4 points 0 junctions 0 gaps 0
+shared wall: 6 in 1 paths, loops 1 cancelled 2 points 0 junctions 0 gaps 0
+  loop joined joined 0,0 100,0 200,0 200,100 100,100 0,100
+four rooms: 8 in 1 paths, loops 1 cancelled 8 points 0 junctions 0 gaps 0
+  loop joined joined 0,0 100,0 200,0 200,100 200,200 100,200 0,200 0,100
+square and its reverse: 0 in 0 paths, loops 0 cancelled 8 points 0 junctions 0 gaps 0
+three against one: 2 in 2 paths, loops 0 cancelled 2 points 0 junctions 2 gaps 0
+  open junction junction 0,0 100,0
+  open junction junction 0,0 100,0
+lowest triangles true
+partial overlap: 2 in 1 paths, loops 0 cancelled 0 points 0 junctions 0 gaps 2
+  open free free 0,0 200,0 100,0
+touching at a corner: 8 in 2 paths, loops 2 cancelled 0 points 0 junctions 1 gaps 0
+  loop junction junction 100,100 0,100 0,0 100,0
+  loop junction junction 100,100 200,100 200,200 100,200
+touching at two corners: 12 in 4 paths, loops 2 cancelled 0 points 0 junctions 2 gaps 0
+  loop junction junction 100,100 0,100 0,0 100,0
+  loop junction junction 200,100 200,0 300,0 300,100
+  open junction junction 100,100 200,100
+  open junction junction 200,100 200,200 100,200 100,100
+ring of four: 16 in 8 paths, loops 0 cancelled 0 points 0 junctions 4 gaps 0
+  open junction junction 100,0 100,-100 200,-100 200,0
+  open junction junction 100,0 100,100
+  open junction junction 100,100 0,100 0,0 100,0
+  open junction junction 100,100 200,100
+  open junction junction 200,0 100,0
+  open junction junction 200,0 300,0 300,100 200,100
+  open junction junction 200,100 200,0
+  open junction junction 200,100 200,200 100,200 100,100
+fork: 3 in 3 paths, loops 0 cancelled 0 points 0 junctions 1 gaps 3
+  open free junction 0,0 100,0
+  open junction free 100,0 200,-100
+  open junction free 100,0 200,100
+merge: 3 in 3 paths, loops 0 cancelled 0 points 0 junctions 1 gaps 3
+  open free junction 0,-100 100,0
+  open free junction 0,100 100,0
+  open junction free 100,0 200,0
+head to head: 2 in 2 paths, loops 0 cancelled 0 points 0 junctions 1 gaps 2
+  open free junction 0,0 100,0
+  open free junction 200,0 100,0
+back to back: 2 in 2 paths, loops 0 cancelled 0 points 0 junctions 1 gaps 2
+  open junction free 100,0 0,0
+  open junction free 100,0 200,0
+loop with a tail: 5 in 2 paths, loops 1 cancelled 0 points 0 junctions 1 gaps 1
+  loop junction junction 100,100 0,100 0,0 100,0
+  open junction free 100,100 200,200
+the same square twice: 8 in 8 paths, loops 0 cancelled 0 points 0 junctions 4 gaps 0
+  open junction junction 0,0 100,0
+  open junction junction 0,0 100,0
+  open junction junction 0,100 0,0
+  open junction junction 0,100 0,0
+  open junction junction 100,0 100,100
+  open junction junction 100,0 100,100
+  open junction junction 100,100 0,100
+  open junction junction 100,100 0,100
+signed zeros and points: 3 in 1 paths, loops 1 cancelled 0 points 2 junctions 0 gaps 0
+  loop joined joined 0,0 100,0 0,100
+zeros are positive true
+box: 8 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0,50 100,0,50 400,0,50 400,100,50 400,400,50 100,400,50 0,400,50 0,100,50
+  areas in hundredths 1600
+box from below: 8 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0,50 0,100,50 0,400,50 100,400,50 400,400,50 400,100,50 400,0,50 100,0,50
+  areas in hundredths 1600
+box on a slant: 12 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,300,200 150,150,200 300,0,200 333,0,166 400,0,100 400,66,33 400,100 250,250 100,400 66,400,33 0,400,100 0,333,166
+  areas in hundredths 1212
+top of the box: 4 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0,200 400,0,200 400,400,200 0,400,200
+  areas in hundredths 1600
+above the box: 0 in 0 paths, loops 0 cancelled 0 points 0 junctions 0 gaps 0
+  areas in hundredths
+hollow box: 16 in 2 paths, loops 2 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,0,50 100,0,50 400,0,50 400,100,50 400,400,50 100,400,50 0,400,50 0,100,50
+  loop joined joined 100,100,50 100,140,50 100,300,50 120,300,50 200,300,50 200,140,50 200,100,50 120,100,50
+  areas in hundredths 1600 -200
+against another: 20 in 2 paths, loops 2 cancelled 4 points 0 junctions 0 gaps 0
+  loop joined joined 0,0,50 100,0,50 400,0,50 425,0,50 500,0,50 500,100,50 500,400,50 425,400,50 400,400,50 100,400,50 0,400,50 0,100,50
+  loop joined joined 100,100,50 100,140,50 100,300,50 120,300,50 200,300,50 200,140,50 200,100,50 120,100,50
+  areas in hundredths 2000 -200
+corner to corner: 28 in 3 paths, loops 3 cancelled 4 points 0 junctions 1 gaps 0
+  loop joined joined 100,100,50 100,140,50 100,300,50 120,300,50 200,300,50 200,140,50 200,100,50 120,100,50
+  loop junction junction 500,400,50 425,400,50 400,400,50 100,400,50 0,400,50 0,100,50 0,0,50 100,0,50 400,0,50 425,0,50 500,0,50 500,100,50
+  loop junction junction 500,400,50 525,400,50 600,400,50 600,425,50 600,500,50 525,500,50 500,500,50 500,425,50
+  areas in hundredths -200 2000 100
+box without a side: 6 in 1 paths, loops 0 cancelled 0 points 0 junctions 0 gaps 2
+  open free free 100,0,50 100,50,50 100,100,50 50,100,50 0,100,50 0,50,50 0,0,50
+  areas in hundredths
+roof ridge: 0 in 0 paths, loops 0 cancelled 2 points 0 junctions 0 gaps 0
+  areas in hundredths
+roof below the ridge: 6 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
+  loop joined joined 0,50,50 200,50,50 400,50,50 400,150,50 200,150,50 0,150,50
+  areas in hundredths 400
+exact storage ok
+short results capacity
+short paths capacity
+short work capacity
+nothing at all ok
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
+not finite non-finite
