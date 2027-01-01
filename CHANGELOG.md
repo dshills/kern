@@ -8,6 +8,28 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
+### Runtime
+
+See the [runtime guide](docs/runtime.md#runtime-changes-since-rc1) for
+the changes since RC1 and examples of how they affect programs.
+
+- The Go interpreter now returns short TCP and Unix stream writes like
+  native builds. Check the count or use `write_all`. A UDP receive into
+  an empty buffer consumes one packet and reports its sender. UDP sends
+  across IPv4 and IPv6 families fail consistently.
+- On macOS, a broken pipe with default `SIGPIPE` handling ends the process
+  before a writer can report `EPIPE`. Hosted `f64` text keeps its decimal
+  point when foreign code changes the numeric locale.
+- Parallel Go interpreter runs isolate signals and interrupt signal waits
+  on fatal exits. Captured child output is visible when `try_wait` reports
+  completion. The Go interpreter rounds hosted stack budgets up to pages
+  and skips a second clearing pass for zeroed allocations.
+- Linux x86-64 mutexes cache thread identity and space out checks before
+  parking. The blocking and wake rules are unchanged.
+- The self-hosted compiler uses `process.proc_target()` to identify its
+  running ABI. Native builds reuse verified runtime objects across projects
+  and can compile three parts concurrently on a cache miss.
+
 ### Changed
 
 - The internal methods of `std/sync` are now private to that module.

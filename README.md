@@ -332,6 +332,7 @@ a small render in the terminal.
 | [Kinetic knot](examples/web-graphics/README.md) | Orbit a sculpture and lift one of 1,024 pins. Kern handles interaction in wasm32. Three.js renders through WebGPU or WebGL 2. |
 | [Packet parser](examples/wasm64/README.md) | Pass nine bytes from JavaScript into the same Kern parser on wasm32 and wasm64. |
 | [Kern compiling Kern](docs/self-hosting.md) | Rebuild a hosted compiler, compare two generations and use it to inspect its own code. |
+| [Inside the runtime](docs/runtime.md#runtime-changes-since-rc1) | Follow a short socket write, a mutex handoff or a cold native build. |
 | [Bare metal](docs/freestanding-porting.md) | Bring up a freestanding image on QEMU's AArch64 `virt` or x86-64 `q35` board. |
 
 ## Measurements

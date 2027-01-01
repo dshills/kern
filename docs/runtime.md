@@ -8,6 +8,19 @@ the reasons for the runtime's shape are in
 `docs/decisions/ADR-017-runtime-architecture.md`; each area's tests are
 listed in its report under `docs/reports/runtime-*.md`.
 
+## Runtime changes since RC1
+
+When upgrading from `v0.4.0-rc.1`, **check stream writes first**.
+A program that passed its interpreter tests could silently drop
+bytes under load in a native build.
+
+| What you use | What changed |
+| --- | --- |
+| TCP, Unix streams and UDP | [Short writes and empty receive buffers](#8-files-sockets-signals-child-processes-randomness) now behave consistently across the Go interpreter and native builds. |
+| Pipes and child processes | [Broken pipes on macOS](#3-the-standard-streams) follow the inherited signal policy. [Captured child output](#8-files-sockets-signals-child-processes-randomness) is visible when the parent observes completion. |
+| Native builds and extensions | [Runtime reuse](#building-the-hosted-runtime) can eliminate C compilation across projects. Foreign locale settings no longer change [decimal text](#floating-point-text). |
+| Threads and memory | Linux x86-64 has a new [mutex handoff](#6-synchronization). The Go interpreter rounds [hosted stacks](#5-threads-and-stacks) to pages and skips [redundant zero fills](#7-memory). |
+
 ## 1. Execution environments
 
 Sections 2–13 cover the interpreter and native runtimes. For a library
@@ -24,9 +37,7 @@ The hosted runtime starts at `kern_rt.c`, which includes the interface
 `kern_rt.h`, shared helpers in `rt_local.h` and one file per area (`rt_base.c`,
 `rt_io.c`, `rt_proc.c`, `rt_trap.c`, `rt_alloc.c`, `rt_mem.c`,
 `rt_time.c`, `rt_net.c`, `rt_signal.c`, `rt_rand.c`, `rt_str.c`,
-`rt_sync.c`, `rt_thread.c`, `rt_start.c`). On a release cache miss, the
-self-hosted compiler can compile the preprocessed source in three parallel
-jobs. It retries as one translation unit if a job fails or emits a warning.
+`rt_sync.c`, `rt_thread.c`, `rt_start.c`).
 The linker keeps only what the program reaches. A program that opens
 no socket imports no socket call.
 
@@ -42,6 +53,38 @@ in three ways, all checks: a debug build issues container identity tags,
 keeps a table of live allocations (section 7), and compiles the program
 at a lower optimization level. Nothing else about the runtime depends on
 the level.
+
+### Building the hosted runtime
+
+The self-hosted compiler reuses C support objects across projects for
+ordinary native `build`, `run` and `test` commands. Even the first build
+of a new project can have a warm runtime. Application object reuse
+requires `--cache=DIR`.
+
+1. Kern preprocesses the runtime again to pick up header changes. It
+   checks the source, Clang job and tool metadata against the cache key
+   and verifies the object's checksum.
+2. On an automatic release cache miss, Kern can use an object installed
+   with a local rebuild or a native kit. Moving the kit alone need not
+   invalidate it. Explicit caches stay independent of the installation.
+3. On a miss, release builds and Linux x86-64 debug builds without DWARF
+   can compile three parts in parallel. Kern stores the parts together.
+   An unfamiliar source layout, warning or failed job sends the build
+   back through the single-file path. Debug allocation checks stay enabled.
+
+To measure cold C compilation, set `KERN_NO_RUNTIME_CACHE=1` on the
+compiler command. Clearing the user cache alone can still leave a kit
+hit. The switch preserves explicit LLVM object reuse. See
+[cache locations and exceptions](../selfhost/PLAN.md#reusing-objects-across-builds)
+and [cold and warm measurements](reports/selfhost-compile.md#automatic-runtime-reuse).
+
+### Floating-point text
+
+Hosted `f64` parsing and formatting use a decimal point even if a C
+library selected a comma decimal separator. The runtime creates a
+shared C numeric locale once, selects it on the calling thread during
+conversion, then restores that thread's previous locale. Other threads
+keep their own settings.
 
 ## 2. Startup and exit
 
@@ -105,12 +148,13 @@ one system call each. The default trap handler writes there.
 `io.stdin()`; each first flushes standard output, so a prompt is seen
 before the program waits.
 
-`SIGPIPE` is left as the program found it: with the default disposition a
-write to a pipe nobody reads ends the process before the write returns,
-whichever thread made it (macOS may hand the signal to another thread, so
-the runtime raises it again on the writer); with the signal ignored or caught (`std/signal`) the write is the
-recorded failure. Writes to sockets and to a child's pipes never raise
-it.
+When the reader closes a pipe, the default `SIGPIPE` action ends the
+writer's process. macOS can deliver the signal to another thread. To
+prevent the writer from reporting `EPIPE` first, the runtime raises the
+signal again on the writing thread. It skips this step if the signal
+is ignored, caught, blocked on the writer or suppressed on the descriptor.
+The program keeps its signal policy. Socket sends and writes to a child's
+pipes suppress `SIGPIPE`.
 
 ## 4. Traps
 
@@ -185,6 +229,11 @@ destroyed without a join detaches the thread: when its function returns,
 the runtime destroys the result and frees the record, exactly once,
 whichever of the two happens first.
 
+The Go interpreter rounds hosted stack budgets up to the host page size
+for both `main` and spawned threads. For example, a request for 65,537
+bytes gives a 69,632-byte budget on a host with 4 KiB pages. Freestanding
+interpreter budgets retain the exact byte count.
+
 **Stack size.** Every spawned thread has a stack of the configured size,
 rounded up to a whole page, the same on every host. The size is the first
 of:
@@ -218,20 +267,30 @@ Everything else is built on it.
 
 | | Where | Notes |
 |---|---|---|
-| `Mutex[T]` | runtime | three states in one word; the uncontended lock and unlock are one atomic exchange each and make no system call. A second lock by the holder traps `explicit` |
+| `Mutex[T]` | runtime | three states in one word; an uncontended lock uses compare-and-exchange and unlock uses an exchange, without a system call. A second lock by the holder traps `explicit` |
 | `Condvar` | runtime | a sequence number; `wait` and `wait_ns` release the mutex, park and take it again |
 | `Shared[T]` | runtime | an atomic reference count |
 | `RwLock`, `Once`, `WaitGroup`, `Channel` | `std/sync`, in kern | `RwLock` and `Channel` count waiters to avoid unnecessary wakes. `Once` and `WaitGroup` broadcast on completion. |
 
-On Linux x86-64 and macOS arm64, a thread arriving at a held mutex
-can [retry once](reports/mutex-contention.md) after a short delay if
-the lock word has no wake request. A thread returning from a park or
-condition-variable wait takes the contended path directly. Its unlock
-requests a wake for one waiter, even if it acquired the mutex immediately.
+On Linux x86-64 the runtime caches the thread's identity on first use.
+Subsequent uncontended acquisitions need no function call. A new
+contender that sees a held lock without a wake request can check the
+lock word up to four times, with a shorter delay before the first check.
+It retries acquisition once if the lock looks free and stops probing
+when another waiter marks contention. macOS arm64 keeps a single delay
+before its retry. See the [Linux handoff measurements](reports/optimization-journal.md#linux-x86-64-mutex-handoff).
+
+A thread returning from a park or condition-variable wait takes the
+contended path directly. Its unlock requests a wake for one waiter,
+even if it acquired the mutex immediately.
 
 A trap ends the program, so no lock is ever left poisoned.
 
 ## 7. Memory
+
+The Go interpreter's raw heap already supplies zeroed bytes for mappings
+and zeroed allocations. Skipping a second clear avoids touching every
+page of a large sparse allocation. The bytes a program reads are unchanged.
 
 `SystemAllocator` is the system's `malloc` family (hosted) or a
 first-fit free list over a static arena (freestanding). Its obligations
@@ -267,9 +326,30 @@ system and unmaps it on `free`.
 
 ## 8. Files, sockets, signals, child processes, randomness
 
-Each is a `std` module of kern code over runtime entries that are one
-system call each and return the call's value or the negated error number.
-The modules hold the policy.
+**Stream writes can be short.** Both native code and the Go interpreter
+return after the first successful TCP or Unix stream write. If `write`
+accepts 600 bytes of a 1,024-byte message, resume at offset 600. Sending
+the original buffer again duplicates the prefix. Use `write_all` when
+the caller can wait for the whole buffer to be accepted.
+
+**UDP preserves packet boundaries.** An empty destination still waits
+for one datagram, consumes it and returns its sender with length zero.
+It discards the payload. A timed receive with no packet returns `None`,
+which differs from receiving a packet with zero bytes copied. Sending
+from an IPv4 socket to an IPv6 destination or vice versa fails with
+`EAFNOSUPPORT`. See the [loopback test](../tests/run/net_udp.kern).
+
+**Process identity.** `process.proc_target()` identifies the running
+process ABI. An x86-64 compiler under Rosetta therefore selects x86-64
+by default. The self-hosted compiler can identify the four supported
+Linux and macOS ABIs without spawning `uname`. An unknown ABI returns
+zero and leaves the compiler's fallback probes available.
+
+**Parallel interpreter tests.** Each Go interpreter run has independent
+signal handlers and pending signals. A fatal exit interrupts both timed
+and untimed signal waits. When a child inherits captured streams,
+`try_wait` publishes its output before reporting completion, so a parent
+can print a summary after the child's last line.
 
 - **Errors** are `io.IoErr`, which carries the system's number;
   `io.kind(e)` is the kind, found by the error's name and so the same on
