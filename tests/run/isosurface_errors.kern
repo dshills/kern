@@ -1,0 +1,154 @@
+//! phase: 6
+//! expect: output isosurface_errors
+// std/isosurface on grids without cells, on sizes, positions and samples it
+// must reject without writing a mesh, and on storage that only just fits.
+module t
+import "std/geometry"
+import "std/isosurface"
+import "std/scene"
+import "std/sdf"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+const nan: f64 = 0.0f64 / 0.0f64
+const ten_to_19: f64 = 10000000000000000000.0f64
+const huge: f64 = ten_to_19 * ten_to_19 * 1000.0f64
+const largest_usize: usize = 4294967295usize
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func show(label: view[]u8, r: Result[isosurface.Size, isosurface.Error]) {
+    print_str(label)
+    match r {
+        Ok(size) => {
+            print_str(" vertices ")
+            print_u64(u64(size.vertices))
+            print_str(" indices ")
+            print_u64(u64(size.indices))
+            print_str(" open ")
+            print_u64(u64(size.open))
+        }
+        Err(e) => {
+            match e {
+                Grid => print_str(" grid")
+                Length => print_str(" length")
+                NonFinite => print_str(" non-finite")
+                Capacity => print_str(" capacity")
+            }
+        }
+    }
+    println()
+}
+
+func grid(nx: usize, ny: usize, nz: usize) -> isosurface.Grid {
+    return isosurface.Grid { origin: geometry.vec3(-1.0f64, -1.0f64, -1.0f64), spacing: geometry.vec3(1.0f64, 1.0f64, 1.0f64), nx: nx, ny: ny, nz: nz }
+}
+
+// attempt extracts into marked storage and reports any change after an Err.
+func attempt(label: view[]u8, g: isosurface.Grid, samples: view[]f64, vertex_count: usize, index_count: usize, work_count: usize) {
+    mark := scene.vertex(scene.uniform(7.0f32), scene.uniform(7.0f32))
+    var vertices: [64]scene.Vertex = zero()
+    var indices: [256]u32 = zero()
+    var work: [200]u32 = zero()
+    for i in 0usize..64usize { vertices[i] = mark }
+    for i in 0usize..256usize { indices[i] = 7u32 }
+    for i in 0usize..200usize { work[i] = 4294967295u32 }
+    r := isosurface.extract(g, samples, vertices[0usize:vertex_count], indices[0usize:index_count], work[0usize:work_count])
+    show(label, r)
+    match r {
+        Ok(size) => {
+            for v in vertices[0usize:size.vertices] { if !scene.finite3(v.position) { check("positions finite", false) } }
+            return
+        }
+        Err(e) => { }
+    }
+    for v in vertices { if v != mark { check("vertices kept", false) } }
+    for i in indices { if i != 7u32 { check("indices kept", false) } }
+}
+
+func sampled(r: Result[(), isosurface.Error]) -> bool {
+    match r {
+        Ok(x) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    var ball: [27]f64 = zero()
+    check("sampled", sampled(isosurface.sample(grid(3usize, 3usize, 3usize), |p| sdf.sphere(p, geometry.vec3(0.0f64, 0.0f64, 0.0f64), 0.5f64), ball)))
+    g := grid(3usize, 3usize, 3usize)
+    attempt("ball", g, ball, 64usize, 256usize, 200usize)
+    attempt("exact storage", g, ball, 14usize, 72usize, 144usize)
+    attempt("few vertices", g, ball, 13usize, 72usize, 144usize)
+    attempt("few indices", g, ball, 14usize, 71usize, 144usize)
+    attempt("little work", g, ball, 14usize, 72usize, 143usize)
+
+    var none: [0]f64 = zero()
+    attempt("no samples", grid(0usize, 0usize, 0usize), none, 0usize, 0usize, 0usize)
+    attempt("no layers", grid(largest_usize, largest_usize, 0usize), none, 0usize, 0usize, 0usize)
+    // No outer loop should run for an empty inner dimension.
+    empty_grid := grid(0usize, largest_usize, largest_usize)
+    check("empty sampling", sampled(isosurface.sample(empty_grid, |p| p.x, none)))
+    attempt("no columns", empty_grid, none, 0usize, 0usize, 0usize)
+    attempt("one layer", grid(9usize, 3usize, 1usize), ball, 0usize, 0usize, 0usize)
+    attempt("one sample", grid(1usize, 1usize, 1usize), ball[0usize:1usize], 0usize, 0usize, 0usize)
+
+    attempt("samples missing", g, ball[0usize:26usize], 64usize, 256usize, 200usize)
+    attempt("samples expected", g, none, 64usize, 256usize, 200usize)
+    // The product of these counts passes 2^64.
+    attempt("counts overflow", grid(largest_usize, largest_usize, largest_usize), ball, 64usize, 256usize, 200usize)
+    check("sample length", !sampled(isosurface.sample(g, |p| p.x, ball[0usize:26usize])))
+
+    bad := g
+    for x in [nan, infinity, huge, -huge] {
+        bad = g
+        bad.origin.y = x
+        attempt("origin", bad, ball, 64usize, 256usize, 200usize)
+    }
+    for x in [0.0f64, -1.0f64, nan, infinity, huge, 0.000000001f64] {
+        bad = g
+        bad.spacing.z = x
+        attempt("spacing", bad, ball, 64usize, 256usize, 200usize)
+    }
+    // Neighbours 1 apart are one f32 at 2^25.
+    bad = g
+    bad.origin.x = 33554432.0f64
+    attempt("far away", bad, ball, 64usize, 256usize, 200usize)
+
+    // An empty model is infinitely far away everywhere. That is no error.
+    var field: [27]f64 = zero()
+    for i in 0usize..27usize { field[i] = sdf.empty }
+    attempt("empty model", g, field, 0usize, 0usize, 200usize)
+    for i in 0usize..27usize { field[i] = -infinity }
+    attempt("full", g, field, 0usize, 0usize, 200usize)
+    for i in 0usize..27usize { field[i] = ball[i] }
+    field[0usize] = infinity
+    attempt("infinite corner", g, field, 64usize, 256usize, 200usize)
+    field[0usize] = nan
+    attempt("nan corner", g, field, 64usize, 256usize, 200usize)
+    // No edge joins sample (2, 0, 1) to the only solid one, in the middle.
+    field[0usize] = 1.0f64
+    field[11usize] = nan
+    attempt("nan aside", g, field, 64usize, 256usize, 200usize)
+
+    // Differences between these samples overflow, or are subnormal.
+    for i in 0usize..27usize { field[i] = 1.7f64 * huge_power() }
+    field[13usize] = -1.7f64 * huge_power()
+    attempt("largest samples", g, field, 64usize, 256usize, 200usize)
+    for i in 0usize..27usize { field[i] = tiny_power() }
+    field[13usize] = 0.0f64 - tiny_power()
+    attempt("smallest samples", g, field, 64usize, 256usize, 200usize)
+}
+
+// huge_power is about 1e308.
+func huge_power() -> f64 {
+    x := 1.0f64
+    for i in 0usize..308usize { x = x * 10.0f64 }
+    return x
+}
+
+// tiny_power is the least positive f64.
+func tiny_power() -> f64 {
+    x := 1.0f64
+    for i in 0usize..1074usize { x = x * 0.5f64 }
+    return x
+}

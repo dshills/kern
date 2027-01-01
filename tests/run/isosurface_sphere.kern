@@ -1,0 +1,161 @@
+//! phase: 6
+//! expect: output isosurface_sphere
+// std/isosurface on a ball, sampled off centre with uneven spacing: one
+// closed surface, facing out, within the ball and close to it, with normals
+// along the radii.
+module t
+import "std/geometry"
+import "std/isosurface"
+import "std/mesh"
+import "std/scene"
+import "std/sdf"
+import "std/sort"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func count(label: view[]u8, n: usize) { print_str(label); print_str(" "); print_u64(u64(n)); println() }
+
+func wide(p: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(p.x), f64(p.y), f64(p.z)) }
+
+// Edge is one side of a triangle, with its ends in order and which way the
+// triangle runs along it.
+struct Edge { low: u32; high: u32; up: bool }
+
+func before(a: Edge, b: Edge) -> bool {
+    if a.low != b.low { return a.low < b.low }
+    return a.high < b.high
+}
+
+// Audit is what a mesh's connections and volume say about it.
+struct Audit {
+    balanced: bool  // every edge is run along equally often each way
+    manifold: bool  // exactly once each way
+    used: bool  // every vertex has a triangle, and no triangle repeats one
+    euler: i64  // vertices - edges + triangles
+    volume: f64  // positive when the triangles face out
+}
+
+func audit(vertices: view[]scene.Vertex, indices: view[]u32, edges: edit[]Edge, seen: edit[]bool) -> Audit {
+    r := Audit { balanced: true, manifold: true, used: true, euler: 0i64, volume: 0.0f64 }
+    for v in 0usize..len(vertices) { seen[v] = false }
+    for t in 0usize..len(indices) / 3usize {
+        for s in 0usize..3usize {
+            a := indices[3usize * t + s]
+            b := indices[3usize * t + (s + 1usize) % 3usize]
+            seen[usize(a)] = true
+            if a == b { r.used = false }
+            edges[3usize * t + s] = Edge { low: a, high: b, up: true }
+            if b < a { edges[3usize * t + s] = Edge { low: b, high: a, up: false } }
+        }
+        p := wide(vertices[usize(indices[3usize * t])].position)
+        q := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        s := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        r.volume = r.volume + p.dot(q.cross(s)) / 6.0f64
+    }
+    for v in 0usize..len(vertices) { if !seen[v] { r.used = false } }
+    sort.by(edges[0usize:len(indices)], before)
+    distinct := 0i64
+    at := 0usize
+    while at < len(indices) {
+        end := at
+        ups := 0usize
+        while end < len(indices) && edges[end].low == edges[at].low && edges[end].high == edges[at].high {
+            if edges[end].up { ups = ups + 1usize }
+            end = end + 1usize
+        }
+        if 2usize * ups != end - at { r.balanced = false }
+        if ups != 1usize || end - at != 2usize { r.manifold = false }
+        distinct = distinct + 1i64
+        at = end
+    }
+    r.euler = i64(len(vertices)) - distinct + i64(len(indices) / 3usize)
+    return r
+}
+
+func show(a: Audit) {
+    check("balanced", a.balanced)
+    check("manifold", a.manifold)
+    check("used", a.used)
+    print_str("euler ")
+    print_i64(a.euler)
+    println()
+}
+
+func sampled(r: Result[(), isosurface.Error]) -> bool {
+    match r {
+        Ok(x) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    center := geometry.vec3(5.0f64, -3.0f64, 2.0f64)
+    grid := isosurface.Grid { origin: geometry.vec3(3.83f64, -4.21f64, 0.79f64), spacing: geometry.vec3(0.19f64, 0.2f64, 0.17f64), nx: 13usize, ny: 13usize, nz: 15usize }
+    var samples: [2535]f64 = zero()
+    var work: [2704]u32 = zero()
+    var vertices: [2000]scene.Vertex = zero()
+    var indices: [10000]u32 = zero()
+    var sums: [2000]mesh.Sum = zero()
+    var edges: [10000]Edge = zero()
+    var seen: [2000]bool = zero()
+    check("sampled", sampled(isosurface.sample(grid, |p| sdf.sphere(p, center, 1.0f64), samples)))
+    size := isosurface.Size { vertices: 0usize, indices: 0usize, open: 1usize }
+    match isosurface.measure(grid, samples, work) {
+        Ok(s) => size = s
+        Err(e) => check("measured", false)
+    }
+    match isosurface.extract(grid, samples, vertices, indices, work) {
+        Ok(s) => check("same size", s == size)
+        Err(e) => check("extracted", false)
+    }
+    count("vertices", size.vertices)
+    count("triangles", size.indices / 3usize)
+    count("open", size.open)
+    a := audit(vertices[0usize:size.vertices], indices[0usize:size.indices], edges, seen)
+    show(a)
+    check("volume", a.volume > 3.9f64 && a.volume < 4.18879f64)
+    check("rest untouched", vertices[size.vertices] == zero[scene.Vertex]() && indices[size.indices] == 0u32)
+
+    // The distance to a point is convex, so interpolating overstates it and
+    // every vertex falls inside the ball, by at most about L^2 / 8 for an
+    // edge of length L.
+    inside := true
+    close := true
+    low := geometry.vec3(9.0f64, 9.0f64, 9.0f64)
+    high := geometry.vec3(-9.0f64, -9.0f64, -9.0f64)
+    for v in vertices[0usize:size.vertices] {
+        p := wide(v.position)
+        r := p.subtract(center).length()
+        if r > 1.000001f64 { inside = false }
+        if r < 0.98f64 { close = false }
+        if p.x < low.x { low.x = p.x }
+        if p.y < low.y { low.y = p.y }
+        if p.z < low.z { low.z = p.z }
+        if p.x > high.x { high.x = p.x }
+        if p.y > high.y { high.y = p.y }
+        if p.z > high.z { high.z = p.z }
+    }
+    check("inside", inside)
+    check("close", close)
+    from := low.subtract(center)
+    to := high.subtract(center)
+    check("bounds", from.x < -0.98f64 && from.y < -0.98f64 && from.z < -0.98f64 && to.x > 0.98f64 && to.y > 0.98f64 && to.z > 0.98f64)
+
+    facing := true
+    for t in 0usize..size.indices / 3usize {
+        p := wide(vertices[usize(indices[3usize * t])].position)
+        q := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        s := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        if q.subtract(p).cross(s.subtract(p)).dot(p.subtract(center)) <= 0.0f64 { facing = false }
+    }
+    check("facing out", facing)
+    match mesh.normals(vertices[0usize:size.vertices], indices[0usize:size.indices], sums) {
+        Ok(report) => check("ordinary", report.skipped == 0usize && report.fallbacks == 0usize)
+        Err(e) => check("normals", false)
+    }
+    radial := true
+    for v in vertices[0usize:size.vertices] {
+        if !scene.unit(v.normal) || wide(v.normal).dot(wide(v.position).subtract(center)) < 0.95f64 { radial = false }
+    }
+    check("radial normals", radial)
+}

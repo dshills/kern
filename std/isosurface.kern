@@ -1,0 +1,336 @@
+// std/isosurface: indexed triangles for the zero surface of a sampled field.
+// Imported with `import "std/isosurface"`; every declaration is exported
+// (spec/types.md §1). The guide is docs/isosurface.md.
+//
+//     isosurface.sample(grid, model, samples)?
+//     size := isosurface.measure(grid, samples, work)?
+//     isosurface.extract(grid, samples, vertices, indices, work)?
+//     mesh.normals(vertices[0usize:size.vertices], indices[0usize:size.indices], sums)?
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes, and std/mesh computes their normals.
+//
+// The method is marching tetrahedra. Each cube of eight samples is cut into
+// six tetrahedra around its diagonal, and the field is taken to be linear in
+// each. Neighbouring cubes cut their common face the same way, so there are
+// no cracks and no ambiguous cases.
+//
+// Conventions, the same for every function:
+//   - Samples are signed as in std/sdf: negative inside a solid, positive
+//     outside. Zero belongs to the solid. Any field with such signs will do;
+//     it need not be a distance.
+//   - Samples are stored with x varying fastest, then y, then z.
+//   - Triangles are counter-clockwise seen from outside, as in std/mesh.
+//   - All inputs are checked before anything is written. After an Err, the
+//     vertices and indices are as they were. Scratch storage may not be.
+module isosurface
+
+import "std/geometry"
+import "std/scene"
+
+// Error reports an input that has no mesh, or too little storage.
+union Error {
+    Grid  // a position is not finite in f32, or f32 cannot tell neighbours apart
+    Length  // the number of samples is not nx * ny * nz
+    NonFinite  // a sample is NaN, or the surface lies next to an infinite one
+    Capacity  // storage is too short, or u32 cannot count the vertices or indices
+}
+
+// Grid places samples in space. Sample (i, j, k) is at
+// origin + (i, j, k) * spacing, and the counts are of samples, not cells. A
+// grid with fewer than two samples along some axis has no cells, and its
+// mesh is empty.
+struct Grid { origin: geometry.Vec3; spacing: geometry.Vec3; nx: usize; ny: usize; nz: usize }
+
+impl Grid {
+    // point is the position of sample (i, j, k).
+    func point(view self, i: usize, j: usize, k: usize) -> geometry.Vec3 {
+        return geometry.vec3(self.origin.x + f64(i) * self.spacing.x, self.origin.y + f64(j) * self.spacing.y, self.origin.z + f64(k) * self.spacing.z)
+    }
+
+    // samples is how many samples the grid has, or None if usize cannot say.
+    func samples(view self) -> Option[usize] {
+        if self.nx == 0usize || self.ny == 0usize || self.nz == 0usize { return Some(0usize) }
+        match checked_mul(self.nx, self.ny) {
+            Some(layer) => return checked_mul(layer, self.nz)
+            None => return None
+        }
+    }
+
+    func has_cells(view self) -> bool { return self.nx > 1usize && self.ny > 1usize && self.nz > 1usize }
+}
+
+// Size is the extent of a mesh.
+struct Size {
+    vertices: usize
+    indices: usize  // three for each triangle
+    open: usize  // solid samples on the outside of the grid; 0 means the mesh is closed
+}
+
+// slots is the number of scratch entries for each sample of a layer: one
+// for a vertex at the sample itself, and one for each of the seven edges
+// that lead from it to higher samples.
+const slots: usize = 8usize
+
+// work_per_sample times nx * ny is the scratch storage measure and extract
+// need: two layers of slots.
+const work_per_sample: usize = 2usize * slots
+
+// snap is 2^-16. A crossing within this fraction of an edge from a sample
+// becomes a vertex at the sample, shared by all its edges. Otherwise a
+// surface through a sample, or within rounding of one, would leave slivers
+// without a direction there.
+const snap: f64 = 0.0000152587890625f64
+
+const limit: usize = 4294967295usize
+
+// The corners of a cell are numbered 0 to 7. Bit 0 of the number is the
+// offset in x, bit 1 in y and bit 2 in z.
+
+// Slot names a mesh vertex: the sample that owns it and a direction from
+// there, 0 for the sample itself. An edge belongs to its lower end, so every
+// tetrahedron around it finds the same slot.
+struct Slot { corner: usize; direction: usize }
+
+// Cell is the lowest sample of a cube and the eight values at its corners.
+struct Cell { i: usize; j: usize; k: usize; values: [8]f64 }
+
+func solid(x: f64) -> bool { return x <= 0.0f64 }
+
+// axis_ok checks that the positions along one axis stay finite and distinct
+// when stored as f32.
+func axis_ok(origin: f64, spacing: f64, count: usize) -> bool {
+    if !geometry.finite(origin) || !geometry.finite(spacing) || !(spacing > 0.0f64) { return false }
+    previous := f32(origin)
+    if !scene.finite(previous) { return false }
+    for i in 1usize..count {
+        next := f32(origin + f64(i) * spacing)
+        if !scene.finite(next) || next <= previous { return false }
+        previous = next
+    }
+    return true
+}
+
+func check_grid(grid: Grid, samples: usize) -> Result[(), Error] {
+    match grid.samples() {
+        Some(n) => { if n != samples { return Err(Error.Length) } }
+        None => return Err(Error.Length)
+    }
+    // Only now are the counts known to be no longer than real storage.
+    if samples == 0usize { return Ok(()) }
+    if !axis_ok(grid.origin.x, grid.spacing.x, grid.nx) { return Err(Error.Grid) }
+    if !axis_ok(grid.origin.y, grid.spacing.y, grid.ny) { return Err(Error.Grid) }
+    if !axis_ok(grid.origin.z, grid.spacing.z, grid.nz) { return Err(Error.Grid) }
+    return Ok(())
+}
+
+// sample fills samples with a field's value at every point of the grid.
+// The samples must number exactly nx * ny * nz.
+func sample(grid: Grid, field: closure(geometry.Vec3) -> f64, samples: edit[]f64) -> Result[(), Error] {
+    check_grid(grid, len(samples))?
+    if len(samples) == 0usize { return Ok(()) }
+    at := 0usize
+    for k in 0usize..grid.nz {
+        for j in 0usize..grid.ny {
+            for i in 0usize..grid.nx {
+                samples[at] = field(grid.point(i, j, k))
+                at = at + 1usize
+            }
+        }
+    }
+    return Ok(())
+}
+
+// measure is the exact size of the mesh that extract would write. work
+// holds work_per_sample * nx * ny entries, whose contents do not matter. A
+// grid without cells needs none.
+func measure(grid: Grid, samples: view[]f64, work: edit[]u32) -> Result[Size, Error] {
+    check_grid(grid, len(samples))?
+    if len(samples) == 0usize { return Ok(Size { vertices: 0usize, indices: 0usize, open: 0usize }) }
+    open := 0usize
+    at := 0usize
+    for k in 0usize..grid.nz {
+        for j in 0usize..grid.ny {
+            for i in 0usize..grid.nx {
+                x := samples[at]
+                if x != x { return Err(Error.NonFinite) }
+                edge := i == 0usize || j == 0usize || k == 0usize || i + 1usize == grid.nx || j + 1usize == grid.ny || k + 1usize == grid.nz
+                if edge && solid(x) { open = open + 1usize }
+                at = at + 1usize
+            }
+        }
+    }
+    var vertices: [0]scene.Vertex = zero()
+    var indices: [0]u32 = zero()
+    size := march(grid, samples, vertices, indices, work, false)?
+    size.open = open
+    return Ok(size)
+}
+
+// extract writes the mesh and returns its size; what follows in vertices and
+// indices is left alone. Every vertex is used by some triangle. The normals
+// are zero, which scene.Writer rejects: call mesh.normals next.
+//
+// It measures first, so that a mesh that does not fit writes nothing. work
+// is as for measure.
+func extract(grid: Grid, samples: view[]f64, vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32) -> Result[Size, Error] {
+    size := measure(grid, samples, work)?
+    if size.vertices > len(vertices) || size.indices > len(indices) { return Err(Error.Capacity) }
+    march(grid, samples, vertices, indices, work, true)?
+    return Ok(size)
+}
+
+// march visits every cell, and only counts unless write is set. The scratch
+// storage holds the slots of the samples below and above the current layer
+// of cells: 0, or one more than a vertex number.
+func march(grid: Grid, samples: view[]f64, vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32, write: bool) -> Result[Size, Error] {
+    size := Size { vertices: 0usize, indices: 0usize, open: 0usize }
+    if !grid.has_cells() { return Ok(size) }
+    layer := grid.nx * grid.ny
+    if len(work) / work_per_sample < layer { return Err(Error.Capacity) }
+    for s in 0usize..slots * layer { work[s] = 0u32 }
+    for k in 0usize..grid.nz - 1usize {
+        above := slots * layer * ((k + 1usize) % 2usize)
+        for s in above..above + slots * layer { work[s] = 0u32 }
+        for j in 0usize..grid.ny - 1usize {
+            for i in 0usize..grid.nx - 1usize {
+                cell := Cell { i: i, j: j, k: k, values: zero[[8]f64]() }
+                inside := 0usize
+                for c in 0usize..8usize {
+                    cell.values[c] = samples[sample_of(grid, cell, c)]
+                    if solid(cell.values[c]) { inside = inside + 1usize }
+                }
+                if inside != 0usize && inside != 8usize { cube(grid, cell, size, vertices, indices, work, write)? }
+            }
+        }
+    }
+    return Ok(size)
+}
+
+func sample_of(grid: Grid, cell: Cell, corner: usize) -> usize {
+    i := cell.i + corner % 2usize
+    j := cell.j + corner / 2usize % 2usize
+    k := cell.k + corner / 4usize
+    return (k * grid.ny + j) * grid.nx + i
+}
+
+// cube cuts a cell into the six tetrahedra whose corners climb from 0 to 7
+// one axis at a time. Those that take the axes in an odd order are mirror
+// images of the others.
+func cube(grid: Grid, cell: Cell, size: edit[Size], vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32, write: bool) -> Result[(), Error] {
+    for first in 0usize..3usize {
+        for turn in 1usize..3usize {
+            a := 1usize << u32(first)
+            b := 1usize << u32((first + turn) % 3usize)
+            // turn 1 is an even order, such as x, y, z, and turn 2 an odd one
+            tetrahedron(grid, cell, [0usize, a, a + b, 7usize], turn == 2usize, size, vertices, indices, work, write)?
+        }
+    }
+    return Ok(())
+}
+
+// tetrahedron emits the one or two triangles that part the solid corners
+// from the others. They are written for corners in right-handed order and
+// turned over when mirrored.
+func tetrahedron(grid: Grid, cell: Cell, corners: [4]usize, mirrored: bool, size: edit[Size], vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32, write: bool) -> Result[(), Error] {
+    mask := 0usize
+    for c in 0usize..4usize { if solid(cell.values[corners[c]]) { mask = mask + (1usize << u32(c)) } }
+    if mask == 0usize || mask == 15usize { return Ok(()) }
+    // An even permutation that puts the odd one out, or the solid pair, first.
+    order := [0usize, 1usize, 2usize, 3usize]
+    if mask == 2usize || mask == 13usize { order = [1usize, 0usize, 3usize, 2usize] }
+    if mask == 4usize || mask == 11usize { order = [2usize, 3usize, 0usize, 1usize] }
+    if mask == 8usize || mask == 7usize { order = [3usize, 2usize, 1usize, 0usize] }
+    if mask == 5usize { order = [0usize, 2usize, 3usize, 1usize] }
+    if mask == 9usize { order = [0usize, 3usize, 1usize, 2usize] }
+    if mask == 6usize { order = [1usize, 2usize, 0usize, 3usize] }
+    if mask == 10usize { order = [1usize, 3usize, 2usize, 0usize] }
+    if mask == 12usize { order = [2usize, 3usize, 0usize, 1usize] }
+    a := corners[order[0usize]]
+    b := corners[order[1usize]]
+    c := corners[order[2usize]]
+    d := corners[order[3usize]]
+    if mask == 3usize || mask == 5usize || mask == 6usize || mask == 9usize || mask == 10usize || mask == 12usize {
+        ac := crossing(cell, a, c)?
+        ad := crossing(cell, a, d)?
+        bd := crossing(cell, b, d)?
+        bc := crossing(cell, b, c)?
+        triangle(grid, cell, ac, ad, bd, mirrored, size, vertices, indices, work, write)?
+        return triangle(grid, cell, ac, bd, bc, mirrored, size, vertices, indices, work, write)
+    }
+    // One solid corner, or one that is not, which faces the other way.
+    alone := solid(cell.values[a])
+    ab := crossing(cell, a, b)?
+    ac := crossing(cell, a, c)?
+    ad := crossing(cell, a, d)?
+    return triangle(grid, cell, ab, ac, ad, mirrored == alone, size, vertices, indices, work, write)
+}
+
+// fraction is how far from value a to value b the field reaches zero, where
+// one is solid and the other is not.
+func fraction(a: f64, b: f64) -> f64 {
+    whole := a - b
+    if geometry.finite(whole) { return a / whole }
+    return a * 0.5f64 / (a * 0.5f64 - b * 0.5f64)
+}
+
+// crossing is the vertex on the edge between two corners, or at one of them
+// when it is as good as there.
+func crossing(cell: Cell, p: usize, q: usize) -> Result[Slot, Error] {
+    low := p & q
+    high := p | q
+    a := cell.values[low]
+    b := cell.values[high]
+    if !geometry.finite(a) || !geometry.finite(b) { return Err(Error.NonFinite) }
+    t := fraction(a, b)
+    if t <= snap { return Ok(Slot { corner: low, direction: 0usize }) }
+    if 1.0f64 - t <= snap { return Ok(Slot { corner: high, direction: 0usize }) }
+    return Ok(Slot { corner: low, direction: high - low })
+}
+
+// triangle drops one whose corners snapped together. Its remaining edges
+// then run both ways between two vertices, so dropping it opens no gap.
+func triangle(grid: Grid, cell: Cell, a: Slot, b: Slot, c: Slot, flip: bool, size: edit[Size], vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32, write: bool) -> Result[(), Error] {
+    if a == b || b == c || c == a { return Ok(()) }
+    if limit - size.indices < 3usize { return Err(Error.Capacity) }
+    at := size.indices
+    size.indices = at + 3usize
+    va := vertex(grid, cell, a, size, vertices, work, write)?
+    vb := vertex(grid, cell, b, size, vertices, work, write)?
+    vc := vertex(grid, cell, c, size, vertices, work, write)?
+    if write {
+        indices[at] = va
+        if flip {
+            indices[at + 1usize] = vc
+            indices[at + 2usize] = vb
+        } else {
+            indices[at + 1usize] = vb
+            indices[at + 2usize] = vc
+        }
+    }
+    return Ok(())
+}
+
+// vertex is the number of a slot's vertex, which it creates on first use.
+func vertex(grid: Grid, cell: Cell, slot: Slot, size: edit[Size], vertices: edit[]scene.Vertex, work: edit[]u32, write: bool) -> Result[u32, Error] {
+    i := cell.i + slot.corner % 2usize
+    j := cell.j + slot.corner / 2usize % 2usize
+    k := cell.k + slot.corner / 4usize
+    place := ((k % 2usize * grid.ny + j) * grid.nx + i) * slots + slot.direction
+    if work[place] != 0u32 { return Ok(work[place] - 1u32) }
+    number := size.vertices
+    if number == limit { return Err(Error.Capacity) }
+    if write {
+        p := grid.point(i, j, k)
+        if slot.direction != 0usize {
+            t := fraction(cell.values[slot.corner], cell.values[slot.corner + slot.direction])
+            q := grid.point(i + slot.direction % 2usize, j + slot.direction / 2usize % 2usize, k + slot.direction / 4usize)
+            p = p.add(q.subtract(p).scale(t))
+        }
+        vertices[number] = scene.vertex(scene.xyz(f32(p.x), f32(p.y), f32(p.z)), scene.uniform(0.0f32))
+    }
+    size.vertices = number + 1usize
+    work[place] = u32(size.vertices)
+    return Ok(u32(number))
+}

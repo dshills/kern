@@ -1,0 +1,80 @@
+box
+sampled true
+vertices 26
+triangles 48
+distinct true
+area 24
+balanced true
+manifold true
+used true
+euler 2
+volume true
+nearly
+sampled true
+vertices 26
+triangles 48
+distinct true
+area 24
+balanced true
+manifold true
+used true
+euler 2
+volume true
+nearly
+sampled true
+vertices 26
+triangles 48
+distinct true
+area 24
+balanced true
+manifold true
+used true
+euler 2
+volume true
+short
+sampled true
+vertices 14
+triangles 24
+distinct true
+area 14
+balanced true
+manifold true
+used true
+euler 2
+smaller true
+touching
+sampled true
+vertices 26
+triangles 48
+distinct true
+area 24
+balanced true
+manifold true
+used true
+euler 2
+volume true
+flat
+sampled true
+vertices 9
+triangles 16
+distinct true
+area 8
+balanced true
+used true
+volume true
+point
+sampled true
+vertices 0
+triangles 0
+distinct true
+area 0
+segment
+sampled true
+vertices 0
+triangles 0
+distinct true
+area 0
+patterns manifold true
+patterns balanced true
+patterns used true
+patterns face out true

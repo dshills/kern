@@ -1,0 +1,233 @@
+//! phase: 6
+//! expect: output isosurface_zeros
+// std/isosurface where the surface runs through samples: a box on the grid,
+// the same box a rounding error away, solids that touch, solids without
+// volume, and every way to fill a cube.
+module t
+import "std/geometry"
+import "std/isosurface"
+import "std/mesh"
+import "std/scene"
+import "std/sdf"
+import "std/sort"
+import "std/spatial"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func count(label: view[]u8, n: usize) { print_str(label); print_str(" "); print_u64(u64(n)); println() }
+
+func wide(p: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(p.x), f64(p.y), f64(p.z)) }
+
+// Edge is one side of a triangle, with its ends in order and which way the
+// triangle runs along it.
+struct Edge { low: u32; high: u32; up: bool }
+
+func before(a: Edge, b: Edge) -> bool {
+    if a.low != b.low { return a.low < b.low }
+    return a.high < b.high
+}
+
+// Audit is what a mesh's connections and volume say about it.
+struct Audit {
+    balanced: bool  // every edge is run along equally often each way
+    manifold: bool  // exactly once each way
+    used: bool  // every vertex has a triangle, and no triangle repeats one
+    euler: i64  // vertices - edges + triangles
+    volume: f64  // positive when the triangles face out
+}
+
+func audit(vertices: view[]scene.Vertex, indices: view[]u32, edges: edit[]Edge, seen: edit[]bool) -> Audit {
+    r := Audit { balanced: true, manifold: true, used: true, euler: 0i64, volume: 0.0f64 }
+    for v in 0usize..len(vertices) { seen[v] = false }
+    for t in 0usize..len(indices) / 3usize {
+        for s in 0usize..3usize {
+            a := indices[3usize * t + s]
+            b := indices[3usize * t + (s + 1usize) % 3usize]
+            seen[usize(a)] = true
+            if a == b { r.used = false }
+            edges[3usize * t + s] = Edge { low: a, high: b, up: true }
+            if b < a { edges[3usize * t + s] = Edge { low: b, high: a, up: false } }
+        }
+        p := wide(vertices[usize(indices[3usize * t])].position)
+        q := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        s := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        r.volume = r.volume + p.dot(q.cross(s)) / 6.0f64
+    }
+    for v in 0usize..len(vertices) { if !seen[v] { r.used = false } }
+    sort.by(edges[0usize:len(indices)], before)
+    distinct := 0i64
+    at := 0usize
+    while at < len(indices) {
+        end := at
+        ups := 0usize
+        while end < len(indices) && edges[end].low == edges[at].low && edges[end].high == edges[at].high {
+            if edges[end].up { ups = ups + 1usize }
+            end = end + 1usize
+        }
+        if 2usize * ups != end - at { r.balanced = false }
+        if ups != 1usize || end - at != 2usize { r.manifold = false }
+        distinct = distinct + 1i64
+        at = end
+    }
+    r.euler = i64(len(vertices)) - distinct + i64(len(indices) / 3usize)
+    return r
+}
+
+func show(a: Audit) {
+    check("balanced", a.balanced)
+    check("manifold", a.manifold)
+    check("used", a.used)
+    print_str("euler ")
+    print_i64(a.euler)
+    println()
+}
+
+func grid(n: usize) -> isosurface.Grid {
+    return isosurface.Grid { origin: geometry.vec3(0.0f64, 0.0f64, 0.0f64), spacing: geometry.vec3(1.0f64, 1.0f64, 1.0f64), nx: n, ny: n, nz: n }
+}
+
+func box(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> spatial.Aabb {
+    return spatial.Aabb { min: geometry.vec3(x0, y0, z0), max: geometry.vec3(x1, y1, z1) }
+}
+
+// build returns the audit of the mesh of a 5 by 5 by 5 grid, and prints its
+// size, its area and how many of its positions differ.
+func build(samples: view[]f64) -> Audit {
+    var work: [400]u32 = zero()
+    var vertices: [800]scene.Vertex = zero()
+    var indices: [4000]u32 = zero()
+    var edges: [4000]Edge = zero()
+    var seen: [800]bool = zero()
+    var groups: [800]u32 = zero()
+    var keys: [800]mesh.Key = zero()
+    size := isosurface.Size { vertices: 0usize, indices: 0usize, open: 0usize }
+    match isosurface.extract(grid(5usize), samples, vertices, indices, work) {
+        Ok(s) => size = s
+        Err(e) => check("extracted", false)
+    }
+    count("vertices", size.vertices)
+    count("triangles", size.indices / 3usize)
+    match mesh.weld(vertices[0usize:size.vertices], groups[0usize:size.vertices], keys) {
+        Ok(n) => check("distinct", n == size.vertices)
+        Err(e) => check("welded", false)
+    }
+    area := 0.0f64
+    for t in 0usize..size.indices / 3usize {
+        p := wide(vertices[usize(indices[3usize * t])].position)
+        q := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        s := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        area = area + q.subtract(p).cross(s.subtract(p)).length() * 0.5f64
+    }
+    print_str("area ")
+    print_i64(i64(area + 0.000001f64))
+    println()
+    return audit(vertices[0usize:size.vertices], indices[0usize:size.indices], edges, seen)
+}
+
+func near(a: f64, b: f64) -> bool { return a - b < 0.000001f64 && b - a < 0.000001f64 }
+
+func fill(samples: edit[]f64, field: closure(geometry.Vec3) -> f64) {
+    check("sampled", sampled(isosurface.sample(grid(5usize), field, samples)))
+}
+
+// patterns meshes a cube of eight values with a layer of outside around it,
+// for each of many fillings.
+func patterns() {
+    var work: [256]u32 = zero()
+    var vertices: [300]scene.Vertex = zero()
+    var indices: [2000]u32 = zero()
+    var edges: [2000]Edge = zero()
+    var seen: [300]bool = zero()
+    var samples: [64]f64 = zero()
+    manifold := true
+    balanced := true
+    used := true
+    positive := true
+    state := 1u32
+    choices := [-1.0f64, -0.1f64, -0.00001f64, 0.0f64, 0.00001f64, 0.1f64, 1.0f64]
+    for n in 0usize..356usize {
+        for s in 0usize..64usize { samples[s] = 1.0f64 }
+        for c in 0usize..8usize {
+            at := ((1usize + c / 4usize) * 4usize + 1usize + c / 2usize % 2usize) * 4usize + 1usize + c % 2usize
+            if n < 256usize {
+                // All the ways to choose solid corners, clear of zero.
+                if (n >> u32(c)) % 2usize == 1usize { samples[at] = -1.0f64 }
+            } else {
+                // A random choice, in which the surface may pass close to a
+                // sample along some of its edges and not along others.
+                state = wrapping_add(wrapping_mul(state, 1664525u32), 1013904223u32)
+                samples[at] = choices[usize((state >> 16u32) % 7u32)]
+            }
+        }
+        match isosurface.extract(grid(4usize), samples, vertices, indices, work) {
+            Ok(size) => {
+                a := audit(vertices[0usize:size.vertices], indices[0usize:size.indices], edges, seen)
+                if n < 256usize && !a.manifold { manifold = false }
+                if !a.balanced || size.open != 0usize { balanced = false }
+                if !a.used { used = false }
+                if a.volume < -0.000001f64 || (n < 256usize && n != 0usize && a.volume <= 0.0f64) { positive = false }
+            }
+            Err(e) => balanced = false
+        }
+    }
+    check("patterns manifold", manifold)
+    check("patterns balanced", balanced)
+    check("patterns used", used)
+    check("patterns face out", positive)
+}
+
+func sampled(r: Result[(), isosurface.Error]) -> bool {
+    match r {
+        Ok(x) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    var samples: [125]f64 = zero()
+    cube := box(1.0f64, 1.0f64, 1.0f64, 3.0f64, 3.0f64, 3.0f64)
+    print_str("box\n")
+    fill(samples, |p| sdf.aabb(p, cube))
+    a := build(samples)
+    show(a)
+    check("volume", near(a.volume, 8.0f64))
+
+    // Just inside the samples is as good as on them.
+    for shift in [0.000001f64, 0.0000000000000000000000000000001f64] {
+        print_str("nearly\n")
+        fill(samples, |p| sdf.aabb(p, cube) - shift)
+        b := build(samples)
+        show(b)
+        check("volume", near(b.volume, 8.0f64))
+    }
+
+    // Just short of them, the samples on the faces are all outside. Between
+    // those no crossing exists, so the edges of the box are cut off.
+    print_str("short\n")
+    fill(samples, |p| sdf.aabb(p, cube) + 0.000001f64)
+    e := build(samples)
+    show(e)
+    check("smaller", e.volume > 0.0f64 && e.volume < 7.0f64)
+
+    print_str("touching\n")
+    fill(samples, |p| sdf.unite(sdf.aabb(p, box(1.0f64, 1.0f64, 1.0f64, 2.0f64, 3.0f64, 3.0f64)), sdf.aabb(p, box(2.0f64, 1.0f64, 1.0f64, 3.0f64, 3.0f64, 3.0f64))))
+    c := build(samples)
+    show(c)
+    check("volume", near(c.volume, 8.0f64))
+
+    // A rectangle has two sides, back to back on the same vertices.
+    print_str("flat\n")
+    fill(samples, |p| sdf.aabb(p, box(1.0f64, 1.0f64, 2.0f64, 3.0f64, 3.0f64, 2.0f64)))
+    d := build(samples)
+    check("balanced", d.balanced)
+    check("used", d.used)
+    check("volume", near(d.volume, 0.0f64))
+
+    print_str("point\n")
+    fill(samples, |p| sdf.sphere(p, geometry.vec3(2.0f64, 2.0f64, 2.0f64), 0.0f64))
+    build(samples)
+    print_str("segment\n")
+    fill(samples, |p| sdf.capsule(p, geometry.vec3(2.0f64, 2.0f64, 1.0f64), geometry.vec3(2.0f64, 2.0f64, 3.0f64), 0.0f64))
+    build(samples)
+    patterns()
+}

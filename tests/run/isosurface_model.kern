@@ -1,0 +1,167 @@
+//! phase: 6
+//! expect: output isosurface_model
+// std/isosurface on models built with std/sdf: a bored block beside a ball,
+// two blended balls, and a solid that runs off the grid.
+module t
+import "std/geometry"
+import "std/isosurface"
+import "std/mesh"
+import "std/scene"
+import "std/sdf"
+import "std/sort"
+import "std/spatial"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func count(label: view[]u8, n: usize) { print_str(label); print_str(" "); print_u64(u64(n)); println() }
+
+func wide(p: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(p.x), f64(p.y), f64(p.z)) }
+
+// Edge is one side of a triangle, with its ends in order and which way the
+// triangle runs along it.
+struct Edge { low: u32; high: u32; up: bool }
+
+func before(a: Edge, b: Edge) -> bool {
+    if a.low != b.low { return a.low < b.low }
+    return a.high < b.high
+}
+
+// Audit is what a mesh's connections and volume say about it.
+struct Audit {
+    balanced: bool  // every edge is run along equally often each way
+    manifold: bool  // exactly once each way
+    used: bool  // every vertex has a triangle, and no triangle repeats one
+    euler: i64  // vertices - edges + triangles
+    volume: f64  // positive when the triangles face out
+}
+
+func audit(vertices: view[]scene.Vertex, indices: view[]u32, edges: edit[]Edge, seen: edit[]bool) -> Audit {
+    r := Audit { balanced: true, manifold: true, used: true, euler: 0i64, volume: 0.0f64 }
+    for v in 0usize..len(vertices) { seen[v] = false }
+    for t in 0usize..len(indices) / 3usize {
+        for s in 0usize..3usize {
+            a := indices[3usize * t + s]
+            b := indices[3usize * t + (s + 1usize) % 3usize]
+            seen[usize(a)] = true
+            if a == b { r.used = false }
+            edges[3usize * t + s] = Edge { low: a, high: b, up: true }
+            if b < a { edges[3usize * t + s] = Edge { low: b, high: a, up: false } }
+        }
+        p := wide(vertices[usize(indices[3usize * t])].position)
+        q := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        s := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        r.volume = r.volume + p.dot(q.cross(s)) / 6.0f64
+    }
+    for v in 0usize..len(vertices) { if !seen[v] { r.used = false } }
+    sort.by(edges[0usize:len(indices)], before)
+    distinct := 0i64
+    at := 0usize
+    while at < len(indices) {
+        end := at
+        ups := 0usize
+        while end < len(indices) && edges[end].low == edges[at].low && edges[end].high == edges[at].high {
+            if edges[end].up { ups = ups + 1usize }
+            end = end + 1usize
+        }
+        if 2usize * ups != end - at { r.balanced = false }
+        if ups != 1usize || end - at != 2usize { r.manifold = false }
+        distinct = distinct + 1i64
+        at = end
+    }
+    r.euler = i64(len(vertices)) - distinct + i64(len(indices) / 3usize)
+    return r
+}
+
+func show(a: Audit) {
+    check("balanced", a.balanced)
+    check("manifold", a.manifold)
+    check("used", a.used)
+    print_str("euler ")
+    print_i64(a.euler)
+    println()
+}
+
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+// A 2 by 2 by 1 block with a hole of radius 0.5 along z, and a ball of
+// radius 0.45 clear of it.
+func bored(p: geometry.Vec3) -> f64 {
+    block := sdf.aabb(p, spatial.Aabb { min: at(-1.0f64, -1.0f64, -0.5f64), max: at(1.0f64, 1.0f64, 0.5f64) })
+    hole := sdf.capsule(p, at(0.0f64, 0.0f64, -3.0f64), at(0.0f64, 0.0f64, 3.0f64), 0.5f64)
+    ball := sdf.sphere(p, at(0.0f64, 0.0f64, 1.2f64), 0.45f64)
+    return sdf.unite(sdf.subtract(block, hole), ball)
+}
+
+func blended(p: geometry.Vec3) -> f64 {
+    return sdf.smooth_unite(sdf.sphere(p, at(-0.6f64, 0.1f64, 0.5f64), 0.5f64), sdf.sphere(p, at(0.5f64, 0.0f64, 0.4f64), 0.55f64), 0.4f64)
+}
+
+// gradient points away from the solid.
+func gradient(field: closure(geometry.Vec3) -> f64, p: geometry.Vec3) -> geometry.Vec3 {
+    h := 0.0001f64
+    return at(field(at(p.x + h, p.y, p.z)) - field(at(p.x - h, p.y, p.z)), field(at(p.x, p.y + h, p.z)) - field(at(p.x, p.y - h, p.z)), field(at(p.x, p.y, p.z + h)) - field(at(p.x, p.y, p.z - h)))
+}
+
+func build(grid: isosurface.Grid, field: closure(geometry.Vec3) -> f64) -> Audit {
+    var samples: [5000]f64 = zero()
+    var work: [6240]u32 = zero()
+    var vertices: [5000]scene.Vertex = zero()
+    var indices: [30000]u32 = zero()
+    var sums: [5000]mesh.Sum = zero()
+    var edges: [30000]Edge = zero()
+    var seen: [5000]bool = zero()
+    n := grid.nx * grid.ny * grid.nz
+    check("sampled", sampled(isosurface.sample(grid, field, samples[0usize:n])))
+    size := isosurface.Size { vertices: 0usize, indices: 0usize, open: 0usize }
+    match isosurface.extract(grid, samples[0usize:n], vertices, indices, work) {
+        Ok(s) => size = s
+        Err(e) => check("extracted", false)
+    }
+    count("vertices", size.vertices)
+    count("triangles", size.indices / 3usize)
+    count("open", size.open)
+    match mesh.normals(vertices[0usize:size.vertices], indices[0usize:size.indices], sums) {
+        Ok(report) => check("fallbacks", report.fallbacks != 0usize)
+        Err(e) => check("normals", false)
+    }
+    // Sharp edges are cut off, but by less than a cell.
+    close := true
+    outward := true
+    for v in vertices[0usize:size.vertices] {
+        p := wide(v.position)
+        d := field(p)
+        if d > 0.1f64 || d < -0.1f64 { close = false }
+        if !scene.unit(v.normal) || gradient(field, p).dot(wide(v.normal)) <= 0.0f64 { outward = false }
+    }
+    check("close", close)
+    check("outward", outward)
+    a := audit(vertices[0usize:size.vertices], indices[0usize:size.indices], edges, seen)
+    show(a)
+    return a
+}
+
+func sampled(r: Result[(), isosurface.Error]) -> bool {
+    match r {
+        Ok(x) => return true
+        Err(e) => return false
+    }
+}
+
+func main() {
+    // A ring, Euler characteristic 0, and a ball, 2.
+    print_str("bored\n")
+    grid := isosurface.Grid { origin: at(-1.2f64, -1.2f64, -0.73f64), spacing: at(0.15f64, 0.15f64, 0.15f64), nx: 17usize, ny: 17usize, nz: 17usize }
+    a := build(grid, |p| bored(p))
+    exact := 4.0f64 - 3.14159265f64 * 0.25f64 + 4.18879f64 * 0.45f64 * 0.45f64 * 0.45f64
+    check("volume", a.volume > exact * 0.96f64 && a.volume < exact * 1.02f64)
+
+    // One piece, where unite would leave two.
+    print_str("blended\n")
+    grid = isosurface.Grid { origin: at(-1.3f64, -0.75f64, -0.28f64), spacing: at(0.125f64, 0.125f64, 0.125f64), nx: 22usize, ny: 13usize, nz: 13usize }
+    b := build(grid, |p| blended(p))
+
+    // The same, cut off below z = 0.35: an open bowl.
+    print_str("cut\n")
+    grid = isosurface.Grid { origin: at(-1.3f64, -0.75f64, 0.35f64), spacing: at(0.125f64, 0.125f64, 0.125f64), nx: 22usize, ny: 13usize, nz: 8usize }
+    c := build(grid, |p| blended(p))
+}

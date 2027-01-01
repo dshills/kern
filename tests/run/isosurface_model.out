@@ -1,0 +1,37 @@
+bored
+sampled true
+vertices 3456
+triangles 6908
+open 0
+fallbacks false
+close true
+outward true
+balanced true
+manifold true
+used true
+euler 2
+volume true
+blended
+sampled true
+vertices 1956
+triangles 3908
+open 0
+fallbacks false
+close true
+outward true
+balanced true
+manifold true
+used true
+euler 2
+cut
+sampled true
+vertices 1186
+triangles 2270
+open 111
+fallbacks false
+close true
+outward true
+balanced false
+manifold false
+used true
+euler 1

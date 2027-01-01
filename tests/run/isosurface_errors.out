@@ -1,0 +1,34 @@
+sampled true
+ball vertices 14 indices 72 open 0
+exact storage vertices 14 indices 72 open 0
+few vertices capacity
+few indices capacity
+little work capacity
+no samples vertices 0 indices 0 open 0
+no layers vertices 0 indices 0 open 0
+empty sampling true
+no columns vertices 0 indices 0 open 0
+one layer vertices 0 indices 0 open 1
+one sample vertices 0 indices 0 open 0
+samples missing length
+samples expected length
+counts overflow length
+sample length true
+origin grid
+origin grid
+origin grid
+origin grid
+spacing grid
+spacing grid
+spacing grid
+spacing grid
+spacing grid
+spacing grid
+far away grid
+empty model vertices 0 indices 0 open 0
+full vertices 0 indices 0 open 26
+infinite corner non-finite
+nan corner non-finite
+nan aside non-finite
+largest samples vertices 14 indices 72 open 0
+smallest samples vertices 14 indices 72 open 0
