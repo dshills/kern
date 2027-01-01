@@ -84,6 +84,11 @@ each entry is below the vertex count.
 Positions must be equal to weld. Compute both sides of a seam from the same
 numbers, or copy one from the other.
 
+`smooth_normals` only joins the normals. `tangents` averages triangles
+separately for each vertex, so the two copies can still have different
+tangents on a curved surface. A normal map can make that seam visible
+even when the normals match.
+
 ## Mirrored textures
 
 Artists often reuse half a texture by mirroring it. A vertex on the line
