@@ -221,7 +221,7 @@ Everything else is built on it.
 | `Mutex[T]` | runtime | three states in one word; the uncontended lock and unlock are one atomic exchange each and make no system call. A second lock by the holder traps `explicit` |
 | `Condvar` | runtime | a sequence number; `wait` and `wait_ns` release the mutex, park and take it again |
 | `Shared[T]` | runtime | an atomic reference count |
-| `RwLock`, `Once`, `WaitGroup`, `Channel` | `std/sync`, in kern | each counts its parked threads and wakes only when there are some |
+| `RwLock`, `Once`, `WaitGroup`, `Channel` | `std/sync`, in kern | `RwLock` and `Channel` count waiters to avoid unnecessary wakes. `Once` and `WaitGroup` broadcast on completion. |
 
 On Linux x86-64 and macOS arm64, a thread arriving at a held mutex
 can [retry once](reports/mutex-contention.md) after a short delay if

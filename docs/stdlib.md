@@ -741,11 +741,20 @@ operations it can use.
   `Condvar` (with timed `wait_ns`), `park`, `park_ns`, `unpark_one`, `unpark_all`
   and threads (`thread.spawn`, `thread.scope`, `thread.available_parallelism`).
   WebAssembly libraries support none of these operations.
-- **Low-level & numeric intrinsics**: raw pointers (`RawPtr[T]`), `size_of`,
-  `align_of`, `needs_drop`, `zero`, `wrapping_add`/`sub`/`mul`,
-  `count_leading_zeros`/`count_trailing_zeros`/`count_ones`, IEEE-754 `sqrt`
-  for `f32`/`f64`, and endian loads/stores (`load_be`/`load_le`,
-  `store_be`/`store_le`).
+- **Integer arithmetic** includes `wrapping_add`, `wrapping_sub`, `wrapping_mul`,
+  `wrapping_neg`, `wrapping_shl` and `wrapping_shr`. The `saturating_add`,
+  `saturating_sub` and `saturating_mul` operations clamp to the type's range.
+  The `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`,
+  `checked_shl` and `checked_shr` operations return `Option`. A left shift
+  checks whether any set bit leaves the word. For example,
+  `checked_shl(64i8, 1u32)` returns `Some(-128i8)`.
+- **Numeric helpers** include `count_leading_zeros`, `count_trailing_zeros`,
+  `count_ones`, IEEE-754 `sqrt` for `f32` and `f64`, and SIMD operations
+  `simd_add`, `simd_sub`, `simd_mul`, `simd_and`, `simd_or`, `simd_xor`
+  `simd_shuffle` and `simd_reduce_add`.
+- **Memory and slices** include raw pointers (`RawPtr[T]`), `size_of`,
+  `align_of`, `needs_drop`, `zero`, `swap_at` and endian loads and stores
+  (`load_be`, `load_le`, `store_be`, `store_le`).
 - **Testing & diagnostics**: `expect`, `expect_msg`, `trap_kind`.
 
 ## Modules
