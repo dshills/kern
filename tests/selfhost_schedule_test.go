@@ -1,8 +1,13 @@
 package tests
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +233,76 @@ func test_edit() {
 		write("app_test.kern", "module m\n//! det_sched: "+directive+"\nfunc test_x() {}\n")
 		if d := run(2, nil, "test", "--engine=interp", "app_test.kern"); d[0].Code != "TEST_DIRECTIVE" {
 			t.Fatal(d)
+		}
+	}
+}
+
+// The first result is abandoned. Its destructor must run at its own join,
+// because the second worker cannot finish until the channel closes.
+// Keep even the interpreters in subprocesses so a stalled join is bounded.
+func TestSelfhostScopeJoinOrder(t *testing.T) {
+	const src = `module app
+import "std/sync"
+struct Signal nocopy { gate: Shared[sync.Channel[u8]] }
+impl Signal {
+    destructor(edit self) { self.gate.get().close() }
+}
+func signal(g: own Shared[sync.Channel[u8]]) -> Signal { return Signal { gate: g } }
+func await_close(g: own Shared[sync.Channel[u8]]) {
+    match g.get().recv() {
+        Some(v) => trap()
+        None => { print_str("closed"); println() }
+    }
+}
+func demo() -> Result[(), SpawnErr] {
+    gate := Shared[sync.Channel[u8]].new(sync.Channel[u8].new(1usize))
+    with s := thread.scope() {
+        { a := s.spawn(signal, gate.clone())? }
+        b := s.spawn(await_close, gate.clone())?
+    }
+    return Ok(())
+}
+func test_finish() { match demo() { Ok(u) => {}; Err(e) => trap() } }
+`
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, driver := range []struct{ name, bin string }{{"go", kernBinary(t)}, {"selfhost", frontBinary(t)}} {
+		for _, mode := range []string{"native", "interp", "seeded"} {
+			t.Run(driver.name+"/"+mode, func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "app_test.kern"), []byte(src), 0600); err != nil {
+					t.Fatal(err)
+				}
+				engine := mode
+				args := []string{"test", "--opt=debug", "--timeout=3"}
+				if mode == "seeded" {
+					engine = "interp"
+					args = append(args, "--det-seed=3")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, driver.bin, append(args, "--engine="+engine, "app_test.kern")...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "TMPDIR="+dir, "KERN_ALLOC_REPORT=0", "KERN_STACK_BYTES=")
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				if err := runInterpreterCase(t, ctx, cmd); err != nil {
+					t.Fatalf("%v: %.800s %.400s", err, stdout.Bytes(), stderr.Bytes())
+				}
+				var got struct{ Result testrun.Result }
+				if err := json.Unmarshal(stdout.Bytes(), &got); err != nil || len(got.Result.Tests) != 1 {
+					t.Fatalf("unexpected response %v: %.800s", err, stdout.Bytes())
+				}
+				test := got.Result.Tests[0]
+				if test.Status != "pass" || len(test.Runs) != 1 || test.Runs[0].Engine != engine || test.Runs[0].Stdout != "closed\n" {
+					t.Fatalf("unexpected result %+v", test)
+				}
+				if d := test.DetSched; mode == "seeded" && (d == nil || d.Seed != 3 || d.Passed != 1) {
+					t.Fatalf("unexpected schedule %+v", d)
+				}
+			})
 		}
 	}
 }
