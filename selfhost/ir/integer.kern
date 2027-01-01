@@ -43,7 +43,12 @@ func guard(o: edit[str.String], file: usize, i: usize, s: Step, kind: usize, rel
     o.push_str(":\n")
 }
 
-func shift_amount(o: edit[str.String], i: usize, s: Step) {
+func valid_shift_literal(count: Step, ty: usize) -> bool {
+    return count.op == Literal && !count.negative && count.magnitude < u64(width(ty))
+}
+
+func shift_amount(o: edit[str.String], i: usize, s: Step, code: view[]Step) {
+    if valid_shift_literal(code[s.y], s.ty) { o.push_u64(code[s.y].magnitude); return }
     if width(s.ty) == 32usize { ref(o, "%v", s.y) } else { ref(o, "%amount", i) }
 }
 
@@ -77,7 +82,7 @@ impl Function {
             return
         }
         shift := op == ShiftLeft || op == ShiftRight
-        if shift {
+        if shift && !valid_shift_literal(self.code.as_view()[s.y], src) {
             ref(o, "  %bad3.", i)
             ref(o, " = icmp uge i32 %v", s.y)
             ref(o, ", ", width(src))
@@ -97,7 +102,7 @@ impl Function {
         value(o, src, s.x)
         if shift {
             o.push_str(", ")
-            shift_amount(o, i, s)
+            shift_amount(o, i, s, self.code.as_view())
         } else { ref(o, ", %v", s.y) }
         if op == ShiftLeft {
             // Kern traps if any set bit is lost, including the sign bit.
@@ -105,7 +110,7 @@ impl Function {
             o.push_str(" = lshr ")
             value(o, src, i)
             o.push_str(", ")
-            shift_amount(o, i, s)
+            shift_amount(o, i, s, self.code.as_view())
             ref(o, "\n  %bad1.", i)
             o.push_str(" = icmp ne ")
             value(o, src, s.x)

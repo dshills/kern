@@ -1,0 +1,27 @@
+module ir
+import "std/str"
+
+func emitted_shift(op: usize, ty: usize, count: Step) -> str.String {
+    fn := NewFunction(str.String.from("shift"), 0usize, ty, 0usize)
+    x := fn.literal(ty, 1u64, false, zero[Span]())
+    y := fn.emit(count)
+    text := str.String.new()
+    fn.integer(text, 2usize, Op(op, ty, x, y, 0usize, zero[Span]()), zero[RelSite]())
+    return text
+}
+
+func test_literal_shift_guard() {
+    at := zero[Span]()
+    right := emitted_shift(ShiftRight, S8, Number(U32, 7u64, false, at))
+    expect(bulk_has(right, "ashr i8 %v0, 7"))
+    expect(!bulk_has(right, "%bad3."))
+    left := emitted_shift(ShiftLeft, U64, Number(U32, 63u64, false, at))
+    expect(bulk_has(left, "shl i64 %v0, 63"))
+    expect(bulk_has(left, "lshr i64 %v2, 63"))
+    expect(bulk_has(left, "%bad1."))
+    expect(!bulk_has(left, "%bad3."))
+    invalid := emitted_shift(ShiftRight, U16, Number(U32, 16u64, false, at))
+    expect(bulk_has(invalid, "icmp uge i32 %v1, 16"))
+    dynamic := emitted_shift(ShiftRight, U32, Op(Load, U32, 0usize, 0usize, 0usize, at))
+    expect(bulk_has(dynamic, "icmp uge i32 %v1, 32"))
+}

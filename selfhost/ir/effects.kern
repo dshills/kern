@@ -60,8 +60,7 @@ func local_effects(s: Step, code: view[]Step) -> usize {
     }
     if op == ShiftLeft { return MayShift | MayOverflow }
     if op == ShiftRight {
-        count := code[s.y]
-        if count.op == Literal && !count.negative && count.magnitude < u64(width(s.ty)) { return 0usize }
+        if valid_shift_literal(code[s.y], s.ty) { return 0usize }
         return MayShift
     }
     if op == Narrow || op == FromFloat { return MayConvert }

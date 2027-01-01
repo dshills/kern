@@ -3800,3 +3800,43 @@ Separate execve traces counted Clang IR invocations. Scale 1 reached
 every ceiling. kawk stopped at 17 and krg always used nine. The krg
 spread illustrates run variability. Neither sweep justifies a change.
 Next investigate work inside the slowest unit before adding more jobs.
+
+### Inliner trials and checked constant shifts
+
+Ryzen 9800X3D, Linux Clang 18, eight alternating pairs after two warmups.
+A wrapper added the LLVM flag only to IR jobs in both driver trials.
+The generated scale-one program chained 2,000 iterations. krg searched
+250,000 records for `[0-9]+333`, and ksort sorted the same records.
+All outputs matched. Medians in ms, build / execution.
+
+| Workload | Default | Module inliner | Default in second series | Inline deferral |
+| --- | --- | --- | --- | --- |
+| Chained | 314.31 / 129.84 | 332.22 / 129.37 | 310.07 / 129.46 | 316.80 / 129.94 |
+| krg | 228.00 / 25.91 | 194.12 / 28.36 | 237.19 / 26.30 | 232.74 / 26.07 |
+| ksort | 227.08 / 18.09 | 205.61 / 18.02 | 228.65 / 17.69 | 230.12 / 17.71 |
+
+Reject both changes. The module inliner lost all eight krg execution
+pairs and all eight generated builds. Deferral gave no consistent gain.
+
+Instead share the existing literal shift proof between effect reporting
+and LLVM emission. Only a nonnegative literal below the operand width
+can bypass the count guard. A left shift still checks for lost bits.
+The compiler still reports dynamic source effects after inlining.
+
+On 7b69b095 with the same compiler seed, emitted release LLVM shrank by
+5,349 bytes for Base64, 9,865 for decimal arithmetic, 8,727 for PNG and
+8,653 for compression. These and decimal text and bit streams matched
+golden output in debug and release. The original scale-one workload lost
+only three guards (667 bytes). Eight paired chained, krg and ksort builds
+took 301.59 → 304.83, 220.83 → 225.02 and 220.77 → 220.54 ms. All three
+release executables matched their baselines byte for byte in a separate
+check. No release speedup claimed. The compiler itself differed from the
+old compiler's output, so stopped that timing series and verified the new
+stage 2 and 3 executables matched. All 202 compiler tests passed on Mac
+and Linux, plus native shift traps on both and the Linux effects corpus.
+
+Twenty alternating debug pairs after two warmups produced matching
+outputs for Base64 (55.31 → 55.46 ms), decimal arithmetic (46.21 →
+46.04), PNG (44.69 → 44.81) and compression (42.09 → 42.69). Keep
+the simpler generated control flow. These runs show no consistent
+debug build improvement either.
