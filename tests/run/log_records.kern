@@ -187,8 +187,8 @@ func after_torn(got: view[]u8, taken: usize) {
 }
 
 // torn emits to a writer that would block after taken bytes of the line,
-// ends that line as std/log's Recovery says, and uses the writer and the
-// logger again. The next record must be a whole line of its own.
+// then writes a newline once the writer is ready again. The next record
+// must be a whole line of its own (docs/stdlib.md#structured-logging).
 func torn(taken: usize) {
     lg := logger(256usize, log.Level.Info)
     dst := sink(5usize, taken)
