@@ -1,0 +1,362 @@
+// std/projectshadow: the shadow one flat convex polygon throws on another in
+// parallel light, such as the sun's. Imported with
+// `import "std/projectshadow"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Kern in the caller's slices: nothing allocates,
+// and nothing needs a host.
+//
+//     // at least results_len(4, 4) and work_len(4, 4)
+//     var results: [9]geometry.Vec3 = zero()
+//     var work: [22]geometry.Vec3 = zero()
+//     match projectshadow.shadow_into(roof, ground, sun, 0.001f64, results, work) {
+//         Ok(s) => fan(results[0usize:s.count])
+//         Err(e) => report(e)
+//     }
+//
+// The shadow is every point of the receiver from which a line toward the
+// light meets the caster. It is a convex polygon in the receiver's plane:
+//
+//   - The plane may face any way. The side toward the light is the one that
+//     receives the shadow, whatever the winding of either polygon.
+//   - Only the part of the caster on that side counts, so a caster that
+//     passes through the receiver is cut where it does.
+//   - The result has the winding of the receiver, and lies in its plane. It
+//     is not lifted off it.
+//   - Either there is a shadow with at least 3 corners and some area, or
+//     count is 0.
+//   - After an Err, results is as it was.
+//
+// One call is O(n * n + m * (n + m)) for a caster of n corners and a
+// receiver of m.
+module projectshadow
+
+import "std/geometry"
+
+// Error is why there is no answer. They are tested in this order.
+union Error {
+    Capacity  // results or work is shorter than results_len or work_len
+    Range  // a coordinate is NaN or beyond coordinate_limit, or the clearance is, or is negative
+    Light  // toward is zero, infinite or NaN
+    Receiver  // the receiver is not a flat convex polygon with an area
+    Caster  // the caster is not a flat convex polygon with an area
+    Parallel  // the light runs along the receiver, to within least_slope
+    Precision  // the corners are so far apart that f64 cannot place the shadow
+}
+
+// Shadow describes what shadow_into wrote: results[0:count] are the corners.
+// share is the part of the receiver in shadow, from 0 to 1. area is in the
+// square of the caller's unit.
+struct Shadow { count: usize; area: f64; share: f64 }
+
+const two_20: f64 = 1048576.0f64
+const two_40: f64 = two_20 * two_20
+const two_80: f64 = two_40 * two_40
+const two_320: f64 = two_80 * two_80 * two_80 * two_80
+
+// coordinate_limit is 2^320, about 2.1e96. Within it nothing overflows.
+const coordinate_limit: f64 = two_320
+
+// least_slope is 2^-20, about 1e-6: the least sine of the angle between the
+// light and the receiver's plane. Below it a caster's rounding, divided by
+// that sine, would decide where its shadow lies.
+const least_slope: f64 = 1.0f64 / two_20
+
+// rounding is 2^-48, a few units in the last place of f64.
+const rounding: f64 = 1.0f64 / (two_40 * 256.0f64)
+
+// most_blur is 2^-10: the result is refused when rounding could move a corner
+// of the shadow by more than that part of the receiver's size.
+const most_blur: f64 = 1.0f64 / 1024.0f64
+
+// results_len is how many points shadow_into needs in results for a caster
+// of n corners and a receiver of m. Every cut of a convex polygon adds at
+// most one corner, and there is one cut for the receiver's plane and one
+// for each of its edges.
+func results_len(n: usize, m: usize) -> usize { return n + m + 1usize }
+
+// work_len is how many points shadow_into needs in work.
+func work_len(n: usize, m: usize) -> usize { return 2usize * results_len(n, m) + m }
+
+// Face is a polygon measured: lengths inside it are in units of size, from
+// its first corner.
+struct Face {
+    origin: geometry.Vec3
+    size: f64  // the largest difference in any coordinate from origin
+    normal: geometry.Vec3  // the corners run counter-clockwise around it
+    twice: f64  // twice the area, in units of size
+}
+
+impl Face {
+    func local(view self, p: geometry.Vec3) -> geometry.Vec3 { return p.subtract(self.origin).scale(1.0f64 / self.size) }
+}
+
+// largest is the greatest coordinate magnitude, or None if one is not in
+// range. The comparison is false for a NaN.
+func largest(corners: view[]geometry.Vec3) -> Option[f64] {
+    most := 0.0f64
+    for p in corners {
+        for c in [p.x, p.y, p.z] {
+            size := c
+            if size < 0.0f64 { size = -size }
+            if !(size <= coordinate_limit) { return None }
+            if size > most { most = size }
+        }
+    }
+    return Some(most)
+}
+
+// measure is None unless the corners make one flat convex turn, to about
+// the precision of f32, which the positions may have come from. most is
+// their largest coordinate.
+func measure(corners: view[]geometry.Vec3, most: f64) -> Option[Face] {
+    n := len(corners)
+    if n < 3usize { return None }
+    zero3 := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    face := Face { origin: corners[0usize], size: 0.0f64, normal: zero3, twice: 0.0f64 }
+    for p in corners {
+        reach := p.subtract(face.origin).largest()
+        if reach > face.size { face.size = reach }
+    }
+    if face.size < 1.0f64 / coordinate_limit { return None }
+
+    sum := zero3
+    for i in 2usize..n { sum = sum.add(face.local(corners[i - 1usize]).cross(face.local(corners[i]))) }
+    face.twice = sum.length()
+    if face.twice <= 1.0f64 / two_40 + rounding * (most / face.size) { return None }
+    face.normal = sum.over(face.twice)
+
+    slack := (1.0f64 + most / face.size / 16.0f64) / two_20
+    for i in 0usize..n {
+        a := face.local(corners[i])
+        if !(a.dot(face.normal) <= slack && a.dot(face.normal) >= -slack) { return None }
+        // No corner is outside an edge, and seen from the first one they
+        // come in order, so the outline does not go around twice.
+        edge := face.local(corners[(i + 1usize) % n]).subtract(a)
+        for j in 0usize..n {
+            b := face.local(corners[j])
+            if edge.cross(b.subtract(a)).dot(face.normal) < -slack { return None }
+            if j > i && a.cross(b).dot(face.normal) < -slack { return None }
+        }
+    }
+    return Some(face)
+}
+
+// across is a unit vector at a right angle to the unit vector n. It is
+// exact when n is along an axis.
+func across(n: geometry.Vec3) -> geometry.Vec3 {
+    x := n.x * n.x
+    y := n.y * n.y
+    z := n.z * n.z
+    side := geometry.vec3(0.0f64, -n.z, n.y)
+    if y < x && y <= z { side = geometry.vec3(n.z, 0.0f64, -n.x) }
+    if z < x && z < y { side = geometry.vec3(-n.y, n.x, 0.0f64) }
+    return side.over(side.length())
+}
+
+// cut copies the part of the convex polygon work[from:from + n] where
+// p . side >= limit to work[to:], and returns its number of corners. A
+// corner within slack of the limit is kept as it is.
+//
+// It starts at the corner furthest inside and goes both ways to the first
+// one outside. In exact arithmetic a convex polygon has no others inside
+// beyond those. With rounding it might, and then they are dropped, so the
+// result never has more than n + 1 corners.
+func cut(work: edit[]geometry.Vec3, from: usize, n: usize, to: usize, side: geometry.Vec3, limit: f64, slack: f64) -> usize {
+    if n == 0usize { return 0usize }
+    top := 0usize
+    best := work[from].dot(side) - limit
+    for i in 1usize..n {
+        d := work[from + i].dot(side) - limit
+        if d > best {
+            best = d
+            top = i
+        }
+    }
+    if !(best > slack) { return 0usize }
+    ahead := 1usize
+    while ahead < n && work[from + (top + ahead) % n].dot(side) - limit >= -slack { ahead = ahead + 1usize }
+    if ahead == n {
+        for i in 0usize..n { work[to + i] = work[from + i] }
+        return n
+    }
+    behind := 1usize
+    while work[from + (top + n - behind) % n].dot(side) - limit >= -slack { behind = behind + 1usize }
+
+    // The corners kept are top - behind + 1 to top + ahead - 1.
+    first := top + n + 1usize - behind
+    count := ahead + behind - 1usize
+    put := to
+    match leave(work[from + first % n], work[from + (first + n - 1usize) % n], side, limit, slack) {
+        Some(p) => {
+            work[put] = p
+            put = put + 1usize
+        }
+        None => { }
+    }
+    for i in 0usize..count {
+        work[put] = work[from + (first + i) % n]
+        put = put + 1usize
+    }
+    match leave(work[from + (first + count - 1usize) % n], work[from + (first + count) % n], side, limit, slack) {
+        Some(p) => {
+            work[put] = p
+            put = put + 1usize
+        }
+        None => { }
+    }
+    return put - to
+}
+
+// leave is where the edge from a, inside, to b, outside, meets the limit,
+// or None if a is already there. Otherwise da - db is more than twice slack,
+// so the quotient is from 0 to 1.
+func leave(a: geometry.Vec3, b: geometry.Vec3, side: geometry.Vec3, limit: f64, slack: f64) -> Option[geometry.Vec3] {
+    da := a.dot(side) - limit
+    db := b.dot(side) - limit
+    if da <= slack { return None }
+    return Some(a.add(b.subtract(a).scale(da / (da - db))))
+}
+
+// gap is the distance between two points of the plane.
+func gap(a: geometry.Vec3, b: geometry.Vec3) -> f64 {
+    d := a.subtract(b)
+    return sqrt(d.x * d.x + d.y * d.y)
+}
+
+// shadow_into writes the shadow of caster on receiver to results.
+//
+// toward points to the light, at any length. Parts of the caster less than
+// clearance above the receiver's plane, measured square to it, throw no
+// shadow. At 0 a caster lying in the plane still throws none, if its
+// corners are in the plane to the last few digits of f64. For positions
+// that were rounded to f32, give a clearance above that rounding.
+//
+// Both polygons are rings of corners in either winding. A corner may be
+// repeated, and may lie in the middle of a straight edge.
+func shadow_into(caster: view[]geometry.Vec3, receiver: view[]geometry.Vec3, toward: geometry.Vec3, clearance: f64, results: edit[]geometry.Vec3, work: edit[]geometry.Vec3) -> Result[Shadow, Error] {
+    n := len(caster)
+    m := len(receiver)
+    if len(results) < results_len(n, m) || len(work) < work_len(n, m) { return Err(Error.Capacity) }
+    if !(clearance >= 0.0f64 && clearance <= coordinate_limit) { return Err(Error.Range) }
+    far := 0.0f64
+    near := 0.0f64
+    match largest(caster) {
+        Some(x) => far = x
+        None => return Err(Error.Range)
+    }
+    match largest(receiver) {
+        Some(x) => near = x
+        None => return Err(Error.Range)
+    }
+    light := toward
+    match toward.normalized() {
+        Some(u) => light = u
+        None => return Err(Error.Light)
+    }
+    var floor: Face = zero()
+    match measure(receiver, near) {
+        Some(f) => floor = f
+        None => return Err(Error.Receiver)
+    }
+    match measure(caster, far) {
+        Some(f) => { }
+        None => return Err(Error.Caster)
+    }
+    up := floor.normal
+    slope := up.dot(light)
+    if slope < 0.0f64 {
+        up = up.scale(-1.0f64)
+        slope = -slope
+    }
+    if slope < least_slope { return Err(Error.Parallel) }
+
+    // From here on lengths are in units of the receiver's size. world is
+    // the largest coordinate of all, whose last digits are the error in
+    // every position. That of the receiver also tilts its plane, which
+    // matters more the further away the caster is.
+    nothing := Shadow { count: 0usize, area: 0.0f64, share: 0.0f64 }
+    world := near / floor.size
+    if far > near { world = far / floor.size }
+    fine := rounding * world
+    blur := 2.0f64 * fine / slope
+    if blur > most_blur { return Err(Error.Precision) }
+    above := clearance / floor.size
+    high := 0.0f64
+    for p in caster {
+        h := floor.local(p).dot(up)
+        if h > high { high = h }
+    }
+    if high - above <= fine * (1.0f64 + 2.0f64 * (near / floor.size) / floor.twice) { return Ok(nothing) }
+
+    // Move the caster along the light into the plane, as x and y there, and
+    // keep its height as z. That is one linear map, so the cut at the
+    // clearance can come after it.
+    x_axis := across(floor.normal)
+    y_axis := floor.normal.cross(x_axis)
+    slide_x := light.dot(x_axis) / slope
+    slide_y := light.dot(y_axis) / slope
+    room := results_len(n, m)
+    ring := 2usize * room
+    for i in 0usize..m {
+        p := floor.local(receiver[i])
+        work[ring + i] = geometry.vec3(p.dot(x_axis), p.dot(y_axis), 0.0f64)
+    }
+    for i in 0usize..n {
+        p := floor.local(caster[i])
+        h := p.dot(up)
+        work[room + i] = geometry.vec3(p.dot(x_axis) - h * slide_x, p.dot(y_axis) - h * slide_y, h)
+    }
+    count := cut(work, room, n, 0usize, geometry.vec3(0.0f64, 0.0f64, 1.0f64), above, fine)
+
+    // Cut at each edge of the receiver, which is counter-clockwise in x and
+    // y. The limit is that of the corner furthest out, so that an edge too
+    // short to have an exact direction cannot cut off another corner.
+    from := 0usize
+    for i in 0usize..m {
+        a := work[ring + i]
+        b := work[ring + (i + 1usize) % m]
+        long := gap(a, b)
+        if long == 0.0f64 { continue }
+        side := geometry.vec3((a.y - b.y) / long, (b.x - a.x) / long, 0.0f64)
+        limit := a.dot(side)
+        for j in 0usize..m {
+            d := work[ring + j].dot(side)
+            if d < limit { limit = d }
+        }
+        count = cut(work, from, count, room - from, side, limit, blur)
+        from = room - from
+    }
+
+    // Drop corners that only rounding keeps apart, and then what has no
+    // width beyond rounding, such as the shadow of a caster seen edge-on.
+    kept := 0usize
+    for i in 0usize..count {
+        p := work[from + i]
+        if kept > 0usize && gap(p, work[from + kept - 1usize]) <= blur { continue }
+        work[from + kept] = p
+        kept = kept + 1usize
+    }
+    while kept > 1usize && gap(work[from], work[from + kept - 1usize]) <= blur { kept = kept - 1usize }
+    if kept < 3usize { return Ok(nothing) }
+    twice := 0.0f64
+    around := 0.0f64
+    for i in 0usize..kept {
+        a := work[from + i].subtract(work[from])
+        b := work[from + (i + 1usize) % kept].subtract(work[from])
+        twice = twice + (a.x * b.y - a.y * b.x)
+        around = around + gap(a, b)
+    }
+    reversed := twice < 0.0f64
+    if reversed { twice = -twice }
+    if twice <= blur * around { return Ok(nothing) }
+
+    for i in 0usize..kept {
+        p := work[from + i]
+        if reversed { p = work[from + kept - 1usize - i] }
+        results[i] = floor.origin.add(x_axis.scale(p.x).add(y_axis.scale(p.y)).scale(floor.size))
+    }
+    share := twice / floor.twice
+    if share > 1.0f64 { share = 1.0f64 }
+    return Ok(Shadow { count: kept, area: 0.5f64 * twice * floor.size * floor.size, share: share })
+}

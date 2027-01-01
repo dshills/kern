@@ -1,0 +1,304 @@
+//! phase: 6
+//! expect: output projectshadow_shapes
+// std/projectshadow: shadows worked out by hand on level, upright and
+// sloping receivers, in every winding, casters that cross the receiver's
+// plane, touch it or lie in it, and rejected inputs that must leave the
+// results alone.
+module t
+import "std/geometry"
+import "std/math"
+import "std/projectshadow"
+import "std/str"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) < 0.000000001f64 }
+
+// number prints x to a millionth.
+func number(x: f64) {
+    s := str.String.new()
+    s.push_str(" ")
+    s.push_f64(math.round(x * 1000000.0f64) / 1000000.0f64 + 0.0f64)
+    print_str(s.as_view())
+}
+
+func name(e: projectshadow.Error) {
+    match e {
+        Capacity => print_str(" capacity")
+        Range => print_str(" range")
+        Light => print_str(" light")
+        Receiver => print_str(" receiver")
+        Caster => print_str(" caster")
+        Parallel => print_str(" parallel")
+        Precision => print_str(" precision")
+    }
+}
+
+// twice_area is a normal as long as twice the polygon's area.
+func twice_area(p: view[]geometry.Vec3) -> geometry.Vec3 {
+    sum := v(0.0f64, 0.0f64, 0.0f64)
+    for i in 2usize..len(p) { sum = sum.add(p[i - 1usize].subtract(p[0usize]).cross(p[i].subtract(p[0usize]))) }
+    return sum
+}
+
+const mark: f64 = 12345.0f64
+
+// run prints the shadow and checks what every result must satisfy.
+func run(label: view[]u8, caster: view[]geometry.Vec3, receiver: view[]geometry.Vec3, toward: geometry.Vec3, clearance: f64) {
+    var results: [24]geometry.Vec3 = zero()
+    var work: [64]geometry.Vec3 = zero()
+    for i in 0usize..24usize { results[i] = v(mark, mark, mark) }
+    print_str(label)
+    used := 0usize
+    r := projectshadow.shadow_into(caster, receiver, toward, clearance, results[0usize:projectshadow.results_len(len(caster), len(receiver))], work[0usize:projectshadow.work_len(len(caster), len(receiver))])
+    match r {
+        Ok(s) => {
+            used = s.count
+            print_str(": ")
+            print_u64(u64(s.count))
+            number(s.area)
+            number(s.share)
+            println()
+            for p in results[0usize:s.count] {
+                number(p.x)
+                number(p.y)
+                number(p.z)
+                println()
+            }
+            if s.count > 0usize {
+                // the area and the winding, from the corners alone
+                a := twice_area(results[0usize:s.count])
+                b := twice_area(receiver)
+                expect(near(a.length(), 2.0f64 * s.area))
+                expect(near(a.dot(b) / a.length() / b.length(), 1.0f64))
+            }
+        }
+        Err(e) => {
+            print_str(":")
+            name(e)
+            println()
+        }
+    }
+    for i in used..24usize { expect(results[i] == v(mark, mark, mark)) }
+}
+
+func turned(p: [4]geometry.Vec3) -> [4]geometry.Vec3 { return [p[3usize], p[2usize], p[1usize], p[0usize]] }
+
+func shapes() {
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    slant := v(-1.0f64, 1.0f64, 0.0f64)
+    // 4 by 4 on the ground, facing up
+    ground := [v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64)]
+    below := turned(ground)
+    plate := [v(1.0f64, 2.0f64, 1.0f64), v(1.0f64, 2.0f64, 2.0f64), v(2.0f64, 2.0f64, 2.0f64), v(2.0f64, 2.0f64, 1.0f64)]
+    etalp := turned(plate)
+    run("overhead", plate, ground, up, 0.0f64)
+    run("slanted", plate, ground, slant, 0.0f64)
+    run("caster turned", etalp, ground, slant, 0.0f64)
+    run("receiver turned", plate, below, slant, 0.0f64)
+    run("both turned", etalp, below, slant, 0.0f64)
+    run("light from below", plate, ground, v(0.0f64, -1.0f64, 0.0f64), 0.0f64)
+    run("over the edge", plate, ground, v(-5.0f64, 4.0f64, 0.0f64), 0.0f64)
+    run("past the edge", plate, ground, v(-3.0f64, 1.0f64, 0.0f64), 0.0f64)
+
+    // a wall from 1 below the ground to 2 above it
+    wall := [v(1.0f64, -1.0f64, 1.0f64), v(1.0f64, -1.0f64, 3.0f64), v(1.0f64, 2.0f64, 3.0f64), v(1.0f64, 2.0f64, 1.0f64)]
+    run("through the ground", wall, ground, slant, 0.0f64)
+    run("through, lit from below", wall, ground, v(-1.0f64, -1.0f64, 0.0f64), 0.0f64)
+    run("clearance", wall, ground, slant, 0.5f64)
+    run("clearance above it all", wall, ground, slant, 2.0f64)
+    run("edge-on", wall, ground, up, 0.0f64)
+    spike := [v(1.0f64, 1.0f64, 1.0f64), v(1.0f64, -1.0f64, 2.0f64), v(1.0f64, 1.0f64, 3.0f64)]
+    run("point down through the ground", spike, ground, slant, 0.0f64)
+
+    run("in the plane", ground, ground, slant, 0.0f64)
+    hinge := [v(1.0f64, 0.0f64, 1.0f64), v(1.0f64, 0.0f64, 3.0f64), v(1.0f64, 1.0f64, 3.0f64), v(1.0f64, 1.0f64, 1.0f64)]
+    run("standing on it", hinge, ground, slant, 0.0f64)
+    roof := [v(-9.0f64, 1.0f64, -9.0f64), v(-9.0f64, 1.0f64, 9.0f64), v(9.0f64, 1.0f64, 9.0f64), v(9.0f64, 1.0f64, -9.0f64)]
+    run("all of it", roof, ground, slant, 0.0f64)
+    lid := [v(0.0f64, 1.0f64, 0.0f64), v(0.0f64, 1.0f64, 4.0f64), v(4.0f64, 1.0f64, 4.0f64), v(4.0f64, 1.0f64, 0.0f64)]
+    run("exactly all of it", lid, ground, up, 0.0f64)
+    diamond := [v(2.0f64, 1.0f64, -1.0f64), v(-1.0f64, 1.0f64, 2.0f64), v(2.0f64, 1.0f64, 5.0f64), v(5.0f64, 1.0f64, 2.0f64)]
+    run("eight corners", diamond, ground, up, 0.0f64)
+
+    // The plane x + y + z = 3, lit square to it, and the same plate.
+    slope := [v(3.0f64, 0.0f64, 0.0f64), v(0.0f64, 3.0f64, 0.0f64), v(0.0f64, 0.0f64, 3.0f64)]
+    chip := [v(2.0f64, 2.0f64, 2.0f64), v(3.0f64, 2.0f64, 1.0f64), v(3.0f64, 1.0f64, 2.0f64)]
+    run("slope", chip, slope, v(7.0f64, 7.0f64, 7.0f64), 0.0f64)
+    run("slope from behind", chip, slope, v(-7.0f64, -7.0f64, -7.0f64), 0.0f64)
+
+    // Repeated corners and corners along an edge change nothing but count.
+    busy := [v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 2.0f64), v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 0.0f64)]
+    run("repeated corners", plate, busy, slant, 0.0f64)
+    hover := busy
+    for i in 0usize..len(hover) { hover[i] = hover[i].scale(0.5f64).add(up) }
+    run("repeated caster corners", hover, ground, slant, 0.0f64)
+    // Two corners that only rounding separates, along no direction at all.
+    hair := [v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64), v(4.0f64 - 0.0000000000000004f64, 0.0f64, 0.0000000000000003f64)]
+    run("hairline edge", lid, hair, up, 0.0f64)
+}
+
+// share_at is the share when everything is scaled by k.
+func share_at(k: f64) -> f64 {
+    receiver := [v(0.1f64, 0.2f64, 0.3f64).scale(k), v(3.3f64, 0.9f64, -0.4f64).scale(k), v(0.7f64, 2.6f64, 3.1f64).scale(k)]
+    caster := [v(0.2f64, 2.2f64, 0.1f64).scale(k), v(1.7f64, 2.9f64, 0.4f64).scale(k), v(0.9f64, 3.4f64, 1.1f64).scale(k)]
+    var results: [7]geometry.Vec3 = zero()
+    var work: [17]geometry.Vec3 = zero()
+    match projectshadow.shadow_into(caster, receiver, v(0.1f64, 1.0f64, -0.3f64), 0.0f64, results, work) {
+        Ok(s) => {
+            for p in results[0usize:s.count] { expect(math.is_finite(p.x) && math.is_finite(p.y) && math.is_finite(p.z)) }
+            return s.share
+        }
+        Err(e) => {
+            name(e)
+            return -1.0f64
+        }
+    }
+}
+
+func scales() {
+    one := share_at(1.0f64)
+    number(one)
+    println()
+    k := 1.0f64
+    same := true
+    for i in 0usize..31usize {
+        k = k * 1024.0f64
+        if share_at(k) != one || share_at(1.0f64 / k) != one { same = false }
+    }
+    check("the same at every scale", same)
+
+    // A caster 1e90 across over a receiver of 1, and the reverse.
+    ground := [v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 1.0f64), v(1.0f64, 0.0f64, 1.0f64), v(1.0f64, 0.0f64, 0.0f64)]
+    big := math.round(1000000.0f64)
+    for i in 0usize..14usize { big = big * 1000000.0f64 }
+    sky := [v(-big, 1.0f64, -big), v(-big, 1.0f64, big), v(big, 1.0f64, big), v(big, 1.0f64, -big)]
+    run("caster too wide to place", sky, ground, v(0.0f64, 1.0f64, 0.0f64), 0.0f64)
+    tiny := 1.0f64 / big
+    speck := [v(0.5f64, tiny, 0.5f64), v(0.5f64, tiny, 0.5f64 + tiny), v(0.5f64 + tiny, tiny, 0.5f64)]
+    run("caster too small to see", speck, ground, v(0.0f64, 1.0f64, 0.0f64), 0.0f64)
+}
+
+// tilted tries faces at 200 angles, where no corner is exact. A panel next to
+// another in one plane must not shade it. A copy of a panel moved toward the
+// light must shade all of it, with no corner split in two by rounding.
+func tilted() {
+    shaded := 0usize
+    split := 0usize
+    short := 0usize
+    for i in 0usize..200usize {
+        k := f64(i)
+        a := v(1.0f64, 0.013f64 * k, -0.7f64 + 0.011f64 * k)
+        b := v(0.3f64 - 0.007f64 * k, 1.1f64, 0.9f64)
+        o := v(317.1f64 + 0.37f64 * k, -95.3f64, 41.7f64 - 0.19f64 * k)
+        panel := [o, o.add(a), o.add(a).add(b), o.add(b)]
+        // the same plane, one wide and half over it
+        far := o.add(a.scale(0.5f64)).subtract(b.scale(0.3f64))
+        beside := [far, far.add(a.scale(9.1f64)), far.add(a.scale(9.1f64)).add(b.scale(7.3f64)), far.add(b.scale(7.3f64))]
+        // a thin strip has the least certain plane, and here a wide one reaches far from it
+        strip := [o, o.add(a), o.add(a).add(b.scale(0.01f64)), o.add(b.scale(0.01f64))]
+        wide := [far, far.add(a.scale(900.0f64)), far.add(a.scale(900.0f64)).add(b.scale(700.0f64)), far.add(b.scale(700.0f64))]
+        up := a.cross(b)
+        light := up.add(a.scale(0.4f64)).subtract(b.scale(0.2f64))
+        moved := panel
+        for j in 0usize..4usize { moved[j] = panel[j].add(light.scale(1.7f64)) }
+        var results: [9]geometry.Vec3 = zero()
+        var work: [22]geometry.Vec3 = zero()
+        match projectshadow.shadow_into(beside, panel, light, 0.0f64, results, work) {
+            Ok(s) => { if s.count != 0usize { shaded = shaded + 1usize } }
+            Err(e) => trap()
+        }
+        match projectshadow.shadow_into(wide, strip, light, 0.0f64, results, work) {
+            Ok(s) => { if s.count != 0usize { shaded = shaded + 1usize } }
+            Err(e) => trap()
+        }
+        match projectshadow.shadow_into(moved, panel, light, 0.0f64, results, work) {
+            Ok(s) => {
+                if s.count != 4usize { split = split + 1usize }
+                if s.share < 0.999999999f64 { short = short + 1usize }
+            }
+            Err(e) => trap()
+        }
+    }
+    check("no panel shades its own plane", shaded == 0usize)
+    check("no corner is split", split == 0usize)
+    check("all of it is covered", short == 0usize)
+}
+
+func refusals() {
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    ground := [o, v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64)]
+    plate := [v(1.0f64, 2.0f64, 1.0f64), v(1.0f64, 2.0f64, 2.0f64), v(2.0f64, 2.0f64, 2.0f64), v(2.0f64, 2.0f64, 1.0f64)]
+    nan := 0.0f64 / 0.0f64
+    infinity := 1.0f64 / 0.0f64
+    run("no light", plate, ground, o, 0.0f64)
+    run("NaN light", plate, ground, v(nan, 1.0f64, 0.0f64), 0.0f64)
+    run("infinite light", plate, ground, v(infinity, 1.0f64, 0.0f64), 0.0f64)
+    run("negative clearance", plate, ground, up, -1.0f64)
+    run("NaN clearance", plate, ground, up, nan)
+    for bad in [nan, infinity, -infinity, projectshadow.coordinate_limit * 1.5f64] {
+        broken := plate
+        broken[2usize].z = bad
+        run("bad caster corner", broken, ground, up, 0.0f64)
+        run("bad receiver corner", plate, broken, up, 0.0f64)
+    }
+    // Light in the plane, just inside the limit and just outside it.
+    run("light along the ground", plate, ground, v(1.0f64, 0.0f64, 0.0f64), 0.0f64)
+    run("light nearly along it", plate, ground, v(-1.0f64, 0.0000009f64, 0.0f64), 0.0f64)
+    low := [v(1.0f64, 0.000001f64, 1.0f64), v(1.0f64, 0.000001f64, 2.0f64), v(1.0f64, 0.0f64, 2.0f64), v(1.0f64, 0.0f64, 1.0f64)]
+    run("light low enough", low, ground, v(-1.0f64, 0.000001f64, 0.0f64), 0.0f64)
+
+    two := [o, v(1.0f64, 0.0f64, 0.0f64)]
+    line := [o, v(1.0f64, 1.0f64, 1.0f64), v(2.0f64, 2.0f64, 2.0f64)]
+    point := [v(3.0f64, 3.0f64, 3.0f64), v(3.0f64, 3.0f64, 3.0f64), v(3.0f64, 3.0f64, 3.0f64)]
+    dart := [o, v(0.0f64, 0.0f64, 4.0f64), v(1.0f64, 0.0f64, 1.0f64), v(4.0f64, 0.0f64, 0.0f64)]
+    bow := [o, v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 3.0f64)]
+    bent := [o, v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 1.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64)]
+    star := [v(0.0f64, 0.0f64, 3.0f64), v(1.8f64, 0.0f64, -2.4f64), v(-2.9f64, 0.0f64, 0.9f64), v(2.9f64, 0.0f64, 0.9f64), v(-1.8f64, 0.0f64, -2.4f64)]
+    twice := [o, v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64), o, v(0.0f64, 0.0f64, 4.0f64), v(4.0f64, 0.0f64, 0.0f64)]
+    run("two corners", plate, two, up, 0.0f64)
+    run("line", plate, line, up, 0.0f64)
+    run("point", plate, point, up, 0.0f64)
+    run("concave", plate, dart, up, 0.0f64)
+    run("crossed", plate, bow, up, 0.0f64)
+    run("bent", plate, bent, up, 0.0f64)
+    run("star", plate, star, up, 0.0f64)
+    run("twice around", plate, twice, up, 0.0f64)
+    run("two corners", two, ground, up, 0.0f64)
+    run("line", line, ground, up, 0.0f64)
+    run("concave", dart, ground, up, 0.0f64)
+    run("crossed", bow, ground, up, 0.0f64)
+    run("bent", bent, ground, up, 0.0f64)
+    run("twice around", twice, ground, up, 0.0f64)
+
+    var results: [9]geometry.Vec3 = zero()
+    var work: [22]geometry.Vec3 = zero()
+    short_results := false
+    match projectshadow.shadow_into(plate, ground, up, 0.0f64, results[0usize:8usize], work) {
+        Ok(s) => { }
+        Err(e) => match e {
+            Capacity => short_results = true
+            _ => { }
+        }
+    }
+    short_work := false
+    match projectshadow.shadow_into(plate, ground, up, 0.0f64, results, work[0usize:21usize]) {
+        Ok(s) => { }
+        Err(e) => match e {
+            Capacity => short_work = true
+            _ => { }
+        }
+    }
+    check("short results", short_results)
+    check("short work", short_work)
+    for p in results { expect(p == o) }
+}
+
+func main() -> i32 {
+    shapes()
+    scales()
+    tilted()
+    refusals()
+    return 0i32
+}

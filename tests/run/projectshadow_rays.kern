@@ -1,0 +1,149 @@
+//! phase: 6
+//! expect: output projectshadow_rays
+// std/projectshadow against rays. Points all over each receiver look toward
+// the light, and a test in three dimensions, which projects nothing, says
+// whether the caster is in the way. That has to agree with being inside the
+// shadow, except within a hair of an outline.
+module t
+import "std/geometry"
+import "std/math"
+import "std/projectshadow"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func random(state: edit[u32]) -> f64 {
+    state = wrapping_add(wrapping_mul(state, 1664525u32), 1013904223u32)
+    return f64(state >> 8u32) / 16777216.0f64
+}
+
+func within(state: edit[u32], reach: f64) -> geometry.Vec3 {
+    x := random(state)
+    y := random(state)
+    z := random(state)
+    return v(2.0f64 * x - 1.0f64, 2.0f64 * y - 1.0f64, 2.0f64 * z - 1.0f64).scale(reach)
+}
+
+// polygon puts n corners on an ellipse around the middle, in the plane of
+// two random directions. Affine images of a regular polygon are convex.
+func polygon(state: edit[u32], middle: geometry.Vec3, corners: edit[]geometry.Vec3) {
+    a := within(state, 1.5f64)
+    b := within(state, 1.5f64)
+    x := 1.0f64
+    y := 0.0f64
+    n := len(corners)
+    // a turn by 60 degrees for 6 corners, 90 for 4 and 120 for 3
+    c := 0.5f64
+    s := 0.8660254037844386f64
+    if n == 4usize {
+        c = 0.0f64
+        s = 1.0f64
+    }
+    if n == 3usize { c = -0.5f64 }
+    for i in 0usize..n {
+        corners[i] = middle.add(a.scale(x)).add(b.scale(y))
+        next := x * c - y * s
+        y = x * s + y * c
+        x = next
+    }
+}
+
+func normal(p: view[]geometry.Vec3) -> geometry.Vec3 {
+    n := p[1usize].subtract(p[0usize]).cross(p[2usize].subtract(p[0usize]))
+    return n.over(n.length())
+}
+
+// margin is how far the point at, in the plane of the polygon, is inside
+// its outline. It is negative outside.
+func margin(at: geometry.Vec3, p: view[]geometry.Vec3, n: geometry.Vec3) -> f64 {
+    least := 1000.0f64
+    for i in 0usize..len(p) {
+        edge := p[(i + 1usize) % len(p)].subtract(p[i])
+        if edge.length() < 0.000000001f64 { continue }
+        d := n.cross(edge).dot(at.subtract(p[i])) / edge.length()
+        if d < least { least = d }
+    }
+    return least
+}
+
+const hair: f64 = 0.0000001f64
+
+func main() -> i32 {
+    state := 20261231u32
+    shadows := 0usize
+    crossing := 0usize
+    dark := 0usize
+    lit := 0usize
+    close := 0usize
+    wrong := 0usize
+    for round in 0usize..240usize {
+        sides := [3usize, 4usize, 6usize]
+        n := sides[round % 3usize]
+        m := sides[round / 3usize % 3usize]
+        var caster: [6]geometry.Vec3 = zero()
+        var receiver: [6]geometry.Vec3 = zero()
+        var results: [13]geometry.Vec3 = zero()
+        var work: [32]geometry.Vec3 = zero()
+        light := within(state, 1.0f64)
+        middle := within(state, 5.0f64)
+        polygon(state, middle, receiver[0usize:m])
+        distance := 2.0f64 * random(state)
+        polygon(state, middle.add(light.scale(distance)), caster[0usize:n])
+        rn := normal(receiver[0usize:m])
+        cn := normal(caster[0usize:n])
+        facing := rn.dot(light)
+        if math.abs(facing) < 0.02f64 || math.abs(cn.dot(light)) < 0.02f64 { continue }
+        clearance := f64(round % 2usize) * 0.25f64
+        count := 0usize
+        match projectshadow.shadow_into(caster[0usize:n], receiver[0usize:m], light, clearance, results, work) {
+            Ok(s) => count = s.count
+            Err(e) => trap()
+        }
+        if count > 0usize { shadows = shadows + 1usize }
+        high := false
+        low := false
+        for p in caster[0usize:n] { if p.subtract(receiver[0usize]).dot(rn) > 0.0f64 { high = true } else { low = true } }
+        if high && low { crossing = crossing + 1usize }
+
+        for i in 0usize..36usize {
+            // a point of a triangle of the receiver's fan
+            k := 1usize + i % (m - 2usize)
+            a := random(state)
+            b := random(state)
+            if a + b > 1.0f64 {
+                a = 1.0f64 - a
+                b = 1.0f64 - b
+            }
+            o := receiver[0usize]
+            at := o.add(receiver[k].subtract(o).scale(a)).add(receiver[k + 1usize].subtract(o).scale(b))
+
+            // where the line toward the light meets the caster's plane
+            t := cn.dot(caster[0usize].subtract(at)) / cn.dot(light)
+            hit := at.add(light.scale(t))
+            height := t * math.abs(facing)
+            in_caster := math.min(margin(hit, caster[0usize:n], cn), height - clearance)
+            in_shadow := -1000.0f64
+            if count > 0usize { in_shadow = margin(at, results[0usize:count], rn) }
+            if math.abs(in_caster) < hair || math.abs(in_shadow) < hair {
+                close = close + 1usize
+                continue
+            }
+            if in_caster > 0.0f64 { dark = dark + 1usize } else { lit = lit + 1usize }
+            if (in_caster > 0.0f64) != (in_shadow > 0.0f64) { wrong = wrong + 1usize }
+        }
+    }
+    print_str("shadows ")
+    print_u64(u64(shadows))
+    print_str(", casters through the plane ")
+    print_u64(u64(crossing))
+    println()
+    print_str("dark ")
+    print_u64(u64(dark))
+    print_str(", lit ")
+    print_u64(u64(lit))
+    print_str(", too close to call ")
+    print_u64(u64(close))
+    print_str(", wrong ")
+    print_u64(u64(wrong))
+    println()
+    return 0i32
+}
