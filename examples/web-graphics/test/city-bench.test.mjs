@@ -1,0 +1,312 @@
+// Self-tests for the Des Moines and Metropolis Playwright rendering benchmark harness.
+// Run with: node --test examples/web-graphics/test/city-bench.test.mjs
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {resolve} from 'node:path';
+import test from 'node:test';
+import {
+  buildDesMoinesPath,
+  buildMetropolisPath,
+  DES_MOINES_SEGMENTS,
+  METROPOLIS_SEGMENTS,
+  validateMetropolisPath,
+} from './city-bench-paths.mjs';
+import {
+  formatMarkdownReport,
+  summarizePairedRounds,
+  summarizeRun,
+  summarizeSeries,
+  verifyPairedPoses,
+} from './city-bench-stats.mjs';
+import {parseCliArgs, runCityBench} from './city-bench.mjs';
+
+test('recorded camera paths are deterministic and cover all authored segments', () => {
+  const dmA = buildDesMoinesPath({warmup: 6, frames: 30});
+  const dmB = buildDesMoinesPath({warmup: 6, frames: 30});
+  assert.equal(dmA.digest, dmB.digest);
+  assert.deepEqual(dmA.frames, dmB.frames);
+  assert.equal(dmA.warmup.length, 6);
+  assert.equal(dmA.frames.length, 30);
+  assert.deepEqual(
+    [...new Set(dmA.frames.map((f) => f.segment))],
+    DES_MOINES_SEGMENTS.map((s) => s.name),
+  );
+  for (const frame of dmA.frames) {
+    assert.ok(frame.t >= 0 && frame.t < 60, `Unexpected Des Moines time ${frame.t}`);
+  }
+
+  const dmOther = buildDesMoinesPath({warmup: 6, frames: 40});
+  assert.notEqual(dmA.digest, dmOther.digest);
+
+  const metA = buildMetropolisPath({warmup: 6, frames: 32, stepEvery: 2});
+  const metB = buildMetropolisPath({warmup: 6, frames: 32, stepEvery: 2});
+  assert.equal(metA.digest, metB.digest);
+  assert.deepEqual(metA.frames, metB.frames);
+  assert.deepEqual(
+    [...new Set(metA.frames.map((f) => f.segment))],
+    METROPOLIS_SEGMENTS.map((s) => s.name),
+  );
+  assert.equal(metA.frames.filter((f) => f.stepTick).length, 16);
+});
+
+test('Metropolis path validator rejects OrbitControls violations', () => {
+  assert.throws(
+    () => validateMetropolisPath([{index: 0, eye: [0, 5, 5], target: [0, 5, 0]}]),
+    /distance/,
+  );
+  assert.throws(
+    () => validateMetropolisPath([{index: 0, eye: [0, 0, 100], target: [0, 5, 0]}]),
+    /polar angle/,
+  );
+  assert.throws(
+    () => validateMetropolisPath([{index: 0, eye: [0, 100, Number.NaN], target: [0, 0, 0]}]),
+    /Non-finite/,
+  );
+});
+
+test('CLI parser validates options and quick defaults', () => {
+  const quick = parseCliArgs(['--quick']);
+  assert.equal(quick.rounds, 1);
+  assert.equal(quick.frames, 30);
+  assert.equal(quick.warmup, 6);
+  assert.equal(quick.sync, 'gpu');
+  assert.equal(quick.requireCull, true);
+
+  const custom = parseCliArgs([
+    '--scenes', 'des-moines',
+    '--renderers', 'auto,webgpu',
+    '--rounds', '2',
+    '--frames', '20',
+    '--warmup', '4',
+    '--viewport', '1440x900',
+    '--sync', 'raf',
+    '--allow-missing-cull',
+  ]);
+  assert.deepEqual(custom.scenes, ['des-moines']);
+  assert.deepEqual(custom.renderers, ['auto', 'webgpu']);
+  assert.deepEqual(custom.viewport, {width: 1440, height: 900});
+  assert.equal(custom.sync, 'raf');
+  assert.equal(custom.requireCull, false);
+
+  assert.throws(() => parseCliArgs(['--scenes', 'gotham']), /Invalid --scenes/);
+  assert.throws(() => parseCliArgs(['--renderers', 'vulkan']), /Invalid --renderers/);
+  assert.throws(() => parseCliArgs(['--viewport', 'wide']), /Invalid --viewport/);
+  assert.throws(() => parseCliArgs(['--sync', 'none']), /Invalid --sync/);
+});
+
+test('statistics, pose verification, paired ratios and Markdown report', () => {
+  const series = summarizeSeries([10, 20, 30, 40, 50]);
+  assert.equal(series.min, 10);
+  assert.equal(series.p50, 30);
+  assert.equal(series.max, 50);
+  assert.equal(series.mean, 30);
+  assert.equal(summarizeSeries([Number.NaN]), null);
+
+  const mkSamples = (totalMs, drawCalls, triangles, withCull) => [
+    {
+      frame: 0,
+      segment: 'grand-avenue',
+      shootMs: 3,
+      frameCpuMs: 3,
+      gpuWaitMs: totalMs - 3,
+      totalMs,
+      intervalMs: 16.6,
+      renderCalls: 16,
+      drawCalls,
+      triangles,
+      cullStats: withCull
+        ? {
+            cull: true,
+            trees: 21754,
+            view: {queries: 5, count: 4500, groups: 500, objects: 650, ms: 0.1, fallbacks: 0},
+            mirror: {queries: 5, count: 4400, groups: 520, objects: 680, ms: 0.09, fallbacks: 0},
+          }
+        : {cull: false},
+      pose: {eye: [-436.8, 13.8, -38.6], quat: [0, 0, 0, 1], fov: 56},
+    },
+    {
+      frame: 1,
+      segment: 'river-corridor',
+      shootMs: 3.5,
+      frameCpuMs: 3.5,
+      gpuWaitMs: totalMs - 3.5,
+      totalMs,
+      intervalMs: 16.7,
+      renderCalls: 16,
+      drawCalls,
+      triangles,
+      cullStats: withCull
+        ? {
+            cull: true,
+            trees: 21754,
+            view: {queries: 5, count: 5000, groups: 540, objects: 700, ms: 0.12, fallbacks: 0},
+            mirror: {queries: 5, count: 4900, groups: 560, objects: 720, ms: 0.11, fallbacks: 0},
+          }
+        : {cull: false},
+      pose: {eye: [118.9, 3.2, -478.1], quat: [0, 0, 0, 1], fov: 62},
+    },
+  ];
+
+  const s0 = mkSamples(20, 400, 8000000, false);
+  const s1 = mkSamples(10, 250, 4000000, true);
+  const poseCheck = verifyPairedPoses(s0, s1);
+  assert.equal(poseCheck.compared, 2);
+  assert.equal(poseCheck.maxEyeDiff, 0);
+
+  const drifted = structuredClone(s1);
+  drifted[1].pose.eye[0] += 0.5;
+  assert.throws(() => verifyPairedPoses(s0, drifted), /Camera pose mismatch/);
+
+  const round1 = {
+    round: 1,
+    order: ['cull=0', 'cull=1'],
+    poseCheck,
+    cull0: {summary: summarizeRun(s0)},
+    cull1: {summary: summarizeRun(s1)},
+  };
+  const round2 = {
+    round: 2,
+    order: ['cull=1', 'cull=0'],
+    poseCheck,
+    cull0: {summary: summarizeRun(mkSamples(22, 400, 8000000, false))},
+    cull1: {summary: summarizeRun(mkSamples(11, 250, 4000000, true))},
+  };
+  const paired = summarizePairedRounds([round1, round2]);
+  assert.equal(paired.aggregate.totalP50.pairedSpeedupGeomeanX, 2);
+  assert.equal(paired.aggregate.trianglesMean.deltaPct, -50);
+
+  const md = formatMarkdownReport({
+    timestamp: '2027-01-01T00:00:00.000Z',
+    env: {os: 'darwin', cpu: 'Apple M4 Pro', browser: 'chromium', browserVersion: '136'},
+    config: {viewport: {width: 1280, height: 720}, dpr: 1, sync: 'gpu', rounds: 2, warmup: 6, frames: 2},
+    results: [
+      {
+        scene: 'des-moines',
+        requestedMode: 'webgpu',
+        actualBackend: 'webgpu',
+        gpu: 'apple metal-3',
+        rounds: [round1, round2],
+        paired,
+      },
+    ],
+  });
+  assert.match(md, /\| des-moines \| webgpu \| webgpu \| apple metal-3 \|/);
+  assert.match(md, /2×/);
+  assert.match(md, /Total trees indexed: 21754/);
+  assert.match(md, /requested: webgpu, actual: webgpu/);
+});
+
+test('summarizes Metropolis main and reflection cullStats fields cleanly', () => {
+  const metSamples = [
+    {
+      frame: 0,
+      segment: 'central-bridge-low',
+      frameCpuMs: 2.4,
+      totalMs: 11.2,
+      intervalMs: 16.6,
+      renderCalls: 4,
+      drawCalls: 344,
+      triangles: 3917680,
+      cullStats: {
+        enabled: true,
+        buildMs: 1.5,
+        fallbacks: 0,
+        main: {
+          instances: 2156,
+          visible: 410,
+          submitted: 950,
+          draws: 29,
+          baselineDraws: 20,
+          triangles: 286240,
+          baselineTriangles: 641088,
+          groups: 244,
+          objects: 400,
+          queryMs: 0.1,
+        },
+        reflection: {
+          instances: 2156,
+          visible: 405,
+          submitted: 950,
+          draws: 29,
+          baselineDraws: 20,
+          triangles: 286240,
+          baselineTriangles: 641088,
+          groups: 244,
+          objects: 392,
+          queryMs: 0.09,
+        },
+      },
+      pose: {eye: [76, 52, 85], quat: [0, 0, 0, 1], fov: 48},
+    },
+  ];
+  const summary = summarizeRun(metSamples);
+  assert.equal(summary.cull.reported, true);
+  assert.equal(summary.cull.buildMs, 1.5);
+  assert.equal(summary.cull.fallbacksTotal, 0);
+  assert.equal(summary.cull.main.visible.p50, 410);
+  assert.equal(summary.cull.main.submitted.p50, 950);
+  assert.equal(summary.cull.main.draws.p50, 29);
+  assert.equal(summary.cull.main.ms.p50, 0.1);
+  assert.equal(summary.cull.reflection.visible.p50, 405);
+
+  const md = formatMarkdownReport({
+    timestamp: '2027-01-01T00:00:00.000Z',
+    env: {os: 'darwin', cpu: 'Apple M4 Pro', browser: 'chromium', browserVersion: '136'},
+    config: {viewport: {width: 1280, height: 720}, dpr: 1, sync: 'gpu', rounds: 1, warmup: 6, frames: 1},
+    results: [
+      {
+        scene: 'metropolis',
+        requestedMode: 'auto',
+        actualBackend: 'webgpu',
+        gpu: 'apple metal-3',
+        rounds: [{round: 1, order: ['cull=0', 'cull=1'], cull0: {summary}, cull1: {summary}}],
+        paired: summarizePairedRounds([{round: 1, order: ['cull=0', 'cull=1'], cull0: {summary}, cull1: {summary}}]),
+      },
+    ],
+  });
+  assert.match(md, /Hierarchy build: 1\.5 ms/);
+  assert.match(md, /Main: visible p50 410\/2156, submitted p50 950/);
+  assert.match(md, /Reflection: visible p50 405\/2156, submitted p50 950/);
+});
+
+const root = resolve(import.meta.dirname, '../../..');
+const dmHtml = resolve(root, 'dist/des-moines/index.html');
+const metHtml = resolve(root, 'dist/web-graphics/metropolis/index-test.html');
+
+test('Playwright smoke benchmark runs paired ?cull=0 vs ?cull=1 on built scenes', async (t) => {
+  if (process.env.CITY_BENCH_BROWSER !== '1') {
+    t.skip('Set CITY_BENCH_BROWSER=1 to exercise built scenes in Chrome');
+    return;
+  }
+  const scenes = [];
+  if (existsSync(dmHtml)) scenes.push('des-moines');
+  if (existsSync(metHtml)) scenes.push('metropolis');
+  if (!scenes.length) {
+    t.skip('Neither dist/des-moines/index.html nor dist/web-graphics/metropolis/index-test.html is built');
+    return;
+  }
+  const config = parseCliArgs([
+    '--scenes', scenes.join(','),
+    '--renderers', 'auto',
+    '--rounds', '1',
+    '--warmup', '6',
+    '--frames', '10',
+    '--viewport', '960x540',
+  ]);
+  const report = await runCityBench(config, {log: () => {}});
+  assert.equal(report.results.length, scenes.length);
+  for (const entry of report.results) {
+    assert.ok(['webgpu', 'webgl2'].includes(entry.actualBackend));
+    assert.equal(entry.rounds.length, 1);
+    const r = entry.rounds[0];
+    assert.equal(r.cull0.cullVerified, true);
+    assert.equal(r.cull1.cullVerified, true);
+    assert.equal(r.cull0.actualCull, false);
+    assert.equal(r.cull1.actualCull, true);
+    assert.ok(r.poseCheck.compared === 10 && r.poseCheck.maxEyeDiff <= 0.01);
+    assert.ok(r.cull0.summary.render.drawCalls.mean > 0);
+    assert.ok(r.cull1.summary.render.drawCalls.mean > 0);
+    assert.ok(r.cull0.summary.timings.totalMs.p50 > 0);
+    assert.ok(r.cull1.summary.timings.totalMs.p50 > 0);
+  }
+});
