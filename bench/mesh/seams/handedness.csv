@@ -1,0 +1,29 @@
+shape,texture,segments,vertices,mixed_before_split,mirrored,w_changed,w_wrong,group_split,ungrouped_changed,bitangent_before_max,bitangent_after_max
+cylinder,plain,12,143,0,0,0,0,0,0,0.0000,0.0000
+sphere,plain,12,143,0,0,0,0,0,0,14.5108,0.0000
+sphere,flipped,12,143,0,143,0,0,0,0,14.5108,0.0000
+sphere,halves in u,12,154,11,77,0,0,0,0,14.5108,14.5108
+uneven sphere,plain,12,143,0,0,0,0,0,0,21.1968,7.5755
+torus,plain,12,169,0,0,0,0,0,0,15.0000,0.0000
+torus,halves in v,12,182,13,91,0,0,0,0,15.0000,0.0000
+cylinder,plain,24,525,0,0,0,0,0,0,0.0000,0.0000
+sphere,plain,24,525,0,0,0,0,0,0,7.2472,0.0000
+sphere,flipped,24,525,0,525,0,0,0,0,7.2472,0.0000
+sphere,halves in u,24,546,21,273,0,0,0,0,7.2472,7.2472
+uneven sphere,plain,24,525,0,0,0,0,0,0,10.7247,3.7307
+torus,plain,24,625,0,0,0,0,0,0,7.5000,0.0000
+torus,halves in v,24,650,25,325,0,0,0,0,7.5000,0.0000
+cylinder,plain,48,2009,0,0,0,0,0,0,0.0000,0.0000
+sphere,plain,48,2009,0,0,0,0,0,0,3.6226,0.0000
+sphere,flipped,48,2009,0,2009,0,0,0,0,3.6226,0.0000
+sphere,halves in u,48,2050,41,1025,0,0,0,0,3.6226,3.6226
+uneven sphere,plain,48,2009,0,0,0,0,0,0,5.3967,1.8420
+torus,plain,48,2401,0,0,0,0,0,0,3.7500,0.0000
+torus,halves in v,48,2450,49,1225,0,0,0,0,3.7500,0.0000
+cylinder,plain,96,7857,0,0,0,0,0,0,0.0000,0.0000
+sphere,plain,96,7857,0,0,0,0,0,0,1.8111,0.0000
+sphere,flipped,96,7857,0,7857,0,0,0,0,1.8111,0.0000
+sphere,halves in u,96,7938,81,3969,0,0,0,0,1.8111,1.8111
+uneven sphere,plain,96,7857,0,0,0,0,0,0,2.7074,0.9138
+torus,plain,96,9409,0,0,0,0,0,0,1.8750,0.0000
+torus,halves in v,96,9506,97,4753,0,0,0,0,1.8750,0.0000

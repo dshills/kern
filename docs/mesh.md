@@ -161,7 +161,10 @@ Each vertex is compared with the one its group names:
 | Normal, exactly | `Normal` | Hard creases |
 
 Mirrored and unmirrored copies may share a group. They are averaged
-separately, and every `w` is the one `tangents` gives.
+separately, and every `w` is the one `tangents` gives. A line can remain
+where the texture reverses direction. In the [normal map experiment](../bench/mesh/seams/README.md),
+smoothing eliminated a 14.5° shading jump at a sphere’s wrap seam but left
+the same jump at a mirrored seam.
 
 The rest is up to you:
 

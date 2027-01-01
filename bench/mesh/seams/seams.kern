@@ -1,0 +1,609 @@
+// Measures the step in normal-mapped shading across texture seams, with the
+// tangents of mesh.tangents and of mesh.smooth_tangents, on surfaces whose
+// normals and texture directions are known exactly. README.md explains it.
+//
+//     seams shading       one CSV row for each seam and normal map
+//     seams handedness    one CSV row for each mesh
+//
+// Every angle printed is in degrees.
+module seams
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/str"
+
+// ---- surfaces ----
+
+union Shape {
+    Cylinder  // radius 1; its seam has no jump to begin with
+    Sphere  // radius 1, between latitudes -75 and 75
+    Uneven  // the same sphere, with columns that widen from 16 to 44 degrees at 12 segments
+    Torus  // radii 3 and 1; the texture wraps both ways
+}
+
+union Texture {
+    Plain
+    Flipped  // v negated, so that the whole surface is mirrored
+    HalvesU  // u runs up one half of the circle and back down the other
+    HalvesV  // the same for v, around the tube of a torus
+}
+
+struct Case { shape: Shape; texture: Texture; segments: usize }
+
+struct Frame { normal: geometry.Vec3; tangent: geometry.Vec3; bitangent: geometry.Vec3 }
+
+func torus(c: Case) -> bool {
+    match c.shape {
+        Torus => return true
+        _ => return false
+    }
+}
+
+func halves_u(c: Case) -> bool {
+    match c.texture {
+        HalvesU => return true
+        _ => return false
+    }
+}
+
+func halves_v(c: Case) -> bool {
+    match c.texture {
+        HalvesV => return true
+        _ => return false
+    }
+}
+
+// rows is the number of cells along v. A sphere has one every 15 degrees at
+// 12 segments, so that 60 degrees of latitude is always a row.
+func rows(c: Case) -> usize {
+    if torus(c) { return c.segments }
+    return c.segments * 10usize / 12usize
+}
+
+// around is the angle of column i, from 0 to 2 pi.
+func around(c: Case, i: usize) -> f64 {
+    s := f64(i) / f64(c.segments)
+    match c.shape {
+        Uneven => return math.pi * s * (1.0f64 + s)
+        _ => return 2.0f64 * math.pi * s
+    }
+}
+
+// along is the height of row j on a cylinder, its latitude on a sphere, and
+// its angle around the tube of a torus, which starts at the bottom.
+func along(c: Case, j: usize) -> f64 {
+    s := f64(j) / f64(rows(c))
+    match c.shape {
+        Cylinder => return 2.0f64 * s - 1.0f64
+        Torus => return linalg.radians(360.0f64 * s - 90.0f64)
+        _ => return linalg.radians(150.0f64 * s - 75.0f64)
+    }
+}
+
+// exact is the frame of the curved surface where a cell of these signs has
+// it: -1 where the texture runs backwards.
+func exact(c: Case, angle: f64, height: f64, sign_u: f64, sign_v: f64) -> Frame {
+    u := linalg.sin_cos(angle)
+    v := linalg.sin_cos(height)
+    match c.shape {
+        Cylinder => v = linalg.sin_cos(0.0f64)
+        _ => { }
+    }
+    return Frame {
+        normal: geometry.vec3(v.cos * u.cos, v.cos * u.sin, v.sin),
+        tangent: geometry.vec3(-u.sin, u.cos, 0.0f64).scale(sign_u),
+        bitangent: geometry.vec3(-v.sin * u.cos, -v.sin * u.sin, v.cos).scale(sign_v),
+    }
+}
+
+func sign_u(c: Case, column: usize) -> f64 {
+    if halves_u(c) && column >= c.segments / 2usize { return -1.0f64 }
+    return 1.0f64
+}
+
+func sign_v(c: Case, row: usize) -> f64 {
+    match c.texture {
+        Flipped => return -1.0f64
+        _ => { }
+    }
+    if halves_v(c) && row >= rows(c) / 2usize { return -1.0f64 }
+    return 1.0f64
+}
+
+func there_and_back(s: f64) -> f64 {
+    if s <= 0.5f64 { return 2.0f64 * s }
+    return 2.0f64 - 2.0f64 * s
+}
+
+func texture_at(c: Case, i: usize, j: usize) -> scene.Vec2 {
+    u := around(c, i) / (2.0f64 * math.pi)
+    v := f64(j) / f64(rows(c))
+    match c.texture {
+        Plain => { }
+        Flipped => v = -v
+        HalvesU => u = there_and_back(u)
+        HalvesV => v = there_and_back(v)
+    }
+    return scene.vec2(f32(u), f32(v))
+}
+
+func vertex_at(c: Case, i: usize, j: usize) -> scene.Vertex {
+    // Both sides of a seam come from the same numbers, to be equal.
+    row := j
+    if torus(c) { row = j % rows(c) }
+    angle := around(c, i % c.segments)
+    height := along(c, row)
+    n := exact(c, angle, height, 1.0f64, 1.0f64).normal
+    p := n
+    match c.shape {
+        Cylinder => p.z = height
+        Torus => {
+            turn := linalg.sin_cos(angle)
+            p = n.add(geometry.vec3(3.0f64 * turn.cos, 3.0f64 * turn.sin, 0.0f64))
+        }
+        _ => { }
+    }
+    return scene.vertex(mesh.narrow(p), mesh.narrow(n))
+}
+
+// ---- meshes ----
+
+// Model is a mesh with both kinds of tangents. Cell (i, j) has the indices
+// from 6 * (j * segments + i): two triangles on one diagonal.
+struct Model nocopy {
+    shape: Case
+    vertices: Vec[scene.Vertex]
+    uvs: Vec[scene.Vec2]
+    indices: Vec[u32]
+    groups: Vec[u32]
+    before: Vec[scene.Tangent]
+    after: Vec[scene.Tangent]
+    mixed: usize  // what tangents counted before split_mirrored
+}
+
+// model traps on any answer that an ordinary mesh should not get.
+func model(c: Case) -> Model {
+    var m: Model = Model {
+        shape: c,
+        vertices: Vec[scene.Vertex].new(),
+        uvs: Vec[scene.Vec2].new(),
+        indices: Vec[u32].new(),
+        groups: Vec[u32].new(),
+        before: Vec[scene.Tangent].new(),
+        after: Vec[scene.Tangent].new(),
+        mixed: 0usize,
+    }
+    columns := c.segments + 1usize
+    for j in 0usize..rows(c) + 1usize {
+        for i in 0usize..columns {
+            m.vertices.push(vertex_at(c, i, j))
+            m.uvs.push(texture_at(c, i, j))
+            first := j
+            if torus(c) { first = j % rows(c) }
+            m.groups.push(u32(first * columns + i % c.segments))
+        }
+    }
+    for j in 0usize..rows(c) {
+        for i in 0usize..c.segments {
+            a := u32(j * columns + i)
+            d := a + u32(columns)
+            for k in [a, a + 1u32, d + 1u32, a, d + 1u32, d] { m.indices.push(k) }
+        }
+    }
+    n := m.vertices.len()
+    var sums: Vec[mesh.Sum] = Vec[mesh.Sum].new()
+    sums.resize(8usize * n, zero())
+    m.before.resize(n, zero())
+    match mesh.tangents(m.vertices.as_view(), m.uvs.as_view(), m.indices.as_view(), m.before.as_edit(), sums.as_edit()) {
+        Ok(r) => m.mixed = r.mixed
+        Err(e) => trap()
+    }
+    var sources: Vec[u32] = Vec[u32].new()
+    var work: Vec[u32] = Vec[u32].new()
+    sources.resize(n, 0u32)
+    work.resize(n, 0u32)
+    var added: usize = 0usize
+    match mesh.split_mirrored(m.vertices.as_view(), m.uvs.as_view(), m.indices.as_edit(), sources.as_edit(), work.as_edit()) {
+        Ok(k) => added = k
+        Err(e) => trap()
+    }
+    for k in 0usize..added {
+        source := usize(sources.as_view()[k])
+        v := m.vertices.as_view()[source]
+        uv := m.uvs.as_view()[source]
+        g := m.groups.as_view()[source]
+        m.vertices.push(v)
+        m.uvs.push(uv)
+        m.groups.push(g)
+    }
+    m.before.resize(n + added, zero())
+    m.after.resize(n + added, zero())
+    match mesh.tangents(m.vertices.as_view(), m.uvs.as_view(), m.indices.as_view(), m.before.as_edit(), sums.as_edit()) {
+        Ok(r) => { if r.skipped + r.fallbacks + r.mixed != 0usize { trap() } }
+        Err(e) => trap()
+    }
+    smooth(m, sums)
+    return m
+}
+
+func smooth(m: edit[Model], sums: edit[Vec[mesh.Sum]]) {
+    match mesh.smooth_tangents(m.vertices.as_view(), m.uvs.as_view(), m.indices.as_view(), m.groups.as_view(), m.after.as_edit(), sums.as_edit()) {
+        Ok(r) => { if r.skipped + r.fallbacks + r.mixed != 0usize { trap() } }
+        Err(e) => trap()
+    }
+}
+
+func index(m: view[Model], k: usize) -> usize { return usize(m.indices.as_view()[k]) }
+
+// corner is the vertex that a cell uses at its left or right, lower or upper
+// corner. Cells on the two sides of a seam use different ones.
+func corner(m: view[Model], column: usize, row: usize, right: bool, upper: bool) -> usize {
+    k := 0usize
+    if right { k = 1usize }
+    if upper { k = 5usize }
+    if right && upper { k = 2usize }
+    return index(m, 6usize * (row * m.shape.segments + column) + k)
+}
+
+// ---- shading ----
+
+union Map {
+    Flat  // (0, 0, 1)
+    Tilt  // leans 30 degrees towards u everywhere
+    Bumps  // leans up to 45 degrees; smooth across repeats and across mirror lines
+}
+
+func unit(v: geometry.Vec3) -> geometry.Vec3 { return v.over(v.length()) }
+
+func map_at(map: Map, u: f64, v: f64) -> geometry.Vec3 {
+    match map {
+        Flat => return geometry.vec3(0.0f64, 0.0f64, 1.0f64)
+        Tilt => return geometry.vec3(0.5f64, 0.0f64, 0.8660254037844386f64)
+        Bumps => {
+            // Leaning along u stops where u is whole, and along v where v is.
+            x := 0.7f64 * linalg.sin_cos(6.0f64 * math.pi * u).sin
+            y := 0.7f64 * linalg.sin_cos(4.0f64 * math.pi * v).sin * linalg.sin_cos(2.0f64 * math.pi * u).cos
+            return unit(geometry.vec3(x, y, 1.0f64))
+        }
+    }
+}
+
+func apply(f: Frame, lean: geometry.Vec3) -> geometry.Vec3 {
+    return unit(f.tangent.scale(lean.x).add(f.bitangent.scale(lean.y)).add(f.normal.scale(lean.z)))
+}
+
+// Corners is a point in a triangle: three vertices and their weights.
+struct Corners { vertex: [3]usize; weight: [3]f64 }
+
+func lean_at(m: view[Model], at: Corners, map: Map) -> geometry.Vec3 {
+    var u: f64 = 0.0f64
+    var v: f64 = 0.0f64
+    for k in 0usize..3usize {
+        uv := m.uvs.as_view()[at.vertex[k]]
+        u = u + f64(uv.x) * at.weight[k]
+        v = v + f64(uv.y) * at.weight[k]
+    }
+    return map_at(map, u, v)
+}
+
+// shade is the normal that three.js lights a pixel with when a mesh has
+// tangents. The bitangent is made at each vertex, then all three directions
+// are interpolated and rescaled on their own.
+func shade(m: view[Model], tangents: view[]scene.Tangent, at: Corners, map: Map) -> geometry.Vec3 {
+    zero3 := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    var f: Frame = Frame { normal: zero3, tangent: zero3, bitangent: zero3 }
+    for k in 0usize..3usize {
+        n := m.vertices.as_view()[at.vertex[k]].normal
+        t := tangents[at.vertex[k]]
+        b := unit(mesh.wide(mesh.bitangent(n, t)))
+        f.normal = f.normal.add(mesh.wide(n).scale(at.weight[k]))
+        f.tangent = f.tangent.add(unit(mesh.wide(scene.xyz(t.x, t.y, t.z))).scale(at.weight[k]))
+        f.bitangent = f.bitangent.add(b.scale(at.weight[k]))
+    }
+    f = Frame { normal: unit(f.normal), tangent: unit(f.tangent), bitangent: unit(f.bitangent) }
+    return apply(f, lean_at(m, at, map))
+}
+
+func degrees_apart(a: geometry.Vec3, b: geometry.Vec3) -> f64 {
+    return linalg.degrees(linalg.atan2_f64(a.cross(b).length(), a.dot(b)))
+}
+
+// lambert is the largest step in max(0, normal . light) that any light can
+// make between two normals this many degrees apart.
+func lambert(degrees: f64) -> f64 {
+    if degrees >= 90.0f64 { return 1.0f64 }
+    return linalg.sin_cos(linalg.radians(degrees)).sin
+}
+
+// ---- measurement ----
+
+struct Spread { most: f64; sum: f64; count: usize }
+
+impl Spread {
+    func new() -> Spread { return Spread { most: 0.0f64, sum: 0.0f64, count: 0usize } }
+    func add(edit self, x: f64) {
+        self.most = math.max(self.most, x)
+        self.sum = self.sum + x
+        self.count = self.count + 1usize
+    }
+    func mean(view self) -> f64 { return self.sum / f64(self.count) }
+}
+
+// Pair is a measurement with tangents and then with smooth_tangents.
+struct Pair { before: Spread; after: Spread }
+
+struct Seam {
+    jump: Pair  // between the two sides, at the same point
+    wanted: f64  // the largest jump that the texture itself has there
+    error: Pair  // from the exact surface, on either side
+    band: Pair  // the same inside the cells that touch the seam
+}
+
+const steps: usize = 8usize
+
+// Side is the edge of a cell that lies on a seam.
+struct Side { column: usize; row: usize; far: bool }
+
+func side_corners(m: view[Model], s: Side, across_u: bool, t: f64) -> Corners {
+    from := 0usize
+    to := 0usize
+    if across_u {
+        from = corner(m, s.column, s.row, s.far, false)
+        to = corner(m, s.column, s.row, s.far, true)
+    } else {
+        from = corner(m, s.column, s.row, false, s.far)
+        to = corner(m, s.column, s.row, true, s.far)
+    }
+    return Corners { vertex: [from, to, from], weight: [1.0f64 - t, t, 0.0f64] }
+}
+
+func side_exact(c: Case, s: Side, across_u: bool, t: f64) -> Frame {
+    i := s.column
+    j := s.row
+    if s.far && across_u { i = i + 1usize }
+    if s.far && !across_u { j = j + 1usize }
+    angle := around(c, i)
+    height := along(c, j)
+    if across_u { height = math.lerp(height, along(c, j + 1usize), t) } else { angle = math.lerp(angle, around(c, i + 1usize), t) }
+    return exact(c, angle, height, sign_u(c, s.column), sign_v(c, s.row))
+}
+
+// inside adds the error at the middle of both triangles of a cell.
+func inside(m: view[Model], column: usize, row: usize, map: Map, band: edit[Pair]) {
+    c := m.shape
+    third := 1.0f64 / 3.0f64
+    for k in 0usize..2usize {
+        first := 6usize * (row * c.segments + column) + 3usize * k
+        at := Corners { vertex: [index(m, first), index(m, first + 1usize), index(m, first + 2usize)], weight: [third, third, third] }
+        // The first triangle has two corners on the right and one above.
+        right := f64(2usize - k) * third
+        upper := f64(1usize + k) * third
+        angle := math.lerp(around(c, column), around(c, column + 1usize), right)
+        height := math.lerp(along(c, row), along(c, row + 1usize), upper)
+        want := apply(exact(c, angle, height, sign_u(c, column), sign_v(c, row)), lean_at(m, at, map))
+        band.before.add(degrees_apart(shade(m, m.before.as_view(), at, map), want))
+        band.after.add(degrees_apart(shade(m, m.after.as_view(), at, map), want))
+    }
+}
+
+func pair() -> Pair { return Pair { before: Spread.new(), after: Spread.new() } }
+
+// measure follows the seams that cross u, or those that cross v, at steps + 1
+// points of every edge.
+func measure(m: view[Model], across_u: bool, map: Map) -> Seam {
+    c := m.shape
+    cells := rows(c)
+    length := c.segments
+    folded := halves_v(c)
+    if across_u {
+        cells = c.segments
+        length = rows(c)
+        folded = halves_u(c)
+    }
+    lines := 1usize
+    if folded { lines = 2usize }
+    var r: Seam = Seam { jump: pair(), wanted: 0.0f64, error: pair(), band: pair() }
+    for line in 0usize..lines {
+        near := line * cells / 2usize
+        for e in 0usize..length {
+            sides := [Side { column: (near + cells - 1usize) % cells, row: e, far: true }, Side { column: near, row: e, far: false }]
+            if !across_u { sides = [Side { column: e, row: (near + cells - 1usize) % cells, far: true }, Side { column: e, row: near, far: false }] }
+            for s in sides { inside(m, s.column, s.row, map, r.band) }
+            for k in 0usize..steps + 1usize {
+                t := f64(k) / f64(steps)
+                var wanted: [2]geometry.Vec3 = zero()
+                var before: [2]geometry.Vec3 = zero()
+                var after: [2]geometry.Vec3 = zero()
+                for q in 0usize..2usize {
+                    at := side_corners(m, sides[q], across_u, t)
+                    wanted[q] = apply(side_exact(c, sides[q], across_u, t), lean_at(m, at, map))
+                    before[q] = shade(m, m.before.as_view(), at, map)
+                    after[q] = shade(m, m.after.as_view(), at, map)
+                    r.error.before.add(degrees_apart(before[q], wanted[q]))
+                    r.error.after.add(degrees_apart(after[q], wanted[q]))
+                }
+                r.wanted = math.max(r.wanted, degrees_apart(wanted[0usize], wanted[1usize]))
+                r.jump.before.add(degrees_apart(before[0usize], before[1usize]))
+                r.jump.after.add(degrees_apart(after[0usize], after[1usize]))
+            }
+        }
+    }
+    return r
+}
+
+struct Hands {
+    vertices: usize
+    mirrored: usize  // with w = -1 after smoothing
+    changed: usize  // whose w is not what tangents gave
+    wrong: usize  // whose w is not that of the exact surface
+    split: usize  // that differ from another of their group and handedness
+    stray: usize  // that changed although nothing was grouped with them
+    bitangent: Pair  // angle to the exact direction of v
+}
+
+func same(a: scene.Tangent, b: scene.Tangent) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+func hands(m: view[Model]) -> Hands { return compare(m, m.before.as_view(), m.after.as_view(), m.groups.as_view()) }
+
+func compare(m: view[Model], before: view[]scene.Tangent, after: view[]scene.Tangent, groups: view[]u32) -> Hands {
+    c := m.shape
+    n := m.vertices.len()
+    var r: Hands = Hands { vertices: n, mirrored: 0usize, changed: 0usize, wrong: 0usize, split: 0usize, stray: 0usize, bitangent: pair() }
+    var members: Vec[usize] = Vec[usize].new()
+    members.resize(n, 0usize)
+    for g in groups { members.as_edit()[usize(g)] = members.as_view()[usize(g)] + 1usize }
+    // The first vertex of each group and handedness; n for none yet.
+    var firsts: Vec[usize] = Vec[usize].new()
+    firsts.resize(2usize * n, n)
+    for i in 0usize..n {
+        side := 0usize
+        if after[i].w < 0.0f32 {
+            side = 1usize
+            r.mirrored = r.mirrored + 1usize
+        }
+        if after[i].w != before[i].w { r.changed = r.changed + 1usize }
+        if members.as_view()[usize(groups[i])] == 1usize && !same(after[i], before[i]) { r.stray = r.stray + 1usize }
+        at := 2usize * usize(groups[i]) + side
+        first := firsts.as_view()[at]
+        if first == n { firsts.as_edit()[at] = i } else if !same(after[i], after[first]) { r.split = r.split + 1usize }
+    }
+    var seen: Vec[bool] = Vec[bool].new()
+    seen.resize(n, false)
+    for row in 0usize..rows(c) {
+        for column in 0usize..c.segments {
+            for right in [false, true] {
+                for upper in [false, true] {
+                    k := corner(m, column, row, right, upper)
+                    if !seen.as_view()[k] {
+                        seen.as_edit()[k] = true
+                        i := column
+                        j := row
+                        if right { i = i + 1usize }
+                        if upper { j = j + 1usize }
+                        su := sign_u(c, column)
+                        sv := sign_v(c, row)
+                        if f64(after[k].w) != su * sv { r.wrong = r.wrong + 1usize }
+                        want := exact(c, around(c, i), along(c, j), su, sv).bitangent
+                        normal := m.vertices.as_view()[k].normal
+                        r.bitangent.before.add(degrees_apart(mesh.wide(mesh.bitangent(normal, before[k])), want))
+                        r.bitangent.after.add(degrees_apart(mesh.wide(mesh.bitangent(normal, after[k])), want))
+                    }
+                }
+            }
+        }
+    }
+    return r
+}
+
+// ---- output ----
+
+func shape_name(s: Shape) -> str.String {
+    match s {
+        Cylinder => return str.String.from("cylinder")
+        Sphere => return str.String.from("sphere")
+        Uneven => return str.String.from("uneven sphere")
+        Torus => return str.String.from("torus")
+    }
+}
+
+func texture_name(t: Texture) -> str.String {
+    match t {
+        Plain => return str.String.from("plain")
+        Flipped => return str.String.from("flipped")
+        HalvesU => return str.String.from("halves in u")
+        HalvesV => return str.String.from("halves in v")
+    }
+}
+
+func map_name(m: Map) -> str.String {
+    match m {
+        Flat => return str.String.from("flat")
+        Tilt => return str.String.from("tilt")
+        Bumps => return str.String.from("bumps")
+    }
+}
+
+// push_fixed adds a comma and a number with four decimals. More would show
+// the rounding of f32.
+func push_fixed(s: edit[str.String], x: f64) {
+    n := u64(math.round(x * 10000.0f64))
+    s.push_str(",")
+    s.push_u64(n / 10000u64)
+    s.push_str(".")
+    s.push_padded(n % 10000u64, 4usize, 48u8)
+}
+
+func push_case(s: edit[str.String], c: Case) {
+    s.push_str(shape_name(c.shape).as_view())
+    s.push_str(",")
+    s.push_str(texture_name(c.texture).as_view())
+    s.push_str(",")
+    s.push_u64(u64(c.segments))
+}
+
+func cases(segments: usize) -> [7]Case {
+    return [Case { shape: Shape.Cylinder, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Sphere, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Sphere, texture: Texture.Flipped, segments: segments }, Case { shape: Shape.Sphere, texture: Texture.HalvesU, segments: segments }, Case { shape: Shape.Uneven, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Torus, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Torus, texture: Texture.HalvesV, segments: segments }]
+}
+
+func print_shading(m: view[Model]) {
+    for across_u in [true, false] {
+        if across_u || torus(m.shape) {
+            for map in [Map.Flat, Map.Tilt, Map.Bumps] {
+                r := measure(m, across_u, map)
+                s := str.String.new()
+                push_case(s, m.shape)
+                folded := halves_v(m.shape)
+                if across_u { folded = halves_u(m.shape) }
+                if across_u { s.push_str(",u ") } else { s.push_str(",v ") }
+                if folded { s.push_str("mirror,") } else { s.push_str("wrap,") }
+                s.push_str(map_name(map).as_view())
+                push_fixed(s, r.wanted)
+                for p in [r.jump, r.error, r.band] {
+                    for x in [p.before.most, p.before.mean(), p.after.most, p.after.mean()] { push_fixed(s, x) }
+                }
+                push_fixed(s, lambert(r.jump.before.most))
+                push_fixed(s, lambert(r.jump.after.most))
+                print_str(s.as_view())
+                println()
+            }
+        }
+    }
+}
+
+func print_hands(m: view[Model]) {
+    r := hands(m)
+    s := str.String.new()
+    push_case(s, m.shape)
+    for n in [r.vertices, m.mixed, r.mirrored, r.changed, r.wrong, r.split, r.stray] {
+        s.push_str(",")
+        s.push_u64(u64(n))
+    }
+    push_fixed(s, r.bitangent.before.most)
+    push_fixed(s, r.bitangent.after.most)
+    print_str(s.as_view())
+    println()
+}
+
+func main() -> i32 {
+    args := io.args()
+    shading := args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "shading")
+    if !shading && !(args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "handedness")) {
+        print_str("usage: seams shading|handedness\n")
+        return 1i32
+    }
+    if shading {
+        print_str("shape,texture,segments,seam,map,exact_jump,jump_before_max,jump_before_mean,jump_after_max,jump_after_mean,error_before_max,error_before_mean,error_after_max,error_after_mean,band_before_max,band_before_mean,band_after_max,band_after_mean,lambert_before_max,lambert_after_max\n")
+    } else {
+        print_str("shape,texture,segments,vertices,mixed_before_split,mirrored,w_changed,w_wrong,group_split,ungrouped_changed,bitangent_before_max,bitangent_after_max\n")
+    }
+    for segments in [12usize, 24usize, 48usize, 96usize] {
+        for c in cases(segments) {
+            m := model(c)
+            if shading { print_shading(m) } else { print_hands(m) }
+        }
+    }
+    return 0i32
+}

@@ -1,0 +1,214 @@
+module seams
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+func near(a: f64, b: f64, within: f64) -> bool { return math.abs(a - b) <= within }
+
+func sphere(texture: Texture, segments: usize) -> Case { return Case { shape: Shape.Sphere, texture: texture, segments: segments } }
+
+func direction(t: scene.Tangent) -> geometry.Vec3 { return mesh.wide(scene.xyz(t.x, t.y, t.z)) }
+
+// Each side of the seam has the direction of its chord, laid into the plane
+// of the normal: 2 atan(sin(latitude) tan(pi / segments)) apart. Leaning 30
+// degrees from the normal leaves sin(30) of that as a distance.
+func test_closed_form() {
+    for segments in [12usize, 24usize] {
+        m := model(sphere(Texture.Plain, segments))
+        half := linalg.sin_cos(math.pi / f64(segments))
+        for j in 0usize..rows(m.shape) + 1usize {
+            s := math.abs(linalg.sin_cos(along(m.shape, j)).sin)
+            jump := 2.0f64 * linalg.atan2_f64(s * half.sin, half.cos)
+            a := j * (segments + 1usize)
+            b := a + segments
+            expect(near(degrees_apart(direction(m.before.as_view()[a]), direction(m.before.as_view()[b])), linalg.degrees(jump), 0.0001f64))
+            expect(same(m.after.as_view()[a], m.after.as_view()[b]))
+            left := Corners { vertex: [b, b, b], weight: [1.0f64, 0.0f64, 0.0f64] }
+            right := Corners { vertex: [a, a, a], weight: [1.0f64, 0.0f64, 0.0f64] }
+            lit := degrees_apart(shade(m, m.before.as_view(), left, Map.Tilt), shade(m, m.before.as_view(), right, Map.Tilt))
+            expect(near(linalg.sin_cos(linalg.radians(0.5f64 * lit)).sin, 0.5f64 * linalg.sin_cos(0.5f64 * jump).sin, 0.000001f64))
+        }
+    }
+}
+
+// The exact frames agree with the surface they are the frames of.
+func test_exact_frames() {
+    h := 0.00001f64
+    for c in cases(12usize) {
+        for column in [1usize, 8usize] {
+            for row in [1usize, 8usize] {
+                f := exact(c, around(c, column), along(c, row), sign_u(c, column), sign_v(c, row))
+                expect(near(f.normal.cross(f.tangent).dot(f.bitangent), sign_u(c, column) * sign_v(c, row), 0.000001f64))
+                // u and v grow along the tangent and the bitangent
+                du := f64(texture_at(c, column + 1usize, row).x) - f64(texture_at(c, column, row).x)
+                dv := f64(texture_at(c, column, row + 1usize).y) - f64(texture_at(c, column, row).y)
+                p := mesh.wide(vertex_at(c, column, row).position)
+                pu := mesh.wide(vertex_at(c, column + 1usize, row).position).subtract(p)
+                pv := mesh.wide(vertex_at(c, column, row + 1usize).position).subtract(p)
+                expect(pu.scale(du).dot(f.tangent) > 0.0f64 && pv.scale(dv).dot(f.bitangent) > 0.0f64)
+                match c.shape {
+                    Cylinder => { }
+                    _ => {
+                        // The normal turns towards each direction as its angle
+                        // grows, but on the inside of a torus it turns against u.
+                        inside_out := linalg.sin_cos(along(c, row)).cos < 0.0f64
+                        turning := sign_u(c, column)
+                        if inside_out { turning = -turning }
+                        a := exact(c, around(c, column) + h, along(c, row), 1.0f64, 1.0f64).normal.subtract(f.normal)
+                        b := exact(c, around(c, column), along(c, row) + h, 1.0f64, 1.0f64).normal.subtract(f.normal)
+                        expect(near(unit(a).dot(f.tangent), turning, 0.0001f64))
+                        expect(near(unit(b).dot(f.bitangent), sign_v(c, row), 0.0001f64))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A flat map shades the interpolated normal, whatever the tangents are.
+func test_flat_map_hides_the_seam() {
+    for c in cases(12usize) {
+        m := model(c)
+        r := measure(m, true, Map.Flat)
+        expect(r.jump.before.most < 0.000001f64 && r.jump.after.most < 0.000001f64 && r.wanted < 0.000001f64)
+        expect(near(r.error.before.most, r.error.after.most, 0.000001f64) && r.error.after.most < 0.2f64)
+    }
+}
+
+func test_wraps() {
+    for segments in [12usize, 24usize] {
+        for c in [sphere(Texture.Plain, segments), sphere(Texture.Flipped, segments), Case { shape: Shape.Uneven, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Torus, texture: Texture.Plain, segments: segments }, Case { shape: Shape.Torus, texture: Texture.HalvesV, segments: segments }] {
+            m := model(c)
+            // An even mesh loses nearly all of the error. Columns as 1 to 3
+            // tend to lose half of it; see the next test.
+            left := 0.02f64
+            match c.shape {
+                Uneven => left = 0.5f64
+                _ => { }
+            }
+            for map in [Map.Tilt, Map.Bumps] {
+                r := measure(m, true, map)
+                expect(r.jump.before.count == 9usize * rows(c) && r.error.before.count == 2usize * r.jump.before.count)
+                expect(r.band.before.count == 4usize * rows(c))
+                expect(r.wanted < 0.0001f64)
+                expect(r.jump.before.most * f64(segments) > 150.0f64)
+                expect(r.jump.after.most < 0.000001f64)
+                expect(r.error.after.most < left * r.error.before.most && r.error.after.mean() < left * r.error.before.mean())
+                expect(r.band.after.most < 0.5f64 * r.band.before.most)
+            }
+        }
+    }
+}
+
+// Averaging cannot know which of two unequal columns to trust.
+func test_uneven_columns_keep_an_error() {
+    m := model(Case { shape: Shape.Uneven, texture: Texture.Plain, segments: 12usize })
+    r := measure(m, true, Map.Tilt)
+    expect(r.jump.after.most < 0.000001f64 && r.error.after.most > 3.0f64)
+    regular := model(sphere(Texture.Plain, 12usize))
+    even := measure(regular, true, Map.Tilt)
+    expect(even.error.after.most < 0.02f64)
+}
+
+func test_cylinder_has_no_jump() {
+    m := model(Case { shape: Shape.Cylinder, texture: Texture.Plain, segments: 12usize })
+    r := measure(m, true, Map.Bumps)
+    expect(r.jump.before.most < 0.0001f64 && r.jump.after.most < 0.0001f64)
+}
+
+// u runs away from a mirror line on both sides. The copies have opposite
+// handedness, are averaged apart, and so keep the jump.
+func test_mirror_in_u_is_left_alone() {
+    m := model(sphere(Texture.HalvesU, 12usize))
+    for i in 0usize..m.before.len() { expect(same(m.before.as_view()[i], m.after.as_view()[i])) }
+    bumps := measure(m, true, Map.Bumps)
+    expect(bumps.wanted < 0.0001f64 && bumps.jump.before.most > 14.0f64 && bumps.jump.after.most == bumps.jump.before.most)
+    tilt := measure(m, true, Map.Tilt)
+    expect(near(tilt.wanted, 60.0f64, 0.0001f64))
+}
+
+func test_handedness() {
+    for c in cases(12usize) {
+        m := model(c)
+        r := hands(m)
+        expect(r.changed == 0usize && r.wrong == 0usize && r.split == 0usize && r.stray == 0usize)
+        want := 0usize
+        mixed := 0usize
+        match c.texture {
+            Plain => { }
+            Flipped => want = r.vertices
+            HalvesU => {
+                want = 7usize * 11usize
+                mixed = 11usize
+            }
+            HalvesV => {
+                want = 7usize * 13usize
+                mixed = 13usize
+            }
+        }
+        expect(r.mirrored == want && m.mixed == mixed && r.vertices == (rows(c) + 1usize) * 13usize + mixed)
+        expect(r.bitangent.after.most <= r.bitangent.before.most && r.bitangent.after.most < 20.0f64)
+    }
+}
+
+// Where the wrap seam crosses a mirror line, four copies share one group:
+// two of each handedness, which must agree within but not across.
+func test_crossing_has_four_copies() {
+    m := model(Case { shape: Shape.Torus, texture: Texture.HalvesV, segments: 12usize })
+    last := 11usize
+    below := [corner(m, last, 5usize, true, true), corner(m, 0usize, 5usize, false, true)]
+    above := [corner(m, last, 6usize, true, false), corner(m, 0usize, 6usize, false, false)]
+    for p in [below, above] {
+        expect(p[0usize] != p[1usize] && m.groups.as_view()[p[0usize]] == m.groups.as_view()[below[0usize]] && m.groups.as_view()[p[1usize]] == m.groups.as_view()[below[0usize]])
+        expect(!same(m.before.as_view()[p[0usize]], m.before.as_view()[p[1usize]]))
+        expect(same(m.after.as_view()[p[0usize]], m.after.as_view()[p[1usize]]))
+    }
+    expect(m.after.as_view()[below[0usize]].w == 1.0f32 && m.after.as_view()[above[0usize]].w == -1.0f32)
+}
+
+// The measurements notice what they are there to notice.
+func test_controls() {
+    var sums: Vec[mesh.Sum] = Vec[mesh.Sum].new()
+    var m: Model = model(Case { shape: Shape.Torus, texture: Texture.HalvesV, segments: 12usize })
+    good := measure(m, true, Map.Bumps)
+
+    // losing the handedness, as if every copy were unmirrored
+    lost := 0usize
+    for i in 0usize..m.after.len() {
+        if m.after.as_view()[i].w < 0.0f32 {
+            m.after.as_edit()[i].w = 1.0f32
+            lost = lost + 1usize
+        }
+    }
+    r := hands(m)
+    expect(r.changed == lost && r.wrong == lost && r.mirrored == 0usize && r.bitangent.after.most > 179.0f64)
+    bad := measure(m, true, Map.Bumps)
+    expect(bad.error.after.most > 60.0f64 && bad.error.after.most > 100.0f64 * good.error.after.most)
+    // both sides are wrong in the same way, so the jump alone would miss it
+    expect(bad.jump.after.most < 0.000001f64)
+
+    // no groups: no smoothing
+    sums.resize(4usize * m.vertices.len(), zero())
+    for i in 0usize..m.groups.len() { m.groups.as_edit()[i] = u32(i) }
+    smooth(m, sums)
+    for i in 0usize..m.before.len() { expect(same(m.before.as_view()[i], m.after.as_view()[i])) }
+    alone := measure(m, true, Map.Bumps)
+    expect(alone.jump.after.most == good.jump.before.most)
+}
+
+// lambert is the most that any light changes; 4,096 lights in the plane of
+// the two normals come close to it and never pass it.
+func test_lambert() {
+    for degrees in [0.0f64, 1.0f64, 14.5f64, 60.0f64, 89.0f64, 120.0f64] {
+        b := linalg.sin_cos(linalg.radians(degrees))
+        most := 0.0f64
+        for k in 0usize..4096usize {
+            light := linalg.sin_cos(2.0f64 * math.pi * f64(k) / 4096.0f64)
+            step := math.max(0.0f64, light.cos) - math.max(0.0f64, light.cos * b.cos + light.sin * b.sin)
+            most = math.max(most, math.abs(step))
+        }
+        expect(most <= lambert(degrees) + 0.000000001f64 && near(most, lambert(degrees), 0.002f64))
+    }
+}
