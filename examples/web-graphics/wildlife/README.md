@@ -16,7 +16,12 @@ node tests/web-graphics/wildlife.browser.mjs
 
 Open `dist/web-graphics/wildlife/scene.html` from disk. The default host
 prefers WebGPU and falls back to WebGL 2. The browser test exercises both
-explicit choices and auto in desktop Chrome. The headless test runs 10,000
+explicit choices and auto in desktop Chrome. It simulates WebGPU device
+loss or WebGL context loss during playback and while paused. With reduced
+motion requested at startup, the viewer waits for Play. The test compares
+paused screenshots before and after recovery and checks replay by picking.
+
+The headless test runs 10,000
 updates including replays and builds direct draw lists for both backends.
 
 ## How the pose reaches the screen
