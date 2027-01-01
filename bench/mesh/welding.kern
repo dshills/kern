@@ -1,0 +1,371 @@
+// Times mesh.weld, mesh.smooth_normals and edges.prepare_welded on a torus
+// whose two seams repeat their vertices. welding.py builds and runs it;
+// README.md explains the measurement.
+//
+//     welding ROUNDS SMALL_CALLS LARGE_CALLS CLOCK
+//
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times are the
+// thread's processor time in nanoseconds, for all the calls of a sample in a
+// row. It prints one record a line:
+//
+//     mesh SIZE RINGS SIDES VERTICES TRIANGLES POSITIONS EDGES
+//     normals SIZE WELDED UNWELDED
+//     time STEP SIZE ROUND NS
+//     done
+//
+// WELDED is the largest distance between a smooth normal and the torus's own,
+// times 1e12. UNWELDED is the same without the groups. A wrong answer prints
+// an error line and exits 1.
+module welding
+import "std/edges"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- the torus ----
+
+const major: f64 = 3.0f64
+const minor: f64 = 1.0f64
+const blank: u32 = 4294967295u32
+
+// Torus is the input. Ring i and side j have vertex i * (sides + 1) + j. The
+// last ring and the last side repeat the first, as texture seams do.
+struct Torus nocopy { rings: usize; sides: usize; vertices: Vec[scene.Vertex]; indices: Vec[u32] }
+
+// normal_at is the exact normal. It points out of the tube.
+func normal_at(rings: usize, sides: usize, i: usize, j: usize) -> geometry.Vec3 {
+    u := linalg.sin_cos(2.0f64 * math.pi * f64(i % rings) / f64(rings))
+    v := linalg.sin_cos(2.0f64 * math.pi * f64(j % sides) / f64(sides))
+    return geometry.vec3(v.cos * u.cos, v.cos * u.sin, v.sin)
+}
+
+func torus(rings: usize, sides: usize) -> Torus {
+    var t: Torus = Torus { rings: rings, sides: sides, vertices: Vec[scene.Vertex].new(), indices: Vec[u32].new() }
+    for i in 0usize..rings + 1usize {
+        u := linalg.sin_cos(2.0f64 * math.pi * f64(i % rings) / f64(rings))
+        for j in 0usize..sides + 1usize {
+            p := geometry.vec3(major * u.cos, major * u.sin, 0.0f64).add(normal_at(rings, sides, i, j).scale(minor))
+            t.vertices.push(scene.vertex(mesh.narrow(p), scene.uniform(0.0f32)))
+        }
+    }
+    for i in 0usize..rings {
+        for j in 0usize..sides {
+            a := u32(i * (sides + 1usize) + j)
+            b := a + u32(sides) + 1u32
+            for k in [a, b, b + 1u32, a, b + 1u32, a + 1u32] { t.indices.push(k) }
+        }
+    }
+    return t
+}
+
+// ---- the steps ----
+
+const weld: usize = 0usize
+const normals: usize = 1usize
+const links: usize = 2usize
+const steps: usize = 3usize
+
+func print_step(step: usize) {
+    if step == weld { print_str("weld") }
+    if step == normals { print_str("normals") }
+    if step == links { print_str("edges") }
+}
+
+// Room is the storage of all three steps. vertices starts as a copy of the
+// torus's, and only its normals change.
+struct Room nocopy {
+    groups: Vec[u32]
+    keys: Vec[mesh.Key]
+    vertices: Vec[scene.Vertex]
+    sums: Vec[mesh.Sum]
+    faces: Vec[edges.Face]
+    links: Vec[edges.Link]
+}
+
+func room_for(t: view[Torus]) -> Room {
+    var r: Room = Room { groups: Vec[u32].new(), keys: Vec[mesh.Key].new(), vertices: Vec[scene.Vertex].new(), sums: Vec[mesh.Sum].new(), faces: Vec[edges.Face].new(), links: Vec[edges.Link].new() }
+    origin := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    for v in t.vertices.as_view() {
+        r.groups.push(blank)
+        r.keys.push(mesh.Key { position: scene.uniform(0.0f32), vertex: blank })
+        r.vertices.push(v)
+        r.sums.push(mesh.Sum { direction: origin, weight: 0.0f64 })
+    }
+    for i in 0usize..t.indices.len() / 3usize { r.faces.push(edges.Face { point: origin, normal: origin }) }
+    for i in 0usize..t.indices.len() { r.links.push(blank_link()) }
+    return r
+}
+
+func blank_link() -> edges.Link { return edges.Link { a: blank, b: blank, first: blank, second: blank, uses: 0u32, opposed: true } }
+
+// erase removes the answer of a step, so that the next one is known to be new.
+func erase(step: usize, r: edit[Room]) {
+    if step == weld { for i in 0usize..r.groups.len() { r.groups.as_edit()[i] = blank } }
+    if step == normals { for i in 0usize..r.vertices.len() { r.vertices.as_edit()[i].normal = scene.uniform(0.0f32) } }
+    if step == links {
+        origin := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+        for i in 0usize..r.faces.len() { r.faces.as_edit()[i] = edges.Face { point: origin, normal: origin } }
+        for i in 0usize..r.links.len() { r.links.as_edit()[i] = blank_link() }
+    }
+}
+
+// run does one step on groups that are already right, and returns how many
+// positions, vertices or edges it found. 0 means that something was wrong.
+func run(step: usize, t: view[Torus], groups: view[]u32, r: edit[Room]) -> usize {
+    if step == weld {
+        match mesh.weld(t.vertices.as_view(), r.groups.as_edit(), r.keys.as_edit()) {
+            Ok(n) => return n
+            Err(e) => return 0usize
+        }
+    }
+    if step == normals {
+        match mesh.smooth_normals(r.vertices.as_edit(), t.indices.as_view(), groups, r.sums.as_edit()) {
+            Ok(report) => {
+                if report.skipped + report.fallbacks + report.mixed != 0usize { return 0usize }
+                return r.vertices.len()
+            }
+            Err(e) => return 0usize
+        }
+    }
+    match edges.prepare_welded(t.vertices.as_view(), t.indices.as_view(), groups, r.faces.as_edit(), r.links.as_edit()) {
+        Ok(a) => {
+            if a.boundaries + a.nonmanifold + a.flipped + a.skipped != 0usize || a.faces != t.indices.len() / 3usize { return 0usize }
+            return a.links
+        }
+        Err(e) => return 0usize
+    }
+}
+
+func expected(step: usize, t: view[Torus]) -> usize {
+    if step == weld { return t.rings * t.sides }
+    if step == normals { return t.vertices.len() }
+    return 3usize * t.rings * t.sides
+}
+
+// trace is one number of the answer.
+func trace(step: usize, r: view[Room], i: usize) -> f64 {
+    if step == weld { return f64(r.groups.as_view()[i]) }
+    if step == normals { return f64(r.vertices.as_view()[i].normal.x) }
+    return f64(r.links.as_view()[i].b)
+}
+
+func same(step: usize, t: view[Torus], a: view[Room], b: view[Room]) -> bool {
+    if step == weld {
+        for i in 0usize..a.groups.len() { if a.groups.as_view()[i] != b.groups.as_view()[i] { return false } }
+    }
+    if step == normals {
+        for i in 0usize..a.vertices.len() { if a.vertices.as_view()[i] != b.vertices.as_view()[i] { return false } }
+    }
+    if step == links {
+        for i in 0usize..a.faces.len() { if a.faces.as_view()[i] != b.faces.as_view()[i] { return false } }
+        for i in 0usize..expected(links, t) { if a.links.as_view()[i] != b.links.as_view()[i] { return false } }
+    }
+    return true
+}
+
+// ---- checks ----
+
+// furthest is the largest distance from a normal to the exact one.
+func furthest(t: view[Torus], vertices: view[]scene.Vertex) -> f64 {
+    var far: f64 = 0.0f64
+    for i in 0usize..t.rings + 1usize {
+        for j in 0usize..t.sides + 1usize {
+            n := mesh.wide(vertices[i * (t.sides + 1usize) + j].normal)
+            far = mesh.larger(far, n.subtract(normal_at(t.rings, t.sides, i, j)).length())
+        }
+    }
+    return far
+}
+
+// touches says that a triangle has both ends of a link among its corners.
+func touches(t: view[Torus], groups: view[]u32, triangle: u32, link: edges.Link) -> bool {
+    var ends: usize = 0usize
+    for k in 0usize..3usize {
+        g := groups[usize(t.indices.as_view()[3usize * usize(triangle) + k])]
+        if g == link.a || g == link.b { ends = ends + 1usize }
+    }
+    return ends == 2usize
+}
+
+// check fills r with the reference answers and tests them.
+func check(name: view[]u8, t: view[Torus], groups: edit[Vec[u32]], r: edit[Room]) -> bool {
+    if run(weld, t, groups.as_view(), r) != expected(weld, t) { return fail("weld counts other positions") }
+    for i in 0usize..t.rings + 1usize {
+        for j in 0usize..t.sides + 1usize {
+            // the first vertex here is on the first ring and side of any seam
+            first := u32(i % t.rings * (t.sides + 1usize) + j % t.sides)
+            if r.groups.as_view()[i * (t.sides + 1usize) + j] != first { return fail("weld makes another group") }
+            groups.push(first)
+        }
+    }
+
+    // Without groups the seams must show, or welding would prove nothing.
+    match mesh.normals(r.vertices.as_edit(), t.indices.as_view(), r.sums.as_edit()) {
+        Ok(report) => { }
+        Err(e) => return fail("normals failed")
+    }
+    open := furthest(t, r.vertices.as_view())
+    match edges.prepare(t.vertices.as_view(), t.indices.as_view(), r.faces.as_edit(), r.links.as_edit()) {
+        Ok(a) => { if a.boundaries != 2usize * (t.rings + t.sides) || a.links != expected(links, t) + t.rings + t.sides { return fail("the open seams have other edges") } }
+        Err(e) => return fail("prepare failed")
+    }
+
+    for step in [normals, links] {
+        erase(step, r)
+        if run(step, t, groups.as_view(), r) != expected(step, t) { return fail("a step reports another count") }
+    }
+    for i in 0usize..r.vertices.len() {
+        v := r.vertices.as_view()[i]
+        if !scene.unit(v.normal) { return fail("a normal is not a unit vector") }
+        if v.normal != r.vertices.as_view()[usize(groups.as_view()[i])].normal { return fail("a seam shows in the normals") }
+    }
+    closed := furthest(t, r.vertices.as_view())
+    // The error of a regular grid falls with the square of its spacing.
+    spacing := 2.0f64 * math.pi / f64(t.sides)
+    if !(closed < spacing * spacing) { return fail("a normal is too far from the torus's") }
+    if !(open > 4.0f64 * closed) { return fail("welding does not improve the normals") }
+
+    for i in 0usize..r.faces.len() {
+        corner := usize(t.indices.as_view()[3usize * i])
+        exact := normal_at(t.rings, t.sides, corner / (t.sides + 1usize), corner % (t.sides + 1usize))
+        if !(r.faces.as_view()[i].normal.dot(exact) > 0.9f64) { return fail("a face points the wrong way") }
+    }
+    for i in 0usize..expected(links, t) {
+        link := r.links.as_view()[i]
+        if link.uses != 2u32 || link.opposed || link.a >= link.b || link.first == link.second { return fail("an edge is wrong") }
+        if !touches(t, groups.as_view(), link.first, link) || !touches(t, groups.as_view(), link.second, link) { return fail("an edge has the wrong triangles") }
+        if i > 0usize && !edges.link_before(r.links.as_view()[i - 1usize], link) { return fail("the edges are out of order") }
+    }
+
+    print_str("mesh ")
+    print_str(name)
+    for n in [t.rings, t.sides, t.vertices.len(), t.indices.len() / 3usize, expected(weld, t), expected(links, t)] { field(u64(n)) }
+    println()
+    print_str("normals ")
+    print_str(name)
+    field(u64(closed * 1000000000000.0f64))
+    field(u64(open * 1000000000000.0f64))
+    println()
+    return true
+}
+
+// ---- timing ----
+
+// turn is the place of step i in a round. Each round starts one further on,
+// and every second one goes backwards.
+func turn(round: usize, i: usize, n: usize) -> usize {
+    if round % 2usize == 0usize { return (round + i) % n }
+    return (round + n - i) % n
+}
+
+func time_step(step: usize, name: view[]u8, t: view[Torus], groups: view[]u32, want: view[Room], r: edit[Room], round: usize, calls: usize, clock: Clock) -> bool {
+    count := expected(step, t)
+    // one call outside the clock, for the caches and the pages
+    if run(step, t, groups, r) != count { return fail("a step failed before its sample") }
+    erase(step, r)
+    // what each call wrote at a place of its own, so that none can be dropped
+    var sum: f64 = 0.0f64
+    var good: bool = true
+    begun := clock.now()
+    for call in 0usize..calls {
+        if run(step, t, groups, r) != count { good = false }
+        sum = sum + trace(step, r, call % count)
+    }
+    spent := clock.now() - begun
+    var wanted: f64 = 0.0f64
+    for call in 0usize..calls { wanted = wanted + trace(step, want, call % count) }
+    if !good || sum != wanted || !same(step, t, r, want) { return fail("a timed step differs") }
+    print_str("time ")
+    print_step(step)
+    print_str(" ")
+    print_str(name)
+    field(u64(round))
+    field(spent)
+    println()
+    return true
+}
+
+func measure(rounds: usize, small_calls: usize, large_calls: usize, clock: Clock) -> bool {
+    small := torus(64usize, 32usize)
+    large := torus(256usize, 128usize)
+    var small_groups: Vec[u32] = Vec[u32].new()
+    var large_groups: Vec[u32] = Vec[u32].new()
+    var small_want: Room = room_for(small)
+    var large_want: Room = room_for(large)
+    var small_room: Room = room_for(small)
+    var large_room: Room = room_for(large)
+    if !check("small", small, small_groups, small_want) || !check("large", large, large_groups, large_want) { return false }
+    for round in 0usize..rounds {
+        for i in 0usize..2usize * steps {
+            k := turn(round, i, 2usize * steps)
+            if k < steps {
+                if !time_step(k, "small", small, small_groups.as_view(), small_want, small_room, round, small_calls, clock) { return false }
+            } else {
+                if !time_step(k - steps, "large", large, large_groups.as_view(), large_want, large_room, round, large_calls, clock) { return false }
+            }
+        }
+    }
+    print_str("done")
+    println()
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 5usize {
+        fail("usage: welding ROUNDS SMALL_CALLS LARGE_CALLS CLOCK")
+        return 1i32
+    }
+    rounds := number(args, 1usize)
+    small := number(args, 2usize)
+    large := number(args, 3usize)
+    if rounds == 0usize || small == 0usize || large == 0usize {
+        fail("ROUNDS and both CALLS must be 1 or more")
+        return 1i32
+    }
+    if !measure(rounds, small, large, Clock.new(i32(number(args, 4usize)))) { return 1i32 }
+    return 0i32
+}
