@@ -2,10 +2,17 @@
 // by this execution can reach the runtime. Standard streams are borrowed.
 module ir
 import "std/io"
+import "std/mem"
 import "std/process"
 import "std/rand"
 import "std/str"
 import "std/time"
+
+// The hosted runtime rounds accepted stack limits to whole host pages (RC2).
+func vm_stack_bytes(n: usize) -> usize {
+    page := mem.page_size()
+    return (n + page - 1usize) / page * page
+}
 
 struct VmChild { key: usize; pid: i64; reaped: bool }
 
@@ -115,7 +122,7 @@ impl Machine {
             }
         } else if id == SetStack {
             n := usize(args[0usize].bits)
-            if n >= 65536usize && n <= 1073741824usize { self.host.spawn_stack = n; value = 1u64 }
+            if n >= 65536usize && n <= 1073741824usize { self.host.spawn_stack = vm_stack_bytes(n); value = 1u64 }
         } else if id == ThreadStackBytes { value = u64(self.host.spawn_stack) } else if id == ThreadAvailableParallelism {
             value = u64(thread.available_parallelism())
         } else if id == ThreadCurrentId { value = u64(self.workers.as_view()[self.current].id) } else if id == Yield {

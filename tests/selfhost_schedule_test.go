@@ -320,3 +320,27 @@ func TestSelfhostTestStackBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfhostStackRounding(t *testing.T) {
+	_, write, run := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern","stack_bytes":2097153}`)
+	write("app.kern", "module m\nfunc main() {}\n")
+	write("app_test.kern", `module m
+import "std/mem"
+func test_limit() {
+    page := mem.page_size()
+    expect(thread.stack_bytes() == (2097152usize + page) / page * page)
+    expect(thread.set_stack_bytes(65537usize))
+    expect(thread.stack_bytes() == (65536usize + page) / page * page)
+    expect(thread.set_stack_bytes(1073741823usize))
+    expect(thread.stack_bytes() == 1073741824usize)
+    expect(!thread.set_stack_bytes(1073741825usize))
+    expect(thread.stack_bytes() == 1073741824usize)
+}
+`)
+	var got testrun.Result
+	run(0, &got, "test", "app_test.kern", "app.kern")
+	if got.Summary.Pass != 1 || len(got.Configurations) != 4 {
+		t.Fatalf("%+v", got)
+	}
+}

@@ -1192,3 +1192,28 @@ func TestSelfhostDevScanFallback(t *testing.T) {
 	write("app.kern", app)
 	check(0)
 }
+
+func TestSelfhostDevStackManifest(t *testing.T) {
+	t.Setenv("KERN_STACK_BYTES", "")
+	dir, write, _ := selfhostJSONProject(t)
+	write("app.kern", "module m\nfunc main() {}\n")
+	write("app_test.kern", "module m\nfunc test_limit() { expect(thread.stack_bytes() == 2097152usize) }\n")
+	for _, engine := range []string{"native", "interp"} {
+		dev := nativeDev(t, dir, "--stdio", "--engine="+engine, "--affected")
+		for _, size := range []int{2097152, 3145728, 2097152, 0} {
+			manifest := `{"entry":"app.kern"}`
+			if size != 0 {
+				manifest = fmt.Sprintf(`{"entry":"app.kern","stack_bytes":%d}`, size)
+			}
+			write("kern.mod", manifest)
+			for _, repeat := range []bool{false, true} {
+				r := dev("test")
+				want := size == 2097152
+				if r.Result == nil || r.Result.Tests == nil || r.Result.Reused != repeat || r.OK != want ||
+					r.Result.Tests.Pass+r.Result.Tests.Fail != 1 || (r.Result.Tests.Pass == 1) != want {
+					t.Fatalf("%s stack %d repeat %t: %+v %+v", engine, size, repeat, r.Result, r.Diagnostics)
+				}
+			}
+		}
+	}
+}

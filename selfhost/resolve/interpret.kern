@@ -26,7 +26,7 @@ func run_interpreted(cfg: view[Driver], program: view[ir.Program], coverage: own
     match process.env("KERN_STACK_BYTES") {
         Some(value) => {
             match str.parse_u64(value.as_view()) {
-                Some(n) => { if valid_stack(n) { stack = n } }
+                Some(n) => { if value.len() <= 10usize && valid_stack(n) { stack = n } }
                 None => {}
             }
         }

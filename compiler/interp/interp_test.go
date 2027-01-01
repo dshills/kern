@@ -3,6 +3,7 @@ package interp
 import (
 	"bytes"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
@@ -132,3 +133,21 @@ func TestArithmeticSemantics(t *testing.T) {
 
 // sint is the two's complement bit pattern of a negative constant.
 func sint(v int64) uint64 { return uint64(v) }
+
+func TestStackPageRounding(t *testing.T) {
+	var out bytes.Buffer
+	it := New(&ir.Module{}, "t.kern", &out, &out)
+	page := os.Getpagesize()
+	for _, n := range []int{stackBytesMin, stackBytesMin + 1, stackBytesMax - 1, stackBytesMax} {
+		it.SetStackLimit(n)
+		want := (n + page - 1) / page * page
+		if it.stackBytes != want || it.nextStackBytes() != uint64(want) {
+			t.Fatalf("%d bytes: main %d, worker %d, want %d", n, it.stackBytes, it.nextStackBytes(), want)
+		}
+	}
+	it.Freestanding = true
+	it.SetStackLimit(65537)
+	if it.stackBytes != 65537 {
+		t.Fatalf("freestanding budget %d", it.stackBytes)
+	}
+}

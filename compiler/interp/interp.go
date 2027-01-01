@@ -449,6 +449,11 @@ func (it *Interp) SetIdentityTags(on bool) {
 // program calls thread.set_stack_bytes (specs/runtime RC2).
 func (it *Interp) SetStackLimit(bytes int) {
 	if bytes > 0 {
+		// A configured hosted main runs on the same page-rounded stack
+		// as a worker. Keep freestanding and synthetic budgets exact.
+		if !it.Freestanding && bytes >= stackBytesMin && bytes <= stackBytesMax {
+			bytes = int(roundStackBytes(uint64(bytes)))
+		}
 		it.stackBytes = bytes
 		it.spawnStack = bytes
 	}
@@ -469,6 +474,10 @@ func (it *Interp) nextStackBytes() uint64 {
 	if n == 0 {
 		n = uint64(it.spawnStack)
 	}
+	return roundStackBytes(n)
+}
+
+func roundStackBytes(n uint64) uint64 {
 	pg := uint64(os.Getpagesize())
 	return (n + pg - 1) / pg * pg
 }
