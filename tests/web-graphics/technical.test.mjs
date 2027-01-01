@@ -108,6 +108,35 @@ test('every part is a closed solid whose flat faces do not fold over', t => {
   t.diagnostic(`${all.reduce((n, p) => n + p.faces.length, 0)} triangles, setup ${host.setup.bytes} bytes`);
 });
 
+test('corner normals blend by angle across fillets and stop at creases', () => {
+  const host = open();
+  for (const [p, {faces}] of parts(host).entries()) {
+    const normals = host.view.get(10 + p).attributes.normal;
+    const groups = new Map();
+    for (const {corners, normal} of faces) {
+      corners.forEach((point, i) => {
+        const a = sub(corners[(i+1)%3], point), b = sub(corners[(i+2)%3], point);
+        const angle = Math.atan2(size(cross(a, b)), dot(a, b));
+        const key = point.join();
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({normal, angle});
+      });
+    }
+    let index = 0;
+    for (const {corners, normal} of faces) {
+      for (const point of corners) {
+        let sum = [0,0,0];
+        for (const other of groups.get(point.join())) {
+          if (dot(normal, other.normal) > CREASE) sum = add(sum, other.normal, other.angle);
+        }
+        const actual = [normals.getX(index), normals.getY(index), normals.getZ(index)];
+        assert.ok(size(sub(actual, unit(sum))) < 1e-6, `part ${p}, corner ${index}`);
+        index++;
+      }
+    }
+  }
+});
+
 // What should be drawn: contours where the surface turns away from the eye,
 // and creases between two faces that can both be seen.
 function expected(host, all) {

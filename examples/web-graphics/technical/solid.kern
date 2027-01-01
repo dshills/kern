@@ -44,8 +44,7 @@ struct Solids {
     head: [49152]u32
     next: [49152]u32
     key: [49152]mesh.Key
-    edge: [49152]edges.Edge
-    side: [49152]edges.Side
+    angle: [49152]f64           // corner weights from triangle construction
 }
 
 func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
@@ -65,7 +64,10 @@ func triangle(m: edit[Solids], a: geometry.Vec3, b: geometry.Vec3, c: geometry.V
     corners := [mesh.narrow(a), mesh.narrow(b), mesh.narrow(c)]
     match mesh.triangle(corners[0usize], corners[1usize], corners[2usize]) {
         Some(t) => {
-            for i in 0usize..3usize { m.vertex[n + i] = scene.vertex(corners[i], mesh.narrow(t.normal)) }
+            for i in 0usize..3usize {
+                m.vertex[n + i] = scene.vertex(corners[i], mesh.narrow(t.normal))
+                m.angle[n + i] = t.angles[i]
+            }
             m.vertices = n + 3usize
         }
         None => { }
@@ -93,38 +95,27 @@ func quad(m: edit[Solids], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3,
 
 // Each corner takes the mean normal of the faces around it that turn less
 // than a crease from its own, weighted by their angles there.
-func smooth(m: edit[Solids], first: usize, count: usize) {
+func smooth(m: edit[Solids], first: usize, count: usize, gentle: f64) {
     none := u32(count)
-    gentle := linalg.sin_cos(linalg.radians(CREASE_DEGREES)).cos
     for i in 0usize..count { m.head[i] = none }
     for i in 0usize..count {
         g := usize(m.group[first + i])
         m.next[i] = m.head[g]
         m.head[g] = u32(i)
     }
-    for t in 0usize..count / 3usize {
-            plane := mesh.triangle(m.vertex[first + 3usize * t].position, m.vertex[first + 3usize * t + 1usize].position, m.vertex[first + 3usize * t + 2usize].position)
-        match plane {
-            Some(face) => {
-                for j in 0usize..3usize {
-                    var sum: geometry.Vec3 = v3(0.0f64, 0.0f64, 0.0f64)
-                    var i: u32 = m.head[usize(m.group[first + 3usize * t + j])]
-                    while i != none {
-                        k := usize(i) / 3usize * 3usize
-                        match mesh.triangle(m.vertex[first + k].position, m.vertex[first + k + 1usize].position, m.vertex[first + k + 2usize].position) {
-                            Some(other) => {
-                                if other.normal.dot(face.normal) > gentle { sum = sum.add(other.normal.scale(other.angles[usize(i) - k])) }
-                            }
-                            None => { }
-                        }
-                        i = m.next[usize(i)]
-                    }
-                    match sum.normalized() {
-                        Some(n) => m.vertex[first + 3usize * t + j].normal = mesh.narrow(n)
-                        None => { }
-                    }
-                }
-            }
+    // The index buffer is sequential and prepare_welded skipped no faces.
+    for c in 0usize..count {
+        normal := m.face[(first + c) / 3usize].normal
+        var sum: geometry.Vec3 = v3(0.0f64, 0.0f64, 0.0f64)
+        var i: u32 = m.head[usize(m.group[first + c])]
+        while i != none {
+            corner := first + usize(i)
+            other := m.face[corner / 3usize].normal
+            if other.dot(normal) > gentle { sum = sum.add(other.scale(m.angle[corner])) }
+            i = m.next[usize(i)]
+        }
+        match sum.normalized() {
+            Some(n) => m.vertex[first + c].normal = mesh.narrow(n)
             None => { }
         }
     }
@@ -140,7 +131,6 @@ func finish(m: edit[Solids]) -> Result[(), scene.Error] {
         Ok(distinct) => { }
         Err(e) => return Err(scene.Error.Application)
     }
-    smooth(m, first, count)
     match edges.prepare_welded(m.vertex[first:end], m.index[0usize:count], m.group[first:end], m.face[first / 3usize:end / 3usize], m.link[first:end]) {
         Ok(a) => {
             // A hole in a part would show as a contour from everywhere.
@@ -149,20 +139,20 @@ func finish(m: edit[Solids]) -> Result[(), scene.Error] {
         }
         Err(e) => return Err(scene.Error.Application)
     }
-    match edges.extract_welded(m.vertex[first:end], m.index[0usize:count], m.group[first:end], linalg.radians(CREASE_DEGREES), m.edge, m.side) {
-        Ok(r) => {
-            // Creases and links are both in order of their ends.
-            var next: usize = 0usize
-            for i in 0usize..m.solid[m.made].adjacency.links {
-                l := m.link[first + i]
-                m.sharp[first + i] = next < r.count && m.edge[next].a == l.a && m.edge[next].b == l.b
-                if m.sharp[first + i] { next = next + 1usize }
-            }
-            if next != r.count { return Err(scene.Error.Application) }
-            m.solid[m.made].creases = r.count
-        }
-        Err(e) => return Err(scene.Error.Application)
+    gentle := linalg.sin_cos(linalg.radians(CREASE_DEGREES)).cos
+    smooth(m, first, count, gentle)
+    // Every link has two consistently wound faces. Use the same cutoff
+    // for the ink and the shading without sorting the edges a second time.
+    base := m.solid[m.made].face
+    var creases: usize = 0usize
+    for i in 0usize..m.solid[m.made].adjacency.links {
+        link := m.link[first + i]
+        a := m.face[base + usize(link.first)].normal
+        b := m.face[base + usize(link.second)].normal
+        m.sharp[first + i] = a.dot(b) <= gentle
+        if m.sharp[first + i] { creases = creases + 1usize }
     }
+    m.solid[m.made].creases = creases
     m.solid[m.made].count = count
     m.made = m.made + 1usize
     return Ok(())

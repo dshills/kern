@@ -43,8 +43,11 @@ The page header names the one in use.
 | [styles.kern](styles.kern) | Widths and colors of the four styles |
 | [main.kern](main.kern) | Setup, picks and the scene exports |
 
-**Contours and creases.** Setup welds each part, marks its creases with
-`extract_welded` and sorts its edges with `prepare_welded`. After that,
+**Contours and creases.** Setup saves the corner angles as it builds each
+triangle, then welds each part and calls `prepare_welded` once. The prepared
+face normals and corner angles give the shading normal at each vertex.
+Each link pairs two faces, so the same 24° cutoff marks creases directly
+without sorting the edges again. After that,
 `silhouettes` finds the contours for each new view without sorting. The
 camera is taken into the space of each piece, so six turning bolts share one
 prepared mesh. Both lists are in the same order. One pass draws each contour
