@@ -750,7 +750,7 @@ operations it can use.
   `checked_shl(64i8, 1u32)` returns `Some(-128i8)`.
 - **Numeric helpers** include `count_leading_zeros`, `count_trailing_zeros`,
   `count_ones`, IEEE-754 `sqrt` for `f32` and `f64`, and SIMD operations
-  `simd_add`, `simd_sub`, `simd_mul`, `simd_and`, `simd_or`, `simd_xor`
+  `simd_add`, `simd_sub`, `simd_mul`, `simd_and`, `simd_or`, `simd_xor`,
   `simd_shuffle` and `simd_reduce_add`.
 - **Memory and slices** include raw pointers (`RawPtr[T]`), `size_of`,
   `align_of`, `needs_drop`, `zero`, `swap_at` and endian loads and stores
