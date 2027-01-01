@@ -1,0 +1,161 @@
+// Tests of half on the flange and gasket. check.sh runs them.
+module technical
+
+import "half"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/section"
+
+func near(a: f64, b: f64, within: f64) -> bool { return math.abs(a - b) <= within }
+
+// Cut with the plane that holds the axis and the line at some degrees, and
+// expect a closed half with this many outlines and this face.
+func expect_half(m: view[Solids], h: edit[half.Half], part: usize, degrees: f64, loops: usize, face: f64) {
+    plane := along(linalg.radians(degrees + 90.0f64), 0.0f64)
+    match slice(m, h, plane, TOLERANCE) {
+        Ok(r) => {
+            expect(r.Loops == loops)
+            found := audit(h.Vertex.as_view(), h.Index.as_view())
+            expect(found.open == 0usize)
+            expect(found.crowded == 0usize)
+            // Half a turn maps either part onto itself.
+            expect(near(volume_of(h.Vertex.as_view(), h.Index.as_view()), 0.5f64 * drawing(part).volume, VOLUME_ERROR))
+            expect(near(area_of(h.Vertex.as_view(), h.Index.as_view()[r.Body:h.Index.len()]), face, 0.000002f64))
+            lowest := 0.0f64
+            for v in h.Vertex.as_view() {
+                height := section.wide(v.position).subtract(plane.point).dot(plane.normal)
+                expect(height <= 2.0f64 * TOLERANCE)
+                lowest = math.min(lowest, height)
+                expect(near(mesh.wide(v.normal).length(), 1.0f64, 0.000001f64))
+            }
+            expect(lowest < -1.8f64)
+            for v in h.Vertex.as_view()[r.Body:h.Vertex.len()] { expect(near(mesh.wide(v.normal).dot(plane.normal), 1.0f64, 0.000001f64)) }
+        }
+        Err(e) => expect(false)
+    }
+}
+
+func expect_halves(part: usize) {
+    made := fixture(part)
+    h := half.Half.New()
+    d := drawing(part)
+    with m := made.get(0usize) {
+        // Through two bolt holes, each of which parts the plate.
+        expect_half(m, h, part, 0.0f64, 4usize, 2.0f64 * (d.profile - 2.0f64 * 0.17f64 * d.thickness))
+        // Between bolts, through corners of the 96-sided rings.
+        expect_half(m, h, part, 30.0f64, 2usize, 2.0f64 * d.profile)
+        // And through the middles of their sides.
+        expect_half(m, h, part, 31.875f64, 2usize, 2.0f64 * d.profile * linalg.sin_cos(math.pi / 96.0f64).cos)
+    }
+}
+
+func test_flange_halves() { expect_halves(FLANGE) }
+func test_gasket_halves() { expect_halves(GASKET) }
+
+func test_parts_match_their_drawings() {
+    for part in [FLANGE, GASKET] {
+        made := fixture(part)
+        with m := made.get(0usize) {
+            found := audit(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices])
+            expect(found.open == 0usize && found.crowded == 0usize)
+            expect(near(volume_of(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices]), drawing(part).volume, VOLUME_ERROR))
+        }
+    }
+}
+
+// Off the axis the two sides differ, and together they are the whole.
+func test_two_sides_make_the_whole() {
+    made := fixture(GASKET)
+    h := half.Half.New()
+    with m := made.get(0usize) {
+        s := sweep(m, h, drawing(GASKET).volume, TOLERANCE, 3usize, 3usize)
+        expect(s.cuts == 18usize)
+        expect(s.merged + s.refused + s.open == 0usize)
+        expect(s.worst <= VOLUME_ERROR)
+    }
+}
+
+func test_a_plane_beside_the_part() {
+    made := fixture(GASKET)
+    h := half.Half.New()
+    with m := made.get(0usize) {
+        match slice(m, h, along(0.1f64, 3.0f64), TOLERANCE) {
+            Ok(r) => {
+                expect(r.Loops == 0usize && r.Body == m.vertices && h.Index.len() == m.vertices)
+                for i in 0usize..r.Body { expect(h.Vertex.as_view()[i].position == m.vertex[i].position) }
+            }
+            Err(e) => expect(false)
+        }
+        match slice(m, h, reversed(along(0.1f64, 3.0f64)), TOLERANCE) {
+            Ok(r) => expect(r.Loops == 0usize && h.Vertex.len() == 0usize && h.Index.len() == 0usize)
+            Err(e) => expect(false)
+        }
+    }
+}
+
+// Two points of the outline differ only across the plane. Filling it anyway
+// would leave a crack, and a small tolerance puts both in one place.
+func test_merged_points_are_refused() {
+    made := fixture(FLANGE)
+    h := half.Half.New()
+    with m := made.get(0usize) {
+        match slice(m, h, along(0.0f64, 0.0f64), 0.0f64) {
+            Ok(r) => expect(false)
+            Err(e) => match e {
+                Merged => { }
+                _ => expect(false)
+            }
+        }
+        match slice(m, h, along(0.0f64, 0.0f64), TOLERANCE) {
+            Ok(r) => expect(audit(h.Vertex.as_view(), h.Index.as_view()).open == 0usize)
+            Err(e) => expect(false)
+        }
+    }
+}
+
+func test_refusals() {
+    made := fixture(GASKET)
+    h := half.Half.New()
+    with m := made.get(0usize) {
+        // Across the axis the face is a ring with bolt holes.
+        match slice(m, h, section.Plane { point: v3(0.0f64, 0.0f64, -0.03f64), normal: v3(0.0f64, 0.0f64, 1.0f64) }, TOLERANCE) {
+            Ok(r) => expect(false)
+            Err(e) => match e {
+                Hole => { }
+                _ => expect(false)
+            }
+        }
+        // Without the first triangle, which this plane crosses.
+        match h.Slice(m.vertex[0usize:m.vertices], m.index[3usize:m.vertices], along(linalg.radians(91.875f64), 0.0f64), TOLERANCE) {
+            Ok(r) => expect(false)
+            Err(e) => match e {
+                Open => { }
+                _ => expect(false)
+            }
+        }
+        match slice(m, h, section.Plane { point: v3(0.0f64, 0.0f64, 0.0f64), normal: v3(0.0f64, 0.0f64, 0.0f64) }, TOLERANCE) {
+            Ok(r) => expect(false)
+            Err(e) => match e {
+                Section(why) => { }
+                _ => expect(false)
+            }
+        }
+    }
+}
+
+// The audit itself sees a missing face, a face wound the wrong way and a
+// face given twice.
+func test_audit_sees_faults() {
+    made := fixture(GASKET)
+    with m := made.at(0usize) {
+        n := m.vertices
+        expect(audit(m.vertex[0usize:n], m.index[3usize:n]).open == 3usize)
+        m.index[0usize] = 1u32
+        m.index[1usize] = 0u32
+        expect(audit(m.vertex[0usize:n], m.index[0usize:n]).open == 6usize)
+        for i in 0usize..3usize { m.index[i] = u32(i + 3usize) }
+        twice := audit(m.vertex[0usize:n], m.index[0usize:n])
+        expect(twice.open == 6usize && twice.crowded == 3usize)
+    }
+}

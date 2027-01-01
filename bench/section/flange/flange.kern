@@ -1,0 +1,269 @@
+// Cuts the flange and gasket of examples/web-graphics/technical with planes
+// along their axis, checks every result and times the steps.
+//
+//     flange              both parts, 192 angles by 21 offsets, then times
+//     flange smoke        24 angles by 5 offsets, no times
+//     flange ANGLES       another number of angles
+//
+// Everything but the times is the same on every run. A failed check exits 1.
+module technical
+
+import "half"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/mass"
+import "std/math"
+import "std/scene"
+import "std/section"
+import "std/sort"
+import "std/str"
+
+// Plenty for parts 2 units in radius whose f32 corners are off by 1e-7.
+const TOLERANCE: f64 = 0.000001f64
+const VOLUME_ERROR: f64 = 0.0000005f64
+const ROUNDS: usize = 101usize
+const STEPS: usize = 5usize
+
+// fixture makes one part with the example's own code.
+func fixture(part: usize) -> Vec[Solids] {
+    made := Vec[Solids].new()
+    made.push(zero[Solids]())
+    with m := made.at(0usize) {
+        for i in 0usize..MAX_VERTICES { m.index[i] = u32(i) }
+        begin(m)
+        if part == GASKET { gasket(m) } else { flange(m) }
+        match finish(m) {
+            Ok(u) => { }
+            Err(e) => trap_kind(explicit)
+        }
+    }
+    return made
+}
+
+// along is the plane beside the axis at a distance, with its normal at angle.
+func along(angle: f64, distance: f64) -> section.Plane {
+    n := polar(1.0f64, angle, 0.0f64)
+    return section.Plane { point: n.scale(distance), normal: n }
+}
+
+func reversed(p: section.Plane) -> section.Plane { return section.Plane { point: p.point, normal: p.normal.scale(-1.0f64) } }
+
+func slice(m: view[Solids], h: edit[half.Half], plane: section.Plane, tolerance: f64) -> Result[half.Report, half.Error] {
+    return h.Slice(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices], plane, tolerance)
+}
+
+func volume_of(vertices: view[]scene.Vertex, indices: view[]u32) -> f64 {
+    match mass.measure(vertices, indices) {
+        Ok(r) => return r.volume
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func area_of(vertices: view[]scene.Vertex, indices: view[]u32) -> f64 {
+    match mass.measure(vertices, indices) {
+        Ok(r) => return r.area
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+// ---- the sweep ----
+
+struct Sweep {
+    cuts: usize
+    merged: usize  // refused with Error.Merged
+    grazing: usize  // refused because the whole outline is on one line
+    refused: usize  // refused for any other reason
+    open: usize
+    crowded: usize
+    loops: usize  // the most in one face
+    worst: f64  // the two sides together, against the drawing
+}
+
+// Each plane is used both ways round, and the two results must make a whole.
+func sweep(m: view[Solids], h: edit[half.Half], whole: f64, tolerance: f64, angles: usize, offsets: usize) -> Sweep {
+    var s: Sweep = zero()
+    for a in 0usize..angles {
+        for o in 0usize..offsets {
+            plane := along(2.0f64 * math.pi * f64(a) / f64(angles), 2.0f64 * f64(o) / f64(offsets - 1usize))
+            volume := 0.0f64
+            sides := 0usize
+            for p in [plane, reversed(plane)] {
+                s.cuts = s.cuts + 1usize
+                match slice(m, h, p, tolerance) {
+                    Ok(r) => {
+                        found := audit(h.Vertex.as_view(), h.Index.as_view())
+                        s.open = s.open + found.open
+                        s.crowded = s.crowded + found.crowded
+                        if r.Loops > s.loops { s.loops = r.Loops }
+                        volume = volume + volume_of(h.Vertex.as_view(), h.Index.as_view())
+                        sides = sides + 1usize
+                    }
+                    Err(e) => {
+                        match e {
+                            Merged => s.merged = s.merged + 1usize
+                            Triangulate(why) => {
+                                match why {
+                                    Collinear => s.grazing = s.grazing + 1usize
+                                    _ => s.refused = s.refused + 1usize
+                                }
+                            }
+                            _ => s.refused = s.refused + 1usize
+                        }
+                    }
+                }
+            }
+            if sides == 2usize { s.worst = math.max(s.worst, math.abs(volume - whole)) }
+        }
+    }
+    return s
+}
+
+// ---- times ----
+
+func ascending_time(a: u64, b: u64) -> bool { return a < b }
+
+// The steps of one Slice: Cut, Keep, Join, Fill and all four together.
+func timed(m: view[Solids], h: edit[half.Half], plane: section.Plane) -> [5]u64 {
+    var ns: [5]u64 = zero()
+    from := now_ns()
+    match h.Cut(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices], plane, TOLERANCE) {
+        Ok(segments) => {
+            ns[0usize] = now_ns() - from
+            match h.Keep(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices], plane, TOLERANCE) {
+                Ok(body) => { }
+                Err(e) => trap_kind(explicit)
+            }
+            ns[1usize] = now_ns() - from - ns[0usize]
+            match h.Join(segments) {
+                Ok(loops) => {
+                    ns[2usize] = now_ns() - from - ns[0usize] - ns[1usize]
+                    match h.Fill(plane, loops) {
+                        Ok(u) => { }
+                        Err(e) => trap_kind(explicit)
+                    }
+                }
+                Err(e) => trap_kind(explicit)
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    ns[4usize] = now_ns() - from
+    ns[3usize] = ns[4usize] - ns[0usize] - ns[1usize] - ns[2usize]
+    return ns
+}
+
+func times(m: view[Solids], h: edit[half.Half], plane: section.Plane) {
+    timed(m, h, plane)  // so that the storage has grown
+    samples := Vec[[5]u64].new()
+    for r in 0usize..ROUNDS { samples.push(timed(m, h, plane)) }
+    for s in 0usize..STEPS {
+        one := Vec[u64].new()
+        for r in samples.as_view() { one.push(r[s]) }
+        sort.by(one.as_edit(), ascending_time)
+        cell()
+        fixed(f64(one.as_view()[0usize]) / 1000.0f64, 1u32)
+        print_str(" / ")
+        fixed(f64(one.as_view()[ROUNDS / 2usize]) / 1000.0f64, 1u32)
+    }
+}
+
+// ---- output ----
+
+func cell() { print_str(" | ") }
+
+func fixed(x: f64, decimals: u32) {
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    print_u64(scaled / one)
+    print_str(".")
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(scaled % one / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+func name(part: usize) {
+    if part == GASKET { print_str("Gasket") } else { print_str("Flange") }
+}
+
+func run(angles: usize, offsets: usize, timing: bool) -> bool {
+    parts := Vec[Vec[Solids]].new()
+    parts.push(fixture(FLANGE))
+    parts.push(fixture(GASKET))
+    h := half.Half.New()
+    good := true
+    print_str("| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Refused | Open edges | Crowded edges | Most loops | Worst volume error |\n")
+    print_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    for part in 0usize..2usize {
+        with m := parts.as_view()[part].get(0usize) {
+            whole := drawing(part).volume
+            for tolerance in [0.0f64, TOLERANCE] {
+                s := sweep(m, h, whole, tolerance, angles, offsets)
+                print_str("| ")
+                name(part)
+                cell()
+                print_u64(u64(m.vertices / 3usize))
+                cell()
+                fixed(tolerance, 6u32)
+                for n in [s.cuts, s.merged, s.grazing, s.refused, s.open, s.crowded, s.loops] { cell(); print_u64(u64(n)) }
+                cell()
+                fixed(s.worst * 1000000000.0f64, 1u32)
+                print_str("e-9 |\n")
+                if s.refused + s.open != 0usize || s.worst > VOLUME_ERROR { good = false }
+                if tolerance > 0.0f64 && s.merged + s.grazing != 0usize { good = false }
+            }
+        }
+    }
+    if timing && good {
+        print_str("\nMicroseconds, least / median of ")
+        print_u64(u64(ROUNDS))
+        print_str(" rounds\n\n")
+        print_str("| Part, plane through | cut | keep | join | fill | all |\n| --- | ---: | ---: | ---: | ---: | ---: |\n")
+        for part in 0usize..2usize {
+            with m := parts.as_view()[part].get(0usize) {
+                for bolts in [true, false] {
+                    print_str("| ")
+                    name(part)
+                    // the normal is a quarter turn from the plane's own line
+                    if bolts { print_str(", bolt holes") } else { print_str(", solid plate") }
+                    line := 0.0f64
+                    if !bolts { line = linalg.radians(30.0f64) }
+                    times(m, h, along(line + 0.5f64 * math.pi, 0.0f64))
+                    print_str(" |\n")
+                }
+            }
+        }
+    }
+    if good { print_str("\nEvery check passed.\n") } else { print_str("\nA check FAILED.\n") }
+    return good
+}
+
+func main() -> i32 {
+    args := io.args()
+    angles := 192usize  // every vertex of the rim and every middle between two
+    offsets := 21usize
+    timing := true
+    if args.len() > 2usize { return usage() }
+    if args.len() == 2usize {
+        if str.equal(args.as_view()[1usize].as_view(), "smoke") {
+            angles = 24usize
+            offsets = 5usize
+            timing = false
+        } else {
+            match str.parse_u64(args.as_view()[1usize].as_view()) {
+                Some(n) => if n >= 1u64 && n <= 10000u64 { angles = usize(n) } else { return usage() }
+                None => return usage()
+            }
+        }
+    }
+    if run(angles, offsets, timing) { return 0i32 }
+    return 1i32
+}
+
+func usage() -> i32 {
+    print_str("usage: flange [smoke | ANGLES]\n")
+    return 2i32
+}

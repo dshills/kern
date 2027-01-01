@@ -7,6 +7,9 @@ time, to compare with `mass.measure`. It uses
 and [`std/mass`](../../std/mass.kern) together, and asks three things: do they
 agree, what does slicing cost, and how much storage does it need?
 
+The [Flange Assembly benchmark](flange/README.md) also closes the cut mesh
+and checks its edges, volume and cut-face area against the drawing.
+
 Run these commands from the checkout root with Go, Clang and Python 3.11 or
 later installed.
 

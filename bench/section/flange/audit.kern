@@ -1,0 +1,113 @@
+// Checks that share nothing with half: whether a mesh is closed, and what
+// its volume and face should be, from the drawing of the part.
+module technical
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/sort"
+
+// Audit counts the edges of a mesh by the exact positions of their ends.
+struct Audit {
+    open: usize  // directed edges that no edge the other way pairs off
+    crowded: usize  // directed edges beyond the first between the same two points
+}
+
+// Every edge must be walked as often one way as the other. Unlike std/edges,
+// this skips no thin triangle, which would look like a slit.
+func audit(vertices: view[]scene.Vertex, indices: view[]u32) -> Audit {
+    groups := Vec[u32].new()
+    groups.resize(len(vertices), 0u32)
+    keys := Vec[mesh.Key].new()
+    keys.resize(len(vertices), zero())
+    match mesh.weld(vertices, groups.as_edit(), keys.as_edit()) {
+        Ok(n) => { }
+        Err(e) => return Audit { open: len(indices), crowded: 0usize }
+    }
+    // The ends, lower first, and then the direction.
+    sides := Vec[u64].new()
+    for i in 0usize..len(indices) {
+        next := next_corner(i)
+        a := u64(groups.as_view()[usize(indices[i])])
+        b := u64(groups.as_view()[usize(indices[next])])
+        if a < b { sides.push((a << 33u32) | (b << 1u32)) } else { sides.push((b << 33u32) | (a << 1u32) | 1u64) }
+    }
+    sort.by(sides.as_edit(), ascending)
+    found := Audit { open: 0usize, crowded: 0usize }
+    i := 0usize
+    while i < sides.len() {
+        edge := sides.as_view()[i] >> 1u32
+        var ways: [2]usize = zero()
+        while i < sides.len() && sides.as_view()[i] >> 1u32 == edge {
+            w := usize(sides.as_view()[i] & 1u64)
+            ways[w] = ways[w] + 1usize
+            i = i + 1usize
+        }
+        if ways[0usize] > ways[1usize] { found.open = found.open + ways[0usize] - ways[1usize] } else { found.open = found.open + ways[1usize] - ways[0usize] }
+        for w in ways { if w > 1usize { found.crowded = found.crowded + w - 1usize } }
+    }
+    return found
+}
+
+func ascending(a: u64, b: u64) -> bool { return a < b }
+
+// The next corner of the triangle that index i is in.
+func next_corner(i: usize) -> usize {
+    if i % 3usize == 2usize { return i - 2usize }
+    return i + 1usize
+}
+
+// ---- the parts as drawn ----
+
+// A turned part is a profile, points of radius x and height y. The numbers
+// repeat those in parts.kern on purpose: a change there must show here.
+func flange_profile() -> Vec[linalg.Vec2] {
+    p := Vec[linalg.Vec2].new()
+    rim := [linalg.vec2(1.94f64, 0.0f64), linalg.vec2(2.0f64, 0.06f64), linalg.vec2(2.0f64, 0.36f64), linalg.vec2(1.94f64, 0.42f64)]
+    p.extend(rim)
+    for i in 0usize..7usize {
+        q := linalg.sin_cos(0.5f64 * math.pi * f64(6usize - i) / 6.0f64)
+        p.push(linalg.vec2(1.11f64 - 0.16f64 * q.cos, 0.58f64 - 0.16f64 * q.sin))
+    }
+    hub := [linalg.vec2(0.95f64, 1.44f64), linalg.vec2(0.89f64, 1.5f64), linalg.vec2(0.68f64, 1.5f64), linalg.vec2(0.61f64, 1.43f64), linalg.vec2(0.61f64, -0.06f64), linalg.vec2(0.67f64, -0.12f64), linalg.vec2(1.02f64, -0.12f64), linalg.vec2(1.05f64, -0.09f64), linalg.vec2(1.05f64, 0.0f64)]
+    p.extend(hub)
+    return p
+}
+
+func gasket_profile() -> Vec[linalg.Vec2] {
+    p := Vec[linalg.Vec2].new()
+    corners := [linalg.vec2(1.1f64, -0.064f64), linalg.vec2(1.9f64, -0.064f64), linalg.vec2(1.9f64, -0.004f64), linalg.vec2(1.1f64, -0.004f64)]
+    p.extend(corners)
+    return p
+}
+
+struct Drawing {
+    volume: f64
+    profile: f64  // the area of the profile, one side of the axis
+    thickness: f64  // of the plate the six holes go through
+}
+
+// The area of a regular polygon with n corners at radius r.
+func polygon(n: f64, r: f64) -> f64 { return 0.5f64 * n * r * r * linalg.sin_cos(2.0f64 * math.pi / n).sin }
+
+func drawing(part: usize) -> Drawing {
+    thickness := 0.42f64
+    profile := flange_profile()
+    if part == GASKET {
+        thickness = 0.06f64
+        profile = gasket_profile()
+    }
+    area := 0.0f64
+    volume := 0.0f64
+    n := profile.len()
+    for i in 0usize..n {
+        a := profile.as_view()[i]
+        b := profile.as_view()[(i + 1usize) % n]
+        area = area + 0.5f64 * (a.x * b.y - b.x * a.y)
+        // frusta of the 96-sided rings, added going up and taken away going down
+        volume = volume + (b.y - a.y) * polygon(96.0f64, 1.0f64) * (a.x * a.x + a.x * b.x + b.x * b.x) / 3.0f64
+    }
+    return Drawing { volume: volume - 6.0f64 * thickness * polygon(24.0f64, 0.17f64), profile: area, thickness: thickness }
+}
