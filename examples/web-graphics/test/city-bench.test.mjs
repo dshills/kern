@@ -17,8 +17,9 @@ import {
   summarizeRun,
   summarizeSeries,
   verifyPairedPoses,
+  verifyRunMode,
 } from './city-bench-stats.mjs';
-import {parseCliArgs, runCityBench} from './city-bench.mjs';
+import {buildRunUrl, getComparePair, parseCliArgs, runCityBench} from './city-bench.mjs';
 
 test('recorded camera paths are deterministic and cover all authored segments', () => {
   const dmA = buildDesMoinesPath({warmup: 6, frames: 30});
@@ -92,6 +93,253 @@ test('CLI parser validates options and quick defaults', () => {
   assert.throws(() => parseCliArgs(['--renderers', 'vulkan']), /Invalid --renderers/);
   assert.throws(() => parseCliArgs(['--viewport', 'wide']), /Invalid --viewport/);
   assert.throws(() => parseCliArgs(['--sync', 'none']), /Invalid --sync/);
+  assert.throws(() => parseCliArgs(['--compare', 'shadow']), /Invalid --compare/);
+});
+
+test('--compare modes configure defaults, URLs, and validation', () => {
+  const cullCfg = parseCliArgs([]);
+  assert.equal(cullCfg.compare, 'cull');
+  assert.deepEqual(cullCfg.scenes, ['des-moines', 'metropolis']);
+  assert.deepEqual(cullCfg.renderers, ['webgpu', 'webgl2']);
+  const dmCullPair = getComparePair('cull', 'des-moines');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgpu', dmCullPair[0]),
+    'http://127.0.0.1:1/des-moines?capture&clean&renderer=webgpu&cull=0&lod=0');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgpu', dmCullPair[1]),
+    'http://127.0.0.1:1/des-moines?capture&clean&renderer=webgpu&cull=1&lod=0');
+  assert.equal(dmCullPair[0].slot, 'cull0');
+  assert.equal(dmCullPair[1].slot, 'cull1');
+
+  const lodCfg = parseCliArgs(['--compare', 'lod']);
+  assert.equal(lodCfg.compare, 'lod');
+  assert.deepEqual(lodCfg.scenes, ['des-moines']);
+  assert.deepEqual(lodCfg.renderers, ['webgpu', 'webgl2']);
+  const lodPair = getComparePair('lod', 'des-moines');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgl2', lodPair[0]),
+    'http://127.0.0.1:1/des-moines?capture&clean&renderer=webgl2&cull=1&lod=0');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgl2', lodPair[1]),
+    'http://127.0.0.1:1/des-moines?capture&clean&renderer=webgl2&cull=1&lod=1');
+  assert.throws(() => parseCliArgs(['--compare', 'lod', '--scenes', 'metropolis']), /Invalid --scenes/);
+
+  const gpuCfg = parseCliArgs(['--compare', 'gpu']);
+  assert.equal(gpuCfg.compare, 'gpu');
+  assert.deepEqual(gpuCfg.scenes, ['metropolis']);
+  assert.deepEqual(gpuCfg.renderers, ['webgpu']);
+  const gpuPair = getComparePair('gpu', 'metropolis');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgpu', gpuPair[0]),
+    'http://127.0.0.1:1/metropolis?paused=1&renderer=webgpu&cull=0');
+  assert.equal(buildRunUrl('http://127.0.0.1:1', 'webgpu', gpuPair[1]),
+    'http://127.0.0.1:1/metropolis?paused=1&renderer=webgpu&cull=gpu');
+  assert.throws(() => parseCliArgs(['--compare', 'gpu', '--scenes', 'des-moines']), /Invalid --scenes/);
+  assert.throws(() => parseCliArgs(['--compare', 'gpu', '--renderers', 'webgl2']), /Invalid --renderers/);
+});
+
+test('verifyRunMode checks Des Moines lod boolean and rejects Metropolis GPU fallbacks', () => {
+  const [lod0Spec, lod1Spec] = getComparePair('lod', 'des-moines');
+  verifyRunMode(lod0Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: false,
+    samples: [{frame: 0, cullStats: {cull: true, lod: false}}],
+  });
+  verifyRunMode(lod1Spec, {
+    actualBackend: 'webgl2', actualCull: true, actualLod: true,
+    samples: [{frame: 0, cullStats: {cull: true, lod: true}}],
+  });
+  assert.throws(() => verifyRunMode(lod1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: null,
+    samples: [{frame: 0, cullStats: {cull: true}}],
+  }), /boolean window\.cityStats\(\)\.lod/);
+  assert.throws(() => verifyRunMode(lod1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: 1,
+    samples: [{frame: 0, cullStats: {cull: true, lod: 1}}],
+  }), /boolean window\.cityStats\(\)\.lod/);
+  assert.throws(() => verifyRunMode(lod1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: true,
+    samples: [{frame: 0, cullStats: {cull: true, lod: false}}],
+  }), /cityStats\(\)\.lod=false/);
+
+  // Default cull mode stays compatible without lod field, but verifies lod=false when exposed.
+  const [, dmCull1Spec] = getComparePair('cull', 'des-moines');
+  verifyRunMode(dmCull1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: null,
+    samples: [{frame: 0, cullStats: {cull: true}}],
+  });
+  verifyRunMode(dmCull1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: false,
+    samples: [{frame: 0, cullStats: {cull: true, lod: false}}],
+  });
+  assert.throws(() => verifyRunMode(dmCull1Spec, {
+    actualBackend: 'webgpu', actualCull: true, actualLod: true,
+    samples: [{frame: 0, cullStats: {cull: true, lod: true}}],
+  }), /lod=0/);
+
+  const [gpuBaseSpec, gpuSpec] = getComparePair('gpu', 'metropolis');
+  verifyRunMode(gpuBaseSpec, {
+    actualBackend: 'webgpu', actualCull: false, cullMode: 'none',
+    samples: [{frame: 0, cullStats: {enabled: false}}],
+  });
+  verifyRunMode(gpuSpec, {
+    actualBackend: 'webgpu', actualCull: true, cullMode: 'gpu',
+    initialCullStats: {enabled: true, mode: 'gpu', fallbacks: 0},
+    samples: [{frame: 0, cullStats: {enabled: true, mode: 'gpu', fallbacks: 0, main: {dispatches: 8}, reflection: {dispatches: 8}}}],
+  });
+  assert.throws(() => verifyRunMode(gpuBaseSpec, {
+    actualBackend: 'webgl2', actualCull: false, cullMode: 'none', samples: [],
+  }), /requires webgpu/);
+  assert.throws(() => verifyRunMode(gpuSpec, {
+    actualBackend: 'webgpu', actualCull: true, cullMode: 'chunks',
+    initialCullStats: {enabled: true, mode: 'chunks', fallbacks: 0},
+    samples: [{frame: 0, cullStats: {enabled: true, mode: 'chunks', fallbacks: 0}}],
+  }), /mode="chunks"/);
+  assert.throws(() => verifyRunMode(gpuSpec, {
+    actualBackend: 'webgpu', actualCull: true, cullMode: 'gpu',
+    initialCullStats: {enabled: true, mode: 'gpu', fallbacks: 0},
+    samples: [{frame: 0, cullStats: {enabled: true, mode: 'gpu', fallbacks: 1}}],
+  }), /1 fallback/);
+  assert.throws(() => verifyRunMode(gpuSpec, {
+    actualBackend: 'webgpu', actualCull: true, cullMode: 'gpu',
+    initialCullStats: {enabled: true, mode: 'gpu', fallbacks: 0},
+    samples: [{frame: 0, cullStats: {enabled: true, mode: 'gpu', fallback: true}}],
+  }), /fallback=true/);
+});
+
+test('GPU indirect runs omit drawCalls and triangles counts/ratios and report dispatches', () => {
+  const baseSamples = [
+    {
+      frame: 0,
+      segment: 'central-bridge-low',
+      frameCpuMs: 2.5,
+      totalMs: 12.0,
+      intervalMs: 16.6,
+      renderCalls: 4,
+      drawCalls: 322,
+      triangles: 4510000,
+      cullStats: {enabled: false, main: null, reflection: null},
+      pose: {eye: [76, 52, 85], quat: [0, 0, 0, 1], fov: 48},
+    },
+  ];
+  // Even if raw samples carried non-null Three.js render counts, mode==='gpu' must omit them.
+  const gpuSamples = [
+    {
+      frame: 0,
+      segment: 'central-bridge-low',
+      frameCpuMs: 1.8,
+      totalMs: 9.6,
+      intervalMs: 16.6,
+      renderCalls: 4,
+      drawCalls: 300,
+      triangles: 3900000,
+      indirectDraws: true,
+      cullStats: {
+        enabled: true,
+        mode: 'gpu',
+        buildMs: 1.9,
+        fallbacks: 0,
+        main: {instances: 2156, visible: null, submitted: null, triangles: null, dispatches: 8},
+        reflection: {instances: 2156, visible: null, submitted: null, triangles: null, dispatches: 8},
+      },
+      pose: {eye: [76, 52, 85], quat: [0, 0, 0, 1], fov: 48},
+    },
+  ];
+  const baseSummary = summarizeRun(baseSamples);
+  const gpuSummary = summarizeRun(gpuSamples);
+  assert.equal(gpuSummary.render.drawCalls, null);
+  assert.equal(gpuSummary.render.triangles, null);
+  assert.equal(gpuSummary.render.drawCallsUncountable, true);
+  assert.equal(gpuSummary.render.trianglesUncountable, true);
+  assert.equal(gpuSummary.segments['central-bridge-low'].drawCalls, null);
+  assert.equal(gpuSummary.segments['central-bridge-low'].triangles, null);
+  assert.equal(gpuSummary.cull.mode, 'gpu');
+  assert.equal(gpuSummary.cull.main.dispatches.p50, 8);
+  assert.equal(gpuSummary.cull.main.visible, undefined);
+  assert.equal(gpuSummary.cull.main.submitted, undefined);
+  assert.equal(gpuSummary.cull.main.triangles, undefined);
+
+  const round = {
+    round: 1,
+    order: ['cull=0', 'cull=gpu'],
+    baseline: {summary: baseSummary},
+    variant: {summary: gpuSummary},
+  };
+  const paired = summarizePairedRounds([round]);
+  assert.equal(paired.aggregate.totalP50.pairedSpeedupGeomeanX, 1.25);
+  assert.equal(paired.aggregate.drawCallsMean, undefined);
+  assert.equal(paired.aggregate.trianglesMean, undefined);
+  assert.equal(paired.rounds[0].ratios.drawCallsMean, undefined);
+  assert.equal(paired.rounds[0].ratios.trianglesMean, undefined);
+
+  const md = formatMarkdownReport({
+    timestamp: '2027-01-01T00:00:00.000Z',
+    env: {os: 'darwin', cpu: 'Apple M4 Pro', browser: 'chromium', browserVersion: '136'},
+    config: {compare: 'gpu', viewport: {width: 1280, height: 720}, dpr: 1, sync: 'gpu', rounds: 1, warmup: 6, frames: 1},
+    results: [
+      {
+        scene: 'metropolis',
+        compare: 'gpu',
+        requestedMode: 'webgpu',
+        actualBackend: 'webgpu',
+        gpu: 'apple metal-3',
+        rounds: [round],
+        paired,
+      },
+    ],
+  });
+  assert.match(md, /Compare: gpu \(cull=0 \/ cull=gpu\)/);
+  assert.match(md, /Draw calls mean \(0 → gpu\)/);
+  assert.match(md, /322 → n\/a \(indirect\)/);
+  assert.match(md, /4\.51M → n\/a \(indirect\)/);
+  assert.match(md, /Mode: gpu/);
+  assert.match(md, /Main: instances p50 2156, dispatches p50 8/);
+});
+
+test('LOD comparison reports baseline/variant paired ratios and Markdown headers', () => {
+  const mkLod = (totalMs, drawCalls, triangles, lod) => ({
+    summary: summarizeRun([
+      {
+        frame: 0,
+        segment: 'grand-avenue',
+        shootMs: 3,
+        frameCpuMs: 3,
+        totalMs,
+        intervalMs: 16.6,
+        renderCalls: 16,
+        drawCalls,
+        triangles,
+        cullStats: {cull: true, lod, trees: 21754, view: {queries: 5, count: 4500, groups: 500, objects: 650, ms: 0.1, fallbacks: 0}},
+        pose: {eye: [-436.8, 13.8, -38.6], quat: [0, 0, 0, 1], fov: 56},
+      },
+    ]),
+  });
+  const round = {
+    round: 1,
+    order: ['lod=0', 'lod=1'],
+    baseline: mkLod(16, 360, 6200000, false),
+    variant: mkLod(10, 340, 3100000, true),
+  };
+  const paired = summarizePairedRounds([round]);
+  assert.equal(paired.aggregate.totalP50.baselineMedian, 16);
+  assert.equal(paired.aggregate.totalP50.variantMedian, 10);
+  assert.equal(paired.aggregate.totalP50.pairedSpeedupGeomeanX, 1.6);
+  assert.equal(paired.aggregate.trianglesMean.deltaPct, -50);
+
+  const md = formatMarkdownReport({
+    timestamp: '2027-01-01T00:00:00.000Z',
+    env: {os: 'darwin', cpu: 'Apple M4 Pro', browser: 'chromium', browserVersion: '136'},
+    config: {compare: 'lod', viewport: {width: 1280, height: 720}, dpr: 1, sync: 'gpu', rounds: 1, warmup: 6, frames: 1},
+    results: [
+      {
+        scene: 'des-moines',
+        compare: 'lod',
+        requestedMode: 'webgpu',
+        actualBackend: 'webgpu',
+        gpu: 'apple metal-3',
+        rounds: [round],
+        paired,
+      },
+    ],
+  });
+  assert.match(md, /Compare: lod \(lod=0 \/ lod=1\)/);
+  assert.match(md, /Triangles mean \(lod=0 → lod=1\)/);
+  assert.match(md, /6\.20M → 3\.10M/);
+  assert.match(md, /LOD: true/);
 });
 
 test('statistics, pose verification, paired ratios and Markdown report', () => {

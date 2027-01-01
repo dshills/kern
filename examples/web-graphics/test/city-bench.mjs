@@ -1,6 +1,9 @@
 // Repeatable Playwright rendering benchmark for the actual Des Moines and Metropolis scenes.
-// Drives recorded deterministic camera paths in paired ?cull=0 vs ?cull=1 runs (interleaved
-// across rounds), verifies actual renderer backend and camera pose identity, waits for each
+// Drives recorded deterministic camera paths in paired runs (interleaved across rounds):
+//   --compare cull (default): ?cull=0 vs ?cull=1 (explicitly &lod=0 on Des Moines)
+//   --compare lod:            Des Moines ?cull=1&lod=0 vs ?cull=1&lod=1
+//   --compare gpu:            Metropolis ?cull=0 vs ?cull=gpu on WebGPU
+// Verifies actual renderer backend, mode flags, and camera pose identity, waits for each
 // corresponding draw (and GPU completion by default), and reports timings and culling stats.
 //
 // Prerequisites (from repository root):
@@ -10,7 +13,8 @@
 // Usage:
 //   node examples/web-graphics/test/city-bench.mjs
 //   node examples/web-graphics/test/city-bench.mjs --quick
-//   node examples/web-graphics/test/city-bench.mjs --scenes des-moines --renderers webgpu,webgl2 --rounds 3
+//   node examples/web-graphics/test/city-bench.mjs --compare lod --renderers webgpu,webgl2
+//   node examples/web-graphics/test/city-bench.mjs --compare gpu --rounds 3
 //   node examples/web-graphics/test/city-bench.mjs --out /tmp/city-bench.json
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -27,6 +31,7 @@ import {
   summarizePairedRounds,
   summarizeRun,
   verifyPairedPoses,
+  verifyRunMode,
 } from './city-bench-stats.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
@@ -37,8 +42,94 @@ const DEFAULT_HTML = {
 const VALID_SCENES = new Set(['des-moines', 'metropolis']);
 const VALID_MODES = new Set(['auto', 'webgpu', 'webgl2']);
 const VALID_SYNC = new Set(['gpu', 'raf']);
+const COMPARE_SPECS = {
+  cull: {
+    defaultScenes: ['des-moines', 'metropolis'],
+    allowedScenes: VALID_SCENES,
+    defaultRenderers: ['webgpu', 'webgl2'],
+    allowedRenderers: VALID_MODES,
+  },
+  lod: {
+    defaultScenes: ['des-moines'],
+    allowedScenes: new Set(['des-moines']),
+    defaultRenderers: ['webgpu', 'webgl2'],
+    allowedRenderers: VALID_MODES,
+  },
+  gpu: {
+    defaultScenes: ['metropolis'],
+    allowedScenes: new Set(['metropolis']),
+    defaultRenderers: ['webgpu'],
+    allowedRenderers: new Set(['auto', 'webgpu']),
+  },
+};
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+
+export function getComparePair(compare, scene, {requireCull = true} = {}) {
+  if (compare === 'lod') {
+    if (scene !== 'des-moines') throw Error(`--compare lod only supports des-moines (got ${scene})`);
+    return [
+      {
+        side: 0, slot: 'baseline', label: 'lod=0', scene, compare,
+        cullParam: '1', lodParam: '0', expectedCull: true, expectedLod: false,
+        requireCull: true, requireLod: true,
+      },
+      {
+        side: 1, slot: 'variant', label: 'lod=1', scene, compare,
+        cullParam: '1', lodParam: '1', expectedCull: true, expectedLod: true,
+        requireCull: true, requireLod: true,
+      },
+    ];
+  }
+  if (compare === 'gpu') {
+    if (scene !== 'metropolis') throw Error(`--compare gpu only supports metropolis (got ${scene})`);
+    return [
+      {
+        side: 0, slot: 'baseline', label: 'cull=0', scene, compare,
+        cullParam: '0', expectedCull: false, expectedCullMode: null,
+        requireWebGpu: true, requireCull: true,
+      },
+      {
+        side: 1, slot: 'variant', label: 'cull=gpu', scene, compare,
+        cullParam: 'gpu', expectedCull: true, expectedCullMode: 'gpu',
+        requireWebGpu: true, requireCull: true,
+      },
+    ];
+  }
+  if (scene === 'des-moines') {
+    return [
+      {
+        side: 0, slot: 'cull0', label: 'cull=0', scene, compare: 'cull',
+        cullParam: '0', lodParam: '0', expectedCull: false, expectedLod: false,
+        requireCull, requireLod: false,
+      },
+      {
+        side: 1, slot: 'cull1', label: 'cull=1', scene, compare: 'cull',
+        cullParam: '1', lodParam: '0', expectedCull: true, expectedLod: false,
+        requireCull, requireLod: false,
+      },
+    ];
+  }
+  return [
+    {
+      side: 0, slot: 'cull0', label: 'cull=0', scene, compare: 'cull',
+      cullParam: '0', expectedCull: false, expectedCullMode: null,
+      requireWebGpu: false, requireCull,
+    },
+    {
+      side: 1, slot: 'cull1', label: 'cull=1', scene, compare: 'cull',
+      cullParam: '1', expectedCull: true, expectedCullMode: null,
+      requireWebGpu: false, requireCull,
+    },
+  ];
+}
+
+export function buildRunUrl(baseUrl, requestedMode, runSpec) {
+  if (runSpec.scene === 'des-moines') {
+    return `${baseUrl}/des-moines?capture&clean&renderer=${requestedMode}&cull=${runSpec.cullParam}&lod=${runSpec.lodParam}`;
+  }
+  return `${baseUrl}/metropolis?paused=1&renderer=${requestedMode}&cull=${runSpec.cullParam}`;
+}
 
 export function parseViewport(spec) {
   const match = /^(\d+)x(\d+)$/.exec(String(spec || '').trim());
@@ -54,8 +145,9 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     args: argv,
     options: {
       quick: {type: 'boolean', default: false},
-      scenes: {type: 'string', default: 'des-moines,metropolis'},
-      renderers: {type: 'string', default: 'webgpu,webgl2'},
+      compare: {type: 'string', default: 'cull'},
+      scenes: {type: 'string'},
+      renderers: {type: 'string'},
       rounds: {type: 'string'},
       frames: {type: 'string'},
       warmup: {type: 'string'},
@@ -68,14 +160,29 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       'metropolis-html': {type: 'string'},
     },
   });
+  const compare = String(values.compare || 'cull').trim();
+  const compareSpec = COMPARE_SPECS[compare];
+  if (!compareSpec) {
+    throw Error(`Invalid --compare "${values.compare}" (choose cull,lod,gpu)`);
+  }
   const quick = !!values.quick;
-  const scenes = values.scenes.split(',').map((s) => s.trim()).filter(Boolean);
-  const renderers = values.renderers.split(',').map((s) => s.trim()).filter(Boolean);
+  const scenes = values.scenes
+    ? values.scenes.split(',').map((s) => s.trim()).filter(Boolean)
+    : [...compareSpec.defaultScenes];
+  const renderers = values.renderers
+    ? values.renderers.split(',').map((s) => s.trim()).filter(Boolean)
+    : [...compareSpec.defaultRenderers];
   if (!scenes.length || scenes.some((s) => !VALID_SCENES.has(s))) {
     throw Error(`Invalid --scenes "${values.scenes}" (choose des-moines,metropolis)`);
   }
+  if (scenes.some((s) => !compareSpec.allowedScenes.has(s))) {
+    throw Error(`Invalid --scenes "${values.scenes}" for --compare ${compare} (supported: ${[...compareSpec.allowedScenes].join(',')})`);
+  }
   if (!renderers.length || renderers.some((m) => !VALID_MODES.has(m))) {
     throw Error(`Invalid --renderers "${values.renderers}" (choose auto,webgpu,webgl2)`);
+  }
+  if (renderers.some((m) => !compareSpec.allowedRenderers.has(m))) {
+    throw Error(`Invalid --renderers "${values.renderers}" for --compare ${compare} (requires webgpu)`);
   }
   if (!VALID_SYNC.has(values.sync)) {
     throw Error(`Invalid --sync "${values.sync}" (choose gpu or raf)`);
@@ -88,6 +195,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   if (!Number.isInteger(warmup) || warmup < 1) throw Error(`Invalid --warmup: ${warmup}`);
   return {
     quick,
+    compare,
     scenes,
     renderers,
     rounds,
@@ -107,7 +215,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
 }
 
 // Browser-side helper injected inside page.evaluate for Des Moines.
-async function runDesMoinesInPage({pathSpec, requestedMode, cullFlag, syncMode, requireCull}) {
+async function runDesMoinesInPage({pathSpec, requestedMode, runSpec, syncMode}) {
   const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
   const bench = window.desMoinesBench || null;
   const renderer = bench?.renderer || null;
@@ -137,14 +245,38 @@ async function runDesMoinesInPage({pathSpec, requestedMode, cullFlag, syncMode, 
   if (initialCityStats && typeof initialCityStats.cull === 'boolean') {
     actualCull = initialCityStats.cull;
   }
-  if (requireCull) {
+  if (runSpec.requireCull) {
     if (actualCull === null) {
       throw Error('Des Moines build does not expose window.cityStats().cull; rebuild with culling hooks or pass --allow-missing-cull');
     }
-    if (actualCull !== Boolean(cullFlag)) {
-      throw Error(`Des Moines ?cull=${cullFlag} reported cityStats().cull=${actualCull}`);
+    if (actualCull !== runSpec.expectedCull) {
+      throw Error(`Des Moines ?cull=${runSpec.cullParam} reported cityStats().cull=${actualCull}`);
     }
   }
+
+  function checkLod(stats, context) {
+    const present = stats != null && Object.prototype.hasOwnProperty.call(stats, 'lod') && stats.lod !== undefined;
+    if (runSpec.requireLod) {
+      if (!present || typeof stats.lod !== 'boolean') {
+        throw Error(`Des Moines ${context} did not expose boolean window.cityStats().lod (got ${typeof stats?.lod})`);
+      }
+      if (stats.lod !== runSpec.expectedLod) {
+        throw Error(`Des Moines ?lod=${runSpec.lodParam} ${context} reported cityStats().lod=${stats.lod}`);
+      }
+      return stats.lod;
+    }
+    if (present) {
+      if (typeof stats.lod !== 'boolean') {
+        throw Error(`Des Moines ${context} reported non-boolean window.cityStats().lod (${typeof stats.lod})`);
+      }
+      if (stats.lod !== runSpec.expectedLod) {
+        throw Error(`Des Moines ?lod=${runSpec.lodParam} ${context} reported cityStats().lod=${stats.lod}`);
+      }
+      return stats.lod;
+    }
+    return null;
+  }
+  const actualLod = checkLod(initialCityStats, 'startup');
 
   let gpu = null;
   if (backend === 'webgpu') {
@@ -211,6 +343,7 @@ async function runDesMoinesInPage({pathSpec, requestedMode, cullFlag, syncMode, 
     const tDone = performance.now();
 
     const cs = typeof window.cityStats === 'function' ? window.cityStats() : null;
+    checkLod(cs, `frame ${frame.index}`);
     const rInfo = renderer?.info?.render || null;
     const drawCalls = cs?.render?.drawCalls ?? rInfo?.drawCalls ?? null;
     const triangles = cs?.render?.triangles ?? rInfo?.triangles ?? null;
@@ -257,16 +390,19 @@ async function runDesMoinesInPage({pathSpec, requestedMode, cullFlag, syncMode, 
     isolated: crossOriginIsolated,
     canvas: canvas ? {width: canvas.width, height: canvas.height} : null,
     dpr: devicePixelRatio,
-    cullRequested: Boolean(cullFlag),
-    cullVerified: actualCull === Boolean(cullFlag),
+    cullRequested: runSpec.expectedCull,
+    cullVerified: actualCull === runSpec.expectedCull,
     actualCull,
+    lodRequested: runSpec.expectedLod,
+    lodVerified: actualLod === null ? null : actualLod === runSpec.expectedLod,
+    actualLod,
     syncMode,
     samples,
   };
 }
 
 // Browser-side helper injected inside page.evaluate for Metropolis.
-async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode, requireCull}) {
+async function runMetropolisInPage({pathSpec, requestedMode, runSpec, syncMode}) {
   const {metro} = window;
   if (!metro?.host) throw Error('Metropolis test page did not expose window.metro.host');
   const {host, timings} = metro;
@@ -282,6 +418,9 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
   if (requestedMode !== 'auto' && backend !== requestedMode) {
     throw Error(`Metropolis requested ${requestedMode}, got ${backend}`);
   }
+  if (runSpec.requireWebGpu && backend !== 'webgpu') {
+    throw Error(`Metropolis --compare gpu requires webgpu, got ${backend}`);
+  }
   if (readyAttr !== backend) {
     throw Error(`Metropolis data-ready "${readyAttr}" disagrees with backend "${backend}"`);
   }
@@ -295,22 +434,52 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
     if (typeof window.cityStats === 'function') return window.cityStats();
     return host.stats.cull ?? null;
   };
+  const initialCullStats = readCullStats();
 
   let actualCull = null;
   if (typeof metro.cull === 'boolean') actualCull = metro.cull;
-  else {
-    const cs = readCullStats();
-    if (cs && typeof cs.cull === 'boolean') actualCull = cs.cull;
-    else if (cs && typeof cs.enabled === 'boolean') actualCull = cs.enabled;
-  }
-  if (requireCull) {
+  else if (initialCullStats && typeof initialCullStats.cull === 'boolean') actualCull = initialCullStats.cull;
+  else if (initialCullStats && typeof initialCullStats.enabled === 'boolean') actualCull = initialCullStats.enabled;
+
+  if (runSpec.requireCull) {
     if (actualCull === null) {
       throw Error('Metropolis build does not expose window.metro.cull; rebuild with culling hooks or pass --allow-missing-cull');
     }
-    if (actualCull !== Boolean(cullFlag)) {
-      throw Error(`Metropolis ?cull=${cullFlag} reported metro.cull=${actualCull}`);
+    if (actualCull !== runSpec.expectedCull) {
+      throw Error(`Metropolis ?cull=${runSpec.cullParam} reported metro.cull=${actualCull}`);
     }
   }
+  if (!runSpec.expectedCull && initialCullStats?.mode === 'gpu') {
+    throw Error('Metropolis ?cull=0 unexpectedly reported cullStats().mode="gpu"');
+  }
+
+  function checkGpuCull(stats, context) {
+    if (runSpec.expectedCullMode !== 'gpu') return;
+    if (!stats || typeof stats !== 'object') {
+      throw Error(`Metropolis ?cull=gpu ${context} did not expose window.metro.cullStats()`);
+    }
+    if (stats.mode !== 'gpu') {
+      const reason = stats.fallbackReason || stats.reason || '';
+      const suffix = reason ? ` (${reason})` : '';
+      throw Error(`Metropolis ?cull=gpu ${context} fell back or did not activate GPU culling: mode=${JSON.stringify(stats.mode)}${suffix}`);
+    }
+    if (stats.enabled === false) {
+      throw Error(`Metropolis ?cull=gpu ${context} reported cullStats().enabled=false`);
+    }
+    if (stats.fallback === true || (typeof stats.fallback === 'string' && stats.fallback.length > 0)) {
+      throw Error(`Metropolis ?cull=gpu ${context} reported fallback=${JSON.stringify(stats.fallback)}`);
+    }
+    if (typeof stats.fallbackReason === 'string' && stats.fallbackReason.length > 0) {
+      throw Error(`Metropolis ?cull=gpu ${context} reported fallbackReason=${JSON.stringify(stats.fallbackReason)}`);
+    }
+    const fallbacks = (Number.isFinite(stats.fallbacks) ? stats.fallbacks : 0)
+      + (Number.isFinite(stats.main?.fallbacks) ? stats.main.fallbacks : 0)
+      + (Number.isFinite(stats.reflection?.fallbacks) ? stats.reflection.fallbacks : 0);
+    if (fallbacks > 0) {
+      throw Error(`Metropolis ?cull=gpu ${context} recorded ${fallbacks} fallback(s)`);
+    }
+  }
+  checkGpuCull(initialCullStats, 'startup');
 
   let gpu = null;
   if (backend === 'webgpu') {
@@ -424,6 +593,7 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
       await driveFrame(frame);
       await waitGpu();
     }
+    checkGpuCull(readCullStats(), 'warmup');
 
     const beforeStats = host.stats;
     const samples = [];
@@ -435,6 +605,7 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
       const tDone = performance.now();
 
       const {timing, renderEndMs, renderInfo, cullStats} = committed;
+      checkGpuCull(cullStats, `frame ${frame.index}`);
       const frameCpuMs = timing.cpu + timing.submit;
       const gpuWaitMs = syncMode === 'gpu' ? Math.max(0, tDone - renderEndMs) : null;
       const totalMs = syncMode === 'gpu' ? frameCpuMs + gpuWaitMs : frameCpuMs;
@@ -445,6 +616,7 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
         throw Error(`Metropolis invariants drifted at frame ${frame.index}`);
       }
 
+      const indirectDraws = runSpec.expectedCullMode === 'gpu' || cullStats?.mode === 'gpu';
       const cam = host.view.camera;
       samples.push({
         frame: frame.index,
@@ -461,8 +633,9 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
         stepMs: stats.stepMs,
         bytes: timing.bytes,
         renderCalls: renderInfo.frameCalls ?? renderInfo.calls,
-        drawCalls: renderInfo.drawCalls,
-        triangles: renderInfo.triangles,
+        drawCalls: indirectDraws ? null : renderInfo.drawCalls,
+        triangles: indirectDraws ? null : renderInfo.triangles,
+        indirectDraws,
         cullStats,
         pose: {
           eye: cam.position.toArray().map((v) => Number(v.toFixed(4))),
@@ -475,6 +648,8 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
     if (syncMode !== 'gpu') await waitGpu();
 
     const endSummary = host.stats.summary;
+    const endCullStats = readCullStats();
+    const cullMode = endCullStats?.mode ?? initialCullStats?.mode ?? null;
     const canvas = renderer.domElement;
     return {
       scene: 'metropolis',
@@ -485,9 +660,13 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
       isolated: crossOriginIsolated,
       canvas: {width: canvas.width, height: canvas.height},
       dpr: devicePixelRatio,
-      cullRequested: Boolean(cullFlag),
-      cullVerified: actualCull === Boolean(cullFlag),
+      cullRequested: runSpec.expectedCull,
+      cullVerified: actualCull === runSpec.expectedCull,
       actualCull,
+      cullParam: runSpec.cullParam,
+      cullMode,
+      indirectDraws: runSpec.expectedCullMode === 'gpu' || cullMode === 'gpu',
+      initialCullStats,
       syncMode,
       simEnd: {
         tick: endSummary.tick,
@@ -502,7 +681,7 @@ async function runMetropolisInPage({pathSpec, requestedMode, cullFlag, syncMode,
   }
 }
 
-async function runSinglePage(browser, baseUrl, scene, pathSpec, {requestedMode, cullFlag, config}) {
+async function runSinglePage(browser, baseUrl, scene, pathSpec, {requestedMode, runSpec, config}) {
   const context = await browser.newContext({
     viewport: config.viewport,
     deviceScaleFactor: config.dpr,
@@ -523,9 +702,7 @@ async function runSinglePage(browser, baseUrl, scene, pathSpec, {requestedMode, 
   });
 
   try {
-    const url = scene === 'des-moines'
-      ? `${baseUrl}/des-moines?capture&clean&renderer=${requestedMode}&cull=${cullFlag}`
-      : `${baseUrl}/metropolis?paused=1&renderer=${requestedMode}&cull=${cullFlag}`;
+    const url = buildRunUrl(baseUrl, requestedMode, runSpec);
     await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 120000});
 
     let raw;
@@ -536,9 +713,8 @@ async function runSinglePage(browser, baseUrl, scene, pathSpec, {requestedMode, 
       raw = await page.evaluate(runDesMoinesInPage, {
         pathSpec,
         requestedMode,
-        cullFlag,
+        runSpec,
         syncMode: config.sync,
-        requireCull: config.requireCull,
       });
     } else {
       await page.waitForFunction(
@@ -551,13 +727,13 @@ async function runSinglePage(browser, baseUrl, scene, pathSpec, {requestedMode, 
       raw = await page.evaluate(runMetropolisInPage, {
         pathSpec,
         requestedMode,
-        cullFlag,
+        runSpec,
         syncMode: config.sync,
-        requireCull: config.requireCull,
       });
     }
-    assert.deepEqual(errors, [], `${scene} (${requestedMode}, cull=${cullFlag}) console/page errors: ${errors.join('; ')}`);
-    const {samples, ...meta} = raw;
+    assert.deepEqual(errors, [], `${scene} (${requestedMode}, ${runSpec.label}) console/page errors: ${errors.join('; ')}`);
+    verifyRunMode(runSpec, raw);
+    const {samples, initialCullStats: _initialCullStats, ...meta} = raw;
     return {...meta, summary: summarizeRun(samples), samples};
   } finally {
     await context.close();
@@ -616,8 +792,10 @@ export async function runCityBench(config, {log = (msg) => console.error(msg)} =
     };
     const results = [];
 
+    const compare = config.compare || 'cull';
     for (const scene of config.scenes) {
       const pathSpec = paths[scene];
+      const pairSpecs = getComparePair(compare, scene, {requireCull: config.requireCull});
       for (const requestedMode of config.renderers) {
         const rounds = [];
         let actualBackend = null;
@@ -627,12 +805,13 @@ export async function runCityBench(config, {log = (msg) => console.error(msg)} =
 
         for (let r = 0; r < config.rounds; r++) {
           const order = r % 2 === 0 ? [0, 1] : [1, 0];
-          const pair = {};
-          for (const cullFlag of order) {
-            log(`[city-bench] ${scene} renderer=${requestedMode} round=${r + 1}/${config.rounds} cull=${cullFlag}`);
+          const pair = [];
+          for (const idx of order) {
+            const runSpec = pairSpecs[idx];
+            log(`[city-bench] ${scene} compare=${compare} renderer=${requestedMode} round=${r + 1}/${config.rounds} ${runSpec.label}`);
             const run = await runSinglePage(browser, baseUrl, scene, pathSpec, {
               requestedMode,
-              cullFlag,
+              runSpec,
               config,
             });
             actualBackend ??= run.actualBackend;
@@ -640,15 +819,20 @@ export async function runCityBench(config, {log = (msg) => console.error(msg)} =
             headerText ??= run.headerText;
             isolated ??= run.isolated;
             assert.equal(run.actualBackend, actualBackend, `${scene} backend changed mid-benchmark`);
-            pair[cullFlag === 0 ? 'cull0' : 'cull1'] = run;
+            pair[idx] = run;
           }
 
-          const poseCheck = verifyPairedPoses(pair.cull0.samples, pair.cull1.samples);
+          const poseCheck = verifyPairedPoses(
+            pair[0].samples,
+            pair[1].samples,
+            1e-2,
+            [pairSpecs[0].label, pairSpecs[1].label],
+          );
           if (scene === 'metropolis') {
             assert.deepEqual(
-              pair.cull0.simEnd,
-              pair.cull1.simEnd,
-              `Metropolis simulation state diverged between cull=0 and cull=1 in round ${r + 1}`,
+              pair[0].simEnd,
+              pair[1].simEnd,
+              `Metropolis simulation state diverged between ${pairSpecs[0].label} and ${pairSpecs[1].label} in round ${r + 1}`,
             );
           }
 
@@ -656,16 +840,17 @@ export async function runCityBench(config, {log = (msg) => console.error(msg)} =
           const strip = ({samples, ...rest}) => rest;
           rounds.push({
             round: r + 1,
-            order: order.map((c) => `cull=${c}`),
+            order: order.map((idx) => pairSpecs[idx].label),
             poseCheck,
-            cull0: strip(pair.cull0),
-            cull1: strip(pair.cull1),
+            [pairSpecs[0].slot]: strip(pair[0]),
+            [pairSpecs[1].slot]: strip(pair[1]),
           });
         }
 
         const paired = summarizePairedRounds(rounds);
         results.push({
           scene,
+          compare,
           requestedMode,
           actualBackend,
           headerText,
@@ -685,6 +870,7 @@ export async function runCityBench(config, {log = (msg) => console.error(msg)} =
       timestamp: new Date().toISOString(),
       env,
       config: {
+        compare,
         scenes: config.scenes,
         renderers: config.renderers,
         rounds: config.rounds,

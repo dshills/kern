@@ -1,9 +1,14 @@
 # City Replay Rendering Benchmark
 
-Repeatable local Playwright rendering benchmark comparing paired `?cull=0` vs
-`?cull=1` runs on the actual **Des Moines** (`dist/des-moines/index.html`) and
-**Metropolis** (`dist/web-graphics/metropolis/index-test.html`) web graphics
-pages over recorded, deterministic camera paths.
+Repeatable local Playwright rendering benchmark comparing paired runs on the
+actual **Des Moines** (`dist/des-moines/index.html`) and **Metropolis**
+(`dist/web-graphics/metropolis/index-test.html`) web graphics pages over
+recorded, deterministic camera paths:
+
+- `--compare cull` (default): `?cull=0` vs `?cull=1` (explicitly passes `&lod=0`
+  on Des Moines to keep culling isolated from distant tree LOD).
+- `--compare lod`: Des Moines `?cull=1&lod=0` vs `?cull=1&lod=1`.
+- `--compare gpu`: Metropolis `?cull=0` vs `?cull=gpu` on WebGPU.
 
 Unlike the synthetic CPU-only benchmark in [bench/frustum](../frustum/README.md),
 this harness drives the full Three.js WebGPU / WebGL 2 renderers, node
@@ -54,6 +59,18 @@ Quick smoke run (1 paired round, 30 measured frames + 6 warmup frames):
 node examples/web-graphics/test/city-bench.mjs --quick --renderers auto,webgpu,webgl2
 ```
 
+Des Moines LOD comparison (`cull=1&lod=0` vs `cull=1&lod=1`):
+
+```sh
+node examples/web-graphics/test/city-bench.mjs --compare lod
+```
+
+Metropolis GPU indirect culling comparison (`cull=0` vs `cull=gpu` on WebGPU):
+
+```sh
+node examples/web-graphics/test/city-bench.mjs --compare gpu
+```
+
 Save structured JSON (including artifact SHA-256 digests, path fingerprints,
 per-round paired ratios, per-segment breakdowns, and culling stats):
 
@@ -73,9 +90,10 @@ node tests/web-graphics/city-cull.browser.mjs auto webgpu webgl2
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--scenes` | `des-moines,metropolis` | Comma-separated subset of scenes (`des-moines`, `metropolis`). |
-| `--renderers` | `webgpu,webgl2` | Comma-separated renderer modes (`auto`, `webgpu`, `webgl2`). Always reports both requested mode and actual resolved backend. |
-| `--rounds` | `3` (`1` with `--quick`) | Paired rounds per `(scene, renderer)`. Even rounds run `cull=0 → cull=1`; odd rounds run `cull=1 → cull=0`. |
+| `--compare` | `cull` | Comparison mode: `cull` (`cull=0` vs `cull=1`, with explicit `lod=0` on Des Moines), `lod` (Des Moines `cull=1&lod=0` vs `cull=1&lod=1`), or `gpu` (Metropolis `cull=0` vs `cull=gpu` on `webgpu`). |
+| `--scenes` | `des-moines,metropolis` (`des-moines` for `lod`; `metropolis` for `gpu`) | Comma-separated subset of scenes valid for `--compare`. |
+| `--renderers` | `webgpu,webgl2` (`webgpu` for `gpu`) | Comma-separated renderer modes (`auto`, `webgpu`, `webgl2`; `gpu` requires WebGPU). Always reports both requested mode and actual resolved backend. |
+| `--rounds` | `3` (`1` with `--quick`) | Paired rounds per `(scene, renderer)`. Even rounds run baseline → variant; odd rounds run variant → baseline. |
 | `--frames` | `120` (`30` with `--quick`) | Measured frames per run along the recorded path. |
 | `--warmup` | `12` (`6` with `--quick`) | Warmup frames spanning every camera segment before timing begins. |
 | `--viewport` | `1280x720` | Fixed CSS viewport at `deviceScaleFactor: 1`. |
@@ -149,25 +167,35 @@ on every second measured frame:
     runtime API (`desMoinesBench.backend` / `metro.host.stats.backend`) and
     requested mode, and logs the GPU adapter string.
   - Confirms `cityStats().cull` (Des Moines) and `metro.cull` (Metropolis) match
-    the requested `?cull=0` or `?cull=1`.
+    the requested `?cull` mode.
+  - Confirms boolean `window.cityStats().lod` matches `?lod=0|1` in `--compare
+    lod` (and verifies `lod === false` in `--compare cull` when exposed).
+  - Confirms `window.metro.cullStats().mode === 'gpu'` on `webgpu` and rejects
+    any fallback (`mode !== 'gpu'`, fallback flags, or non-zero fallback counts)
+    for timed `--compare gpu` runs. Timed paths never call `cullRead`.
   - Verifies frame-by-frame camera pose identity (`maxEyeDiff`, `maxFovDiff`)
-    between paired `cull=0` and `cull=1` runs, and verifies identical final
-    Metropolis traffic digests (`tick`, `cars`, `digestLo`, `digestHi`).
+    between paired runs, and verifies identical final Metropolis traffic digests
+    (`tick`, `cars`, `digestLo`, `digestHi`).
 
 ## Page hook contract
 
-- **Des Moines** (`dist/des-moines/index.html`, opened with `?capture&clean&renderer=...&cull=0|1`):
+- **Des Moines** (`dist/des-moines/index.html`, opened with `?capture&clean&renderer=...&cull=0|1&lod=0|1`):
   - `window.shoot(t, true)` — combined `step(0, [t, 0])` + `draw()`.
   - `window.desMoinesBench` — `{ renderer, view, backend }`.
-  - `window.cityStats()` — `{ cull, backend, trees?, render: { calls, drawCalls, triangles }, view?: { queries, count, groups, objects, ms, fallbacks }, mirror?: { ... } }`.
-- **Metropolis** (`dist/web-graphics/metropolis/index-test.html`, opened with `?paused=1&renderer=...&cull=0|1`):
+  - `window.cityStats()` — `{ cull, lod?, backend, trees?, render: { calls, drawCalls, triangles }, view?: { queries, count, groups, objects, ms, fallbacks }, mirror?: { ... } }`.
+- **Metropolis** (`dist/web-graphics/metropolis/index-test.html`, opened with `?paused=1&renderer=...&cull=0|1|gpu`):
   - `window.metro` — `{ host, timings, measure, reset, cull, cullStats }`.
-  - `window.metro.cullStats()` — `{ enabled, buildMs?, fallbacks?, main: { instances, visible, submitted, draws, baselineDraws, triangles, baselineTriangles, groups, objects, queryMs } | null, reflection: { ... } | null }`.
+  - `window.metro.cullStats()` — `{ enabled, mode?, buildMs?, fallbacks?, main: { instances, visible, submitted, dispatches?, draws, baselineDraws, triangles, baselineTriangles, groups, objects, queryMs } | null, reflection: { ... } | null }`.
 
 ## Caveats
 
 - `frameCpuMs` (`shootMs` on Des Moines, `cpu + submit` on Metropolis) measures
   CPU step/apply/submission work only, including `std/cull` traversal.
+- Three.js r188 omits both `drawCalls` and `triangles` for GPU indirect draws in
+  `renderer.info.render`. For `--compare gpu` (`mode === 'gpu'`), the harness
+  marks both unavailable (`null` / `n/a (indirect)`), omits paired ratios for
+  them, and reports compute `dispatches` from `metro.cullStats()` without
+  calling `cullRead` during timed runs.
 - `totalMs` under `--sync=gpu` includes waiting for the GPU to finish the frame
   and is not floored to display VSync; however, per-frame GPU draining prevents
   CPU/GPU overlap across consecutive frames and reflects serialized frame cost.
