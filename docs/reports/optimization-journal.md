@@ -5647,3 +5647,34 @@ and checked reverse destructor order and exactly-once cleanup. The
 small-string allocation fixture needed test hooks, which release rejects,
 so ran that one in debug and interpreter only. Go seed check and
 bootstrap hash passed. No M1 Pro rerun.
+
+## 2027-01-01 · Reuse buffered kawk records
+
+With a single-byte separator, even one buffered byte guarantees another
+record. Clear and reuse $0 there, discarding capacity larger than the
+input buffer. Keep the general reader at file boundaries, for paragraph
+and regex separators, and for getline. This is an application speedup.
+Both versions used the same self-hosted compiler from f1783824.
+
+Median wall ms over 16 interleaved pairs after two warmups. Linux x86-64
+runs pinned to CPU 2. Every output matched system awk. Columns are the
+sum of field 2, count matching /timeout/, and sum of field 3 lengths.
+
+| Host and input | Sum | Count | Length |
+|---|---:|---:|---:|
+| Linux log | 26.68 → 19.94 | 16.80 → 10.13 | 31.64 → 23.39 |
+| M4 Pro log | 38.39 → 28.69 | 24.69 → 14.66 | 40.88 → 31.43 |
+| Linux short | 18.34 → 17.13 | 8.43 → 6.93 | 21.80 → 19.91 |
+| M4 Pro short | 22.96 → 21.42 | 11.11 → 9.99 | 25.53 → 23.85 |
+| Linux mixed | 19.98 → 18.28 | 8.31 → 6.65 | 21.40 → 19.39 |
+| M4 Pro mixed | 25.95 → 23.15 | 12.89 → 10.45 | 26.41 → 23.82 |
+
+Log and inline short inputs had 500k rows. Mixed alternated empty and
+300-byte suffixes over 200k rows. Release build medians over eight pairs
+were 298.40 → 301.34 ms Linux and 240.99 → 227.36 M4. Linux remains over
+the 250 ms goal. No M1 Pro rerun.
+
+Self-hosted debug and release agreed with 562 recorded cases on Mac
+and 535 on Linux (27 Mac-only skips). Go seed corpus passed too, including
+I/O errors, closed pipes and a new regression spanning multiple fills,
+an empty record, field mutation and END after an unterminated final line.

@@ -498,8 +498,7 @@ impl Interp {
             got := self.main.record(self.rs_mode, self.rs_ch, self.rs_re, self.scratch, rec)
             if self.main.stdin_failed() { self.stdin_failed = true }
             if got {
-                self.nr = self.nr + 1.0
-                self.fnr = self.fnr + 1.0
+                self.count_record()
                 return true
             }
             self.main.shut()
@@ -508,8 +507,29 @@ impl Interp {
         return false
     }
 
+    func count_record(edit self) {
+        self.nr = self.nr + 1.0
+        self.fnr = self.fnr + 1.0
+    }
+
     // next_record reads the next record of the main input into $0.
     func next_record(edit self, p: view[Prog]) -> bool {
+        // With a byte separator even a buffered separator alone guarantees
+        // a record. Reuse $0 only then. At EOF, END needs the old $0, and
+        // crossing files can run assignments before we know we have a record.
+        if self.main_open && self.rs_mode == 0u8 && self.main.pos < self.main.end {
+            // Don't retain an outlier larger than the input buffer.
+            if self.rec.capacity() > self.main.buf.len() {
+                self.rec = str.String.new()
+            } else {
+                self.rec.clear()
+            }
+            status := self.main.read_to(self.rs_ch, self.rec)
+            if self.main.stdin_failed() { self.stdin_failed = true }
+            self.count_record()
+            self.split_done = false
+            return true
+        }
         rec := str.String.new()
         self.reading = true
         got := self.main_record(p, rec)

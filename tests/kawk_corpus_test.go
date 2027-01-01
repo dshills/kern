@@ -250,9 +250,26 @@ func TestKawkCorpus(t *testing.T) {
 	}
 
 	runKawkCorpus(t, corpus, kawk, cases)
+	runKawkBufferedRecords(t, kawk)
 	runKawkReadErrors(t, kawk)
 	runKawkWriteErrors(t, kawk)
 	runKawkClosedPipe(t, kawk)
+}
+
+// Exercise a record spanning input fills, an empty record, and a final
+// unterminated record. END must still see the last record after EOF.
+func runKawkBufferedRecords(t *testing.T, kawk string) {
+	t.Run("buffered_records", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), kawkCaseLimit)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, kawk, `{ print NR, FNR, NF, length($0), $1; $1 = "changed" }
+END { print NR, NF, $0 }`)
+		cmd.Stdin = strings.NewReader("first\nx " + strings.Repeat("a", 131072) + "\n\nlast line")
+		want := "1 1 1 5 first\n2 2 2 131074 x\n3 3 0 0 \n4 4 2 9 last\n4 2 changed line\n"
+		if got, err := cmd.CombinedOutput(); err != nil || string(got) != want {
+			t.Fatalf("buffered records: got %q (%v), want %q", got, err, want)
+		}
+	})
 }
 
 // runKawkReadErrors runs kawk where reading fails: on a directory, opened
