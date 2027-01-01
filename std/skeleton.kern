@@ -1,0 +1,154 @@
+// std/skeleton: a tree of rigid joints and where each one is in model space.
+// Imported with `import "std/skeleton"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates, recurses, traps or needs a host. Work is linear in the joints.
+//
+//     var globals: [2]geometry.Transform = zero()
+//     skeleton.globals_into(joints, locals, globals)?
+//     hand := globals[1usize].point(offset)
+//
+// Joints come in an order where every parent is before its children. Joint 0
+// is the root and alone has parent -1. A local transform rotates, then
+// translates, and so takes points from the joint's space to its parent's:
+//
+//     global[0] = local[0]
+//     global[j] = global[parent] * local[j]
+//
+// Conventions are those of std/geometry and std/linalg: column vectors,
+// right-handed axes and active rotations. Rotations need not be unit
+// quaternions. They are normalized where they are used.
+//
+// Every function checks all its input before it writes anything, and the
+// checks leave nothing that can fail afterwards. On an error the destination
+// is as it was. Storage past the last joint is never written.
+//
+// docs/skeleton.md describes the module and its numerical limits.
+module skeleton
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+
+// Local is a joint relative to its parent. There is no scale.
+struct Local { translation: geometry.Vec3; rotation: linalg.Quat }
+
+// Joint is one joint of a rig. bind is its local transform in the pose that
+// the mesh was made in.
+struct Joint { parent: i32; bind: Local }
+
+// max_joints is the largest skeleton of the portable profile.
+const max_joints: usize = 256usize
+
+// max_translation is the largest magnitude of a translation component, wider
+// than the observable universe in metres. With max_joints it bounds every
+// global transform, so that checked input cannot overflow halfway.
+const max_translation: f64 = 1000000000000000000000000000000.0f64
+
+// Error says what is wrong, with the number of the first joint at fault.
+// Counts are checked before joints, and bind transforms before others.
+union Error {
+    Empty  // there are no joints
+    TooMany  // there are more than max_joints
+    Length  // the pose does not have one local for each joint
+    Capacity  // the destination has fewer elements than there are joints
+    Parent(usize)  // not -1 for joint 0, or not an earlier joint for another
+    Translation(usize)  // NaN, or a component beyond max_translation
+    Rotation(usize)  // zero, infinite or NaN
+}
+
+func check_count(n: usize) -> Result[(), Error] {
+    if n == 0usize { return Err(Error.Empty) }
+    if n > max_joints { return Err(Error.TooMany) }
+    return Ok(())
+}
+
+// in_range is false for NaN, which fails every comparison.
+func in_range(x: f64) -> bool { return math.abs(x) <= max_translation }
+
+// check_local checks the transform of joint j.
+func check_local(l: Local, j: usize) -> Result[(), Error] {
+    t := l.translation
+    if !in_range(t.x) || !in_range(t.y) || !in_range(t.z) { return Err(Error.Translation(j)) }
+    if !l.rotation.is_finite() || l.rotation.largest() == 0.0f64 { return Err(Error.Rotation(j)) }
+    return Ok(())
+}
+
+// validate_locals checks the numbers of a pose. It cannot tell which
+// skeleton the pose is for.
+func validate_locals(locals: view[]Local) -> Result[(), Error] {
+    check_count(len(locals))?
+    for j in 0usize..len(locals) { check_local(locals[j], j)? }
+    return Ok(())
+}
+
+// validate checks the tree and the bind transforms. A parent before its
+// child rules out cycles and second roots.
+func validate(joints: view[]Joint) -> Result[(), Error] {
+    check_count(len(joints))?
+    for j in 0usize..len(joints) {
+        parent := joints[j].parent
+        if j == 0usize {
+            if parent != -1i32 { return Err(Error.Parent(j)) }
+        } else if parent < 0i32 || usize(parent) >= j {
+            return Err(Error.Parent(j))
+        }
+        check_local(joints[j].bind, j)?
+    }
+    return Ok(())
+}
+
+// place writes the global transform of joint j. It requires a checked tree
+// and local, and the globals of earlier joints in dst.
+func place(joints: view[]Joint, j: usize, local: Local, dst: edit[]geometry.Transform) -> Result[(), Error] {
+    match linalg.transform_from_quat(local.rotation, local.translation) {
+        Ok(t) => {
+            if j == 0usize { dst[j] = t } else { dst[j] = dst[usize(joints[j].parent)].compose(t) }
+            return Ok(())
+        }
+        // check_local leaves no way to get here
+        Err(e) => return Err(Error.Rotation(j))
+    }
+}
+
+// globals_into writes the model-space transform of every joint of a pose.
+// dst needs room for len(joints) transforms.
+func globals_into(joints: view[]Joint, locals: view[]Local, dst: edit[]geometry.Transform) -> Result[(), Error] {
+    check_count(len(joints))?
+    if len(locals) != len(joints) { return Err(Error.Length) }
+    if len(dst) < len(joints) { return Err(Error.Capacity) }
+    validate(joints)?
+    validate_locals(locals)?
+    for j in 0usize..len(joints) { place(joints, j, locals[j], dst)? }
+    return Ok(())
+}
+
+// rigid_inverse undoes a rotation followed by a translation. The axes of t
+// must be orthonormal, so that the transpose is the inverse.
+func rigid_inverse(t: geometry.Transform) -> geometry.Transform {
+    x := t.x_axis
+    y := t.y_axis
+    z := t.z_axis
+    return geometry.Transform {
+        x_axis: geometry.vec3(x.x, y.x, z.x),
+        y_axis: geometry.vec3(x.y, y.y, z.y),
+        z_axis: geometry.vec3(x.z, y.z, z.z),
+        origin: geometry.vec3(-x.dot(t.origin), -y.dot(t.origin), -z.dot(t.origin)),
+    }
+}
+
+// bind_inverse_into writes the inverse of every joint's global bind
+// transform, which takes model space to the space of the joint. Compute it
+// once for a rig. globals[j].compose(inverse[j]) then moves points from the
+// bind pose to the current one, and is the identity at rest. dst needs room
+// for len(joints) transforms.
+func bind_inverse_into(joints: view[]Joint, dst: edit[]geometry.Transform) -> Result[(), Error] {
+    check_count(len(joints))?
+    if len(dst) < len(joints) { return Err(Error.Capacity) }
+    validate(joints)?
+    // A child needs the global of its parent, so invert only when all are done.
+    for j in 0usize..len(joints) { place(joints, j, joints[j].bind, dst)? }
+    for j in 0usize..len(joints) { dst[j] = rigid_inverse(dst[j]) }
+    return Ok(())
+}

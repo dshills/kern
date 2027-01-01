@@ -20,3 +20,17 @@ This checks math conventions before the new libraries are linked.
 
 Fixture SHA-256 for [fixtures.json](../../tests/skeletal-animation/reference/fixtures.json)
 is `0da29f9256fc27ee47695ad00969e0a6ac341129a7b253799a1633512e5c966e`.
+
+## P1 · Hierarchies and poses
+
+The hierarchy suite passed 23 tests per driver on macOS with the Go
+seed and installed self-hosted compiler. Both exercised native and
+wasm32 debug and release. The release wasm32 rest palette differed
+from identity by at most 3.50e-14 in the Go seed run. Memory stayed
+fixed over 10,000 steps. The portable implementation rejects local
+translation components above 1e30 metres to bound intermediate values.
+
+```sh
+node --test tests/skeletal-animation/hierarchy/hierarchy.test.mjs
+KERN="$(command -v kern)" node --test tests/skeletal-animation/hierarchy/hierarchy.test.mjs
+```

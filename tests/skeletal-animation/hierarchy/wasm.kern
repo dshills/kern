@@ -1,0 +1,6 @@
+// The wasm32 side of hierarchy.test.mjs. The host owns the memory.
+module hierarchy
+
+extern "C" func request_numbers() -> u32 { return u32(REQUEST) }
+extern "C" func reply_numbers() -> u32 { return u32(REPLY) }
+extern "C" func run(request: RawPtr[f64], reply: RawPtr[f64]) { run_raw(request, reply) }

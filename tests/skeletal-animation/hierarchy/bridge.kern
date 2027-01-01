@@ -1,0 +1,180 @@
+// Runs one operation of std/skeleton or std/pose on plain f64 numbers, so
+// that hierarchy.test.mjs can send the same bytes to a native program and to
+// a wasm32 library.
+//
+// A request is the header
+//
+//     operation, joints, from locals, to locals, mask weights, room, factor
+//
+// and then the joints (parent, translation, rotation), both poses
+// (translation, rotation) and the mask. A reply is a status, the joint at
+// fault or -1, and all STORAGE elements of the destination. The operation
+// gets the first `room` of them. The rest show a write past the end.
+module hierarchy
+
+import "std/geometry"
+import "std/linalg"
+import "std/pose"
+import "std/skeleton"
+
+// Array lengths must be literals, so 260 appears again below.
+const HEADER: usize = 7usize
+const STORAGE: usize = 260usize
+const SENTINEL: f64 = -12345.5f64
+
+// 7 + 260 * (8 + 7 + 7 + 1) and 2 + 260 * 12
+const REQUEST: usize = 5987usize
+const REPLY: usize = 3122usize
+
+func vector(n: view[]f64, at: usize) -> geometry.Vec3 { return geometry.vec3(n[at], n[at + 1usize], n[at + 2usize]) }
+
+func local(n: view[]f64, at: usize) -> skeleton.Local {
+    return skeleton.Local {
+        translation: vector(n, at),
+        rotation: linalg.quat(n[at + 3usize], n[at + 4usize], n[at + 5usize], n[at + 6usize]),
+    }
+}
+
+func put(reply: edit[]f64, at: usize, v: geometry.Vec3) {
+    reply[at] = v.x
+    reply[at + 1usize] = v.y
+    reply[at + 2usize] = v.z
+}
+
+// Status is a result as two numbers. joint is -1 if none is at fault.
+struct Status { code: f64; joint: f64 }
+
+func skeleton_code(e: skeleton.Error) -> Status {
+    match e {
+        Empty => return Status { code: 1.0f64, joint: -1.0f64 }
+        TooMany => return Status { code: 2.0f64, joint: -1.0f64 }
+        Length => return Status { code: 3.0f64, joint: -1.0f64 }
+        Capacity => return Status { code: 4.0f64, joint: -1.0f64 }
+        Parent(j) => return Status { code: 5.0f64, joint: f64(j) }
+        Translation(j) => return Status { code: 6.0f64, joint: f64(j) }
+        Rotation(j) => return Status { code: 7.0f64, joint: f64(j) }
+    }
+}
+
+func pose_code(e: pose.Error) -> Status {
+    match e {
+        Length => return Status { code: 13.0f64, joint: -1.0f64 }
+        Capacity => return Status { code: 14.0f64, joint: -1.0f64 }
+        Factor => return Status { code: 15.0f64, joint: -1.0f64 }
+        Mask(j) => return Status { code: 16.0f64, joint: f64(j) }
+        Bind(why) => {
+            inner := skeleton_code(why)
+            return Status { code: 100.0f64 + inner.code, joint: inner.joint }
+        }
+        From(why) => {
+            inner := skeleton_code(why)
+            return Status { code: 200.0f64 + inner.code, joint: inner.joint }
+        }
+        To(why) => {
+            inner := skeleton_code(why)
+            return Status { code: 300.0f64 + inner.code, joint: inner.joint }
+        }
+    }
+}
+
+func transforms(n: view[]f64, joints: view[]skeleton.Joint, pose_locals: view[]skeleton.Local, room: usize, reply: edit[]f64) {
+    blank := geometry.vec3(SENTINEL, SENTINEL, SENTINEL)
+    var dst: [260]geometry.Transform = zero()
+    for j in 0usize..STORAGE { dst[j] = geometry.Transform { x_axis: blank, y_axis: blank, z_axis: blank, origin: blank } }
+    status := Status { code: 0.0f64, joint: -1.0f64 }
+    if n[0usize] == 0.0f64 {
+        match skeleton.globals_into(joints, pose_locals, dst[0usize:room]) {
+            Ok(done) => { }
+            Err(e) => { status = skeleton_code(e) }
+        }
+    } else {
+        match skeleton.bind_inverse_into(joints, dst[0usize:room]) {
+            Ok(done) => { }
+            Err(e) => { status = skeleton_code(e) }
+        }
+    }
+    reply[0usize] = status.code
+    reply[1usize] = status.joint
+    for j in 0usize..STORAGE {
+        put(reply, 2usize + 12usize * j, dst[j].x_axis)
+        put(reply, 5usize + 12usize * j, dst[j].y_axis)
+        put(reply, 8usize + 12usize * j, dst[j].z_axis)
+        put(reply, 11usize + 12usize * j, dst[j].origin)
+    }
+}
+
+func locals(n: view[]f64, joints: view[]skeleton.Joint, from: view[]skeleton.Local, to: view[]skeleton.Local, mask: view[]f64, room: usize, reply: edit[]f64) {
+    blank := skeleton.Local {
+        translation: geometry.vec3(SENTINEL, SENTINEL, SENTINEL),
+        rotation: linalg.quat(SENTINEL, SENTINEL, SENTINEL, SENTINEL),
+    }
+    var dst: [260]skeleton.Local = zero()
+    for j in 0usize..STORAGE { dst[j] = blank }
+    factor := n[6usize]
+    status := Status { code: 0.0f64, joint: -1.0f64 }
+    if n[0usize] == 2.0f64 {
+        match pose.rest_into(joints, dst[0usize:room]) {
+            Ok(done) => { }
+            Err(e) => { status = pose_code(e) }
+        }
+    } else if n[0usize] == 3.0f64 {
+        match pose.blend_into(from, to, factor, dst[0usize:room]) {
+            Ok(done) => { }
+            Err(e) => { status = pose_code(e) }
+        }
+    } else {
+        match pose.blend_masked_into(from, to, factor, mask, dst[0usize:room]) {
+            Ok(done) => { }
+            Err(e) => { status = pose_code(e) }
+        }
+    }
+    reply[0usize] = status.code
+    reply[1usize] = status.joint
+    for j in 0usize..STORAGE {
+        at := 2usize + 7usize * j
+        put(reply, at, dst[j].translation)
+        reply[at + 3usize] = dst[j].rotation.x
+        reply[at + 4usize] = dst[j].rotation.y
+        reply[at + 5usize] = dst[j].rotation.z
+        reply[at + 6usize] = dst[j].rotation.w
+    }
+}
+
+func evaluate(n: view[]f64, reply: edit[]f64) {
+    for i in 0usize..REPLY { reply[i] = SENTINEL }
+    joint_count := usize(n[1usize])
+    from_count := usize(n[2usize])
+    to_count := usize(n[3usize])
+    mask_count := usize(n[4usize])
+    room := usize(n[5usize])
+    var joints: [260]skeleton.Joint = zero()
+    var from: [260]skeleton.Local = zero()
+    var to: [260]skeleton.Local = zero()
+    at := HEADER
+    for j in 0usize..joint_count {
+        joints[j] = skeleton.Joint { parent: i32(n[at]), bind: local(n, at + 1usize) }
+        at = at + 8usize
+    }
+    for j in 0usize..from_count {
+        from[j] = local(n, at)
+        at = at + 7usize
+    }
+    for j in 0usize..to_count {
+        to[j] = local(n, at)
+        at = at + 7usize
+    }
+    if n[0usize] < 2.0f64 {
+        transforms(n, joints[0usize:joint_count], from[0usize:from_count], room, reply)
+    } else {
+        locals(n, joints[0usize:joint_count], from[0usize:from_count], to[0usize:to_count], n[at:at + mask_count], room, reply)
+    }
+}
+
+contract { requires "request and reply address REQUEST and REPLY aligned f64s that do not overlap, and nothing else uses them during the call" }
+func run_raw(request: RawPtr[f64], reply: RawPtr[f64]) {
+    unsafe {
+        with n := ptr_view_seq(request, REQUEST) {
+            with answer := ptr_edit_seq(reply, REPLY) { evaluate(n, answer) }
+        }
+    }
+}

@@ -789,6 +789,8 @@ write into a caller-owned buffer instead.
 | `std/ratelimit` | Hosted & freestanding | Token bucket with exact fractional credit and caller-supplied timestamps. |
 | `std/ring` | Hosted & freestanding | Fixed-capacity byte queue in caller-owned storage. Reads and writes can be partial. A full queue never overwrites unread bytes. |
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
+| `std/skeleton` | Hosted & freestanding | [Joint hierarchies](skeleton.md), bind inverses and model-space transforms. |
+| `std/pose` | Hosted & freestanding | [Rest poses and masked blending](skeleton.md) in local joint space. |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |
 | `std/spline` | Hosted & freestanding | [3D camera paths](spline.md) with cubic Bézier and centripetal Catmull–Rom curves, distance sampling and parallel transport. |
 | `std/refine` | Hosted & freestanding | [Subdivide triangle meshes](refine.md) with shared edge midpoints while preserving winding and UV seams. |

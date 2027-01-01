@@ -1,0 +1,107 @@
+// std/pose: poses of a skeleton, as one local transform for each joint, and
+// mixtures of two. Imported with `import "std/pose"`; every declaration is
+// exported (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates, recurses, traps or needs a host. Work is linear in the joints.
+//
+//     pose.rest_into(joints, rest)?
+//     pose.blend_into(walk, idle, fade, body)?
+//     pose.blend_masked_into(body, look, 1.0f64, head_only, mixed)?
+//
+// Poses are mixed joint by joint in the space of each parent. Translations
+// follow a straight line and rotations the shorter arc, at constant speed.
+// Mix before skeleton.globals_into: the same mixture of model-space
+// transforms would shorten limbs.
+//
+// Every function checks all its input before it writes anything. On an error
+// the destination is as it was. Storage past the last joint is never written.
+//
+// docs/skeleton.md describes the module together with std/skeleton.
+module pose
+
+import "std/linalg"
+import "std/skeleton"
+
+// Error says what is wrong. Lengths and the factor are checked first.
+union Error {
+    Length  // the poses, or the mask, differ in length
+    Capacity  // the destination has fewer elements than there are joints
+    Factor  // the factor is NaN or outside 0 to 1
+    Mask(usize)  // the weight of this joint is NaN or outside 0 to 1
+    Bind(skeleton.Error)  // the joints are not a skeleton
+    From(skeleton.Error)  // the pose at factor 0 is empty, too long or has a bad joint
+    To(skeleton.Error)  // the same for the pose at factor 1
+}
+
+// unit is false for NaN, which fails every comparison.
+func unit(x: f64) -> bool { return x >= 0.0f64 && x <= 1.0f64 }
+
+// rest_into copies the bind transform of every joint. dst needs room for
+// len(joints) locals.
+func rest_into(joints: view[]skeleton.Joint, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    if len(dst) < len(joints) { return Err(Error.Capacity) }
+    match skeleton.validate(joints) {
+        Ok(done) => { }
+        Err(e) => return Err(Error.Bind(e))
+    }
+    for j in 0usize..len(joints) { dst[j] = joints[j].bind }
+    return Ok(())
+}
+
+// mix is one joint between a and b. The ends are exact copies. Between them
+// the rotation is a unit quaternion. It requires checked locals and t from
+// 0 to 1, for which slerp cannot fail.
+func mix(a: skeleton.Local, b: skeleton.Local, t: f64) -> Result[skeleton.Local, linalg.Error] {
+    if t == 0.0f64 { return Ok(a) }
+    if t == 1.0f64 { return Ok(b) }
+    rotation := a.rotation.slerp(b.rotation, t)?
+    return Ok(skeleton.Local { translation: linalg.vec3_lerp(a.translation, b.translation, t), rotation: rotation })
+}
+
+func check(from: view[]skeleton.Local, to: view[]skeleton.Local, factor: f64, room: usize) -> Result[(), Error] {
+    if len(from) != len(to) { return Err(Error.Length) }
+    if room < len(from) { return Err(Error.Capacity) }
+    if !unit(factor) { return Err(Error.Factor) }
+    match skeleton.validate_locals(from) {
+        Ok(done) => { }
+        Err(e) => return Err(Error.From(e))
+    }
+    match skeleton.validate_locals(to) {
+        Ok(done) => { }
+        Err(e) => return Err(Error.To(e))
+    }
+    return Ok(())
+}
+
+// write puts joint j, mixed by t, in dst.
+func write(from: view[]skeleton.Local, to: view[]skeleton.Local, j: usize, t: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    match mix(from[j], to[j], t) {
+        Ok(l) => {
+            dst[j] = l
+            return Ok(())
+        }
+        // check leaves no way to get here
+        Err(e) => return Err(Error.To(skeleton.Error.Rotation(j)))
+    }
+}
+
+// blend_into mixes two poses of the same skeleton: from at factor 0, to at
+// factor 1. Equal lengths do not show that the skeletons are the same. That
+// is the caller's to know.
+func blend_into(from: view[]skeleton.Local, to: view[]skeleton.Local, factor: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    check(from, to, factor, len(dst))?
+    for j in 0usize..len(from) { write(from, to, j, factor, dst)? }
+    return Ok(())
+}
+
+// blend_masked_into is blend_into with the factor of joint j multiplied by
+// mask[j], from 0 to 1. A joint with mask 0 keeps its transform in from
+// relative to its parent, and still moves along with the parent.
+func blend_masked_into(from: view[]skeleton.Local, to: view[]skeleton.Local, factor: f64, mask: view[]f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    if len(mask) != len(from) { return Err(Error.Length) }
+    check(from, to, factor, len(dst))?
+    for j in 0usize..len(mask) { if !unit(mask[j]) { return Err(Error.Mask(j)) } }
+    for j in 0usize..len(from) { write(from, to, j, factor * mask[j], dst)? }
+    return Ok(())
+}
