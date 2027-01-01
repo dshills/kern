@@ -634,3 +634,17 @@ func test_debug_library_partition() {
     heavy := NewNumbering()
     expect(!p.separate_libraries(heavy))
 }
+
+func test_debug_object_count() {
+    for jobs in [0usize, 1usize, 8usize] {
+        expect(DebugObjectCount(31usize, jobs) == 1usize)
+    }
+    expect(DebugObjectCount(32usize, 0usize) == 2usize)
+    expect(DebugObjectCount(128usize, 0usize) == 4usize)
+    expect(DebugObjectCount(192usize, 0usize) == 8usize)
+    expect(DebugObjectCount(32usize, 1usize) == 16usize)
+    expect(DebugObjectCount(127usize, 8usize) == 16usize)
+    expect(DebugObjectCount(128usize, 8usize) == 16usize)
+    expect(DebugObjectCount(191usize, 8usize) == 16usize)
+    expect(DebugObjectCount(192usize, 8usize) == 32usize)
+}

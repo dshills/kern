@@ -4979,3 +4979,41 @@ checks. M4 also exercised JIT. Debug allocation reports showed zero live
 allocations. Baseline and candidate krg binaries produced matching
 fixture digests before, during and after the live field change on both
 hosts. The bootstrap input hash matched.
+
+## 2027-01-01 · Medium debug programs with persistent LLVM workers
+
+Against `0473a501`, use 16 objects for 32–191 functions with a worker.
+Keep the existing concurrency cap and the original partition sizes for
+fresh Clang processes. A four-way trial using warm single-test edits in
+stream-log took 35.92, 18.24, 13.04 and 14.22 ms on Linux with 2, 8,
+16 and 32 objects. M4 took 22.07, 13.66, 10.92 and 11.47 ms. The 16
+object variant also aligned function numbering to the partition stride.
+Doubling to 32 had no benefit on either example.
+
+Median wall ms from eight alternating pairs after warmup with
+`bench/dev/structural_edits.py --clean --edits stream-limit kload-add`.
+Linux 9800X3D used the LLVM and LLD workers. M4 Pro used the LLVM
+worker and prewarmed JIT. The edits add a line length check and a
+small-addend fast path. All six stream-log and seven kload tests ran.
+Each edit reused 14/16 objects, up from 0/2 and 1/2 respectively.
+
+| Request | Linux | M4 Pro |
+| --- | ---: | ---: |
+| stream-log apply | 37.10 → 12.34 | 23.39 → 11.27 |
+| stream-log revert | 37.09 → 12.36 | 23.61 → 11.34 |
+| kload apply | 34.70 → 16.46 | 22.57 → 13.88 |
+| kload revert | 34.42 → 16.36 | 22.53 → 13.78 |
+
+All eight pairs improved for each row and host. A six-pair repeat
+also improved every time. The 10 ms target remains open. Eight separate
+fresh-session pairs showed the cost on the first test request. Linux
+stream-log rose from 279.54 to 284.73 ms and kload from 85.20 to 99.75.
+M4 stream-log took 1208.17 → 1208.27 and kload 98.60 → 100.14.
+The end of the M4 first-request run overlapped compiler checks, so
+treat those small differences as inconclusive. These are dev session
+requests, not clean build measurements.
+
+Both hosts reproduced the compiler byte for byte and passed 215 tests
+per mode with zero live debug allocations. Focused object, worker,
+source location, diagnostic and callback checks passed, including JIT
+on M4. The bootstrap hash matched and 17 Python harness tests passed.

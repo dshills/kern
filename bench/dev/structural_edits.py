@@ -56,6 +56,14 @@ def live_field(text, n):
 
 # Name, project, file and edit. The number makes each round's text unique.
 EDITS = {
+    "stream-limit": ("stream-log", "main.kern", lambda t, n: swap(t, (
+        "if line.too_long() { return None }",
+        f"if line.too_long() || len(line.text()) > {n}usize {{ return None }}"))),
+    "kload-add": ("kload", "kload.kern", lambda t, n: swap(t, (
+        "    lo := wrapping_add(a.lo, b.lo)",
+        f"    if b.hi == 0u64 && b.lo <= {n}u64 && a.lo <= 18446744073709551615u64 - {n}u64 {{\n"
+        "        return U128 { hi: a.hi, lo: a.lo + b.lo }\n"
+        "    }\n    lo := wrapping_add(a.lo, b.lo)"))),
     "live-field": ("krg", "pattern.kern", live_field),
     "body": ("krg", "literal.kern", lambda t, n: swap(t, (KRG_ANCHOR, f"    if u64(b) == {n}u64 {{ return 0u8 }}\n" + KRG_ANCHOR))),
     "body-2": ("krg", "literal.kern", lambda t, n: swap(t, (MASK, f"    if head == {n}00000000000007u64 {{ return 0u64 }}\n{MASK}"))),
@@ -75,7 +83,8 @@ EDITS = {
     "self-generic": ("selfhost", "resolve/suggest.kern", lambda t, n: t + f"\nstruct Spare {{ a: Vec[[3]u16]; n: u64 }}\nfunc spare() -> Spare {{ return Spare {{ a: Vec[[3]u16].new(), n: {n}u64 }} }}\n"),
 }
 BROKEN = {"fail", "invalid"}
-PROJECTS = {"krg": ROOT / "tools/krg", "forge": ROOT / "tools/forge", "selfhost": ROOT / "selfhost"}
+PROJECTS = {"krg": ROOT / "tools/krg", "forge": ROOT / "tools/forge", "selfhost": ROOT / "selfhost",
+            "stream-log": ROOT / "examples/stream-log", "kload": ROOT / "examples/kload"}
 # A single test keeps the compiler's own suite from hiding the build.
 FILTERS = {"selfhost": ["--run=^front.test_bad_lexeme$"]}
 
@@ -171,7 +180,7 @@ def run(args, project, names):
                                 or tests["mismatch"] or tests["skipped"]
                                 or bool(tests["fail"]) != (phase == "apply" and name == "fail")):
                             raise RuntimeError(f"{name} {phase}: unexpected test counts {result}")
-                    totals[phase] = ran, result.get("objects", {}).get("units", 0)
+                    totals[phase] = ran, [r["result"].get("objects", {}).get("units", 0) for r in replies]
                     if args.clean and i == 1:
                         fresh = Session(args, args.compiler, root)
                         cold = fresh.test()[1]
@@ -184,7 +193,7 @@ def run(args, project, names):
                 wins = sum(y < x for x, y in zip(a, b))
                 x, y = (statistics.median(h) for h in hits[phase])
                 print(f"{name:13} {phase:7} {statistics.median(a):8.2f} {statistics.median(b):8.2f} ms  faster {wins:2}/{len(a)}"
-                      f"  hits {x:g} -> {y:g} of {units}  tests {ran}", flush=True)
+                      f"  hits {x:g}/{units[0]} -> {y:g}/{units[1]}  tests {ran}", flush=True)
         for s in sessions:
             s.close()
 

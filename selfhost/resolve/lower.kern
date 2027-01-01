@@ -358,7 +358,10 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         // Nothing below uses an index from lowering. The stride only says
         // which functions are likely to share the first object.
         stride := 8usize
-        if jobs != 0usize { stride = 32usize }
+        if jobs != 0usize {
+            stride = ir.DebugObjectCount(program.Funcs.len(), jobs)
+            if stride == 1usize { stride = 32usize }
+        }
         separate := false
         with numbering := g.numbering.lock() {
             if jobs != 0usize && !g.debugger && !g.profile && !g.guided {

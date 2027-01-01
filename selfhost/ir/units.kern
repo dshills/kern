@@ -7,6 +7,19 @@ import "std/str"
 const UserObjects: usize = 24usize
 const SupportObjects: usize = 7usize
 
+// Persistent workers amortize startup across edits. Keep the number
+// of Clang launches low when compiling each object in a fresh process.
+func DebugObjectCount(functions: usize, worker_jobs: usize) -> usize {
+    if functions < 32usize { return 1usize }
+    if worker_jobs != 0usize {
+        if functions < 192usize { return 16usize }
+        return 32usize
+    }
+    if functions < 128usize { return 2usize }
+    if functions < 192usize { return 4usize }
+    return 8usize
+}
+
 struct UnitPlan { Count: usize; Small: bool }
 
 struct UnitHelpers nocopy { reductions: str.String; bodies: str.String }
@@ -260,17 +273,7 @@ impl Program {
 
     func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize, separate: bool) {
         self.trim_object_sources()
-        // A separate object has a fixed clang startup cost. Bound both
-        // the number of processes and duplicated declarations and glue.
-        count := 1usize
-        if self.Funcs.len() >= 32usize { count = 2usize }
-        if self.Funcs.len() >= 128usize { count = 4usize }
-        if self.Funcs.len() >= 192usize {
-            count = 8usize
-            // Persistent workers pay startup once. Use smaller cache entries
-            // for large programs, keeping the same cap on concurrent jobs.
-            if worker_jobs != 0usize { count = 32usize }
-        }
+        count := DebugObjectCount(self.Funcs.len(), worker_jobs)
         part := partition(count)
         if count == 1usize + UserObjects + SupportObjects && separate {
             // Unit zero holds dispatch and source tables. Give frequently

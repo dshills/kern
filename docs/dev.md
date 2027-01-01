@@ -221,11 +221,12 @@ Send `test` on its own line, edit a file and send `test` again. The
 the worker pool is active. Set `LLVM_CONFIG` when building the helper
 if your `llvm-config` is outside the search path.
 
-For programs with at least 192 functions, enabling the worker divides
-debug code into 32 cache entries instead of eight. The initial build can
-take longer, but an edit generally recompiles smaller objects. See the
-[measured tradeoff](reports/optimization-journal.md#smaller-debug-objects).
-Kern can reserve seven of those entries for functions without an
+Enabling the worker divides debug code into 16 cache entries for
+32–191 functions and 32 entries for larger programs. Smaller programs
+keep one entry. The initial build can take longer, but an edit generally
+recompiles smaller objects. See the [measured tradeoffs](reports/optimization-journal.md).
+
+In the 32-entry layout Kern can reserve seven entries for functions without an
 application source location, such as library and generated helpers.
 It does so when at least 32 such bodies outnumber the remaining bodies
 and together contain at most 14,000 IR instructions. This reduces
