@@ -1,0 +1,140 @@
+// std/icosphere: geodesic spheres, made by dividing an icosahedron. Imported
+// with `import "std/icosphere"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes, and std/refine does the dividing.
+//
+//     size := icosphere.measure(level)?
+//     icosphere.build(level, radius, vertices, indices, coarse, coarse_indices, work)?
+//     w.indexed(shape, vertices[0usize:size.vertices], indices[0usize:size.indices])?
+//
+//   - Level 0 is the icosahedron: 12 vertices and 20 triangles. Each level
+//     divides every triangle into four and moves the midpoints out to the
+//     sphere. There are no poles: the largest triangle has at most about
+//     1.3 times the area of the smallest.
+//   - Triangles are counter-clockwise seen from outside.
+//   - The mesh is closed, and no two vertices are at the same position.
+//     Each has one normal, pointing straight out from the center, which is
+//     the origin. There is no seam, so there are no texture coordinates.
+//   - The same level and radius always give the same mesh. A level starts
+//     with the vertices of the level before it, in the same places.
+//   - All inputs are checked before anything is written. After an Err, every
+//     slice is as it was.
+//
+// The time is O(n log n) in the number of indices. docs/icosphere.md
+// describes the module.
+module icosphere
+
+import "std/refine"
+import "std/scene"
+
+// Error is why no sphere was made.
+union Error {
+    Level  // the level is above max_level
+    Radius  // the radius is not finite, or is below min_radius
+    Capacity  // a slice is shorter than measure says
+}
+
+// max_level is the last level whose indices a u32 can count. It has
+// 671,088,642 vertices, so storage sets the limit in practice.
+const max_level: u32 = 13u32
+
+// min_radius is 2^-126. Below it f32 loses precision, and vertices would
+// move off the sphere and onto one another.
+const min_radius: f32 = 0.000000000000000000000000000000000000011754943508222875f32
+
+// Size is how much storage a level takes.
+struct Size {
+    vertices: usize  // 10 * 4^level + 2
+    indices: usize  // 60 * 4^level, three for each triangle
+    coarse_vertices: usize  // scratch: the vertices of the level before, or 0
+    coarse_indices: usize  // scratch: its indices, and also the Sides of work
+}
+
+// measure returns the exact size of every slice build needs.
+func measure(level: u32) -> Result[Size, Error] {
+    if level > max_level { return Err(Error.Level) }
+    size := Size { vertices: 12usize, indices: 60usize, coarse_vertices: 0usize, coarse_indices: 0usize }
+    for i in 0u32..level {
+        // Each edge, half an index, gets a vertex. This order of operations
+        // fits in 32 bits at every level.
+        size = Size {
+            vertices: size.vertices + size.indices / 2usize,
+            indices: 4usize * size.indices,
+            coarse_vertices: size.vertices,
+            coarse_indices: size.indices,
+        }
+    }
+    return Ok(size)
+}
+
+// short and long are the coordinates, besides 0, of an icosahedron's corners
+// on the unit sphere: 1 and the golden ratio, over the length of the two.
+const short: f32 = 0.5257311121191336f32
+const long: f32 = 0.85065080835204f32
+
+func icosahedron(vertices: edit[]scene.Vertex, indices: edit[]u32) {
+    zero := 0.0f32
+    corners := [
+        scene.xyz(-short, long, zero), scene.xyz(short, long, zero), scene.xyz(-short, -long, zero), scene.xyz(short, -long, zero),
+        scene.xyz(zero, -short, long), scene.xyz(zero, short, long), scene.xyz(zero, -short, -long), scene.xyz(zero, short, -long),
+        scene.xyz(long, zero, -short), scene.xyz(long, zero, short), scene.xyz(-long, zero, -short), scene.xyz(-long, zero, short)
+    ]
+    faces := [
+        0u32, 11u32, 5u32, 0u32, 5u32, 1u32, 0u32, 1u32, 7u32, 0u32, 7u32, 10u32, 0u32, 10u32, 11u32,
+        1u32, 5u32, 9u32, 5u32, 11u32, 4u32, 11u32, 10u32, 2u32, 10u32, 7u32, 6u32, 7u32, 1u32, 8u32,
+        3u32, 9u32, 4u32, 3u32, 4u32, 2u32, 3u32, 2u32, 6u32, 3u32, 6u32, 8u32, 3u32, 8u32, 9u32,
+        4u32, 9u32, 5u32, 2u32, 4u32, 11u32, 6u32, 2u32, 10u32, 8u32, 6u32, 7u32, 9u32, 8u32, 1u32
+    ]
+    for i in 0usize..12usize { vertices[i] = scene.vertex(corners[i], corners[i]) }
+    for i in 0usize..60usize { indices[i] = faces[i] }
+}
+
+// divide makes one level from the one before, on the unit sphere. refine
+// gives a midpoint the direction of the sum of its ends' normals. On the
+// sphere that is where the midpoint belongs. The caller has checked the
+// sizes, and these meshes are always valid, so refine has nothing to report.
+func divide(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]refine.Side) {
+    match refine.subdivide(vertices, indices, results, refined, work) {
+        Ok(r) => {
+            for i in len(vertices)..r.size.vertices { results[i].position = results[i].normal }
+        }
+        Err(e) => trap()
+    }
+}
+
+// build writes the sphere of a level around the origin and returns its size.
+// Level 2 has 320 triangles, level 4 has 5,120, and each level has about
+// a quarter of the error of the one before.
+//
+// measure says how long each slice must be: coarse holds coarse_vertices,
+// and coarse_indices and work both hold coarse_indices. Longer slices are
+// fine, and what they hold past that is not touched. Level 0 uses none of
+// the three. What the three contain before a call does not matter, and after
+// it has no meaning.
+func build(level: u32, radius: f32, vertices: edit[]scene.Vertex, indices: edit[]u32, coarse: edit[]scene.Vertex, coarse_indices: edit[]u32, work: edit[]refine.Side) -> Result[Size, Error] {
+    size := measure(level)?
+    if !scene.finite(radius) || radius < min_radius { return Err(Error.Radius) }
+    if len(vertices) < size.vertices || len(indices) < size.indices { return Err(Error.Capacity) }
+    if len(coarse) < size.coarse_vertices || len(coarse_indices) < size.coarse_indices || len(work) < size.coarse_indices { return Err(Error.Capacity) }
+
+    // Levels take turns in the two pairs of slices, so that the last is in
+    // the results and the one before it, the largest other, in the scratch.
+    if level % 2u32 == 0u32 { icosahedron(vertices, indices) } else { icosahedron(coarse, coarse_indices) }
+    from := Size { vertices: 12usize, indices: 60usize, coarse_vertices: 0usize, coarse_indices: 0usize }
+    for left in 0u32..level {
+        if (level - left) % 2u32 == 0u32 {
+            divide(vertices[0usize:from.vertices], indices[0usize:from.indices], coarse, coarse_indices, work)
+        } else {
+            divide(coarse[0usize:from.vertices], coarse_indices[0usize:from.indices], vertices, indices, work)
+        }
+        from = measure(left + 1u32)?
+    }
+    for i in 0usize..size.vertices {
+        n := vertices[i].normal
+        vertices[i].position = scene.xyz(n.x * radius, n.y * radius, n.z * radius)
+    }
+    return Ok(size)
+}

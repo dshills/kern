@@ -1,0 +1,267 @@
+//! phase: 6
+//! expect: output icosphere
+// std/icosphere: sizes, closed topology, outward winding, unit normals,
+// radii, area and volume that approach the sphere's, a fixed order, and
+// rejected inputs that must leave every slice alone.
+module t
+import "std/edges"
+import "std/icosphere"
+import "std/mesh"
+import "std/refine"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func error(e: icosphere.Error) {
+    match e {
+        Level => print_str(" level")
+        Radius => print_str(" radius")
+        Capacity => print_str(" capacity")
+    }
+}
+
+func same(a: scene.Vertex, b: scene.Vertex) -> bool { return a.position == b.position && a.normal == b.normal }
+
+func infinity() -> f32 { return 1.0f32 / 0.0f32 }
+
+// Ball has exactly the room of level 3, and more than smaller ones need.
+struct Ball {
+    size: icosphere.Size
+    vertices: [642]scene.Vertex
+    indices: [3840]u32
+    coarse: [162]scene.Vertex
+    coarse_indices: [960]u32
+    work: [960]refine.Side
+}
+
+func make(level: u32, radius: f32, ball: edit[Ball]) {
+    match icosphere.build(level, radius, ball.vertices, ball.indices, ball.coarse, ball.coarse_indices, ball.work) {
+        Ok(size) => ball.size = size
+        Err(e) => {
+            error(e)
+            trap()
+        }
+    }
+}
+
+func sizes() {
+    for level in 0u32..16u32 {
+        put("level ", usize(level))
+        match icosphere.measure(level) {
+            Ok(s) => {
+                put(": vertices ", s.vertices)
+                put(" indices ", s.indices)
+                put(" scratch ", s.coarse_vertices)
+                put(" ", s.coarse_indices)
+            }
+            Err(e) => error(e)
+        }
+        println()
+    }
+    match icosphere.measure(4294967295u32) {
+        Ok(s) => print_str("accepted")
+        Err(e) => error(e)
+    }
+    println()
+}
+
+// Shape is what the triangles enclose, measured in units of the radius.
+struct Shape { area: f64; volume: f64; outward: bool }
+
+func measured(ball: view[Ball], radius: f64) -> Shape {
+    shape := Shape { area: 0.0f64, volume: 0.0f64, outward: true }
+    for t in 0usize..ball.size.indices / 3usize {
+        va := ball.vertices[usize(ball.indices[3usize * t])]
+        vb := ball.vertices[usize(ball.indices[3usize * t + 1usize])]
+        vc := ball.vertices[usize(ball.indices[3usize * t + 2usize])]
+        a := mesh.wide(va.position).over(radius)
+        b := mesh.wide(vb.position).over(radius)
+        c := mesh.wide(vc.position).over(radius)
+        normal := b.subtract(a).cross(c.subtract(a))
+        // Outward means away from the center and along all three normals. The
+        // icosahedron's corners lean furthest, to a cosine of 0.7947.
+        for v in [va, vb, vc] { if normal.dot(mesh.wide(v.normal)) <= 0.79f64 * normal.length() { shape.outward = false } }
+        if normal.dot(a) <= 0.0f64 { shape.outward = false }
+        shape.area = shape.area + normal.length() / 2.0f64
+        shape.volume = shape.volume + a.dot(b.cross(c)) / 6.0f64
+    }
+    return shape
+}
+
+func near(x: f64, want: f64, error: f64) -> bool { return x >= want - error && x <= want + error }
+
+func topology(ball: view[Ball]) {
+    var results: [3840]edges.Edge = zero()
+    var work: [3840]edges.Side = zero()
+    match edges.extract(ball.vertices[0usize:ball.size.vertices], ball.indices[0usize:ball.size.indices], 0.0f64, results, work) {
+        Ok(r) => {
+            put(" edges ", r.count)
+            put(" boundaries ", r.boundaries)
+            put(" nonmanifold ", r.nonmanifold)
+            put(" flipped ", r.flipped)
+            put(" skipped ", r.skipped)
+            put(" euler ", ball.size.vertices + ball.size.indices / 3usize - r.count)
+        }
+        Err(e) => print_str(" edges failed")
+    }
+    // No two vertices share a position, so there is nothing to weld.
+    var groups: [642]u32 = zero()
+    var keys: [642]mesh.Key = zero()
+    match mesh.weld(ball.vertices[0usize:ball.size.vertices], groups[0usize:ball.size.vertices], keys) {
+        Ok(distinct) => put(" distinct ", distinct)
+        Err(e) => print_str(" weld failed")
+    }
+    println()
+}
+
+func levels() {
+    area := 12.566370614359172f64
+    volume := 4.1887902047863905f64
+    areas := [9.5745414f64, 11.6659314f64, 12.3298486f64, 12.5064927f64]
+    volumes := [2.5361507f64, 3.6587122f64, 4.0470447f64, 4.1527408f64]
+    missing_area := 0.0f64
+    missing_volume := 0.0f64
+    var last: Ball = zero()
+    for level in 0u32..4u32 {
+        var ball: Ball = zero()
+        make(level, 1.0f32, ball)
+        put("level ", usize(level))
+        topology(ball)
+        on_sphere := true
+        for v in ball.vertices[0usize:ball.size.vertices] {
+            on_sphere = on_sphere && v.position == v.normal && near(mesh.wide(v.normal).length(), 1.0f64, 0.0000001f64)
+        }
+        check("  unit normals", on_sphere)
+        shape := measured(ball, 1.0f64)
+        check("  outward", shape.outward)
+        // Computed apart from this module, in f64.
+        check("  area and volume", near(shape.area, areas[usize(level)], 0.000002f64) && near(shape.volume, volumes[usize(level)], 0.000002f64))
+        if level != 0u32 {
+            // A quarter of what was missing is the limit. Level 1 is furthest from it.
+            check("  converges", near((area - shape.area) / missing_area, 0.25f64, 0.06f64) && near((volume - shape.volume) / missing_volume, 0.25f64, 0.08f64))
+            kept := true
+            for i in 0usize..last.size.vertices { kept = kept && same(ball.vertices[i], last.vertices[i]) }
+            check("  keeps the level before", kept)
+        }
+        missing_area = area - shape.area
+        missing_volume = volume - shape.volume
+        last = ball
+    }
+    check("area within 1%", missing_area < 0.01f64 * area)
+}
+
+func radii() {
+    var unit: Ball = zero()
+    make(2u32, 1.0f32, unit)
+    largest := 340282346638528859811704183484516925440.0f32
+    for radius in [2.5f32, 0.001f32, 6371000.0f32, icosphere.min_radius, largest] {
+        // Old contents must not matter.
+        var ball: Ball = zero()
+        make(3u32, 7.0f32, ball)
+        make(2u32, radius, ball)
+        ok := ball.size == unit.size
+        for i in 0usize..ball.size.vertices {
+            v := ball.vertices[i]
+            ok = ok && v.normal == unit.vertices[i].normal && near(mesh.wide(v.position).length() / f64(radius), 1.0f64, 0.0000002f64)
+        }
+        for i in 0usize..ball.size.indices { ok = ok && ball.indices[i] == unit.indices[i] }
+        shape := measured(ball, f64(radius))
+        check("radius", ok && shape.outward)
+    }
+}
+
+// The order is part of the interface.
+func order() {
+    var ball: Ball = zero()
+    make(0u32, 1.0f32, ball)
+    for i in 0usize..60usize {
+        if i != 0usize { if i % 3usize == 0usize { print_str(", ") } else { print_str(" ") } }
+        print_u64(u64(ball.indices[i]))
+    }
+    println()
+    make(1u32, 1.0f32, ball)
+    for i in 0usize..24usize {
+        if i != 0usize { if i % 3usize == 0usize { print_str(", ") } else { print_str(" ") } }
+        print_u64(u64(ball.indices[i]))
+    }
+    println()
+}
+
+// attempt builds with the given room and requires an Err that wrote nothing.
+func attempt(label: view[]u8, level: u32, radius: f32, room: [5]usize) {
+    var ball: Ball = zero()
+    seven := scene.vertex(scene.uniform(7.0f32), scene.uniform(7.0f32))
+    for i in 0usize..642usize { ball.vertices[i] = seven }
+    for i in 0usize..3840usize { ball.indices[i] = 77u32 }
+    for i in 0usize..162usize { ball.coarse[i] = seven }
+    for i in 0usize..960usize {
+        ball.coarse_indices[i] = 77u32
+        ball.work[i] = refine.Side { a: 77u32, b: 77u32, corner: 77u32 }
+    }
+    print_str(label)
+    match icosphere.build(level, radius, ball.vertices[0usize:room[0usize]], ball.indices[0usize:room[1usize]], ball.coarse[0usize:room[2usize]], ball.coarse_indices[0usize:room[3usize]], ball.work[0usize:room[4usize]]) {
+        Ok(size) => print_str(" accepted")
+        Err(e) => error(e)
+    }
+    kept := true
+    for v in ball.vertices { kept = kept && same(v, seven) }
+    for i in ball.indices { kept = kept && i == 77u32 }
+    for v in ball.coarse { kept = kept && same(v, seven) }
+    for i in ball.coarse_indices { kept = kept && i == 77u32 }
+    for s in ball.work { kept = kept && s.a == 77u32 && s.b == 77u32 && s.corner == 77u32 }
+    check("; kept", kept)
+}
+
+func rejected() {
+    all := [642usize, 3840usize, 162usize, 960usize, 960usize]
+    attempt("level 14", 14u32, 1.0f32, all)
+    attempt("level 2^32 - 1", 4294967295u32, 1.0f32, all)
+    attempt("zero radius", 1u32, 0.0f32, all)
+    attempt("negative radius", 1u32, -1.0f32, all)
+    attempt("nan radius", 1u32, 0.0f32 / 0.0f32, all)
+    attempt("infinite radius", 1u32, infinity(), all)
+    attempt("subnormal radius", 1u32, icosphere.min_radius / 2.0f32, all)
+    attempt("level 4", 4u32, 1.0f32, all)
+    attempt("vertices one short", 1u32, 1.0f32, [41usize, 240usize, 12usize, 60usize, 60usize])
+    attempt("indices one short", 1u32, 1.0f32, [42usize, 239usize, 12usize, 60usize, 60usize])
+    attempt("coarse one short", 1u32, 1.0f32, [42usize, 240usize, 11usize, 60usize, 60usize])
+    attempt("coarse indices one short", 1u32, 1.0f32, [42usize, 240usize, 12usize, 59usize, 60usize])
+    attempt("work one short", 1u32, 1.0f32, [42usize, 240usize, 12usize, 60usize, 59usize])
+    attempt("level 0 vertices", 0u32, 1.0f32, [11usize, 60usize, 0usize, 0usize, 0usize])
+}
+
+// Nothing past the measured sizes is written, and level 0 needs no scratch.
+func exact() {
+    var ball: Ball = zero()
+    seven := scene.vertex(scene.uniform(7.0f32), scene.uniform(7.0f32))
+    for i in 0usize..642usize { ball.vertices[i] = seven }
+    for i in 0usize..3840usize { ball.indices[i] = 77u32 }
+    for i in 0usize..162usize { ball.coarse[i] = seven }
+    for i in 0usize..960usize { ball.coarse_indices[i] = 77u32 }
+    match icosphere.build(0u32, 1.0f32, ball.vertices[0usize:12usize], ball.indices[0usize:60usize], ball.coarse[0usize:0usize], ball.coarse_indices[0usize:0usize], ball.work[0usize:0usize]) {
+        Ok(size) => check("level 0 without scratch", size.vertices == 12usize)
+        Err(e) => error(e)
+    }
+    kept := true
+    for level in 0u32..3u32 {
+        make(level, 1.0f32, ball)
+        s := ball.size
+        for i in s.vertices..642usize { kept = kept && same(ball.vertices[i], seven) }
+        for i in s.indices..3840usize { kept = kept && ball.indices[i] == 77u32 }
+        for i in s.coarse_vertices..162usize { kept = kept && same(ball.coarse[i], seven) }
+        for i in s.coarse_indices..960usize { kept = kept && ball.coarse_indices[i] == 77u32 }
+    }
+    check("nothing past the sizes", kept)
+}
+
+func main() -> i32 {
+    sizes()
+    levels()
+    radii()
+    order()
+    rejected()
+    exact()
+    return 0i32
+}

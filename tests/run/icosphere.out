@@ -1,0 +1,63 @@
+level 0: vertices 12 indices 60 scratch 0 0
+level 1: vertices 42 indices 240 scratch 12 60
+level 2: vertices 162 indices 960 scratch 42 240
+level 3: vertices 642 indices 3840 scratch 162 960
+level 4: vertices 2562 indices 15360 scratch 642 3840
+level 5: vertices 10242 indices 61440 scratch 2562 15360
+level 6: vertices 40962 indices 245760 scratch 10242 61440
+level 7: vertices 163842 indices 983040 scratch 40962 245760
+level 8: vertices 655362 indices 3932160 scratch 163842 983040
+level 9: vertices 2621442 indices 15728640 scratch 655362 3932160
+level 10: vertices 10485762 indices 62914560 scratch 2621442 15728640
+level 11: vertices 41943042 indices 251658240 scratch 10485762 62914560
+level 12: vertices 167772162 indices 1006632960 scratch 41943042 251658240
+level 13: vertices 671088642 indices 4026531840 scratch 167772162 1006632960
+level 14 level
+level 15 level
+ level
+level 0 edges 30 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2 distinct 12
+  unit normals true
+  outward true
+  area and volume true
+level 1 edges 120 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2 distinct 42
+  unit normals true
+  outward true
+  area and volume true
+  converges true
+  keeps the level before true
+level 2 edges 480 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2 distinct 162
+  unit normals true
+  outward true
+  area and volume true
+  converges true
+  keeps the level before true
+level 3 edges 1920 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2 distinct 642
+  unit normals true
+  outward true
+  area and volume true
+  converges true
+  keeps the level before true
+area within 1% true
+radius true
+radius true
+radius true
+radius true
+radius true
+0 11 5, 0 5 1, 0 1 7, 0 7 10, 0 10 11, 1 5 9, 5 11 4, 11 10 2, 10 7 6, 7 1 8, 3 9 4, 3 4 2, 3 2 6, 3 6 8, 3 8 9, 4 9 5, 2 4 11, 6 2 10, 8 6 7, 9 8 1
+0 16 13, 16 11 34, 13 34 5, 16 34 13, 0 13 12, 13 5 17, 12 17 1, 13 17 12
+level 14 level; kept true
+level 2^32 - 1 level; kept true
+zero radius radius; kept true
+negative radius radius; kept true
+nan radius radius; kept true
+infinite radius radius; kept true
+subnormal radius radius; kept true
+level 4 capacity; kept true
+vertices one short capacity; kept true
+indices one short capacity; kept true
+coarse one short capacity; kept true
+coarse indices one short capacity; kept true
+work one short capacity; kept true
+level 0 vertices capacity; kept true
+level 0 without scratch true
+nothing past the sizes true
