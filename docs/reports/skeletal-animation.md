@@ -357,3 +357,13 @@ and auto and WebGL 2 ran at 3×. Both densities used the intended 2×
 canvas cap. Pinching enlarged the visible body without scrolling or
 zooming the page. A tap on a body pixel outside the old silhouette
 replayed the walk. This does not measure physical phone performance.
+
+### Offline frame cadence
+
+In the [paired cadence trials](../../bench/skeletal-animation/wildlife-cadence/README.md),
+both profiles submitted one frame per observed callback interval at about
+60 Hz in headless Chrome on the M4 Pro. PAL1 had longer p95 submission
+gaps in all four WebGPU pairs. WebGL 2 results varied. The viewer counts
+CPU draws and awaited PAL1 submissions at different synchronization points.
+These measurements support keeping CPU skinning as the Wildlife default.
+They do not establish physical display timing.

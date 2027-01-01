@@ -223,8 +223,9 @@ records recovery tests separately.
 **Optional performance work.** The [five-run comparison](../../bench/skeletal-animation/palette/browser/README.md#five-run-qualification-on-apple-m4-pro)
 covers one and four actors on both backends. The [smaller Wildlife run](../../bench/skeletal-animation/wildlife-webgpu/README.md)
 records slower WebGL 2 pairs. Both measure through queue completion.
-Isolated GPU time where supported and paired display timing remain open.
-Neither blocks the portable release.
+The [offline viewer cadence trials](../../bench/skeletal-animation/wildlife-cadence/README.md)
+measure callbacks and frame submissions, with no observed rate gain for PAL1.
+Physical presentation and isolated GPU timing remain unverified.
 
 **Gate.** R7 passes for both backends. No camera or shadow pass renders
 the bind pose during motion. Picking works without per-frame GPU readback.
