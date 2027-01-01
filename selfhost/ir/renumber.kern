@@ -1,0 +1,408 @@
+// Warm debug sessions reuse an object when its LLVM text matches. Functions
+// and types are numbered in discovery order, so one new helper, record or
+// generic instance would rename everything after it and move functions
+// between units. Give survivors the numbers they had in the last build.
+//
+// Names only pick a number. Any one-to-one assignment that keeps children
+// before their parents describes the same program, so a duplicate or stale
+// name can cost a cache hit but never change what gets compiled.
+module ir
+import "std/str"
+
+struct Numbering nocopy { funcs: Vec[str.String]; layouts: Vec[str.String] }
+
+func NewNumbering() -> Numbering {
+    return Numbering { funcs: Vec[str.String].new(), layouts: Vec[str.String].new() }
+}
+
+// Map each name to the slots that used it, in ascending order.
+struct SlotNames nocopy { heads: Vec[usize]; next: Vec[usize] }
+
+func index_slots(names: view[Vec[str.String]]) -> SlotNames {
+    size := 16usize
+    while size < names.len() * 2usize { size = size * 2usize }
+    table := SlotNames { heads: Vec[usize].new(), next: Vec[usize].new() }
+    table.heads.resize(size, 0usize)
+    table.next.resize(names.len(), 0usize)
+    i := names.len()
+    while i > 0usize {
+        i = i - 1usize
+        if names.get(i).len() == 0usize { continue }
+        bucket := usize(symbol_hash(names.get(i).as_view()) & u64(size - 1usize))
+        table.next.as_edit()[i] = table.heads.as_view()[bucket]
+        table.heads.as_edit()[bucket] = i + 1usize
+    }
+    return table
+}
+
+impl SlotNames {
+    // Remove and return the first matching one-based slot, or zero.
+    func claim(edit self, names: view[Vec[str.String]], name: view[]u8) -> usize {
+        bucket := usize(symbol_hash(name) & u64(self.heads.len() - 1usize))
+        before := 0usize
+        slot := self.heads.as_view()[bucket]
+        while slot != 0usize {
+            after := self.next.as_view()[slot - 1usize]
+            if names.get(slot - 1usize).equals(name) {
+                if before == 0usize { self.heads.as_edit()[bucket] = after } else { self.next.as_edit()[before - 1usize] = after }
+                return slot
+            }
+            before = slot
+            slot = after
+        }
+        return 0usize
+    }
+}
+
+// Records, unions and callbacks carry their full source type. Build the
+// name of an anonymous container from its elements, which can come later.
+func layout_key(layouts: view[Vec[Layout]], ty: usize, depth: usize, o: edit[str.String]) {
+    if ty < Aggregate || depth == 16usize { ref(o, "#", ty); return }
+    id := ty - Aggregate
+    kind := layouts.get(id).Kind
+    ref(o, "", kind)
+    o.push(58u8)
+    o.push_str(layouts.get(id).Name.as_view())
+    if kind == Record || kind == Tagged || kind == Callback || kind == Closure || worker_handle(kind) { return }
+    ref(o, "*", layouts.get(id).Count)
+    for i in 0usize..layouts.get(id).Fields.len() {
+        o.push(40u8)
+        layout_key(layouts, layouts.get(id).Fields.as_view()[i], depth + 1usize, o)
+        o.push(41u8)
+    }
+}
+
+// The first slot after every type that currently precedes its user. This
+// covers all inline storage. Later types are only reached by pointer.
+func layout_floor(l: view[Layout], self_id: usize, slots: view[]usize) -> usize {
+    floor := 0usize
+    for ty in l.Fields.as_view() { floor = after_child(floor, ty, self_id, slots) }
+    for param in l.Params.as_view() { floor = after_child(floor, param.ty, self_id, slots) }
+    return after_child(floor, l.Result, self_id, slots)
+}
+
+func after_child(floor: usize, ty: usize, self_id: usize, slots: view[]usize) -> usize {
+    if ty < Aggregate || ty - Aggregate >= self_id || slots[ty - Aggregate] < floor { return floor }
+    return slots[ty - Aggregate] + 1usize
+}
+
+func moved_type(ty: usize, slots: view[]usize) -> usize {
+    if ty < Aggregate { return ty }
+    return Aggregate + slots[ty - Aggregate]
+}
+
+func next_free(used: view[Vec[bool]], from: edit[usize]) -> usize {
+    while used.as_view()[from] { from = from + 1usize }
+    from = from + 1usize
+    return from - 1usize
+}
+
+func unmoved(slots: view[]usize) -> bool {
+    for i in 0usize..len(slots) { if slots[i] != i { return false } }
+    return true
+}
+
+impl Function {
+    func light_size(view self) -> usize {
+        if self.code.len() > 255usize { return 255usize }
+        return self.code.len()
+    }
+}
+
+impl Program {
+    // Choose a slot for every layout, then fill the gaps with empty records
+    // so the table stays dense. A later type can take over a gap.
+    func layout_slots(edit self, last: edit[Numbering]) -> Vec[usize] {
+        count := self.Layouts.len()
+        names := Vec[str.String].new()
+        for i in 0usize..count {
+            name := str.String.new()
+            layout_key(self.Layouts, Aggregate + i, 0usize, name)
+            names.push(name)
+        }
+        gaps := 0usize
+        for name in last.layouts.as_view() { if name.len() == 0usize { gaps = gaps + 1usize } }
+        // Start over once dead slots would outweigh the reuse.
+        if gaps > 64usize && gaps > count / 4usize { last.layouts.clear() }
+        size := last.layouts.len()
+        table := index_slots(last.layouts)
+        used := Vec[bool].new()
+        used.resize(size, false)
+        wanted := Vec[usize].new()
+        for name in names.as_view() {
+            slot := table.claim(last.layouts, name.as_view())
+            wanted.push(slot)
+            if slot != 0usize { used.as_edit()[slot - 1usize] = true }
+        }
+        slots := Vec[usize].new()
+        for i in 0usize..count {
+            floor := layout_floor(self.Layouts.get(i), i, slots.as_view())
+            slot := wanted.as_view()[i]
+            if slot != 0usize && slot - 1usize >= floor { slots.push(slot - 1usize); continue }
+            // A claimed slot below its new children stays empty this time.
+            pick := floor
+            while pick < used.len() && used.as_view()[pick] { pick = pick + 1usize }
+            if pick >= used.len() { used.resize(pick + 1usize, false) }
+            used.as_edit()[pick] = true
+            slots.push(pick)
+        }
+        size = 0usize
+        for slot in slots.as_view() { if slot >= size { size = slot + 1usize } }
+        last.layouts.clear()
+        for i in 0usize..size { last.layouts.push(str.String.new()) }
+        used.clear()
+        used.resize(size, false)
+        for i in 0usize..count {
+            slot := slots.as_view()[i]
+            used.as_edit()[slot] = true
+            last.layouts.at(slot).push_str(names.get(i).as_view())
+        }
+        for slot in 0usize..size {
+            if used.as_view()[slot] { continue }
+            gap := NewLayout(Record, "", 0usize, false)
+            gap.Narrow = self.Narrow
+            gap.ABI = gap.measure(self.Layouts)
+            self.Layouts.push(gap)
+            slots.push(slot)
+        }
+        return slots
+    }
+
+    // Every object finds its trap rows by counting the functions with a
+    // location. Number those first, so a dead helper or the test driver
+    // never shifts the count. New functions take the slots of deleted ones.
+    // When a group shrinks, its last members move down.
+    func function_slots(view self, last: edit[Numbering], stride: usize) -> Vec[usize] {
+        count := self.Funcs.len()
+        located := 0usize
+        for fn in self.Funcs.as_view() { if fn.has_location() { located = located + 1usize } }
+        table := index_slots(last.funcs)
+        used := Vec[bool].new()
+        used.resize(count, false)
+        slots := Vec[usize].new()
+        for fn in self.Funcs.as_view() {
+            slot := table.claim(last.funcs, fn.name.as_view())
+            if slot == 0usize || slot > count || (slot <= located) != fn.has_location() { slots.push(count); continue }
+            used.as_edit()[slot - 1usize] = true
+            slots.push(slot - 1usize)
+        }
+        self.place_light(slots, used, true, 0usize, located, stride)
+        self.place_light(slots, used, false, located, count, stride)
+        near := 0usize
+        far := located
+        for i in 0usize..count {
+            if slots.as_view()[i] != count { continue }
+            if self.Funcs.get(i).has_location() { slots.as_edit()[i] = next_free(used, near) } else { slots.as_edit()[i] = next_free(used, far) }
+        }
+        last.funcs.clear()
+        for i in 0usize..count { last.funcs.push(str.String.new()) }
+        for i in 0usize..count { last.funcs.at(slots.as_view()[i]).push_str(self.Funcs.get(i).name.as_view()) }
+        return slots
+    }
+
+    // The first object holds the trap and line tables, so almost every edit
+    // rebuilds it. Every stride-th function lives there too. Offer those
+    // slots to the shortest functions that still need one.
+    func place_light(view self, slots: edit[Vec[usize]], used: edit[Vec[bool]], located: bool, start: usize, end: usize, stride: usize) {
+        count := self.Funcs.len()
+        first := (start + stride - 1usize) / stride * stride
+        left := 0usize
+        slot := first
+        while slot < end {
+            if !used.as_view()[slot] { left = left + 1usize }
+            slot = slot + stride
+        }
+        if left == 0usize { return }
+        sizes := Vec[usize].new()
+        sizes.resize(256usize, 0usize)
+        for i in 0usize..count {
+            if slots.as_view()[i] == count && self.Funcs.get(i).has_location() == located {
+                with n := sizes.at(self.Funcs.get(i).light_size()) { n = n + 1usize }
+            }
+        }
+        // Everything below the limit fits. The limit itself may not.
+        limit := 0usize
+        sum := 0usize
+        while limit < 255usize && sum + sizes.as_view()[limit] < left { sum = sum + sizes.as_view()[limit]; limit = limit + 1usize }
+        ties := left - sum
+        slot = first
+        for i in 0usize..count {
+            if slots.as_view()[i] != count || self.Funcs.get(i).has_location() != located { continue }
+            size := self.Funcs.get(i).light_size()
+            if size > limit || (size == limit && ties == 0usize) { continue }
+            if size == limit { ties = ties - 1usize }
+            while slot < end && used.as_view()[slot] { slot = slot + stride }
+            if slot >= end { return }
+            used.as_edit()[slot] = true
+            slots.as_edit()[i] = slot
+        }
+    }
+
+    func retype(edit self, slots: view[]usize) {
+        for i in 0usize..self.Layouts.len() {
+            with l := self.Layouts.at(i) {
+                l.Result = moved_type(l.Result, slots)
+                with fields := l.Fields.as_edit() {
+                    for j in 0usize..len(fields) { fields[j] = moved_type(fields[j], slots) }
+                }
+                with params := l.Params.as_edit() {
+                    for j in 0usize..len(params) { params[j].ty = moved_type(params[j].ty, slots) }
+                }
+            }
+        }
+        with tables := self.Tables.as_edit() {
+            for j in 0usize..len(tables) { tables[j].Ty = moved_type(tables[j].Ty, slots) }
+        }
+        with values := self.Data.Values.as_edit() {
+            for j in 0usize..len(values) { values[j].ty = moved_type(values[j].ty, slots) }
+        }
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.at(i) {
+                fn.Result = moved_type(fn.Result, slots)
+                fn.ClosureType = moved_type(fn.ClosureType, slots)
+                with locals := fn.Slots.as_edit() {
+                    for j in 0usize..len(locals) { locals[j].ty = moved_type(locals[j].ty, slots) }
+                }
+                with code := fn.code.as_edit() {
+                    for j in 0usize..len(code) {
+                        code[j].ty = moved_type(code[j].ty, slots)
+                        op := code[j].op
+                        if op == SizeOf || op == AlignOf { code[j].x = moved_type(code[j].x, slots) }
+                    }
+                }
+            }
+        }
+    }
+
+    func retarget(edit self, slots: view[]usize) {
+        for i in 0usize..self.Layouts.len() {
+            with l := self.Layouts.at(i) {
+                if l.Destructor != 0usize { l.Destructor = slots[l.Destructor - 1usize] + 1usize }
+            }
+        }
+        if self.Entry < len(slots) { self.Entry = slots[self.Entry] }
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.at(i) {
+                with code := fn.code.as_edit() {
+                    for j in 0usize..len(code) {
+                        if function_reference(code[j].op) { code[j].x = slots[code[j].x] }
+                    }
+                }
+            }
+        }
+    }
+
+    // Run on a validated program, right before emission. Indices held
+    // outside the program no longer apply afterwards.
+    func renumber(edit self, last: edit[Numbering], stride: usize) {
+        types := self.layout_slots(last)
+        if !unmoved(types.as_view()) {
+            self.retype(types.as_view())
+            for i in 0usize..types.len() {
+                while types.as_view()[i] != i {
+                    j := types.as_view()[i]
+                    swap_at(self.Layouts.as_edit(), i, j)
+                    swap_at(types.as_edit(), i, j)
+                }
+            }
+        }
+        funcs := self.function_slots(last, stride)
+        if !unmoved(funcs.as_view()) {
+            self.retarget(funcs.as_view())
+            for i in 0usize..funcs.len() {
+                while funcs.as_view()[i] != i {
+                    j := funcs.as_view()[i]
+                    swap_at(self.Funcs.as_edit(), i, j)
+                    swap_at(funcs.as_edit(), i, j)
+                }
+            }
+        }
+    }
+}
+
+// Every unit defines every type, so one new record changes all of them.
+// LLVM ignores a type that nothing uses. Accept two modules if all other
+// text matches and no code can reach a type they define differently.
+func SameUnit(a: view[]u8, b: view[]u8) -> bool {
+    if str.equal(a, b) { return true }
+    x := type_lines(a)
+    y := type_lines(b)
+    if !str.equal(a[0usize:x.Start], b[0usize:y.Start]) || !str.equal(a[x.End:len(a)], b[y.End:len(b)]) { return false }
+    // Both lists number their types consecutively. Only the tail can
+    // belong to one side, where the other side cannot mention it either.
+    changed := Vec[Span].new()
+    i := x.Start
+    j := y.Start
+    while i < x.End && j < y.End {
+        left := line_end(a, i, x.End)
+        right := line_end(b, j, y.End)
+        if !str.equal(a[i:left], b[j:right]) {
+            name := token_end(a, i)
+            if !str.equal(a[i:name], b[j:token_end(b, j)]) { return false }
+            changed.push(Span { Start: i, End: name })
+        }
+        i = left
+        j = right
+    }
+    // A mention in another definition matters only if that type is used.
+    // A definition unique to either side is equal or already in the list.
+    next := 0usize
+    while next < changed.len() {
+        name := changed.as_view()[next]
+        next = next + 1usize
+        token := str.String.from(a[name.Start:name.End])
+        if mentions(a, 0usize, x.Start, token.as_view()) || mentions(a, x.End, len(a), token.as_view()) { return false }
+        i = x.Start
+        while i < x.End {
+            end := line_end(a, i, x.End)
+            stop := token_end(a, i)
+            if mentions(a, stop, end, token.as_view()) { add_name(changed, Span { Start: i, End: stop }) }
+            i = end
+        }
+    }
+    return true
+}
+
+func add_name(names: edit[Vec[Span]], name: Span) {
+    for old in names.as_view() { if old == name { return } }
+    names.push(name)
+}
+
+// The definitions form one block. Instructions are always indented.
+func type_lines(text: view[]u8) -> Span {
+    match str.find(text, "\n%t") {
+        None => return Span { Start: 0usize, End: 0usize }
+        Some(at) => {
+            end := at + 1usize
+            while end + 1usize < len(text) && text[end] == 37u8 && text[end + 1usize] == 116u8 { end = line_end(text, end, len(text)) }
+            return Span { Start: at + 1usize, End: end }
+        }
+    }
+}
+
+func line_end(text: view[]u8, start: usize, end: usize) -> usize {
+    match str.find_byte(text[start:end], 10u8) {
+        Some(n) => return start + n + 1usize
+        None => return end
+    }
+}
+
+func token_end(text: view[]u8, start: usize) -> usize {
+    i := start + 2usize
+    while i < len(text) && text[i] >= 48u8 && text[i] <= 57u8 { i = i + 1usize }
+    return i
+}
+
+func mentions(text: view[]u8, start: usize, end: usize, token: view[]u8) -> bool {
+    pos := start
+    while pos < end {
+        match str.find(text[pos:end], token) {
+            None => return false
+            Some(n) => {
+                pos = pos + n + len(token)
+                if pos == end || text[pos] < 48u8 || text[pos] > 57u8 { return true }
+            }
+        }
+    }
+    return false
+}

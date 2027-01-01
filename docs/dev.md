@@ -218,6 +218,16 @@ debug code into 32 cache entries instead of eight. The initial build can
 take longer, but an edit generally recompiles smaller objects. See the
 [measured tradeoff](reports/optimization-journal.md#smaller-debug-objects).
 
+Debug sessions can reuse objects across function, type and test additions,
+removals and renames. Where possible, functions and types keep their previous
+numbers so unrelated LLVM instructions stay identical. Some edits
+still recompile every object. Examples are the first heap allocation in a
+program, adding or removing a destructor, and changing what a closure
+captures. Functions that no test or `main` can reach record absolute source
+positions, so moving one in its file also recompiles its object.
+[structural_edits.py](../bench/dev/structural_edits.py) compares two
+compilers on such edits and checks that their replies agree.
+
 Use an absolute path to a trusted worker. Each application or test session
 starts helpers on demand and retains up to four until the session closes.
 Set `KERN_CODEGEN_JOBS=1` to limit each pool to one. Clang still handles C

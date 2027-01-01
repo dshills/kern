@@ -133,7 +133,11 @@ impl DevSession {
                         }
                     }
                 } else {
+                    c.graph.numbering = Mutex[ir.Numbering].new(replace(self.numbering, ir.NewNumbering()))
                     check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
+                    // Keep the numbers even if this build fails later. They
+                    // still match every object of an unchanged function.
+                    with used := c.graph.numbering.lock() { self.numbering = replace(used, ir.NewNumbering()) }
                 }
             }
         }

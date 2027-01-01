@@ -4604,3 +4604,62 @@ diagnostic, loop, sum and resize groups. Optional LLD cases skipped
 on both, launch-specific tests on Linux and link-plan recovery on Mac.
 The new cross-module test compares fresh diagnostics after caller-only
 edits, signature changes, deletion, repair and private access.
+
+## 2027-01-01 · Stable debug objects across declaration edits
+
+Integrated the numbering and differential tests from 9849a81e and
+3bb9614e against 4d65166b. Before debug object emission, assign surviving
+functions and layouts their old slots where possible. Retarget references
+including callbacks, destructors, sizes and the entry point. Names are
+placement hints. Reuse requires identical text outside type definitions
+and unchanged definitions of all types reachable from that text.
+
+Ran [structural_edits.py](../../bench/dev/structural_edits.py) with
+six alternating pairs after warmup. Medians in ms cover a warm affected
+test request including execution. Each edit was reverted between pairs.
+Compared replies and checked each edit and revert against a fresh session
+in the first measured round. Linux used native Clang with eight objects.
+M4 used JIT with the LLVM worker and 32 objects. The compiler workload
+filters to one test. The two host columns measure different configurations.
+
+| Applied edit | Linux native | M4 JIT |
+| --- | ---: | ---: |
+| krg body | 63.25 → 36.67 | 17.45 → 16.83 |
+| krg helper | 72.78 → 65.59 | 57.43 → 22.42 |
+| krg delete | 73.94 → 60.61 | 60.91 → 19.59 |
+| krg generic | 71.00 → 55.92 | 56.51 → 17.88 |
+| krg record | 70.46 → 40.09 | 57.34 → 15.74 |
+| krg field | 71.75 → 75.54 | 57.08 → 30.60 |
+| krg new test | 70.48 → 66.11 | 53.41 → 21.27 |
+| Forge helper and test | 582.86 → 583.73 | 789.33 → 768.00 |
+| Forge record and test | 582.65 → 580.97 | 776.37 → 753.78 |
+| Compiler body | 601.26 → 661.39 | 229.98 → 186.99 |
+| Compiler helper | 626.49 → 341.25 | 503.33 → 141.59 |
+| Compiler generic | 629.34 → 342.03 | 507.04 → 142.46 |
+
+Discarded the first Forge timings. The new test was in graph.kern so
+only the existing 19 ran. Moved both edits into graph_test.kern and
+reran with 20 tests required on insertion and 19 on revert. The harness
+now checks test accounting separately from agreement between compilers.
+Other test activity overlapped part of the Forge rerun. Small differences
+there are inconclusive.
+
+A four-pair Linux trial removed preferential placement of small functions
+in the object holding location tables. It recovered the compiler body edit
+(663.20 → 599.21) but lost much of the helper gain (344.51 → 574.52)
+despite the same seven cache hits. Two krg body edits also rose from
+36 ms to 58–63 ms. Kept placement. The cost of the slowest dirty unit
+still matters more than the raw number of hits.
+
+Both hosts reproduced the compiler byte for byte and passed 212 tests in
+debug and release with no live debug allocations. Dev, trap, backtrace,
+checked loop, sum and object reuse tests passed, including nested layouts,
+closures, ownership and callbacks compared to fresh runs. JIT tests ran on
+the M4. Platform-specific tests and optional LLD cases skipped where
+unavailable. Go seed checking and lint of the tests package passed.
+
+With the optional LLVM and LLD workers configured on Linux (32 objects,
+six more pairs), compiler body edits improved 262.95 → 250.24 ms and
+helper additions 520.24 → 180.32. krg body edits were flat at 26.49 →
+26.70 ms. Helper, generic, record and field edits fell from 75–79 ms to
+39.03, 34.06, 28.18 and 44.45 respectively. The 25 ms goal remains open.

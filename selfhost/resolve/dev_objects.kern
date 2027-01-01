@@ -3,6 +3,7 @@
 module resolve
 import "std/io"
 import "std/str"
+import "ir"
 
 struct DevObjects nocopy {
     jit: bool
@@ -21,12 +22,13 @@ func empty_objects() -> DevObjects {
 
 impl DevObjects {
     // A unit includes all the LLVM declarations, types and constants
-    // used by this object. Compare the exact bytes passed to clang.
+    // used by this object. Compare the bytes passed to clang, except for
+    // the definitions of types that the unit never uses.
     func hit(view self, next: view[DevObjects], i: usize) -> bool {
         if self.release != next.release || self.support != next.support || i >= self.data.len() { return false }
         if i < next.support { return self.runtime.equals(next.runtime.as_view()) }
         j := i - next.support
-        return self.units.get(j).equals(next.units.get(j).as_view())
+        return ir.SameUnit(self.units.get(j).as_view(), next.units.get(j).as_view())
     }
 
     // Even when the source changed, an identical link input set yields

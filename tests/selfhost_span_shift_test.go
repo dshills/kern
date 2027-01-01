@@ -50,9 +50,9 @@ func TestSelfhostSpanShiftPreservesTrapsAndBacktraces(t *testing.T) {
 		b.WriteString("func early(x: u64) -> u64 {\n")
 		b.WriteString(extraLines)
 		b.WriteString("    return x + 1u64\n}\n")
-		// Pad with >= 36 functions so object_units splits into multiple units,
-		// placing trigger/outer in non-zero units below early().
-		for i := 0; i < 36; i++ {
+		// Pad to eight units, so that most of them contain neither main()
+		// nor early(), wherever the compiler puts those two.
+		for i := 0; i < 200; i++ {
 			fmt.Fprintf(&b, "func pad%d(x: u64) -> u64 { return x }\n", i)
 		}
 		b.WriteString(`func trigger_bounds(mode: u64) -> u64 {
@@ -223,8 +223,8 @@ func main() {
 	if !r1.OK || r1.Result == nil || r1.Result.Run == nil || r1.Result.Run.Stdout != "1" {
 		t.Fatalf("shifted run failed: %+v", r1.Result)
 	}
-	if r1.Result.Objects == nil || r1.Result.Objects.Hits < 1 {
-		t.Fatalf("expected cached non-zero unit hit after span shift, got %+v", r1.Result.Objects)
+	if x := r1.Result.Objects; x == nil || x.Units != 8 || x.Hits < 6 {
+		t.Fatalf("expected at least six cached units after span shift, got %+v", x)
 	}
 	checkTraps(src1)
 

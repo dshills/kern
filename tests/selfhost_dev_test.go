@@ -39,6 +39,7 @@ type devReply struct {
 			Planned        bool `json:"planned_link"`
 			LinkPlanReused bool `json:"link_plan_reused"`
 			FastLink       bool `json:"fast_link"`
+			Units, Hits    int
 		}
 		Failures []struct {
 			Name, Status string

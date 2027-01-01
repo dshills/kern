@@ -5,12 +5,14 @@ import "std/io"
 import "std/signal"
 import "std/time"
 import "std/str"
+import "ir"
 
 struct DevSession nocopy {
     input: str.String; args: Vec[str.String]; interpret: bool; jit: bool; program: Vec[u8]
     failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
+    numbering: ir.Numbering
     refill: Option[Thread[TrialSpares]]
     spares: TrialSpares
     jit_sup: JitSupervisor
@@ -31,7 +33,7 @@ func new_dev(opt: usize) -> DevSession {
     return DevSession { input: str.String.new(), args: Vec[str.String].new(), interpret: false, jit: false, program: Vec[u8].new(),
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
-        config: str.String.new(), runtime: str.String.new(), current: false,
+        config: str.String.new(), runtime: str.String.new(), current: false, numbering: ir.NewNumbering(),
         refill: None, spares: empty_spares(), jit_sup: empty_jit_sup(),
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
         watch: str.String.new(), pending: str.String.new(), check_cache: None }

@@ -1,0 +1,191 @@
+module ir
+import "std/str"
+
+func add_function(p: edit[Program], name: view[]u8, located: bool, steps: usize, target: usize) {
+    fn := NewFunction(str.String.from(name), 0usize, Void, 0usize)
+    at := zero[Span]()
+    if located { fn.Declaration = Span { Start: 0usize, End: 1usize } }
+    first := fn.label()
+    fn.start(first, at)
+    for i in 0usize..steps { fn.effect(Newline, 0usize, 0usize, 0usize, at) }
+    if target != 0usize { fn.effect(Call, target - 1usize, 0usize, 0usize, at) }
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+}
+
+// Each byte of names is one located function.
+func add_functions(p: edit[Program], names: view[]u8) {
+    for i in 0usize..len(names) { add_function(p, names[i:i + 1usize], true, 0usize, 0usize) }
+}
+
+func add_type(p: edit[Program], kind: usize, name: view[]u8, count: usize, field: usize) {
+    l := NewLayout(kind, name, count, false)
+    l.Fields.push(field)
+    l.ABI = l.measure(p.Layouts)
+    p.Layouts.push(l)
+}
+
+func blank_program() -> Program {
+    p := New()
+    p.Files.push(Source("test.kern", "x"))
+    return p
+}
+
+func function_at(p: view[Program], name: view[]u8) -> usize {
+    for i in 0usize..p.Funcs.len() { if p.Funcs.get(i).name.equals(name) { return i } }
+    expect(false)
+    return 0usize
+}
+
+func type_at(p: view[Program], name: view[]u8) -> usize {
+    for i in 0usize..p.Layouts.len() { if p.Layouts.get(i).Name.equals(name) { return i } }
+    expect(false)
+    return 0usize
+}
+
+// The large stride keeps size-based placement out of the other tests.
+func test_renumber_functions() {
+    last := NewNumbering()
+    a := blank_program()
+    add_functions(a, "1234")
+    a.renumber(last, 64usize)
+    two := function_at(a, "2")
+    four := function_at(a, "4")
+    // Insert before everything. The caller and entry must follow moves.
+    b := blank_program()
+    add_function(b, "N", true, 0usize, 4usize)
+    add_function(b, "dead", false, 0usize, 0usize)
+    add_function(b, "4", true, 0usize, 0usize)
+    add_functions(b, "321")
+    b.Entry = 2usize
+    b.renumber(last, 64usize)
+    expect(b.validate_module(false))
+    expect(function_at(b, "2") == two && function_at(b, "4") == four && b.Entry == four)
+    expect(function_at(b, "N") == 4usize && function_at(b, "dead") == 5usize)
+    call := b.Funcs.get(4usize).code.get(1usize)
+    expect(call.op == Call && call.x == function_at(b, "3"))
+    // Deleting one moves at most the last of the group into its place.
+    c := blank_program()
+    add_functions(c, "N134")
+    add_function(c, "dead", false, 0usize, 0usize)
+    c.renumber(last, 64usize)
+    expect(function_at(c, "N") == two && function_at(c, "4") == four && function_at(c, "dead") == 4usize)
+}
+
+// Names need not be unique. A repeated or missing name still gets a slot.
+func test_renumber_duplicates() {
+    last := NewNumbering()
+    for count in [3usize, 5usize, 1usize, 4usize] {
+        p := blank_program()
+        for i in 0usize..count {
+            add_function(p, "same", i % 2usize == 0usize, i, 0usize)
+            add_function(p, "", true, 9usize, i * 2usize + 1usize)
+        }
+        p.renumber(last, 2usize)
+        expect(p.validate_module(false) && p.Funcs.len() == count * 2usize)
+        located := 0usize
+        for i in 0usize..p.Funcs.len() {
+            if p.Funcs.get(i).has_location() { expect(located == i); located = located + 1usize }
+            if p.Funcs.get(i).name.len() != 0usize { continue }
+            // Each unnamed function calls the twin with its own number.
+            expect(p.Funcs.get(p.Funcs.get(i).code.get(10usize).x).name.equals("same"))
+        }
+    }
+}
+
+// Every stride-th function shares the first object. Keep it small.
+func test_renumber_light() {
+    last := NewNumbering()
+    a := blank_program()
+    for size in [300usize, 40usize, 2usize, 30usize, 20usize, 1usize] { add_function(a, "f", true, size, 0usize) }
+    a.renumber(last, 3usize)
+    expect(a.Funcs.get(0usize).code.len() + a.Funcs.get(3usize).code.len() == 7usize)
+}
+
+func test_renumber_types() {
+    last := NewNumbering()
+    a := blank_program()
+    add_type(a, Record, "Inner", 1usize, U64)
+    add_type(a, Record, "Outer", 1usize, Aggregate)
+    a.renumber(last, 8usize)
+    inner := type_at(a, "Inner")
+    outer := type_at(a, "Outer")
+    b := blank_program()
+    add_type(b, Record, "First", 1usize, U32)
+    add_type(b, Record, "Inner", 1usize, U64)
+    add_type(b, Record, "Outer", 1usize, Aggregate + 1usize)
+    add_function(b, "f", true, 0usize, 0usize)
+    with fn := b.Funcs.at(0usize) { unused := fn.slot(1usize, Aggregate + 2usize) }
+    b.renumber(last, 8usize)
+    expect(b.validate_module(false))
+    expect(type_at(b, "Inner") == inner && type_at(b, "Outer") == outer && type_at(b, "First") == 2usize)
+    expect(b.Layouts.get(outer).Fields.as_view()[0usize] == Aggregate + inner)
+    expect(b.Funcs.get(0usize).Slots.as_view()[0usize].ty == Aggregate + outer)
+    // Outer now contains First, so it cannot keep a slot before it.
+    c := blank_program()
+    add_type(c, Record, "First", 1usize, U32)
+    add_type(c, Record, "Outer", 1usize, Aggregate)
+    c.renumber(last, 8usize)
+    expect(c.validate_module(false))
+    expect(type_at(c, "First") == 2usize && type_at(c, "Outer") == 3usize && c.Layouts.len() == 4usize)
+    // The gaps stay usable.
+    d := blank_program()
+    add_type(d, Record, "Third", 1usize, U16)
+    add_type(d, Record, "First", 1usize, U32)
+    d.renumber(last, 8usize)
+    expect(d.validate_module(false) && type_at(d, "Third") == 0usize && type_at(d, "First") == 2usize)
+}
+
+// Gaps must not build up over a long session.
+func test_renumber_compacts() {
+    last := NewNumbering()
+    a := blank_program()
+    for i in 0usize..100usize {
+        name := str.String.new()
+        ref(name, "T", i)
+        add_type(a, Record, name.as_view(), 1usize, U64)
+    }
+    a.renumber(last, 8usize)
+    for i in 0usize..2usize {
+        b := blank_program()
+        add_type(b, Record, "T99", 1usize, U64)
+        b.renumber(last, 8usize)
+        expect(b.validate_module(false))
+        if i == 0usize { expect(b.Layouts.len() == 100usize) } else { expect(b.Layouts.len() == 1usize) }
+    }
+}
+
+func unit_text(head: view[]u8, types: view[]u8) -> str.String {
+    o := str.String.from(head)
+    o.push_str(types)
+    o.push_str("define void @f() {\n  %x = alloca %t1\n  %y = alloca %t40\n}\n")
+    return o
+}
+
+func same_types(types: view[]u8) -> bool {
+    a := unit_text("head\n", "%t0 = type { i64 }\n%t1 = type { %t0 }\n%t2 = type { i8 }\n%t3 = type {}\n%t4 = type { i8 }\n")
+    b := unit_text("head\n", types)
+    // The comparison must not depend on which build came first.
+    same := SameUnit(a.as_view(), b.as_view())
+    expect(SameUnit(b.as_view(), a.as_view()) == same)
+    return same
+}
+
+func test_same_unit() {
+    expect(same_types("%t0 = type { i64 }\n%t1 = type { %t0 }\n%t2 = type { i8 }\n%t3 = type {}\n%t4 = type { i8 }\n"))
+    // Nothing reaches the changed types. %t40 is not a use of %t4.
+    expect(same_types("%t0 = type { i64 }\n%t1 = type { %t0 }\n%t2 = type { i16 }\n%t3 = type { %t2 }\n%t4 = type { %t2 }\n%t5 = type { i1 }\n"))
+    expect(same_types("%t0 = type { i64 }\n%t1 = type { %t0 }\n"))
+    // The body uses %t1 directly and %t0 through it.
+    expect(!same_types("%t0 = type { i64 }\n%t1 = type { i64 }\n%t2 = type { i8 }\n%t3 = type {}\n%t4 = type { i8 }\n"))
+    expect(!same_types("%t0 = type { i32 }\n%t1 = type { %t0 }\n%t2 = type { i8 }\n%t3 = type {}\n%t4 = type { i8 }\n"))
+    // Text outside the definitions always counts, on either side.
+    a := unit_text("head\n", "%t0 = type { i64 }\n")
+    b := unit_text("Head\n", "%t0 = type { i64 }\n")
+    expect(!SameUnit(a.as_view(), b.as_view()))
+    b = unit_text("head\n", "%t0 = type { i64 }\n%x = type {}\n")
+    expect(!SameUnit(a.as_view(), b.as_view()))
+    // A use before the definitions, and a module that never ends its line.
+    expect(!SameUnit("@g = global %t0 zeroinitializer\n%t0 = type { i64 }\n", "@g = global %t0 zeroinitializer\n%t0 = type { i32 }\n"))
+    expect(SameUnit("x\n%t0 = type { i64 }", "x\n%t0 = type { i32 }"))
+}
