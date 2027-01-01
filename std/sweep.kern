@@ -1,0 +1,619 @@
+// std/sweep: meshes made by moving a 2D profile along a 3D path, such as
+// rails, cables, pipes, gutters and moldings. Imported with
+// `import "std/sweep"`; every declaration is exported (spec/types.md §1).
+//
+// Everything here is safe Kern in the caller's slices: nothing allocates,
+// and nothing needs a host. Paths come from std/spline or from plain points,
+// profiles are linalg.Vec2, and results have the types std/scene writes.
+//
+//     path := sweep.frames_from_samples_into(samples, false, None, frames)?
+//     made := sweep.sweep_into(frames, path, profile, surface, scratch, vertices, uvs, indices)?
+//     w.indexed_uv(shape, vertices[0usize:made.vertices], indices[0usize:made.indices], uvs[0usize:made.vertices])?
+//
+// A frame is a place on the path with three unit axes: tangent is forward,
+// up is the profile's y, and right = tangent x up is its x. Looking forward
+// along the path, the profile appears as it was drawn. Frames are carried
+// from station to station by spline.parallel_transport, so they never spin
+// about the path, and vertical parts need no special care. On a closed path
+// the last frame generally comes back turned; that angle is spread evenly
+// over the length, and the ends meet.
+//
+// A profile is a ring, in either winding, or an open strip. The outside of a
+// ring is the outside of the mesh. The visible side of a strip is on the
+// right when walking from its first point to its last. In the result:
+//
+//   - Triangles are counter-clockwise seen from outside.
+//   - Each profile edge has its own two vertices on each station, so that
+//     hard corners and texture seams need no special layout.
+//   - Vertices that meet have equal positions. A ring with caps, or on a
+//     closed path, gives a mesh without cracks.
+//   - u runs along the path and v around the profile. No face is mirrored.
+module sweep
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spline"
+import "std/triangulate"
+
+// Place names one corner of the profile at one station of the path.
+struct Place { station: usize; corner: usize }
+
+// Error is why frames or a mesh were not made.
+union Error {
+    // The path has this many stations; it needs 2, or 3 if it is closed.
+    TooFewStations(usize)
+    // A slice is shorter than this.
+    FramesTooSmall(usize)
+    ScratchTooSmall(usize)
+    VerticesTooSmall(usize)
+    UvsTooSmall(usize)
+    IndicesTooSmall(usize)
+    // The position or tangent of this station has a NaN or an infinity, or
+    // the tangent is zero.
+    BadStation(usize)
+    // This station is at the position of the next one. On a closed path the
+    // first station follows the last, and must not be repeated.
+    RepeatedStation(usize)
+    // The length of the path is not finite.
+    PathTooLong
+    // The direction at this station is 90 degrees or more away from the
+    // step to a neighbor: the path doubles back, or has too few stations.
+    Reversal(usize)
+    // up is not finite, or is zero, or is along the start of the path.
+    BadUp
+    // The axes of this frame are not finite, perpendicular, right-handed
+    // and of length 1, or its distance is not past the one before, or not 0
+    // in the first frame.
+    BadFrame(usize)
+    // The length or twist is not finite, or the length is not the distance
+    // of the last frame or, on a closed path, not more than that.
+    BadPath
+    // The profile has this many corners; it needs 2, or 3 for a ring.
+    TooFewCorners(usize)
+    // This corner has a NaN or an infinity or, with caps, a coordinate that
+    // std/triangulate cannot take.
+    BadCorner(usize)
+    // This corner is equal to the next one. In a ring the first corner
+    // follows the last, and must not be repeated.
+    RepeatedCorner(usize)
+    // The ring encloses no area, so it has no outside.
+    NoArea
+    // Caps need a ring that does not touch itself. The edges are named by
+    // the corners they start at.
+    SelfContact(triangulate.EdgePair)
+    // Caps were asked for on a strip.
+    OpenCaps
+    // crease is not between 0 and pi.
+    BadCrease
+    // tile is not positive and finite, or is too small for the coordinates
+    // to fit in f32.
+    BadTile
+    // The mesh has more vertices than a u32 can name, or more indices
+    // than a usize can count.
+    TooLarge
+    // A vertex here does not fit in f32.
+    OutOfRange(Place)
+    // This corner and the next round to the same f32 position.
+    Collapsed(Place)
+    // Between this station and the next, this corner moves backwards or
+    // stands still: the bend is tighter than the profile is wide, or the
+    // stations are too close together for f32.
+    Folded(Place)
+}
+
+// Frame is one station of a path. distance is measured along the path from
+// the first station.
+struct Frame {
+    position: geometry.Vec3
+    tangent: geometry.Vec3
+    right: geometry.Vec3
+    up: geometry.Vec3
+    distance: f64
+}
+
+impl Frame {
+    // place is the point (x, y) of the profile's plane.
+    func place(view self, p: linalg.Vec2) -> geometry.Vec3 { return self.position.add(self.direction(p)) }
+
+    // direction is the direction (x, y) of the profile's plane.
+    func direction(view self, d: linalg.Vec2) -> geometry.Vec3 { return self.right.scale(d.x).add(self.up.scale(d.y)) }
+}
+
+// Path describes frames as a whole. length includes the step from the last
+// station back to the first if the path is closed. twist is how fast the
+// frames turn about the tangent, right-handed, in radians for each unit of
+// length; it is 0 on open paths.
+struct Path { closed: bool; length: f64; twist: f64 }
+
+// Surface says how a profile becomes a surface.
+//   - ring joins the last corner to the first.
+//   - caps closes the two ends of an open path. A closed path has no ends.
+//   - crease is an angle from 0 to pi. Corners of the profile that turn by at
+//     most this much are shaded smoothly, others are hard.
+//   - tile is the length that a texture covers along the path (x) and around
+//     the profile (y). Where the path or the profile is closed, the texture
+//     is stretched to fit a whole number of times, at least once.
+struct Surface { ring: bool; caps: bool; crease: f64; tile: linalg.Vec2 }
+
+// Size counts vertices, with as many texture coordinates, and indices.
+struct Size { vertices: usize; indices: usize }
+
+// size is the exact size of a mesh, or None if it is too large. Counts too
+// small for a path or a profile give a size of 0.
+func size(stations: usize, closed: bool, corners: usize, surface: Surface) -> Option[Size] {
+    if stations < 2usize || corners < 2usize { return Some(Size { vertices: 0usize, indices: 0usize }) }
+    edges := joins(corners, surface.ring)
+    spans := joins(stations, closed)
+    // the vertices of both caps, if any
+    var ends: usize = 0usize
+    if surface.ring && surface.caps && !closed { ends = corners }
+    // A closed path has a second copy of its first ring, for the texture. So
+    // there is one ring more than spans, and two vertices for each edge.
+    if edges > most_vertices / 4usize || spans >= (most_vertices / 2usize - ends) / edges { return None }
+    vertices := 2usize * ((spans + 1usize) * edges + ends)
+    // two triangles for each edge of a span, and corners - 2 for a cap
+    var quads: usize = spans * edges
+    if ends > 2usize { quads = quads + (ends - 2usize) }
+    match checked_mul(quads, 6usize) {
+        Some(indices) => return Some(Size { vertices: vertices, indices: indices })
+        None => return None
+    }
+}
+
+// most_vertices is how many a u32 can name.
+const most_vertices: usize = 4294967295usize
+
+// scratch_len is the room sweep_into needs in scratch for this many corners.
+// Without caps it needs none.
+func scratch_len(corners: usize) -> usize { return triangulate.scratch_len(corners) }
+
+// ---- Frames ----
+
+// frames_from_samples_into makes a frame for each sample of a std/spline
+// path, such as catmull_rom_path_sample_uniform_into writes. For a closed
+// path leave out the end, with include_end false. A sample without a tangent
+// gets one from its neighbors, as in frames_from_points_into. Distances are
+// measured between the samples, which is the length of the mesh.
+//
+// up is the direction the profile's y should have at the start, as far as the
+// path allows. None picks the world's +y, or +z for a path that starts within
+// about 26 degrees of vertical. The result may be longer than the path; on
+// an error frames may be left with anything.
+func frames_from_samples_into(samples: view[]spline.PathSample, closed: bool, up: Option[geometry.Vec3], frames: edit[]Frame) -> Result[Path, Error] {
+    n := len(samples)
+    check_stations(n, closed, len(frames))?
+    for i in 0usize..n {
+        var tangent: geometry.Vec3 = nothing()
+        match samples[i].tangent {
+            Some(t) => {
+                if !linalg.vec3_is_finite(t) { return Err(BadStation(i)) }
+                match t.normalized() {
+                    Some(v) => tangent = v
+                    None => return Err(BadStation(i))
+                }
+            }
+            None => { }
+        }
+        frames[i] = bare(samples[i].position, tangent)
+    }
+    return carry(frames[0usize:n], closed, up)
+}
+
+// frames_from_points_into makes a frame for each point. The direction at a
+// point is halfway between the steps to it and from it, and at the end of
+// an open path it is that of the only step.
+func frames_from_points_into(points: view[]geometry.Vec3, closed: bool, up: Option[geometry.Vec3], frames: edit[]Frame) -> Result[Path, Error] {
+    n := len(points)
+    check_stations(n, closed, len(frames))?
+    for i in 0usize..n { frames[i] = bare(points[i], nothing()) }
+    return carry(frames[0usize:n], closed, up)
+}
+
+func check_stations(n: usize, closed: bool, room: usize) -> Result[(), Error] {
+    if n < 2usize || closed && n < 3usize { return Err(TooFewStations(n)) }
+    if room < n { return Err(FramesTooSmall(n)) }
+    return Ok(())
+}
+
+func nothing() -> geometry.Vec3 { return geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+
+func is_nothing(v: geometry.Vec3) -> bool { return v.x == 0.0f64 && v.y == 0.0f64 && v.z == 0.0f64 }
+
+func bare(position: geometry.Vec3, tangent: geometry.Vec3) -> Frame {
+    return Frame { position: position, tangent: tangent, right: nothing(), up: nothing(), distance: 0.0f64 }
+}
+
+// step_from is the vector from station i to the next one.
+func step_from(frames: view[]Frame, i: usize) -> geometry.Vec3 {
+    return frames[following(i, len(frames))].position.subtract(frames[i].position)
+}
+
+// joins is how many neighbors n things in a row have, or in a ring.
+func joins(n: usize, ring: bool) -> usize {
+    if ring { return n }
+    return n - 1usize
+}
+
+func following(i: usize, n: usize) -> usize {
+    if i + 1usize == n { return 0usize }
+    return i + 1usize
+}
+
+func preceding(i: usize, n: usize) -> usize {
+    if i == 0usize { return n - 1usize }
+    return i - 1usize
+}
+
+// carry fills in the frames from their positions, and their tangents where
+// those are not zero.
+func carry(frames: edit[]Frame, closed: bool, up: Option[geometry.Vec3]) -> Result[Path, Error] {
+    n := len(frames)
+    for i in 0usize..n { if !linalg.vec3_is_finite(frames[i].position) { return Err(BadStation(i)) } }
+    spans := joins(n, closed)
+    var length: f64 = 0.0f64
+    for i in 0usize..spans {
+        frames[i].distance = length
+        step := step_from(frames, i).length()
+        if step == 0.0f64 { return Err(RepeatedStation(i)) }
+        length = length + step
+        if !math.is_finite(length) { return Err(PathTooLong) }
+        // a step that is lost in the sum would stop the texture
+        if !(length > frames[i].distance) { return Err(RepeatedStation(i)) }
+    }
+    if !closed { frames[n - 1usize].distance = length }
+
+    for i in 0usize..n {
+        has_before := closed || i > 0usize
+        has_after := closed || i + 1usize < n
+        var before: geometry.Vec3 = nothing()
+        var after: geometry.Vec3 = nothing()
+        if has_before { before = unit(step_from(frames, preceding(i, n)), i)? }
+        if has_after { after = unit(step_from(frames, i), i)? }
+        if is_nothing(frames[i].tangent) { frames[i].tangent = unit(before.add(after), i)? }
+        // Both neighbors are now on the proper side of this station. So two
+        // tangents in a row are never opposite, and the turn between them is
+        // well defined.
+        t := frames[i].tangent
+        if has_before && !(t.dot(before) > least_advance) { return Err(Reversal(i)) }
+        if has_after && !(t.dot(after) > least_advance) { return Err(Reversal(i)) }
+    }
+
+    start_up(frames[0usize], up)?
+    for i in 1usize..n {
+        carried := transported(frames[i - 1usize], frames[i].tangent, i)?
+        orient(frames[i], carried)
+    }
+    if !closed { return Ok(Path { closed: false, length: length, twist: 0.0f64 }) }
+
+    // The frame that comes back is turned by angle from the first one.
+    first := frames[0usize]
+    back := transported(frames[n - 1usize], first.tangent, 0usize)?
+    angle := linalg.atan2_f64(back.dot(first.right), back.dot(first.up))
+    twist := -angle / length
+    for i in 1usize..n {
+        f := frames[i]
+        turn := linalg.sin_cos(-angle * (f.distance / length))
+        orient(frames[i], f.up.scale(turn.cos).add(f.right.scale(turn.sin)))
+    }
+    return Ok(Path { closed: true, length: length, twist: twist })
+}
+
+// least_advance is a cosine just short of 90 degrees.
+const least_advance: f64 = 0.000001f64
+
+func unit(v: geometry.Vec3, station: usize) -> Result[geometry.Vec3, Error] {
+    match v.normalized() {
+        Some(u) => return Ok(u)
+        None => return Err(Reversal(station))
+    }
+}
+
+func unit_or(v: geometry.Vec3, other: geometry.Vec3) -> geometry.Vec3 {
+    match v.normalized() {
+        Some(u) => return u
+        None => return other
+    }
+}
+
+// orient sets the other two axes of a frame from its tangent and a unit
+// vector that is perpendicular to it but for rounding.
+func orient(f: edit[Frame], up: geometry.Vec3) {
+    // neither of these can be zero
+    f.right = unit_or(f.tangent.cross(up), up)
+    f.up = unit_or(f.right.cross(f.tangent), up)
+}
+
+func start_up(f: edit[Frame], up: Option[geometry.Vec3]) -> Result[(), Error] {
+    t := f.tangent
+    var wanted: geometry.Vec3 = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    if math.abs(t.y) > 0.9f64 { wanted = geometry.vec3(0.0f64, 0.0f64, 1.0f64) }
+    match up {
+        Some(v) => {
+            if !linalg.vec3_is_finite(v) { return Err(BadUp) }
+            match v.normalized() {
+                Some(u) => wanted = u
+                None => return Err(BadUp)
+            }
+        }
+        None => { }
+    }
+    across := wanted.subtract(t.scale(t.dot(wanted)))
+    if across.length() < 0.000001f64 { return Err(BadUp) }
+    match across.normalized() {
+        Some(u) => orient(f, u)
+        None => return Err(BadUp)
+    }
+    return Ok(())
+}
+
+func transported(from: Frame, tangent: geometry.Vec3, station: usize) -> Result[geometry.Vec3, Error] {
+    match spline.parallel_transport(from.tangent, tangent, from.up) {
+        Ok(v) => return Ok(v)
+        Err(e) => return Err(Reversal(station))
+    }
+}
+
+// ---- Meshes ----
+
+// sweep_into writes the mesh of a profile moved along frames to the front of
+// vertices, uvs and indices, which need what size says. scratch needs
+// scratch_len(len(profile)) elements if the mesh gets caps. Longer slices
+// are fine, and what any of them held does not matter. frames must be as
+// long as the path. They and path usually come from a function above, but
+// frames made elsewhere are checked and accepted, for example ones that stay
+// upright. On an error vertices, uvs and indices are unchanged.
+//
+// With n stations, e profile edges and r rings (n, or n + 1 on a closed
+// path), ring i starts at vertex 2 * e * i, and its edge k has vertices
+// 2 * k and 2 * k + 1 from there. The caps follow, one vertex for each
+// corner: first the start, then the end. Indices are 6 for each edge of each
+// span, then the caps in the same order. The edges of a ring begin at
+// profile[0] and run counter-clockwise, whatever the input's winding.
+func sweep_into(frames: view[]Frame, path: Path, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, Error] {
+    n := len(frames)
+    m := len(profile)
+    check_stations(n, path.closed, n)?
+    if m < 2usize || surface.ring && m < 3usize { return Err(TooFewCorners(m)) }
+    if surface.caps && !surface.ring { return Err(OpenCaps) }
+    capped := surface.caps && !path.closed
+    if !(surface.crease >= 0.0f64 && surface.crease <= math.pi) { return Err(BadCrease) }
+    var made: Size = zero()
+    match size(n, path.closed, m, surface) {
+        Some(s) => made = s
+        None => return Err(TooLarge)
+    }
+    if capped && len(scratch) < scratch_len(m) { return Err(ScratchTooSmall(scratch_len(m))) }
+    if len(vertices) < made.vertices { return Err(VerticesTooSmall(made.vertices)) }
+    if len(uvs) < made.vertices { return Err(UvsTooSmall(made.vertices)) }
+    if len(indices) < made.indices { return Err(IndicesTooSmall(made.indices)) }
+    check_frames(frames, path)?
+    edges := joins(m, surface.ring)
+    for j in 0usize..m { if !profile[j].is_finite() { return Err(BadCorner(j)) } }
+    for j in 0usize..edges { if profile[j] == profile[following(j, m)] { return Err(RepeatedCorner(j)) } }
+    check_positions(frames, path.closed, profile, edges)?
+
+    // Corners fit in f32 now, so that sums and squares of them are finite.
+    var around: f64 = 0.0f64
+    for j in 0usize..edges { around = around + profile[following(j, m)].subtract(profile[j]).length() }
+    u_end := repeats(path.length, surface.tile.x, path.closed)?
+    v_end := repeats(around, surface.tile.y, surface.ring)?
+
+    if capped {
+        for p in profile {
+            if !scene.finite(f32(p.x / surface.tile.y)) || !scene.finite(f32(p.y / surface.tile.y)) { return Err(BadTile) }
+        }
+    }
+
+    // Nothing is written until the caps have succeeded.
+    spans := joins(n, path.closed)
+    wall := 6usize * spans * edges
+    cap := triangulate.indices_len(m)
+    var clockwise: bool = false
+    if capped {
+        match triangulate.triangulate_into(profile, scratch, indices[wall:wall + cap]) {
+            Ok(r) => clockwise = r.clockwise
+            Err(e) => {
+                match e {
+                    Collinear => return Err(NoArea)
+                    SelfContact(pair) => return Err(SelfContact(pair))
+                    OutOfRange(j) => return Err(BadCorner(j))
+                    // the corners are finite and distinct, and the room is known
+                    _ => trap_kind(unreachable)
+                }
+            }
+        }
+    } else if surface.ring {
+        area := triangulate.signed_area(profile)
+        if !(area > 0.0f64 || area < 0.0f64) { return Err(NoArea) }
+        clockwise = area < 0.0f64
+    }
+
+    var along: f64 = 0.0f64
+    for k in 0usize..edges {
+        a := profile[walked(k, m, clockwise)]
+        b := profile[walked(following(k, m), m, clockwise)]
+        face := outward(a, b)
+        var start: linalg.Vec2 = face
+        var end: linalg.Vec2 = face
+        if surface.ring || k > 0usize {
+            start = shaded(face, outward(profile[walked(preceding(k, m), m, clockwise)], a), surface.crease)
+        }
+        if surface.ring || k + 1usize < edges {
+            after := following(following(k, m), m)
+            end = shaded(face, outward(b, profile[walked(after, m, clockwise)]), surface.crease)
+        }
+        v0 := f32(v_end * (along / around))
+        along = along + b.subtract(a).length()
+        // exactly v_end at the seam
+        var v1: f32 = f32(v_end)
+        if k + 1usize < edges { v1 = f32(v_end * (along / around)) }
+        for i in 0usize..spans + 1usize {
+            // the last ring of a closed path is the first one again
+            var f: usize = 0usize
+            if i < n { f = i }
+            var u: f32 = f32(u_end)
+            if i < spans { u = f32(u_end * (frames[f].distance / path.length)) }
+            at := 2usize * (edges * i + k)
+            vertices[at] = scene.Vertex { position: narrow(frames[f].place(a)), normal: normal_at(frames, path, f, a, start) }
+            vertices[at + 1usize] = scene.Vertex { position: narrow(frames[f].place(b)), normal: normal_at(frames, path, f, b, end) }
+            uvs[at] = scene.vec2(u, v0)
+            uvs[at + 1usize] = scene.vec2(u, v1)
+        }
+    }
+
+    row := 2usize * edges
+    for i in 0usize..spans {
+        for k in 0usize..edges {
+            here := u32(row * i + 2usize * k)
+            next := here + u32(row)
+            quad := [here, next, next + 1u32, here, next + 1u32, here + 1u32]
+            for q in 0usize..6usize { indices[6usize * (edges * i + k) + q] = quad[q] }
+        }
+    }
+
+    if capped {
+        // Seen along the path the triangles are counter-clockwise, which is
+        // right for the start. The end is the same seen from the other side.
+        first := row * n
+        for q in 0usize..cap / 3usize {
+            at := wall + 3usize * q
+            a := indices[at]
+            b := indices[at + 1usize]
+            c := indices[at + 2usize]
+            indices[at] = u32(first) + a
+            indices[at + 1usize] = u32(first) + b
+            indices[at + 2usize] = u32(first) + c
+            indices[at + cap] = u32(first + m) + a
+            indices[at + cap + 1usize] = u32(first + m) + c
+            indices[at + cap + 2usize] = u32(first + m) + b
+        }
+        head := frames[0usize]
+        tail := frames[n - 1usize]
+        for j in 0usize..m {
+            p := profile[j]
+            vertices[first + j] = scene.Vertex { position: narrow(head.place(p)), normal: narrow(linalg.vec3_negate(head.tangent)) }
+            vertices[first + m + j] = scene.Vertex { position: narrow(tail.place(p)), normal: narrow(tail.tangent) }
+            x := p.x / surface.tile.y
+            y := f32(p.y / surface.tile.y)
+            uvs[first + j] = scene.vec2(f32(x), y)
+            uvs[first + m + j] = scene.vec2(f32(0.0f64 - x), y)
+        }
+    }
+    return Ok(made)
+}
+
+func narrow(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+// walked is the corner of the profile at step k of a counter-clockwise walk
+// from corner 0.
+func walked(k: usize, m: usize, clockwise: bool) -> usize {
+    if clockwise && k > 0usize { return m - k }
+    return k
+}
+
+func unit2_or(v: linalg.Vec2, other: linalg.Vec2) -> linalg.Vec2 {
+    match v.normalized() {
+        Some(u) => return u
+        None => return other
+    }
+}
+
+// outward is the direction to the right of an edge.
+func outward(a: linalg.Vec2, b: linalg.Vec2) -> linalg.Vec2 {
+    d := unit2_or(b.subtract(a), linalg.vec2(1.0f64, 0.0f64))
+    return linalg.vec2(d.y, -d.x)
+}
+
+// shaded is the normal at a corner between edges with normals face and other.
+func shaded(face: linalg.Vec2, other: linalg.Vec2, crease: f64) -> linalg.Vec2 {
+    turn := linalg.atan2_f64(math.abs(face.perp_dot(other)), face.dot(other))
+    if turn > crease { return face }
+    // a corner that goes straight back has no middle
+    return unit2_or(face.add(other), face)
+}
+
+// normal_at turns a normal n of the profile at p into one of the surface. It
+// is perpendicular to the profile, and to the line that p draws along the
+// path. That line follows the tangent unless the frames twist.
+func normal_at(frames: view[]Frame, path: Path, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+    f := frames[i]
+    flat := f.direction(n)
+    if path.twist == 0.0f64 { return narrow(flat) }
+    count := len(frames)
+    var before: usize = i
+    var after: usize = i
+    if path.closed || i > 0usize { before = preceding(i, count) }
+    if path.closed || i + 1usize < count { after = following(i, count) }
+    var far: f64 = frames[after].distance - frames[before].distance
+    if after < before { far = far + path.length }
+    // On the inside of a bend p moves slower than the path, and turns more.
+    speed := frames[after].place(p).subtract(frames[before].place(p)).dot(f.tangent) / far
+    if !(speed > 0.0f64) { return narrow(flat) }
+    slope := path.twist * (p.y * n.x - p.x * n.y) / speed
+    return narrow(unit_or(flat.subtract(f.tangent.scale(slope)), flat))
+}
+
+// repeats is how many times a texture of length tile covers length.
+func repeats(length: f64, tile: f64, closed: bool) -> Result[f64, Error] {
+    if !(tile > 0.0f64) || !math.is_finite(tile) { return Err(BadTile) }
+    var times: f64 = length / tile
+    if closed { times = math.max(1.0f64, math.floor(times + 0.5f64)) }
+    if !scene.finite(f32(times)) { return Err(BadTile) }
+    return Ok(times)
+}
+
+// check_frames tests frames that may not come from this module.
+func check_frames(frames: view[]Frame, path: Path) -> Result[(), Error] {
+    var last: f64 = 0.0f64
+    for i in 0usize..len(frames) {
+        f := frames[i]
+        if !linalg.vec3_is_finite(f.position) { return Err(BadStation(i)) }
+        // written so that a NaN fails
+        good := near(f.tangent.dot(f.tangent), 1.0f64) && near(f.up.dot(f.up), 1.0f64) && near(f.tangent.dot(f.up), 0.0f64)
+        across := f.tangent.cross(f.up)
+        if !good || !near(across.x, f.right.x) || !near(across.y, f.right.y) || !near(across.z, f.right.z) { return Err(BadFrame(i)) }
+        if !math.is_finite(f.distance) || i == 0usize && f.distance != 0.0f64 || i > 0usize && f.distance <= last { return Err(BadFrame(i)) }
+        last = f.distance
+    }
+    if !math.is_finite(path.length) || !math.is_finite(path.twist) { return Err(BadPath) }
+    if path.closed && path.length <= last || !path.closed && path.length != last { return Err(BadPath) }
+    return Ok(())
+}
+
+func near(x: f64, y: f64) -> bool { return math.abs(x - y) <= 0.000001f64 }
+
+// check_positions tests the vertices as they will be, in f32. Every edge of
+// the profile must keep its direction, and every corner must move forward as
+// seen from both stations. So no triangle is folded over or has no area.
+func check_positions(frames: view[]Frame, closed: bool, profile: view[]linalg.Vec2, edges: usize) -> Result[(), Error] {
+    n := len(frames)
+    m := len(profile)
+    for i in 0usize..n {
+        for j in 0usize..m {
+            if !scene.finite3(narrow(frames[i].place(profile[j]))) { return Err(OutOfRange(Place { station: i, corner: j })) }
+        }
+        for j in 0usize..edges {
+            a := profile[j]
+            b := profile[following(j, m)]
+            moved := rounded(frames[i], b).subtract(rounded(frames[i], a))
+            if !(moved.dot(frames[i].direction(b.subtract(a))) > 0.0f64) { return Err(Collapsed(Place { station: i, corner: j })) }
+        }
+    }
+    spans := joins(n, closed)
+    for i in 0usize..spans {
+        f := frames[i]
+        g := frames[following(i, n)]
+        for j in 0usize..m {
+            moved := rounded(g, profile[j]).subtract(rounded(f, profile[j]))
+            if !(moved.dot(f.tangent) > 0.0f64 && moved.dot(g.tangent) > 0.0f64) { return Err(Folded(Place { station: i, corner: j })) }
+        }
+    }
+    return Ok(())
+}
+
+func rounded(f: Frame, p: linalg.Vec2) -> geometry.Vec3 {
+    v := narrow(f.place(p))
+    return geometry.vec3(f64(v.x), f64(v.y), f64(v.z))
+}

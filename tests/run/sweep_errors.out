@@ -1,0 +1,72 @@
+one station: TooFewStations 1
+closed pair: TooFewStations 2
+nine stations: FramesTooSmall 9
+nan: BadStation 1
+repeat: RepeatedStation 1
+repeated end: RepeatedStation 3
+open with a repeated end: ok
+triangle: ok
+lost step: RepeatedStation 1
+too long: PathTooLong
+there and back: Reversal 1
+up along the path: BadUp
+no up: BadUp
+infinite up: BadUp
+straight up: ok
+no tangents: ok
+zero tangent: BadStation 1
+infinite tangent: BadStation 0
+sideways tangent: Reversal 1
+box: ok 24 36
+line as a ring: TooFewCorners 2
+caps on a strip: OpenCaps
+strip: ok 12 18
+one corner: TooFewCorners 1
+infinite corner: BadCorner 1
+equal corners: RepeatedCorner 1
+closing copy: RepeatedCorner 3
+line with caps: NoArea
+crossed with caps: SelfContact 0 2
+tiny with caps: Collapsed 0 2
+faint with caps: BadCorner 0
+faint: ok 12 18
+line: NoArea
+crossed: NoArea
+crease below 0: BadCrease
+crease above pi: BadCrease
+no tile: BadTile
+infinite tile: BadTile
+tiny tile: BadTile
+large profile: OutOfRange 0 1
+far away: Collapsed 0 0
+near steps: Folded 0 0
+exact room: ok 24 36
+scratch: ScratchTooSmall 12
+vertices: VerticesTooSmall 24
+uvs: UvsTooSmall 24
+indices: IndicesTooSmall 36
+no scratch: ok 16 24
+no scratch on a loop: ok 24 54
+fat loop: Folded 0 1
+own frames: ok 24 36
+one frame: TooFewStations 1
+left-handed: BadFrame 1
+long axis: BadFrame 1
+nan axis: BadFrame 1
+no distance: BadFrame 1
+infinite distance: BadFrame 1
+infinite position: BadStation 1
+long length: BadPath
+late start: BadFrame 0
+short length: BadPath
+infinite twist: BadPath
+backwards: Folded 0 0
+size:  0 0 0 0 0
+size:  1 0 0 0 0
+size:  2 24 36 24 48
+size:  1000 8008 23988 8008 24000
+size:  268435455 2147483648 6442450908 2147483648 6442450920
+size:  268435456 2147483656 6442450932 2147483656 6442450944
+size:  536870910 4294967288 12884901828 4294967288 12884901840
+size:  536870911 none none
+size:  4294967295 none none

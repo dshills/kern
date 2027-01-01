@@ -1,0 +1,334 @@
+//! phase: 6
+//! expect: output sweep_errors
+// std/sweep: every error that a program can reach, and that none of them
+// changes the mesh.
+module t
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spline"
+import "std/sweep"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+const two_64: f64 = 18446744073709551616.0f64
+const two_128: f64 = two_64 * two_64
+const two_512: f64 = two_128 * two_128 * two_128 * two_128
+// about 9e307
+const huge: f64 = two_512 * (two_512 / 2.0f64)
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func number(x: usize) { print_str(" "); print_u64(u64(x)) }
+
+func place(q: sweep.Place) { number(q.station); number(q.corner) }
+
+func report(e: sweep.Error) {
+    match e {
+        TooFewStations(n) => { print_str("TooFewStations"); number(n) }
+        FramesTooSmall(n) => { print_str("FramesTooSmall"); number(n) }
+        ScratchTooSmall(n) => { print_str("ScratchTooSmall"); number(n) }
+        VerticesTooSmall(n) => { print_str("VerticesTooSmall"); number(n) }
+        UvsTooSmall(n) => { print_str("UvsTooSmall"); number(n) }
+        IndicesTooSmall(n) => { print_str("IndicesTooSmall"); number(n) }
+        BadStation(i) => { print_str("BadStation"); number(i) }
+        RepeatedStation(i) => { print_str("RepeatedStation"); number(i) }
+        PathTooLong => print_str("PathTooLong")
+        Reversal(i) => { print_str("Reversal"); number(i) }
+        BadUp => print_str("BadUp")
+        BadFrame(i) => { print_str("BadFrame"); number(i) }
+        BadPath => print_str("BadPath")
+        TooFewCorners(n) => { print_str("TooFewCorners"); number(n) }
+        BadCorner(j) => { print_str("BadCorner"); number(j) }
+        RepeatedCorner(j) => { print_str("RepeatedCorner"); number(j) }
+        NoArea => print_str("NoArea")
+        SelfContact(pair) => { print_str("SelfContact"); number(pair.first); number(pair.second) }
+        OpenCaps => print_str("OpenCaps")
+        BadCrease => print_str("BadCrease")
+        BadTile => print_str("BadTile")
+        TooLarge => print_str("TooLarge")
+        OutOfRange(q) => { print_str("OutOfRange"); place(q) }
+        Collapsed(q) => { print_str("Collapsed"); place(q) }
+        Folded(q) => { print_str("Folded"); place(q) }
+    }
+    println()
+}
+
+func label(text: view[]u8) { print_str(text); print_str(": ") }
+
+func path_report(r: Result[sweep.Path, sweep.Error]) {
+    match r {
+        Ok(path) => { print_str("ok"); println() }
+        Err(e) => report(e)
+    }
+}
+
+func points(text: view[]u8, ps: view[]geometry.Vec3, closed: bool, up: Option[geometry.Vec3]) {
+    var frames: [8]sweep.Frame = zero()
+    label(text)
+    path_report(sweep.frames_from_points_into(ps, closed, up, frames))
+}
+
+func samples(text: view[]u8, tangents: [2]Option[geometry.Vec3]) {
+    var list: [2]spline.PathSample = zero()
+    for i in 0usize..2usize {
+        list[i].position = at(f64(i), 0.0f64, 0.0f64)
+        list[i].tangent = tangents[i]
+    }
+    var frames: [2]sweep.Frame = zero()
+    label(text)
+    path_report(sweep.frames_from_samples_into(list, false, None, frames))
+}
+
+struct Room { scratch: usize; vertices: usize; uvs: usize; indices: usize }
+
+func plenty() -> Room { return Room { scratch: 18usize, vertices: 60usize, uvs: 60usize, indices: 96usize } }
+
+func attempt(text: view[]u8, frames: view[]sweep.Frame, path: sweep.Path, profile: view[]linalg.Vec2, surface: sweep.Surface, room: Room) {
+    var scratch: [18]u32 = zero()
+    var vertices: [60]scene.Vertex = zero()
+    var uvs: [60]scene.Vec2 = zero()
+    var indices: [96]u32 = zero()
+    mark := scene.uniform(77.0f32)
+    for i in 0usize..60usize {
+        vertices[i] = scene.Vertex { position: mark, normal: mark }
+        uvs[i] = scene.vec2(77.0f32, 77.0f32)
+    }
+    for i in 0usize..96usize { indices[i] = 77u32 }
+    var used: sweep.Size = zero()
+    label(text)
+    match sweep.sweep_into(frames, path, profile, surface, scratch[0usize:room.scratch], vertices[0usize:room.vertices], uvs[0usize:room.uvs], indices[0usize:room.indices]) {
+        Ok(made) => {
+            used = made
+            print_str("ok")
+            number(made.vertices)
+            number(made.indices)
+            println()
+        }
+        Err(e) => report(e)
+    }
+    // nothing past the result, and nothing at all after an error
+    for i in used.vertices..60usize {
+        expect(vertices[i].position == mark && vertices[i].normal == mark && uvs[i] == scene.vec2(77.0f32, 77.0f32))
+    }
+    for i in used.indices..96usize { expect(indices[i] == 77u32) }
+}
+
+func unit_square() -> [4]linalg.Vec2 { return [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 1.0f64), p(0.0f64, 1.0f64)] }
+
+func solid() -> sweep.Surface { return sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: p(1.0f64, 1.0f64) } }
+
+// along sweeps a profile over the points.
+func along(text: view[]u8, ps: view[]geometry.Vec3, closed: bool, profile: view[]linalg.Vec2, surface: sweep.Surface, room: Room) {
+    var frames: [8]sweep.Frame = zero()
+    match sweep.frames_from_points_into(ps, closed, None, frames) {
+        Ok(path) => attempt(text, frames[0usize:len(ps)], path, profile, surface, room)
+        Err(e) => trap()
+    }
+}
+
+func straight(text: view[]u8, profile: view[]linalg.Vec2, surface: sweep.Surface, room: Room) {
+    list1 := [at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -2.0f64)]
+    along(text, list1, false, profile, surface, room)
+}
+
+func paths() {
+    a := at(0.0f64, 0.0f64, 0.0f64)
+    b := at(1.0f64, 0.0f64, 0.0f64)
+    c := at(1.0f64, 1.0f64, 0.0f64)
+    list2 := [a]
+    points("one station", list2, false, None)
+    list3 := [a, b]
+    points("closed pair", list3, true, None)
+    list4 := [a, b, a, b, a, b, a, b, a]
+    points("nine stations", list4, false, None)
+    list5 := [a, at(0.0f64 / 0.0f64, 0.0f64, 0.0f64)]
+    points("nan", list5, false, None)
+    list6 := [a, b, b, c]
+    points("repeat", list6, false, None)
+    list7 := [a, b, c, a]
+    points("repeated end", list7, true, None)
+    list8 := [a, b, c, a]
+    points("open with a repeated end", list8, false, None)
+    list9 := [a, b, c]
+    points("triangle", list9, true, None)
+    // a step too small to move the distance
+    list10 := [at(-100000000.0f64, 0.0f64, 0.0f64), a, at(0.000000001f64, 0.0f64, 0.0f64)]
+    points("lost step", list10, false, None)
+    list11 := [at(-huge, 0.0f64, 0.0f64), at(huge, 0.0f64, 0.0f64)]
+    points("too long", list11, false, None)
+    list12 := [a, b, a]
+    points("there and back", list12, false, None)
+    list13 := [a, b]
+    points("up along the path", list13, false, Some(b))
+    list14 := [a, b]
+    points("no up", list14, false, Some(a))
+    list15 := [a, b]
+    points("infinite up", list15, false, Some(at(0.0f64, infinity, 0.0f64)))
+    list16 := [a, at(0.0f64, 1.0f64, 0.0f64)]
+    points("straight up", list16, false, None)
+    samples("no tangents", [None, None])
+    samples("zero tangent", [Some(b), Some(a)])
+    samples("infinite tangent", [Some(at(infinity, 0.0f64, 0.0f64)), None])
+    samples("sideways tangent", [Some(b), Some(at(0.0f64, 1.0f64, 0.0f64))])
+}
+
+func profiles() {
+    square := unit_square()
+    room := plenty()
+    straight("box", square, solid(), room)
+    list17 := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64)]
+    straight("line as a ring", list17, solid(), room)
+    var strip: sweep.Surface = solid()
+    strip.ring = false
+    straight("caps on a strip", square, strip, room)
+    strip.caps = false
+    straight("strip", square, strip, room)
+    list18 := [p(0.0f64, 0.0f64)]
+    straight("one corner", list18, strip, room)
+    list19 := [p(0.0f64, 0.0f64), p(infinity, 0.0f64)]
+    straight("infinite corner", list19, strip, room)
+    list20 := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 1.0f64)]
+    straight("equal corners", list20, solid(), room)
+    list21 := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 1.0f64), p(0.0f64, 0.0f64)]
+    straight("closing copy", list21, solid(), room)
+    line := [p(0.0f64, 0.0f64), p(2.0f64, 0.0f64), p(1.0f64, 0.0f64)]
+    bow := [p(0.0f64, 0.0f64), p(1.0f64, 1.0f64), p(1.0f64, 0.0f64), p(0.0f64, 1.0f64)]
+    straight("line with caps", line, solid(), room)
+    straight("crossed with caps", bow, solid(), room)
+    list22 := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(0.0f64, 1.0f64 / two_512 / two_128)]
+    straight("tiny with caps", list22, solid(), room)
+    // a coordinate that is almost 0 is too small for std/triangulate
+    faint := [p(1.0f64 / two_512, 0.0f64), p(1.0f64, 0.0f64), p(0.5f64, 1.0f64)]
+    straight("faint with caps", faint, solid(), room)
+    var open: sweep.Surface = solid()
+    open.caps = false
+    straight("faint", faint, open, room)
+    straight("line", line, open, room)
+    straight("crossed", bow, open, room)
+
+    var s: sweep.Surface = solid()
+    s.crease = -0.1f64
+    straight("crease below 0", square, s, room)
+    s.crease = 3.2f64
+    straight("crease above pi", square, s, room)
+    s.crease = math.pi
+    s.tile = p(0.0f64, 1.0f64)
+    straight("no tile", square, s, room)
+    s.tile = p(1.0f64, infinity)
+    straight("infinite tile", square, s, room)
+    s.tile = p(1.0f64 / two_128 / two_64, 1.0f64)
+    straight("tiny tile", square, s, room)
+
+    list23 := [p(0.0f64, 0.0f64), p(2.0f64 * two_128, 0.0f64), p(0.0f64, 1.0f64)]
+    straight("large profile", list23, solid(), room)
+    // far from the origin f32 has steps of half a meter
+    far := [at(5000000.0f64, 0.0f64, 0.0f64), at(5000000.0f64, 0.0f64, -2.0f64)]
+    list24 := [p(0.0f64, 0.0f64), p(0.1f64, 0.0f64), p(0.0f64, 1.0f64)]
+    along("far away", far, false, list24, solid(), room)
+    list25 := [at(0.0f64, 0.0f64, 5000000.0f64), at(0.0f64, 0.0f64, 4999999.99f64)]
+    along("near steps", list25, false, square, solid(), room)
+}
+
+func slices() {
+    square := unit_square()
+    straight("exact room", square, solid(), Room { scratch: 12usize, vertices: 24usize, uvs: 24usize, indices: 36usize })
+    straight("scratch", square, solid(), Room { scratch: 11usize, vertices: 24usize, uvs: 24usize, indices: 36usize })
+    straight("vertices", square, solid(), Room { scratch: 12usize, vertices: 23usize, uvs: 24usize, indices: 36usize })
+    straight("uvs", square, solid(), Room { scratch: 12usize, vertices: 24usize, uvs: 23usize, indices: 36usize })
+    straight("indices", square, solid(), Room { scratch: 12usize, vertices: 24usize, uvs: 24usize, indices: 35usize })
+    // scratch is for caps alone
+    var open: sweep.Surface = solid()
+    open.caps = false
+    straight("no scratch", square, open, Room { scratch: 0usize, vertices: 16usize, uvs: 16usize, indices: 24usize })
+    a := [at(0.0f64, 0.0f64, 0.0f64), at(4.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, 4.0f64)]
+    list26 := [p(0.0f64, 0.0f64), p(0.1f64, 0.0f64), p(0.0f64, 0.1f64)]
+    along("no scratch on a loop", a, true, list26, solid(), Room { scratch: 0usize, vertices: 24usize, uvs: 24usize, indices: 54usize })
+    // the corners of the triangle are tighter than this
+    list27 := [p(-3.0f64, 0.0f64), p(3.0f64, 0.0f64), p(0.0f64, 3.0f64)]
+    along("fat loop", a, true, list27, solid(), plenty())
+}
+
+func own_frames() {
+    square := unit_square()
+    f := sweep.Frame {
+        position: at(0.0f64, 0.0f64, 0.0f64),
+        tangent: at(0.0f64, 0.0f64, -1.0f64),
+        right: at(1.0f64, 0.0f64, 0.0f64),
+        up: at(0.0f64, 1.0f64, 0.0f64),
+        distance: 0.0f64,
+    }
+    var g: sweep.Frame = f
+    g.position = at(0.0f64, 0.0f64, -1.0f64)
+    g.distance = 1.0f64
+    path := sweep.Path { closed: false, length: 1.0f64, twist: 0.0f64 }
+    room := plenty()
+    list28 := [f, g]
+    attempt("own frames", list28, path, square, solid(), room)
+    list29 := [f]
+    attempt("one frame", list29, path, square, solid(), room)
+    var h: sweep.Frame = g
+    h.right = at(-1.0f64, 0.0f64, 0.0f64)
+    list30 := [f, h]
+    attempt("left-handed", list30, path, square, solid(), room)
+    h = g
+    h.up = at(0.0f64, 2.0f64, 0.0f64)
+    list31 := [f, h]
+    attempt("long axis", list31, path, square, solid(), room)
+    h = g
+    h.tangent = at(0.0f64, 0.0f64 / 0.0f64, 0.0f64)
+    list32 := [f, h]
+    attempt("nan axis", list32, path, square, solid(), room)
+    h = g
+    h.distance = 0.0f64
+    list33 := [f, h]
+    attempt("no distance", list33, path, square, solid(), room)
+    h.distance = infinity
+    list34 := [f, h]
+    attempt("infinite distance", list34, path, square, solid(), room)
+    h = g
+    h.position = at(0.0f64, infinity, 0.0f64)
+    list35 := [f, h]
+    attempt("infinite position", list35, path, square, solid(), room)
+    long := [f, g]
+    attempt("long length", long, sweep.Path { closed: false, length: 1.5f64, twist: 0.0f64 }, square, solid(), room)
+    h = f
+    h.distance = 0.5f64
+    late := [h, g]
+    attempt("late start", late, path, square, solid(), room)
+    list36 := [f, g]
+    attempt("short length", list36, sweep.Path { closed: false, length: 0.5f64, twist: 0.0f64 }, square, solid(), room)
+    list37 := [f, g]
+    attempt("infinite twist", list37, sweep.Path { closed: false, length: 1.0f64, twist: infinity }, square, solid(), room)
+    h = g
+    h.position = at(0.0f64, 0.0f64, 1.0f64)
+    list38 := [f, h]
+    attempt("backwards", list38, path, square, solid(), room)
+}
+
+func sizes() {
+    both := solid()
+    for n in [0usize, 1usize, 2usize, 1000usize, 268435455usize, 268435456usize, 536870910usize, 536870911usize, 4294967295usize] {
+        label("size")
+        number(n)
+        for closed in [false, true] {
+            match sweep.size(n, closed, 4usize, both) {
+                Some(s) => { number(s.vertices); number(s.indices) }
+                None => print_str(" none")
+            }
+        }
+        println()
+    }
+    expect(sweep.size(2usize, false, 4294967295usize, both) == None)
+    expect(sweep.size(4294967295usize, true, 4294967295usize, both) == None)
+}
+
+func main() -> i32 {
+    paths()
+    profiles()
+    slices()
+    own_frames()
+    sizes()
+    return 0i32
+}

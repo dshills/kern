@@ -1,0 +1,226 @@
+//! phase: 6
+//! expect: output sweep_shapes
+// std/sweep: a straight box, a bent strip, a smooth pipe along a spline, and
+// closed loops, flat and twisted, with seams that meet.
+module t
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/spline"
+import "std/sweep"
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func close(x: f64, y: f64) -> bool { return math.abs(x - y) < 0.000001f64 }
+func close3(a: geometry.Vec3, b: geometry.Vec3) -> bool { return a.subtract(b).length() < 0.000001f64 }
+
+struct Room {
+    frames: [32]sweep.Frame
+    scratch: [36]u32
+    vertices: [900]scene.Vertex
+    uvs: [900]scene.Vec2
+    indices: [2400]u32
+}
+
+func put(x: f32) {
+    // hundredths, without a negative zero
+    print_str(" ")
+    print_i64(i64(math.floor(f64(x) * 100.0f64 + 0.5f64)))
+}
+
+func show(room: view[Room], made: sweep.Size) {
+    for i in 0usize..made.vertices {
+        v := room.vertices[i]
+        print_u64(u64(i))
+        print_str(":")
+        for x in [v.position.x, v.position.y, v.position.z] { put(x) }
+        print_str(" |")
+        for x in [v.normal.x, v.normal.y, v.normal.z] { put(x) }
+        print_str(" |")
+        put(room.uvs[i].x)
+        put(room.uvs[i].y)
+        println()
+    }
+    for i in 0usize..made.indices {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(room.indices[i]))
+    }
+    println()
+}
+
+// sound tests what holds for every mesh.
+func sound(room: view[Room], made: sweep.Size) {
+    for i in 0usize..made.vertices { expect(scene.finite3(room.vertices[i].position) && scene.unit(room.vertices[i].normal)) }
+    for t in 0usize..made.indices / 3usize {
+        a := usize(room.indices[3usize * t])
+        b := usize(room.indices[3usize * t + 1usize])
+        c := usize(room.indices[3usize * t + 2usize])
+        expect(a < made.vertices && b < made.vertices && c < made.vertices)
+        o := wide(room.vertices[a].position)
+        face := wide(room.vertices[b].position).subtract(o).cross(wide(room.vertices[c].position).subtract(o))
+        expect(face.length() > 0.0f64)
+        for k in [a, b, c] { expect(face.dot(wide(room.vertices[k].normal)) > 0.5f64 * face.length()) }
+    }
+}
+
+func wide(v: scene.Vec3) -> geometry.Vec3 { return at(f64(v.x), f64(v.y), f64(v.z)) }
+
+func sweep_room(path: sweep.Path, n: usize, profile: view[]linalg.Vec2, surface: sweep.Surface, room: edit[Room]) -> sweep.Size {
+    match sweep.sweep_into(room.frames[0usize:n], path, profile, surface, room.scratch, room.vertices, room.uvs, room.indices) {
+        Ok(made) => {
+            sound(room, made)
+            return made
+        }
+        Err(e) => trap()
+    }
+}
+
+func box(room: edit[Room]) {
+    // forward is -z, so that the profile appears as drawn: x right and y up
+    list1 := [at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -4.0f64)]
+    match sweep.frames_from_points_into(list1, false, None, room.frames) {
+        Ok(path) => {
+            expect(!path.closed && path.length == 4.0f64 && path.twist == 0.0f64)
+            surface := sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: p(2.0f64, 1.0f64) }
+            // clockwise, and turned around below
+            list2 := [p(0.0f64, 0.0f64), p(0.0f64, 1.0f64), p(2.0f64, 1.0f64), p(2.0f64, 0.0f64)]
+            made := sweep_room(path, 2usize, list2, surface, room)
+            show(room, made)
+            // the other winding gives the same wall
+            wall := 2usize * 2usize * 4usize
+            var before: [16]scene.Vertex = zero()
+            for i in 0usize..wall { before[i] = room.vertices[i] }
+            outline1 := [p(0.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 1.0f64), p(0.0f64, 1.0f64)]
+            again := sweep_room(path, 2usize, outline1, surface, room)
+            for i in 0usize..wall { expect(before[i] == room.vertices[i]) }
+            expect(again == made && made.vertices == 24usize && made.indices == 36usize)
+        }
+        Err(e) => trap()
+    }
+}
+
+func strip(room: edit[Room]) {
+    // a road around a corner: the visible side is up, so x goes down
+    list3 := [at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -3.0f64), at(3.0f64, 0.0f64, -6.0f64)]
+    match sweep.frames_from_points_into(list3, false, None, room.frames) {
+        Ok(path) => {
+            list4 := [p(1.0f64, 0.0f64), p(0.0f64, 0.0f64), p(-1.0f64, 0.0f64)]
+            made := sweep_room(path, 3usize, list4, sweep.Surface { ring: false, caps: false, crease: 0.0f64, tile: p(1.0f64, 2.0f64) }, room)
+            show(room, made)
+        }
+        Err(e) => trap()
+    }
+}
+
+func round(size: f64) -> [12]linalg.Vec2 {
+    var ring: [12]linalg.Vec2 = zero()
+    for i in 0usize..12usize {
+        sc := linalg.sin_cos(2.0f64 * math.pi * f64(i) / 12.0f64)
+        ring[i] = p(size * sc.cos, size * sc.sin)
+    }
+    return ring
+}
+
+// pipe follows a spline that goes straight up in the middle.
+func pipe(room: edit[Room]) {
+    points := [at(0.0f64, 0.0f64, 0.0f64), at(2.0f64, 1.0f64, 0.0f64), at(2.0f64, 5.0f64, 0.0f64), at(4.0f64, 6.0f64, 2.0f64)]
+    var table: [49]f64 = zero()
+    var samples: [20]spline.PathSample = zero()
+    match spline.build_catmull_rom_arc_table_into(points, false, 16usize, table) {
+        Ok(arc) => {
+            match spline.catmull_rom_path_sample_uniform_into(points, false, arc, table, true, samples) {
+                Ok(n) => { }
+                Err(e) => trap()
+            }
+            match sweep.frames_from_samples_into(samples, false, None, room.frames) {
+                Ok(path) => {
+                    // the steps are a little shorter than the arcs
+                    expect(path.length < arc.total_length && path.length > 0.99f64 * arc.total_length)
+                    for i in 0usize..20usize {
+                        f := room.frames[i]
+                        expect(close(f.up.length(), 1.0f64) && close(f.up.dot(f.tangent), 0.0f64) && close3(f.tangent.cross(f.up), f.right))
+                    }
+                    pipe_mesh(path, room)
+                }
+                Err(e) => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func pipe_mesh(path: sweep.Path, room: edit[Room]) {
+    circle := round(0.25f64)
+    made := sweep_room(path, 20usize, circle, sweep.Surface { ring: true, caps: true, crease: math.pi, tile: p(1.0f64, 1.0f64) }, room)
+    // smooth: a corner has one normal, pointing away from the path
+    for i in 0usize..20usize {
+        for k in 0usize..12usize {
+            a := room.vertices[24usize * i + 2usize * k]
+            b := room.vertices[24usize * i + 2usize * ((k + 11usize) % 12usize) + 1usize]
+            expect(a == b)
+            expect(close3(wide(a.normal).scale(0.25f64), wide(a.position).subtract(room.frames[i].position)))
+        }
+        // 1.55 meters around take a texture of one meter twice
+        expect(room.uvs[24usize * i].y == 0.0f32 && room.uvs[24usize * i + 23usize].y == 2.0f32)
+    }
+    print_str("pipe ")
+    print_u64(u64(made.vertices))
+    print_str(" ")
+    print_u64(u64(made.indices))
+    println()
+}
+
+// loop is a closed path, which leaves its plane by lift.
+func loop(name: view[]u8, lift: f64, room: edit[Room]) {
+    var points: [24]geometry.Vec3 = zero()
+    for i in 0usize..24usize {
+        a := 2.0f64 * math.pi * f64(i) / 24.0f64
+        once := linalg.sin_cos(a)
+        twice := linalg.sin_cos(2.0f64 * a + 0.7f64)
+        points[i] = at(3.0f64 * once.cos + 0.5f64 * lift * twice.cos, lift * twice.sin, 3.0f64 * once.sin)
+    }
+    match sweep.frames_from_points_into(points, true, None, room.frames) {
+        Ok(path) => {
+            expect(path.closed)
+            // only a path that leaves its plane comes back turned
+            expect((lift == 0.0f64) == close(path.twist, 0.0f64))
+            outline2 := [p(-0.2f64, -0.1f64), p(0.2f64, -0.1f64), p(0.2f64, 0.1f64), p(-0.2f64, 0.1f64)]
+            made := sweep_room(path, 24usize, outline2, sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: p(1.0f64, 5.0f64) }, room)
+            // the last ring is the first one at the other end of the texture,
+            // and there are no caps
+            expect(made.vertices == 25usize * 8usize && made.indices == 24usize * 24usize)
+            for k in 0usize..8usize {
+                expect(room.vertices[24usize * 8usize + k] == room.vertices[k])
+                expect(room.uvs[k].x == 0.0f32 && room.uvs[24usize * 8usize + k].x == scene.vec2(f32(math.floor(path.length + 0.5f64)), 0.0f32).x)
+                expect(room.uvs[24usize * 8usize + k].y == room.uvs[k].y)
+            }
+            // less than one texture around still makes one
+            expect(room.uvs[7usize].y == 1.0f32)
+            // std/mesh finds nothing mirrored and nothing without a direction
+            var tangents: [200]scene.Tangent = zero()
+            var work: [400]mesh.Sum = zero()
+            match mesh.tangents(room.vertices[0usize:200usize], room.uvs[0usize:200usize], room.indices[0usize:576usize], tangents, work) {
+                Ok(r) => expect(r.skipped == 0usize && r.fallbacks == 0usize && r.mixed == 0usize)
+                Err(e) => trap()
+            }
+            for t in tangents { expect(t.w == 1.0f32) }
+            print_str(name)
+            print_str(" turns by")
+            put(f32(path.twist * path.length))
+            println()
+        }
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    var room: Room = zero()
+    box(room)
+    strip(room)
+    pipe(room)
+    loop("flat loop", 0.0f64, room)
+    loop("bent loop", 1.2f64, room)
+    return 0i32
+}
