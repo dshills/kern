@@ -56,7 +56,9 @@ a private test page. Distribute only the desired release HTML.
 
 All controls work with Tab and Enter or Space. Use the selected-road
 menu and arrow keys to reach any road without using the canvas. Select
-a car to inspect its road. Selection alone never closes it.
+a car to inspect its road. The rails follow your selection. If you select
+another road, the striped barriers stay on the closed road. Pick a
+barrier to select that road again.
 
 The bridge rows, selected flow and trip count cover the last 600 ticks,
 or the elapsed portion of the first minute. The reroute total includes
@@ -79,7 +81,9 @@ projecting balconies and the warehouses have high windows.
 
 **Step one tick** advances the river along with the cars. Orbit while
 paused to see the reflection change with your viewpoint while the wave
-pattern stays still.
+pattern stays still. At startup and after a manual step, the cars and
+river hold their positions until the next simulation tick. Smooth
+motion between ticks then resumes.
 
 ![The park on the east bank with the arch visible through the trees](../../../docs/images/metropolis-park.jpg)
 

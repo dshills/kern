@@ -61,6 +61,22 @@ automation was disabled. Safari wasm64 and the full Safari desktop
 matrix remain unverified. No physical iPhone was connected. Touch
 emulation does not qualify phone performance, orientation or recovery.
 
+## Scene updates after the desktop runs
+
+The timings and write counts below predate both changes. They describe
+the builds measured and do not establish a speedup for either change.
+
+- In `edb24a54`, setup and manual steps hold the displayed cars and river
+  steady until the next tick. While time accumulates, Kern skips all six
+  fleet batches and the river transform. During normal playback, a change
+  in the interpolation fraction alone still triggers those writes.
+- In `adf4b506`, after setup, a selection change updates the rails (batch
+  93) and a closure change updates the gates and stripes (91 and 92).
+  The focused test checks the emitted records, including a rejected
+  second closure. On builds with this change, run
+  `node tests/web-graphics/metropolis/highlight.mjs --target wasm32`
+  from the repository root and repeat with `--target wasm64`.
+
 ## Cars and park planting
 
 ![An amber cab passes the apartments and park on the east bank.](../images/metropolis-traffic.jpg)
