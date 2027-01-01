@@ -1,0 +1,112 @@
+// Scenes that send one grid of cells again in every frame, with other indices,
+// other vertices, or both. The pointer of the setup frame chooses the workload
+// with x and the size with y. Each frame depends only on its tick.
+module vertex_reuse
+import "std/scene"
+
+// Keep the order of run.mjs.
+const hole: u32 = 0u32  // one hidden cell moves
+const clip: u32 = 1u32  // columns appear, so the index count changes
+const sort: u32 = 2u32  // rows are drawn in another order
+const bend: u32 = 3u32  // nearly all vertices move
+const tail: u32 = 4u32  // only the last vertex moves
+const both: u32 = 5u32  // bend and hole
+const tail_hole: u32 = 6u32
+const remesh: u32 = 7u32  // another number of cells
+const resend: u32 = 8u32  // nothing changes
+
+struct State {
+    workload: u32
+    cells: usize
+    vertices: [16641]scene.Vertex
+    indices: [98304]u32
+}
+
+func put_vertices(out_vertices: edit[]scene.Vertex, n: usize, bow: f32) {
+    for j in 0usize..n + 1usize {
+        for i in 0usize..n + 1usize {
+            u := 2.0f32 * f32(i) / f32(n) - 1.0f32
+            v := 2.0f32 * f32(j) / f32(n) - 1.0f32
+            p := scene.xyz(u, v, bow * (u * u - v * v))
+            normal := scene.normalized(scene.xyz(-2.0f32 * bow * u, 2.0f32 * bow * v, 1.0f32))
+            out_vertices[j * (n + 1usize) + i] = scene.vertex(p, normal)
+        }
+    }
+}
+
+// Writes the first columns of each row, starting with the given row. Returns
+// the number of indices.
+func put_indices(out_indices: edit[]u32, n: usize, columns: usize, first: usize) -> usize {
+    var at: usize = 0usize
+    for row in 0usize..n {
+        j := (row + first) % n
+        for i in 0usize..columns {
+            a := u32(j * (n + 1usize) + i)
+            c := a + u32(n) + 1u32
+            out_indices[at] = a
+            out_indices[at + 1usize] = a + 1u32
+            out_indices[at + 2usize] = c + 1u32
+            out_indices[at + 3usize] = a
+            out_indices[at + 4usize] = c + 1u32
+            out_indices[at + 5usize] = c
+            at = at + 6usize
+        }
+    }
+    return at
+}
+
+func send(s: edit[scene.Writer], state: edit[State], tick: u32) -> Result[(), scene.Error] {
+    w := state.workload
+    step := usize(tick)
+    var n: usize = state.cells
+    if w == remesh && step % 2usize == 1usize { n = n / 2usize }
+    var bow: f32 = 0.125f32
+    if w == bend || w == both { bow = 0.125f32 + f32(tick % 64u32) / 512.0f32 }
+    var columns: usize = n
+    if w == clip { columns = n / 2usize + step % (n / 2usize) }
+    var first: usize = 0usize
+    if w == sort { first = step % n }
+    put_vertices(state.vertices, n, bow)
+    count := put_indices(state.indices, n, columns, first)
+    points := (n + 1usize) * (n + 1usize)
+    if w == tail || w == tail_hole {
+        v := state.vertices[points - 1usize]
+        z := v.position.z + f32(tick % 16u32) / 64.0f32
+        state.vertices[points - 1usize] = scene.vertex(scene.xyz(v.position.x, v.position.y, z), v.normal)
+    }
+    if w == hole || w == both || w == tail_hole {
+        // Two degenerate triangles remove a cell and keep the index count.
+        at := 6usize * ((n + 1usize) * (step % n))
+        for i in 0usize..6usize { state.indices[at + i] = 0u32 }
+    }
+    return s.indexed(scene.geometry(1u32), state.vertices[0usize:points], state.indices[0usize:count])
+}
+
+func setup(s: edit[scene.Writer], state: edit[State]) -> Result[(), scene.Error] {
+    finish := scene.material(2u32)
+    s.standard(finish, scene.rgb(0.2f32, 0.5f32, 0.7f32), 0.5f32, 0.0f32)?
+    s.ambient(scene.node(4u32), scene.white(), 0.6f32)?
+    s.directional(scene.node(5u32), scene.white(), 2.5f32, scene.xyz(-0.48f32, -0.64f32, -0.6f32))?
+    s.orbit_camera(scene.node(6u32), scene.xyz(0.0f32, 0.0f32, 3.0f32))?
+    send(s, state, 0u32)?
+    return s.mesh(scene.node(3u32), scene.root(), scene.geometry(1u32), finish)
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup {
+        if !(frame.x >= 0.0f32 && frame.x <= f32(resend)) { return Err(scene.Error.Application) }
+        state.workload = u32(frame.x)
+        state.cells = 64usize
+        if frame.y == 1.0f32 { state.cells = 16usize }
+        if frame.y == 2.0f32 { state.cells = 128usize }
+        return setup(s, state)
+    }
+    return send(s, state, frame.tick)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 1048576u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
