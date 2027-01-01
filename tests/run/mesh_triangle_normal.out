@@ -1,0 +1,10 @@
+ordinary: skipped 0 agree true
+at the limit: skipped 1 agree true
+just above it: skipped 0 agree true
+collinear: skipped 1 agree true
+two corners equal: skipped 1 agree true
+a point: skipped 1 agree true
+smallest: skipped 0 agree true
+largest: skipped 0 agree true
+thin triangles agree true
+some skipped, some not true

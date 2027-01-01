@@ -47,7 +47,7 @@ func TestMeshSelfhostFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mesh_normals", "mesh_tangents"} {
+	for _, name := range []string{"mesh_normals", "mesh_tangents", "mesh_triangle_normal"} {
 		want, err := os.ReadFile(filepath.Join("run", name+".out"))
 		if err != nil {
 			t.Fatal(err)

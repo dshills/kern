@@ -160,16 +160,16 @@ func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32
     used := 0usize
     for t in 0usize..len(indices) / 3usize {
         corners := [indices[3usize * t], indices[3usize * t + 1usize], indices[3usize * t + 2usize]]
-        match mesh.triangle(vertices[usize(corners[0usize])].position, vertices[usize(corners[1usize])].position, vertices[usize(corners[2usize])].position) {
-            Some(face) => {
+        match mesh.triangle_normal(vertices[usize(corners[0usize])].position, vertices[usize(corners[1usize])].position, vertices[usize(corners[2usize])].position) {
+            Some(normal) => {
                 for j in 0usize..3usize {
                     from := u32(mesh.group_of(groups, usize(corners[j])))
                     to := u32(mesh.group_of(groups, usize(corners[(j + 1usize) % 3usize])))
                     if from < to {
-                        work[used] = Side { a: from, b: to, forward: true, normal: face.normal }
+                        work[used] = Side { a: from, b: to, forward: true, normal: normal }
                         used = used + 1usize
                     } else if to < from {
-                        work[used] = Side { a: to, b: from, forward: false, normal: face.normal }
+                        work[used] = Side { a: to, b: from, forward: false, normal: normal }
                         used = used + 1usize
                     }
                 }
@@ -322,8 +322,8 @@ func grouped_links(vertices: view[]scene.Vertex, indices: view[]u32, groups: vie
     // opposed is the direction of the side: true from b to a.
     for t in 0usize..triangles {
         corners := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
-        match mesh.triangle(vertices[corners[0usize]].position, vertices[corners[1usize]].position, vertices[corners[2usize]].position) {
-            Some(face) => {
+        match mesh.triangle_normal(vertices[corners[0usize]].position, vertices[corners[1usize]].position, vertices[corners[2usize]].position) {
+            Some(normal) => {
                 point := mesh.wide(vertices[corners[0usize]].position)
                 if result.faces == 0usize {
                     low = point
@@ -346,7 +346,7 @@ func grouped_links(vertices: view[]scene.Vertex, indices: view[]u32, groups: vie
                         used = used + 1usize
                     }
                 }
-                faces[result.faces] = Face { point: point, normal: face.normal }
+                faces[result.faces] = Face { point: point, normal: normal }
                 result.faces = result.faces + 1usize
             }
             None => result.skipped = result.skipped + 1usize

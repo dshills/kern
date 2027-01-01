@@ -24,6 +24,7 @@ func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u
 
 | Function | Result | Scratch storage, for `n` vertices |
 | --- | --- | --- |
+| `triangle_normal(a, b, c)` | Returns the unit face normal for three finite `scene.Vec3` positions, or `None` for the same degenerate faces skipped by `triangle`. Skips computing corner angles. | none |
 | `normals(vertices, indices, work)` | Writes each vertex's normal. Vertices with different indices stay separate. | `n` `Sum`s |
 | `weld(vertices, groups, work)` | Groups vertices at equal positions and returns the number of groups. | `n` `Key`s |
 | `smooth_normals(vertices, indices, groups, work)` | Writes each vertex's normal, averaged over its group. | `n` `Sum`s |

@@ -72,6 +72,15 @@ func larger(a: f64, b: f64) -> f64 {
     return b
 }
 
+// longest_side is the length of the longest of a triangle's edges.
+func longest_side(ab: geometry.Vec3, ac: geometry.Vec3, bc: geometry.Vec3) -> f64 {
+    return sqrt(larger(ab.dot(ab), larger(ac.dot(ac), bc.dot(bc))))
+}
+
+// too_thin reports whether rounding decides the direction of a triangle.
+// area is the length of the cross product once the longest edge is 1.
+func too_thin(area: f64) -> bool { return area <= flat }
+
 // triangle is None when the three points are equal, collinear, or so close
 // to it that rounding decides the direction.
 func triangle(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> Option[Triangle] {
@@ -79,20 +88,35 @@ func triangle(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> Option[Triangle] {
     ab := wide(b).subtract(p)
     ac := wide(c).subtract(p)
     bc := ac.subtract(ab)
-    longest := sqrt(larger(ab.dot(ab), larger(ac.dot(ac), bc.dot(bc))))
+    longest := longest_side(ab, ac, bc)
     if longest == 0.0f64 { return None }
     ab = ab.over(longest)
     ac = ac.over(longest)
     bc = bc.over(longest)
     normal := ab.cross(ac)
     area := normal.length()
-    if area <= flat { return None }
+    if too_thin(area) { return None }
     return Some(Triangle {
         ab: ab,
         ac: ac,
         normal: normal.over(area),
         angles: [linalg.atan2_f64(area, ab.dot(ac)), linalg.atan2_f64(area, -ab.dot(bc)), linalg.atan2_f64(area, ac.dot(bc))],
     })
+}
+
+// triangle_normal is the normal of triangle(a, b, c), or None when that is
+// None, without the cost of the angles. Keep their arithmetic the same.
+func triangle_normal(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> Option[geometry.Vec3] {
+    p := wide(a)
+    ab := wide(b).subtract(p)
+    ac := wide(c).subtract(p)
+    bc := ac.subtract(ab)
+    longest := longest_side(ab, ac, bc)
+    if longest == 0.0f64 { return None }
+    normal := ab.over(longest).cross(ac.over(longest))
+    area := normal.length()
+    if too_thin(area) { return None }
+    return Some(normal.over(area))
 }
 
 // along is None when the texture coordinates are equal, collinear or nearly

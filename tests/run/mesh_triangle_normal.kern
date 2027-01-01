@@ -1,0 +1,102 @@
+//! phase: 6
+//! expect: output mesh_triangle_normal
+// std/mesh: triangle_normal must accept the same triangles as triangle and
+// give the same normal. std/edges relies on it to skip what std/mesh skips.
+module t
+import "std/edges"
+import "std/mesh"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func at(p: scene.Vec3) -> scene.Vertex { return scene.vertex(p, scene.uniform(0.0f32)) }
+
+func agree(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> bool {
+    match mesh.triangle(a, b, c) {
+        Some(t) => {
+            match mesh.triangle_normal(a, b, c) {
+                Some(n) => return n.x == t.normal.x && n.y == t.normal.y && n.z == t.normal.z
+                None => return false
+            }
+        }
+        None => {
+            match mesh.triangle_normal(a, b, c) {
+                Some(n) => return false
+                None => return true
+            }
+        }
+    }
+}
+
+// skips is how many of the one triangle extract and prepare both leave out.
+func skips(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> usize {
+    vertices := [at(a), at(b), at(c)]
+    indices := [0u32, 1u32, 2u32]
+    var results: [3]edges.Edge = zero()
+    var work: [3]edges.Side = zero()
+    var faces: [1]edges.Face = zero()
+    var links: [3]edges.Link = zero()
+    extracted := 7usize
+    match edges.extract(vertices, indices, 1.0f64, results, work) {
+        Ok(r) => extracted = r.skipped
+        Err(e) => { }
+    }
+    match edges.prepare(vertices, indices, faces, links) {
+        Ok(r) => { if r.skipped == extracted { return extracted } }
+        Err(e) => { }
+    }
+    return 9usize
+}
+
+func show(label: view[]u8, a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) {
+    print_str(label)
+    put(": skipped ", skips(a, b, c))
+    print_str(" agree ")
+    print_bool(agree(a, b, c) && agree(b, c, a) && agree(c, b, a))
+    println()
+}
+
+func random(state: edit[u32]) -> f32 {
+    state = wrapping_add(wrapping_mul(state, 1664525u32), 1013904223u32)
+    return f32(state >> 8u32) / 16777216.0f32
+}
+
+func main() -> i32 {
+    o := scene.xyz(0.0f32, 0.0f32, 0.0f32)
+    x := scene.xyz(1.0f32, 0.0f32, 0.0f32)
+    // The longest edge is 1, so the height decides. mesh.flat is 2^-20, and
+    // the next f32 above it is usable.
+    limit := 0.00000095367431640625f32
+    show("ordinary", o, x, scene.xyz(0.5f32, 1.0f32, 0.0f32))
+    show("at the limit", o, x, scene.xyz(0.5f32, limit, 0.0f32))
+    show("just above it", o, x, scene.xyz(0.5f32, limit * 1.00000011920928955078125f32, 0.0f32))
+    show("collinear", o, x, scene.xyz(0.5f32, 0.0f32, 0.0f32))
+    show("two corners equal", o, x, x)
+    show("a point", x, x, x)
+    tiny := 0.0000000000000000000000000000000000000000000014012984643f32
+    show("smallest", o, scene.xyz(tiny, 0.0f32, 0.0f32), scene.xyz(0.0f32, tiny, 0.0f32))
+    huge := 340282346638528859811704183484516925440.0f32
+    show("largest", scene.xyz(-huge, -huge, 0.0f32), scene.xyz(huge, -huge, 0.0f32), scene.xyz(huge, huge, 0.0f32))
+
+    // Thin triangles in every direction, up to three times the limit.
+    state := 1u32
+    same := true
+    skipped := 0usize
+    for i in 0usize..2000usize {
+        a := scene.xyz(random(state), random(state), random(state))
+        b := scene.xyz(random(state), random(state), random(state))
+        t := random(state)
+        h := random(state) * 3.0f32 * limit
+        c := scene.xyz(a.x + (b.x - a.x) * t + h, a.y + (b.y - a.y) * t - h, a.z + (b.z - a.z) * t)
+        if !agree(a, b, c) { same = false }
+        match mesh.triangle_normal(a, b, c) {
+            Some(n) => { }
+            None => skipped = skipped + 1usize
+        }
+    }
+    check("thin triangles agree", same)
+    check("some skipped, some not", skipped > 100usize && skipped < 1900usize)
+    return 0i32
+}
