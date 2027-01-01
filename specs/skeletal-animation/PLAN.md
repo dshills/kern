@@ -135,7 +135,7 @@ targets must produce finite poses and measurable residuals.
   explicitly. Verify recovery, pause, picking and the 10,000-step run.
 - [x] Publish module guides, asset preparation steps, a runnable example,
   supported limits, performance data and known visual limitations.
-- [ ] Run the existing graphics qualification suite as well as new tests.
+- [x] Run the existing graphics qualification suite (CI profile) as well as new tests.
 
 The [inspector](../../examples/web-graphics/wildlife/README.md#inspect-a-pose)
 shares the live rig. The [asset guide](../../docs/guides/skeletal-animation.md),
@@ -149,7 +149,7 @@ generates walk, stop and idle procedurally. Only the
 uses a masked clip. The scene meets the behavioral goal without
 the three separate clips specified above.
 
-Chrome exercised both hosts and the graphics suite passed `--fast`. The
+Chrome exercised both hosts. The graphics suite passed `--fast` and `--ci`. The
 [Safari run](../../docs/reports/skeletal-animation.md#foreleg-revision) stopped before
 rendering because remote automation was disabled. Desktop qualification
 remains open. Physical iOS is untested.

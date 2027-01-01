@@ -260,7 +260,11 @@ and 0.176 ms respectively for four actors. Use the same compiler for comparisons
 
 The existing `scripts/test-web-graphics.sh --fast` suite passed on this
 checkout with Wasmtime 51.0.0, 259 Node tests and 31 verified artifact files.
-This run excludes Safari and physical iOS.
+The broader `scripts/test-web-graphics.sh --ci` run on isolated commit
+`9dea5a80` also passed all 259 Node tests with zero skips and verified
+31 artifacts. Chromium 159.0.8154.113 and Firefox 148.0.2 passed the
+profile’s WebGPU and WebGL 2 checks. Neither profile covers Safari or
+physical iOS. The separate strict Firefox shadow check is described below.
 
 ### Shared Wildlife viewer
 
