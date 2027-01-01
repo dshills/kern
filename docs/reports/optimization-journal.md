@@ -3334,3 +3334,37 @@ Both Linux and M4 Pro passed 196 release compiler tests, parallel code
 generation, build and runtime cache, and shifted trap/backtrace checks.
 The M4 Pro exercises the existing Mach-O probe. The Linux path was
 confirmed with a process trace showing the driver query and direct ld.
+
+### Linux debug startup and alternate linker trial
+
+Replayed the 16 scale-one debug LLVM units on the Ryzen 7 9800X3D with
+Clang 18.1.3. Two warmups then 15 rounds with reversed order on alternate
+rounds. A batch of minimal IR files took 16.93 ms including process launch,
+IR reading, trivial code generation and object writes. The real units took
+52.38 ms through Clang and 51.71 ms replaying the exact cc1 jobs. All
+corresponding objects matched. Rejected direct cc1 invocation on Linux.
+It still loads the same LLVM libraries in every process.
+
+In scratch, extended the dev linker preference to split debug builds.
+Gold was available on this host, LLD was not. Twelve alternating pairs
+after two warmups against the direct GNU ld path in fdddca6, median ms.
+Generated 112.77 → 106.10 (12 wins), krg 76.53 → 71.43 (9),
+ksort 51.52 → 46.39 (12), kawk 91.80 → 90.08 (7). Generated checksums,
+tool help output and statuses, krg search results, ksort spill checks
+and gzip round trips matched. Both products retained PIE, non-executable
+stack, RELRO and the x86-64 baseline note. Gold differed in segment
+layout including no separate GNU_PROPERTY program header. Keep the
+system linker for ordinary builds pending broader compatibility testing.
+The existing dev preference is unchanged.
+
+### Darwin debug fallback parity
+
+Empty CCC_OVERRIDE_OPTIONS still prints a Clang diagnostic. That prevents
+preprocessed runtime reuse and can put C and Kern IR together in one
+Clang job, passing the IR selector flag to C. Applying the flag to the
+cached C job did not fix this fallback. Instead compile the single IR
+module separately when the normal debug runtime path has raw C. Both
+Homebrew and Apple Clang parity checks now pass, including overrides,
+along with build cache, runtime cache and parallel compilation tests.
+Verified narrow stack arguments with a relocated self-hosted compiler,
+Go seed and LLVM worker. The test now supplies its own runtime root.
