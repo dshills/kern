@@ -193,6 +193,69 @@ impl Graph {
         self.include_buf(path, expected, standard, src, errors)
     }
 
+    // The caller matched the bytes and path at this discovery position.
+    // Leave a rejected module in its old slot for error recovery.
+    func reuse_unit(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) {
+        i := self.files.len()
+        mid := 0usize
+        match self.prior.get(i) {
+            Some(prev) => {
+                match resolve_module_id(self.files.as_view(), self.mod_by_name, self.std_by_name, self.dir_to_mod, path, expected, standard, prev.ast, errors) {
+                    Some(id) => mid = id
+                    None => return
+                }
+            }
+            None => return
+        }
+        match replace(self.prior.at(i), None) {
+            Some(prev) => {
+                self.reused = self.reused + 1usize
+                prev.mid = mid
+                prev.partial = false
+                prev.dirty.clear()
+                self.files.push(prev)
+                self.record_unit(path, standard, mid, i)
+            }
+            None => {}
+        }
+    }
+
+    // Only scan a contiguous group of imported files whose discovery
+    // slots still match. Entry siblings, overlays and watch snapshots
+    // need the ordinary loader's additional filtering or byte copies.
+    func scan_import(edit self, paths: view[Vec[Vec[u8]]], alias: view[]u8, errors: edit[Diagnostics]) -> usize {
+        first := self.files.len()
+        if paths.len() < 48usize || first + paths.len() > self.prior.len() ||
+            self.snapshot || self.overlays.len() != 0usize { return 0usize }
+        for i in 0usize..paths.len() {
+            with path := paths.get(i).as_view() {
+                if lookup(self.file_table, path) != 0usize { return 0usize }
+                match self.prior.get(first + i) {
+                    Some(prev) => { if prev.standard || !prev.path.equals(path) { return 0usize } }
+                    None => return 0usize
+                }
+            }
+        }
+        changes := Vec[ChangedSource].new()
+        if !scan_sources(self.prior, "", first, first + paths.len(), self.scratch, changes) { return 0usize }
+        next := 0usize
+        for i in 0usize..paths.len() {
+            // A rejected file leaves the next discovery position open.
+            if self.files.len() != first + i { return i }
+            with path := paths.get(i).as_view() {
+                if next < changes.len() && changes.get(next).file == first + i {
+                    self.include_buf(path, alias, false, changes.at(next).data, errors)
+                    next = next + 1usize
+                } else {
+                    self.sources.push(str.String.from(path))
+                    self.file_table.insert(path, 1usize)
+                    self.reuse_unit(path, alias, false, errors)
+                }
+            }
+        }
+        return paths.len()
+    }
+
     func include_buf(edit self, path: view[]u8, expected: view[]u8, standard: bool, src: edit[Vec[u8]], errors: edit[Diagnostics]) {
         if standard && str.equal(expected, "core") {
             // Hash before selecting the debug or release handle layout.
@@ -211,36 +274,11 @@ impl Graph {
         i := self.files.len()
         if i < self.prior.len() {
             hit := false
-            mid := 0usize
             match self.prior.get(i) {
-                Some(prev) => {
-                    hit = prev.standard == standard && prev.path.equals(path) && str.equal(prev.ast.source(), src.as_view())
-                    // A rejected module never occupies a discovery slot.
-                    // Leave its tree in the old snapshot for recovery.
-                    if hit {
-                        match resolve_module_id(self.files.as_view(), self.mod_by_name, self.std_by_name, self.dir_to_mod, path, expected, standard, prev.ast, errors) {
-                            Some(id) => mid = id
-                            None => return
-                        }
-                    }
-                }
+                Some(prev) => hit = prev.standard == standard && prev.path.equals(path) && str.equal(prev.ast.source(), src.as_view())
                 None => {}
             }
-            if hit {
-                mid_ok := false
-                match replace(self.prior.at(i), None) {
-                    Some(prev) => {
-                        self.reused = self.reused + 1usize
-                        prev.mid = mid
-                        prev.partial = false
-                        prev.dirty.clear()
-                        self.files.push(prev)
-                        mid_ok = true
-                    }
-                    None => {}
-                }
-                if mid_ok { self.record_unit(path, standard, mid, i); return }
-            }
+            if hit { self.reuse_unit(path, expected, standard, errors); return }
         }
         end := src.len()
         if self.trial_headers { end = import_header(src.as_view()) }
@@ -428,8 +466,10 @@ func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, entr
                 Some(log) => record_directory(log, dir, tests, paths)
                 None => {}
             }
-            for path in paths.as_view() {
-                if !g.add_file(path.as_view(), alias, false, true, entry, errors) { g.check_listing = None; return false }
+            start := 0usize
+            if !entry { start = g.scan_import(paths, alias, errors) }
+            for i in start..paths.len() {
+                if !g.add_file(paths.get(i).as_view(), alias, false, true, entry, errors) { g.check_listing = None; return false }
             }
             return paths.len() != 0usize
         }

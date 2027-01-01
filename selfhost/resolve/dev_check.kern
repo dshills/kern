@@ -64,6 +64,40 @@ func append_scan_result(res: own ScanRangeResult, dst: edit[Vec[ChangedSource]])
     return true
 }
 
+// Workers compare bytes only. Join in file order so changed sources and
+// any subsequent diagnostics follow the original discovery order.
+func scan_sources(files: view[Vec[Option[Unit]]], core_raw: view[]u8, lo: usize, hi: usize,
+                  scratch: edit[Vec[u8]], changed_src: edit[Vec[ChangedSource]]) -> bool {
+    scan_ok := true
+    n_files := hi - lo
+    if n_files >= 48usize {
+        q1 := lo + n_files / 4usize
+        q2 := lo + n_files / 2usize
+        q3 := lo + (n_files * 3usize) / 4usize
+        with scope := thread.scope() {
+            t1 := scope.spawn(scan_file_range, files, core_raw, q1, q2)
+            t2 := scope.spawn(scan_file_range, files, core_raw, q2, q3)
+            t3 := scope.spawn(scan_file_range, files, core_raw, q3, hi)
+            scan_ok = scan_file_range_into(files, core_raw, lo, q1, scratch, changed_src)
+            match move t1 {
+                Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                Err(e) => { if !scan_file_range_into(files, core_raw, q1, q2, scratch, changed_src) { scan_ok = false } }
+            }
+            match move t2 {
+                Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                Err(e) => { if !scan_file_range_into(files, core_raw, q2, q3, scratch, changed_src) { scan_ok = false } }
+            }
+            match move t3 {
+                Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
+                Err(e) => { if !scan_file_range_into(files, core_raw, q3, hi, scratch, changed_src) { scan_ok = false } }
+            }
+        }
+    } else {
+        scan_ok = scan_file_range_into(files, core_raw, lo, hi, scratch, changed_src)
+    }
+    return scan_ok
+}
+
 struct DevCheckCache nocopy {
     idx: Index
     typing: Typing
@@ -638,33 +672,7 @@ impl DevSession {
                     return Ok(None)
                 }
                 changed_src := Vec[ChangedSource].new()
-                scan_ok := true
-                n_files := self.last.len()
-                if n_files >= 48usize {
-                    q1 := n_files / 4usize
-                    q2 := n_files / 2usize
-                    q3 := (n_files * 3usize) / 4usize
-                    with scope := thread.scope() {
-                        t1 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q1, q2)
-                        t2 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q2, q3)
-                        t3 := scope.spawn(scan_file_range, self.last, cache.core_raw.as_view(), q3, n_files)
-                        scan_ok = scan_file_range_into(self.last, cache.core_raw.as_view(), 0usize, q1, cache.scratch, changed_src)
-                        match move t1 {
-                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
-                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q1, q2, cache.scratch, changed_src) { scan_ok = false } }
-                        }
-                        match move t2 {
-                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
-                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q2, q3, cache.scratch, changed_src) { scan_ok = false } }
-                        }
-                        match move t3 {
-                            Ok(h) => { if !append_scan_result(h.get(), changed_src) { scan_ok = false } }
-                            Err(e) => { if !scan_file_range_into(self.last, cache.core_raw.as_view(), q3, n_files, cache.scratch, changed_src) { scan_ok = false } }
-                        }
-                    }
-                } else {
-                    scan_ok = scan_file_range_into(self.last, cache.core_raw.as_view(), 0usize, n_files, cache.scratch, changed_src)
-                }
+                scan_ok := scan_sources(self.last, cache.core_raw.as_view(), 0usize, self.last.len(), cache.scratch, changed_src)
                 if !scan_ok {
                     return Ok(None)
                 }

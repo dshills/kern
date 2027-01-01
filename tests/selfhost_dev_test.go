@@ -1052,3 +1052,50 @@ func main() -> i32 { return 0i32 }
 		}
 	}
 }
+
+func TestSelfhostDevLargeImportRerun(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "parts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", "module app\nimport \"parts\"\nfunc total() -> u64 { return parts.F00()+parts.F13()+parts.F26()+parts.F52() }\n")
+	write("app_test.kern", "module app\nfunc test_sum() { expect(total() == 4u64) }\nfunc test_other() {}\n")
+	part := func(i int, module, value string) {
+		t.Helper()
+		write(fmt.Sprintf("parts/p%02d.kern", i), fmt.Sprintf("module %s\nfunc F%02d() -> u64 { return %s }\n", module, i, value))
+	}
+	for i := 0; i < 53; i++ {
+		part(i, "parts", "1u64")
+	}
+	dev := nativeDev(t, dir, "--stdio", "--affected", "--explain")
+	expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+	expectSelection(t, dev("test"), "unchanged", 2, 0, 0)
+	// Different bytes in each quarter, with no size or mtime change.
+	for _, i := range []int{0, 13, 26, 52} {
+		path := filepath.Join(dir, fmt.Sprintf("parts/p%02d.kern", i))
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part(i, "parts", "2u64")
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectSelection(t, dev("test"), "affected", 0, 1, 1, "sum")
+	// A rejected module leaves its discovery slot open. Later diagnostics
+	// must match a fresh load, and a repair must recover the old snapshot.
+	part(13, "other", "2u64")
+	part(52, "parts", ")")
+	want := clean(2, nil, "test")
+	if r := dev("test"); r.OK || len(want) < 2 || !reflect.DeepEqual(r.Diagnostics, want) {
+		t.Fatalf("warm diagnostics %+v, clean %+v", r.Diagnostics, want)
+	}
+	for _, i := range []int{0, 13, 26, 52} {
+		part(i, "parts", "1u64")
+	}
+	expectSelection(t, dev("test"), "affected", 1, 0, 1, "sum")
+	part(53, "parts", "1u64")
+	expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+}

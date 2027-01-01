@@ -2813,3 +2813,33 @@ was flat (4.178 to 4.194 ms, 56/96 wins). No claim of faster edits.
 Mac and Linux passed affected selection and runtime input tests, including
 fresh failures with unchanged source and deleting a saved regression.
 No new M1 measurements.
+
+### Parallel validation for large imported modules
+
+An instrumented M4 Pro native session on d7135852 reran test_bad_lexeme
+in the compiler 24 times including startup. After warmup, project reading
+took 5.10 ms and test observation 4.06 ms (separate phase medians). The
+runtime reader overlapped the source reads and added only 11 µs at join.
+
+Reuse the warm checker's four-way byte comparison for imported directories
+with at least 48 matching discovery slots. Workers return changed bytes.
+The main thread still resolves membership, parses edits and reports errors
+in order. New paths, watch snapshots, overlays and read errors use the
+ordinary loader. A rejected file returns the remaining suffix to that
+loader because the discovery positions can now differ.
+
+Native jit_standby.py --workloads selfhost --rounds 10, one passing test
+per request with --affected, paired medians in milliseconds.
+
+| Host | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| M4 Pro | 10.698 | 8.667 | 39/40 |
+| Linux x86-64 | 2.214 | 2.127 | 36/40 |
+
+Alternating resident sessions on the M4 also improved from 11.280 to
+9.044 ms (40/40). This targets large imports. Small modules retain serial
+reads. Both machines passed dev, LSP, resolution and affected krg checks.
+A 53-file regression exercises same-size edits with restored timestamps
+in all four partitions, diagnostic parity after a rejected module,
+repair and new files. Mac stages 2 and 3 matched and 191 compiler tests
+passed. No new M1 timings.
