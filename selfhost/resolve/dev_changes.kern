@@ -228,8 +228,11 @@ impl Graph {
 func same_except_bodies(more: view[Unit], less: view[Unit], extra: usize) -> bool {
     a := Vec[DevBody].new()
     b := Vec[DevBody].new()
-    if !more.spans(more.ast.declarations(), 0usize, false, a) ||
-        !less.spans(less.ast.declarations(), 0usize, false, b) { return false }
+    // The cached checker already ruled out dependent operations in
+    // unchanged bodies. Edited files get a fresh semantic check below.
+    skip_instance_scan := true
+    if !more.collect_spans(more.ast.declarations(), 0usize, false, a, skip_instance_scan) ||
+        !less.collect_spans(less.ast.declarations(), 0usize, false, b, skip_instance_scan) { return false }
     x := 0usize
     y := 0usize
     j := 0usize
@@ -299,7 +302,6 @@ impl Graph {
         retained := 0usize
         instances := false
         for i in 0usize..self.files.len() {
-            if !self.files.get(i).standard && (!self.files.at(i).dev_meta(instances) || instances) { return false }
             match self.prior.get(i) {
                 Some(old) => {
                     with f := self.files.get(i) {
@@ -319,7 +321,10 @@ impl Graph {
                         }
                     }
                 }
-                None => retained = retained + 1usize
+                None => {
+                    retained = retained + 1usize
+                    if !self.files.get(i).standard && (!self.files.at(i).dev_meta(instances) || instances) { return false }
+                }
             }
         }
         if retained != self.reused || name.len() == 0usize || !self.isolated_name(name.as_view()) { return false }

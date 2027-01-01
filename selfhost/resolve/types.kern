@@ -412,6 +412,10 @@ func check_typed_program(g: view[Graph], idx: view[Index], c: edit[Typing], show
 
 func check_into(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], executable: edit[ir.Program]) {
     check_semantics(g, idx, c, show, emit, report, errors)
+    finish_check(g, idx, c, emit, report, tests, filter, errors, split, units, gate, executable)
+}
+
+func finish_check(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], executable: edit[ir.Program]) {
     if errors.len() != 0usize { return }
     checking := emit == CHECK_ONLY || emit == CHECK_SOURCE
     if checking || emit == EMIT_TESTS {

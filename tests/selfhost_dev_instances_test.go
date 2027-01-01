@@ -136,3 +136,42 @@ func main() { relay[%s]() }
 	check("T", "Hooks", 2)
 	check("u64", "Hooks", 0)
 }
+
+// A helper can introduce an obligation in a library that had none.
+// The only concrete instantiation here lives in the unchanged caller.
+func TestSelfhostDevGenericHelperExtraction(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	const caller = "module app\nimport \"lib\"\nfunc main() { x := Mutex.new(5u64); lib.Inspect(x) }\n"
+	write("app.kern", caller)
+	const original = "module lib\nfunc Inspect[T](x: view[T]) { var buf: [4]u8 = zero() }\n"
+	const refactor = "module lib\nfunc extracted[T](x: view[T]) { %s }\nfunc Inspect[T](x: view[T]) { extracted(x) }\n"
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(lib string, status int) {
+		t.Helper()
+		write("lib/lib.kern", lib)
+		r := dev("check")
+		ref := run(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, ref) {
+			t.Fatalf("session %+v, clean %+v", r.Diagnostics, ref)
+		}
+		if status != 0 && (len(ref) != 1 || ref[0].Code != "CONSTRAINT_UNSATISFIED") {
+			t.Fatalf("unexpected diagnostic %+v", ref)
+		}
+	}
+	copying := fmt.Sprintf(refactor, "y := copy(x)")
+	fixed := fmt.Sprintf(refactor, "var buf: [4]u8 = zero()")
+	check(original, 0)
+	check(copying, 2)
+	check(fixed, 0)
+	check(original, 0)
+	write("app.kern", "module app\nimport \"lib\"\nfunc main() { x := Box.new(5u64); lib.Inspect(x) }\n")
+	check(original, 0)
+	check(copying, 0)
+	write("app.kern", caller)
+	check(copying, 2)
+	check(original, 0)
+}

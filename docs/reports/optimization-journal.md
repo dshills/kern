@@ -4329,3 +4329,38 @@ release compiler tests and the development, checked loop, checked sum
 and vector resize groups. Repeated the focused generic tests three times
 on each host, including a fixed zero changing to zero[T] through a relay,
 a new deep copy with an unchanged Mutex caller, errors and repairs.
+
+## 2027-01-01 · Structural edits in generic code
+
+Use the previous type check to qualify single-helper edits even when
+a changed file contains generic code. Check every changed body. If a
+new operation requires concrete specialization, restore full resolution
+and typing before lowering any caller. Keep the conservative fallback
+for a prior specialization requirement or a potentially dependent
+operation in an unchanged file.
+
+Ran bench/dev/selfhost_check_edits.py against 21ff9abb for 16 alternating
+pairs per edit, checking diagnostics on every edit and revert. Median
+times in ms for adding a helper and calling it in the same edit.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 1.301 → 1.305 | 1.734 → 1.640 |
+| Forge | 1.116 → 1.115 | 1.430 → 1.397 |
+| kcache | 3.429 → 1.632 | 3.834 → 1.995 |
+| Compiler | 5.829 → 5.813 | 7.335 → 7.299 |
+
+kcache improved in all pairs on both hosts for helper edits and for
+standalone additions (3.425 → 1.596 on Linux and 3.999 → 1.967 on M4).
+The cheaper Linux kcache body edit moved from 0.217 to 0.225 ms with
+eight wins. Compiler structural edits still exceed 5 ms.
+
+A negative control disabled the retry in scratch builds on both hosts.
+Extracting a deep copy of a generic argument with an unchanged Mutex
+caller produced INTERNAL at the caller instead of CONSTRAINT_UNSATISFIED
+at the copy. The regression compares against a fresh check on extraction,
+repair, a valid Box instantiation and a later caller change.
+
+The local Go checker accepted selfhost/main.kern. Both hosts passed
+byte-identical compiler rebuilds, 205 debug and release compiler tests,
+and the development, checked loop, checked sum and zero resize groups.

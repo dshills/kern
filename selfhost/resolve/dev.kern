@@ -321,7 +321,7 @@ impl DevSession {
         // Only suppress unrelated bodies on a previously checked graph.
         if can_skip && !partial {
             match self.check_cache {
-                Some(cache) => { isolated := c.graph.isolated_function() }
+                Some(cache) => { if !cache.requires_instances { isolated := c.graph.isolated_function() } }
                 None => {}
             }
         }

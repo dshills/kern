@@ -4,6 +4,7 @@
 // dirty bodies in a temporary scratch tail that is rolled back after every
 // cycle regardless of success or failure.
 module resolve
+import "ir"
 import "std/io"
 import "std/str"
 import "std/time"
@@ -861,7 +862,23 @@ impl DevSession {
             units := Vec[str.String].new()
             gate := new_gate_baseline()
             typing := new_typing(c.graph, idx, c.errors)
-            check_typed_program(c.graph, idx, typing, false, CHECK_ONLY, llvm, tests, cfg.filter, c.errors, false, units, gate)
+            check_semantics(c.graph, idx, typing, false, CHECK_ONLY, llvm, c.errors)
+            // A new generic operation can require lowering unchanged callers.
+            // Never specialize against a graph with missing body facts.
+            if c.errors.len() == 0usize && typing.check_instances && !c.graph.same_instances {
+                retry := false
+                for f in c.graph.files.as_edit() {
+                    if f.partial { f.partial = false; retry = true }
+                }
+                if retry {
+                    idx = resolve_graph(c.graph, c.errors)
+                    if c.errors.len() != 0usize { return }
+                    typing = new_typing(c.graph, idx, c.errors)
+                    check_semantics(c.graph, idx, typing, false, CHECK_ONLY, llvm, c.errors)
+                }
+            }
+            executable := ir.New()
+            finish_check(c.graph, idx, typing, CHECK_ONLY, llvm, tests, cfg.filter, c.errors, false, units, gate, executable)
             if c.errors.len() == 0usize {
                 self.valid = true
                 cacheable := !cfg.once && c.graph.allowed.len() == 0usize &&
