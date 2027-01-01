@@ -1,0 +1,118 @@
+module fixture
+import "std/motion"
+import "std/pose"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/skeleton"
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) <= 0.000000001f64 }
+
+func exercise() -> Result[i32, motion.Error] {
+    // INPUT
+    var a: [2]skeleton.Local = zero()
+    var b: [2]skeleton.Local = zero()
+    motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations)?
+    motion.validate_clip(idle, rig, 2usize, still, key, vectors, constant)?
+    motion.sample_into(idle, rig, joints, still, key, vectors, constant, 1.5f64, true, false, a)?
+    if a[1].rotation.w != -1.0f64 || a[1].translation.y != 1.0f64 || a[0].translation.z != 4.0f64 { return Ok(1i32) }
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 0.5f64, true, true, a)?
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, -0.25f64, true, false, b)?
+    if a[0].translation.z != 4.0f64 || !near(a[0].translation.y, 2.0f64 / 3.0f64) || !near(a[0].rotation.z, 0.7071067811865476f64) { return Ok(2i32) }
+    if a[1].translation.y != 2.0f64 || b[1].translation.y != 3.0f64 || b[0].translation.z != 2.5f64 { return Ok(3i32) }
+    var mixed: [2]skeleton.Local = zero()
+    mask := [0.0f64, 1.0f64]
+    transition := motion.fade(motion.Interval { previous: 0.0f64, current: 0.5f64 }, 1.0f64)?
+    match pose.blend_masked_into(a, b, transition.pose, mask, mixed) {
+        Err(e) => return Ok(91i32)
+        Ok(u) => {
+            if mixed[0].translation.z != 4.0f64 || mixed[1].translation.y != 2.5f64 { return Ok(92i32) }
+        }
+    }
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 1.0f64, false, false, a)?
+    if a[0].translation.z != 2.0f64 || a[0].rotation.z != 1.0f64 || a[1].translation.y != 3.0f64 { return Ok(4i32) }
+    forward := motion.advance(0.0f64, 2.5f64, false)?
+    reverse := motion.advance(2.5f64, -2.5f64, false)?
+    d := motion.root_delta(walk, rig, tracks, times, vectors, forward, true)?
+    r := motion.root_delta(walk, rig, tracks, times, vectors, reverse, true)?
+    if d.z != -5.0f64 || r.z + d.z != 0.0f64 || d.y != 0.0f64 { return Ok(5i32) }
+    backwards := motion.advance(0.25f64, -3.5f64, false)?
+    back := motion.root_delta(walk, rig, tracks, times, vectors, backwards, true)?
+    if back.z != 7.0f64 { return Ok(6i32) }
+    jump := motion.seek(-4.0f64)?
+    zero_move := motion.root_delta(walk, rig, tracks, times, vectors, jump, true)?
+    frozen := motion.advance(0.25f64, 2.0f64, true)?
+    paused := motion.fade(frozen, 1.0f64)?
+    instant := motion.fade(frozen, 0.0f64)?
+    if zero_move.z != 0.0f64 || paused.pose != 0.25f64 || paused.movement != paused.pose || instant.pose != 1.0f64 { return Ok(7i32) }
+    blend := motion.fade(forward, 5.0f64)?
+    stationary := motion.root_delta(idle, rig, still, key, vectors, forward, true)?
+    movement := motion.world_delta(d, stationary, blend.movement, 1.5707963267948966f64)?
+    if !near(movement.x, -3.75f64) || !near(movement.z, 0.0f64) || blend.pose != 0.5f64 { return Ok(8i32) }
+
+    // Absolute frame times at common quarter seconds and every intervening frame.
+    var rates: [3]usize = [24usize, 48usize, 60usize]
+    for rate in rates {
+        for frame in 0usize..(rate + 1usize) {
+            t := f64(frame) / f64(rate)
+            motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, t, false, false, b)?
+            if !near(b[0].translation.z, 4.0f64 - 2.0f64 * t) { return Ok(9i32) }
+        }
+    }
+    var irregular: [6]f64 = [0.0f64, 0.13f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64]
+    for t in irregular {
+        motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, t, true, false, b)?
+        if t == 1.0f64 {
+            if b[0].translation.z != 4.0f64 || b[1].translation.y != 2.0f64 { return Ok(10i32) }
+        } else if !near(b[0].translation.z, 4.0f64 - 2.0f64 * t) { return Ok(11i32) }
+    }
+
+    match motion.sample_into(walk, 0u64, joints, tracks, times, vectors, rotations, 0.0f64, false, false, a) {
+        Ok(unused) => return Ok(12i32)
+        Err(unused) => {}
+    }
+    match motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 0.0f64, false, false, a[0usize:1usize]) {
+        Ok(unused) => return Ok(13i32)
+        Err(unused) => {}
+    }
+    if a[0].translation.z != 2.0f64 { return Ok(14i32) }
+    var bad: [5]f64 = [0.0f64, -1.0f64, 1.1f64, 0.0f64 / 0.0f64, 1.0f64 / 0.0f64]
+    for t in bad {
+        times[3] = t
+        match motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations) {
+            Ok(unused) => return Ok(15i32)
+            Err(unused) => {}
+        }
+    }
+    times[3] = 0.25f64
+    tracks[2].joint = 0usize
+    match motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations) {
+        Ok(unused) => return Ok(16i32)
+        Err(unused) => {}
+    }
+    tracks[2].joint = 1usize
+    tracks[2].first_time = 7usize
+    match motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 0.0f64, true, false, a) {
+        Ok(unused) => return Ok(17i32)
+        Err(unused) => {}
+    }
+    if a[0].translation.z != 2.0f64 { return Ok(18i32) }
+    tracks[2].count = 0usize
+    rotations[1] = rotations[0].negate()
+    motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations)?
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 0.5f64, true, false, a)?
+    if !near(math.abs(a[0].rotation.w), 1.0f64) || a[1].translation.y != 1.0f64 { return Ok(19i32) }
+    rotations[1] = linalg.quat(0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    match motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations) {
+        Ok(unused) => return Ok(20i32)
+        Err(unused) => {}
+    }
+    return Ok(0i32)
+}
+
+func run() -> i32 {
+    match exercise() {
+        Ok(code) => return code
+        Err(unused) => return 99i32
+    }
+}

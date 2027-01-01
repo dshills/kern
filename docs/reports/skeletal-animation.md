@@ -34,3 +34,11 @@ translation components above 1e30 metres to bound intermediate values.
 node --test tests/skeletal-animation/hierarchy/hierarchy.test.mjs
 KERN="$(command -v kern)" node --test tests/skeletal-animation/hierarchy/hierarchy.test.mjs
 ```
+
+## P3 · Playback
+
+`python3 tests/skeletal-animation/motion/run.py` passed against P1
+at cbc0f0fd with both drivers, native and wasm32. The integration case
+samples two times, masks out the root and checks the half-faded child.
+The suite checks 5 m forward and reverse, no native allocations and
+stable Wasm memory. The converter checks include reordered inputs.

@@ -1,0 +1,18 @@
+{
+  "provenance": "Hand-authored P3 scalar fixture. Metres, seconds, +Y up, -Z forward, xyzw.",
+  "joints": [
+    {"name":"tip","parent":"root","translation":[0,1,0],"rotation":[0,0,0,1]},
+    {"name":"root","parent":null,"translation":[3,0,4],"rotation":[0,0,0,1]}
+  ],
+  "weights": [[["tip",0.25],["root",0.5],["tip",0.25]]],
+  "clips": {
+    "walk": {"duration":1,"tracks":[
+      {"joint":"root","channel":"translation","mode":"linear","keys":[[0,[3,0,4]],[0.25,[3,1,3.5]],[1,[3,0,2]]]},
+      {"joint":"root","channel":"rotation","mode":"linear","keys":[[0,[0,0,0,1]],[1,[0,0,1,0]]]},
+      {"joint":"tip","channel":"translation","mode":"step","keys":[[0.2,[0,2,0]],[0.75,[0,3,0]]]}
+    ]},
+    "idle": {"duration":2,"tracks":[
+      {"joint":"tip","channel":"rotation","mode":"linear","keys":[[1,[0,0,0,-2]]]}
+    ]}
+  }
+}

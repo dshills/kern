@@ -1,0 +1,203 @@
+// Immutable clip streams and caller-owned clocks. See docs/motion.md.
+module motion
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/skeleton"
+
+const translation: u8 = 0u8
+const rotation: u8 = 1u8
+const step: u8 = 0u8
+const linear: u8 = 1u8
+
+struct Clip { rig: u64; joints: usize; duration: f64 }
+struct Track {
+    joint: usize
+    channel: u8
+    mode: u8
+    first_time: usize
+    first_value: usize
+    count: usize
+}
+
+union Error {
+    Binding
+    BadTime
+    BadTrack(usize)
+    Unsupported(usize)
+    Duplicate(usize)
+    BadKey(usize)
+    Short(usize)
+    Arithmetic
+}
+
+func fits(first: usize, count: usize, size: usize) -> bool {
+    return first <= size && count <= size - first
+}
+
+// Check layout even on the hot path so a short stream cannot cause a
+// partial write. Key contents are checked once during preparation.
+func layout(c: Clip, rig: u64, joints: usize, tracks: view[]Track, nt: usize, nv: usize, nq: usize) -> Result[(), Error] {
+    if c.rig != rig || c.joints != joints || joints == 0usize || joints > 256usize { return Err(Binding) }
+    if !math.is_finite(c.duration) || c.duration <= 0.0f64 { return Err(BadTime) }
+    var seen: [256]u8 = zero()
+    for i in 0usize..len(tracks) {
+        k := tracks[i]
+        if k.channel > rotation || k.mode > linear { return Err(Unsupported(i)) }
+        if k.joint >= joints || !fits(k.first_time, k.count, nt) { return Err(BadTrack(i)) }
+        var size: usize = nv
+        var bit: u8 = 1u8
+        if k.channel == rotation {
+            size = nq
+            bit = 2u8
+        }
+        if !fits(k.first_value, k.count, size) { return Err(BadTrack(i)) }
+        if (seen[k.joint] & bit) != 0u8 { return Err(Duplicate(i)) }
+        seen[k.joint] = seen[k.joint] | bit
+    }
+    return Ok(())
+}
+
+func validate_clip(c: Clip, rig: u64, joints: usize, tracks: view[]Track, times: view[]f64, vectors: view[]geometry.Vec3, rotations: view[]linalg.Quat) -> Result[(), Error] {
+    layout(c, rig, joints, tracks, len(times), len(vectors), len(rotations))?
+    for k in tracks {
+        var last: f64 = -1.0f64
+        for j in 0usize..k.count {
+            index := k.first_time + j
+            t := times[index]
+            if !math.is_finite(t) || t < 0.0f64 || t <= last || t > c.duration { return Err(BadKey(index)) }
+            last = t
+            if k.channel == translation {
+                if !linalg.vec3_is_finite(vectors[k.first_value + j]) { return Err(BadKey(index)) }
+            } else {
+                q := rotations[k.first_value + j]
+                if !q.is_finite() || math.abs(q.dot(q) - 1.0f64) > 0.000000001f64 { return Err(BadKey(index)) }
+            }
+        }
+    }
+    return Ok(())
+}
+
+struct Phase { cycles: f64; seconds: f64 }
+
+func phase(duration: f64, t: f64, looping: bool) -> Result[Phase, Error] {
+    if !math.is_finite(t) || !math.is_finite(duration) || duration <= 0.0f64 { return Err(BadTime) }
+    if !looping {
+        return Ok(Phase { cycles: 0.0f64, seconds: math.clamp(t, 0.0f64, duration) })
+    }
+    n := math.floor(t / duration)
+    s := t - n * duration
+    if !math.is_finite(s) { return Err(Arithmetic) }
+    return Ok(Phase { cycles: n, seconds: math.clamp(s, 0.0f64, duration) })
+}
+
+struct Span { a: usize; b: usize; weight: f64 }
+
+// Upper bound selects the new step at an exact key.
+func span(k: Track, times: view[]f64, t: f64) -> Span {
+    var lo: usize = 0usize
+    var hi: usize = k.count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if times[k.first_time + mid] <= t { lo = mid + 1usize } else { hi = mid }
+    }
+    if lo == 0usize { return Span { a: k.first_value, b: k.first_value, weight: 0.0f64 } }
+    a := k.first_value + lo - 1usize
+    start := times[k.first_time + lo - 1usize]
+    if lo == k.count || k.mode == step || t == start { return Span { a: a, b: a, weight: 0.0f64 } }
+    return Span { a: a, b: a + 1usize, weight: animation.normalize(t, start, times[k.first_time + lo]) }
+}
+
+func interpolate(a: geometry.Vec3, b: geometry.Vec3, w: f64) -> geometry.Vec3 {
+    return geometry.vec3(animation.lerp(a.x, b.x, w), animation.lerp(a.y, b.y, w), animation.lerp(a.z, b.z, w))
+}
+
+func vector_at(k: Track, times: view[]f64, vectors: view[]geometry.Vec3, t: f64) -> geometry.Vec3 {
+    s := span(k, times, t)
+    return interpolate(vectors[s.a], vectors[s.b], s.weight)
+}
+
+func sample_into(c: Clip, rig: u64, joints: view[]skeleton.Joint, tracks: view[]Track, times: view[]f64, vectors: view[]geometry.Vec3, rotations: view[]linalg.Quat, t: f64, looping: bool, extract: bool, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    layout(c, rig, len(joints), tracks, len(times), len(vectors), len(rotations))?
+    if len(dst) < c.joints { return Err(Short(c.joints)) }
+    p := phase(c.duration, t, looping)?
+    for i in 0usize..c.joints { dst[i] = joints[i].bind }
+    for k in tracks {
+        if k.count == 0usize { continue }
+        if k.channel == translation {
+            v := vector_at(k, times, vectors, p.seconds)
+            if extract && k.joint == 0usize {
+                bind := joints[0usize].bind.translation
+                dst[0usize].translation = geometry.vec3(bind.x, v.y, bind.z)
+            } else {
+                dst[k.joint].translation = v
+            }
+        } else {
+            s := span(k, times, p.seconds)
+            if s.a == s.b {
+                dst[k.joint].rotation = rotations[s.a]
+            } else {
+                match rotations[s.a].slerp(rotations[s.b], s.weight) {
+                    Ok(q) => dst[k.joint].rotation = q
+                    Err(e) => return Err(Arithmetic)
+                }
+            }
+        }
+    }
+    return Ok(())
+}
+
+// Caller commits current only after the whole frame succeeds.
+struct Interval { previous: f64; current: f64 }
+
+func seek(t: f64) -> Result[Interval, Error] {
+    if !math.is_finite(t) { return Err(BadTime) }
+    return Ok(Interval { previous: t, current: t })
+}
+
+func advance(t: f64, delta: f64, paused: bool) -> Result[Interval, Error] {
+    if !math.is_finite(t) || !math.is_finite(delta) { return Err(BadTime) }
+    if paused { return seek(t) }
+    if !math.is_finite(t + delta) { return Err(Arithmetic) }
+    return Ok(Interval { previous: t, current: t + delta })
+}
+
+struct Fade { pose: f64; movement: f64 }
+
+func fade(elapsed: Interval, duration: f64) -> Result[Fade, Error] {
+    if !math.is_finite(duration) || duration < 0.0f64 || !math.is_finite(elapsed.previous) || !math.is_finite(elapsed.current) { return Err(BadTime) }
+    if duration == 0.0f64 { return Ok(Fade { pose: 1.0f64, movement: 1.0f64 }) }
+    mid := animation.lerp(elapsed.previous, elapsed.current, 0.5f64)
+    return Ok(Fade { pose: animation.normalize(elapsed.current, 0.0f64, duration), movement: animation.normalize(mid, 0.0f64, duration) })
+}
+
+// Difference the cycle counts first. This cancels the time-zero offset
+// and avoids subtracting two large absolute displacements.
+func root_delta(c: Clip, rig: u64, tracks: view[]Track, times: view[]f64, vectors: view[]geometry.Vec3, interval: Interval, looping: bool) -> Result[geometry.Vec3, Error] {
+    if rig != c.rig { return Err(Binding) }
+    a := phase(c.duration, interval.previous, looping)?
+    b := phase(c.duration, interval.current, looping)?
+    for i in 0usize..len(tracks) {
+        k := tracks[i]
+        if k.joint != 0usize || k.channel != translation || k.count == 0usize { continue }
+        if !fits(k.first_time, k.count, len(times)) || !fits(k.first_value, k.count, len(vectors)) { return Err(BadTrack(i)) }
+        var d: geometry.Vec3 = vector_at(k, times, vectors, b.seconds).subtract(vector_at(k, times, vectors, a.seconds))
+        if a.cycles != b.cycles {
+            cycle := vectors[k.first_value + k.count - 1usize].subtract(vectors[k.first_value])
+            d = d.add(cycle.scale(b.cycles - a.cycles))
+        }
+        if !math.is_finite(d.x) || !math.is_finite(d.z) { return Err(Arithmetic) }
+        return Ok(geometry.vec3(d.x, 0.0f64, d.z))
+    }
+    return Ok(geometry.vec3(0.0f64, 0.0f64, 0.0f64))
+}
+
+func world_delta(a: geometry.Vec3, b: geometry.Vec3, weight: f64, heading: f64) -> Result[geometry.Vec3, Error] {
+    if !math.is_finite(weight) || weight < 0.0f64 || weight > 1.0f64 || !math.is_finite(heading) { return Err(Arithmetic) }
+    d := interpolate(a, b, weight)
+    sc := linalg.sin_cos(heading)
+    v := geometry.vec3(sc.cos * d.x + sc.sin * d.z, 0.0f64, sc.cos * d.z - sc.sin * d.x)
+    if !linalg.vec3_is_finite(v) { return Err(Arithmetic) }
+    return Ok(v)
+}
