@@ -5423,3 +5423,53 @@ passed 222 internal tests per mode and passed 23 focused Go tests.
 Debug allocation reports had zero live allocations. The priority test
 forces a callback and a direct call to compete for the last space.
 Go seed check and bootstrap hash passed. No M1 rerun.
+
+## 2027-01-01 · Remove redundant array addresses and unused lengths
+
+Traced three warm-support release builds after warmup on each host.
+The slowest kawk unit took 263–270 ms on Linux and 146–166 ms on M4 Pro.
+Generated scale one took 232–242 and 210–219 ms respectively. In the
+Linux kawk unit InstCombine accounted for 39–41 ms within 180–185 ms
+of optimization. The corresponding M4 generated unit spent 23–35 ms
+in InstCombine within 113–124 ms of optimization.
+
+Rejected a scratch rewrite replacing integer add-zero definitions with
+immediate operands. Twelve alternating pairs of parallel Clang jobs
+after two warmups, excluding rewrite time, took 246.53 → 243.76 ms
+on Linux and 233.22 → 239.24 on Mac for generated code. No consistent
+benefit on krg or kawk either. Many objects changed.
+
+Instead the emitter now uses a fixed array's existing pointer directly
+and skips length extraction when no consumer remains. Bounds decisions,
+overflow checks, open-ended slice widths and printing are unchanged.
+Single-module generated release IR shrank by 439,350 bytes (about 9.5%)
+on each host. The reduction for kawk was 14,465 bytes. Debug and release
+IR for 326 run fixtures on both hosts matched after normalizing zero-offset
+array addresses, unused lengths and blank lines. The same comparison
+passed for generated and kawk in both modes and release krg, kload and
+the compiler.
+
+Clean builds with warm runtime support, ten alternating pairs after
+warmup, medians in ms. Baseline compiler from the grouping milestone.
+Every build ran against its output oracle.
+
+| Workload | Ryzen 9800X3D | M4 Pro |
+| --- | ---: | ---: |
+| Release krg | 223.66 → 229.30 | 189.76 → 189.18 |
+| Release kawk | 308.24 → 305.47 | 262.77 → 258.88 |
+| Release generated | 298.28 → 299.29 | 329.41 → 331.06 |
+| Release kload | 169.69 → 169.44 | 163.62 → 163.44 |
+| Debug krg | 72.05 → 71.11 | 89.44 → 89.49 |
+| Debug generated | 98.26 → 98.61 | 112.36 → 114.12 |
+| Debug kload | 40.42 → 39.94 | 83.19 → 84.18 |
+
+A disk usage scan overlapped the first Mac run. A second release block
+for krg and kawk gave 185.22 → 184.18 and 256.34 → 257.52 on Mac,
+221.98 → 209.62 and 306.81 → 305.74 on Linux. No consistent build
+latency win. All four release executables were byte-identical per host.
+The Linux generated debug text shrank by 64 bytes and its checksum passed.
+Both hosts reproduced the candidate compiler byte for byte, passed all
+222 internal tests per mode with zero live debug allocations, 29 focused
+Go tests and the Wasm widths and library tests. Bootstrap hash unchanged.
+No M1 run. Keep the simpler IR for its smaller footprint. The next
+release experiment should address work that survives LLVM simplification.

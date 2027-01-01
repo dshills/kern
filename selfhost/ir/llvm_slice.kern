@@ -5,6 +5,11 @@ func range_end(o: edit[str.String], bound: usize, i: usize, upper: bool) {
     if bound != 0usize { ref(o, "%v", bound) } else if upper { ref(o, "%len", i) } else { o.push_str("0") }
 }
 
+// The fixed array wrapper and its first element share an address.
+func sequence_data(o: edit[str.String], fixed: bool, x: usize, i: usize) {
+    if fixed { ref(o, "%v", x) } else { ref(o, "%data", i) }
+}
+
 impl Function {
     func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool, rel: RelSite) {
         if s.op == Bytes {
@@ -26,26 +31,32 @@ impl Function {
             return
         }
         with layout := layouts.get(base - Aggregate) {
+            // A proven index needs only the data pointer. An open-ended
+            // slice still needs the length to compute its result width.
+            need_len := !proven || s.op == PrintBytes || (s.op == Slice && s.z == 0usize)
             if layout.Kind == Fixed {
-                // The array wrapper and the first element share an address.
-                ref(o, "  %data", i)
-                ref(o, " = getelementptr %t", base)
-                ref(o, ", ptr %v", s.x)
-                ref(o, ", i32 0, i32 0\n  %len", i)
-                word_ref(o, narrow, " = add ", " 0, ", layout.Count)
+                if need_len {
+                    ref(o, "  %len", i)
+                    word_ref(o, narrow, " = add ", " 0, ", layout.Count)
+                    o.push(10u8)
+                }
             } else {
                 ref(o, "  %data", i)
                 ref(o, " = extractvalue %t", base)
                 ref(o, " %v", s.x)
-                ref(o, ", 0\n  %len", i)
-                ref(o, " = extractvalue %t", base)
-                ref(o, " %v", s.x)
-                o.push_str(", 1")
+                o.push_str(", 0\n")
+                if need_len {
+                    ref(o, "  %len", i)
+                    ref(o, " = extractvalue %t", base)
+                    ref(o, " %v", s.x)
+                    o.push_str(", 1\n")
+                }
             }
             if s.op == PrintBytes {
-                o.push_str("\n  call void @")
+                o.push_str("  call void @")
                 if s.y == 1usize { o.push_str("e") }
-                ref(o, "print_str(ptr %data", i)
+                o.push_str("print_str(ptr ")
+                sequence_data(o, layout.Kind == Fixed, s.x, i)
                 word_ref(o, narrow, ", ", " %len", i)
                 o.push_str(")\n")
                 return
@@ -55,7 +66,7 @@ impl Function {
                 if s.op >= StoreLE { word = self.code.as_view()[s.z].ty }
                 // Match the language's checked last-byte addition.
                 // Overflow takes precedence over a bounds trap.
-                ref(o, "\n  %last", i)
+                ref(o, "  %last", i)
                 word_ref(o, narrow, " = add ", " %v", s.y)
                 ref(o, ", ", width(word) / 8usize - 1usize)
                 ref(o, "\n  %bad1.", i)
@@ -63,20 +74,18 @@ impl Function {
                 ref(o, ", %v", s.y)
                 guard(o, self.trap_file(s), i, s, 1usize, rel)
             }
-            if proven {
-                o.push(10u8)
-            } else {
+            if !proven {
                 if s.op >= LoadLE && s.op <= StoreBE {
                     ref(o, "  %inside", i)
                     word_ref(o, narrow, " = icmp ult ", " %last", i)
                     ref(o, ", %len", i)
                 } else if s.op == IndexPtr {
-                    ref(o, "\n  %inside", i)
+                    ref(o, "  %inside", i)
                     word_ref(o, narrow, " = icmp ult ", " %v", s.y)
                     ref(o, ", %len", i)
                 } else {
                     // Unsigned lo <= hi <= len permits the empty suffix.
-                    ref(o, "\n  %ordered", i)
+                    ref(o, "  %ordered", i)
                     word_text(o, narrow, " = icmp ule ", " ")
                     range_end(o, s.y, i, false)
                     o.push_str(", ")
@@ -104,7 +113,8 @@ impl Function {
             }
             o.push_str("getelementptr ")
             type_name(o, layout.Fields.as_view()[0usize], true)
-            ref(o, ", ptr %data", i)
+            o.push_str(", ptr ")
+            sequence_data(o, layout.Kind == Fixed, s.x, i)
             word_text(o, narrow, ", ", " ")
             range_end(o, s.y, i, false)
             o.push(10u8)

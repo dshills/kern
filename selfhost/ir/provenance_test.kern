@@ -196,6 +196,17 @@ func test_bounds_fixed_storage() {
     expect(!checks.as_view()[past].Proven)
     expect(!checks.as_view()[reversed].Proven)
     expect(!checks.as_view()[short].Proven)
+
+    // Only open ranges and failed proofs require the source length.
+    for pos in [full, valid, empty, wide, past, partial] {
+        text := str.String.new()
+        fn.sequence_op(text, 0usize, pos, fn.code.as_view()[pos], p.Layouts,
+            checks.as_view()[pos].Proven, false, zero[RelSite]())
+        with bytes := text.as_view() {
+            expect((llvm_position(bytes, "%len") < len(bytes)) == (pos == full || pos == wide || pos == past))
+            expect((llvm_position(bytes, "%data") < len(bytes)) == (pos == valid || pos == wide))
+        }
+    }
 }
 
 func test_bounds_direct_index_guard() {
