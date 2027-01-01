@@ -1,0 +1,177 @@
+module cloth
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/rand"
+import "std/spatial"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+// One vertex per lattice point, including along the seven hinges.
+func topology(side: usize) -> Vec[u32] {
+    ids := Vec[u32].new()
+    for row in 0usize..side {
+        for col in 0usize..side {
+            a := u32(row * (side + 1usize) + col)
+            b := a + u32(side) + 1u32
+            for id in [a, a + 1u32, b + 1u32, a, b + 1u32, b] { ids.push(id) }
+        }
+    }
+    return ids
+}
+
+// Alternate horizontal and tilted strips. Height never decreases, even
+// when the tilted strips turn back over their neighbors in projection.
+func pose(side: usize, angle: f64) -> Vec[geometry.Vec3] {
+    turn := linalg.sin_cos(angle)
+    points := Vec[geometry.Vec3].new()
+    for row in 0usize..side + 1usize {
+        var x: f64 = 0.0f64
+        var z: f64 = 0.0f64
+        for col in 0usize..side + 1usize {
+            points.push(v(x, f64(row), z))
+            if (col / (side / 8usize)) % 2usize == 0usize {
+                x = x + 1.0f64
+            } else {
+                x = x + turn.cos
+                z = z + turn.sin
+            }
+        }
+    }
+    return points
+}
+
+func built(p: view[]geometry.Vec3, ids: view[]u32) -> bvh.Bvh {
+    match bvh.Bvh.build(p, ids) {
+        Ok(tree) => return tree
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+struct Times { update: u64; query: u64 }
+
+func measure(tree: edit[bvh.Bvh], rebuild: bool, p: view[]geometry.Vec3, ids: view[]u32,
+             rays: view[]spatial.Ray, answers: edit[]Option[bvh.Hit], clock: Clock) -> Times {
+    start := clock.now()
+    if rebuild {
+        tree = built(p, ids)
+    } else {
+        match tree.refit(p, ids) {
+            Ok(u) => { }
+            Err(e) => trap_kind(explicit)
+        }
+    }
+    updated := clock.now()
+    for i in 0usize..len(rays) { answers[i] = tree.nearest(rays[i], spatial.forward()) }
+    return Times { update: updated - start, query: clock.now() - updated }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 6usize { return 1i32 }
+    clock := Clock.new(i32(number(args, 1usize)))
+    side := number(args, 2usize)
+    count := number(args, 3usize)
+    rounds := number(args, 4usize)
+    peak := f64(number(args, 5usize)) * 0.017453292519943295f64
+    if side < 8usize || side % 8usize != 0usize || rounds < 2usize { return 1i32 }
+    ids := topology(side)
+    rest := pose(side, 0.0f64)
+    refitted := built(rest.as_view(), ids.as_view())
+    rebuilt := built(rest.as_view(), ids.as_view())
+    a := Vec[Option[bvh.Hit]].new()
+    b := Vec[Option[bvh.Hit]].new()
+    for i in 0usize..count {
+        a.push(None)
+        b.push(None)
+    }
+    for round in 0usize..rounds + 2usize {
+        // Warm up at the peak and at rest, then sample a full cycle.
+        var angle: f64 = peak
+        if round > 0usize {
+            phase := 6.283185307179586f64 * f64(round - 1usize) / f64(rounds)
+            angle = peak * 0.5f64 * (1.0f64 - linalg.sin_cos(phase).cos)
+        }
+        p := pose(side, angle)
+        // The first row spans the entire projected width. Keep the
+        // same normalized samples and a 10% margin on all four sides.
+        var width: f64 = 0.0f64
+        for col in 0usize..side + 1usize {
+            if p.as_view()[col].x > width { width = p.as_view()[col].x }
+        }
+        rays := Vec[spatial.Ray].new()
+        var rng: rand.Rng = rand.Rng.seeded(42u64)
+        for i in 0usize..count {
+            x := f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64
+            y := f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64
+            origin := v((1.2f64 * x - 0.1f64) * width, (1.2f64 * y - 0.1f64) * f64(side), f64(side))
+            rays.push(spatial.Ray { origin: origin, direction: v(0.0f64, 0.0f64, -1.0f64) })
+        }
+        var r: Times = zero()
+        var f: Times = zero()
+        if round % 2usize == 0usize {
+            r = measure(refitted, false, p.as_view(), ids.as_view(), rays.as_view(), a.as_edit(), clock)
+            f = measure(rebuilt, true, p.as_view(), ids.as_view(), rays.as_view(), b.as_edit(), clock)
+        } else {
+            f = measure(rebuilt, true, p.as_view(), ids.as_view(), rays.as_view(), b.as_edit(), clock)
+            r = measure(refitted, false, p.as_view(), ids.as_view(), rays.as_view(), a.as_edit(), clock)
+        }
+        if refitted.bounds() != rebuilt.bounds() { return 2i32 }
+        var triangles: usize = 0usize
+        var hits: usize = 0usize
+        for i in 0usize..count {
+            if a.as_view()[i] != b.as_view()[i] { return 3i32 }
+            match a.as_view()[i] {
+                Some(hit) => {
+                    hits = hits + 1usize
+                    triangles = triangles + hit.triangle
+                }
+                None => { }
+            }
+        }
+        if round >= 2usize {
+            print_u64(u64(round - 2usize))
+            field(u64(hits))
+            field(u64(triangles))
+            field(r.update)
+            field(f.update)
+            field(r.query)
+            field(f.query)
+            println()
+        }
+    }
+    return 0i32
+}
