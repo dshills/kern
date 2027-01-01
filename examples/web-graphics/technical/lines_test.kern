@@ -1,0 +1,81 @@
+// The final batch of a layer may be partial: an exact fit, overflow, clearing.
+// kern test takes no wasm32 project, so run this from the repository root on
+// a copy without the manifest:
+//   d=$(mktemp -d) && cp examples/web-graphics/technical/*.kern "$d" && (cd "$d" && kern test --human *.kern)
+module technical
+
+import "std/scene"
+
+// The scene writer's fields are private, so each step is one frame and its
+// output length tells which batches were sent.
+struct Probe { layer: Layer; step: u32 }
+
+func mark(x: f64) -> scene.Matrix {
+    return matrix4(v3(1.0f64, 0.0f64, 0.0f64), v3(0.0f64, 1.0f64, 0.0f64), v3(0.0f64, 0.0f64, 1.0f64), v3(x, 0.0f64, 0.0f64))
+}
+
+func place_of(m: view[scene.Matrix]) -> f32 { return m.values[12usize] }
+
+func fill(s: edit[scene.Writer], l: edit[Layer], n: usize) -> Result[(), scene.Error] {
+    l.count = 0usize
+    for i in 0usize..n { push(s, l, mark(f64(i + 1usize)))? }
+    return Ok(())
+}
+
+func play(s: edit[scene.Writer], f: view[scene.Frame], p: edit[Probe]) -> Result[(), scene.Error] {
+    step := p.step
+    p.step = step + 1u32
+    if step == 0u32 { return make_layer(s, p.layer, 1u32, 2u32, 300usize, 3u32) }
+    if step == 1u32 {
+        fill(s, p.layer, 300usize)?
+        match push(s, p.layer, mark(999.0f64)) {
+            Ok(v) => { expect(false) }
+            Err(e) => {
+                match e {
+                    Capacity => { }
+                    _ => { expect(false) }
+                }
+            }
+        }
+        expect(p.layer.count == 300usize)
+        expect(place_of(p.layer.staged[43usize]) == 300.0f32 && place_of(p.layer.staged[44usize]) == 45.0f32)
+    }
+    if step == 2u32 { fill(s, p.layer, 270usize)? }
+    if step == 3u32 || step == 4u32 { fill(s, p.layer, 256usize)? }
+    if step >= 5u32 { p.layer.count = 0usize }
+    return end_layer(s, p.layer)
+}
+
+contract { requires "the host allocator provides aligned storage" }
+func test_partial_final_batch() {
+    room := (size_of[Probe]() + 15usize) / 16usize * 16usize
+    state := heap_alloc_zeroed(room, 16usize)
+    input := heap_alloc_zeroed(256usize, 16usize)
+    output := heap_alloc_zeroed(65536usize, 16usize)
+    // A frame has 16 bytes, and a batch 20, or 32 at setup, and 64 a ribbon.
+    both := 16i32 + 2i32 * 20i32 + 64i32 * 300i32
+    full := 16i32 + 20i32 + 64i32 * 256i32
+    // Setup, an exact fit, 270 ribbons, 256 (which clears the partial batch),
+    // 256 again, none (which clears the full one), and none again.
+    want := [both + 24i32, both, both, both, full, full, 16i32]
+    unsafe {
+        frame := ptr_cast[u32, u8](input)
+        ptr_store(frame, 1u32)
+        ptr_store(ptr_offset(frame, 4isize), 320u32)
+        ptr_store(ptr_offset(frame, 5isize), 240u32)
+        ptr_store(ptr_offset(frame, 9isize), 4294967295u32)
+        for i in 0usize..7usize {
+            got := scene.step(state, input, output, 65536u32, play)
+            expect(got == want[i])
+            // Where ribbon 300 is, in the record of the partial batch. Only the
+            // exact fit draws it. The next two frames must send a blank there.
+            if i >= 1usize && i <= 3usize {
+                x := ptr_load(ptr_offset(ptr_cast[f32, u8](output), isize((16usize + 20usize + 64usize * 256usize + 20usize + 64usize * 43usize) / 4usize + 12usize)))
+                if i == 1usize { expect(x == 300.0f32) } else { expect(x == 0.0f32) }
+            }
+        }
+    }
+    heap_free(state, room, 16usize)
+    heap_free(input, 256usize, 16usize)
+    heap_free(output, 65536usize, 16usize)
+}
