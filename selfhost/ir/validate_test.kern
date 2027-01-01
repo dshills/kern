@@ -1360,12 +1360,17 @@ func test_inline_validation() {
 }
 
 func test_loop_guard_recheck() {
+    check_loop_guard(false)
+    check_loop_guard(true)
+}
+
+func check_loop_guard(use_header: bool) {
     p := New()
     p.Files.push(Source("loop.kern", ""))
     array := NewLayout(Fixed, "array", 3usize, false)
     array.Fields.push(U64)
     p.Layouts.push(array)
-    fn := NewFunction(str.String.from("demo.loop"), 0usize, Void, 2usize)
+    fn := NewFunction(str.String.from("demo.loop"), 0usize, U64, 2usize)
     at := zero[Span]()
     entry := fn.label()
     head := fn.label()
@@ -1389,10 +1394,18 @@ func test_loop_guard_recheck() {
     fn.effect(Store, i, update, 0usize, at)
     fn.effect(Jump, head, 0usize, 0usize, at)
     fn.start(done, at)
-    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    result := fn.emit(Op(Load, U64, i, 0usize, 0usize, at))
+    if use_header { result = n }
+    fn.effect(Return, result, 0usize, 0usize, at)
     expect(fn.validate(p))
     expect(fn.hoist(p.Layouts))
     expect(fn.validate(p))
+    // A zero-trip entry may bypass the header only when the return
+    // consumes the exit block's own load, not the header's value.
+    gate := fn.labels.as_view()[4usize]
+    branch := fn.code.as_view()[gate + 4usize]
+    expect(branch.op == Branch)
+    if use_header { expect(branch.z == head) } else { expect(branch.z == done) }
     guard := fn.code.len() - 2usize
     proof := fn.bounds(p.Layouts)
     expect(proof.as_view()[access] && !proof.as_view()[guard])

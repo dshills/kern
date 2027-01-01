@@ -1,7 +1,7 @@
 // A release loop guard replays the header and a straight-line prefix
 // before entering the original loop. The back edge still goes directly
-// to the header. Both guard paths rejoin there so the original header
-// values continue to dominate every exit.
+// to the header. Rejoin there to preserve dominance unless the exit
+// simply reloads and returns a local.
 module ir
 
 struct LoopPrefix { head: usize; branch: usize; last: usize; exit: usize }
@@ -114,7 +114,15 @@ impl Function {
             ids.push(pos + steps.len())
             if s.op == Store { continue }
             if i == loop.head { s.x = label }
-            if i == loop.branch { s.y = label + 1usize; s.z = head.x }
+            if i == loop.branch {
+                s.y = label + 1usize
+                // The copied header is pure. A terminal load and return
+                // need no SSA value from the header on the zero-trip path.
+                if loop.exit + 2usize >= pos || self.code.as_view()[loop.exit + 1usize].op != Load ||
+                    self.code.as_view()[loop.exit + 2usize].op != Return || self.code.as_view()[loop.exit + 2usize].x != loop.exit + 1usize {
+                    s.z = head.x
+                }
+            }
             if i == loop.branch + 1usize { s.x = label + 1usize }
             steps.push(s)
         }

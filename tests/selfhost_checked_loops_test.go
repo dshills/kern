@@ -46,6 +46,33 @@ func main() {
 	}
 }
 
+// The zero-trip path must skip the first subtraction. A nonempty scan
+// still checks the first indexed element before entering the loop.
+func TestSelfhostCheckedScan(t *testing.T) {
+	bin := frontBinary(t)
+	const src = `module checked
+func scan(xs: view[[4]u64], start: usize) -> usize {
+    i := start
+    while i > 0usize && xs[i - 1usize] == 0u64 { i = i - 1usize }
+    return i
+}
+func main() {
+    var xs: [4]u64 = zero()
+    xs[1] = 7u64
+    print_u64(u64(scan(xs, 0usize)))
+    print_str(" ")
+    print_u64(u64(scan(xs, START)))
+}
+`
+	for _, tc := range []struct{ start, want string }{
+		{"1usize", "0 0"}, {"4usize", "0 2"}, {"5usize", "bounds"},
+	} {
+		t.Run(tc.start, func(t *testing.T) {
+			checkNativeLoop(t, bin, strings.Replace(src, "START", tc.start, 1), tc.want, false)
+		})
+	}
+}
+
 // The final mathematical sum fits. The first prefix that exceeds the
 // type's range must still trap, including after a full vector chunk.
 func TestSelfhostCheckedSum(t *testing.T) {

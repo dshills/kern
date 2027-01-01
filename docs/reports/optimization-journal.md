@@ -6964,3 +6964,22 @@ property_lab rerun median 77.637 to 77.192 ms (31/40 faster), properties
 Also waiting for pidfd readiness before waitpid gave 77.898 to 77.101
 and 19.136 to 19.079 versus the original. Leave the wait logic alone
 for now given the small incremental benefit and timing sensitivity.
+
+## 2027-01-01 · Skip the redundant scan header on an empty loop
+
+The copied guard can jump straight to a terminal local load and return.
+Other exits still rejoin the original header to preserve SSA dominance.
+The proof checker reconstructs the same branch. Added tests for returning
+a header value, empty scans, successful early stops and checked failures.
+
+Linux x86-64 B-tree, 2M operations, checksum 13433169380067381159.
+Clang 18 -O2 on the two LLVM inputs gave 239.50 to 229.66 ms (16/16).
+Actual release driver binaries gave a smaller improvement, 231.41 to
+229.44 ms (12/16) and 232.17 to 229.45 ms (31/32) on repeat. Use the
+driver results for expectations. All runs alternated order after warmup.
+
+Linux stages reproduced byte for byte. Of 614 inputs, 591 emitted
+identical LLVM and 19 retained diagnostics. Only B-tree, fs_walk,
+path_ops and the compiler changed. Both affected run fixtures and
+235 internal tests in each build mode passed. Mac checked-loop tests
+passed, timings omitted under heavy load.
