@@ -134,6 +134,10 @@ extern "C" func math_f32_check(biggest: f32, smallest_sub: f32, largest_sub: f32
     return 0u32
 }
 
+extern "C" func vector_length(x: f64, y: f64, z: f64) -> f64 {
+    return geometry.vec3(x, y, z).length()
+}
+
 extern "C" func geometry_check(big: f64, tiny: f64, least: f64, greatest: f64, inf: f64, nan: f64) -> u32 {
     x := geometry.vec3(1.0f64, 0.0f64, 0.0f64)
     y := geometry.vec3(0.0f64, 1.0f64, 0.0f64)
@@ -186,6 +190,10 @@ extern "C" func geometry_check(big: f64, tiny: f64, least: f64, greatest: f64, i
     if grow.compose(shift).point(p) != geometry.vec3(22.0f64, 66.0f64, 132.0f64) { return 16u32 }
     if shift.compose(grow).direction(p) != geometry.vec3(2.0f64, 6.0f64, 12.0f64) { return 17u32 }
     if geometry.Transform.identity().compose(shift) != shift { return 18u32 }
+    small := geometry.vec3(3.0f64 * least, 4.0f64 * least, 0.0f64)
+    if small.length() != 5.0f64 * least || !unit_near(small, geometry.vec3(0.6f64, 0.8f64, 0.0f64)) { return 19u32 }
+    turn := geometry.Transform { x_axis: y, y_axis: x.scale(-1.0f64), z_axis: z, origin: p }
+    if turn.compose(grow).point(p) != geometry.vec3(-5.0f64, 4.0f64, 15.0f64) { return 20u32 }
     return 0u32
 }
 
@@ -327,6 +335,7 @@ const lib = openLibrary(
     math_clamp_f32: ["f32", "f32", "f32"],
     math_check: ["f64", "f64", "f64", "f64"],
     math_f32_check: ["f32", "f32", "f32", "f32", "f32", "f32", "f32", "f32"],
+    vector_length: ["f64", "f64", "f64"],
     geometry_check: ["f64", "f64", "f64", "f64", "f64", "f64"],
     noise_value: ["u64", "f64", "f64"],
     noise_signed: ["u64", "f64", "f64"],
@@ -343,6 +352,7 @@ const lib = openLibrary(
     math_clamp_f32: "f32",
     math_check: "u32",
     math_f32_check: "u32",
+    vector_length: "f64",
     geometry_check: "u32",
     noise_value: "f64",
     noise_signed: "f64",
@@ -412,6 +422,9 @@ assert.equal(
   0,
   "math_f32_check",
 );
+assert.equal(lib.call("vector_length", 5.852642672148632e307, 1.6733811519397841e308, 2.9826475652552315e307), 1.7976931348623155e308);
+assert.equal(lib.call("vector_length", 1.2711610061536462e308, 1.2711610061536462e308, 0), Number.MAX_VALUE);
+assert.ok(Number.isNaN(lib.call("vector_length", Infinity, NaN, 0)));
 assert.equal(lib.call("geometry_check", 1e300, 1e-300, Number.MIN_VALUE, Number.MAX_VALUE, Infinity, NaN), 0, "geometry_check");
 assert.equal(lib.call("spatial_check", 1e308, Number.MIN_VALUE, Infinity, NaN), 0, "spatial_check");
 

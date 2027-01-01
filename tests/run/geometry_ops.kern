@@ -114,6 +114,14 @@ func extremes() {
     check("least length", v(0.0f64, -least, 0.0f64).length() == least)
     show_unit("least unit", v(0.0f64, -least, 0.0f64))
     check("tiny unit", unit_near(v(3.0f64 * tiny, 0.0f64, 4.0f64 * tiny), v(0.6f64, 0.0f64, 0.8f64)))
+    small := v(3.0f64 * least, 4.0f64 * least, 0.0f64)
+    expect(small.length() == 5.0f64 * least)
+    expect(unit_near(small, v(0.6f64, 0.8f64, 0.0f64)))
+    mixed := v(inf, nan, 0.0f64).length()
+    expect(mixed != mixed)
+    // The exact norm rounds to the representable value just below max.
+    edge := v(parsed("5.852642672148632e307"), parsed("1.6733811519397841e308"), parsed("2.9826475652552315e307"))
+    expect(edge.length() == parsed("1.7976931348623155e308"))
     // this length is past the greatest f64, but the direction is not
     corner := v(greatest, greatest, greatest)
     show_number("corner length", corner.length())

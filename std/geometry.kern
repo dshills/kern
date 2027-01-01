@@ -68,15 +68,28 @@ impl Vec3 {
     // reciprocal rounds once more and overflows for a subnormal d.
     func over(view self, d: f64) -> Vec3 { return vec3(self.x / d, self.y / d, self.z / d) }
 
-    // length is the Euclidean length. Squares that would overflow or
-    // underflow are avoided, so it is infinite only when the length itself
-    // is out of range or a component is infinite.
+    // length is the Euclidean length. Any NaN component propagates,
+    // even alongside infinity. Rescale when the squares overflow or
+    // become too small for an accurate sum.
     func length(view self) -> f64 {
         square := self.dot(self)
         if square != square { return square }
-        if square >= direct_minimum && finite(square) { return sqrt(square) }
+        if !finite(square) {
+            // The norm is at least about 2^512. Dividing by 2^513 keeps
+            // the sum of three scaled squares below 3 * 2^1022 for finite
+            // inputs. Unlike scaling by the largest component, this adds
+            // no rounding to the dominant terms near the overflow limit.
+            p32 := 4294967296.0f64
+            p64 := p32 * p32
+            p128 := p64 * p64
+            p256 := p128 * p128
+            factor := 2.0f64 * p256 * p256
+            scaled := self.over(factor)
+            return factor * sqrt(scaled.dot(scaled))
+        }
+        if square >= direct_minimum { return sqrt(square) }
         m := self.largest()
-        if m == 0.0f64 || !finite(m) { return m }
+        if m == 0.0f64 { return m }
         u := self.over(m)
         return m * sqrt(u.dot(u))
     }
