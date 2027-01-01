@@ -6,3 +6,8 @@ park: woken in time
 park: waited the whole time
 park: the longest time sleeps
 channel: the longest time receives
+rwlock: two readers at once
+rwlock: return from read gave 7, then a writer saw 107
+rwlock: return from write gave 8, then a writer saw 108
+rwlock: break from read gave 2, then a writer saw 107
+rwlock: break from write gave 2, then a writer saw 109

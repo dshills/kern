@@ -5,6 +5,8 @@
 // RD2, RD5): each returns "woken" when the other thread acts within the
 // time, and waits at least the time when nothing comes. The upper bounds
 // are loose (ten seconds for a 30 ms wait) so that a loaded host passes.
+// The RwLock cases use the same timed park as a bound: a reader kept out or
+// a guard never released is a line of output, not a hang.
 module cc
 import "std/sync"
 func say(s: view[]u8) { print_str(s); println() }
@@ -144,10 +146,139 @@ func forever() {
     }
 }
 
+// RwLock: two readers inside at once. Each holds its guard until both have
+// arrived, which a lock that admits one reader at a time never lets happen.
+// reached waits up to ten seconds for the count to be at least want.
+func reached(count: view[Atomic[u32]], want: u32) -> bool {
+    start := now_ns()
+    while true {
+        seen := count.load(Ordering.seq_cst)
+        if seen >= want { return true }
+        spent := now_ns() - start
+        if spent >= 10000000000u64 { return false }
+        woken := park_ns(count, seen, 10000000000u64 - spent)
+        if !woken { return count.load(Ordering.seq_cst) >= want }
+    }
+    return false
+}
+func raise(count: view[Atomic[u32]]) {
+    old := count.fetch_add(1u32, Ordering.seq_cst)
+    unpark_all(count)
+}
+func meeting_reader(l: view[sync.RwLock[u64]], inside: view[Atomic[u32]], met: view[Atomic[u32]]) -> u64 {
+    with r := l.read() {
+        raise(inside)
+        if reached(inside, 2u32) && r == 7u64 { raise(met) }
+    }
+    return 0u64
+}
+func readers() {
+    l := sync.RwLock[u64].new(7u64)
+    inside := Atomic[u32].new(0u32)
+    met := Atomic[u32].new(0u32)
+    with s := thread.scope() {
+        a := s.spawn(meeting_reader, l, inside, met)
+        b := s.spawn(meeting_reader, l, inside, met)
+    }
+    if met.load(Ordering.seq_cst) == 2u32 { say("rwlock: two readers at once") } else { say("rwlock: a reader was kept out") }
+}
+
+// RwLock: return and break out of a guard's block release it. The loops
+// release once at the end of the block before they leave early.
+func read_return(l: view[sync.RwLock[u64]]) -> u64 {
+    with r := l.read() { return r }
+}
+func write_return(l: view[sync.RwLock[u64]]) -> u64 {
+    with w := l.write() {
+        w = w + 1u64
+        return w
+    }
+}
+func read_break(l: view[sync.RwLock[u64]]) -> u64 {
+    passes := 0u64
+    while true {
+        with r := l.read() {
+            passes = passes + 1u64
+            if passes == 2u64 { break }
+        }
+    }
+    return passes
+}
+func write_break(l: view[sync.RwLock[u64]]) -> u64 {
+    passes := 0u64
+    while true {
+        with w := l.write() {
+            w = w + 1u64
+            passes = passes + 1u64
+            if passes == 2u64 { break }
+        }
+    }
+    return passes
+}
+func write_after(l: view[sync.RwLock[u64]]) -> u64 {
+    got := 0u64
+    with w := l.write() {
+        w = w + 100u64
+        got = w
+    }
+    return got
+}
+// visited runs visit on a thread of its own and gives its result, or None
+// when it is still blocked after the bound. The thread owns its share of
+// the lock, so one that never gets in can be left behind.
+func visitor(l: own Shared[sync.RwLock[u64]], ended: own Shared[Atomic[u32]], visit: func(view[sync.RwLock[u64]]) -> u64) -> u64 {
+    got := visit(l.get())
+    raise(ended.get())
+    return got
+}
+func visited(l: view[Shared[sync.RwLock[u64]]], visit: func(view[sync.RwLock[u64]]) -> u64) -> Option[u64] {
+    ended := Shared[Atomic[u32]].new(Atomic[u32].new(0u32))
+    match thread.spawn(visitor, l.clone(), ended.clone(), visit) {
+        Ok(t) => {
+            if reached(ended.get(), 1u32) { return Some(t.join()) }
+            drop(t)  // detached: joining it would wait for good
+        }
+        Err(e) => say("rwlock: spawn failed")
+    }
+    return None
+}
+// The writer that follows needs every guard released.
+func released(what: view[]u8, leave: func(view[sync.RwLock[u64]]) -> u64) {
+    l := Shared[sync.RwLock[u64]].new(sync.RwLock[u64].new(7u64))
+    print_str("rwlock: ")
+    print_str(what)
+    match visited(l, leave) {
+        Some(v) => {
+            print_str(" gave ")
+            print_u64(v)
+        }
+        None => {
+            say(" blocked")
+            return
+        }
+    }
+    match visited(l, write_after) {
+        Some(v) => {
+            print_str(", then a writer saw ")
+            print_u64(v)
+            println()
+        }
+        None => say(", guard never released")
+    }
+}
+func early_release() {
+    released("return from read", read_return)
+    released("return from write", write_return)
+    released("break from read", read_break)
+    released("break from write", write_break)
+}
+
 func main() -> i32 {
     condvar()
     channel()
     parking()
     forever()
+    readers()
+    early_release()
     return 0i32
 }
