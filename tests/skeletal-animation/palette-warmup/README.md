@@ -27,9 +27,7 @@ three frames on a cold renderer, then on a warmed one, and checks that
   backends call `hard` and which still blurs over a few texels. The separate
   `soft` filter, PBR, tone mapping, openness and several shadows stay cold.
 * The warmup needs `renderer.prepare(frame)` and a ticket with `submit()` and
-  `discard()`. Without them it rejects and draws nothing. If a backend has no
-  `prepare`, the test wraps its `draw` instead, and reports `adapted:true`. Such
-  a run shows which pipelines are warm, not that the transaction works.
+  `discard()`. Without them it rejects and draws nothing.
 * On an M4 Pro with Chrome 159, WebGPU pixels after a warmup are not always
   those of a cold renderer, although the test finds the same uploads and draws.
   Up to 49 of 2,073,600 values differed, by up to 5 of 255. Cold renderers

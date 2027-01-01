@@ -128,18 +128,8 @@ async function compare({backend,wasm}) {
       copy.drawImage(canvas,0,0);
       image = copy.getImageData(0,0,canvas.width,canvas.height).data;
     }
-    // Only for this test, while a backend has no transaction of its own.
-    const adapted = typeof renderer.prepare !== 'function';
-    const target = !adapted ? renderer : {backend:renderer.backend,async prepare(frame) {
-      return {discard() {},async submit() {
-        renderer.draw(frame);
-        capture();
-        if (gl) gl.finish();
-        else await device.queue.onSubmittedWorkDone();
-      }};
-    }};
     async function finish() {
-      if (!adapted) capture();
+      capture();
       if (gl?.getError()) errors.push('WebGL error');
       const colors = new Set(new Uint32Array(image.buffer));
       const result = {image,stream,colors:colors.size,compiled:take(compiled),drawn:take(drawn),resources:resources()};
@@ -148,9 +138,9 @@ async function compare({backend,wasm}) {
     }
     take(compiled);
     stream = 0;
-    return {canvas,renderer,adapted,
-      async warm() { await warmPalette(target); return finish(); },
-      async draw(frame) { await (await target.prepare(frame)).submit(); return finish(); }};
+    return {canvas,renderer,
+      async warm() { await warmPalette(renderer); return finish(); },
+      async draw(frame) { await (await renderer.prepare(frame)).submit(); return finish(); }};
   }
   async function wildlife(opened) {
     Object.assign(opened.canvas,{width,height});
@@ -179,7 +169,7 @@ async function compare({backend,wasm}) {
     return [n+(d > 0),Math.max(most,d)];
   },[0,0]));
   const strip = ({image,...rest}) => rest;
-  return {hardware,adapted:second.adapted,attached,errors,different,
+  return {hardware,attached,errors,different,
     warmup:strip(warmup),cold:cold.map(strip),warm:warm.map(strip)};
 }
 

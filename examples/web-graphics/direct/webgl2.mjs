@@ -19,7 +19,10 @@
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size. A list of shadows has a map for each.
 //
-// Any failure releases every GPU resource and is final for this renderer. Call
+// For an immutable directFrame, await prepare(frame), then either discard()
+// or await submit() after CPU commit. One outstanding frame per renderer.
+// Preparation failures release only staging. A draw, submit or context
+// failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
@@ -188,9 +191,11 @@ export async function createRenderer(canvas) {
   // Scene IDs to GPU objects. The registry replaces a record or its matrices
   // when they change, so their identity decides what to upload. Only indices
   // are compared by content too.
-  const geometries = new Map(), nodes = new Map(), programs = new Map();
-  const skins = new Map(), palettes = new Map();
-  let single, maps = [], tick = 0, allocated = false, failure;
+  function cache(previous) {
+    return {geometries:new Map(), nodes:new Map(), skins:new Map(), palettes:new Map(),
+      programs:new Map(previous?.programs), maps:[]};
+  }
+  let active = cache(), pending, single, allocated = false, failure;
 
   function alive(object) {
     if (!object) throw Error('WebGL 2 could not create a resource');
@@ -216,7 +221,7 @@ export async function createRenderer(canvas) {
     }
   }
   // Select a program. The first use compiles it.
-  function select(key, sources, uniforms) {
+  function select({programs}, key, sources, uniforms) {
     let item = programs.get(key);
     if (!item) {
       item = {program:alive(gl.createProgram())};
@@ -224,21 +229,21 @@ export async function createRenderer(canvas) {
       link(item.program,...sources());
       item.uniforms = Object.fromEntries(uniforms.map(name => [name,gl.getUniformLocation(item.program,name)]));
     }
-    gl.useProgram(item.program);
-    return item.uniforms;
+    return item;
   }
-  function use(shading = 'diffuse', shadow = false, toneMapping = 'none', open = false, skin = false) {
+  function surface(state, shading = 'diffuse', shadow = false, toneMapping = 'none', open = false, skin = false) {
     const pbr = shading === 'pbr';
     if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
-    return select([shading,shadow,tone,open,skin].join(),() => [vertexSource(pbr,shadow,open,skin),fragmentSource(pbr,shadow,tone,open)],
+    return select(state,[shading,shadow,tone,open,skin].join(),() => [vertexSource(pbr,shadow,open,skin),fragmentSource(pbr,shadow,tone,open)],
       [...UNIFORMS,...skin ? ['palette'] : [],...pbr ? ['eye','metalness','roughness'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
         ['toLight','shadow','shadowSun','shadowMap',...filter === 'soft' ? ['softness'] : []].map(name => name+(several(shadow) ? k : ''))) : []]);
   }
   function build() {
     while (gl.getError()); // An earlier renderer may have left some.
-    use();
+    gl.activeTexture(gl.TEXTURE0);
+    surface(active);
     single = alive(gl.createBuffer());
     allocate(gl.ARRAY_BUFFER,single,IDENTITY);
     gl.enable(gl.DEPTH_TEST);
@@ -262,28 +267,29 @@ export async function createRenderer(canvas) {
     gl.bufferData(target,data,gl.STATIC_DRAW);
     allocated = true;
   }
-  function syncGeometry(record) {
-    let item = geometries.get(record.id);
-    if (!item) {
-      item = {};
-      geometries.set(record.id,item);
-      item.vertices = alive(gl.createBuffer());
-      item.indices = alive(gl.createBuffer());
+  // Immediate draws can overwrite old storage. Preparation may only borrow
+  // unchanged objects. Register each allocation before the next fallible call.
+  function syncGeometry(state, record, isolated) {
+    const {geometries} = state;
+    if (geometries.has(record.id)) return geometries.get(record.id);
+    const old = active.geometries.get(record.id);
+    if (old?.record === record) {
+      geometries.set(record.id,old);
+      return old;
     }
-    item.tick = tick;
-    if (item.record !== record) {
-      allocate(gl.ARRAY_BUFFER,item.vertices,record.vertices);
-      if (!sameIndices(item.record?.indices,record.indices)) {
-        allocate(gl.ELEMENT_ARRAY_BUFFER,item.indices,record.indices);
-      }
-      item.record = record;
+    const item = {record};
+    geometries.set(record.id,item);
+    item.vertices = (!isolated && old?.vertices) || alive(gl.createBuffer());
+    allocate(gl.ARRAY_BUFFER,item.vertices,record.vertices);
+    if (sameIndices(old?.record.indices,record.indices)) item.indices = old.indices;
+    else {
+      item.indices = (!isolated && old?.indices) || alive(gl.createBuffer());
+      allocate(gl.ELEMENT_ARRAY_BUFFER,item.indices,record.indices);
     }
     return item;
   }
-  // One influence pair per immutable skin, one mutable texture per palette ID.
-  // Unit MAX_SUNS never aliases a shadow sampler.
-  function syncPose({skin,palette}, uniforms) {
-    let pair = skins.get(skin);
+  function syncPose({skins,palettes}, {skin,palette}, isolated) {
+    let pair = skins.get(skin) ?? active.skins.get(skin);
     if (!pair) {
       pair = {};
       skins.set(skin,pair);
@@ -291,82 +297,75 @@ export async function createRenderer(canvas) {
       pair.weights = alive(gl.createBuffer());
       allocate(gl.ARRAY_BUFFER,pair.joints,skin.joints);
       allocate(gl.ARRAY_BUFFER,pair.weights,skin.weights);
+    } else skins.set(skin,pair);
+    const old = palettes.get(palette.id) ?? active.palettes.get(palette.id);
+    if (old && old.revision === palette.revision) {
+      palettes.set(palette.id,old);
+      return pair;
     }
-    pair.tick = tick;
-    let item = palettes.get(palette.id);
-    gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
-    if (!item || item.count !== palette.jointCount) {
-      if (item) gl.deleteTexture(item.texture);
-      palettes.delete(palette.id);
-      item = {texture:alive(gl.createTexture()),count:palette.jointCount};
-      palettes.set(palette.id,item);
-      gl.bindTexture(gl.TEXTURE_2D,item.texture);
-      gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,3,item.count);
+    const count = palette.jointCount;
+    const reuse = !isolated && old?.count === count;
+    const texture = reuse ? old.texture : alive(gl.createTexture());
+    palettes.set(palette.id,{texture,count,revision:palette.revision});
+    gl.bindTexture(gl.TEXTURE_2D,texture);
+    if (!reuse) {
+      gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,3,count);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
       allocated = true;
-    } else gl.bindTexture(gl.TEXTURE_2D,item.texture);
-    if (item.revision !== palette.revision) {
-      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,3,item.count,gl.RGBA,gl.FLOAT,palette.rows);
-      item.revision = palette.revision;
     }
-    item.tick = tick;
-    gl.uniform1i(uniforms.palette,MAX_SUNS);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,3,count,gl.RGBA,gl.FLOAT,palette.rows);
     return pair;
   }
-  function syncNode(draw, uniforms, open = false) {
-    const {id,matrices} = draw.node, geometry = syncGeometry(draw.geometry);
-    const pair = draw.skin && syncPose(draw,uniforms);
-    let item = nodes.get(id);
-    if (!item) {
-      item = {};
-      nodes.set(id,item);
-      item.array = alive(gl.createVertexArray());
-    }
-    item.tick = tick;
-    if (matrices && item.matrices !== matrices) {
-      item.instances ??= alive(gl.createBuffer());
-      if (item.matrices?.length === matrices.length) {
-        bind(gl.ARRAY_BUFFER,item.instances);
-        gl.bufferSubData(gl.ARRAY_BUFFER,0,matrices);
-      } else allocate(gl.ARRAY_BUFFER,item.instances,matrices);
-    }
-    item.matrices = matrices;
-    const instances = matrices ? item.instances : single, {stride} = geometry.record;
+  function syncNode(state, draw, open, isolated) {
+    const {id,matrices} = draw.node, geometry = syncGeometry(state,draw.geometry,isolated);
+    const pair = draw.skin && syncPose(state,draw,isolated);
+    const old = active.nodes.get(id), {stride} = geometry.record;
     if (![6,8,12].includes(stride)) throw Error('Unknown vertex stride '+stride+' (ID '+geometry.record.id+')');
+    if (old?.geometry === geometry && old.pair === pair && old.matrices === matrices && (!open || old.open)) {
+      state.nodes.set(id,old);
+      return old;
+    }
+    const item = {geometry,pair,matrices,open};
+    state.nodes.set(id,item);
+    if (matrices) {
+      if (old?.matrices === matrices) item.instances = old.instances;
+      else {
+        item.instances = (!isolated && old?.instances) || alive(gl.createBuffer());
+        if (!isolated && old?.matrices?.length === matrices.length) {
+          bind(gl.ARRAY_BUFFER,item.instances);
+          gl.bufferSubData(gl.ARRAY_BUFFER,0,matrices);
+        } else allocate(gl.ARRAY_BUFFER,item.instances,matrices);
+      }
+    }
+    // Replacing data in the same buffers leaves the immediate VAO valid.
+    if (old && old.geometry.vertices === geometry.vertices && old.geometry.indices === geometry.indices &&
+        old.geometry.record.stride === stride && old.instances === item.instances && old.pair === pair &&
+        (!open || old.open)) {
+      item.array = old.array;
+      item.open = old.open;
+      return item;
+    }
+    item.array = alive(gl.createVertexArray());
     gl.bindVertexArray(item.array);
-    if (item.pair !== pair) {
-      if (pair) {
-        gl.bindBuffer(gl.ARRAY_BUFFER,pair.joints);
-        gl.enableVertexAttribArray(7);
-        gl.vertexAttribIPointer(7,4,gl.UNSIGNED_SHORT,0,0);
-        gl.bindBuffer(gl.ARRAY_BUFFER,pair.weights);
-        attribute(8,4,4,0);
-      } else {
-        gl.disableVertexAttribArray(7);
-        gl.disableVertexAttribArray(8);
-      }
-      item.pair = pair;
+    if (pair) {
+      gl.bindBuffer(gl.ARRAY_BUFFER,pair.joints);
+      gl.enableVertexAttribArray(7);
+      gl.vertexAttribIPointer(7,4,gl.UNSIGNED_SHORT,0,0);
+      gl.bindBuffer(gl.ARRAY_BUFFER,pair.weights);
+      attribute(8,4,4,0);
     }
-    if (item.geometry !== geometry || item.stride !== stride || item.source !== instances) {
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,geometry.indices);
-      gl.bindBuffer(gl.ARRAY_BUFFER,geometry.vertices);
-      attribute(0,3,stride,0);
-      attribute(1,3,stride,3);
-      gl.bindBuffer(gl.ARRAY_BUFFER,instances);
-      for (let i = 0; i < 4; i++) {
-        attribute(2+i,4,16,4*i);
-        gl.vertexAttribDivisor(2+i,1);
-      }
-      if (item.open) gl.disableVertexAttribArray(6);
-      Object.assign(item,{geometry,stride,source:instances,open:false});
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,geometry.indices);
+    gl.bindBuffer(gl.ARRAY_BUFFER,geometry.vertices);
+    attribute(0,3,stride,0);
+    attribute(1,3,stride,3);
+    if (open) attribute(6,1,stride,6);
+    gl.bindBuffer(gl.ARRAY_BUFFER,item.instances ?? single);
+    for (let i = 0; i < 4; i++) {
+      attribute(2+i,4,16,4*i);
+      gl.vertexAttribDivisor(2+i,1);
     }
-    // Other shaders ignore this attribute, so it stays until the next change.
-    if (open && !item.open) {
-      gl.bindBuffer(gl.ARRAY_BUFFER,geometry.vertices);
-      attribute(6,1,stride,6);
-      item.open = true;
-    }
+    return item;
   }
   // Stride and offset count floats.
   function attribute(location, size, stride, offset) {
@@ -378,7 +377,7 @@ export async function createRenderer(canvas) {
     gl.deleteFramebuffer(map.target ?? null);
     gl.deleteTexture(map.texture ?? null);
   }
-  function createMap(size) {
+  function createMap(maps, size) {
     const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     if (size > limit) throw Error('WebGL 2 cannot draw a shadow map of size '+size+'. The limit is '+limit);
     const map = {size};
@@ -398,34 +397,62 @@ export async function createRenderer(canvas) {
     if (status !== gl.FRAMEBUFFER_COMPLETE) throw Error('WebGL 2 cannot draw a shadow map. Status '+status);
     return map;
   }
-  // Leaves maps in the order of the shadows, and all of them up to date.
-  function syncMaps({draws}, shadows) {
+  function plan(state, frame, isolated) {
+    const {draws,toSun,sun,shading,shadow,toneMapping,openness} = frame;
+    if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
+    const shadows = shadowList(shadow), filter = shadowFilter(shadow);
     const contents = shadows.map(shadow => mapContent({draws,shadow}));
-    const {taken, unused} = reuseMaps(maps,shadows,contents);
-    unused.forEach(dropMap);
-    maps = maps.filter(map => !unused.includes(map));
-    maps = shadows.map(({size},i) => taken[i] ?? createMap(size));
-    shadows.forEach((shadow,i) => { if (!sameContent(maps[i].content,contents[i])) drawMap(draws,shadow,maps[i],contents[i]); });
+    const {taken} = reuseMaps(active.maps,shadows,contents);
+    const depth = [];
+    shadows.forEach((shadow,i) => {
+      const map = taken[i], content = contents[i];
+      if (sameContent(map?.content,content)) state.maps.push(map);
+      else {
+        if (map && !isolated) state.maps.push(map);
+        else createMap(state.maps,shadow.size);
+        depth.push({shadow,map:state.maps[i],content,commands:[]});
+      }
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    const color = draws.map(draw => {
+      const open = !!openness && draw.geometry.stride > 6, skin = !!draw.skin;
+      const node = syncNode(state,draw,open,isolated);
+      const texture = skin && state.palettes.get(draw.palette.id).texture;
+      const command = {draw,array:node.array,texture};
+      for (const pass of depth) {
+        if (pass.shadow.casters && !pass.shadow.casters.has(draw.node.id)) continue;
+        const shader = select(state,skin ? 'depthPAL1' : 'depth',() => [depthVertexSource(skin),depthFragmentSource],
+          ['toLight','world','shadow',...skin ? ['palette'] : []]);
+        pass.commands.push({...command,shader});
+      }
+      return {...command,shader:surface(state,shading,filter,toneMapping,open,skin)};
+    });
+    if (!color.length) surface(state,shading,filter,toneMapping);
+    return {frame,shadows,depth,color};
   }
-  function drawMap(draws, shadow, map, content) {
-    let uniforms, skin;
-    gl.bindTexture(gl.TEXTURE_2D,null);
+  function issue({draw,array,texture,shader:{uniforms}}) {
+    gl.bindVertexArray(array);
+    if (texture) {
+      gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
+      gl.bindTexture(gl.TEXTURE_2D,texture);
+      gl.uniform1i(uniforms.palette,MAX_SUNS);
+    }
+    gl.uniformMatrix4fv(uniforms.world,false,draw.world);
+    gl.drawElementsInstanced(gl.TRIANGLES,draw.geometry.indices.length,gl.UNSIGNED_INT,0,draw.instances);
+  }
+  function drawMap({commands,shadow,map,content}) {
     gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
     gl.viewport(0,0,map.size,map.size);
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    for (const draw of draws) {
-      const {node,geometry,instances,world} = draw;
-      if (shadow.casters && !shadow.casters.has(node.id)) continue;
-      if (skin !== !!draw.skin) {
-        skin = !!draw.skin;
-        uniforms = select(skin ? 'depthPAL1' : 'depth',() => [depthVertexSource(skin),depthFragmentSource],
-          ['toLight','world','shadow',...skin ? ['palette'] : []]);
-        setShadow(uniforms,shadow);
+    let current;
+    for (const command of commands) {
+      if (current !== command.shader) {
+        current = command.shader;
+        gl.useProgram(current.program);
+        setShadow(current.uniforms,shadow);
       }
-      syncNode(draw,uniforms);
-      gl.uniformMatrix4fv(uniforms.world,false,world);
-      gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
+      issue(command);
     }
     gl.enable(gl.CULL_FACE);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
@@ -436,44 +463,42 @@ export async function createRenderer(canvas) {
     gl.uniform4f(uniforms['shadow'+k],...depth,size,bias);
   }
 
-  // Deleting null or an object of a lost context does nothing.
-  function sweep(all) {
-    for (const [skin,pair] of skins) if (all || pair.tick !== tick) {
-      gl.deleteBuffer(pair.joints ?? null);
-      gl.deleteBuffer(pair.weights ?? null);
-      skins.delete(skin);
+  // Difference by handle, not by record. A replaced geometry may still
+  // share its index buffer, and a new VAO may borrow an instance buffer.
+  function release(state, keep) {
+    function drop(items, retained, fields, remove) {
+      for (const [id,item] of items) {
+        const other = retained?.get(id);
+        if (item === other) continue;
+        for (const field of fields) if (item[field] && item[field] !== other?.[field]) remove(item[field]);
+      }
     }
-    for (const [id,item] of palettes) if (all || item.tick !== tick) {
-      gl.deleteTexture(item.texture);
-      palettes.delete(id);
-    }
-    for (const [id,item] of nodes) if (all || item.tick !== tick) {
-      gl.deleteVertexArray(item.array ?? null);
-      gl.deleteBuffer(item.instances ?? null);
-      nodes.delete(id);
-    }
-    for (const [id,item] of geometries) if (all || item.tick !== tick) {
-      gl.deleteBuffer(item.vertices ?? null);
-      gl.deleteBuffer(item.indices ?? null);
-      geometries.delete(id);
-    }
+    drop(state.nodes,keep?.nodes,['array'],a => gl.deleteVertexArray(a));
+    drop(state.nodes,keep?.nodes,['instances'],b => gl.deleteBuffer(b));
+    drop(state.geometries,keep?.geometries,['vertices','indices'],b => gl.deleteBuffer(b));
+    drop(state.skins,keep?.skins,['joints','weights'],b => gl.deleteBuffer(b));
+    drop(state.palettes,keep?.palettes,['texture'],t => gl.deleteTexture(t));
+    drop(state.programs,keep?.programs,['program'],p => gl.deleteProgram(p));
+    for (const map of state.maps) if (!keep?.maps.includes(map)) dropMap(map);
   }
   function close(reason) {
     if (failure) return;
     failure = reason;
     canvas.removeEventListener('webglcontextlost',lost);
-    sweep(true);
-    maps.forEach(dropMap);
-    maps = [];
+    discard();
+    release(active);
+    active = cache();
     gl.useProgram(null); // WebGL keeps a deleted program that is in use.
     gl.deleteBuffer(single ?? null);
-    for (const {program} of programs.values()) gl.deleteProgram(program);
   }
   // A context can be lost and restored between draws, so remember the event.
   function lost() { close(Error('The WebGL 2 context was lost')); }
-  function attempt(work) {
+  function ensureAlive() {
     if (!failure && gl.isContextLost()) lost();
     if (failure) throw failure;
+  }
+  function attempt(work) {
+    ensureAlive();
     try { work(); } catch (error) {
       // A loss partway through makes other calls fail. Report the cause.
       if (gl.isContextLost()) lost();
@@ -482,22 +507,16 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function render(frame) {
-    const {draws, ambient, toSun, sun, viewProjection, eye, background, shading, shadow, toneMapping, openness = false} = frame;
-    if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
-    tick++;
-    const shadows = shadowList(shadow);
-    syncMaps(frame,shadows);
-    const filter = shadowFilter(shadow), pbr = shading === 'pbr';
-    const isOpen = draw => !!openness && draw?.geometry.stride > 6, ready = new Set();
-    let open = isOpen(draws[0]), skin = !!draws[0]?.skin;
-    let uniforms = use(shading,filter,toneMapping,open,skin);
+  function render({frame,shadows,depth,color}) {
+    const {ambient,toSun,sun,viewProjection,eye,background,shading} = frame;
+    const pbr = shading === 'pbr', ready = new Set();
+    depth.forEach(drawMap);
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.clearColor(...background,1);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     // Each program of a frame needs these once.
-    function begin() {
+    function begin(uniforms) {
       ready.add(uniforms);
       gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection);
       gl.uniform3fv(uniforms.ambient,ambient);
@@ -507,34 +526,32 @@ export async function createRenderer(canvas) {
       shadows.forEach((shadow,unit) => { // Each sampler reads its own texture unit.
         const k = shadows.length > 1 ? unit : '';
         gl.activeTexture(gl.TEXTURE0+unit);
-        gl.bindTexture(gl.TEXTURE_2D,maps[unit].texture);
+        gl.bindTexture(gl.TEXTURE_2D,active.maps[unit].texture);
         gl.uniform1i(uniforms['shadowMap'+k],unit);
         setShadow(uniforms,shadow,k);
         gl.uniform1i(uniforms['shadowSun'+k],shadow.sun);
         if (shadow.softness) gl.uniform1f(uniforms['softness'+k],shadow.softness);
       });
     }
-    begin();
-    for (const draw of draws) {
-      const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} = draw;
-      if (isOpen(draw) !== open || !!draw.skin !== skin) {
-        open = isOpen(draw);
-        skin = !!draw.skin;
-        uniforms = use(shading,filter,toneMapping,open,skin);
-        if (!ready.has(uniforms)) begin();
+    let current;
+    for (const command of color) {
+      const {shader,draw:{worldNormal,albedo,metalness,roughness}} = command;
+      const {uniforms} = shader;
+      if (current !== shader) {
+        current = shader;
+        gl.useProgram(shader.program);
+        if (!ready.has(uniforms)) begin(uniforms);
       }
-      syncNode(draw,uniforms,open);
-      gl.uniformMatrix4fv(uniforms.world,false,world);
       gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
       gl.uniform3fv(uniforms.albedo,albedo);
       if (pbr) {
         gl.uniform1f(uniforms.metalness,metalness);
         gl.uniform1f(uniforms.roughness,roughness);
       }
-      gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
+      issue(command);
     }
     gl.bindVertexArray(null);
-    if (palettes.size) {
+    if (active.palettes.size) {
       gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
       gl.bindTexture(gl.TEXTURE_2D,null);
       gl.activeTexture(gl.TEXTURE0);
@@ -543,17 +560,76 @@ export async function createRenderer(canvas) {
       gl.activeTexture(gl.TEXTURE0+unit);
       gl.bindTexture(gl.TEXTURE_2D,null);
     }
-    sweep(false);
-    // Reading the error waits for the GPU process. Do so only after new
-    // allocations, which can run out of memory. WebGL keeps other errors.
-    if (allocated) check();
+  }
+
+  function discard() {
+    if (!pending) return;
+    release(pending.state,active);
+    pending = undefined;
+  }
+  function stage(frame, isolated) {
+    pending = {state:cache(active),isolated};
+    pending.commands = plan(pending.state,frame,isolated);
+  }
+  function publish() {
+    const old = active, {state,commands,isolated} = pending;
+    active = state;
+    pending = undefined;
+    release(old,active);
+    render(commands);
+    // Immediate draws avoid waiting for the GPU process on steady frames.
+    if (isolated || allocated) check();
+    ensureAlive();
+  }
+  function unbind() {
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER,null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,null);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  }
+  async function prepare(frame) {
+    ensureAlive();
+    if (pending) throw Error('A WebGL 2 frame is already prepared');
+    try {
+      try { stage(frame,true); }
+      finally { unbind(); }
+      check();
+      ensureAlive();
+    } catch (error) {
+      if (gl.isContextLost()) lost();
+      discard();
+      if (!failure) {
+        while (gl.getError()); // Discard errors from incomplete allocations.
+        allocated = false;
+      }
+      throw failure ?? error;
+    }
+    // Tickets retain only a token, even after a large frame is retired.
+    const token = pending.token = Symbol();
+    return {
+      discard() { if (pending?.token === token) discard(); },
+      async submit() {
+        if (failure) throw failure;
+        if (pending?.token !== token) throw Error('Stale WebGL 2 frame');
+        attempt(publish);
+      },
+    };
   }
 
   canvas.addEventListener('webglcontextlost',lost);
   attempt(build);
   return {
     backend:'webgl2',
-    draw(frame) { attempt(() => render(frame)); },
+    get failure() { if (!failure && gl.isContextLost()) lost(); return failure; },
+    prepare,
+    draw(frame) {
+      attempt(() => {
+        discard();
+        stage(frame,false);
+        publish();
+      });
+    },
     dispose() { close(Error('The WebGL 2 renderer is disposed')); },
   };
 }
