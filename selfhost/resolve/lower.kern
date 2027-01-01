@@ -258,21 +258,25 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     }
     debug_native := !g.release && executable && !g.interp_tests
     if debug_native || (emit == EMIT_TESTS && g.guided) {
+        omit_dead := debug_native && split && !g.debugger && !g.profile && !g.guided && !wasm && !g.freestanding
+        // Even an unused caller can expose an unresolved C import
+        // at link time. Preserve the clean debug build's diagnostics.
+        if omit_dead {
+            for fn in program.Funcs.as_view() {
+                if fn.Imported { omit_dead = false; break }
+            }
+        }
+        // For dev, follow calls into standard modules just like user code.
+        // Rooting every library function would keep specializations called
+        // only by dead helpers. Keep the final core slot and use the full
+        // library mask below when assigning caller locations.
         libraries := Vec[bool].new()
-        for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
+        for file in 1usize..g.files.len() { libraries.push(!omit_dead && g.files.get(file).standard) }
         libraries.push(true)
         // Keep unreachable helpers out of the location table. In dev,
         // also skip emitting their bodies so absolute trap offsets in
         // unused code cannot invalidate otherwise unchanged objects.
         if debug_native {
-            omit_dead := split && !g.debugger && !g.profile && !g.guided && !wasm && !g.freestanding
-            // Even an unused caller can expose an unresolved C import
-            // at link time. Preserve the clean debug build's diagnostics.
-            if omit_dead {
-                for fn in program.Funcs.as_view() {
-                    if fn.Imported { omit_dead = false; break }
-                }
-            }
             live := program.live_functions(libraries.as_view(), true)
             for i in 0usize..live.len() {
                 if !live.as_view()[i] {

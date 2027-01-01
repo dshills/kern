@@ -413,3 +413,35 @@ func main() {}
 `)
 	objectSession(t, dir, "app.kern")("build", false, 1, 0, 0)
 }
+
+// A specialization referenced only from an unused helper shouldn't
+// invalidate a dev executable. Once reached through a callback it must
+// use the current library body, including later edits to that body.
+func TestSelfhostDevLibraryReachability(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	std := filepath.Join(dir, "std")
+	if err := os.CopyFS(std, os.DirFS("../std")); err != nil {
+		t.Fatal(err)
+	}
+	dev := nativeDev(t, dir, "--stdio", "--std", std, "app.kern")
+	run := func(value, expr, want string, reused bool) {
+		t.Helper()
+		write("std/probe.kern", "module probe\nfunc number[T](x: own T) -> u64 { return "+value+" }\n")
+		write("app.kern", `module app
+import "std/probe"
+func helper() -> u64 { return probe.number(1u64) }
+func use_fn(f: func() -> u64) -> u64 { return f() }
+func main() { print_u64(`+expr+`) }
+`)
+		r := dev("run")
+		if !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != want || r.Result.Reused != reused {
+			t.Fatalf("%s %s: %+v %+v", value, expr, r.Result, r.Diagnostics)
+		}
+	}
+	run("41u64", "1u64", "1", false)
+	run("42u64", "1u64", "1", true)
+	run("42u64", "use_fn(helper)", "42", false)
+	run("43u64", "use_fn(helper)", "43", false)
+	run("43u64", "1u64", "1", false)
+	run("44u64", "1u64", "1", true)
+}

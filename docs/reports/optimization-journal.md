@@ -4866,3 +4866,59 @@ location, checked loop, guidance and regression tests. New cases cover
 an intervening check, an unchanged run, previous failures, hidden
 same-length changes, hooks and unknown callers. Seed check and lint
 of the Go test package passed.
+
+## 2027-01-01 · Library calls from unused helpers
+
+The small krg regression after `27134f1b` prompted two experiments.
+First, store each source and its body offsets in the last completed test
+suite and reuse the whole entry on a byte match. This avoided allocating
+a string per body, but had no consistent benefit for krg in 16 alternating
+pairs. Linux helper edits went from 18.16 to 18.35 ms, M4 from 15.41 to
+15.39. Six pairs on the compiler's own tests improved Linux body edits
+241.91 → 240.17 ms and generic additions 230.51 → 226.28 ms. M4 moved
+177.13 → 177.25 and 169.38 → 169.32. Set the extra cache machinery aside.
+
+Second, the debug object writer still emitted library specializations
+whose only caller was an omitted helper. Use the normal dependency walk
+for imported standard modules when dead bodies can be omitted. Keep the
+core slot, exports, closures and destructor roots. A separate ten-pair
+trial removing the core root too showed no consistent further gain.
+Keep the original library classification for caller locations, guidance
+and release builds. The existing C import fallback still applies.
+
+A separate Linux trace of the LLVM worker inputs for krg showed 569 → 429
+definition lines across 32 units (including duplicated helpers), with
+1,370,298 → 1,150,423 bytes submitted. Editing the live Pattern layout
+recompiled five objects on both versions, with 301,613 → 267,990 bytes.
+Worker timing comparisons below use the uninstrumented binaries.
+
+Twelve alternating pairs against `27134f1b` after warmup using
+bench/dev/structural_edits.py --clean on krg. Applied wall medians in ms,
+Linux x86-64 native with LLD and M4 Pro JIT, persistent LLVM workers.
+
+| Applied edit | Linux | M4 |
+| --- | ---: | ---: |
+| Helper | 18.11 → 17.28 | 15.70 → 14.84 |
+| Body | 15.24 → 14.74 | 14.01 → 13.60 |
+| Page field | 15.92 → 15.02 | 14.70 → 14.12 |
+| Pattern field | 22.54 → 20.04 | 18.30 → 16.79 |
+| New test | 18.43 → 17.52 | 16.87 → 16.34 |
+| Generic | 18.39 → 16.43 | 15.76 → 14.65 |
+| Record | 15.77 → 15.37 | 14.27 → 13.93 |
+| Failing test | 15.31 → 14.91 | 14.07 → 13.69 |
+| Delete | 18.36 → 16.09 | 15.45 → 14.13 |
+| Closure | 18.73 → 17.71 | 16.09 → 15.35 |
+| Invalid helper | 3.15 → 3.17 | 3.65 → 3.71 |
+
+Another twelve pairs compared directly to pre-selection `c2369eea`.
+The four executable edits improved on both machines (Linux body 15.07 →
+14.80, helper 18.09 → 17.39, Page 15.64 → 14.99, new test 18.26 →
+17.47). Invalid input took 3.11 → 3.13 on Linux and 3.60 → 3.58 on
+M4. No evidence of faster diagnostics. The 10 ms edited-test target
+remains open.
+
+The new library reachability test failed on the prior compiler and passed
+on both hosts. Both reproduced the compiler byte for byte and passed
+213 internal tests per build mode, focused dev, callback, trap location,
+backtrace, guided testing and cleanup tests. M4 also passed JIT parity.
+The Go seed check, stage0 hash check and test package lint passed.
