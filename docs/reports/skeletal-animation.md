@@ -496,3 +496,27 @@ against `c034e5f4` on the M4 Pro. Paired deltas are computed per tick.
 Other tests ran concurrently. The installed CPU tail worsened in this
 run and its paired median barely changed. These timings exclude decoding,
 GPU work and presentation.
+
+### Indexed geometry submission
+
+The CPU viewer replaces its deformed geometry each frame. After validation
+and reservation, the writer copies the plain vertex stream and index stream
+in bulk. UVs and tangents still use interleaved field writes. The existing
+writer test exercises a 760-byte exact fit, a one-byte shortage and a
+trailing canary.
+
+On the same M4 Pro, comparing the prepared clips and bulk writer together
+against `c034e5f4`, the paired Wildlife runner measured the following CPU
+scene generation times in microseconds. All packet bytes matched and both
+modules stayed at 4,259,840 bytes of linear memory.
+
+| Driver | Median before | Median after | Median paired delta | p95 before | p95 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Go seed | 257.63 | 221.38 | −36.42 | 289.71 | 244.67 |
+| Installed rc.2 | 603.79 | 358.54 | −241.96 | 1130.54 | 776.71 |
+
+To isolate submission, the 20,000-vertex single-actor smoke benchmark
+measured median submit times of 0.530 → 0.072 ms native and 0.955 → 0.119 ms
+wasm32 with the installed driver, before and after the writer change alone.
+These are eight-sample smoke runs under concurrent load. Use the full
+protocol for release comparisons.

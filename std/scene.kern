@@ -245,6 +245,7 @@ impl Writer {
         return self.indexed_attributes(id, vertices, indices, uvs, tangents)
     }
     // Empty uvs or tangents are left out of the record. Tangents need uvs.
+    contract { requires "base addresses capacity writable bytes aligned to 4 and disjoint from mesh inputs" }
     func indexed_attributes(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2, tangents: view[]Tangent) -> Result[(), Error] {
         var stride: u32 = 24u32
         var op: u32 = 2u32
@@ -269,19 +270,32 @@ impl Writer {
         self.record(op, id.id, 24u32 + stride*nv + 4u32*ni)?
         self.word(nv)
         self.word(ni)
-        for i in 0usize..len(vertices) {
-            self.vector(vertices[i].position)
-            self.vector(vertices[i].normal)
-            if len(uvs) != 0usize {
-                self.number(uvs[i].x)
-                self.number(uvs[i].y)
+        // record reserved the complete payload. The frame output is
+        // separate from the application's mesh buffers. Plain vertices
+        // already have the wire layout (two consecutive xyz triples).
+        if op == 2u32 && size_of[Vertex]() == 24usize && align_of[Vertex]() <= 4usize {
+            unsafe {
+                ptr_store_seq(ptr_cast[Vertex, u8](ptr_offset(self.base, isize(self.used))), vertices)
             }
-            if len(tangents) != 0usize {
-                self.vector(xyz(tangents[i].x, tangents[i].y, tangents[i].z))
-                self.number(tangents[i].w)
+            self.used = self.used + 24u32*nv
+        } else {
+            for i in 0usize..len(vertices) {
+                self.vector(vertices[i].position)
+                self.vector(vertices[i].normal)
+                if len(uvs) != 0usize {
+                    self.number(uvs[i].x)
+                    self.number(uvs[i].y)
+                }
+                if len(tangents) != 0usize {
+                    self.vector(xyz(tangents[i].x, tangents[i].y, tangents[i].z))
+                    self.number(tangents[i].w)
+                }
             }
         }
-        for i in indices { self.word(i) }
+        unsafe {
+            ptr_store_seq(ptr_offset(ptr_cast[u32, u8](self.base), isize(self.used / 4u32)), indices)
+        }
+        self.used = self.used + 4u32*ni
         return Ok(())
     }
     func standard(edit self, id: Material, tint: Vec3, roughness: f32, metalness: f32) -> Result[(), Error] {
