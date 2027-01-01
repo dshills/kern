@@ -21,11 +21,14 @@ def metropolis(read, runtime, revision, wide):
     prefix = "web-graphics/metropolis/"
     suffix = "64" if wide else ""
     module = f"metropolis{suffix}.wasm"
+    cull = f"metropolis-cull{suffix}.wasm"
     manifest = json.loads(read(prefix + f"manifest{suffix}.json"))
     package = json.loads((WEB / "package.json").read_text())
     license_text = (WEB / "node_modules/three/LICENSE").read_bytes()
     compile_module(runtime, DIST / prefix / module,
                    "scene_version scene_state_bytes scene_output_bytes scene_step", wide)
+    compile_module(runtime, DIST / prefix / cull,
+                   "cull_state_bytes cull_prepare cull_query", wide)
     artifacts = {}
 
     def record(name):
@@ -34,10 +37,11 @@ def metropolis(read, runtime, revision, wide):
         return data
 
     encoded = b64encode(record(module))
+    encoded_cull = b64encode(record(cull))
     for test in (False, True):
         name = f"index{suffix}{'-test' if test else ''}.html"
         page = record(name)
-        if encoded not in page or license_text not in page:
+        if encoded not in page or encoded_cull not in page or license_text not in page:
             raise ValueError("Missing embedded Metropolis module or license in " + name)
         if (b"window.metro=" in page) != test or (not test and b"fixedDelta" in page):
             raise ValueError("Incorrect Metropolis test hooks in " + name)

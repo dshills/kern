@@ -3,7 +3,7 @@
 import * as T from 'three/webgpu';
 import {cameraPosition, cameraViewMatrix, float, hash, instanceIndex, mix, normalViewGeometry,
   positionGeometry as local, positionWorld as world, smoothstep, texture,
-  transformNormalByViewMatrix, varying, vec2, vec3, vertexIndex} from 'three/tsl';
+  transformNormalByViewMatrix, uniform, varying, vec2, vec3, vertexIndex} from 'three/tsl';
 
 function cutout(width, height, draw) {
   const canvas = document.createElement('canvas');
@@ -79,12 +79,15 @@ function cutoutMaterial(sample) {
   return m;
 }
 
-export function planting(view, grain, finish) {
+export function planting(view, grain, finish, chunked) {
+  // A culled chunk starts at instance zero. Add its offset in the full
+  // batch, so every tree keeps its color whichever mesh draws it.
+  const tree = chunked ? instanceIndex.add(uniform(0,'uint').onObjectUpdate(({object})=>object.userData.first ?? 0)) : instanceIndex;
   const canopy = cutout(256,256,leaves), turf = cutout(256,128,blades);
   const uv = stripUV();
   const leaf = texture(canopy,uv), blade = texture(turf,uv);
-  const variation = varying(hash(instanceIndex.add(811)));
-  const cluster = varying(hash(vertexIndex.div(4).add(instanceIndex.mul(151))));
+  const variation = varying(hash(tree.add(811)));
+  const cluster = varying(hash(vertexIndex.div(4).add(tree.mul(151))));
   const up = transformNormalByViewMatrix(vec3(0,1,0),cameraViewMatrix);
   const height = smoothstep(.27,1,local.y);
   const flecks = texture(grain,world.xz.add(world.y).div(17)).x;

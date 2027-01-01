@@ -96,6 +96,7 @@ fi
 node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs tests/web-graphics/technical/cutaway.test.mjs "$metro"/*.test.mjs
 for target in wasm32 wasm64; do
     node "$metro/replay.mjs" --quick --target "$target"
+    node "$metro/cull.mjs" --target "$target"
 done
 node "$metro/transport-browser.mjs"
 node "$metro/browser.mjs" --quick

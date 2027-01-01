@@ -243,7 +243,7 @@ function daylight(view, sky, sun) {
   for (let id=60;id<65;id++) view.get(id).receiveShadow = true;
 }
 
-export function paint(view) {
+export function paint(view, chunked = false) {
   view.scene.fog = new T.Fog(0,630,1910);
   view.scene.fog.color = view.get(1199).color;
   const sky = uniform(view.scene.fog.color);
@@ -252,7 +252,7 @@ export function paint(view) {
   const grain = grainMap();
   river(view,sky,sun,grain);
   facades(view,sky,grain);
-  planting(view,grain,finish);
+  planting(view,grain,finish,chunked);
   fleet(view,sky,grain);
   for (const id of [24,26,27,28,29,1110,1111,1134]) {
     const m = view.get(id);

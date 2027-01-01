@@ -100,6 +100,17 @@ Zoom closer to see blades of grass and shadows from individual branches.
   per display frame and produces one validated summary and scene.
   [skyline](skyline/) builds the districts. [vehicles.kern](vehicles.kern)
   and [display.kern](display.kern) update fixed instance batches.
+- [culling](culling/) selects the trees and grass for each camera with
+  [`std/cull`](../../../docs/cull.md). MET1 fixes the scene's exports, so
+  this is a second, small Wasm module. [culling.mjs](culling.mjs) uploads
+  fixed chunks of 32 plants once per device, then shows the chunks that the
+  main view or the reflection can see. Moving the camera uploads nothing.
+  Picking and the shadow map use the original batches. So does any view
+  that would draw over 75% of a batch, as the home camera does.
+  Enable with `?cull=1`. The original batches remain the default because
+  extra draw calls offset the triangle savings in the paired city replay.
+  In the test page,
+  `metro.cullStats()` compares instances, draws and triangles in each pass.
 - [app.mjs](app.mjs) presents the committed results and configures the
   [shared host](../scene-host.mjs). The opt-in [MET1 envelope](../../../specs/web-graphics/PROTOCOL.md)
   leaves existing v1 examples unchanged. The [prototype](prototype/)

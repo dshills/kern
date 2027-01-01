@@ -1,5 +1,6 @@
 import {paint} from './materials.mjs';
 import {mountScene,decode} from '../scene-host.mjs';
+import {createCulling} from './culling.mjs';
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -8,8 +9,12 @@ const name = id => bridges.has(id) ? bridges.get(id)+' Bridge' : id ? 'Road '+id
 const speeds = document.querySelectorAll('[data-speed]');
 const shortcuts = document.querySelectorAll('.bridge');
 const wasm = decode(SCENE_BYTES);
+// Chunking saves triangles but increases draw calls on the city replay.
+const cull = params.get('cull')==='1';
+const cullWasm = cull && new WebAssembly.Module(decode(CULL_BYTES));
+const unculled = Object.freeze({enabled:false,main:null,reflection:null});
 const root = document.documentElement;
-let host, paused, previous, sample, frames, fps, late, last, seed = 42;
+let culling, host, paused, previous, sample, frames, fps, late, last, seed = 42;
 const sent = [];
 const timings = [];
 const measure = TESTING ? item=>timings.push(item) : null;
@@ -87,12 +92,14 @@ function update(s) {
     fps = paused ? 0 : Math.round(1000*(stats.frameCount-frames)/Math.max(now-sample,1));
     frames = stats.frameCount;
     sample = now;
+    const planting = culling?.stats.main;
     $('metrics').textContent = [
       (paused?'Paused':fps+' fps')+' · Tick '+s.tick,
       'Kern step '+stats.stepMs.toFixed(2)+' ms',
       'Linear memory '+(stats.memoryBytes/1048576).toFixed(2)+' MiB',
       'Scene '+stats.lastBytes.toLocaleString('en-US')+' bytes',
       'Frames over 25 ms · '+late,
+      ...(planting ? ['Planting drawn '+planting.submitted.toLocaleString('en-US')+' / '+planting.instances.toLocaleString('en-US')] : []),
       'Clamped time '+stats.clampedSeconds.toFixed(2)+' s',
     ].join('\n');
   }
@@ -105,14 +112,18 @@ function reset() {
   delete root.dataset.ready;
   $('failure').hidden = true;
   $('seed').value = seed;
-  previous = undefined;
+  previous = culling = undefined;
   late = 0;
   sent.length = timings.length = 0;
   paused = matchMedia('(prefers-reduced-motion: reduce)').matches || params.get('paused')==='1';
   host = mountScene($('city'),wasm,{
     target:SCENE_TARGET,profile:'MET1',mode:params.get('renderer')||'auto',seed,paused,measure,
     orbit:{minDistance:13,maxDistance:1650,maxPolarAngle:1.47,enablePan:true},
-    onView:paint,onSummary:update,
+    onView(view) {
+      paint(view,cull);
+      if (cull) culling = createCulling(view,cullWasm,SCENE_TARGET);
+    },
+    onSummary:update,
     onStatus({backend,target,reason}) {
       $('backend').textContent = (backend==='webgpu'?'WebGPU':'WebGL 2')+' · '+target;
       $('backend').title = reason || 'Performance and seed';
@@ -150,5 +161,5 @@ document.querySelector('form').onsubmit = e=>{
 };
 document.addEventListener('visibilitychange',()=>{ last = undefined; });
 window.addEventListener('pagehide',e=>{ if (!e.persisted) host.dispose(); });
-if (TESTING) window.metro = {get host(){ return host; },timings,measure,reset};
+if (TESTING) window.metro = {get host(){ return host; },cull,cullStats:()=>culling?.stats ?? unculled,timings,measure,reset};
 reset();

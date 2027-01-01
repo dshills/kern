@@ -1,0 +1,146 @@
+// Choose the static planting to draw for one camera. A separate module keeps
+// the MET1 exports unchanged. Each batch stores its boxes in instance order,
+// so a run of visible boxes also names the fixed chunks the page uploaded.
+module culling
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spatial"
+
+const capacity: usize = 2048usize
+const chunk: usize = 32usize
+// Covers f32 rounding in the vertex shader across the 1.8 km grid.
+const margin: f64 = 0.1f64
+// The mirror replaces its near plane with the water surface, which also
+// tilts its far plane. Only the four sides cull here. These depths contain
+// either camera's range.
+const near: f64 = 0.01f64
+const far: f64 = 20000.0f64
+
+struct Batch {
+    boxes: [2048]spatial.Aabb
+    nodes: [511]cull.Node
+    runs: [1024]cull.Range
+    count: usize
+}
+
+// Eight u32 words, read by culling.mjs. Bit k of chunks marks instances
+// [32k, 32k+32). submitted counts every instance in the marked chunks.
+struct Report {
+    visible: u32
+    submitted: u32
+    draws: u32
+    runs: u32
+    groups: u32
+    objects: u32
+    chunks: [2]u32
+}
+
+// The world box of a local box under an affine instance matrix.
+func place(m: view[scene.Matrix], local: view[spatial.Aabb]) -> spatial.Aabb {
+    center := local.min.add(local.max).scale(0.5f64)
+    half := local.max.subtract(local.min).scale(0.5f64)
+    var mid: [3]f64 = zero()
+    var reach: [3]f64 = zero()
+    for r in 0usize..3usize {
+        x := f64(m.values[r])
+        y := f64(m.values[4usize + r])
+        z := f64(m.values[8usize + r])
+        mid[r] = f64(m.values[12usize + r]) + x * center.x + y * center.y + z * center.z
+        reach[r] = margin + math.abs(x) * half.x + math.abs(y) * half.y + math.abs(z) * half.z
+    }
+    return spatial.Aabb {
+        min: geometry.vec3(mid[0usize] - reach[0usize], mid[1usize] - reach[1usize], mid[2usize] - reach[2usize]),
+        max: geometry.vec3(mid[0usize] + reach[0usize], mid[1usize] + reach[1usize], mid[2usize] + reach[2usize]),
+    }
+}
+
+func prepare(b: edit[Batch], matrices: view[]scene.Matrix, local: view[spatial.Aabb]) -> u32 {
+    n := len(matrices)
+    b.count = 0usize
+    if n > capacity || !local.valid() { return 1u32 }
+    for i in 0usize..n { b.boxes[i] = place(matrices[i], local) }
+    match cull.build_into(b.boxes[:n], b.nodes) {
+        Ok(used) => b.count = n
+        Err(e) => return 1u32
+    }
+    return 0u32
+}
+
+// Keep the side planes and rebuild depth from clip w, the distance in front
+// of a perspective camera. The result is independent of the backend's NDC.
+func sides(clip: view[[16]f64]) -> Result[frustum.Frustum, frustum.Error] {
+    var m: [16]f64 = clip
+    scale := far / (far - near)
+    for c in 0usize..4usize { m[4usize * c + 2usize] = scale * m[4usize * c + 3usize] }
+    m[14usize] = m[14usize] - near * scale
+    return frustum.Frustum.from_matrix_webgpu(linalg.Mat4 { m: m })
+}
+
+func select(b: edit[Batch], f: view[frustum.Frustum], out_report: edit[Report]) -> u32 {
+    n := b.count
+    var stats: cull.Stats = zero()
+    match cull.ranges_into(f, b.boxes[:n], b.nodes, b.runs) {
+        Ok(s) => stats = s
+        Err(e) => return 1u32
+    }
+    var r: Report = zero()
+    var next: usize = 0usize
+    for i in 0usize..stats.ranges {
+        run := b.runs[i]
+        // A chunk can hold the end of one run and the start of the next.
+        var first: usize = run.first / chunk
+        if first < next { first = next }
+        last := (run.end - 1usize) / chunk
+        for k in first..last + 1usize {
+            r.chunks[k / 32usize] = r.chunks[k / 32usize] | (1u32 << u32(k % 32usize))
+            var end: usize = (k + 1usize) * chunk
+            if end > n { end = n }
+            r.submitted = r.submitted + u32(end - k * chunk)
+            r.draws = r.draws + 1u32
+        }
+        next = last + 1usize
+    }
+    r.visible = u32(stats.count)
+    r.runs = u32(stats.ranges)
+    r.groups = u32(stats.groups)
+    r.objects = u32(stats.objects)
+    out_report = r
+    return 0u32
+}
+
+extern "C" func cull_state_bytes() -> u32 { return u32(size_of[Batch]()) }
+
+contract { requires "state exclusively owns an aligned Batch; matrices points to count aligned matrices and local to one aligned box, both live and disjoint from state" }
+func prepare_at(state: RawPtr[Batch], matrices: RawPtr[scene.Matrix], count: u32, local: RawPtr[spatial.Aabb]) -> u32 {
+    unsafe {
+        with b := ptr_edit(state) {
+            return prepare(b, ptr_view_seq(matrices, usize(count)), ptr_view(local))
+        }
+    }
+}
+
+contract { requires "state exclusively owns a prepared Batch; clip points to 16 aligned f64 and report to one aligned Report, all live and disjoint" }
+func query_at(state: RawPtr[Batch], clip: RawPtr[[16]f64], report: RawPtr[Report]) -> u32 {
+    unsafe {
+        match sides(ptr_view(clip)) {
+            Ok(f) => {
+                with b := ptr_edit(state) {
+                    with r := ptr_edit(report) { return select(b, f, r) }
+                }
+            }
+            Err(e) => return 1u32
+        }
+    }
+}
+
+// Both return 0 on success. On any other value draw the whole batch.
+extern "C" func cull_prepare(state: RawPtr[Batch], matrices: RawPtr[scene.Matrix], count: u32, local: RawPtr[spatial.Aabb]) -> u32 {
+    return prepare_at(state, matrices, count, local)
+}
+extern "C" func cull_query(state: RawPtr[Batch], clip: RawPtr[[16]f64], report: RawPtr[Report]) -> u32 {
+    return query_at(state, clip, report)
+}

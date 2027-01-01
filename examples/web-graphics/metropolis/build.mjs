@@ -21,6 +21,11 @@ const moduleName = 'metropolis'+suffix+'.wasm';
 execFileSync(kern,['build','--target='+target,'--opt=release','-o',resolve(dest,moduleName)],
   {cwd:here,stdio:'inherit'});
 const wasm = readFileSync(resolve(dest,moduleName));
+// MET1 fixes the exports of a scene, so culling is a library of its own.
+const cullName = 'metropolis-cull'+suffix+'.wasm';
+execFileSync(kern,['build','--target='+target,'--opt=release','-o',resolve(dest,cullName)],
+  {cwd:resolve(here,'culling'),stdio:'inherit'});
+const cullWasm = readFileSync(resolve(dest,cullName));
 const session = openScene(wasm,{target,profile:'MET1',seed:42});
 session.step({width:1440,height:900}).commit();
 session.dispose();
@@ -32,11 +37,13 @@ function record(name,bytes) {
   artifacts[name] = {bytes:Buffer.byteLength(bytes),sha256:createHash('sha256').update(bytes).digest('hex')};
 }
 record(moduleName,wasm);
+record(cullName,cullWasm);
 for (const test of [false,true]) {
   const result = await build({
     absWorkingDir:here,entryPoints:['app.mjs'],bundle:true,write:false,
     minify:true,target:'es2022',format:'iife',
-    define:{SCENE_TARGET:JSON.stringify(target),SCENE_BYTES:JSON.stringify(wasm.toString('base64')),TESTING:String(test)},
+    define:{SCENE_TARGET:JSON.stringify(target),SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
+      CULL_BYTES:JSON.stringify(cullWasm.toString('base64')),TESTING:String(test)},
   });
   const page = template.replace('/*BUNDLE*/',()=>result.outputFiles[0].text) + '\n<!-- Three.js\n'+license+'-->\n';
   const name = 'index'+suffix+(test?'-test':'')+'.html';
