@@ -1,10 +1,11 @@
-// Per-camera culling for the city trees. The page passes every tree once,
-// then calls forest_cull with the exact matrix of each camera that draws them.
+// Per-camera culling and detail for the city trees. The page passes every tree
+// once, then calls forest_cull with each camera that draws them.
 module forest
 import "std/cull"
 import "std/frustum"
 import "std/geometry"
 import "std/linalg"
+import "std/lod"
 import "std/spatial"
 
 const max_trees: usize = 32768usize
@@ -12,6 +13,10 @@ const max_kinds: usize = 16usize
 const cells: usize = 16384usize  // 128 x 128 cells of 48 m
 // Metres added to each box, to cover the renderer's f32 arithmetic.
 const margin: f64 = 0.05f64
+const max_level: u32 = 2u32
+// Sizes are in pixels of an image this tall, whatever the real one, so a
+// window and a film export choose the same meshes.
+const image_height: f64 = 1080.0f64
 
 // A tree's matrix in the scene's column-major layout. An affine matrix has
 // a zero in column 0, row 3. The renderer ignores that row, so the page
@@ -20,8 +25,15 @@ struct Pose { m: [16]f32 }
 
 // One mesh variant at one level of detail. Every tree of a kind is drawn
 // by a single instanced call. Bounds cover both its trunk and its crown.
-struct Kind { bounds: [6]f32; count: u32; first: u32 }
+// Level 0 is the finest. Coarser names the same variant's next mesh, or the
+// kind itself at the end of the chain. Forest_plant sets first to the start
+// of the kind's output, with room for all trees that can switch to it.
+struct Kind { bounds: [6]f32; count: u32; first: u32; level: u32; coarser: u32 }
 
+// Clip is projection x view. Focal is the projection's vertical scale.
+struct Camera { clip: [16]f64; sight: [16]f64; focal: f64; near: f64 }
+
+// Fallback is 1 if every tree was drawn, 2 if only the detail is unadapted.
 struct Stats { count: u32; groups: u32; objects: u32; fallback: u32 }
 
 struct Forest {
@@ -30,7 +42,10 @@ struct Forest {
     nodes: [8191]cull.Node  // cull.node_count(max_trees)
     kinds: [32768]u8
     ids: [32768]usize
+    levels: [32768]u32
     firsts: [16]usize
+    detail: [16]u32
+    coarser: [16]usize
     count: usize
     used: usize
 }
@@ -72,6 +87,21 @@ func bounds(p: view[Pose], k: view[Kind]) -> spatial.Aabb {
     return spatial.Aabb { min: geometry.vec3(low[0], low[1], low[2]), max: geometry.vec3(high[0], high[1], high[2]) }
 }
 
+// A coarser crown reaches past a finer one in places. Cover every mesh that
+// a tree can switch to.
+func widest(kinds: view[]Kind, k: usize) -> Kind {
+    all := kinds[k]
+    at := k
+    while usize(kinds[at].coarser) != at {
+        at = usize(kinds[at].coarser)
+        for axis in 0usize..3usize {
+            if kinds[at].bounds[axis] < all.bounds[axis] { all.bounds[axis] = kinds[at].bounds[axis] }
+            if kinds[at].bounds[axis + 3usize] > all.bounds[axis + 3usize] { all.bounds[axis + 3usize] = kinds[at].bounds[axis + 3usize] }
+        }
+    }
+    return all
+}
+
 // The input holds the trees of each kind in turn. Sort them along the
 // Morton curve with a counting sort and build one hierarchy over them all.
 func plant(f: edit[Forest], poses: view[]Pose, kinds: edit[]Kind) -> bool {
@@ -82,11 +112,30 @@ func plant(f: edit[Forest], poses: view[]Pose, kinds: edit[]Kind) -> bool {
     for k in 0usize..len(kinds) {
         n := usize(kinds[k].count)
         if n > len(poses) - total { return false }
-        kinds[k].first = u32(total)
-        f.firsts[k] = total
+        next := usize(kinds[k].coarser)
+        if next >= len(kinds) || kinds[k].level > max_level { return false }
+        // Levels rise along a chain, so it ends.
+        if next != k && kinds[next].level <= kinds[k].level { return false }
+        f.detail[k] = kinds[k].level
+        f.coarser[k] = next
         total = total + n
     }
     if total != len(poses) { return false }
+    var room: [16]usize = zero()
+    for k in 0usize..len(kinds) {
+        at := k
+        room[at] = room[at] + usize(kinds[k].count)
+        while f.coarser[at] != at {
+            at = f.coarser[at]
+            room[at] = room[at] + usize(kinds[k].count)
+        }
+    }
+    used := 0usize
+    for k in 0usize..len(kinds) {
+        f.firsts[k] = used
+        kinds[k].first = u32(used)
+        used = used + room[k]
+    }
     var starts: [16384]usize = zero()
     for p in poses {
         code := morton(p.m[12], p.m[14])
@@ -98,35 +147,55 @@ func plant(f: edit[Forest], poses: view[]Pose, kinds: edit[]Kind) -> bool {
         starts[code] = next
         next = next + n
     }
+    first := 0usize
     for k in 0usize..len(kinds) {
-        first := f.firsts[k]
+        all := widest(kinds, k)
         for i in first..first + usize(kinds[k].count) {
             code := morton(poses[i].m[12], poses[i].m[14])
             slot := starts[code]
             starts[code] = slot + 1usize
             f.poses[slot] = poses[i]
-            f.boxes[slot] = bounds(poses[i], kinds[k])
+            f.boxes[slot] = bounds(poses[i], all)
             f.kinds[slot] = u8(k)
         }
+        first = first + usize(kinds[k].count)
     }
     match cull.build_into(f.boxes[:total], f.nodes) {
-        Ok(used) => f.used = used
+        Ok(n) => f.used = n
         Err(e) => return false
     }
     f.count = total
     return true
 }
 
+// Choose a level for each visible tree from the projected diameter of its
+// box. A tree 108 px tall spans at least 190, and setup already accepts the
+// next mesh below that height, so these limits switch at about half the
+// size. A mesh stays until the tree is 15% below the limit. Coarsening needs
+// no delay, so a paused camera has nothing left to settle.
+func adapt(f: edit[Forest], camera: view[Camera], visible: usize, frame: u32, tracks: edit[]lod.Track) -> bool {
+    limits := [120.0f64, 44.0f64]
+    steady := lod.Hysteresis { slack: 0.15f64, coarsen_delay: 0u32 }
+    lens := lod.perspective(camera.focal * image_height * 0.5f64, camera.near)
+    sight := linalg.Mat4 { m: camera.sight }
+    match lod.update_visible_boxes_into(lens, sight, f.boxes[:f.count], f.ids[:visible], limits, steady, frame, tracks, f.levels) {
+        Ok(s) => return true
+        Err(e) => return false
+    }
+}
+
 // Write the visible trees of each kind from that kind's first slot on.
-// A camera std/frustum cannot represent draws the whole forest.
-func select(f: edit[Forest], clip: [16]f64, webgpu: bool, out_poses: edit[]Pose, counts: edit[]u32) -> Result[Stats, cull.Error] {
+// A camera std/frustum cannot represent draws the whole forest. Frame 0
+// keeps the meshes chosen at setup. Otherwise frames count up from 1, and a
+// skipped number forgets the previous levels.
+func select(f: edit[Forest], camera: view[Camera], webgpu: bool, out_poses: edit[]Pose, counts: edit[]u32, frame: u32, tracks: edit[]lod.Track) -> Result[Stats, cull.Error] {
     for k in 0usize..len(counts) { counts[k] = 0u32 }
     depth := frustum.DepthRange.NegOneToOne
     if webgpu { depth = frustum.DepthRange.ZeroToOne }
     var stats: Stats = zero()
-    match frustum.Frustum.from_matrix(linalg.Mat4 { m: clip }, depth) {
-        Ok(camera) => {
-            found := cull.visible_into(camera, f.boxes[:f.count], f.nodes[:f.used], f.ids)?
+    match frustum.Frustum.from_matrix(linalg.Mat4 { m: camera.clip }, depth) {
+        Ok(sides) => {
+            found := cull.visible_into(sides, f.boxes[:f.count], f.nodes[:f.used], f.ids)?
             stats.count = u32(found.count)
             stats.groups = u32(found.groups)
             stats.objects = u32(found.objects)
@@ -137,9 +206,18 @@ func select(f: edit[Forest], clip: [16]f64, webgpu: bool, out_poses: edit[]Pose,
             stats.fallback = 1u32
         }
     }
+    adaptive := false
+    if frame != 0u32 && stats.fallback == 0u32 {
+        adaptive = adapt(f, camera, usize(stats.count), frame, tracks)
+        if !adaptive { stats.fallback = 2u32 }
+    }
     for i in 0usize..usize(stats.count) {
         id := f.ids[i]
         k := usize(f.kinds[id])
+        if adaptive {
+            // Setup's mesh is the finest a tree uses.
+            while f.detail[k] < f.levels[i] && f.coarser[k] != k { k = f.coarser[k] }
+        }
         out_poses[f.firsts[k] + usize(counts[k])] = f.poses[id]
         counts[k] = counts[k] + 1u32
     }
@@ -162,18 +240,22 @@ func plant_raw(state: RawPtr[u8], poses: RawPtr[Pose], trees: u32, kinds: RawPtr
     }
 }
 
-contract { requires "state was filled by forest_plant; clip addresses 16 values, out_poses max_trees poses, counts variants values and stats one element, all aligned and disjoint" }
-func cull_raw(state: RawPtr[u8], clip: RawPtr[[16]f64], webgpu: u32, out_poses: RawPtr[Pose], trees: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats]) -> i32 {
+contract { requires "state was filled by forest_plant; camera and stats address one element, out_poses room poses, counts variants values and tracks trees elements kept for this camera and zeroed at first, all aligned and disjoint" }
+func cull_raw(state: RawPtr[u8], camera: RawPtr[Camera], webgpu: u32, out_poses: RawPtr[Pose], room: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats], tracks: RawPtr[lod.Track], trees: u32, frame: u32) -> i32 {
     unsafe {
         with f := ptr_edit(ptr_cast[Forest, u8](state)) {
-            with ps := ptr_edit_seq(out_poses, usize(trees)) {
+            with ps := ptr_edit_seq(out_poses, usize(room)) {
                 with cs := ptr_edit_seq(counts, usize(variants)) {
-                    match select(f, ptr_load(clip), webgpu != 0u32, ps, cs) {
-                        Ok(s) => {
-                            ptr_store(stats, s)
-                            return i32(s.count)
+                    with ts := ptr_edit_seq(tracks, usize(trees)) {
+                        with lens := ptr_view(camera) {
+                            match select(f, lens, webgpu != 0u32, ps, cs, frame, ts) {
+                                Ok(s) => {
+                                    ptr_store(stats, s)
+                                    return i32(s.count)
+                                }
+                                Err(e) => return -1i32
+                            }
                         }
-                        Err(e) => return -1i32
                     }
                 }
             }
@@ -187,6 +269,6 @@ extern "C" func forest_plant(state: RawPtr[u8], poses: RawPtr[Pose], trees: u32,
 }
 
 // Returns the number of visible trees, or -1 on error.
-extern "C" func forest_cull(state: RawPtr[u8], clip: RawPtr[[16]f64], webgpu: u32, out_poses: RawPtr[Pose], trees: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats]) -> i32 {
-    return cull_raw(state, clip, webgpu, out_poses, trees, counts, variants, stats)
+extern "C" func forest_cull(state: RawPtr[u8], camera: RawPtr[Camera], webgpu: u32, out_poses: RawPtr[Pose], room: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats], tracks: RawPtr[lod.Track], trees: u32, frame: u32) -> i32 {
+    return cull_raw(state, camera, webgpu, out_poses, room, counts, variants, stats, tracks, trees, frame)
 }

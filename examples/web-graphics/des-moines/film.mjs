@@ -918,10 +918,15 @@ function city(view, ortho, infrared, grain, sky, facades, closeup, photo, ground
 // Draw the city trees from per-camera lists made by std/cull. The original
 // batches stay in the scene for picking and for the sun's shadow map, which
 // needs trees outside the view. Layers decide which pass sees which copy.
+// With lod on, std/lod also replaces the mesh of a small tree by a coarser one.
+// The originals keep their meshes, so shadows and picks do not change.
 const treeLayers = {source: 1, view: 2, mirror: 3};
-function cullForest(view, mirror, materials) {
+function cullForest(view, mirror, materials, lod) {
   const {scene, camera} = view;
   const kinds = new Map();
+  // Kern emits four variants at each of three levels, the finest first.
+  const shapes = new Map();
+  for (let i = 0; i < 12; i++) shapes.set(view.get(880 + 2 * i), {level: i >> 2, variant: i % 4});
   for (let id = 1000; view.get(id); id += 2) {
     const trunk = view.get(id),
       crown = view.get(id + 1);
@@ -934,9 +939,10 @@ function cullForest(view, mirror, materials) {
     bytes(FOREST_BYTES),
     Array.from(kinds, ([trunk, {crown, batches}]) => {
       const box = trunk.boundingBox.clone().union(crown.boundingBox);
-      return {bounds: [...box.min.toArray(), ...box.max.toArray()], batches};
+      return {bounds: [...box.min.toArray(), ...box.max.toArray()], batches, ...shapes.get(trunk)};
     }),
     2,
+    lod,
   );
   const mirrored = mirror.getVirtualCamera(camera);
   camera.layers.enable(treeLayers.view);
@@ -947,6 +953,7 @@ function cullForest(view, mirror, materials) {
   sun.layers.enable(treeLayers.source);
 
   const clip = new T.Matrix4();
+  let updates = 0;
   const passes = ['view', 'mirror'].map((name, i) => {
     const source = forest.cameras[i];
     const batches = Array.from(kinds, ([trunk, {crown}], k) => {
@@ -967,21 +974,42 @@ function cullForest(view, mirror, materials) {
       });
       return {matrices, meshes};
     });
-    const stats = {queries: 0, count: 0, groups: 0, objects: 0, ms: 0, fallbacks: 0};
+    const stats = {queries: 0, count: 0, groups: 0, objects: 0, levels: [0, 0, 0], ms: 0, fallbacks: 0};
     const last = new T.Matrix4();
+    let fresh = true,
+      seen = 0;
     return {
       name,
       camera: i ? mirrored : camera,
       stats,
+      // The next update must not depend on earlier ones.
+      cut() {
+        fresh = true;
+      },
       update(pose) {
+        // The main pass comes first. A reflection that skipped one starts over.
+        if (!i) updates++;
+        if (updates - seen > 1) fresh = true;
+        seen = updates;
         clip.multiplyMatrices(pose.projectionMatrix, pose.matrixWorldInverse);
-        if (stats.queries && clip.equals(last)) return;
+        if (!fresh && clip.equals(last)) return;
         last.copy(clip);
         const start = performance.now();
-        const found = source.query(clip.elements, pose.coordinateSystem === T.WebGPUCoordinateSystem);
+        if (fresh) source.cut();
+        fresh = false;
+        const found = source.query(
+          {
+            clip: clip.elements,
+            view: pose.matrixWorldInverse.elements,
+            projection: pose.projectionMatrix.elements,
+            near: pose.near,
+          },
+          pose.coordinateSystem === T.WebGPUCoordinateSystem,
+        );
         stats.ms = performance.now() - start;
         stats.queries++;
-        stats.fallbacks += found.fallback;
+        stats.fallbacks += found.fallback ? 1 : 0;
+        stats.levels = found.levels;
         stats.count = found.count;
         stats.groups = found.groups;
         stats.objects = found.objects;
@@ -1006,6 +1034,10 @@ function cullForest(view, mirror, materials) {
   };
   return {
     trees: forest.count,
+    lod,
+    cut() {
+      for (const pass of passes) pass.cut();
+    },
     get stats() {
       return Object.fromEntries(passes.map(({name, stats}) => [name, {...stats}]));
     },
@@ -1832,7 +1864,9 @@ async function start() {
   const session = openScene(bytes(SCENE_BYTES), {assets: [1]});
   const {scene, camera} = view;
   $('stage').append(canvas);
-  let width, height;
+  let width,
+    height,
+    forest = null;
   function resize() {
     const ratio = query.has('capture')
       ? 1
@@ -1846,7 +1880,11 @@ async function start() {
     const frame = session.step({width, height, delta, pointer, pick});
     view.apply(frame.records);
     frame.commit();
+    const before = time.value;
     time.value = view.get(4).position.x;
+    // A seek must draw the same trees whatever came before it. So must the
+    // start of a new loop, or a return after a long pause.
+    if (pointer?.[0] >= 0 || Math.abs(time.value - before) > 1) forest?.cut();
     camera.rotateZ(view.get(36).position.x);
   }
   resize();
@@ -1885,14 +1923,17 @@ async function start() {
   const mirror = river(view, grain);
   const waterline = mirror.target;
   lighting(view, renderer, sky);
-  // ?cull=0 keeps the renderer's own culling of each whole batch.
-  const forest = query.get('cull') === '0' ? null : cullForest(view, mirror.reflector, treeMaterials);
+  // ?cull=0 keeps the renderer's own culling of each whole batch. ?lod=1
+  // adapts the detail of the trees that remain, so it needs culling.
+  if (query.get('cull') !== '0')
+    forest = cullForest(view, mirror.reflector, treeMaterials, query.get('lod') === '1');
   // Count every pass of a draw, including the nested reflection.
   renderer.info.autoReset = false;
   window.cityStats = () => {
     const {frameCalls, drawCalls, triangles} = renderer.info.render;
     return {
       cull: !!forest,
+      lod: !!forest?.lod,
       backend,
       ...(forest && {trees: forest.trees, ...forest.stats}),
       render: {calls: frameCalls, drawCalls, triangles},

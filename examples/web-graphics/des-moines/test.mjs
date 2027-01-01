@@ -1275,11 +1275,12 @@ await withBrowser(async (browser, modes) => {
       });
       await page.waitForTimeout(350);
       await page.screenshot({path: new URL('grounds-' + mode + '.png', dir).pathname});
-      const {cull, trees, view: seen, mirror, render} = await page.evaluate(() => window.cityStats());
-      assert.ok(cull && trees === count);
+      const {cull, lod, trees, view: seen, mirror, render} = await page.evaluate(() => window.cityStats());
+      assert.ok(cull && !lod && trees === count);
       for (const pass of [seen, mirror]) {
         assert.equal(pass.fallbacks, 0);
         assert.ok(pass.queries > 1 && pass.count > 0 && pass.count < trees);
+        assert.equal(pass.levels.reduce((a, b) => a + b, 0), pass.count);
       }
       assert.ok(render.triangles > 0);
       await page.keyboard.press('ArrowLeft');

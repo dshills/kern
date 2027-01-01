@@ -71,6 +71,7 @@ walls, the concrete return or the spillway, that its taper stays under I-235
 and that every route clears the raised water.
 [forest-test.mjs](forest-test.mjs) compares the culled trees with a scan of
 every tree along all three flights, for the camera and its reflection.
+It also checks each tree's level of detail, its hysteresis and seeks.
 For the Capitol it checks the trunks against the rendered ground artwork,
 tests the spacing of neighboring crowns and verifies tree heights against
 the terrain. It samples both older routes ten times per second and verifies
@@ -185,8 +186,8 @@ All three flight paths contribute to detail selection. Kern samples the
 camera position and field of view 256 times at startup. Trees near the
 camera use all 600 leaf sprays and the full branch structure. The other
 two versions use 150 and 45 sprays of the same four crown shapes. The
-selected geometry stays fixed through playback, turns and seeks. The
-renderer uses a soft shade texture under the crowns in addition to the
+selected geometry stays fixed through playback, turns and seeks unless
+`?lod=1` is set. The renderer uses a soft shade texture under the crowns in addition to the
 directional shadows.
 
 [forest/main.kern](forest/main.kern) culls these trees with
@@ -198,20 +199,42 @@ instanced call per mesh. Each pass has separate matrix buffers because the
 reflection renders partway through the main pass. The sun's shadow map, drawn
 once, uses the full forest. Park and street trees are not part of this set.
 
+Use `?lod=1` to adapt the detail of these trees with
+[`std/lod`](../../../docs/lod.md). It is off by default and needs culling.
+The mesh chosen at setup is the finest a tree can use. Smaller trees switch to
+a coarser mesh of the same crown shape.
+
+- Kern measures the projected diameter of each tree's box in an image 1,080
+  pixels tall, so the window size does not matter. Below 120 pixels a tree
+  uses 150 sprays, and below 44 pixels 45. That is about half the size at
+  which setup accepts the same meshes.
+- A tree refines at once. It coarsens only 15% below a limit, so small camera
+  movements do not make it flicker. Switches are not blended.
+- The camera and the reflection keep separate levels. A seek, a new loop or a
+  time jump over a second forgets them, so the trees drawn then depend only on
+  the time and view. Every captured frame is a seek.
+- Matrices, positions and colour indices stay the same. The boxes cover every
+  mesh that a tree can use. Shadows and picks always use the setup meshes.
+
+Over the 160 views in the forest test, the mean falls from 1.30 to 0.66
+million tree triangles for the camera and from 1.31 to 0.65 million for the
+reflection. These are submitted triangles, not frame times.
+
 Use `?cull=0` to compare with the renderer's own culling, which tests whole
 batches of up to 1,024 trees. `cityStats()` in the console describes the
 latest draw in either mode.
 
 | Field | Meaning |
 | --- | --- |
-| `cull`, `backend` | Whether `std/cull` is on, and the renderer in use |
+| `cull`, `lod`, `backend` | Whether `std/cull` and `std/lod` are on, and the renderer in use |
 | `render` | Render calls, draw calls and triangles over all passes |
 | `trees` | Trees in the hierarchy |
 | `view`, `mirror` | Results of the latest query for each pass |
 | ↳ `count` | Trees submitted |
+| ↳ `levels` | Trees drawn at each level of detail, finest first |
 | ↳ `groups`, `objects` | Group and individual box tests |
-| ↳ `ms` | CPU time of the query, including matrix copies |
-| ↳ `queries`, `fallbacks` | Queries so far, and those that drew every tree |
+| ↳ `ms` | CPU time of the query, including detail and matrix copies |
+| ↳ `queries`, `fallbacks` | Queries so far, and those that drew every tree or could not adapt detail |
 
 `trees`, `view` and `mirror` appear only with culling on. An unchanged camera
 reuses its last query. The first draw also counts the shadow map. Three.js
