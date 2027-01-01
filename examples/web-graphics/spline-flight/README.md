@@ -157,5 +157,9 @@ node tests/web-graphics/spline-flight.browser.mjs
 - `spline-flight.browser.mjs` opens the built offline `scene-test.html` directly
   from disk (`file://`, `offline: true`, no server) in desktop Chrome across
   `auto`, `webgpu`, and `webgl2`, verifies the reported backend in the page
-  header, checks flight motion and interactive picking, and saves desktop
-  captures under `dist/web-graphics/spline-flight/captures/`.
+  header and saves desktop captures under `dist/web-graphics/spline-flight/captures/`.
+  After the flight pauses, four clicks cycle the lighting and repeat the first
+  two palettes. The test compares the returning images and checks that the
+  camera stays fixed and geometry stays on the GPU.
+  Run `node tests/web-graphics/spline-flight.browser.mjs fallback` to check
+  automatic WebGL 2 selection with WebGPU hidden from the test page.

@@ -2,7 +2,8 @@
 // Opens the built standalone scene-test.html directly via file:// (offline: true,
 // no server) in Chrome across auto, webgpu, and webgl2, checks the actual
 // reported backend in the page header, verifies animation, zero geometry
-// uploads, palette picking, and saves captures for visual inspection.
+// uploads and a round trip through the picked palettes, and saves captures for
+// visual inspection.
 import assert from 'node:assert/strict';
 import {mkdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
@@ -14,8 +15,15 @@ const distDir = new URL('../../dist/web-graphics/spline-flight/', import.meta.ur
 const captureDir = resolve(fileURLToPath(distDir), 'captures');
 mkdirSync(captureDir, {recursive: true});
 
+// A palette that comes back must match its first frame. Allow a GPU some rounding:
+// a small mean (in 8-bit levels), and few pixels with a channel further off.
+const SAME_MEAN = 0.05;
+const SAME_LEVELS = 4;
+const SAME_OUTLIERS = 1e-4;
+
+// The mean difference per channel, and the share of pixels beyond SAME_LEVELS.
 async function pixelDiff(page, aBuf, bBuf) {
-  return page.evaluate(async ([a64, b64]) => {
+  return page.evaluate(async ([a64, b64, levels]) => {
     const load = async src => {
       const img = new Image();
       img.src = 'data:image/png;base64,' + src;
@@ -25,15 +33,21 @@ async function pixelDiff(page, aBuf, bBuf) {
       c.height = img.height;
       const ctx = c.getContext('2d');
       ctx.drawImage(img, 0, 0);
-      return ctx.getImageData(0, 0, c.width, c.height).data;
+      return ctx.getImageData(0, 0, c.width, c.height);
     };
-    const [a, b] = await Promise.all([load(a64), load(b64)]);
-    let sum = 0;
+    const [first, second] = await Promise.all([load(a64), load(b64)]);
+    if (first.width !== second.width || first.height !== second.height) throw Error('Screenshot sizes differ');
+    const a = first.data, b = second.data;
+    let sum = 0, outliers = 0;
     for (let i = 0; i < a.length; i += 4) {
-      sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      const r = Math.abs(a[i] - b[i]);
+      const g = Math.abs(a[i + 1] - b[i + 1]);
+      const blue = Math.abs(a[i + 2] - b[i + 2]);
+      sum += r + g + blue;
+      if (Math.max(r, g, blue) > levels) outliers++;
     }
-    return sum / ((a.length / 4) * 3);
-  }, [aBuf.toString('base64'), bBuf.toString('base64')]);
+    return {mean: sum / ((a.length / 4) * 3), outliers: outliers / (a.length / 4)};
+  }, [aBuf.toString('base64'), bBuf.toString('base64'), SAME_LEVELS]);
 }
 
 async function verifyMode(browser, mode) {
@@ -55,10 +69,11 @@ async function verifyMode(browser, mode) {
   });
 
   const url = new URL('scene-test.html', distDir);
-  if (mode !== 'auto') url.searchParams.set('renderer', mode);
+  const fallback = mode === 'fallback';
+  if (!fallback && mode !== 'auto') url.searchParams.set('renderer', mode);
   url.searchParams.set('benchmark', '');
 
-  await page.addInitScript(trackUploads, false);
+  await page.addInitScript(trackUploads, fallback);
   await page.goto(url.href);
   await page.waitForFunction(() => window.host?.stats.frameCount || document.querySelector('#error').textContent);
 
@@ -71,7 +86,9 @@ async function verifyMode(browser, mode) {
   const stats = () => page.evaluate(() => host.stats);
   const start = await stats();
   const header = (await page.locator('#status').textContent()).trim();
-  if (mode === 'auto') {
+  if (fallback) {
+    assert.equal(start.backend, 'webgl2', 'Auto must fall back to WebGL 2 without WebGPU');
+  } else if (mode === 'auto') {
     assert.ok(['webgpu', 'webgl2'].includes(start.backend), `Unexpected auto backend: ${start.backend}`);
   } else {
     assert.equal(start.backend, mode, `Expected forced backend ${mode}, got ${start.backend}`);
@@ -93,7 +110,7 @@ async function verifyMode(browser, mode) {
   assert.equal(await page.evaluate(() => window.uploads), initialUploads, 'Flight must not transfer GPU buffers');
 
   const midShot = await page.screenshot({path: resolve(captureDir, `${mode}-flight.png`)});
-  const flightDiff = await pixelDiff(page, startShot, midShot);
+  const flightDiff = (await pixelDiff(page, startShot, midShot)).mean;
   assert.ok(flightDiff > 1.5, `Expected visible camera flight movement in ${mode}, diff=${flightDiff.toFixed(2)}`);
 
   // In auto mode, capture additional phases along the loop (crest, valley, palette switch, and elevated overview).
@@ -112,7 +129,8 @@ async function verifyMode(browser, mode) {
     await page.screenshot({path: resolve(captureDir, 'auto-valley.png')});
   }
 
-  // Verify interactive pick on an arch/rail switches palette without geometry uploads.
+  // Cycle the palettes with real clicks while paused. None may touch geometry, and
+  // each palette must look the same when it returns.
   const pickPoint = await page.evaluate(() => {
     const b = host.renderer().domElement.getBoundingClientRect();
     for (let y = 0.15; y <= 0.85; y += 0.04) {
@@ -127,18 +145,52 @@ async function verifyMode(browser, mode) {
   });
   assert.ok(pickPoint, `Expected pickable architectural surface in ${mode}`);
 
-  const beforePickStats = await stats();
-  const beforePickShot = await page.screenshot();
-  await page.mouse.click(pickPoint[0], pickPoint[1]);
-  await page.waitForFunction(n => host.stats.frameCount > n || host.stats.stopped, beforePickStats.frameCount, {timeout: 5000});
-  await healthy();
+  // The host renders on demand while paused. Let the last frame reach the screen,
+  // and compare the canvas alone: the footer names the picked node.
+  const capture = async () => {
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    return page.locator('canvas').screenshot();
+  };
+  const pose = () => page.evaluate(() => {
+    const {camera} = host.view;
+    return [...camera.matrixWorld.elements, ...camera.projectionMatrix.elements];
+  });
+  const cycleStart = await stats();
+  const cyclePose = await pose();
+  const shots = [await capture()];
+  // Three picks return to the first palette. A fourth also checks the second one,
+  // which shows that the cycle repeats.
+  for (let pick = 1; pick <= 4; pick++) {
+    const before = await stats();
+    await page.mouse.click(pickPoint[0], pickPoint[1]);
+    await page.waitForFunction(n => host.stats.frameCount > n || host.stats.stopped, before.frameCount, {timeout: 5000});
+    shots.push(await capture());
+    await healthy();
+    assert.match(await page.locator('#selection').textContent(), new RegExp(`^Node ${pickPoint[2]}\\b`));
 
-  const afterPickStats = await stats();
-  assert.ok(afterPickStats.materialUpdates > beforePickStats.materialUpdates, 'Pick should update palette materials');
-  assert.equal(afterPickStats.geometryUpdates, start.geometryUpdates, 'Pick must not re-upload geometry');
-  const paletteShot = await page.screenshot({path: resolve(captureDir, `${mode}-palette.png`)});
-  const paletteDiff = await pixelDiff(page, beforePickShot, paletteShot);
-  assert.ok(paletteDiff > 1.0, `Expected visible palette change in ${mode}, diff=${paletteDiff.toFixed(2)}`);
+    const after = await stats();
+    assert.ok(after.materialUpdates > before.materialUpdates, `Pick ${pick} should update palette materials`);
+    assert.equal(after.geometryUpdates, cycleStart.geometryUpdates, `Pick ${pick} must not re-upload geometry`);
+    assert.equal(after.instanceUpdates, cycleStart.instanceUpdates, `Pick ${pick} must not re-upload instances`);
+    assert.equal(await page.evaluate(() => window.uploads), initialUploads, `Pick ${pick} must not transfer GPU buffers`);
+    assert.deepEqual(await pose(), cyclePose, `Pick ${pick} must not move the paused camera`);
+    if (pick === 1) await page.screenshot({path: resolve(captureDir, `${mode}-palette.png`)});
+  }
+
+  // The palettes must differ from each other, or returning to one proves nothing.
+  const paletteDiffs = [];
+  for (const [i, j] of [[0, 1], [1, 2], [0, 2]]) {
+    const {mean} = await pixelDiff(page, shots[i], shots[j]);
+    assert.ok(mean > 1.0, `Expected palettes ${i} and ${j} to differ in ${mode}, diff=${mean.toFixed(2)}`);
+    paletteDiffs.push(mean.toFixed(2));
+  }
+  const returnDiffs = [];
+  for (const [i, j] of [[0, 3], [1, 4]]) {
+    const {mean, outliers} = await pixelDiff(page, shots[i], shots[j]);
+    assert.ok(mean <= SAME_MEAN && outliers <= SAME_OUTLIERS,
+      `Palette ${i} changed after a full cycle in ${mode}: diff=${mean.toFixed(4)}, outliers=${(outliers * 100).toFixed(3)}%`);
+    returnDiffs.push(mean.toFixed(4));
+  }
 
   if (mode === 'auto') {
     // Capture an elevated external overview of the entire 3D sculptural loop while paused.
@@ -157,7 +209,7 @@ async function verifyMode(browser, mode) {
   await healthy();
   await page.close();
 
-  console.log(`${mode}: verified backend=${start.backend} header="${header}" flightDiff=${flightDiff.toFixed(2)} paletteDiff=${paletteDiff.toFixed(2)}`);
+  console.log(`${mode}: verified backend=${start.backend} header="${header}" flightDiff=${flightDiff.toFixed(2)} paletteDiffs=${paletteDiffs} returnDiffs=${returnDiffs}`);
 }
 
 const requested = process.argv.slice(2);
