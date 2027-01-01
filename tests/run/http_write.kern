@@ -1,0 +1,299 @@
+//! phase: 6
+//! expect: output http_write
+// std/http writing and its headers: the exact bytes of each message, what is
+// refused before a byte is written, a stream that takes little at a time or
+// fails, and messages that come back from read_request as they were.
+module hw
+import "std/http"
+import "std/io"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func say_error(e: http.Error) {
+    print_str("error ")
+    match e {
+        Io(cause) => say("Io")
+        TimedOut => say("TimedOut")
+        Closed => say("Closed")
+        Truncated => say("Truncated")
+        NotReusable => say("NotReusable")
+        BadStartLine => say("BadStartLine")
+        BadLineEnding => say("BadLineEnding")
+        BadHeader => say("BadHeader")
+        BadHost => say("BadHost")
+        BadContentLength => say("BadContentLength")
+        BadChunk => say("BadChunk")
+        BadStatus => say("BadStatus")
+        BadUrl => say("BadUrl")
+        ConflictingFraming => say("ConflictingFraming")
+        UnsupportedTransferEncoding => say("UnsupportedTransferEncoding")
+        UnsupportedVersion => say("UnsupportedVersion")
+        UnsupportedMethod => say("UnsupportedMethod")
+        UnsupportedExpectation => say("UnsupportedExpectation")
+        UnsupportedScheme => say("UnsupportedScheme")
+        UnexpectedUpgrade => say("UnexpectedUpgrade")
+        StartLineTooLong => say("StartLineTooLong")
+        HeadTooLarge => say("HeadTooLarge")
+        TooManyHeaders => say("TooManyHeaders")
+        TooManyInterim => say("TooManyInterim")
+        BodyTooLarge => say("BodyTooLarge")
+        ManagedHeader => say("ManagedHeader")
+        BodyNotAllowed => say("BodyNotAllowed")
+    }
+}
+
+// Script is a stream in memory. It gives its input at most step bytes at a
+// time, then the end or, when cut is set, a failure. It takes at most step
+// bytes of a write, and fails once room is used up.
+struct Script nocopy { input: Vec[u8]; at: usize; step: usize; cut: bool; output: Vec[u8]; room: usize }
+
+func script(input: view[]u8, step: usize) -> Script {
+    s := Script { input: Vec[u8].new(), at: 0usize, step: step, cut: false, output: Vec[u8].new(), room: 1000000usize }
+    s.input.extend(input)
+    return s
+}
+
+impl io.Reader for Script {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        n := self.input.len() - self.at
+        if n == 0usize && self.cut { return Err(io.error_of(io.ErrKind.ConnectionReset)) }
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = self.input.as_view()[self.at + i] }
+        self.at = self.at + n
+        return Ok(n)
+    }
+}
+
+impl io.Writer for Script {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        n := len(data)
+        if n > self.step { n = self.step }
+        if n > self.room { n = self.room }
+        if n == 0usize { return Err(io.error_of(io.ErrKind.BrokenPipe)) }
+        self.room = self.room - n
+        self.output.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+// show writes bytes as text, with \\r and \\n for line ends.
+func show(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+    println()
+}
+
+func show_headers(label: view[]u8, h: view[http.Headers]) {
+    for i in 0usize..h.len() {
+        print_str(label)
+        print_str(h.name(i))
+        print_str("=[")
+        print_str(h.value(i))
+        say("]")
+    }
+}
+
+func show_framing(f: http.Framing) {
+    match f {
+        NoBody => print_str("no body")
+        Length(n) => { print_str("length "); print_u64(n) }
+        Chunked => print_str("chunked")
+        UntilClose => print_str("until close")
+    }
+}
+
+func show_body(f: http.Framing, body: view[]u8) {
+    print_str("  ")
+    show_framing(f)
+    print_str(", ")
+    print_u64(u64(len(body)))
+    print_str(": ")
+    show(body)
+}
+
+func sent(r: Result[(), http.Error], s: view[Script]) {
+    match r {
+        Ok(u) => show(s.output.as_view())
+        Err(e) => {
+            print_u64(u64(s.output.len()))
+            print_str(" bytes, ")
+            say_error(e)
+        }
+    }
+}
+
+func request(label: view[]u8, r: view[http.Request], close: bool) {
+    print_str(label)
+    print_str(": ")
+    s := script("", 7usize)
+    sent(http.write_request(s, r, close), s)
+}
+
+func response(label: view[]u8, r: view[http.Response], to_head: bool, close: bool) {
+    print_str(label)
+    print_str(": ")
+    s := script("", 7usize)
+    sent(http.write_response(s, r, to_head, close), s)
+}
+
+func request_of(label: view[]u8, r: own http.Request, close: bool) { request(label, r, close) }
+func response_of(label: view[]u8, r: own http.Response, to_head: bool, close: bool) { response(label, r, to_head, close) }
+
+func added(r: Result[(), http.Error]) {
+    match r {
+        Ok(u) => say("added")
+        Err(e) => say_error(e)
+    }
+}
+
+func to_x(method: view[]u8, target: view[]u8) -> http.Request {
+    r := http.Request.new(method, target)
+    added(r.headers.add("Host", "x"))
+    return r
+}
+
+func headers() {
+    h := http.Headers.new()
+    added(h.add("Accept", "  a  "))
+    added(h.add("accept", "b"))
+    added(h.add("X-Empty", ""))
+    added(h.add("Bad Name", "v"))
+    added(h.add("", "v"))
+    added(h.add("X", "a\r\nInjected: 1"))
+    added(h.add("X", "nul\0"))
+    added(h.add("X", "café"))
+    print_u64(u64(h.count("ACCEPT")))
+    println()
+    added(h.set("ACCEPT", "c"))
+    show_headers("  ", h)
+    print_u64(u64(h.remove("x")))
+    print_u64(u64(h.remove("x")))
+    println()
+    show_headers("  ", h)
+    added(h.add("Connection", "foo , Close,"))
+    print_bool(h.has_token("connection", "close"))
+    print_bool(h.has_token("connection", "clos"))
+    print_bool(h.has_token("connection", "foo"))
+    println()
+}
+
+func round_trip(framing: http.Framing, size: usize) {
+    r := to_x("POST", "/echo?x=1")
+    r.framing = framing
+    for i in 0usize..size { r.body.push(truncate[u8](i * 7usize % 253usize)) }
+    s := script("", 1000usize)
+    match http.write_request(s, r, false) {
+        Ok(u) => { }
+        Err(e) => say_error(e)
+    }
+    back := script(s.output.as_view(), 777usize)
+    input := http.Input.new()
+    match http.read_request(back, input, http.limits()) {
+        Ok(got) => {
+            show_framing(got.framing)
+            print_str(" came back whole: ")
+            print_bool(str.equal(got.body.as_view(), r.body.as_view()) && input.pending() == 0usize && got.is_method("POST"))
+            println()
+        }
+        Err(e) => say_error(e)
+    }
+}
+
+func main() -> i32 {
+    say("-- headers")
+    headers()
+
+    say("-- requests")
+    request_of("no host", http.Request.new("GET", "/"), false)
+    get := to_x("GET", "/a")
+    request("get", get, false)
+    request("get, last", get, true)
+    post := to_x("POST", "/a")
+    request("empty post", post, false)
+    post.body.extend("abc")
+    request("post", post, false)
+    post.framing = http.Framing.Chunked
+    added(post.trailers.add("Sum", "3"))
+    request("chunked", post, false)
+    post.framing = http.Framing.NoBody
+    request("trailers without chunks", post, false)
+    request_of("bad method", to_x("GE T", "/"), false)
+    request_of("bad target", to_x("GET", "/a b"), false)
+    request_of("split target", to_x("GET", "/ HTTP/1.1\r\nX: y"), false)
+    request_of("connect", to_x("CONNECT", "x:1"), false)
+    twice := to_x("GET", "/")
+    added(twice.headers.add("Host", "y"))
+    request("two hosts", twice, false)
+    own_length := to_x("GET", "/")
+    added(own_length.headers.add("content-length", "3"))
+    request("own length", own_length, false)
+    unchecked := to_x("GET", "/")
+    unchecked.headers.append("X", "a\r\nInjected: 1")
+    request("unchecked header", unchecked, false)
+
+    say("-- responses")
+    ok := http.Response.with_body(200u32, "text/plain", "hello")
+    response("ok", ok, false, false)
+    response("ok, last", ok, false, true)
+    response("to HEAD", ok, true, false)
+    ok.framing = http.Framing.Chunked
+    response("chunked", ok, false, false)
+    response("chunked to HEAD", ok, true, false)
+    response_of("bare", http.Response.new(404u32), false, false)
+    response_of("204", http.Response.new(204u32), false, false)
+    response_of("205", http.Response.new(205u32), false, false)
+    response_of("205 with a body", http.Response.with_body(205u32, "text/plain", "x"), false, false)
+    response_of("304", http.Response.new(304u32), false, false)
+    odd := http.Response.new(299u32)
+    response("unknown status", odd, false, false)
+    odd.reason.extend("My Own")
+    response("own reason", odd, false, false)
+    odd.reason.extend("\r\nX: y")
+    response("split reason", odd, false, false)
+    response_of("204 with a body", http.Response.with_body(204u32, "text/plain", "x"), false, false)
+    response_of("interim status", http.Response.new(100u32), false, false)
+    response_of("bad type", http.Response.with_body(200u32, "a\nb", "x"), false, false)
+
+    say("-- in pieces")
+    s := script("", 5usize)
+    piece := http.Response.new(200u32)
+    match http.write_response_head(s, piece, false) {
+        Ok(u) => say("ACCEPTED")
+        Err(e) => say_error(e)
+    }
+    piece.framing = http.Framing.Chunked
+    sent(http.write_response_head(s, piece, false), s)
+    s.output.clear()
+    sent(http.write_chunk(s, "0123456789abcdefghij"), s)
+    s.output.clear()
+    sent(http.write_chunk(s, ""), s)
+    end := http.Headers.new()
+    added(end.add("Content-Length", "1"))
+    sent(http.write_last_chunk(s, end), s)
+    none := http.Headers.new()
+    sent(http.write_last_chunk(s, none), s)
+
+    say("-- a stream that fails")
+    tight := script("", 10usize)
+    tight.room = 30usize
+    sent(http.write_response(tight, ok, false, false), tight)
+
+    say("-- round trips")
+    round_trip(http.Framing.NoBody, 0usize)
+    round_trip(http.Framing.NoBody, 65536usize)
+    round_trip(http.Framing.NoBody, 100000usize)
+    round_trip(http.Framing.Chunked, 0usize)
+    round_trip(http.Framing.Chunked, 16384usize)
+    round_trip(http.Framing.Chunked, 40000usize)
+    return 0i32
+}

@@ -1,0 +1,191 @@
+-- requests
+get:
+  GET /a?b=c 1.1 keep
+  Host=[x:80]
+  Accept=[*/*]
+  Empty=[]
+  no body, 0: 
+empty line first:
+  GET / 1.0 close
+  no body, 0: 
+length, then another:
+  POST /p 1.1 keep
+  host=[x]
+  content-length=[5]
+  length 5, 5: hello
+  GET /q 1.1 close
+  Host=[y]
+  Connection=[a, Close]
+  no body, 0: 
+length 0:
+  PUT / 1.1 keep
+  Host=[]
+  Content-Length=[000]
+  length 0, 0: 
+chunked:
+  POST / 1.1 keep
+  Host=[x]
+  Transfer-Encoding=[Chunked]
+  chunked, 15: hello, world\r\n.
+  trailer Sum=[15]
+star and absolute:
+  OPTIONS * 1.1 keep
+  Host=[x]
+  no body, 0: 
+  GET http://h/p 1.1 keep
+  Host=[h]
+  no body, 0: 
+exactly the body limit:
+  POST / 1.1 keep
+  Host=[x]
+  Content-Length=[16]
+  length 16, 16: 0123456789abcdef
+steps of 1
+  POST / 1.1 keep
+  Host=[x]
+  Transfer-Encoding=[chunked]
+  chunked, 3: abc
+  GET /2 1.1 keep
+  Host=[x]
+  no body, 0: 
+steps of 2
+  POST / 1.1 keep
+  Host=[x]
+  Transfer-Encoding=[chunked]
+  chunked, 3: abc
+  GET /2 1.1 keep
+  Host=[x]
+  no body, 0: 
+steps of 3
+  POST / 1.1 keep
+  Host=[x]
+  Transfer-Encoding=[chunked]
+  chunked, 3: abc
+  GET /2 1.1 keep
+  Host=[x]
+  no body, 0: 
+-- start lines
+no version: 400 error BadStartLine
+two spaces: 400 error BadStartLine
+space in target: 400 error BadStartLine
+no slash: 400 error BadStartLine
+fragment: 400 error BadStartLine
+star for GET: 400 error BadStartLine
+bad method: 400 error BadStartLine
+no method: 400 error BadStartLine
+connect: 501 error UnsupportedMethod
+lower-case version: 400 error BadStartLine
+version 2: 505 error UnsupportedVersion
+long version: 400 error BadStartLine
+TLS hello: 400 error BadLineEnding
+two empty lines: 400 error BadStartLine
+too long: 414 error StartLineTooLong
+too long, no end: 414 error StartLineTooLong
+-- headers
+LF only: 400 error BadLineEnding
+LF in headers: 400 error BadLineEnding
+CR inside: 400 error BadHeader
+NUL inside: 400 error BadHeader
+folded: 400 error BadHeader
+space before colon: 400 error BadHeader
+no colon: 400 error BadHeader
+no name: 400 error BadHeader
+no host: 400 error BadHost
+two hosts: 400 error BadHost
+bad host: 400 error BadHost
+two ports: 400 error BadHost
+port too large: 400 error BadHost
+open bracket: 400 error BadHost
+five headers: 431 error TooManyHeaders
+large head: 431 error HeadTooLarge
+-- framing
+both: 400 error ConflictingFraming
+two lengths: 400 error BadContentLength
+length list: 400 error BadContentLength
+signed length: 400 error BadContentLength
+negative length: 400 error BadContentLength
+empty length: 400 error BadContentLength
+length over limit: 413 error BodyTooLarge
+length of u64 max: 413 error BodyTooLarge
+length past u64: 413 error BodyTooLarge
+gzip, chunked: 501 error UnsupportedTransferEncoding
+identity: 501 error UnsupportedTransferEncoding
+chunked twice: 501 error UnsupportedTransferEncoding
+chunked in 1.0: 501 error UnsupportedTransferEncoding
+-- chunks
+no size: 400 error BadChunk
+0x: 400 error BadChunk
+space after size: 400 error BadChunk
+size too small: 400 error BadChunk
+size too large: 400 error BadLineEnding
+sum over limit: 413 error BodyTooLarge
+size of u64 max: 413 error BodyTooLarge
+17 digits: 400 error BadChunk
+LF after size: 400 error BadLineEnding
+length in trailer: 400 error BadHeader
+long extensions: 431 error HeadTooLarge
+-- cut short
+length: wrong prefixes 0
+chunked: wrong prefixes 0
+-- responses
+length:
+  200 [OK] keep
+  length 2, 2: hi
+until close:
+  200 [Fine by me] close
+  until close, 9: all of it
+until close, over limit:
+  error BodyTooLarge
+  error BodyTooLarge
+chunked:
+  200 [OK] keep
+  chunked, 2: hi
+  trailer T=[1]
+no reason:
+  404 [] keep
+  length 0, 0: 
+no space either:
+  404 [] keep
+  length 0, 0: 
+to HEAD:
+  200 [OK] keep
+  no body, 0: 
+304 with a length:
+  304 [Not Modified] keep
+  no body, 0: 
+205 with a body:
+  205 [Reset Content] keep
+  length 2, 2: hi
+interim:
+  204 [No Content] keep
+  no body, 0: 
+nothing after interim:
+  error Truncated
+  error Truncated
+upgrade:
+  error UnexpectedUpgrade
+  error UnexpectedUpgrade
+nothing:
+  error Closed
+  error Closed
+cut body:
+  error Truncated
+  error Truncated
+both:
+  error ConflictingFraming
+  error ConflictingFraming
+bad status:
+  error BadStartLine
+  error BadStartLine
+status 099:
+  error BadStatus
+  error BadStatus
+long status:
+  error BadStartLine
+  error BadStartLine
+-- other
+seventeen interim:
+  error TooManyInterim
+  error TooManyInterim
+a failed stream is not the end of a body: error Io
+large request intact: true

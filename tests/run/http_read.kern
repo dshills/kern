@@ -1,0 +1,392 @@
+//! phase: 6
+//! expect: output http_read
+// std/http reading: each message is read from a stream that gives one byte
+// at a time and again from one that gives everything at once, and both must
+// say the same. What is malformed, ambiguous, cut short or over a limit is
+// an error, never a shorter message.
+module hr
+import "std/http"
+import "std/io"
+import "std/str"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func say_error(e: http.Error) {
+    print_str("error ")
+    match e {
+        Io(cause) => say("Io")
+        TimedOut => say("TimedOut")
+        Closed => say("Closed")
+        Truncated => say("Truncated")
+        NotReusable => say("NotReusable")
+        BadStartLine => say("BadStartLine")
+        BadLineEnding => say("BadLineEnding")
+        BadHeader => say("BadHeader")
+        BadHost => say("BadHost")
+        BadContentLength => say("BadContentLength")
+        BadChunk => say("BadChunk")
+        BadStatus => say("BadStatus")
+        BadUrl => say("BadUrl")
+        ConflictingFraming => say("ConflictingFraming")
+        UnsupportedTransferEncoding => say("UnsupportedTransferEncoding")
+        UnsupportedVersion => say("UnsupportedVersion")
+        UnsupportedMethod => say("UnsupportedMethod")
+        UnsupportedExpectation => say("UnsupportedExpectation")
+        UnsupportedScheme => say("UnsupportedScheme")
+        UnexpectedUpgrade => say("UnexpectedUpgrade")
+        StartLineTooLong => say("StartLineTooLong")
+        HeadTooLarge => say("HeadTooLarge")
+        TooManyHeaders => say("TooManyHeaders")
+        TooManyInterim => say("TooManyInterim")
+        BodyTooLarge => say("BodyTooLarge")
+        ManagedHeader => say("ManagedHeader")
+        BodyNotAllowed => say("BodyNotAllowed")
+    }
+}
+
+// Script is a stream in memory. It gives its input at most step bytes at a
+// time, then the end or, when cut is set, a failure. It takes at most step
+// bytes of a write, and fails once room is used up.
+struct Script nocopy { input: Vec[u8]; at: usize; step: usize; cut: bool; output: Vec[u8]; room: usize }
+
+func script(input: view[]u8, step: usize) -> Script {
+    s := Script { input: Vec[u8].new(), at: 0usize, step: step, cut: false, output: Vec[u8].new(), room: 1000000usize }
+    s.input.extend(input)
+    return s
+}
+
+impl io.Reader for Script {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        n := self.input.len() - self.at
+        if n == 0usize && self.cut { return Err(io.error_of(io.ErrKind.ConnectionReset)) }
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = self.input.as_view()[self.at + i] }
+        self.at = self.at + n
+        return Ok(n)
+    }
+}
+
+impl io.Writer for Script {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        n := len(data)
+        if n > self.step { n = self.step }
+        if n > self.room { n = self.room }
+        if n == 0usize { return Err(io.error_of(io.ErrKind.BrokenPipe)) }
+        self.room = self.room - n
+        self.output.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+// show writes bytes as text, with \\r and \\n for line ends.
+func show(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+    println()
+}
+
+func show_headers(label: view[]u8, h: view[http.Headers]) {
+    for i in 0usize..h.len() {
+        print_str(label)
+        print_str(h.name(i))
+        print_str("=[")
+        print_str(h.value(i))
+        say("]")
+    }
+}
+
+func show_framing(f: http.Framing) {
+    match f {
+        NoBody => print_str("no body")
+        Length(n) => { print_str("length "); print_u64(n) }
+        Chunked => print_str("chunked")
+        UntilClose => print_str("until close")
+    }
+}
+
+func show_body(f: http.Framing, body: view[]u8) {
+    print_str("  ")
+    show_framing(f)
+    print_str(", ")
+    print_u64(u64(len(body)))
+    print_str(": ")
+    show(body)
+}
+
+// small is limits that the cases here can reach.
+func small() -> http.Limits { return http.Limits { start_line: 64usize, head: 160usize, headers: 4usize, body: 16usize } }
+
+func name_of(e: http.Error) { say_error(e) }
+
+// requests reads every request in text and shows them.
+func requests(text: view[]u8, step: usize, lim: http.Limits) {
+    s := script(text, step)
+    input := http.Input.new()
+    while true {
+        match http.read_request(s, input, lim) {
+            Ok(r) => {
+                print_str("  ")
+                print_str(r.method.as_view())
+                print_str(" ")
+                print_str(r.target.as_view())
+                print_str(" 1.")
+                print_u64(u64(r.minor))
+                if r.keep_alive() { say(" keep") } else { say(" close") }
+                show_headers("  ", r.headers)
+                show_body(r.framing, r.body.as_view())
+                show_headers("  trailer ", r.trailers)
+            }
+            Err(e) => {
+                match e {
+                    Closed => { return }
+                    _ => { }
+                }
+                print_str("  ")
+                name_of(e)
+                return
+            }
+        }
+    }
+}
+
+func req(label: view[]u8, text: view[]u8) {
+    print_str(label)
+    say(":")
+    requests(text, 1000000usize, small())
+}
+
+// outcome is what reading one request gives: 0 for a request, else the
+// status that answers the error, plus 1000 for those that have none.
+func outcome(text: view[]u8, step: usize) -> u32 {
+    s := script(text, step)
+    input := http.Input.new()
+    match http.read_request(s, input, small()) {
+        Ok(r) => { return 0u32 }
+        Err(e) => { return 1000u32 + http.error_status(e) }
+    }
+}
+
+// bad shows one error, and that the size of the reads does not change it.
+func bad(label: view[]u8, text: view[]u8) {
+    print_str(label)
+    print_str(": ")
+    s := script(text, 1000000usize)
+    input := http.Input.new()
+    match http.read_request(s, input, small()) {
+        Ok(r) => say("ACCEPTED")
+        Err(e) => {
+            print_u64(u64(http.error_status(e)))
+            print_str(" ")
+            name_of(e)
+        }
+    }
+    for step in 1usize..8usize {
+        if outcome(text, step) != outcome(text, 1000000usize) { say("  DIFFERS in small reads") }
+    }
+}
+
+func resp(label: view[]u8, text: view[]u8, to_head: bool) {
+    print_str(label)
+    say(":")
+    for round in 0usize..2usize {
+        step := 1usize
+        if round == 1usize { step = 1000000usize }
+        s := script(text, step)
+        input := http.Input.new()
+        match http.read_response(s, input, small(), to_head) {
+            Ok(r) => {
+                if round == 1usize {
+                    print_str("  ")
+                    print_u64(u64(r.status))
+                    print_str(" [")
+                    print_str(r.reason.as_view())
+                    if r.keep_alive() { say("] keep") } else { say("] close") }
+                    show_body(r.framing, r.body.as_view())
+                    show_headers("  trailer ", r.trailers)
+                }
+            }
+            Err(e) => {
+                print_str("  ")
+                name_of(e)
+            }
+        }
+    }
+}
+
+// every_cut reads each proper prefix of a request: none may be accepted.
+func every_cut(label: view[]u8, text: view[]u8) {
+    print_str(label)
+    wrong := 0usize
+    for n in 0usize..len(text) {
+        s := script(text[0usize:n], 3usize)
+        input := http.Input.new()
+        match http.read_request(s, input, small()) {
+            Ok(r) => { wrong = wrong + 1usize }
+            Err(e) => {
+                match e {
+                    Truncated => { }
+                    Closed => {
+                        if n > 0usize { wrong = wrong + 1usize }
+                    }
+                    _ => { wrong = wrong + 1usize }
+                }
+            }
+        }
+    }
+    print_str(": wrong prefixes ")
+    print_u64(u64(wrong))
+    println()
+}
+
+func main() -> i32 {
+    say("-- requests")
+    req("get", "GET /a?b=c HTTP/1.1\r\nHost: x:80\r\nAccept:\t */* \r\nEmpty:\r\n\r\n")
+    req("empty line first", "\r\nGET / HTTP/1.0\r\n\r\n")
+    req("length, then another", "POST /p HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\nhelloGET /q HTTP/1.1\r\nHost: y\r\nConnection: a, Close\r\n\r\n")
+    req("length 0", "PUT / HTTP/1.1\r\nHost:\r\nContent-Length: 000\r\n\r\n")
+    req("chunked", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n00A;x=\"y\" ;z\r\n, world\r\n.\r\n0\r\nSum: 15\r\n\r\n")
+    req("star and absolute", "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\nGET http://h/p HTTP/1.1\r\nHost: h\r\n\r\n")
+    req("exactly the body limit", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 16\r\n\r\n0123456789abcdef")
+    for step in 1usize..4usize {
+        print_str("steps of ")
+        print_u64(u64(step))
+        println()
+        requests("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n", step, small())
+    }
+
+    say("-- start lines")
+    bad("no version", "GET /\r\n\r\n")
+    bad("two spaces", "GET  / HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("space in target", "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("no slash", "GET a HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("fragment", "GET /#f HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("star for GET", "GET * HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("bad method", "G@T / HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("no method", " / HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("connect", "CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\n\r\n")
+    bad("lower-case version", "GET / http/1.1\r\nHost: x\r\n\r\n")
+    bad("version 2", "GET / HTTP/2.0\r\nHost: x\r\n\r\n")
+    bad("long version", "GET / HTTP/1.10\r\nHost: x\r\n\r\n")
+    bad("TLS hello", "\x16\x03\x01\x02\0\x01\n")
+    bad("two empty lines", "\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    bad("too long", "GET /0123456789012345678901234567890123456789012345678901234567890123456789 HTTP/1.1\r\n\r\n")
+    bad("too long, no end", "GET /01234567890123456789012345678901234567890123456789012345678901234567890")
+
+    say("-- headers")
+    bad("LF only", "GET / HTTP/1.1\nHost: x\n\n")
+    bad("LF in headers", "GET / HTTP/1.1\r\nHost: x\nA: b\r\n\r\n")
+    bad("CR inside", "GET / HTTP/1.1\r\nHost: x\r\nA: b\rc\r\n\r\n")
+    bad("NUL inside", "GET / HTTP/1.1\r\nHost: x\r\nA: b\0c\r\n\r\n")
+    bad("folded", "GET / HTTP/1.1\r\nHost: x\r\nA: b\r\n c: d\r\n\r\n")
+    bad("space before colon", "GET / HTTP/1.1\r\nHost : x\r\n\r\n")
+    bad("no colon", "GET / HTTP/1.1\r\nHost\r\n\r\n")
+    bad("no name", "GET / HTTP/1.1\r\n: x\r\n\r\n")
+    bad("no host", "GET / HTTP/1.1\r\n\r\n")
+    bad("two hosts", "GET / HTTP/1.1\r\nHost: x\r\nhost: x\r\n\r\n")
+    bad("bad host", "GET / HTTP/1.1\r\nHost: x/y\r\n\r\n")
+    bad("two ports", "GET / HTTP/1.1\r\nHost: x:1:2\r\n\r\n")
+    bad("port too large", "GET / HTTP/1.1\r\nHost: x:65536\r\n\r\n")
+    bad("open bracket", "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n")
+    bad("five headers", "GET / HTTP/1.1\r\nHost: x\r\na: 1\r\nb: 2\r\nc: 3\r\nd: 4\r\n\r\n")
+    bad("large head", "GET / HTTP/1.1\r\nHost: x\r\na: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n\r\n")
+
+    say("-- framing")
+    bad("both", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    bad("two lengths", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc")
+    bad("length list", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3, 3\r\n\r\nabc")
+    bad("signed length", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc")
+    bad("negative length", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -3\r\n\r\nabc")
+    bad("empty length", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\n\r\n")
+    bad("length over limit", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n")
+    bad("length of u64 max", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\n\r\n")
+    bad("length past u64", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551616\r\n\r\n")
+    bad("gzip, chunked", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+    bad("identity", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n")
+    bad("chunked twice", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    bad("chunked in 1.0", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+
+    say("-- chunks")
+    bad("no size", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\r\n")
+    bad("0x", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n")
+    bad("space after size", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3 \r\nabc\r\n0\r\n\r\n")
+    bad("size too small", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n")
+    bad("size too large", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabc\r\n0\r\n\r\n")
+    bad("sum over limit", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n012345678\r\n8\r\n01234567\r\n0\r\n\r\n")
+    bad("size of u64 max", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n")
+    bad("17 digits", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\na\r\n0\r\n\r\n")
+    bad("LF after size", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\r\n0\r\n\r\n")
+    bad("length in trailer", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 3\r\n\r\n")
+    bad("long extensions", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;0123456789012345678901234567890123456789012345678901234\r\na\r\n1;0123456789012345678901234567890123456789012345678901234\r\na\r\n1;0123456789012345678901234567890123456789012345678901234\r\na\r\n0\r\n\r\n")
+
+    say("-- cut short")
+    every_cut("length", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
+    every_cut("chunked", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nA: b\r\n\r\n")
+
+    say("-- responses")
+    resp("length", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", false)
+    resp("until close", "HTTP/1.0 200 Fine by me\r\n\r\nall of it", false)
+    resp("until close, over limit", "HTTP/1.1 200 OK\r\n\r\n0123456789abcdefg", false)
+    resp("chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nT: 1\r\n\r\n", false)
+    resp("no reason", "HTTP/1.1 404 \r\nContent-Length: 0\r\n\r\n", false)
+    resp("no space either", "HTTP/1.1 404\r\nContent-Length: 0\r\n\r\n", false)
+    resp("to HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n", true)
+    resp("304 with a length", "HTTP/1.1 304 Not Modified\r\nContent-Length: 99999\r\n\r\n", false)
+    resp("205 with a body", "HTTP/1.1 205 Reset Content\r\nContent-Length: 2\r\n\r\nhi", false)
+    resp("interim", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", false)
+    resp("nothing after interim", "HTTP/1.1 100 Continue\r\n\r\n", false)
+    resp("upgrade", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", false)
+    resp("nothing", "", false)
+    resp("cut body", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi", false)
+    resp("both", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false)
+    resp("bad status", "HTTP/1.1 2x0 OK\r\n\r\n", false)
+    resp("status 099", "HTTP/1.1 099 OK\r\n\r\n", false)
+    resp("long status", "HTTP/1.1 2000 OK\r\n\r\n", false)
+
+    say("-- other")
+    many := Vec[u8].new()
+    for i in 0usize..17usize { many.extend("HTTP/1.1 100 Continue\r\n\r\n") }
+    resp("seventeen interim", many.as_view(), false)
+    s := script("HTTP/1.1 200 OK\r\n\r\npart", 2usize)
+    s.cut = true
+    input := http.Input.new()
+    match http.read_response(s, input, small(), false) {
+        Ok(r) => say("ACCEPTED")
+        Err(e) => {
+            print_str("a failed stream is not the end of a body: ")
+            name_of(e)
+        }
+    }
+    // a line that is longer than the first buffer, and a body that is
+    large := http.limits()
+    large.start_line = 50000usize
+    large.head = 60000usize
+    text := Vec[u8].new()
+    text.extend("POST /")
+    for i in 0usize..40000usize { text.push(97u8) }
+    text.extend(" HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n")
+    for i in 0usize..70000usize { text.push(truncate[u8](i % 251usize)) }
+    big := script(text.as_view(), 5000usize)
+    again := http.Input.new()
+    match http.read_request(big, again, large) {
+        Ok(r) => {
+            same := r.target.len() == 40001usize && r.body.len() == 70000usize
+            for i in 0usize..r.body.len() {
+                if r.body.as_view()[i] != truncate[u8](i % 251usize) { same = false }
+            }
+            print_str("large request intact: ")
+            print_bool(same)
+            println()
+        }
+        Err(e) => name_of(e)
+    }
+    return 0i32
+}

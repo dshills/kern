@@ -1,0 +1,206 @@
+//! phase: 6
+//! expect: output unicode_norm_core
+// std/unicode: normalization (NFC, NFD, NFKC, NFKD), combining_class,
+// canonical_order, canonical_compose, algorithmic Hangul, exclusions,
+// compatibility decompositions, predicates and fallible try_* APIs.
+module run
+
+import "std/str"
+import "std/unicode"
+import "std/utf8"
+
+func expect_eq(got: own Result[str.String, utf8.Malformed], want: view[]u8) {
+    match got {
+        Ok(s) => expect(str.equal(s.as_view(), want))
+        Err(e) => trap()
+    }
+}
+
+func expect_try_eq(got: own Result[str.String, unicode.Error], want: view[]u8) {
+    match got {
+        Ok(s) => expect(str.equal(s.as_view(), want))
+        Err(e) => trap()
+    }
+}
+
+func expect_bool(got: Result[bool, utf8.Malformed], want: bool) {
+    match got {
+        Ok(b) => expect(b == want)
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    // Version constants
+    expect(str.equal(unicode.unicode_version, "17.0.0"))
+    expect(unicode.unicode_major == 17u32)
+    expect(unicode.unicode_minor == 0u32)
+    expect(unicode.unicode_update == 0u32)
+
+    // combining_class
+    expect(unicode.combining_class(65u32) == 0u8)      // 'A'
+    expect(unicode.combining_class(233u32) == 0u8)     // U+00E9
+    expect(unicode.combining_class(768u32) == 230u8)   // U+0300 grave
+    expect(unicode.combining_class(769u32) == 230u8)   // U+0301 acute
+    expect(unicode.combining_class(795u32) == 216u8)   // U+031B horn
+    expect(unicode.combining_class(803u32) == 220u8)   // U+0323 dot below
+    expect(unicode.combining_class(807u32) == 202u8)   // U+0327 cedilla
+    expect(unicode.combining_class(837u32) == 240u8)   // U+0345 iota subscript
+    expect(unicode.combining_class(125258u32) == 7u8)  // U+1E94A Adlam nukta
+    expect(unicode.combining_class(2000000u32) == 0u8) // out of range
+
+    // canonical_compose: Latin, Hangul, exclusions
+    match unicode.canonical_compose(101u32, 769u32) { // e + U+0301 -> U+00E9
+        Some(c) => expect(c == 233u32)
+        None => trap()
+    }
+    match unicode.canonical_compose(4352u32, 4449u32) { // Hangul L+V -> U+AC00
+        Some(c) => expect(c == 44032u32)
+        None => trap()
+    }
+    match unicode.canonical_compose(44032u32, 4520u32) { // Hangul LV+T -> U+AC01
+        Some(c) => expect(c == 44033u32)
+        None => trap()
+    }
+    // Hangul LVT + T does not compose
+    match unicode.canonical_compose(44033u32, 4520u32) {
+        Some(c) => trap()
+        None => {}
+    }
+    // Composition exclusion: U+0958 (Devanagari QA = U+0915 + U+093C) must not compose
+    match unicode.canonical_compose(2325u32, 2364u32) {
+        Some(c) => trap()
+        None => {}
+    }
+
+    // ASCII fast path (empty, short, >8 bytes SWAR)
+    expect_eq(unicode.nfc(""), "")
+    expect_eq(unicode.nfd(""), "")
+    expect_eq(unicode.nfkc(""), "")
+    expect_eq(unicode.nfkd(""), "")
+    expect_bool(unicode.is_nfc(""), true)
+    expect_bool(unicode.is_nfkd("Hello, pure ASCII 0123456789!"), true)
+    expect_eq(unicode.nfc("Hello, pure ASCII 0123456789!"), "Hello, pure ASCII 0123456789!")
+    expect_eq(unicode.nfkc("Hello, pure ASCII 0123456789!"), "Hello, pure ASCII 0123456789!")
+
+    // Canonical composition & decomposition: e + acute <-> U+00E9
+    with e_acute_nfc := "\xc3\xa9" {
+        with e_acute_nfd := "e\xcc\x81" {
+            expect_eq(unicode.nfc(e_acute_nfd), e_acute_nfc)
+            expect_eq(unicode.nfd(e_acute_nfc), e_acute_nfd)
+            expect_bool(unicode.is_nfc(e_acute_nfc), true)
+            expect_bool(unicode.is_nfc(e_acute_nfd), false)
+            expect_bool(unicode.is_nfd(e_acute_nfd), true)
+            expect_bool(unicode.is_nfd(e_acute_nfc), false)
+            expect_bool(unicode.equal_normalized(e_acute_nfc, e_acute_nfd, unicode.Form.NFC), true)
+            expect_bool(unicode.equal_normalized(e_acute_nfc, e_acute_nfd, unicode.Form.NFD), true)
+        }
+    }
+
+    // Canonical ordering and blocked vs unblocked composition:
+    // a + U+0301 (ccc=230) + U+0323 (ccc=220) -> NFD: a + U+0323 + U+0301;
+    // NFC composes a + U+0323 -> U+1EA1 (ạ), then U+1EA1 + U+0301 -> U+1EAD? No: U+1EA1 + U+0301 -> U+1EA1 + U+0301;
+    // actually U+1EA1 (a dot below) + U+0301 does not compose; a + U+0301 -> á, then dot below stays after?
+    // Wait: NFD is a + U+0323 (220) + U+0301 (230). (a, U+0323) -> U+1EA1 (ạ), then (U+1EA1, U+0301) does NOT compose.
+    // Let's test U+0061 + U+0301 + U+0323 -> NFC is U+1EA1 + U+0301 (\xe1\xba\xa1\xcc\x81).
+    expect_eq(unicode.nfd("a\xcc\x81\xcc\xa3"), "a\xcc\xa3\xcc\x81")
+    expect_eq(unicode.nfc("a\xcc\x81\xcc\xa3"), "\xe1\xba\xa1\xcc\x81")
+    // Blocking: a + U+0300 (230) + U+0301 (230) -> (a, U+0300) -> U+00E0 (à), U+0301 stays
+    expect_eq(unicode.nfc("a\xcc\x80\xcc\x81"), "\xc3\xa0\xcc\x81")
+    // Non-blocking across lower CCC: o + U+031B (216) + U+0301 (230) -> U+01A1 (ơ) + U+0301 -> U+1EDB (ớ)
+    expect_eq(unicode.nfc("o\xcc\x81\xcc\x9b"), "\xe1\xbb\x9b")
+    expect_eq(unicode.nfd("\xe1\xbb\x9b"), "o\xcc\x9b\xcc\x81")
+
+    // Singleton exclusion: Angstrom U+212B -> NFC/NFD U+00C5 / A + U+030A
+    expect_eq(unicode.nfc("\xe2\x84\xab"), "\xc3\x85")
+    expect_eq(unicode.nfd("\xe2\x84\xab"), "A\xcc\x8a")
+    expect_bool(unicode.is_nfc("\xe2\x84\xab"), false)
+
+    // Hangul algorithmic decomposition & composition:
+    // U+AC00 = \xea\xb0\x80 = L(U+1100 \xe1\x84\x80) + V(U+1161 \xe1\x85\xa1)
+    // U+AC01 = \xea\xb0\x81 = L + V + T(U+11A8 \xe1\x86\xa8)
+    // U+D7A3 = \xed\x9e\xa3 = L(U+1112 \xe1\x84\x92) + V(U+1175 \xe1\x85\xb5) + T(U+11C2 \xe1\x87\x82)
+    expect_eq(unicode.nfd("\xea\xb0\x80"), "\xe1\x84\x80\xe1\x85\xa1")
+    expect_eq(unicode.nfd("\xea\xb0\x81"), "\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8")
+    expect_eq(unicode.nfc("\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8"), "\xea\xb0\x81")
+    expect_eq(unicode.nfc("\xea\xb0\x80\xe1\x86\xa8"), "\xea\xb0\x81")
+    expect_eq(unicode.nfd("\xed\x9e\xa3"), "\xe1\x84\x92\xe1\x85\xb5\xe1\x87\x82")
+    expect_eq(unicode.nfc("\xe1\x84\x92\xe1\x85\xb5\xe1\x87\x82"), "\xed\x9e\xa3")
+    // Blocked Hangul: L + combining acute + V does NOT compose
+    expect_eq(unicode.nfc("\xe1\x84\x80\xcc\x81\xe1\x85\xa1"), "\xe1\x84\x80\xcc\x81\xe1\x85\xa1")
+    // Blocked Hangul: LV + combining acute + T does NOT compose
+    expect_eq(unicode.nfc("\xea\xb0\x80\xcc\x81\xe1\x86\xa8"), "\xea\xb0\x80\xcc\x81\xe1\x86\xa8")
+
+    // Compatibility forms (NFKC / NFKD):
+    // Ligature ffi (U+FB03 \xef\xac\x83) -> "ffi" in NFKC/NFKD, unchanged in NFC/NFD
+    expect_eq(unicode.nfc("\xef\xac\x83"), "\xef\xac\x83")
+    expect_eq(unicode.nfkc("\xef\xac\x83"), "ffi")
+    expect_eq(unicode.nfkd("\xef\xac\x83"), "ffi")
+    expect_bool(unicode.is_nfc("\xef\xac\x83"), true)
+    expect_bool(unicode.is_nfkc("\xef\xac\x83"), false)
+    // Superscript 2 (U+00B2 \xc2\xb2) -> "2"
+    expect_eq(unicode.nfkc("\xc2\xb2"), "2")
+    // Fullwidth 'A' (U+FF21 \xef\xbc\xa1) + combining acute -> NFC stays fullwidth+acute, NFKC becomes U+00C1 (\xc3\x81)
+    expect_eq(unicode.nfkc("\xef\xbc\xa1\xcc\x81"), "\xc3\x81")
+    expect_eq(unicode.nfkd("\xef\xbc\xa1\xcc\x81"), "A\xcc\x81")
+    // Supplementary plane Mathematical Bold Capital A (U+1D400 \xf0\x9d\x90\x80) -> "A" in NFKC/NFKD
+    expect_eq(unicode.nfkc("\xf0\x9d\x90\x80"), "A")
+    expect_eq(unicode.nfc("\xf0\x9d\x90\x80"), "\xf0\x9d\x90\x80")
+    // Circled Hangul U+326E (\xe3\x89\xae) + T (U+11A8 \xe1\x86\xa8) -> U+AC01 in NFKC!
+    expect_eq(unicode.nfkc("\xe3\x89\xae\xe1\x86\xa8"), "\xea\xb0\x81")
+    // Longest NFKD expansion: U+FDFA (\xef\xb7\xba) expands to 18 scalars (33 UTF-8 bytes)
+    match unicode.nfkd("\xef\xb7\xba") {
+        Ok(s) => expect(s.len() == 33usize)
+        Err(e) => trap()
+    }
+
+    // Tricky UAX #15 streaming boundary cases:
+    // Non-starter decomposition: Tibetan U+0F73 (\xe0\xbd\xb3 -> U+0F71 U+0F72, ccc 129, 130)
+    expect_eq(unicode.nfd("a\xcc\xa3\xe0\xbd\xb3"), "a\xe0\xbd\xb1\xe0\xbd\xb2\xcc\xa3")
+    // Indic two-part vowel (c2 with ccc=0): Bengali U+09C7 (\xe0\xa7\x87) + U+09BE (\xe0\xa6\xbe) -> U+09CB (\xe0\xa7\x8b)
+    expect_eq(unicode.nfc("\xe0\xa7\x87\xe0\xa6\xbe"), "\xe0\xa7\x8b")
+    expect_eq(unicode.nfd("\xe0\xa7\x8b"), "\xe0\xa7\x87\xe0\xa6\xbe")
+    // Halfwidth katakana ka + voiced mark: U+FF76 (\xef\xbd\xb6) + U+FF9E (\xef\xbe\x9e) -> U+30AC (\xe3\x82\xac) in NFKC!
+    expect_eq(unicode.nfkc("\xef\xbd\xb6\xef\xbe\x9e"), "\xe3\x82\xac")
+
+    // Long combining run (>32 marks) to verify in-place stable merge sort (canonical_order)
+    var run: [64]u32 = zero()
+    var k: usize = 0usize
+    while k < 64usize {
+        if (k & 3usize) == 0usize {
+            run[k] = 837u32 // ccc 240
+        } else if (k & 3usize) == 1usize {
+            run[k] = 769u32 // ccc 230 (acute)
+        } else if (k & 3usize) == 2usize {
+            run[k] = 768u32 // ccc 230 (grave, must stay AFTER acute!)
+        } else {
+            run[k] = 803u32 // ccc 220
+        }
+        k = k + 1usize
+    }
+    unicode.canonical_order(run[0usize:64usize])
+    // Expect 16 x 803 (ccc 220), then 16 alternating (769, 768) preserving stability, then 16 x 837 (ccc 240)
+    var m: usize = 0usize
+    while m < 16usize {
+        expect(run[m] == 803u32)
+        expect(run[16usize + m * 2usize] == 769u32)
+        expect(run[16usize + m * 2usize + 1usize] == 768u32)
+        expect(run[48usize + m] == 837u32)
+        m = m + 1usize
+    }
+
+    // normalize_into and try_* variants
+    dst := str.String.from("prefix:")
+    match unicode.normalize_into("e\xcc\x81", unicode.Form.NFC, dst) {
+        Ok(u) => expect(dst.equals("prefix:\xc3\xa9"))
+        Err(e) => trap()
+    }
+    expect_try_eq(unicode.try_nfc("e\xcc\x81"), "\xc3\xa9")
+    expect_try_eq(unicode.try_nfd("\xc3\xa9"), "e\xcc\x81")
+    expect_try_eq(unicode.try_nfkc("\xef\xac\x83"), "ffi")
+    expect_try_eq(unicode.try_nfkd("\xef\xbc\xa1\xcc\x81"), "A\xcc\x81")
+
+    print_str("unicode_norm_core: ok")
+    println()
+    return 0i32
+}

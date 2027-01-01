@@ -1,0 +1,71 @@
+//! phase: 6
+//! expect: output http_guide
+//! tsan: clean
+// The program of docs/http.md, kept the same as it is there.
+module guide
+import "std/http"
+import "std/io"
+import "std/net"
+import "std/str"
+
+// answer is called for each request.
+func answer(req: view[http.Request]) -> http.Response {
+    if req.is_method("POST") {
+        return http.Response.with_body(200u32, "text/plain", req.body.as_view())
+    }
+    if str.equal(req.target.as_view(), "/hello") {
+        return http.Response.with_body(200u32, "text/plain", "Hello from Kern")
+    }
+    return http.Response.new(404u32)
+}
+
+// server answers until stopped is set, and returns how many requests it
+// answered.
+func server(l: own net.TcpListener, stopped: own Shared[Atomic[u32]]) -> u64 {
+    match http.serve(l, http.server_options(), || stopped.get().load(Ordering.acquire) != 0u32, |req| answer(req)) {
+        Ok(served) => { return served.requests }
+        Err(e) => { return 0u64 }
+    }
+}
+
+func show(r: own Result[http.Response, http.Error]) {
+    match r {
+        Ok(resp) => {
+            print_u64(u64(resp.status))
+            print_str(" ")
+            print_str(resp.body.as_view())
+            println()
+        }
+        Err(e) => print_str("the request failed\n")
+    }
+}
+
+func run() -> Result[(), io.IoErr] {
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    base := Vec[u8].new()
+    base.extend("http://")
+    base.extend(net.format_addr(l.local_addr()?).as_view())
+    hello := base.clone()
+    hello.extend("/hello")
+
+    stopped := Shared[Atomic[u32]].new(Atomic[u32].new(0u32))
+    match thread.spawn(server, l, stopped.clone()) {
+        Ok(running) => {
+            show(http.get(hello.as_view(), http.client_options()))
+            show(http.get(base.as_view(), http.client_options()))
+            show(http.post(base.as_view(), "text/plain", "an echo", http.client_options()))
+            stopped.get().store(1u32, Ordering.release)
+            print_u64(running.join())
+            print_str(" answered\n")
+        }
+        Err(e) => print_str("no thread\n")
+    }
+    return Ok(())
+}
+
+func main() -> i32 {
+    match run() {
+        Ok(u) => { return 0i32 }
+        Err(e) => { return 1i32 }
+    }
+}

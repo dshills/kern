@@ -1,0 +1,86 @@
+-- headers
+added
+added
+added
+error BadHeader
+error BadHeader
+error BadHeader
+error BadHeader
+added
+2
+added
+  X-Empty=[]
+  X=[café]
+  ACCEPT=[c]
+10
+  X-Empty=[]
+  ACCEPT=[c]
+added
+truefalsetrue
+-- requests
+no host: 0 bytes, error BadHost
+added
+get: GET /a HTTP/1.1\r\nHost: x\r\n\r\n
+get, last: GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n
+added
+empty post: POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n
+post: POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc
+added
+chunked: POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nSum: 3\r\n\r\n
+trailers without chunks: 0 bytes, error BodyNotAllowed
+added
+bad method: 0 bytes, error BadStartLine
+added
+bad target: 0 bytes, error BadStartLine
+added
+split target: 0 bytes, error BadStartLine
+added
+connect: 0 bytes, error UnsupportedMethod
+added
+added
+two hosts: 0 bytes, error BadHost
+added
+added
+own length: 0 bytes, error ManagedHeader
+added
+unchecked header: 0 bytes, error BadHeader
+-- responses
+ok: HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello
+ok, last: HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello
+to HEAD: HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n
+chunked: HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n
+chunked to HEAD: HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n
+bare: HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n
+204: HTTP/1.1 204 No Content\r\n\r\n
+205: HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n
+205 with a body: 0 bytes, error BodyNotAllowed
+304: HTTP/1.1 304 Not Modified\r\n\r\n
+unknown status: HTTP/1.1 299 \r\nContent-Length: 0\r\n\r\n
+own reason: HTTP/1.1 299 My Own\r\nContent-Length: 0\r\n\r\n
+split reason: 0 bytes, error BadStatus
+204 with a body: 0 bytes, error BodyNotAllowed
+interim status: 0 bytes, error BadStatus
+bad type: 0 bytes, error BadHeader
+-- in pieces
+error UnsupportedTransferEncoding
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n
+14\r\n0123456789abcdefghij\r\n
+
+added
+0 bytes, error ManagedHeader
+0\r\n\r\n
+-- a stream that fails
+30 bytes, error Io
+-- round trips
+added
+length 0 came back whole: true
+added
+length 65536 came back whole: true
+added
+length 100000 came back whole: true
+added
+chunked came back whole: true
+added
+chunked came back whole: true
+added
+chunked came back whole: true

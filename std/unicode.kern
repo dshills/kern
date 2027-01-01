@@ -1,0 +1,1188 @@
+// std/unicode: pure-Kern Unicode normalization (NFC, NFD, NFKC, NFKD),
+// canonical ordering, algorithmic Hangul composition/decomposition, and
+// default full case folding (CaseFolding.txt statuses C and F). Imported
+// with `import "std/unicode"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Pinned data: Unicode Standard 17.0.0, derived deterministically from
+// UnicodeData.txt, CompositionExclusions.txt and CaseFolding.txt via
+// extras/unicode/gen.py (see extras/unicode/ucd-manifest.json).
+//
+// Unicode data Copyright © 1991-2026 Unicode, Inc., distributed under the
+// Unicode License V3 (Unicode-3.0); see extras/unicode/UNICODE-LICENSE.txt.
+//
+// Invalid UTF-8 handling:
+//   - All strict string functions validate UTF-8 identically to std/utf8 and
+//     std/str.utf8_decode (rejecting overlong encodings, surrogates
+//     U+D800..U+DFFF, values above U+10FFFF, truncated sequences and stray
+//     continuation bytes) and return Err(utf8.Malformed { at }) naming the
+//     exact byte offset of the first malformed byte.
+//   - The *_into functions leave dst untouched on Err(utf8.Malformed).
+//   - The try_* functions additionally report allocation failure as
+//     Err(OutOfMemory) via Error instead of trapping.
+//   - normalize_lossy and casefold_lossy explicitly replace each maximal
+//     ill-formed UTF-8 subpart (Unicode Standard §3.9 Table 3-7) with
+//     U+FFFD before transforming.
+module unicode
+
+import "std/str"
+import "std/utf8"
+
+// Unicode Standard version pinned for the embedded tables.
+const unicode_version: view[]u8 = "17.0.0"
+const unicode_major: u32 = 17u32
+const unicode_minor: u32 = 0u32
+const unicode_update: u32 = 0u32
+
+// Form selects one of the four Unicode Normalization Forms (UAX #15).
+union Form {
+    NFC
+    NFD
+    NFKC
+    NFKD
+}
+
+// Error reports either a malformed UTF-8 byte at byte offset `at` or an
+// allocation failure for fallible `try_*` operations.
+union Error {
+    Malformed(at: usize)
+    OutOfMemory
+}
+
+// Folded holds the default full case folding (1 to 3 scalar values) of one
+// Unicode scalar value. Valid entries live in codes[0usize:usize(len)].
+struct Folded {
+    codes: [3]u32
+    len: u8
+}
+
+// Hangul syllable constants (Unicode Standard §3.12).
+const hangul_s_base: u32 = 44032u32   // U+AC00
+const hangul_s_end: u32 = 55203u32    // U+D7A3
+const hangul_l_base: u32 = 4352u32    // U+1100
+const hangul_l_count: u32 = 19u32
+const hangul_v_base: u32 = 4449u32    // U+1161
+const hangul_v_count: u32 = 21u32
+const hangul_t_base: u32 = 4519u32    // U+11A7
+const hangul_t_count: u32 = 28u32
+const hangul_n_count: u32 = 588u32    // VCount * TCount
+const max_scalar: u32 = 1114111u32    // U+10FFFF
+const replacement_char: u32 = 65533u32 // U+FFFD
+
+// ---------------------------------------------------------------------------
+// Compact Base90 table decoding
+// ---------------------------------------------------------------------------
+
+func b90_digit(b: u8) -> u64 {
+    if b > 92u8 { return u64(b - 36u8) }
+    return u64(b - 35u8)
+}
+
+func b90_3(s: view[]u8, off: usize) -> u64 {
+    if off + 3usize > len(s) { return 0u64 }
+    a := b90_digit(s[off])
+    a = a * 90u64 + b90_digit(s[off + 1usize])
+    return a * 90u64 + b90_digit(s[off + 2usize])
+}
+
+func b90_6(s: view[]u8, off: usize) -> u64 {
+    if off + 6usize > len(s) { return 0u64 }
+    a := b90_digit(s[off])
+    a = a * 90u64 + b90_digit(s[off + 1usize])
+    a = a * 90u64 + b90_digit(s[off + 2usize])
+    a = a * 90u64 + b90_digit(s[off + 3usize])
+    a = a * 90u64 + b90_digit(s[off + 4usize])
+    return a * 90u64 + b90_digit(s[off + 5usize])
+}
+
+func b90_7(s: view[]u8, off: usize) -> u64 {
+    if off + 7usize > len(s) { return 0u64 }
+    a := b90_digit(s[off])
+    a = a * 90u64 + b90_digit(s[off + 1usize])
+    a = a * 90u64 + b90_digit(s[off + 2usize])
+    a = a * 90u64 + b90_digit(s[off + 3usize])
+    a = a * 90u64 + b90_digit(s[off + 4usize])
+    a = a * 90u64 + b90_digit(s[off + 5usize])
+    return a * 90u64 + b90_digit(s[off + 6usize])
+}
+
+func b90_8(s: view[]u8, off: usize) -> u64 {
+    if off + 8usize > len(s) { return 0u64 }
+    a := b90_digit(s[off])
+    a = a * 90u64 + b90_digit(s[off + 1usize])
+    a = a * 90u64 + b90_digit(s[off + 2usize])
+    a = a * 90u64 + b90_digit(s[off + 3usize])
+    a = a * 90u64 + b90_digit(s[off + 4usize])
+    a = a * 90u64 + b90_digit(s[off + 5usize])
+    a = a * 90u64 + b90_digit(s[off + 6usize])
+    return a * 90u64 + b90_digit(s[off + 7usize])
+}
+
+func b90_9(s: view[]u8, off: usize) -> u64 {
+    if off + 9usize > len(s) { return 0u64 }
+    a := b90_digit(s[off])
+    a = a * 90u64 + b90_digit(s[off + 1usize])
+    a = a * 90u64 + b90_digit(s[off + 2usize])
+    a = a * 90u64 + b90_digit(s[off + 3usize])
+    a = a * 90u64 + b90_digit(s[off + 4usize])
+    a = a * 90u64 + b90_digit(s[off + 5usize])
+    a = a * 90u64 + b90_digit(s[off + 6usize])
+    a = a * 90u64 + b90_digit(s[off + 7usize])
+    return a * 90u64 + b90_digit(s[off + 8usize])
+}
+
+// ---------------------------------------------------------------------------
+// Scalar-level Unicode properties and primitives
+// ---------------------------------------------------------------------------
+
+// combining_class returns the Canonical Combining Class (CCC, 0..=254) of
+// scalar value cp. Non-combining starters, unassigned code points and
+// out-of-range values return 0u8.
+func combining_class(cp: u32) -> u8 {
+    if cp < 768u32 || cp > max_scalar { return 0u8 }
+    var lo: usize = 0usize
+    var hi: usize = tbl_ccc_runs_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_6(tbl_ccc_runs, mid * 6usize)
+        start := u32((v >> 16u32) & 2097151u64)
+        if cp < start {
+            hi = mid
+        } else {
+            count := u32((v >> 8u32) & 255u64)
+            if cp - start < count {
+                return truncate[u8](v & 255u64)
+            }
+            lo = mid + 1usize
+        }
+    }
+    return 0u8
+}
+
+// canonical_compose returns the primary canonical composite for (a, b),
+// including algorithmic Hangul L+V -> LV and LV+T -> LVT composition and
+// honoring Full_Composition_Exclusion. Returns None if (a, b) does not
+// compose.
+func canonical_compose(a: u32, b: u32) -> Option[u32] {
+    if a >= hangul_l_base && a < hangul_l_base + hangul_l_count {
+        if b >= hangul_v_base && b < hangul_v_base + hangul_v_count {
+            l_idx := a - hangul_l_base
+            v_idx := b - hangul_v_base
+            return Some(hangul_s_base + (l_idx * hangul_v_count + v_idx) * hangul_t_count)
+        }
+    }
+    if a >= hangul_s_base && a <= hangul_s_end && (a - hangul_s_base) % hangul_t_count == 0u32 {
+        if b > hangul_t_base && b < hangul_t_base + hangul_t_count {
+            return Some(a + (b - hangul_t_base))
+        }
+    }
+    if a >= 131072u32 || b >= 131072u32 { return None }
+    key := (u64(a) << 17u32) | u64(b)
+    var lo: usize = 0usize
+    var hi: usize = tbl_comp_pairs_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_8(tbl_comp_pairs, mid * 8usize)
+        k := v >> 17u32
+        if key < k {
+            hi = mid
+        } else if key > k {
+            lo = mid + 1usize
+        } else {
+            return Some(u32(v & 131071u64))
+        }
+    }
+    return None
+}
+
+// is_comp_second_starter reports whether a starter (CCC == 0) can appear as
+// the second code point of a canonical composition pair (Hangul V/T or one
+// of the non-Hangul combining starters in tbl_comp_c2_starters).
+func is_comp_second_starter(cp: u32) -> bool {
+    if cp >= hangul_v_base && cp < hangul_v_base + hangul_v_count { return true }
+    if cp > hangul_t_base && cp < hangul_t_base + hangul_t_count { return true }
+    if cp < 2494u32 || cp > 131071u32 { return false }
+    var lo: usize = 0usize
+    var hi: usize = tbl_comp_c2_starters_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        k := u32(b90_3(tbl_comp_c2_starters, mid * 3usize))
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1usize
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// lookup_decomp_run looks up cp in tbl_decomp_runs; returns Some(target) if
+// a matching canonical (or compatibility when compat is true) singleton run
+// covers cp.
+func lookup_decomp_run(cp: u32, compat: bool) -> Option[u32] {
+    var lo: usize = 0usize
+    var hi: usize = tbl_decomp_runs_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_9(tbl_decomp_runs, mid * 9usize)
+        start := u32((v >> 32u32) & 2097151u64)
+        if cp < start {
+            hi = mid
+        } else {
+            count := u32((v >> 22u32) & 1023u64)
+            if cp - start < count {
+                is_compat := ((v >> 21u32) & 1u64) != 0u64
+                if is_compat && !compat { return None }
+                target := u32(v & 2097151u64)
+                return Some(target + (cp - start))
+            }
+            lo = mid + 1usize
+        }
+    }
+    return None
+}
+
+// lookup_decomp_entry looks up cp in tbl_decomp_entries; returns Some(packed)
+// if a matching entry exists.
+func lookup_decomp_entry(cp: u32, compat: bool) -> Option[u64] {
+    var lo: usize = 0usize
+    var hi: usize = tbl_decomp_entries_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_7(tbl_decomp_entries, mid * 7usize)
+        k := u32((v >> 23u32) & 2097151u64)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1usize
+        } else {
+            is_compat := ((v >> 22u32) & 1u64) != 0u64
+            if is_compat && !compat { return None }
+            return Some(v)
+        }
+    }
+    return None
+}
+
+func decomp_pool_at(idx: usize) -> u32 {
+    return u32(b90_3(tbl_decomp_pool, idx * 3usize))
+}
+
+// decompose_scalar_rec appends the full recursive NFD (compat == false) or
+// NFKD (compat == true) decomposition of cp into buf[out_len..], returning
+// the updated length. Every Unicode 17.0.0 scalar expands to at most 18
+// scalars (max recursion depth 3), so a 32-element stack buffer suffices.
+func decompose_scalar_rec(cp: u32, compat: bool, buf: edit[]u32, cur_len: usize) -> usize {
+    if cp >= hangul_s_base && cp <= hangul_s_end {
+        s_idx := cp - hangul_s_base
+        l := hangul_l_base + s_idx / hangul_n_count
+        v := hangul_v_base + (s_idx % hangul_n_count) / hangul_t_count
+        t_idx := s_idx % hangul_t_count
+        pos := cur_len
+        if pos < len(buf) { buf[pos] = l; pos = pos + 1usize }
+        if pos < len(buf) { buf[pos] = v; pos = pos + 1usize }
+        if t_idx != 0u32 && pos < len(buf) {
+            buf[pos] = hangul_t_base + t_idx
+            pos = pos + 1usize
+        }
+        return pos
+    }
+    if cp >= 160u32 && cp <= max_scalar {
+        match lookup_decomp_run(cp, compat) {
+            Some(tgt) => return decompose_scalar_rec(tgt, compat, buf, cur_len)
+            None => {}
+        }
+        match lookup_decomp_entry(cp, compat) {
+            Some(v) => {
+                is_single := ((v >> 21u32) & 1u64) != 0u64
+                val := u32(v & 2097151u64)
+                if is_single {
+                    return decompose_scalar_rec(val, compat, buf, cur_len)
+                }
+                cnt := usize((val >> 15u32) & 63u32)
+                off := usize(val & 32767u32)
+                pos := cur_len
+                var i: usize = 0usize
+                while i < cnt {
+                    child := decomp_pool_at(off + i)
+                    pos = decompose_scalar_rec(child, compat, buf, pos)
+                    i = i + 1usize
+                }
+                return pos
+            }
+            None => {}
+        }
+    }
+    if cur_len < len(buf) {
+        buf[cur_len] = cp
+        return cur_len + 1usize
+    }
+    return cur_len
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ordering (UAX #15 §D109) and canonical composition (§D117)
+// ---------------------------------------------------------------------------
+
+func reverse_u32(s: edit[]u32, lo: usize, hi: usize) {
+    if hi <= lo + 1usize { return }
+    var a: usize = lo
+    var b: usize = hi - 1usize
+    while a < b {
+        tmp := s[a]
+        s[a] = s[b]
+        s[b] = tmp
+        a = a + 1usize
+        b = b - 1usize
+    }
+}
+
+// rotate_u32 rotates s[lo:hi] so that s[mid] moves to s[lo], preserving the
+// relative order of both halves.
+func rotate_u32(s: edit[]u32, lo: usize, mid: usize, hi: usize) {
+    if mid <= lo || mid >= hi { return }
+    reverse_u32(s, lo, mid)
+    reverse_u32(s, mid, hi)
+    reverse_u32(s, lo, hi)
+}
+
+func insertion_sort_ccc(s: edit[]u32, lo: usize, hi: usize) {
+    var i: usize = lo + 1usize
+    while i < hi {
+        x := s[i]
+        cx := combining_class(x)
+        var j: usize = i
+        while j > lo && combining_class(s[j - 1usize]) > cx {
+            s[j] = s[j - 1usize]
+            j = j - 1usize
+        }
+        s[j] = x
+        i = i + 1usize
+    }
+}
+
+// lower_bound_ccc returns the smallest index in [lo, hi) with ccc >= key.
+func lower_bound_ccc(s: view[]u32, lo: usize, hi: usize, key: u8) -> usize {
+    var l: usize = lo
+    var r: usize = hi
+    while l < r {
+        m := l + (r - l) / 2usize
+        if combining_class(s[m]) < key { l = m + 1usize } else { r = m }
+    }
+    return l
+}
+
+// upper_bound_ccc returns the smallest index in [lo, hi) with ccc > key.
+func upper_bound_ccc(s: view[]u32, lo: usize, hi: usize, key: u8) -> usize {
+    var l: usize = lo
+    var r: usize = hi
+    while l < r {
+        m := l + (r - l) / 2usize
+        if combining_class(s[m]) <= key { l = m + 1usize } else { r = m }
+    }
+    return l
+}
+
+// merge_in_place_ccc stably merges sorted runs s[lo:mid] and s[mid:hi] by
+// combining_class with O(1) extra space (SymMerge / rotation merge).
+func merge_in_place_ccc(s: edit[]u32, lo: usize, mid: usize, hi: usize) {
+    len1 := mid - lo
+    len2 := hi - mid
+    if len1 == 0usize || len2 == 0usize { return }
+    if combining_class(s[mid - 1usize]) <= combining_class(s[mid]) { return }
+    if len1 + len2 <= 32usize {
+        insertion_sort_ccc(s, lo, hi)
+        return
+    }
+    var first_cut: usize = 0usize
+    var second_cut: usize = 0usize
+    if len1 >= len2 {
+        first_cut = lo + len1 / 2usize
+        second_cut = lower_bound_ccc(s, mid, hi, combining_class(s[first_cut]))
+    } else {
+        second_cut = mid + len2 / 2usize
+        first_cut = upper_bound_ccc(s, lo, mid, combining_class(s[second_cut]))
+    }
+    rotate_u32(s, first_cut, mid, second_cut)
+    new_mid := first_cut + (second_cut - mid)
+    merge_in_place_ccc(s, lo, first_cut, new_mid)
+    merge_in_place_ccc(s, new_mid, second_cut, hi)
+}
+
+func stable_sort_ccc(s: edit[]u32, lo: usize, hi: usize) {
+    if hi - lo <= 32usize {
+        insertion_sort_ccc(s, lo, hi)
+        return
+    }
+    mid := lo + (hi - lo) / 2usize
+    stable_sort_ccc(s, lo, mid)
+    stable_sort_ccc(s, mid, hi)
+    merge_in_place_ccc(s, lo, mid, hi)
+}
+
+// canonical_order stably sorts every contiguous run of non-starter scalars
+// (combining_class > 0) in codes into ascending Canonical Combining Class
+// order, in place and without allocating (UAX #15 §D109).
+func canonical_order(codes: edit[]u32) {
+    n := len(codes)
+    var i: usize = 0usize
+    while i < n {
+        if combining_class(codes[i]) == 0u8 {
+            i = i + 1usize
+            continue
+        }
+        start := i
+        i = i + 1usize
+        while i < n && combining_class(codes[i]) != 0u8 {
+            i = i + 1usize
+        }
+        if i - start > 1usize {
+            stable_sort_ccc(codes, start, i)
+        }
+    }
+}
+
+// canonical_compose_slice performs UAX #15 §D117 Canonical Composition in place
+// on a canonically decomposed and canonically ordered slice of scalars,
+// returning the compacted length.
+func canonical_compose_slice(codes: edit[]u32) -> usize {
+    n := len(codes)
+    if n <= 1usize { return n }
+    var has_starter: bool = false
+    var starter_idx: usize = 0usize
+    var last_ccc: u8 = 0u8
+    var res: usize = 0usize
+    var i: usize = 0usize
+    while i < n {
+        ch := codes[i]
+        ch_ccc := combining_class(ch)
+        composed := false
+        if has_starter && (last_ccc == 0u8 || last_ccc < ch_ccc) {
+            match canonical_compose(codes[starter_idx], ch) {
+                Some(c) => {
+                    codes[starter_idx] = c
+                    composed = true
+                }
+                None => {}
+            }
+        }
+        if !composed {
+            if ch_ccc == 0u8 {
+                has_starter = true
+                starter_idx = res
+                last_ccc = 0u8
+            } else {
+                last_ccc = ch_ccc
+            }
+            codes[res] = ch
+            res = res + 1usize
+        }
+        i = i + 1usize
+    }
+    return res
+}
+
+// ---------------------------------------------------------------------------
+// Default full case folding (CaseFolding.txt statuses C and F)
+// ---------------------------------------------------------------------------
+
+func lookup_cf_multi(cp: u32) -> Option[Folded] {
+    if cp > 64279u32 { return None }
+    var lo: usize = 0usize
+    var hi: usize = tbl_cf_multi_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_9(tbl_cf_multi, mid * 9usize)
+        k := u32((v >> 42u32) & 65535u64)
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1usize
+        } else {
+            c1 := u32((v >> 28u32) & 16383u64)
+            c2 := u32((v >> 14u32) & 16383u64)
+            c3 := u32(v & 16383u64)
+            var n: u8 = 2u8
+            if c3 != 0u32 { n = 3u8 }
+            return Some(Folded { codes: [c1, c2, c3], len: n })
+        }
+    }
+    return None
+}
+
+func lookup_cf_single(cp: u32) -> u32 {
+    if cp >= 131072u32 { return cp }
+    var lo: usize = 0usize
+    var hi: usize = tbl_cf_runs_count
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        v := b90_7(tbl_cf_runs, mid * 7usize)
+        start := u32((v >> 28u32) & 131071u64)
+        if cp < start {
+            hi = mid
+        } else {
+            count := u32((v >> 18u32) & 1023u64)
+            step2 := ((v >> 17u32) & 1u64) != 0u64
+            span := count - 1u32
+            if step2 { span = span * 2u32 }
+            diff := cp - start
+            if diff <= span {
+                if step2 && (diff & 1u32) != 0u32 { return cp }
+                target := u32(v & 131071u64)
+                return target + diff
+            }
+            lo = mid + 1usize
+        }
+    }
+    return cp
+}
+
+// casefold_scalar returns the default full case folding (Unicode Standard
+// §3.13, CaseFolding.txt statuses C and F) of one scalar value. Scalars with
+// no folding map to themselves.
+func casefold_scalar(cp: u32) -> Folded {
+    if cp < 128u32 {
+        if cp >= 65u32 && cp <= 90u32 {
+            return Folded { codes: [cp + 32u32, 0u32, 0u32], len: 1u8 }
+        }
+        return Folded { codes: [cp, 0u32, 0u32], len: 1u8 }
+    }
+    if cp < 181u32 || cp > max_scalar {
+        return Folded { codes: [cp, 0u32, 0u32], len: 1u8 }
+    }
+    match lookup_cf_multi(cp) {
+        Some(f) => return f
+        None => {}
+    }
+    return Folded { codes: [lookup_cf_single(cp), 0u32, 0u32], len: 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 validation, encoding, and maximal-subpart helpers
+// ---------------------------------------------------------------------------
+
+// scan_utf8 validates s and reports whether it is pure ASCII (Ok(true)),
+// valid non-ASCII UTF-8 (Ok(false)), or invalid UTF-8 starting at byte `at`
+// (Err(utf8.Malformed { at })).
+func scan_utf8(s: view[]u8) -> Result[bool, utf8.Malformed] {
+    n := len(s)
+    var i: usize = 0usize
+    highs := 9259542123273814144u64 // 0x8080808080808080
+    while i + 8usize <= n {
+        if (load_le[u64](s, i) & highs) != 0u64 { break }
+        i = i + 8usize
+    }
+    while i < n && s[i] < 128u8 {
+        i = i + 1usize
+    }
+    if i == n { return Ok(true) }
+    while i < n {
+        if s[i] < 128u8 {
+            i = i + 1usize
+            continue
+        }
+        match str.utf8_decode(s, i) {
+            Some(r) => i = i + r.len
+            None => return Err(utf8.Malformed { at: i })
+        }
+    }
+    return Ok(false)
+}
+
+// utf8_bad_len returns the length (1..=3) of the maximal ill-formed UTF-8
+// subpart starting at s[at] (Unicode Standard §3.9 Table 3-7), assuming
+// str.utf8_decode(s, at) is None and at < len(s).
+func utf8_bad_len(s: view[]u8, at: usize) -> usize {
+    n := len(s)
+    b0 := s[at]
+    if b0 >= 224u8 && b0 <= 239u8 {
+        var lo: u8 = 128u8
+        var hi: u8 = 191u8
+        if b0 == 224u8 { lo = 160u8 }
+        if b0 == 237u8 { hi = 159u8 }
+        if at + 1usize < n && s[at + 1usize] >= lo && s[at + 1usize] <= hi {
+            return 2usize
+        }
+        return 1usize
+    }
+    if b0 >= 240u8 && b0 <= 244u8 {
+        var lo: u8 = 128u8
+        var hi: u8 = 191u8
+        if b0 == 240u8 { lo = 144u8 }
+        if b0 == 244u8 { hi = 143u8 }
+        if at + 1usize < n && s[at + 1usize] >= lo && s[at + 1usize] <= hi {
+            if at + 2usize < n && s[at + 2usize] >= 128u8 && s[at + 2usize] <= 191u8 {
+                return 3usize
+            }
+            return 2usize
+        }
+        return 1usize
+    }
+    return 1usize
+}
+
+func encode_scalar(code: u32, buf: edit[]u8) -> usize {
+    if code < 128u32 {
+        buf[0usize] = truncate[u8](code)
+        return 1usize
+    }
+    if code < 2048u32 {
+        buf[0usize] = 192u8 | truncate[u8](code >> 6u32)
+        buf[1usize] = 128u8 | truncate[u8](code & 63u32)
+        return 2usize
+    }
+    if code < 65536u32 {
+        buf[0usize] = 224u8 | truncate[u8](code >> 12u32)
+        buf[1usize] = 128u8 | truncate[u8]((code >> 6u32) & 63u32)
+        buf[2usize] = 128u8 | truncate[u8](code & 63u32)
+        return 3usize
+    }
+    buf[0usize] = 240u8 | truncate[u8](code >> 18u32)
+    buf[1usize] = 128u8 | truncate[u8]((code >> 12u32) & 63u32)
+    buf[2usize] = 128u8 | truncate[u8]((code >> 6u32) & 63u32)
+    buf[3usize] = 128u8 | truncate[u8](code & 63u32)
+    return 4usize
+}
+
+func try_push_scalar(dst: edit[str.String], code: u32) -> Result[(), AllocErr] {
+    var buf: [4]u8 = zero()
+    n := encode_scalar(code, buf[0usize:4usize])
+    return dst.try_push_str(buf[0usize:n])
+}
+
+func form_is_compat(form: Form) -> bool {
+    match form {
+        NFC => return false
+        NFD => return false
+        NFKC => return true
+        NFKD => return true
+    }
+}
+
+func form_is_composed(form: Form) -> bool {
+    match form {
+        NFC => return true
+        NFD => return false
+        NFKC => return true
+        NFKD => return false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming segment normalization core
+// ---------------------------------------------------------------------------
+
+func try_flush_segment(seg: edit[Vec[u32]], compose: bool, dst: edit[str.String]) -> Result[(), AllocErr] {
+    n := seg.len()
+    if n == 0usize { return Ok(()) }
+    if n == 1usize {
+        c := seg.as_view()[0usize]
+        seg.clear()
+        return try_push_scalar(dst, c)
+    }
+    canonical_order(seg.as_edit())
+    var out_n: usize = n
+    if compose {
+        out_n = canonical_compose_slice(seg.as_edit())
+    }
+    var i: usize = 0usize
+    while i < out_n {
+        try_push_scalar(dst, seg.as_view()[i])?
+        i = i + 1usize
+    }
+    seg.clear()
+    return Ok(())
+}
+
+// try_normalize_valid_into normalizes a known-valid UTF-8 byte view s into
+// dst, streaming across safe starter boundaries.
+func try_normalize_valid_into(s: view[]u8, form: Form, dst: edit[str.String]) -> Result[(), AllocErr] {
+    compat := form_is_compat(form)
+    compose := form_is_composed(form)
+    n := len(s)
+    match checked_add(dst.len(), n) {
+        Some(total) => dst.try_reserve(total)?
+        None => return Err(OutOfMemory)
+    }
+    seg := Vec[u32].new()
+    var decomp: [32]u32 = zero()
+    var i: usize = 0usize
+    while i < n {
+        b0 := s[i]
+        if b0 < 128u8 {
+            if seg.len() > 0usize {
+                try_flush_segment(seg, compose, dst)?
+            }
+            seg.try_push(u32(b0))?
+            i = i + 1usize
+            continue
+        }
+        var cp: u32 = 0u32
+        match str.utf8_decode(s, i) {
+            Some(r) => { cp = r.code; i = i + r.len }
+            None => trap_kind(unreachable)
+        }
+        dlen := decompose_scalar_rec(cp, compat, decomp[0usize:32usize], 0usize)
+        var k: usize = 0usize
+        while k < dlen {
+            d := decomp[k]
+            if seg.len() > 0usize && combining_class(d) == 0u8 {
+                if !compose || !is_comp_second_starter(d) {
+                    try_flush_segment(seg, compose, dst)?
+                }
+            }
+            seg.try_push(d)?
+            k = k + 1usize
+        }
+    }
+    try_flush_segment(seg, compose, dst)?
+    return Ok(())
+}
+
+// try_normalize_into appends the normalized UTF-8 form of s to dst. On
+// Err(Malformed(at)), dst is left unchanged. On Err(OutOfMemory), allocation
+// failed.
+func try_normalize_into(s: view[]u8, form: Form, dst: edit[str.String]) -> Result[(), Error] {
+    ascii := false
+    match scan_utf8(s) {
+        Ok(a) => ascii = a
+        Err(e) => return Err(Malformed(e.at))
+    }
+    if ascii {
+        match dst.try_push_str(s) {
+            Ok(u) => return Ok(())
+            Err(err) => return Err(OutOfMemory)
+        }
+    }
+    match try_normalize_valid_into(s, form, dst) {
+        Ok(u) => return Ok(())
+        Err(err) => return Err(OutOfMemory)
+    }
+}
+
+// try_normalize returns s normalized to form, reporting malformed UTF-8 or
+// allocation failure via Error.
+func try_normalize(s: view[]u8, form: Form) -> Result[str.String, Error] {
+    res := str.String.new()
+    try_normalize_into(s, form, res)?
+    return Ok(res)
+}
+
+func try_nfc(s: view[]u8) -> Result[str.String, Error] { return try_normalize(s, NFC) }
+func try_nfd(s: view[]u8) -> Result[str.String, Error] { return try_normalize(s, NFD) }
+func try_nfkc(s: view[]u8) -> Result[str.String, Error] { return try_normalize(s, NFKC) }
+func try_nfkd(s: view[]u8) -> Result[str.String, Error] { return try_normalize(s, NFKD) }
+
+// normalize_into appends s normalized to form into dst. Returns
+// Err(utf8.Malformed { at }) without modifying dst if s is not valid UTF-8.
+// Traps on out of memory.
+func normalize_into(s: view[]u8, form: Form, dst: edit[str.String]) -> Result[(), utf8.Malformed] {
+    match try_normalize_into(s, form, dst) {
+        Ok(u) => return Ok(())
+        Err(e) => match e {
+            Malformed(at) => return Err(utf8.Malformed { at: at })
+            OutOfMemory => trap_kind(oom)
+        }
+    }
+}
+
+// normalize returns s normalized to form (NFC, NFD, NFKC or NFKD), or
+// Err(utf8.Malformed { at }) if s contains invalid UTF-8.
+func normalize(s: view[]u8, form: Form) -> Result[str.String, utf8.Malformed] {
+    res := str.String.new()
+    normalize_into(s, form, res)?
+    return Ok(res)
+}
+
+func nfc(s: view[]u8) -> Result[str.String, utf8.Malformed] { return normalize(s, NFC) }
+func nfd(s: view[]u8) -> Result[str.String, utf8.Malformed] { return normalize(s, NFD) }
+func nfkc(s: view[]u8) -> Result[str.String, utf8.Malformed] { return normalize(s, NFKC) }
+func nfkd(s: view[]u8) -> Result[str.String, utf8.Malformed] { return normalize(s, NFKD) }
+
+// normalize_lossy replaces each maximal ill-formed UTF-8 subpart in s with
+// U+FFFD (Unicode Standard §3.9 Table 3-7) and returns the normalized text.
+func normalize_lossy(s: view[]u8, form: Form) -> str.String {
+    compat := form_is_compat(form)
+    compose := form_is_composed(form)
+    res := str.String.new()
+    seg := Vec[u32].new()
+    var decomp: [32]u32 = zero()
+    n := len(s)
+    var i: usize = 0usize
+    while i < n {
+        b0 := s[i]
+        var cp: u32 = 0u32
+        if b0 < 128u8 {
+            cp = u32(b0)
+            i = i + 1usize
+        } else {
+            match str.utf8_decode(s, i) {
+                Some(r) => { cp = r.code; i = i + r.len }
+                None => {
+                    cp = replacement_char
+                    i = i + utf8_bad_len(s, i)
+                }
+            }
+        }
+        dlen := decompose_scalar_rec(cp, compat, decomp[0usize:32usize], 0usize)
+        var k: usize = 0usize
+        while k < dlen {
+            d := decomp[k]
+            if seg.len() > 0usize && combining_class(d) == 0u8 {
+                if !compose || !is_comp_second_starter(d) {
+                    match try_flush_segment(seg, compose, res) {
+                        Ok(u) => {}
+                        Err(err) => trap_kind(oom)
+                    }
+                }
+            }
+            seg.push(d)
+            k = k + 1usize
+        }
+    }
+    match try_flush_segment(seg, compose, res) {
+        Ok(u) => {}
+        Err(err) => trap_kind(oom)
+    }
+    return res
+}
+
+// ---------------------------------------------------------------------------
+// Normalization predicates and normalized equality
+// ---------------------------------------------------------------------------
+
+// check_segment_match compares the normalized form of seg against s[pos..],
+// advancing pos and returning false on any mismatch.
+func check_segment_match(seg: edit[Vec[u32]], compose: bool, s: view[]u8, pos: edit[usize]) -> bool {
+    n := seg.len()
+    if n == 0usize { return true }
+    var out_n: usize = n
+    if n > 1usize {
+        canonical_order(seg.as_edit())
+        if compose {
+            out_n = canonical_compose_slice(seg.as_edit())
+        }
+    }
+    var buf: [4]u8 = zero()
+    var i: usize = 0usize
+    while i < out_n {
+        blen := encode_scalar(seg.as_view()[i], buf[0usize:4usize])
+        p := pos
+        if p + blen > len(s) {
+            seg.clear()
+            return false
+        }
+        var j: usize = 0usize
+        while j < blen {
+            if s[p + j] != buf[j] {
+                seg.clear()
+                return false
+            }
+            j = j + 1usize
+        }
+        pos = p + blen
+        i = i + 1usize
+    }
+    seg.clear()
+    return true
+}
+
+// is_normalized reports whether s is already in the requested Unicode
+// Normalization Form, or returns Err(utf8.Malformed { at }) on invalid UTF-8.
+func is_normalized(s: view[]u8, form: Form) -> Result[bool, utf8.Malformed] {
+    if scan_utf8(s)? { return Ok(true) }
+    compat := form_is_compat(form)
+    compose := form_is_composed(form)
+    seg := Vec[u32].new()
+    var decomp: [32]u32 = zero()
+    n := len(s)
+    var i: usize = 0usize
+    var match_pos: usize = 0usize
+    while i < n {
+        b0 := s[i]
+        var cp: u32 = 0u32
+        if b0 < 128u8 {
+            cp = u32(b0)
+            i = i + 1usize
+        } else {
+            match str.utf8_decode(s, i) {
+                Some(r) => { cp = r.code; i = i + r.len }
+                None => trap_kind(unreachable)
+            }
+        }
+        dlen := decompose_scalar_rec(cp, compat, decomp[0usize:32usize], 0usize)
+        var k: usize = 0usize
+        while k < dlen {
+            d := decomp[k]
+            if seg.len() > 0usize && combining_class(d) == 0u8 {
+                if !compose || !is_comp_second_starter(d) {
+                    if !check_segment_match(seg, compose, s, match_pos) {
+                        return Ok(false)
+                    }
+                }
+            }
+            seg.push(d)
+            k = k + 1usize
+        }
+    }
+    if !check_segment_match(seg, compose, s, match_pos) {
+        return Ok(false)
+    }
+    return Ok(match_pos == n)
+}
+
+func is_nfc(s: view[]u8) -> Result[bool, utf8.Malformed] { return is_normalized(s, NFC) }
+func is_nfd(s: view[]u8) -> Result[bool, utf8.Malformed] { return is_normalized(s, NFD) }
+func is_nfkc(s: view[]u8) -> Result[bool, utf8.Malformed] { return is_normalized(s, NFKC) }
+func is_nfkd(s: view[]u8) -> Result[bool, utf8.Malformed] { return is_normalized(s, NFKD) }
+
+// equal_normalized reports whether a and b are equal after normalization to
+// form. Both inputs are validated as UTF-8.
+func equal_normalized(a: view[]u8, b: view[]u8, form: Form) -> Result[bool, utf8.Malformed] {
+    aa := scan_utf8(a)?
+    bb := scan_utf8(b)?
+    if aa && bb { return Ok(str.equal(a, b)) }
+    na := normalize(a, form)?
+    nb := normalize(b, form)?
+    return Ok(str.equal(na.as_view(), nb.as_view()))
+}
+
+// ---------------------------------------------------------------------------
+// Default full case folding on UTF-8 strings
+// ---------------------------------------------------------------------------
+
+// try_casefold_into appends the default full case folding of s to dst. On
+// Err(Malformed(at)), dst is left unchanged.
+func try_casefold_into(s: view[]u8, dst: edit[str.String]) -> Result[(), Error] {
+    ascii := false
+    match scan_utf8(s) {
+        Ok(a) => ascii = a
+        Err(e) => return Err(Malformed(e.at))
+    }
+    n := len(s)
+    if ascii {
+        match checked_add(dst.len(), n) {
+            Some(total) => match dst.try_reserve(total) {
+                Ok(u) => {}
+                Err(err) => return Err(OutOfMemory)
+            }
+            None => return Err(OutOfMemory)
+        }
+        var i: usize = 0usize
+        while i < n {
+            b := s[i]
+            if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+            match dst.try_push(b) {
+                Ok(u) => {}
+                Err(err) => return Err(OutOfMemory)
+            }
+            i = i + 1usize
+        }
+        return Ok(())
+    }
+    var i: usize = 0usize
+    while i < n {
+        b0 := s[i]
+        if b0 < 128u8 {
+            b := b0
+            if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+            match dst.try_push(b) {
+                Ok(u) => {}
+                Err(err) => return Err(OutOfMemory)
+            }
+            i = i + 1usize
+        } else {
+            var cp: u32 = 0u32
+            match str.utf8_decode(s, i) {
+                Some(r) => { cp = r.code; i = i + r.len }
+                None => trap_kind(unreachable)
+            }
+            f := casefold_scalar(cp)
+            var k: usize = 0usize
+            while k < usize(f.len) {
+                match try_push_scalar(dst, f.codes[k]) {
+                    Ok(u) => {}
+                    Err(err) => return Err(OutOfMemory)
+                }
+                k = k + 1usize
+            }
+        }
+    }
+    return Ok(())
+}
+
+// try_casefold returns the default full case folding of s, reporting
+// malformed UTF-8 or allocation failure via Error.
+func try_casefold(s: view[]u8) -> Result[str.String, Error] {
+    res := str.String.new()
+    try_casefold_into(s, res)?
+    return Ok(res)
+}
+
+// casefold_into appends the default full case folding of s to dst, leaving
+// dst untouched on Err(utf8.Malformed { at }). Traps on out of memory.
+func casefold_into(s: view[]u8, dst: edit[str.String]) -> Result[(), utf8.Malformed] {
+    match try_casefold_into(s, dst) {
+        Ok(u) => return Ok(())
+        Err(e) => match e {
+            Malformed(at) => return Err(utf8.Malformed { at: at })
+            OutOfMemory => trap_kind(oom)
+        }
+    }
+}
+
+// casefold returns the default full case folding (CaseFolding.txt statuses
+// C and F) of s, or Err(utf8.Malformed { at }) on invalid UTF-8.
+func casefold(s: view[]u8) -> Result[str.String, utf8.Malformed] {
+    res := str.String.new()
+    casefold_into(s, res)?
+    return Ok(res)
+}
+
+// casefold_lossy replaces each maximal ill-formed UTF-8 subpart in s with
+// U+FFFD and returns the default full case folding of the result.
+func casefold_lossy(s: view[]u8) -> str.String {
+    res := str.String.new()
+    n := len(s)
+    var i: usize = 0usize
+    while i < n {
+        b0 := s[i]
+        if b0 < 128u8 {
+            b := b0
+            if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+            res.push(b)
+            i = i + 1usize
+        } else {
+            var cp: u32 = 0u32
+            match str.utf8_decode(s, i) {
+                Some(r) => { cp = r.code; i = i + r.len }
+                None => {
+                    cp = replacement_char
+                    i = i + utf8_bad_len(s, i)
+                }
+            }
+            f := casefold_scalar(cp)
+            var k: usize = 0usize
+            while k < usize(f.len) {
+                match try_push_scalar(res, f.codes[k]) {
+                    Ok(u) => {}
+                    Err(err) => trap_kind(oom)
+                }
+                k = k + 1usize
+            }
+        }
+    }
+    return res
+}
+
+// FoldStream steps through the default full case-folded scalar values of a
+// known-valid UTF-8 view without allocating.
+struct FoldStream {
+    at: usize
+    buf: [3]u32
+    pos: u8
+    len: u8
+}
+
+impl FoldStream {
+    func new() -> FoldStream {
+        return FoldStream { at: 0usize, buf: zero(), pos: 0u8, len: 0u8 }
+    }
+    func next(edit self, s: view[]u8) -> Option[u32] {
+        if self.pos < self.len {
+            c := self.buf[usize(self.pos)]
+            self.pos = self.pos + 1u8
+            return Some(c)
+        }
+        if self.at >= len(s) { return None }
+        b0 := s[self.at]
+        var cp: u32 = 0u32
+        if b0 < 128u8 {
+            cp = u32(b0)
+            self.at = self.at + 1usize
+            if cp >= 65u32 && cp <= 90u32 { cp = cp + 32u32 }
+            return Some(cp)
+        }
+        match str.utf8_decode(s, self.at) {
+            Some(r) => { cp = r.code; self.at = self.at + r.len }
+            None => trap_kind(unreachable)
+        }
+        f := casefold_scalar(cp)
+        self.buf = f.codes
+        self.len = f.len
+        self.pos = 1u8
+        return Some(f.codes[0usize])
+    }
+}
+
+// equal_casefold reports whether a and b are equal under default full case
+// folding (toCasefold(a) == toCasefold(b)), without allocating. Both inputs
+// are validated as UTF-8.
+func equal_casefold(a: view[]u8, b: view[]u8) -> Result[bool, utf8.Malformed] {
+    aa := scan_utf8(a)?
+    bb := scan_utf8(b)?
+    sa := FoldStream.new()
+    sb := FoldStream.new()
+    while true {
+        ca := sa.next(a)
+        cb := sb.next(b)
+        match ca {
+            Some(xa) => match cb {
+                Some(xb) => {
+                    if xa != xb { return Ok(false) }
+                }
+                None => return Ok(false)
+            }
+            None => match cb {
+                Some(xb) => return Ok(false)
+                None => return Ok(true)
+            }
+        }
+    }
+    return Ok(true)
+}
+
+// equal_canonical_casefold reports whether a and b match under Unicode
+// canonical caseless matching: NFD(toCasefold(NFD(a))) == NFD(toCasefold(NFD(b)))
+// (Unicode Standard §3.13 D145). Both inputs are validated as UTF-8.
+func equal_canonical_casefold(a: view[]u8, b: view[]u8) -> Result[bool, utf8.Malformed] {
+    aa := scan_utf8(a)?
+    bb := scan_utf8(b)?
+    if aa && bb { return equal_casefold(a, b) }
+    da := nfd(a)?
+    fa := casefold(da.as_view())?
+    na := nfd(fa.as_view())?
+    db := nfd(b)?
+    fb := casefold(db.as_view())?
+    nb := nfd(fb.as_view())?
+    return Ok(str.equal(na.as_view(), nb.as_view()))
+}
+
+// ---------------------------------------------------------------------------
+// Generated Unicode 17.0.0 data tables
+// ---------------------------------------------------------------------------
+
+// BEGIN GENERATED UNICODE TABLES (extras/unicode/gen.py)
+// Pinned Unicode 17.0.0 data (Unicode-3.0; see extras/unicode/UNICODE-LICENSE.txt
+// and extras/unicode/ucd-manifest.json). Encoded as fixed-width Base90 records
+// using printable ASCII 35..91 and 93..125 (no '"' or '\\' escapes).
+const tbl_ccc_runs_count: usize = 403usize
+const tbl_ccc_runs: view[]u8 = "##i'Mn##jwgb##k$x;##kE5W##kM=W##kUQ3##l#rA##l4-W##lTHG##lesU##md`$##n2-O##nRYb##o9-?##oA5E##oIC/##ob[j##ozrC##p82p##pPN-##pqgG##pyoY##q&zO##q7--##q?5@##qG@C##qWMq##q`Xt##qpgF##qy6`#$0o/-#$I,S[#$I4eK#$IT}Q#$I^0O#$IvC9#$J#KG#$J+bv#$J]8r#$K2_`#$KBm)#$KJx5#$K[*[#$Kd2r#$Kl;)#$Kt@l#$K|H}#$L)Q3#$L1YD#$L9bU#$LAjg#$LIrx#$LQ{.#$LZ(?#$Lc3B#$Ls@r#$L{I(#$M(Q9#$M8bZ#$MHr|#$MP{2#$Mb2l#$Mj:r#$MzH|#$TR>7#$U8jQ#$U@rc#$UHzt#$YnHT#$YvPf#$Z#Xw#$Z+b-#$Z3j>#$Z;rO#$ZCza#$ZL'r#$ZT5)#$ZeE?#$Zu_?#$[B|d#$[K,p#$[[:9#$^0j6#$g@:W#$h.|^#$hO9d#$hWB##$hp^E#$i-sz#$i6$+#$iF1O#$l[Gp#$oH9Q#$oPAW#$oXLd#$oiZ-#$oqf9#$p&yA#$p?1=#$pG<5#$pWIn#$p`Qt#$ph`r#$q%sY#$q-{t#$q6(z#$q>19#$qF9?#$qNAY#$qVI`#$q_Tl#%%7In#%%prt#%%x{3#%&orp#%)+8x#%)Sq'#%*JVh#%*l#1#%/-=t#%4au3#%4r-;#%5/Hh#%9;[j#%9e*U#%:2n1#%;Qif#%;Ytr#%;k';#%;s2G#%<(?l#%<0Mj#%<Hg5#%<awu#%<j%+#%<r-<#%<z=E#%=7P-#%=?[9#%=OlO#%=a*O#%CQo4#%E'E8#%EGiG#%EOqM#%EW|Y#%O%Ly#%PU#}#%TzO1#%ZS+c#%](]g#%g&eL#%hV;P#%rTC6#%t)u:#&$WS$#&.UZe#&0+1i#&0lu%#&0t}<#&:)9N#&;XkR#&ENmw#&G,I<#&RAjP#&]7my#&]GzH#&^`AR#&hfKr#&hvX2#&j2{K#&qD4)#&s{kE#&t0{f#&tA1'#&yD8&#&yL@7#&y]PY#&z303#&zdXd#&ztn%#&{)y*#&{:3f#'&#{1#'025s#'0BI,#'7u'S#'y[SA#(u-t,#(w}hy#)+5.&#),40K#)>Rab#)KMi7#)KUqO#)K^yU#)`Ixj#)`R%p#)f}T>#)hscG#)ijF1#)n3{C#)n]K|#)o2rj#)oC%3#)oS8E#)odHp#)otY+#)p)s+#)pR5O#)pZo/#)r7wr#)rPCf#)s&gM#)s.x=#)sO5Q#)z'l{#){O:o#*#}o7#*$*w=#*$35^#*)_Um#*/'|Z#*0/,Z#*6AB$#*D+AE#*DKYq#*DSpp#*D}6?#*E2L9#*EReS#*Ed)H#*Fbuf#*G@T+#*Gax^#*Y`-5#*Yp:Y#*YxSz#*ZU}%#*Z_-1#*Zo:d#*ZwB`#*[$Jv#*[,Rt#*[5hj#*_Q||#*_Z,z#*_k:E#*_sBS#*_{Jp#*`(S(#*`0[+#*`8dE#*`@lK#+F0BW#+F@PF#+FPi|#+Fr*>#+G/BS#+G`qh#+H&7i#+H6Gn#+H>Ot#+HFX3#+HNa_#+H_z/#+I%7I#.O,A)#.]'@R#.ej0G#/?KH;#/?SPU#/?[Xj#/?dap#/?llt#/IIPQ#MU>P|#MUh9M#MYRm3#Mau:h#MztLs#N#>v]#N0{e_#N3OoK#N:83##N=ne*#NFLK.#NG[[L#N^5LW#N^E`j#N^Un3#N^o.`#N_Lhv#N_f#Y#NdOkV#Nzc8N#d66@h#d|JP|#d})0-#d}b[9#e{B3[#f4gl|#fB8V/#h%teU#h&)v%#h)h]?#h)pby#h)xmU#h*F9,#h9?C)#h9GK/#hn#bn#ht5}x#i611^#i=:AW#i=R]z#iD+9+#iD;LG#iDS`/#iD[hI#iDdy%#iIN`%#iIVh+#iI_pE#iIgxK#i[,KH#i_s:s#ia7[T#ifJtq#ifR}$#ilnJ[#iqH$F#iw1ku#j#*kZ#j#|cD#j-YIH#j-bQV#j=jjF#j=rrX#jE1:m#jFir4#jI%C1#jIw59#jRD^m#j]l.g#j^1OJ#j`?c3#ji>hP#jiFp_#k%'gN#k%/o]#k0UE8#k;:4F#k;B<T#kEin4#k_'C4#k_/KB#kvI$:#kvzRL#l*)kF#l1[I@#l3A0c#l:cY<#la]y>#lxwN@#ly,bT#m%V5L#mKqy&$#?2Qe$%l^Rw$%rGJS$'*dg#$:bIDs$@#Xfd$@#iwR$@$?JG$@$G^p$@%Vwf$@&Mg+$@&w,A$@)l)n$@7Lq#$Cfe]l$CgKa`$Ci1+Y$Cir_l$Cj0%r$CsWK1$D'(:p$DIFjb$DN{Q9$D}}{Y$E#3-|$E#;6;$E:4EY$E:<M`$EP6^1$EPNvb$EQ5`z$EQo<C$E}S[h$F,{/^$F-PP$"
+const tbl_comp_pairs_count: usize = 961usize
+const tbl_comp_pairs: view[]u8 = "#$xWT2*W#${OFQWl#%#G8r+B#%,.`oCh#%,.a$T.#%,.a4eO#%,.aDuq#%,.aU+t#%,.avL[#%,.b+a7#%,.b;m^#%,.bLxz#%,.b]3D#%,.b}W$#%,.cS.^#%,.ctOE#%,.g/`3#%,.gP$-#%,.h%]f#%/&SL(p#%/&XO0n#%/&[#bn#%1yDdU^#%1yDtg%#%1yEk^n#%1yFbU[#%1yKTLL#%4q81)b#%4q9')%#%4q=41`#%4q=ut/#%4q>||=#%4q?cc`#%7i)8EC#%7i)HUe#%7i)Xg+#%7i)jr[#%7i)z-Y#%7i*?NA#%7i*O_d#%7i*`o8#%7i*qzf#%7i+FVS#%7i+x05#%7i,=Px#%7i/Saz#%7i09Q/#%7i0I_M#%7i1ANf#%7i1s%n#%:`wq*`#%=Wi-Yl#%=Wi=hh#%=Wi`'##%=Wj$O5#%=Wj4`W#%=Wk+YU#%=WoyN|#%@OZ^;7#%@O[U+M#%@O[f;r#%@O]K-U#%@OaX3K#%@Ob>uv#%@OcV3I#%CGL]Fv#%CGLmW<#%CGL}h^#%CGM2z##%CGMC/E#%CGMdP-#%CGMtaQ#%CGN)pk#%CGN:|G#%CGNkZ(#%CGOA1h#%CGObRO#%CGRxc`#%CGSna7#%CGU<'S#%F??B<1#%I71RQ[#%I73O[+#%I77]bf#%I78BPd#%I7:18f#%L/#r,Z#%L/%p,V#%L/)}51#%L/*c$0#%L/+k$j#%L/,Pg3#%O&q7RS#%O&r>Zb#%O&wAc`#%QycEz/#%QycV-N#%QycwLw#%Qyd_.-#%QyeT-J#%Qyib6+#%QyjG%$#%QykO%b#%Qyl5h+#%TqTfI9#%TqTvYZ#%TqU+j|#%TqU;{B#%TqUL2%#%TqUmRh#%TqU}fY#%TqV2s/#%TqVD#f#%TqVdJU#%TqVt]B#%TqWJ4)#%TqWkTl#%TqYXC/#%Tq[&ez#%Tq[weW#%WiG<&v#%WiHC/)#%^X+{/3#%^X-(/p#%^X-y//#%^X.Nc9#%^X.p(|#%^X2+7n#%^X2l&d#%^X4Yip#%aOy?][#%aOyOn##%aOzG^?#%aO{=]Y#%aP$Jf=#%aP${Et#%aP%0T3#%dGlh0l#%dGm^0%#%dGqk8j#%dGr?t=#%dGrP'Y#%dGsX(E#%dGt>jj#%g?]oKX#%g?^$[z#%g?^4m@#%g?^E$9#%g?^U4[#%g?^vUC#%g?_;uM#%g?_M&;#%g?_]<l#%g?_mM3#%g?_}_]#%g?`S6I#%g?`tW1#%g?bbEV#%g?d/hO#%g?d?wW#%g?e%fQ#%g?exUn#%g?fN,r#%j7OfJA#%j7UO9f#%m/ATFb#%m/AeW)#%m/Atoj#%m/Bl`9#%m/B|pW#%m/Goh7#%p'512`#%p'5AC'#%rz&9Hd#%rz&H^P#%rz&XpU#%rz&jzp#%rz&z8C#%rz'Pa+#%rz'`xd#%rz'r'z#%rz,Sj3#%uqsi2Z#%uqsz;d#%uqtp:i#%uqug2V#%uqyt;M#%uq|GmM#&/7n&P5#&/7n6aV#&/7nFqx#&/7nW'>#&/7nh7}#&/7o-Xe#&/7o=m@#&/7oMz+#&/7o`*(#&/7oo?m#&/7p4d-#&/7pf:g#&/7q+[N#&/7tAl<#&/7tc06#&/7u7io#&2/a_4y#&2/fb<w#&2/i5nw#&5'Qvbg#&5'R+s.#&5'R}jw#&5'Stbe#&5'XgXu#&7zEC5k#&7zF95.#&7zJF=i#&7zK-%8#&7zL4-F#&7zLuoi#&:r6JQl#&:r6Zc2#&:r6ksS#&:r6}#e#&:r719c#&:r7QZJ#&:r7bkm#&:r7r{a#&:r8)+o#&:r8Xc]#&:r9/<>#&:r9O^&#&:r<fn(#&:r=K^8#&:r=[kV#&:r>SZo#&:r?*1w#&=j*(6i#&@av?fu#&@avOtq#&@avr3,#&@aw6[>#&@awFla#&@ax=f_#&@a}0[*#&CXhpG@#&CXih7V#&CXixG{#&CXj^9_#&CXnk?T#&CXoQ'$#&CXpi?R#&CXq>rj#&FPYoSC#&FPZ$de#&FPZ4u+#&FPZE+,#&FPZU;N#&FPZv]6#&FP[;}8#&FP[M-P#&FP[}g1#&FP]S=q#&FP]t_X#&FPa/oi#&FPb%m@#&FPcN3]#&IHLTH:#&IHNB9t#&L@>e^e#&L@@bh4#&L@Dono#&L@ET]m#&L@GCDo#&O81)8d#&O83'8`#&O874A:#&O87u09#&O88}0s#&O89cs<#&R0#I_]#&R0$Pgk#&R0)Soi#&U'pX+8#&U'pi9W#&U'q.YD#&U'qq:6#&U'rg9S#&U'vtB4#&U'wY1-#&U'xb1k#&U'yGt4#&WzbxUb#&Wzc-g(#&Wzc=wI#&WzcN,k#&Wzc_>.#&Wzd$_q#&Wzd4rc#&WzdE$W#&WzdV/o#&WzdvV_#&Wze+iK#&Wze]@2#&Wze}au#&WzgkO8#&Wzi8r(#&Wzj.qa#&ZrTN3$#&ZrUU;2#&ab92;<#&ab::;y#&ab;0;8#&ab;aoB#&ab<'5*#&ab?=Cw#&ab@#2m#&abAluy#&dY+Qie#&dY+bz,#&dY,YjH#&dY-Oic#&dY1]rF#&dY22Q}#&dY2Ba<#&gPyz<u#&gPz/Mg#&gPzp<.#&gQ#}Ds#&gQ$R%F#&gQ$c3c#&gQ%k4N#&gQ&Pvs#&jHk&X&#&jHk6iG#&jHkFyi#&jHkW0B#&jHkh@e#&jHl-bL#&jHlN&v#&jHl`2D#&jHloHu#&jHm$Y<#&jHm4kf#&jHmfBR#&jHn+d:#&jHotQ`#&jHqAtX#&jHqR(a#&jHr7rZ#&jHs/bw#&jHsa8{#&m@]xVJ#&m@cbEo#&p8NgRk#&p8Nwd2#&p8O+{s#&p8P#lB#&p8P3|a#&p8PTBY#&p8U&t@#&s0BC>i#&s0BSO0#&v(3KTm#&v(3Zjy#&v(3k|_#&v(3}+y#&v(41DL#&v(4cm4#&v(4s(L#&v(5)4(#&v(59CD#&v(9fv<#&x{%{>d#&x{&1Gm#&x{''Fr#&x{'y>`#&x{,+GV#&x{.YyV#(Il'u<B#(Il()Uu#(Il3i;@#);K-#BS#);K-3Rr#);K-St^#);K.Z|h#)A:mH2p#)D2_7/M#)G*PV]r#)G*Q-3^#)I}Bx&%#)RdtlEp#)Rdt|V3#)RduAwz#)RdvI%)#)b;/f)M#)pmE>In#)pmENZ1#)pmEo{x#)pmFw)'#)se7o,)#)se8Ch/#)se9+DW#)v]*d:O#)|Kirdb#*-+2+TL#*-+2;ei#*-+2m;m#*-+49ec#*>T:5N]#*>T:E_{#*>T:g%g#*>T;n-q#*DCzZ>y#*G;lI;V#*J3^ii{#*J3_??g#*M+P/2.#*Un'#Qy#*Un'3c<#*Un'T)(#*Un([12#*eD<x5V#*svRPUw#*svRag:#*svS'-&#*svT.50#*vnE&82#*vnEUt8#*vnF=Pa#*yf7vFX#+$Tw)pk#+04?=aU#+04?Mqr#+04@$Gv#+04AKql#+A^GGZn#+A^GWl1#+A^Gy1x#+A^I%:'#+DU9h.6#+DU9x>T#+DU:=`@#+DU;DhJ#+q4|#`/#+q4|3pQ#+t,nC2R#+t,nSBu#-ey3>vd#-ey3O,+#-hq%_I,#-hq%oYN#.3a)M9d#.6Wvmh,#.E/1V<##.H'#vjF#.]Gx=7+#.`?j]eN#.c7^9PC#.f/OY#g#/E@LHv>#0KAJd=##0KAJtMA#0KAK9o-#0KAL@w7#0KAQ#^Q#0N9=(kF#0N9=8{e#0N9=YAP#0N9>aIZ#0N9CC0u#0w|1zpn#0w|20&1#0w|2PFx#0w|3WO'#0w|8:6A#0zt$?C6#0zt$OST#0zt$pu@#0zt%w}J#0zt*Yde#149{v0`#2o]7@H)#2rT)`vL#4j5.@_Y#4m,{a1}#4p$nFwE#4rw`gIi#5&Mv.cQ#5)EhN5u#8;HhVVH#@Q@(au7#@Q@(q4C#@Q@)G[]#@Q@)h}A#@Q@,,A##@Q@,<QD#@Q@5+Jj#@]zL*vt#@]zL:5t#@]zOPBb#@]zOaS(#@cj0jw`#@cj0z6_#@cj45C[#@cj4ES}#@cj=4M7#@iXpNxY#@iXp_7I#@iXq5`$#@iXqV%d#@iXqvP;#@iXsuDU#@iXt*Tw#@{'xW{5#@{'xh9d#@{'|#G##@{'|3WD#A%r`sYx#A1Q%a}?#A1Q%q<##A1Q&Gde#A1Q&i*I#A1Q'-Tm#A1Q)<Ym#A=0I+$##A=0I:=R#A=0LPK/#A=0La[P#A=0UOTU#AEs,T't#AKbl9(n#ATI5t%O#ATI6(@r#ATI6Yh]#ATI6{.A#ATI9>M##ATI9N^D#ATIAh%f#ATIB=Vi#Aa(Y='%#Aa(YLBF#Aa(]cNb#Aa(]s`(#Afs=}'l#Afs>1C1#AfsAGO[#AfsAW`}#AfsIq(3#AfsJFY6#Alb}b(W#Alb}qCw#Alc#Gl$#Alc#i1d#Alc$-]d#Alc&,PU#Alc&<aw#Alc.U)-#B#1*k*r#B#1*zFQ#B#1.5S##B#1.EdD#B({muUW#B({n*fy#B4Z2t-1#B4Z3(Hk#B4Z3Ype#B4Z3{6I#B4Z4?b:#B4Z6>UK#B4Z6Nfm#B4Z>h-n#B@9V=.b#B@9VLJ?#B@9YcW/#B@9YshP#B@9c1/Q#B@9cbaT#BC1H]^%#BC1Hlx##BC1TP]T#BF):}0W#BF);1Jf#BF)Fq0,#BNkyK5K#BZJ5Y{i#BZJ6r9;#D=eA)MN#DZmm62j#DZmmVSQ#DdTBCgq#DjD&sW7#DjD'zbf#DjD(@&*#Dm;u?4s#Dm;u`Ut#Dp3h%)=#Ds+Wx+P#Ds+X^p=#Ds+Y$3i#Ds+YDVf#Dxv<m<Y#E)TbMY%#E8+wPFW#E8+wqel#E8+x7.%#E8+xh`-#ECf@[/W#EODe%1/#EU4He1h#E^vzH>s#E^vzi`Z#Eg^OUto#EmM4*e5#EmM51no#EmM5R3(#EpE'Q@|#EpE'rb}#Es<u75F#Ev4f/8N#Ev4fp|F#Ev4g6@6#Ev4gVco#E|$J$IW#F,^o`f.#F;5)cRa#F;5*(rj#F;5*I:.#F;5*zl6#FFoMn;a#FRMr7=8#FX=Uw=q#FsN5)mX#Gph_o6h#Gs`Q3e0#K*cNWE1#K-Z@wsT#KY:(3KE#K]1uRyi#UvECHR+#UvECXcL#UvECiso#V|FC0Ax#W'6'pBd#ZtJ#PDG#[JtIKy$#[SZ{PKx#oig6Tf,#p&%#Bi6#p.gTG<E#tvBCWT4#tvBH*++$&@Vt&}($&@VxCBU$&@VxSRz$(gjmlZY$*J)sQ=z$*J)x#or$*L|eqlB$.VNi^Mh$2NR`oVz$2ctVr^z$2ctZ=,a$2ctZM='$2oS#b.8$6p>G{fn$6p>LM<f$6s6:@96$;X}FY?f$;X}GP7S$;X}JE/9$;bdx^nu$NYgJM*#%NY^oV.G%N`MS;/3%Nf=7{/z%Nl,w`0f%Nqw[D1Q%N}V$i3)%P?pl-q$%PE`Omqk%PKO4QrW%PNG&rD{%PW.Wvt.%j$QU)d3%j'IGI6V%k3:+`r3%k61y%DV%kJRt$KG%kMJfCyk%mJvMmll%mJvNSSA%mMn@2?4%mMn@t&e%n6fo6v1%n9^aVHT%nqwl6}v%nto^VP>%pT6v(q?%pT6v9&b%pT7&wpn%pT7'MH9%pW.hHCc%pW.hXT*%pW.t<C6%pW.tmv]%pZ&g2I%%p]yXQwH%p`qJrIl%pci=6x4%pfa/VJW%piW|vx{%plObqtI%plOc')l%plOnesx%plOo;KC%poGT6Fm%poGTFW4%poGa*F@%poGaZyg%pr?R{L/%pu7E?zR%px/7`Lv%p{'*${>%p}ywDMb%q%qid|*%q(iN_wS%q(iNp,v%q+aA$Iw%q+aA4Z>%q@';Lz^%q@';^0%%qBz-mM&%qBz-}^H%qW@(:}h%qW@(K3/%qW@4.};%qW@4`TQ%qZ7uZP0%qZ7ukaR%qZ8&NO_%qZ8'%'u%q^/tDU=%qa'fe(a%qczX)V)%qfrJI)L%qij<iVp%qlb/.*8%qoXp)%r%qoXp969%qoX{x%E%qoX|MW[%qrPbHS:%qrPbXd]%qrPn<Ri%qrPnn+$%quHa2XG%qx@RR+k%q{8DrY3%r#077,V%r&()VYz%r(zvw-B%r+r[r(|%r+r]'9C%r+rhf(O%r.jN6VD%r.jNFgg%r.jZ*Us%rC0H`,+%rC0Hp<M%rC0TS+Y%rF(;$YN%rF(;4jq%rF(FsX}%rZI5M/5%rZI5^?W%r^A'm]X%r^A'}m{%rrb};2?%rrb}KBb%ruYoZ`c%ruYokq*%s.{j)5I%s.{j9El%s.{ux4x%s1s[Hcm%s1s[Xt4%s1sh<c@%sI1H6fw%sI1HFw>%sI1T*fJ%s^RB`;^%s^RBpL%%s^RNS;1%s^RO)mr%saJ5$j&%saJ54zH%saJ@siT%saJAI@:%sdB3in^%sg:&.A&%sj1sMoI%sm)enAm%so|W2p5%srtIRBX%sul/M>h%sul/^O/%sul;A>;%sul;rp|%sxc|mm0%sxc|}}R%sxd-al_%sxd.7CD%s{Z{Vqh%t#RmwD0%t&J`;rS%t)BQ[Dw%t,:C{s?%t/26@Ec%t2*(`t-%t=dL)ul%tT}8ryC%vIfK33Z%vdvxw3e%vdvy,D+%vdw)k36%vy=$j9o%xOxfWLP%xh6E{yc%xh6F1/)%xh6Qoy4&*glRhrI&*m[7Ls4&*sJw1t1&,n#n202&,snQr0y&,y^6V1b&.MF+$r'&.[x@iE}&.e_rmu1&/PO87#O&/V>ww$;&0?7J{Z:&0SXEI/x&0YH*.0e&0c/[2_s&0qaqw42&1Prnw;Y&1YYD{jt&1]Q7@=<&2(A9rp7&2+9,7BZ&23{^;qj&26sO[D2&2?Z&`sE&2BQt%Ei&2EIfDu5&2HAWeGX&2VsnMvK&2Yk`nHo&2cR6rx#&2fJ)7JF&3(RTeO1&3+JG)}T&3Y|{a'|&3lK(j*:&3oBv.W^&3u2YnXH&4.ST<.d&41KF[],&44C8|/O&47;+@]s'JOzUg=7'J_PlOl?'Je@P4m+'Jk04tmr'JpztXn^'JvjX=oI'J|Y<}p5'K'H|bp|'K-8aFqh'K3(E+rS'K8s)ks?'K>biOt+'KDQM4tr'KM9$9H&'KS(cyHm'KXsG^IX'Kn9B+z?'Kn9B</a'Kv{t0MN'Kv{t@^p'L$cJ4|^'L$cJE2$'L-I|9Om'L-I|Ia3'L61R>#|'L61RN4B'M?*D515'MY;#BcU'Mhm9,6^'Mn[xl7I'MtK]P85'Mz;A58|'N%+%u9h'N*ueY:S'N0eI>;?'N6T.#<+'N<Cmc<r'NB3QG=^'NH#6,>I'NMmul?5'NVTKpnD'N]D0To0'Nc3p9ow'NwTjcD^'NwTjsU$'O%<@gsm'O%<@x)3'O.#rlF|'O.#r|WB'O6fHpv0'O6fI&+Q'O?LzuI?'O?L{*Ya'Oz^wuQ2'O}Uj:$U'P%M[YQy'P(EMz%A'PHEllVS;)g4{_L.;*#MhLOK<(yoL1yl<)$_0qzW<)Ag]D#R<-r)Z{H[<-t|M?w$<?.dc*yX<?.dgWOO<A&E%ezw<A,4bvIe<A@U^[7z<AO,u]%D<C,W=*0m<C,W>r{B<C,W@/8r<K+6@.k%<K+6AwYV<K+6BM0`<SA.18ep<SD&#X88<q5:Q-,)CM?=;wO@CM?=<,`cCM?=<<q*CM?==uO9CMH$n13rCMH$nAD9CMJw`Pb:CM`=Yz6rDXpr2t,*DX|PV=-WDY'@:}.C"
+const tbl_comp_c2_starters_count: usize = 33usize
+const tbl_comp_c2_starters: view[]u8 = "#>d#>}#B|#C9#C:#DG#Da#G=#GP#GQ#H`#Hy#J<#JL#Q%#qF+[{+bv+c4+d;+d>+dE+dL+g%+g/+g2+iq+sn.1I.1J.1K.1T.TD"
+const tbl_decomp_runs_count: usize = 233usize
+const tbl_decomp_runs: view[]u8 = "##$JMGzN?##)e1W?Xr##+0uG3X2##`Elp;Et##`G}ZTue##`QK8`GW##`TC+${Y##`W:xDHQ##`YK@/,]##``}NIo;##`c2r3UC##`gScLf%##`ie%MTG##`l[rmyB##`n*k}l9##`p;3hJ###a@3Q2t?##aGL4lM9##aK+E86t##aM;h}pP##aOL0hN(##aQ]Y;w%##f5PQH8O##g/sGK%3##g6I>d^/##g8Z5Pkj##gB(c-_^##gHY|v3g##gL92Ax>##hMtL..b##h[d2Rz5##h_[$sLZ##hc:L@^C##ho[3lfS##hq*,|O<##i0}5du,##i<[Y-v{##lfxAdM7##o:0RV%,##oydBu7@##p1[D3#]#$,i6W8}z#$.iY2w1t#$.lQ%;b3#$.m{$58D#$.p0X7@z#$.u8])}p#$.x0wc5u#$/$J9qyN#$/4I5Me%#$/5s.^Oc#$/=0gR8:#$/?A/<qp#$/B92tmL#$/IQYQ0{#$/J{XJc@#$/M0vKQ|#$/OA>60_#$17d^RN[#$192]L'e#$1<*I'fk#$1=SSNx^#$21Ck,7j#$2=#JQQ1#$2D;}]LK#$2ID=PGp#$2MexR&8#(gtLCMM4#(iVgPPxB#(iX5OJPP#(j>xT{a3#(jW`:yMM#(j]&&MeY#(jd>_BO9#(o]}Rg3P#(o_KKuI=#(obC>;Jl#(ox31s5l#(o{+$97O#(o|SxH|/#(o}}qXeh#(p$KjiNI#(p%uoKqv#(p7Cl%g5#(p:;^Fht#(p=3Oeg|#(pC#4Ih`#(pSemy,.#(pU3g-pn#(pV]`=YR#(pX+XMC7#(pYTQ^,w#(p]LC}Z?#(p^v=2D$#(pan/QrG#(pc<(b[,#(pf3v'.O#(pi+hF[s#(pl#Yg/;#(pnvL+]_#(pqn>K0'#(ps<7Ztg#(ptf0k^K#(pv4){G0#(pw^#00p#(pzTpO_8#(p}Lbp1[#(q%DT4`$#(q(<FT2G#(q+48t`k#(q.,+933#(q1#xXaV#(q6n]=bH#(q9fN^4l#(q<^@}c4#(q?U3B5W#(qBM%bc{#(qEDs'6C#(qH<eFdg#(qIf^VMK#(qK4Vg70#(qW[?'wg#(rAwq{W,#(rD-9fH5#(rQx%u*##(r^Va?CE#(rep8J>`#(rjxS>:)#(rpg{|}J#(rrz0pM8#(s/xr0mD#(s5hUpn4#(s;W:To$#(sAFh}Fc#(sEhMg=f#(sL>hTph#)(2<w1=/#)(9UT&&7#)(Cg$:>|#)(K$]/(p#)(N^y)K0#)(V_%S*o#)(XoN'P9#-XJ2RV1e#-X^)QjtK#-h:/}(oJ#-hM(#AZg#-h`{$ZFB#-hsqmVaN#-hyb6U_N#-i+k'1y:#-i>c(JeV#-iS'Llam#-iX/bvml#-i['`iy|#-i_b8eXi#-iePaHB2#-ijY,jw=#-ipI(P4^#-ixJ,;(*#-j0B-SoF#-jC8Xf&w#-jEI-#>9#-jIk/Smt#-jPA8)t6#-jV20+F>#-jj([<Xo#-jl9/Tq1#-josQ9'm#-jw1:[K.#-j|}2]y6#-k4u3vdm#-kGm54P.#-kZe6M;e#-kn]7g(&#-l&T9$n]#-l9L:=Yy#-lLD;VET#-l`<<p1q#-ls4>-xL#-m+,?Fdi#-m>$@`OD#-mPwAy;a#-mgf[k?a#-mtn>nx>#-mz_1+[$#-n6wIr._#-nD$,ug<#-nIoz2I}#-nb-7xx]#-no4u|U:#-nu%h98{#-o1>&$gZ#-o>Ed(D8#-oD6U@'y#-o[No+UX#-oiVQ/36#-ooGCFqw#-p+_`r0f#-p.W&9(b#-p5p_-n/#-p=.;}WW#-pDFtrB%#-pK`Qg,M#.&MNY=Dr#.&T%E(D?#.&V6;pQv#.&_x9-bm#.&fNpa<f#.&m%UbLl#.&nNNr6S#.&p`.^,]#.&u%^1,;#.C'H*LJi#.C.anoo<#.C6ajkoS#.CEzZ]r>#.CMzVXrU#.Cvz|v(>#.C}Q04xY#.D*Q7_Vq#.D-I*$*X#.D2QDs%p#.D9jw}{[#.DIk1a(r#.DQ(dl#^#.I]y`ya.#.`s[>eQl#4Md>%tA]#4NI>bXio#4OCa=go3#4P#r:h</#4Q@IWRy]"
+const tbl_decomp_entries_count: usize = 4236usize
+const tbl_decomp_entries: view[]u8 = "##7Tg[?##8T$pO##8nmxX##9JV:l##:*,HY##:8F|K##:X.x^##:gIFF##:rx%o##;,5Pj##;7d/V##;C6iC##;TJ2J##;`xl6##;lKI}##;wz(i##<(LbT##<3{@@##<J|Wq##<VO6]##<b}pH##<nPN4##<z$,{##=*Qfg##=6%DR##=AS#>##=M&]*##=e'tZ##=pURF##=|)12##>,Vjy##>8*He##>CX'P##>g,xk##>rZVV##?#.5B##?.[o.##?:/Lu##?]_C4##?i1|{##?t`Zg##@%39R##@0as>##@<4Q*##@S5iZ##@_dGF##@k7&2##@ve_y##A'8=e##A2fwP##A>9U<##AIh4(##AU:mo##Am<*D##Axjd0##B)=Aw##B4k{c##B@>YN##BKm8:##BoA.T##Bzoh@##C+BF,##C6q$s##CBC^_##CYDv4##CesS{##CqF2g##C|tlR##D-GJ>##D8v)*##DDHbq##DOw@]##D[IzH##DgxX4##DsK6{##E#ypg##E/LNR##E:{->##EFMg*##EQ|Dq##E^O#]##F&#tw##F1QRc##F=%1N##FHRk:##FT&I&##F`T'm##Fl'aX##FwU?D##G((y0##G3VVw##G?*5c##GJWoN##GV+M:##GbY,&##Gn,em##GyZCX##H*-}D##H5[[0##HA/9w##HL]sc##Hp1i}##H{`Gi##I,3&T##I7a`@##IC4>,##INbws##IZ5U_##Ifd4J##Ir6n6##J3|u.##J?ORu##JE9B>##JPg|*##J]:Yq##Jhi8]##K$jP2##K0=.y##K;khe##KG>FP##KRm%<##K_?_(##KpW,6##K|*e}##L=plu##LICJa##LTr)L##LaDc8##LlsA$##LxEzk##M.^Gy##MKHNq##MVw-]##McIgH##MnxE4##MzK#{##N*y]g##NMMS&##NX|1m##NeNkX##Np}ID##N|P(0##O-#aw##O8Q?c##OD$yN##OORW:##O[&6&##OgSom##Os'MX##P#U,D##P/(f0##P:VCw##PF)}c##PQW[N##P^+::##Q%Z0T##Q1-j@##Q<[H,##QH/&s##QS]`_##Q`0>J##Qk^x6##Qw1U}##R'`4i##R32nT##R>aL@##RJ4+,##RUbds##Rb5B_##Rmc|J##Ry6Z6##S)e8}##S57ri##S@fPT##SL9/@##SWgi,##Sd:Fs##Soi%_##T(m:e##X4#MD##X?Q,0##Z,Ywg##Z8-UR##]q#}&##]|QZm##^-%9X##^8RsD##^D&Q0##^OT/w##^['ic##^gUGN##^s)&:##^xmp_##_)@NJ##_4o-6##_@Af}##_KpDi##_WC#T##_cq]@##_oD;,##_zrts##`+ER_##`6t1J##`BFk6##`MuH}##`YH'i##`evaT##`qI?@##a-JVq##a8y5]##aDKoH##aOzM4##a[M+{##ag{eg##b/O[&##b;#9m##bFPsX##bR$QD##b^R00##bj%iw##buSGc##c&'&N##c1T`:##c=(>&##cHUwm##cYnD{##cfA#g##cqo]R##cwXKw##d(,*c##dJZ{}##dV.Yi##db]8T##dn/r@##dy^P,##e*1.s##e5_h_##eA2FJ##eLa%6##eX3^}##edb<i##ep4vT##e{cT@##f,63,##f7dls##fC7J_##fNf)J##fZ8c6##ffg@}##fr9zi##f}hXT##g.;7@##g9iq,##gE<Ns##gPk-_##g]=gJ##ghlE6##gt?#}##h$m]i##h0@;T##h;nu@##hGAS,##hRp1s##h_Bk_##hjqIJ##hvD(6##i=syP##iIFW<##j?x}X##jKK[D##jVz:0##jcLsw##jn{Qc##jzN0N##k*|j:##k6OH&##kB#&m##kMP`X##kY$>D##keQx0##kq%Uw##k|S4c##|(KY'##|3z=M##|?LqW##|J{OI##|VN3y##|b|me##|nOKT##|z#$P##}*P^<#$&/y(i#$&;KbT#$&Fz@@#$&RLz,#$&^{Ws#$&jN6_#$'4jwy#$'@=P-#$'Kl.y#$'W>hh#$'cmLR#$3k7V@#$3syC.#$:()LB#$:q*7@#$;A/am#$</0LY#$<4uB<#$<@G|(#$<NcD}#$<WI8X#$<cwrD#$<oJP0#$=+Kha#$=BM%6#$=M{^}#$=YN<i#$@w_aJ#$A(2?6#$A3`x}#$A?3Vi#$AJb5T#$AV4o@#$AbcM,#$E$sqi#$E0FOT#$E;u.@#$EGGh,#$ERvEs#$EsM@##$F#{yn#$F/NWD#$F2KSa#$F=z2L#$FR#N##$F^Q,b#$I{bP;#$JNe$v#$JZ7^}#$K.:2m#$Kw:ve#$L'iTP#$L>jm&#$LmmA*#$MLBNs#$MWq-_#$MdCgJ#$O-xai#$S61q{#$V0nDD#$V<A#0#$VSB:a#$W'Dje#$WauxR#$WmHV>#$Wxw5*#$[$+A8#$[/X{$#$eY-[y#$ee[:e#$gQe+@#$g^7e,#$gifBs#$gu8|_#$h<hry#$hH;Pe#$hkkG$#$hw>%k#$i'l_V#$i3?=B#$i>mw.#$iJ@Tu#$impK4#$iyC){#$j)qcg#$j5DAR#$j@r{>#$jLEY*#$jouOD#$j{H.0#$k+vgw#$k7IEc#$kBx$N#$kNJ^:#$kYy<&#$kfKum#$kqzSX#$k}M2D#$l-{l0#$l9NIw#$l]#@6#$lhPy}#%#|:?a#%7f+9J#%7qXs6#%7},P}#%8-Z/i#%89-iT#%BGwG]#%BSJ&H#%B_x`4#%BkK={#%Kx4t$#%L460T#%NCnrH#&@n$|:#&Ap*%@#&B7XvZ#&FnpZo#&FzC9Z#&G*qsF#&G6DQ2#&GAs/y#&GMEie#&GXtGP#&GeG&<#&US1/u#&U__ia#&Wciqk#&Wo<OV#&X+=h,#&cnseX#&d6GZs#&hb0bB#&hm_@.#&hy1yu#&i@ap4#',9@H$#',[p>>#',hBx*#'.lM%4#'.w{^{#'5zqAT#'<r8FD#'<}g%0#'=.9^w#'L|-p]#']?zR@#'^6Px]#'^B$VH#'^Y%ny#'^eSLe#'nzwTc#'o+J3N#'o6xm:#(&DxCV#(&[y[,#(&hL9s#(&szs_#(1mm><#(B3d%$#(GIOs$#(GU#Pk#(MX[A:#(TR{$P#(Um&@*#(VKVMs#(W+,[a#(We]jN#(YF7|@#(Z`><u#(Zw?TJ#(['n36#([9*[D#([>oJi#([P+sw#(]LG-Z#(_hRM8#(a&Xim#(aa.wZ#(b?`*H#(bz586#(dZkJ(#(rU(2J#)3$,33#,nPUlw#,nhW)L#,o$X@}#,o;YXR#,oRZq(#,p&^E,#,u<J8,#,uSKO]#,uv{Ew#,v'N$c#,v>O<8#-Yvz3<#-Z'LnQ#-Z2{Jl#-Zb##Q#-[{);R#-]+VzM#-]7*S'#-]BX1n#-]f-(0#-]qZb$#-^90Nd#-^D^6'#-^h21u#-_/a}]#-_Fc:4#-_R5s{#-_^dT4#-_j70P#-_ueo^#-`=9`S#-``jMD#-`l<:8#-`wjnE#-a(>Ce#-anA8R#-ayorE#-bXE.V#-d]O8&#-i-89%#-i8fm<#-iD9PV#-iOh+C#-i[:i1#-igiAA#-is<%c#-j#j_N#-j/==<#-j^@`B#-jinKa#-juA)u#-k%pUe#-k1BA{#-k<p{6#-kHCXz#-l'tgn#-lJHZm#-lmyE/#-m5LCz#-mdN}5#-uwuAu#-v(G{a#-v3vYL#-v?I88#-vJwr$#-vVJOk#-vby.V#-vnKhB#-vyzF.#-w*M$u#-w5{^a#-wAN<L#-wL|v8#-wXOT$#-we#2k#-wpPlV#-w|$JB#-x,R).#-x8%bu#-xCS@a#-xO&zL#-xZTX8#-xg(7$#-xrUpk#-y#)NV#-y.W-B#-y:*g.#-yEXDu#-yQ,#a#-y]Y]L#-yi-;8#-ytZu$#-z%.Rk#-z0]1V#-z</kB#-zG^I.#-zS1'u#-z__aa#-zk2?L#-zv`y8#-{'3W$#-{2b5k#-{>4oV#-{IcMB#-{U6,.#-{adeu#-{m7Ca#-{xe}L#-|)8[8#-|4g:$#-|@9sk#-|KhQV#-|W;0B#-|cij.#-|o<Gu#-|zk&a#-}+=`L#-}6l>8#-}B>x$#-}MmUk#-}Y@4V#-}ennB#-}qAL.#-}|p*u#.#-Bda#.#8qBL#.#DC|8#.#OrZ$#.#[E8k#.#gsrV#.#sFPB#.$#u/.#.$/Ghu#.$:vFa#.$FI%L#.$Qw_8#.$^J=$#.$ixvk#.$uKTV#.%%z3B#.%1Lm.#.%<{Ju#.%HN)a#.%S|cL#.%`OA8#.%k}{$#.%wPXk#.&($7V#.&3QqB#.&?%O.#.&JS-u#.&V&ga#.&bTEL#.&n($8#.&yU^$#.'*);k#.'5VuV#.'A*SB#.'LX2.#.'X+ku#.'dYIa#.'p-(L#.'{Zb8#.(,.@$#.(7[yk#.(C/WV#.(N^6B#.(Z0p.#.(f_Mu#.(r2,a#.(}`fL#.).3D8#.)9b#$#.)E4[k#.)Pc:V#.)]5tB#.)hdR.#.)t70u#.*$eja#.*08HL#.*;g'8#.*G9a$#.*Rh>k#.*_:xV#.*jiVB#.*v<5.#.+&jnu#.+2=La#.+=l+L#.+I>e8#.+TmC$#.+a?|k#.+lnZV#.+xA9B#.,(os.#.,4BPu#.,?q/a#.,KCiL#.,VrG8#.,cE&$#.,ns_k#.,zF=V#.-*twB#.-6GU.#.-Av3u#.-MHma#.-XwKL#.-eJ*8#.-pxd$#.-|KAk#..,y{V#..8LYB#..C{8.#..OMqu#..af?(#..gO.L#./F%<:#./QRv&#./^&Sm#./iT2X#./u'lD#.0%UJ0#.01)(w#.0<Vbc#.0H*@N#.0SWz:#.0`+X&#.0kY6m#.0w,pX#.1'ZND#.13.-0#.1>[fw#.1J/Dc#.1U^#N#.1b0]:#.1m_;&#.1y1tm#.2)`RX#.2531D#.2@ak0#.2L4Hw#.2Wc'c#.2d5aN#.2od?:#.2{6y&#.3+eVm#.3785X#.3BfoD#.3N9M0#.3Yh+w#.3f:ec#.3qiCN#.3};}:#.4-j[&#.49=9m#.4DksX#.4P>QD#.4[m00#.4h?iw#.4snGc#.5$A&N#.5/o`:#.5;B>&#.5Fpwm#.5RCUX#.5^r4D#.5jDn0#.5usKw#.6&F*c#.61tdN#.6=GB:#.6Hu|&#.6THYm#.6`w8X#.6lIrD#.6wxP0#.7(K.w#.73yhc#.7?LFN#.7J{%:#.7VM_&#.7b|<m#.7nNvX#.7y}TD#.8*P30#.86#lw#.8AQJc#.8M%)N#.8XRc:#.8e&A&#.8pSzm#.8|'XX#.9,U7D#.98(q0#.9CVNw#.9O*-c#.9ZWgN#.9g+E:#.9rY$&#.:#,]m#.:.Z;X#.::-uD#.:E[S0#.:Q/1w#.:]]kc#.:i0IN#.;_bok#.;k5MV#.;vd,B#.<'6f.#.<2eCu#.<>7}a#.<If[L#.<U9:8#.<agt$#.<m:Qk#.<xi0V#.=);jB#.=4jH.#.=@=&u#.=Kk`a#.=W>>L#.=clx8#.=o?V$#.=zn4k#.>+@nV#.>6oLB#.>BB+.#.>eq|H#.>qDZ4#.>|s8{#.?-Erg#.?8tPR#.?DG/>#.?gw%X#.?sI_D#.@#x=0#.@/Jvw#.@:yTc#.@FL3N#.@Qzm:#.@^MK&#.@i|)m#.@uNcX#.A%}AD#.A1O{0#.A=#Xw#.AHQ7c#.AT$qN#.A`RO:#.Al&.&#.AwSgm#.B('EX#.B3U$D#.B?(^0#.BJV;w#.BV)uc#.BbWSN#.Bn+2:#.ByXl&#.C*,Im#.C5Z(X#.CA-bD#.CL[@0#.CX.yw#.Cd]Wc#.Cp06N#.C{^p:#.D,1N&#.D7`,m#.DC2fX#.DNaDD#.Dr5:_#.D}ctJ#.E.6R6#.E9e0}#.EE7ji#.EPfHT#.Et:>o#.F$hxZ#.F0;VF#.F;j52#.FG<ny#.FRkLe#.F_>+P#.Fjle<#.G&m|m#.G=o9B#.GTpPs#.GlqiH#.GxDG4#.H(s%{#.H4E_g#.H?t=R#.HKFw>#.HVuU*#.HcH3q#.Hnvm]#.HzIKH#.I*x*4#.I6Jc{#.IAyAg#.IMK{R#.IXzY>#.IeM8*#.Ip{qq#.I|NO]#.J/iqY#.J8Oh2#.JFk..#.JOQ$c#.J^lE^#.JgR<8#.Jum^2#.K#SSi#.K1nv##.K:Tl>#.KHp2R#.KQV(o#.K`qJ'#.L%XWs#.L1,6_#.L<YpJ#.LH-N6#.LS[,}#.L`.fi#.Lk]DT#.Lw0#@#.M'^],#.M31:s#.M>_t_#.MJ2RJ#.MUa16#.Mb3j}#.MmbHi#.My5'T#.N)ca@#.N56?,#.N@dxs#.NL7V_#.NWf5J#.Nd8o6#.NogL}#.N{:+i#.O+heT#.O7;C@#.OBi},#.ON<Zs#.OYk9_#.Of=sJ#.OqlQ6#.O}?/}#.P-mii#.P9@GT#.PDo&@#.PPA`,#.P[p=s#.PhBw_#.PsqUJ#.Q$D46#.Q/rm}#.Q;EKi#.QFt*T#.QRFd@#.Q^uB,#.QjG{s#.QuvY_#.R&I8J#.R1wr6#.R=JO}#.RHy.i#.RTKhT#.R`zF@#.Rw{^q#.S(N<]#.S3|vH#.S?OT4#.SK#2{#.SY=R+#.Sc$JP#.St;s_#.S|mHw#.T0=02#.T;kiy#.TATXB#.TM(7.#.TXUpu#.Te)Na#.T|*g6#.U,XD}#.U8,#i#.UFFBb#.UO-;>#.U^GZ6#.Ug.Ro#.Ur]1Z#.V#/kF#.V.^I2#.V:1'y#.VE_ae#.VQ2?P#.V`L_A#.W%4oT#.W0cM@#.W<6,,#.WGdes#.WS7C_#.WbQc?#.Wvg9y#.X'9se#.X2hQP#.X>;0<#.XIij(#.XU<Go#.XdVgj#.Xm=`D#.Xxl>0#.Y)>ww#.Y4mUc#.Y@@4N#.YKnn:#.YWAL&#.Yf[kK#.YoBdV#.YzqBB#.Z.0aZ#.Z9_6I#.ZYFP0#.Zeu.w#.ZqGhc#.[-I%8#.[8w_$#.[DJ<k#.[Re[##.[[KT@#.[jfsT#.[sLlq#.]&h'x#.]57si#.]g'#K#.]rT]5#.^#(:z#.^.Utd#.^:)RM#.^EW17#.^Q*j|#.^]XHf#.^i,'O#.___M[#.`Fu^a#.b+<K=#.b4#N<#.b?U10#.cOqEK#.c|,>v#.d,^|j#.dC[58#.dO2s,#.e._|n#.eEa9C#.fS8w3#.f_gTz#.fk:3f#.hWK,Q#.i]4^d#.klmDf#.kx@$.#.m*sa8#.m6GEI#.mAtxy#.meHoh#.o.}i@#.o:QMQ#.oF$&&#.ou&UL#.p%T4:#.p1'n.#.p<UK|#.pH)0*#.pSVd?#.q3,r3#.rxI+W#/#4*]3#/#?X:{#/#MoK:#/#VUNI#/#nZk'#/#z.Ho#/$-D]f#/$AY;'#/$OtOc#/$[G.-#/$gugr#/$sHE[#/%#w$f#/%/I`Z#/%:x;u#/%FJu_#/%QySK#/%^L2U#/%uMIf#/&#4Lt#/&l$p)#/&wRMn#/'<:iM#/'GmKA#/'S<&&#/'n)t5#/($AJg#/(A,H7#/(RCq4#/(^rP>#/)7^n]#/)faBF#/)r3|R#/*Pe/8#/*e}p&#/*t9/##/+$ghZ#/+0:F$#/+;i$v#/+G<Z:#/,&lbt#/-H^*x#/-T0de#/-`cFY#/-l1|?#/-w`Z,#/.(38t#/.3ara#/.?4PM#/.Jc/:#/.V5i'#/.bdFo#/.n7%[#/.ye_H#//*8=5#//5fv}#//A5Pb#//OOeB#//X6i7#//diK+#//p8%k#/0#R9Q#/0,9=@#/07k{4#/0CB^)#/0Ni3b#/0^(G?#/0fjK7#/0rA.+#/1%W=K#/1H,3e#/1SYmk#/1]@qV#/1hsSJ#/1tB./#/2']Az#/20CE`#/2;v(S#/2GLfH#/2Rs<&#/2b2Oh#/2jtSV#/2vK6J#/3)bEt#/3L6<2#/4cT''#/6mCuL#/6xrS8#/9DPQZ#/=A7)(#/=Lebo#/=X8@Z#/DD,ga#/E#]uN#/EF1ki#/HL@ww#/HdB4L#/IT/kF#/I`bM:#/Iw_ad#/J(6CW#/L2&6}#/LTU-<#/Lx*#V#/M4+;,#/P.giP#/PEi&&#/QkA{D#/QvpY0#/R'C7w#/R2qqc#/R>DON#/RatEi#/RmG$T#/S4vuo#/S@ISZ#/T6{yw#/TBNWc#/Tf#M}#/TqQ,i#/U9&#(#/UDS[o#/Yp<c>#/Y{kA*#/Z,=zq#/Z7lX]#/aO^Oa#/a[1.L#/ag_h8#/as2F$#/bidl@#/bu7J,#/c%f(s#/c18b_#08l_02#08x1iy#09(`Ge#0943&P#09?a`<#09K4>(#09Vbwo#09c5UZ#09nd4F#09z6n2#0:*eKy#0:6<.m#0:AjhY#0:M=FF#0:Xl%3#0:e>^{#0:pm<h#0:|?vT#0;,nTA#0;8A3.#0;Csq##0;OFNl#0;Zu-Y#0;gGgG#0;rvE5#0<#I$##0<.w]l#0<:J;Y#0<ExuG#0<QKS5#0<]z2##0<iDc[#0<tsAG#0=%E{3#0=0tXz#0=<G7f#0=GuqQ#0=SHO=#0=_w.)#0=kIgp#0=v|Id#0>'O(P#0>2}b=#0>>P@*#0>J#yr#0>UQW_#0>b%6K#0>mRp8#0>y&N%#0?)T,m#0?5'fY#0?@UDF#0?L)#3#0?WV[{#0?d*:h#0?oWtT#0?{+RA#0@+Y1.#0@7,jv#0@BZHc#0@N.'O#0@Y[a<#0@f/?)#0@q]xq#0@}0V^#0A-_5J#0A91o7#0AD`M$#0AP3+l#0A[aeX#0Ah4CE#0Asb}2#0B$5Zz#0B/d9g#0B;6sS#0BFeQ@#0BR80-#0I@p(Y#2=>C9*#2JY&jZ#2JePD?#2Jq('3#2Wn{Pm#33-I5Q#338wo'#3R3]r$#3z'kT:#4)kG1.#4+Kzij#4+WMG|#4+c|&t#4+oN`g#4+z}>k#4,+Oy&#4,7#Vr#4,BQ5p#4,N$ot#4,YRTm#4,f&3}#4,qSmm#4,}'Kn#4--U*l#4-9(dk#4-DVC/#4-P)}.#4-[W[##4-h+;N#4-sXv<#4.$,TB#4./Z31#4.;-m9#4.F[K,#4.R/*1#4.^]d(#4.j0B+#4.u^|I#4/&1ZE#4/1`9J#4/=2{X#4/HaZ0#4/T4>$#4/`bx%#4/l5Ur#4/wd4g#40(6nc#403eM>#40?81C#40Jfk^#40V9Jf#40bh)g#40n:cd#40yiAd#41*;|)#415jYq#41A=<]#41LkvP#41X>TF#41dm3=#41p?nA#41{nL3#42,A*}#427of'#42CBCv#42Np}m#42ZC[_#42fr;+#42rDu&#42}sR}#43.F2]#439trp#43EGQ-#43Pv0,#43]Hr*#43hwOt#43tJ/V#44$xiP#440KGG#44;z&F#44GL`W#44R{>F#44_M{-#44j|Y/#44vO89#45&}}=#452P[j#45>$:k#45IQu4#45U%S6#45aS2)#45m&ku#45xTJ8#46)()'#464Uc1#46@)Lu#46KW0[#46W*jQ#46cXH@#46o,'.#46zY`{#47+->w#476Zxc#47B.WC#47M]8Q#47Y/r@#47e^Sp#47q12d#47|_m%#48-2Jq#488a)d#48D3cU#48ObB@#48[4|1#48gc]K#48s6;<#49#duW#49/7SR#49:f2l#49F8o4#49QgM%#49^:+{#49ihiC#49u;HQ#4:%j'A#4:1<c-#4:<kAo#4:H=|,#4:Sl_(#4:`?>=#4:kn#I#4:w@]N#4;'o;r#4;3Av4#4;>pTc#4;JC3W#4;UqmG#4;bDKR#4;ms+.#4;yEd}#4<)tFX#4<5G%I#4<@u_<#4<LH=/#4<Wvw)#4<dIT}#4<ox3k#4<{JnI#4=+yL7#4=7L+'#4=Bzoc#4=NMMk#4=Y|1h#4=fNk^#4=q}I_#4=}P+U#4>.#eL#4>9QD##4>E%#;#4>PRc@#4>]&A9#4>hS{2#4>t'Y?#4?$U8N#4?0(tK#4?;VRA#4?G*1o#4?RWnB#4?_+LK#4?jY-R#4?v,gQ#4@&ZE@#4@2.&R#4@=[b@#4@I/AM#4@T]{=#4@a0Y,#4@l_B8#4@x1|+#4A(`[W#4A43<'#4A?auo#4AK4T-#4AVc4&#4Ac5mx#4AndKf#4Az7*V#4B*eeH#4B68CT#4BAf}D#4BM9[<#4BXh;t#4Be:v6#4BpiT$#4B|<4l#4C,jnX#4C8=LU#4CCl.-#4CO>hG#4CZmF8#4Cg@%i#4Crn_]#4D#A=I#4D.ow=#4D:BUE#4DEq8R#4DQCve#4D]rTX#4DiE3i#4Dtsmi#4E%FKZ#4E0u*N#4E<Gd<#4EGvBN#4ESH|<#4E_wZ7#4EkJ9&#4Evxrx#4F'KP}#4F2z/v#4F>Lih#4FI{H2#4FUN'+#4Fa|`t#4L3egb#4S+.?r#4SB0bL#4Ule@V#4V(fX,#4V?gp]#4VVi-2#4VnjDc#4W*k]8#4WAlti#4WXn1>#4WpoHo#4X,paD#4XCqxu#4XZs5J#4Y#G+e#4Y:HC:#4YQIZk#4ZG|&,#4ZSN_s#4ZkOwH#4Zw#U4#4[3$me#4[>RKP#4[USd&#4[b'Am#4[y(YB#4])V8.#4`$7fR#4`{R{6#4a,&X}#4a=>'0#4aNUO>#4c*Fri#4cAH/>#4cXIFo#4cpJ_D#4d,Kvu#4dCM3J#4dZNJ{#4drOcP#4e.P{&#4eER7V#4e]SO,#4etTg]#4f<)]w#4fS*uL#4fk,1}#4ga^W>#4gm16*#4h)2MZ#4h4a,F#4hKbCw#4hW4}c#4ho6:8#4hzdt$#4i6f0T#4iB8j@#4l<u<e#4l`I3$#4lkwlk#4lwJJV#4m'y)B#4mU{XF#4mh8&T#4tJEuS#4tUtQI#4v+|*h#4vZ#Yq#4zc7kf#4{Ahzd#4{M;XO#4{Xj7>#4{e<q,#4{pkNs#4{|>+S#4|,lgJ#4|8?E6#4|Zo9C#4}#C/c#4}.qiN#4}tuU-#5#%H3v#5#0vmj#5#<IKZ#5#Gx*I#5$I}//#5$mQ%S#5$y$_G#5%)R=4#5%WVdx#5%d*D9#5%oW|T#5%{+tF#5&+Y9)#5&7,s6#5&BZPX#5&N/Dd#5&Y[i{#5&f/G$#5&q^%P#5&}1#}#5'-_W/#5'91xn#53ZW0o#53g*j[#53rXHH#54#,'5#54.Y`}#54:->j#54EZxV#54Q.VC#54]]50#54i/nx#54t^Le#55%1+Q#550_e>#55<2C+#55Ge%{#55S7_i#55_f=V#55k8wD#55vgU2#56':3{#562hmi#56>;KV#56Ij*D#56U<d2#56akA{#56m={i#56xlYV#57)?8D#574mr2#57@L]8#57Kw6|#57clB=#57o>|*#57zmYr#58+@8_#586nrK#58BAP8#58Mp/%#58YBhm#58eqFY#58qD%F#58|r_3#59-E<{#598svh#59DFTT#59Ou3A#59[Gm.#59gvJv#59sI)c#5:#wcO#5:/JA<#5::x{)#5:FKXq#5:Qz7^#5:^LqJ#5:i{O7#5:uN.$#5;%|gl#5;1OEX#5;=#$E#5;HP^2#5;T$;z#5;`Qug#5;l%SS#5;wS2@#5<(&l-#5<3TIu#5<An56#5<MA.)#5<Xo{q#5<eC><#5=p/[h#5={Y6L#5>,,p8#5>7ZN$#5>C.,k#5>N[fV#5>Z/DB#5>f^#.#5>r0[u#5>}_:a#5?.1tL#5?9`R8#5?E31$#5?Pajk#5?]4HV#5?hc'B#5?v}c)#5@b&Nc#5Aa>Pc#5Alm/N#5Ax?i:#5B(nG&#5B4A%m#5B?o_X#5BKB=D#5BVpw0#5BcCTw#5Bnr3c#5BzDmN#5C*sK:#5C6F*&#5CAtcm#5CMSMq#5CY#(W#5CeHY5#5D$8lh#5D/gL)#5D;:)D#5DFh|6#5DR;BI#5D^j)<#5Dj<X@#5Duk@i#5E&=qo#5E1l^P#5E=?uQ#5EHnn{#5ETA@f#5E`ol/#5ElCj8#5EwpU&#5F(C^m#5F3rC%#5F?DyV#5FJt1-#5FVEZ*#5Fbu5D#5FnH_R#5FyvaN#5G*H+;#5G5wzC#5GAJJy#5GLx4e#5GXLUm#5Gdy4`#5GpKtt#5G{{A+#5H,O@N#5H7{^e#5HCNCa#5HN}lk#5HZOQ)#5Hg#06#5HrPiX#5I#$uK#5I.R6u#5I:%nZ#5IESe0#5IQ'BC#5I]Up>#5Ii(6Z#5ItWl*#5J%)ZI#5J0WI[#5J9;hh#5JDjFS#5JP=%?#5J[k_+#5Jh><r#5Jslv^#5K$?TI#5K/n35#5K;@l|#5KFoJh#5KRB)S#5K^pc?#5KjCA+#5Kuqzr#5L&DX^#5L1s7I#5L=Eq5#5LHtN|#5LTG-h#5L`ugS#5LlHE?#5Lww$+#5M(I]r#5M3x;^#5M?NyQ#5MJ}W>#5MVP6+#5Mbzkk#5MnQM_#5My|(C#5N*Rf7#5N8k@`#5ND=zK#5NOlX7#5N[?7##5O#o-@#5O/Ag,#5O:pDs#5OFC#_#5OQq]J#5O^D;6#5Oirt}#5OuERi#5P%t1T#5P1Fk@#5P<uI,#5PHH't#5PSva`#5P`I?K#5QU{ep#5QbNC]#5Qm|}I#5QyO[6#5RdSGp#5Rp'&[#5T6mzJ#5TBHaF#5TMw?4#5TYIx}#5TetRc#5TqK5W#5T|uk=#5U-HI*#5U9$0'#5UDMei#5UOx?N#5U[Jy;#5UgyW(#5UsP9x#5V$#sf#5V/MMK#5V:|,8#5VFJax#5VQ}Cl#5V^T&a#5Vj'`N#5VuM6,#5W&,|0#5W1__'#5W=.8j#5WHSjH#5WT/PE#5W`^/4#5Wl,dv#5WwV>[#5X()xH#5X3WV5#5X?/9*#5XJav{#5XV0Pb#5XbZ+G#5Xn-e4#5Xy[B|#5Y**xa#5Y5XVL#5YA,58#5YLYo$#5YX1Ps#5Yd`/`#5Yp:q]#5Y{aG;#5Z,8*0#5Z7jh&#5ZC5=`#5ZN_sD#5ZZ2Q0#5Zfm<4#5Zr;qv#5Z}nSl#5[.9*J#5[9olG#5[E6=y#5[Ph{m#5[];YY#5[hj8F#5[t<r3#5]$kO{#5]0B2p#5];lhU#5]G;B:#5]Rn%.#5]_@^v#5]jo<c#5]vEzW#5^&pT=#5^2C3*#5^=qlr#5^ILRo#5^Tw-U#5^aA_3#5^l|I7#5^xBvi#5_(y]e#5_4L;R#5_?vq8#5_KIO%#5_Vx-m#5_cNkb#5_nuA?#5_zL$3#5`+#b(#5`6I7a#5`B(}e#5`MNSC#5`Xy.(#5`eKgo#5`pzEZ#5`|M$F#5a,{^2#5a8N;y#5aC|ue#5aOOSP#5a[#2<#5agPl(#5as(Mw#5b#V,d#5b/)fP#5b:WD=#5bF+#*#5bQX[r#5b^,:_#5biYtK#5bu-R8#5c%[1%#5c1.jm#5c<]HY#5cH0'F#5cS^a3#5c`1>{#5ck_xh#5cw.RL#5d']18#5d33o,#5d>^Hl#5dJ1'W#5dU_aC#5db6C7#5dmd}$#5dy3Vd#5e)b5O#5e54o;#5e@cM'#5eL6+n#5eWlmj#5ed7CG#5eoe}3#5e{8Zz#5f+g9f#5f79sQ#5fBhQ=#5fN;0)#5fYiip#5ff@Kd#5fqs.X#5f}=`6#5g-l=}#5g9>wi#5gDmUT#5gP@4@#5g[nn,#5ghAKs#5gst.g#5h$FhS#5h/uF@#5h;H%-#5hFrYm#5hRE8X#5h^srD#5hjFP0#5huu.w#5i&Ghc#5i1vFN#5i=I%:#5iHw_&#5iTJ<m#5i`|za#5ilOXM#5iwz32#5j(Pq&#5j4$Nn#5j?R-Z#5jJ|c?#5jVSE3#5jc'#{#5jnXap#5jz$7M#5k*UuA#5k6)S.#5kAW1v#5kM*kc#5kXaQ`#5ke84V#5kpU^&#5k|);m#5l,VuX#5l8*SD#5lCX20#5lO+kw#5lZYIc#5lg-(N#5lrZb:#5m#.@&#5m.[ym#5m:/WX#5mE^6D#5mQ0p0#5m]_Mw#5mi2,c#5mt`fN#5n%3D:#5n0j+6#5n<4[o#5nGc:Z#5nS5tF#5n_lZB#5nk;5(#5nvejh#5o'8HS#5o2g'?#5o>9a+#5oIh>r#5oU:x^#5oaiVI#5om<55#5oxjn|#5p)=Lh#5p4p/[#5p@>e@#5pKmC,#5pWD%{#5pcr_h#5poA9L#5pzw{H#5q+FU.#5q6q/n#5qBCiY#5qMrGE#5qYE&1#5qewd%#5qqJAm#5q|twQ#5r-GU=#5r8v4)#5rDHmp#5rOwK[#5r[J*G#5rgxd3#5rsKAz#5s#y{f#5s/P^Y#5s;$<F#5sFQv3#5sR%S{#5s^S2h#5sj&lT#5suTJA#5t&().#5t1Ubv#5t=)@c#5tHVzO#5tT*X<#5t`X7)#5tl+pq#5twYN^#5u(--J#5u3Zg7#5u?.E$#5uJ]#l#5uV/]X#5ub^;E#5un0u2#5uy_Rz#`XFNy7#`XQ}W##`tP%kL#a)}DqX#a*-sO2#a*9F-z#a*Dtgo#a*sw>7#a+$IxN#b?r(w8#b?}VaT#b@.$|2#b@9WyC#bARXvq$#U(VGp$#U4(qI$#U?WgO$#UK+?S$#UVX#($#Uc*Y%$#UnXG}$#Uz.J-$#V*](r$#V6-Ma$#VA]t0$#VM.ZH$#VX]Cp$#Ve0;=$#Vp_T6$#V|2Ls$#W,a>i$#W83|f$#WCb_%$#WO5RD$#WZbxM$#Wg5`&$#WrdHJ$#X#7/j$#X.f=,$#X:9AA$#XEh8B$#XQ8NS$#X]g;D$#Xi:^/$#XtiP($#Y%<hu$#Y0l0h$#Y<<f3$#YGkyq$#YS?;q$#Y_n$n$#Yk?Ii$#Yvo&r$#Z'ArN$#Z2o4`$#Z>B+&$#ZIpvj$#ZUCeE$#Zas=z$#ZmCr%$#ZxrV$$#[)E8'$#[4tId$#[@G9c$#[Kv-'$#[WHtV$#[cwm6$#[oJ]+$#[zy;l$#]+L0,$#]6{)5$#]BMo$$#]M|T#$#]YM}=$#]e|^g$#]qOH9$#]}#8R$#^-QBY$#^9%B$$#^DRBp$#^P$GN$#^[R7d$#^h&j|$#^sTTK$#_$'f)$#_/UV'$#_;)nY$#_FWjF$#_R)KK$#_^W4;$#_j+9{$#_uY#M$#`&,`_$#`1ZgX$#`=.H<$#`H]lR$#`T.>C$#``^E2$#`l/S/$#`w^1d$#a(2)/$#a3`m7$#a?3]Z$#aJbq&$#aV5/[$#abbN]$#an5Ar$#aye$K$#b*5eB$#b5dk$$#bA7T[$#bLfke$#bX9Nv$#bdg%{$#bp:qP$#b{h3{$#c,;?}$#c7iF_$#cC<}r$#cNkFj$#cZ>ip$#cfl+w$#cr>rj$#c}nMa$#d.AR6$#d9pC-$#dEB#r$#dPqiv$#d]C=`$#dhq[=$#dtE:k$#e$ruY$#e0F+u$#e;sPS$#eGF7($#eRtqs$#e_H6:$#ejwO&$#evJ=R$#f&y4/$#f2L&i$#f=xag$#fIKC5$#fTz0e$#faLz'$#fl{l<$#fxNh-$#g(}`z$#g4Q5m$#g@$}'$#gKRga$#gW&F'$#gcQZ($#go%s3$#gzS_<$#h+(I5$#h6TPj$#hB(8E$#hMUsE$#hY)XS$#heWU:$#hq+:.$#h|X}.$#i-,jn$#i8ZTI$#iD.:8$#iO]Bp$#i[/_S$#ig^^2$#is1Dt$#j#]y4$#j/0XP$#j:_=8$#jF2lh$#jQb4d$#j^4st$#jib.o$#ju4kw$#k%cSc$#k16Ij$#k<eW^$#kH7xH$#kSeH1$#k`8=u$#kkg*a$#kw9i[$#l'hN1$#l3;e[$#l>jEH$#lJ=D#$#lUl$`$#lb?6I$#lmm}d$#ly@]E$#m)o=K$#m5?[o$#m@oXK$#mLB|S$#mWqiU$#mdBc2$#mopgd$#m{CL+$#n+rJC$#n7E*$$#nBt#D$#nNFi`$#nYu^Y$#nfHI%$#nqwQ`$#n}JQ/$#o-yZg$#o9JK?$#oDzWY$#oPK)y$#o[zD<$#ohM$D$#os{m6$#p$NNn$#p/}=$$#p;OzP$#pG#a}$#pRQLz$#p_%zE$#pjQBB$#pv%Ph$#q&Tk9$#q2&5&$#q=T8V$#qI(G1$#qTW*O$#qa)5k$#qlVtK$#qx*fZ$#r(Xeu$#r4-M5$#r?XxP$#rK,[_$#rVZR.$#rc.LH$#rn].`$#rz/l;$#s*^V*$#s61I-$#sA`-1$#sM3'4$#sXa{P$#se4YL$#spcQW$#s|6>l$#t,bl2$#t86>+$#tCd+0$#tO7_E$#tZfE'$#tg9U9$#trhdF$#u#;RD$#u.j7Z$#u:;-o$#uEiy8$#uQ=65$#u]kZe$#ui>:I$#utlx=$#v%?:-$#v0mmg$#v<A=W$#vGn#|$#vSB=z$#v_oEE$#vkB#V$#vvq&7$#w'Ckq$#w2s9Y$#w>DnX$#wIt$G$#wUFJv$#wavBy$#wmHh|$#wxwoV$#x)J)&$#x4wB<$#x@ITI$#xKx?|$#xoL=^$#y+N#;$#yM}8|$#yYPwK$#yf$`Q$#yqRE7$#y}&$C$#z-S^4$#z9'<H$#zDUpr$#zP(]|$#z[VD:$#zsWnj$#{/Y97$#{R.>I$#{^[zD$#|1_e}$#|=2Ct$#|Ha#/$#|T3in$#|`b#)$#|l4mL$#|wa51$#}(3rF$#}3bQ<$#}?54:$#}Jcn?$#}V6M<$#}be2V$#}n7mO$#}yfLA$$#*90A$$#5gk9$$#A:S[$$#Li2O$$#X;x'$$#djX1$$#p=7A$$#{kr5$$$,>YR$$$7m9v$$$C?uZ$$$NnXw$$$ZAEg$$$fp&?$$$rBc#$$$}qG=$$%.D(0$$%9rgO$$%EEQq$$%Pt2S$$%]FlH$$%huJ1$$%tH)#$$&$vbn$$&0I@_$$&Ry9K$$&_Ksw$$&jzU7$$&vM:9$$'&{t8$$'2NRZ$$'=}4h$$'IOp0$$'U#S@$$'aQ3]$$'m$mF$$'xRPL$$()&<^$$(4Swt$$(@'Ya$$(KU9($$(W(wD$$(cVUd$$(o*<+$$(zWw=$$)++i$$$)6YIw$$)B-)B$$)MXxL$$)Y;mW$$)e[:^$$*-.Q1$$*8]:&$$*D/rx$$*O^K;$$*[1/($$*g_iM$$*s2Jq$$+#a*3$$+/3kJ$$+:bHF$$+F5'u$$+QcbM$$+^6G9$$+ie&}$$+u7bC$$,%f@=$$,18}'$$,<g^#$$,H:F3$$,Si%$$$,`;`D$$,kj>s$$,w<{z$$-'k[%$$-3>9#$$->lt9$$-J?QO$$-Un1r$$-b@lC$$-moNU$$-yB.=$$.)ph^$$.5CI=$$.@r+7$$.LDfk$$.WsDX$$.dF$#$$.otiR$$.{GH#$$/+v+,$$/7HiH$$/BwF}$$/NJ&d$$/Yxc;$$/fKDh$$/qz56$$/}L_N$$0-{>X$$09Myd$$0D|[,$$0PO;Q$$0[}uq$$0hPV.$$0t$4u$$1$QpU$$10%NP$$1;S-S$$1G&h9$$1RTEt$$1_()'$$1jUh4$$1v)Hz$$2&W)k$$22*f&$$2=XEO$$2I,'v$$2TYcs$$2a-K%$$2l[+R$$2x.oB$$3(]R2$$3401b$$3?^k[$$3K1La$$3V`,)$$3c2e@$$3naCa$$3z3}G$$4*bZ{$$465:V$$4Acu7$$4M6W7$$4Xe<5$$4e7yK$$4pfZN$$4|9;b$$5,h%t$$58:`k$$5Ci?n$$5O;{($$5ZjY6$$5g=8,$$5rkrF$$6#>X7$$6.mCt$$6:LGY$$6E{&=$$6QN%y$$6]leN$$6i?O|$$6tn/,$$7%QQX$$71%N=$$7<T3k$$7Gs_L$$7SF>'$$<U*<a$$<aWvL$$<m+T8$$<x^7,$$=)0pt$$=4ZJX$$=@.)D$$>|d;6$$?-6t}$$?8eRi$$?D81T$$?Ofk@$$@5%hP$$@L'%&$$@a+%z$$@lX_Q$$AV]K?$$Ac0*+$$An^RP$$AqZzD$$A}.X0$$B-]6w$$B9/pc$$BD^NN$$BP1-:$$B[_g&$$Bh2Dm$$Bsa#X$$C$3]D$$C/b;0$$C;4tw$$CFcRc$$C^dk8$$Cj7I$$$Cuf'k$$D&8aV$$D1g?B$$DHhVs$$D`ioH$$Dl<M4$$E(=ee$$E3lCP$$EJm[&$$EV@9m$$EbnsX$$EnAQD$$Eyp00$$F*Biw$$F5qGc$$FAD&N$$FLr`:$$F_/-H$$FmI?m$$FxwyV$$G)JWJ$$G4y64$$G@Koy$$GKzMc$$GWM,O$$Gc{f9$$GoND#$$Gz|}h$$H+O[S$$H7#:=$$HBPt'$$HN$Ql$$HYR0O$$Hf%j9$$HqSH#$$H}'&h$$I-T`V$$I9(>@$$IDUx*$$IP)Uo$$I[W4R$$Ih*n<$$IsXL&$$J$,*k$$J/Ye%$$J;-Bj$$JFZ|S$$JR.Z=$$J^]9)$$Jj/rn$$Ju^PW$$K&1/A$$K1_hd$$K=2FM$$KHa%7$$KT3^|$$K`b<e$$Kl4vN$$KwcT8$$L(62}$$L3dlj$$L?7JS$$LJf)=$$Ln9zV$$LyhX@$$M*;7*$$M5ipu$$MA<N_$$MLk-G$$MX=g1$$MdlDx$$Mp?#b$$M{m]E$$N,@;/$$N7nu)$$NCARn$$NNp1P$$NZBk:$$NfqI<$$NrD(&$$N}rak$$O.E?T$$O9syD$$OEFW.$$OPu5s$$O]Go]$$OhvMJ$$OtI,4$$P$wey$$P0JCc$$P;x}J$$PGK[4$$PRz9y$$P_Lsc$$Pj{QU$$Q2OGo$$Q>#&X$$QIP`B$$QU$>1$$QxS4J$$R)&n4$$R4TKy$$R@(*`$$RKUdI$$RW)B3$$RcV{x$$Ro*Yv$$S6YP4$$WUoxL$$WbBV6$$Wmq4{$$WyCne$$X)rLi$$X5E+R$$X@se;$$XLFC%$$XWt|l$$XdGZU$$Xov8H$$X{Hs,$$Y+wPq$$Y7J/T$$YBxi>$$YNKG,$$YYz%q$$YfL_b$$Yq{=K$$Y}Mw5$$Z-|Tz$$Z9O26$$ZD}k{$$ZMdqT$$ZY7O>$$Zef.*$$Zq8go$$Z|gEZ$$[-:$D$$[8h^0$$[D;;u$$[Oiua$$[[<SJ$$[gk26$$[s=k{$$]#lIg$$]/?(P$$]:mb:$$]F@@&$$]Qnyk$$]^AWT$$]l[kj$$]x/IS$$^(^(=$$^40b'$$^<rfB$$^HED.$$^Ss}u$$^`F[X$$^ku:J$$^wGt6$$_'vQ}$$_3I0i$$_>wjT$$_JJH@$$_Uy',$$_bK`s$$_mz>_$$_yLxJ$$`){V6$$`5N4}$$`@|ni$$`LOLT$$`X#+@$$`dPe,$$`p$Bs$$`{Q|_$$a,%ZJ$$a7S96$$aC&r}$$aNTPi$$aZ(/T$$afUi@$$ar)G,$$a}W%s$$b.*__$$b9X=J$$bE+w6$$bPYT}$$b]-3i$$bhZmT$$bt.K@$$c$]*,$$c0/cs$$c;^A_$$cG0{J$$cR_Y6$$c_27}$$cj`qi$$cv3OT$$d&b.@$$d24h,$$d=cEs$$dI6$_$$dTd^J$$da7<6$$dleu}$$dx8Si$$e(g2T$$e49l@$$e?hJ,$$eK;(s$$eVib_$$ec<@J$$enjz6$$ez=W}$$f*l6i$$f6>pT$$fAmN@$$fM@-,$$fXnfs$$feAD_$$fpp#J$$f|B]6$$g,q:}$$g8Cti$$gCrRT$$gOE1@$$gZsk,$$ggFHs$$gru'_$$h#GaJ$$h.v?6$$h:Hx}$$hEwVi$$hQJ5T$$h]xo@$$hiKM,$$htz+s$$i%Le_$$i0{CJ$$i<M}6$$iG|Z}$$iSO9i$$i_}sT$$ikPQ@$$iw$0,$$j'Qis$$j3%G_$$j>W*R$$jJ*d?$$jUXB,$$jb+{t$$jmYYa$$jy-8M$$k)Vn2$$k5*Ky$$k@X(L$$kL+dN$$kWY?u$$kd,yg$$koZYi$$k{.8T$$l+[p,$$l7/P*$$lB^,]$$lN0fH$$lY_FD$$lf2%0$$lq`[i$$l}3<a$$m-at>$$m94R*$$mDc2{$$mP5lg$$m[dHF$$mh7)<$$mse`w$$n$8>c$$n/fy,$$n;9Vs$$nFh5c$$nR:oN$$n^iM:$$nj<,,$$nujes$$o&=C_$$o1k}J$$o=>[<$$oHm:($$oT?so$$o`nR]$$olA0J$$owok2$$p(BHy$$p3q&o$$p?CaN$$pJr>D$$pVDx0$$pbsV4$$pnF5R$$pyto>$$q*GLB$$q5v+o$$qAHds$$qLwB_$$qXIzJ$$qdxX6$$qpK9]$$q{ypg$$r,LQ2$$r7{->$$rCMg*$$rN|Dq$$rZO#]$$rf}_{$$rrP;6$$s##t}$$s.QRi$$s:%1T$$sERmi$$sQ&I0$$s]T'{$$si'ag$$stU?R$$t%(y>$$t0VW*$$t<*5s$$tGWo_$$tS+MJ$$t_Y,6$$tk,e}$$tvZCi$$u'.$Z$$u2[[>$$u>/:*$$uI]sq$$uU0Q]$$ua_0H$$um1j4$$ux`G}$$v)3&i$$v4a`T$$v@4>@$$vKbx,$$vW5Us$$vcd4_$$vo6nJ$$vzeL6$$w+8+&$$w6fdm$$wB9B_$$wMg|J$$wY:Z6$$wei8}$$wq;ri$$w|jPX$$x-=/D$$x8ki0$$xD>Fw$$xOm'&$$x[?_P$$xgn=<$$xs@w($$y#oTo$$y/B3_$$y:pmJ$$yFCK6$$yQr)}$$y^Ddq$$yisAV$$yuE{B$$z%tZ0$$z1G7w$$z<uqc$$zHHON$$zSw.:$$z`Ihy$$zkxCs$$zwK%>$${'y[P$${3L<o$${>zt0$${JMTD$${U|0g$${bNm$$${m}HT$${yP)T$$|*#c@$$|5QA,$$|A$y4$$|LRV{$$|X&5q$$|dSos$$|p'Ng$$|{U,Z$$},(g>$$}7ZI:$$}C.('$$}N[ao$$}Z+;S$$}fXu?$$}r,S+$$}}Z1r$%#.-k^$%#9[II$%#E/(5$%#P]a|$%#]0?h$%#h^yS$%#t1W?$%$$`6+$%$02or$%$;aM^$%$G4,I$%$Rbf5$%$_5C|$%$jc}h$%$v6[S$%%&e:?$%%27t+$%%=fQr$%%I90^$%%Tgii$%%a:H3$%%li&z$%%x;`f$%&(j>Q$%&4<wb$%&?kUM$%&K>49$%&Vln%$%&c?Kl$%&nn*W$%&z@dC$%'*oB/$%'6A{v$%'ApYb$%'MC8M$%'Xqr9$%'eDP%$%'ps.l$%'|EhW$%(,tFC$%(8G%/$%(Cu^v$%(OH<b$%(ZvvM$%(gIT9$%(rx3%$%)#Jll$%).yIw$%):L)A$%)Ezc-$%)QM@t$%)]{z`$%)iNX=$%)t}7)$%*%Opp$%*1#M{$%*<Q,c$%*H$fP$%*SRB0$%*`%{_$%*kSYJ$%*w'86$%+'Ttp$%+3(R[$%+>V1G$%+J)hJ$%+UWF6$%+b+'j$%+mXaS$%.9;d#$%.DjAk$%.P<{T$%.[kYA$%.h>8.$%.slqv$%/$?Oc$%//n.O$%/;@h<$%/FoF&$%/RB$n$%/^p^Z$%/jC<G$%/uqv4$%0&DS|$%01s2i$%0=ElR$%0HtJ?$%0TG),$%0`ubq$%0lH@^$%0wvzG$%1(IX4$%13x6|$%1?Jpf$%1JyNR$%1VL-?$%1bzg)$%1nMDq$%1y|#Z$%2*N]G$%25};4$%2AOty$%2M#Rf$%2XQ1O$%2e$k<$%2pRI)$%2|&'q$%3,Sa^$%38'?G$%3CTy4$%3O(V|$%3ZV5i$%3g)oU$%3rWMB$%4#+,,$%4.Xet$%4:,Ca$%4EY}M$%4Q-[:$%4][:'$%4i.so$%4t]QX$%5%00E$%50^j/$%5<1Gw$%5G`&a$%5S2`M$%5_a>:$%5k3x'$%5vbUo$%6'54[$%62cnH$%6>6L5$%6afBP$%6m8|=$%6xgZ*$%7):8r$%74hr_$%7@;PK$%7Kj/5$%7W<h}$%7ckFj$%7o>%V$%7zl_C$%8+?=-$%86mvu$%8B@Tb$%8Mo3N$%8YAm;$%8epK($%8qC)p$%8|qc]$%9-DAI$%98r{6$%9DEY#$%9Ot7k$%9[FqW$%9guOD$%9sH.1$%:#vgy$%:/IEf$%::x$R$%:FJ^?$%:Qy<,$%:^Kut$%:izSa$%:uM2M$%;%{jb$%;1NHQ$%;<}(i$%;HObU$%;T#@B$%;`Pz/$%;l$Ww$%;wR6d$%<(%pJ$%<3SN.$%<?'-$$%<JTfl$%<V(DX$%<bV#E$%<n)]2$%<yW:h$%=**rT$%=5XO{$%=A,17$%=LYk$$%BcF^%$%Bnu;m$%BzKyb$%C*zWO$%C6M6=$%CA{p+$%CMNMt$%CX},b$%CeOfO$%Cpz@5$%C}/]@$%D-4mF$%D8R:s$%FnC)t$%GLt7T$%GXFq]$%G{wh^$%JvX;$$%K'+tW$%K2YR@$%K>,0u$%KIYj_$%Km.a8$%Kx]?$$%Mq8h{$%M|gFg$%N-;&3$%N8i_x$%ND<=b$%NOjwK$%N[<TT$%Ngk3>$%Ns=m($%O#lJ9$%O/@W($%O:mbj$%OQnzJ$%O^AX3$%Oip6}$%OuBpH$%P%rO'$%PHEEJ$%PSt$6$%PwGtN$%Q'vR;$%QJJHZ$%QUy'S$%QbKa?$%Qmz?($%R){Vv$%RLOLr$%S)9@F$%S4gz2$%S@:Wy$%SW;pN$%So=-$$%Szkfk$%T+>DV$%T6m#B$%TB?].$%TMn:u$%TY@ta$%TeoRL$%TqB18$%T|pk$$%VI65)$%VTdnn$%W49|[$%W?hZE$%Wz=i3$%X*lFx$%XM@=6$%XXnv{$%X|Bm9$%Y,qK#$%YOEA<$%YZs{&$%Z#Gq?$%Z.vO)$%[SOIJ$%[`#(4$%]'QyM$%]3%W7$%]UTMP$%]b(,:$%^)V}S$%^5*[=$%^WYQV$%^d-0@$%_+]&Y$%_7/`C$%_Y_U]$%_f24F$%`-b*`$%`94dI$%`DcB3$%`P5|$$%`[dYi$%`h78R$%a/g.l$%a;9hU$%a^i^o$%aj<<X$%b1l2r$%b=>l[$%b`nbu$%blA@_$%c3q6x$%c?Cpb$%cbsf{$%cnFDe$%ddxk'$%dpKHl$%d{z'U$%e)a54$%e53ny$%e@bLe$%eL5+N$%eWce:$%ed6C$$%eod|k$%e{7ZT$%rv8,W$%s=g}o$%sI:_D$%sTi=%$%sa;us$%sljS_$%sx=2J$%t(kl6$%t4>I}$%t?m)F$%tK?c2$%tVn@y$%tc@z>$%tnoXb$%tzB6K$%u*pp7$%u6CN#$%uAr,j$%ueF#,$%upt[s$%u|G:_$%v,utJ$%v8HR6$%vCw0}$%vOIji$%vZxHT$%vgK'@$%vrya,$%w#L>s$%w.zx`$%w:MVK$%wE|57$%x<RZ[$%xH&9H$%xSSs5$%x`'P}$%yJ+=[$%yUXwG$%zL0Ak$%zW^{X$%z{2s-$&(GZzG$&(S.X4$&(_]6p$&(k/pX$&(v_OH$&)2`t=$&)m6(n$&)xdc($(5P2cZ$(8yqf&$(o,lU^$(o8?98$(oCmr6$(oZo/Z$(ogG,G$(orpG0$(p#C%t$(pEsig$(pQET)$(p]t2t$(piFmN$(ptuJM$(q%H)5$(q0vbx$(q<IAB$(qGwv{$(qSJXr$(q_y7&$(qkKq-$(r2{g-$(r>^JQ$(rJ'7A$(rUO]G$(rb2@k$(rmPu;$(ry3X?$(s)R-;$(sL&}&$(sWTaW$(sd7Dr$(t+W5`$(t7*or$(tBXMY$(tN1JD$(tYYf.$(tf-CS$(tq]?P$(u-]9s$(uP109$(v$BeO$(v/qCM$,/S)sk$,/k+0@$,1cbYa$,BL-6a$,BWZpL$--[GEN$--gv$:$-4jkbo$-5&lzD$-64D]4$-6VtRN$-=7:?k$-=N;W@$-=Yj6,$-]`|Ke$-]lO*P$-^(PB&$.#<;:L$.#Git8$/;WS%{$II<%)$$IIGRbk$IIS&@V$II_SzB$IIk'X.$IIvU6u$IJ'(pa$IJ2VNL$Mt.T+u$Mt:'ea$MtEUCL$s8ypX]$s9*C7H$s95qq4$s9ADN{$s9Ls-g$s9XEgR$s9dtE>$sDp#9($sD{Pro$sE,$PZ$sE7R/F$sEC%i2$sENSFy$tI25,:$tIx8sq$tM.v_+$t_uF>q$u1^p'm$u1jBdN$u4AOES$u5CUE.$u8afid$u8m8K}$u8xg*B$u9)9dK$u94hAu$u9@:{{$u9KiYI$u;gtzC$u<izyy$u@,0BS$u@7^%m$u@C0_2$u@N_=;$u@Z1ve$u@f`Tk$u@r339$uC2>S3$uD4DRi$uGQTwC$uG^'Y]$uGiU7}$uGu(r+$uH%VOT$uH1*.Z$uH<Wh)$uJWd-#$uKYj,X$uNwzP3$uO(L3L$uO3zlm$uO?MJv$uOJ|)D$uOVNcJ$uOb}@t$uR#-an$uS%3aH$uVBD*#$uVMqh<$uVYDE]$uVes$f$uVqE^4$uV|t<:$uW-Fud$x`)[sX$x`L5uB$x`W_I4$x`d2&O$x`o``;$x`{3?]$xa+axg$xa74Vq$xc$=Eq$xd1q)T$xd=Cb^$xdHr@F$xdTDz:$xd`sXq$xdlKAH$xdwtqJ$}_NhUd$}_Z;4P$}_r<L=$}_}k*l$}`.=dP$}`9lBD$}`E>|A$}a$p.q$}a0Bha$}a;qFR$}aGD%0$}aRr_'$}a_E<Z$}ajsvG$}b2GlY$}b=vJE$}bII)5$}bTwb|$}baJ@h$}blx{+$}bxKYb$}c(z82$}c4LqD$}cKN-+$}cV|ft$}co##c$}d6Qta$}dMS1Q$}e-)?&$}e8Vxq$}eD*Vc$}eOX5@$}e[+o7$}es-+W$}f:[|j$}fQ^9E$}fi_Px$}g`5w)$}h>g)q$}hUhAb$}hmiY/$}i)jq`$}i5=O6$}i@l.&$}iWmEP$}id@$G$}i{A;h$}jBq1z$}jYrIU$}jqsb-$}k-t{'$}kDv6e$}k[wMK$}khJ,9$}l$KD($}lF{:&$}lRMsu$}l^|Qr$}ljO0T$}m=Q`F$}mI%>6$}mTRx($}ma&Ua$}mlT4W$}n(UKx$}nK*B/$}nc+Yf$}nnY8Q$}nz,r=$}o*ZP[$}oA[ic$}op_<I$}o|1v6$}pCalQ$}pO4J6$}pZc)*$}pg5c'$}qEfpV$}qQ9NF$}q]h-8$}qi:fq$}qtiDh$}r%<#@$}r0j]-$}rS>R?$}r_m1+$}rk?jv$}rvnHb$}s'A'M$}smDnl$}sxsLY$}t)F+F$}t@GC3$}tKu|b$}tWHZF$}tcw9:$}toIs7$}uM{%g$}uYM_V$}ue|=H$}uqNw&$}u|}Tx$}v-P3P$}v9#m=$}v[RcO$}vh&A;$}vsS{+$}w$'Xr$}w/U7^%#gFB0k%#gQpjV%#g^CHB%#gir'.%#guD`u%#h%s>a%#h1ExL%#h<tV8%#hHG5$%#hSunk%#h`HLV%#iJP=6%#iV#w#%#ibQTk%#in%3W%#iyRmD%#j*&K1%#j5T)y%#jA'cf%#jLUAR%#jX({?%#jdVY,%#jp*7t%#j{Wqa%#k,+OM%#k7Y.:%#kC,h'%#kNZEo%#kZ.$[%#kf[^H%#kr/<5%#k}]u}%#l.0Sj%#l9_2V%#lE1lC%#lP`J0%#l]3(x%#lhabe%#lvwT0%#m'J3)%#m01Sx%#m;`2d%#ppqnt%#p|D?8%#q,s+I%#q8Ee5%#qCxG)%#qOF|i%#ty+$4%#u)X]{%#u5,;g%#ylB{{%$-./YZ%$-9^8F%$-Gy_F%$/5)($%$/@VL}%$/L)q=%$/WVEJ%$/d*yr%$/oXv^%$/{.+2%$0+Z3@%$07-N1%$0B[pd%$0N/ni%$0Y^+e%$0f0-X%$0q_2%%$0}1B{%$1-`[#%$192]*%$1Db[U%$1P5#2%$1[dDs%$1h5DQ%$1scpq%$2$7A#%$2/eV6%$2;87,%$2Ff33%$2R8m&%$2^iS9%$2j:V`%$2uhcc%$3&;Qs%$31j[R%$3=>Xv%$3Hkr&%$3T?7e%$3`mt9%$3l?>^%$3wnib%$4(A26%$43okz%$4?Bs$%$4JpGv%$4VC/z%$4bs_6%$5>]$,%$5J/]t%$5U^;a%$5b0uM%$5m_S:%$5y22'%$6)`ko%$653I[%$6@b(H%$7EQ@a%$7Q$X<&)F[1<.&)Fg_un&)Fs2Sa&)G#nvI&)G/3oE&)G:bN#&)GF5,u&)GQcgK&)G^6FS&)Gie%]&)Gu7`:&)H%f=g&)H18&?&)H<uEM&)HH:5H&)HSho9&)H`;M3&)Hkj,0&)HwJP)&)I'jKu&)I3=}8&)I>l[H&)IJM%Z&)IUmt&&)Ib@Qx&)Imo(Y&)IyAjS&)J)pHF&)J5U:$&)J@qaZ&)JLD?R&)JWr%F&)JdEW_&)Jot6S&)J{Fpj&)K+uNX&)K7G3i&)KBvg}&)KNIEi&)KYx$n&)KfJ^n&)L-zTH&)L9M3e&)LD{mV&)LPNKI&)L[}*L&)LhOd@&)Lt#B,&)M$P{q&)M0$YZ&)M;a,1&)MG&jK&)MRSPd&)M_'/c&)Mjc_]&)Mv(GB&)N&V&2&)N2)`1&)N=W?Y&)NI*x7&)NTXV1&)Na,5;&)NlYo`&)Nx-NC&)O([-G&)O4.gu&)O?]Eo&)OK0$z&)OV^^d&)Oc1<c&)On_v_&)Oz2TP&)P*a3I&)P63pz&)PAbKb&)PM5-N&)PXce&&)Pe6C3&)PpdpB&)P|7bf&)Q,f==&)Q88wM&)QCgUP&)QO:2m&)QZhnI&)Qg;L2&)Qrj,=&)R#JiY&)R.kDW&)R:>#F&)REl]?&)RQ?;=&)R]mu/&)Ri@SY&)Rt}8v&)S%OsG&)S0pKG&)S<C*a&)SGqdV&)SSDAK&)S_r|j&)SkDO^&)Svs.U&)T'Ftp&)T2uS5&)T>H1z&)TJ)ur&)TUIJy&)Tax)x&)TmJcq&)TxyAg&)U)Z,E&)U4zYF&)U@M87&)UK{{D&)UWNP'&)Uc{{Z&)UoOi9&)U{#G1&)V+Q&n&)V7$`$&)VBaOt&)VN%yT&)VYbhI&)Vf'6S&)VqTp:&)V}(N5&)WDV4D&)WP+$_&)W[X^t&)Wh,<s&)WsYw.&)X$,Bd&)X/jJi&)X;-ZQ&)XF]Kx&)XR0*e&)X^^dQ&)Xj1BO&)XurA9&)Y&2ZW&)Y1oSX&)Y=B2B&)YHcZJ&)YT50#&)Y`cih&)Yl54H&)Ywsm=&)Z(Gx-&)Z3f>O&)Z?8xB&)ZJfBP&)ZV:5E&)Zbhoc&)Zn;MV&)Zyj,c&)[*<g{&)[5j0#&)[A<iI&)[Ll^K&)[XM]=&)[dmvR&)[p@Ud&)[{o4Q&)],An=&)]7pL%&)]CC+=&)]Nqe;&)]ZDCI&)]fr}%&)]rEZu&)]}t:3&)^.Ft1&)^9uQz&)^EH1#&)^Pvjs&)^]IID&)^hx)(&)^tJc5&)_$yBA&)_0ZEG&)_;zY]&)_GM7`&)_R{r[&)__NPa&)_j}0Q&)_v_4N&)`'#Hd&)`2Q&J&)`>$_s&)`IP|^&)`U%yR&)`aSWQ&)`m'6Z&)`xToy&)a)'0-&)a4V.q&)a@)hx&)aKft5&)aW+&i&)acXcY&)ao,?H&)azXW@&)b+-We&)b6Yo^&)bB-M#&)bM[m;&)bY/K(&)be^gf&)bq1DE&)b|`n<&)c-1S$&)c8a<$&)cD3um&)cObS]&)c[53)&)cgclc&)csD}0&)d#c`y&)d/7dn&)d:fA<&)dF8}?&)dQg[]&)d^HkV&)diht9&)du;Pi&)e%j29&)e1;Ca&)e<kJ;&)eH>*,&)eSld^&)e`?DQ&)ek|S_&)ew@]X&)f'mkA&)f3Aus&)f?$.H&)fJC2z&)fUp?z&)fbDJl&)fms*(&)g5UY,&)gA(=w&)gLVrn&)gWvsS&)gdX4A&)gox1>&)g{Jk6&)h+yGo&)h7L(S&)hBzbf&)hNMA.&)hY{z<&)hfNXN&)hq}7G&)h}Oq>&)i.2/f&)i9Q,v&)iE$iL&)iPRGv&)i]$N]&)ihSaL&)it'?2&)j$dYq&)j0(TF&)j;V7=&)jG8Qb&)jRg0|&)j_+.S&)jjXiV&)jv,G%&)k&Z%g&)k2,(l&)k=[=j&)kI.x,&)kT]Uk&)ka050&)klkZF&)kx1NB&)l(nm,&)l42gn&)l?p-:&)lK4%t&)lVb_k&)lc5=p&)lnrd#&)lz6Ut&)m*e4s&)m6F]Z&)mAu=p&)mM9-b&)mXgg]&)me8d#&)mpi$J&)m|9{^&)n,hYG&)n8<wP&)nCkUO&)nO>4N&)nZlnL&)ng?L|&)nrlG&&)o#@fO&)o/#:3&)o:B#=&)oF$Rd&)oQC;C&)o^$J(&)oiDT^&)ou'0J&)p%TjK&)p1(Ih&)p<ECp&)pGs}f&)pSHCd&)p`*{e&)pkXYM&)pw,8_&)q'Yrc&)qIzjN&)qUMHd&)qaz>o&)qmNay&)qx{VO&)r)N6/&)r52]k&)r@Q8/&)rL$rW&)rWRQ'&)rd$Di&)rocqC&)r{'Hp&)s+e/1&)s77iF&)sBV?g&)sN)zR&)sYUku&)sf+7|&)sqXqp&)s},O_&)t-j;G&)t9<xN&)tDkV8&)tP/&K&)t[Zr=&)th?OF&)ts^z-&)u$1Wu&)u/^Fe&)u;B&j&)uFaQ-&)uR2>A&)u^bir&)uj5GV&)uud&^&)v&Evv&)v1e?:&)v=6+y&)vHfWs&)vT97=&)v`gqk&)vl8[S&)vwxHb&)w(K'k&)w3hR6&)w?L@w&)wJkah&)wVMYU&)wblyV&)wn?XK&)wyn7@&)x*P31&)x6#me&)xAB.Y&)xM%+d&)xXCF=&)xe$i4&)xpBfH&)x{s==&)y,Ewy&)y7r]<&)yCG5-&)yNtZ:&)yZWo4&)yg+M,&)yrWKV&)z#+*I&)z.K#m&)z9y]Y&)zELc'&)zPxyu&)z]MTJ&)zh|3.&)ztNm*&){${wT&){0P)m&){<#cX&){GQAL&){S${`&){_c&M&){k&82&){vSrT&)|''Q*&)|2U0_&)|>(hs&)|IVHB&)|U*'V&)|aWbV&)|m+=J&)|xXxQ&)}),V=&)}4Z57&)}@=;)&)}Kkx:&)}W>TB&)}cZfw&)}o0F*&)}z_$q&*#+1_#&*#6ovv&*#B2wE&*#Mq&=&*#Y21i&*#e`kV&*#qDy&&*#|sZ#&*$-4ay&*$8eD=&*$D8#3&*$Of](&*$[9:o&*$ggu>&*$s:Rb&*%#i2x&*%/;l5&*%:jK]&*%F=)O&*%Qkc}&*%^>B'&*%ijt{&*%u?ZV&*&%n9a&*&1>kZ&*&<oR9&*&HB1&&*&T%F}&*&`CIo&*&kr(`&*&wBWm&*''s@O&*'3C=Z&*'?):#&*'JVul&*'Ush-&*'bFE{&*'mw1d&*'yIl@&*()xKn&*(5K,o&*(A.IC&*(LLE>&*(W{$>&*(dM_(&*(o|=o&*({__@&*),.R-&*)7P5&&*)C#n[&*)NQLz&*)Z1)U&*)fRh#&*)r&Fr&*)}dv9&**.7T>&**9UA#&**E({k&**PVYu&**]:,t&**hWrR&**t+SK&*+;ZJM&*+G.-L&*+R[gR&*+_?>W&*+j^(4&*+v.<s&*,&_@4&*,2Aro&*,=^4'&*,I39J&*,T`)r&*,a4R$&*,ls0J&*,xElU&*-(a}+&*-44Zx&*-?ebt&*-KHF+&*-VdQr&*-cI`1&*-nh7F&*-z:q0&*.*iO8&*.6L7E&*.Ajil&*.M:yX&*.Xl',&*.e>b:&*.pm@?&*.|?zf&*/,l.+&*/8QK#&*/Cot)&*/OBU3&*/Zq6&&*/gA>d&*/roxm&*0#E-N&*0/)&;&*0:Co5&*0F*>F&*0QW{+&*0^+Z>&*0iHxk&*0tu#%&*1%J5}&*10xol&*1<KM]&*1Gz,P&*1SLfA&*1_{DP&*1k_Fr"
+const tbl_decomp_pool_count: usize = 4602usize
+const tbl_decomp_pool: view[]u8 = "##C#+[##C#+W##C#+T##C#+{##T$$j##W##T$$j##U##V$$j##W##e#+S##e#+T##e#+U##e#+V##e#+[##e#+^##g#+{##i#+S##i#+T##i#+U##i#+[##m#+S##m#+T##m#+U##m#+[##r#+V##s#+S##s#+T##s#+U##s#+V##s#+[##y#+S##y#+T##y#+U##y#+[##}#+T#$*#+S#$*#+T#$*#+U#$*#+V#$*#+[#$*#+^#$,#+{#$.#+S#$.#+T#$.#+U#$.#+[#$2#+S#$2#+T#$2#+U#$2#+[#$7#+V#$8#+S#$8#+T#$8#+U#$8#+V#$8#+[#$>#+S#$>#+T#$>#+U#$>#+[#$B#+T#$B#+[##e#+W#$*#+W##e#+Y#$*#+Y##e#+|#$*#+|##g#+T#$,#+T##g#+U#$,#+U##g#+Z#$,#+Z##g#+`#$,#+`##h#+`#$-#+`##i#+W#$.#+W##i#+Y#$.#+Y##i#+Z#$.#+Z##i#+|#$.#+|##i#+`#$.#+`##k#+U#$0#+U##k#+Y#$0#+Y##k#+Z#$0#+Z##k#+{#$0#+{##l#+U#$1#+U##m#+V#$2#+V##m#+W#$2#+W##m#+Y#$2#+Y##m#+|#$2#+|##m#+Z##m##n#$2#$3##n#+U#$3#+U##o#+{#$4#+{##p#+T#$5#+T##p#+{#$5#+{##p#+`#$5#+`##p#%&#$5#%&##r#+T#$7#+T##r#+{#$7#+{##r#+`#$7#+`#*j#$7##s#+W#$8#+W##s#+Y#$8#+Y##s#+_#$8#+_##v#+T#$;#+T##v#+{#$;#+{##v#+`#$;#+`##w#+T#$<#+T##w#+U#$<#+U##w#+{#$<#+{##w#+`#$<#+`##x#+{#$=#+{##x#+`#$=#+`##y#+V#$>#+V##y#+W#$>#+W##y#+Y#$>#+Y##y#+^#$>#+^##y#+_#$>#+_##y#+|#$>#+|##{#+U#$@#+U##}#+U#$B#+U##}#+[#$##+T#$C#+T#$##+Z#$C#+Z#$##+`#$C#+`##s#+o#$8#+o##y#+o#$>#+o##h#'8##h#'9#$-#'9##p##n##p#$3#$5#$3##r##n##r#$3#$7#$3##e#+`#$*#+`##m#+`#$2#+`##s#+`#$8#+`##y#+`#$>#+`#%K#+W#%l#+W#%K#+T#%l#+T#%K#+`#%l#+`#%K#+S#%l#+S#%3#+W#%S#+W#)-#+W#).#+W#%5#+W#%U#+W##k#+`#$0#+`##o#+`#$4#+`##s#+|#$8#+|#(K#+W#(L#+W#'s#+`#*?#+`#$3#+`##h#$###h#$C#$-#$C##k#+T#$0#+T##r#+S#$7#+S#%4#+T#%T#+T#%5#+T#%U#+T#%G#+T#%h#+T##e#+c#$*#+c##e#+e#$*#+e##i#+c#$.#+c##i#+e#$.#+e##m#+c#$2#+c##m#+e#$2#+e##s#+c#$8#+c##s#+e#$8#+e##v#+c#$;#+c##v#+e#$;#+e##y#+c#$>#+c##y#+e#$>#+e##w#+z#$<#+z##x#+z#$=#+z##l#+`#$1#+`##e#+Z#$*#+Z##i#+{#$.#+{#%E#+W#%f#+W#%D#+W#%e#+W##s#+Z#$8#+Z#)5#+W#)6#+W##}#+W#$B#+W##C#+Y##C#+Z##C#+^##C#+|##C#+V##C#+_#+[#+T##C#,>#$r#+T#-0#+T#-4#+T#-6#+T#-8#+T#->#+T#-D#+T#-H#+T#-j#+T#-8#+[#-D#+[#-P#+T#-T#+T#-V#+T#-X#+T#-k#+T#-X#+[#-e#+[#-_#+T#-e#+T#-i#+T#-r#+T#-r#+[#.Z#+S#.Z#+[#.X#+T#.K#+[#.`#+T#.^#+S#.i#+Y#.^#+Y#/##+Y#.{#+S#.{#+[#.y#+T#/A#+[#/%#+T#/##+S#/.#+Y#/`#+c#/a#+c#.[#+Y#.|#+Y#.U#+Y#.v#+Y#.U#+[#.v#+[#.Z#+Y#.{#+Y#0j#+[#0k#+[#.[#+[#.|#+[#.]#+[#.}#+[#.^#+W#/##+W#.^#+[#/##+[#.d#+[#/)#+[#0z#+[#0{#+[#.s#+[#/8#+[#.i#+W#/.#+W#.i#+[#/.#+[#.i#+_#/.#+_#.m#+[#/2#+[#.q#+[#/6#+[#2B#2`#4P#4}#4P#5##4r#5##4P#5$#4t#5##4P#5C#4r#5C#6<#5C#4t#5C#6J#5##66#5##6G#5##='#=;#=/#=;#=2#=;#<o#=;#<p#=;#<q#=;#<v#=;#<{#=;#<|#=;#=*#=;#=.#=;#>m#>d#>m#>}#>F#>b#>G#>b#>T#>b#@##@-#@)#@-#?b#@-#?c#@-#?h#@-#?w#@-#C*#C9#C*#B|#C*#C:#B_#Bz#B`#Bz#Cv#Da#DO#DG#DP#DG#DO#Da#Ev#F+#G:#GP#GA#GP#GA#GQ#GA#G=#GE#GP#Hh#H`#Hi#H`#Hh#Hy#JF#J7#JF#J<#JI#J7#JF#JL#Ka#KE#M,#Ll#Le#LR#Le#LZ#NG#Oc#NQ#Oc#NV#Oc#N[#Oc#Na#Oc#NE#Oa#Nw#Nx#Nw#Nz#O^#O+#O^#O,#O_#O+#O_#O,#Nw#O+#O=#Oc#OG#Oc#OL#Oc#OQ#Oc#OV#Oc#O;#Oa#Pw#Q%#pq#qF#ps#qF#pu#qF#pw#qF#py#qF#p}#qF#qK#qF#qM#qF#qO#qF#qP#qF#qS#qF##e#+y#$*#+y##f#+Z#$+#+Z##f#+w#$+#+w##f#,*#$+#,*#%6#+T#%V#+T##h#+Z#$-#+Z##h#+w#$-#+w##h#,*#$-#,*##h#+{#$-#+{##h#,&#$-#,&#&'#+S#&(#+S#&'#+T#&(#+T##i#,&#$.#,&##i#,)#$.#,)#)/#+Y#)0#+Y##j#+Z#$/#+Z##k#+W#$0#+W##l#+Z#$1#+Z##l#+w#$1#+w##l#+[#$1#+[##l#+{#$1#+{##l#,'#$1#,'##m#,)#$2#,)#%>#+T#%_#+T##o#+T#$4#+T##o#+w#$4#+w##o#,*#$4#,*##p#+w#$5#+w#yx#+W#yy#+W##p#,*#$5#,*##p#,&#$5#,&##q#+T#$6#+T##q#+Z#$6#+Z##q#+w#$6#+w##r#+Z#$7#+Z##r#+w#$7#+w##r#,*#$7#,*##r#,&#$7#,&#%D#+T#%e#+T#%D#+[#%e#+[#&b#+S#&c#+S#&b#+T#&c#+T##t#+T#$9#+T##t#+Z#$9#+Z##v#+Z#$;#+Z##v#+w#$;#+w#zA#+W#zB#+W##v#,*#$;#,*##w#+Z#$<#+Z##w#+w#$<#+w#&p#+Z#&q#+Z#&v#+Z#&w#+Z#zI#+Z#zJ#+Z##x#+Z#$=#+Z##x#+w#$=#+w##x#,*#$=#,*##x#,&#$=#,&##y#+x#$>#+x##y#,)#$>#,)##y#,&#$>#,&#'##+T#'$#+T#'%#+[#'&#+[##z#+V#$?#+V##z#+w#$?#+w##{#+S#$@#+S##{#+T#$@#+T##{#+[#$@#+[##{#+Z#$@#+Z##{#+w#$@#+w##|#+Z#$A#+Z##|#+[#$A#+[##}#+Z#$B#+Z#$##+U#$C#+U#$##+w#$C#+w#$##,*#$C#,*#$1#,*#$=#+[#$@#+^#$B#+^#$*#*l#':#+Z##e#+w#$*#+w##e#+]#$*#+]#%1#+T#%Q#+T#%1#+S#%Q#+S#%1#+]#%Q#+]#%1#+V#%Q#+V#{-#+U#{.#+U#%r#+T#%s#+T#%r#+S#%s#+S#%r#+]#%s#+]#%r#+V#%s#+V#{-#+Y#{.#+Y##i#+w#$.#+w##i#+]#$.#+]##i#+V#$.#+V#%9#+T#%Y#+T#%9#+S#%Y#+S#%9#+]#%Y#+]#%9#+V#%Y#+V#{E#+U#{F#+U##m#+]#$2#+]##m#+w#$2#+w##s#+w#$8#+w##s#+]#$8#+]#%C#+T#%d#+T#%C#+S#%d#+S#%C#+]#%d#+]#%C#+V#%d#+V#{Y#+U#{Z#+U#'[#+T#']#+T#'[#+S#']#+S#'[#+]#']#+]#'[#+V#']#+V#'[#+w#']#+w##y#+w#$>#+w##y#+]#$>#+]#'k#+T#'l#+T#'k#+S#'l#+S#'k#+]#'l#+]#'k#+V#'l#+V#'k#+w#'l#+w##}#+S#$B#+S##}#+w#$B#+w##}#+]#$B#+]##}#+V#$B#+V#-P#+g#-P#+h#|3#+S#|4#+S#|3#+T#|4#+T#|3#,;#|4#,;#-0#+g#-0#+h#|;#+S#|<#+S#|;#+T#|<#+T#|;#,;#|<#,;#-T#+g#-T#+h#|C#+S#|D#+S#|C#+T#|D#+T#-4#+g#-4#+h#|K#+S#|L#+S#|K#+T#|L#+T#-V#+g#-V#+h#|S#+S#|T#+S#|S#+T#|T#+T#|S#,;#|T#,;#-6#+g#-6#+h#|[#+S#|]#+S#|[#+T#|]#+T#|[#,;#|]#,;#-X#+g#-X#+h#|d#+S#|e#+S#|d#+T#|e#+T#|d#,;#|e#,;#-8#+g#-8#+h#|l#+S#|m#+S#|l#+T#|m#+T#|l#,;#|m#,;#-_#+g#-_#+h#|t#+S#|u#+S#|t#+T#|u#+T#->#+g#->#+h#||#+S#|}#+S#||#+T#|}#+T#-e#+g#-e#+h#})#+S#}*#+S#})#+T#}*#+T#})#,;#}*#,;#-D#+h#}2#+S#}2#+T#}2#,;#-i#+g#-i#+h#}9#+S#}:#+S#}9#+T#}:#+T#}9#,;#}:#,;#-H#+g#-H#+h#}A#+S#}B#+S#}A#+T#}B#+T#}A#,;#}B#,;#-P#+S#-T#+S#-V#+S#-X#+S#-_#+S#-e#+S#-i#+S#|3#,>#|4#,>#|5#,>#|6#,>#|7#,>#|8#,>#|9#,>#|:#,>#|;#,>#|<#,>#|=#,>#|>#,>#|?#,>#|@#,>#|A#,>#|B#,>#|S#,>#|T#,>#|U#,>#|V#,>#|W#,>#|X#,>#|Y#,>#|Z#,>#|[#,>#|]#,>#|^#,>#|_#,>#|`#,>#|a#,>#|b#,>#|c#,>#}9#,>#}:#,>#};#,>#}<#,>#}=#,>#}>#,>#}?#,>#}@#,>#}A#,>#}B#,>#}C#,>#}D#,>#}E#,>#}F#,>#}G#,>#}H#,>#-P#+Y#-P#+W#}I#,>#-P#,>#-K#,>#-P#,;$#5#,>#-0#+Y#-0#+W#-0#+S#-0#,>##C#+g##C#,;#$r#,;#}M#,>#-V#,>#-M#,>#-V#,;$#E#,>#-4#+S#-6#+S#-6#,>$#>#+S$#>#+T$#>#,;#-X#+Y#-X#+W#-j#+S#-X#,;#-j#,;#-8#+Y#-8#+W#-8#+S$$##+S$$##+T$$##,;#-e#+Y#-e#+W#-k#+S#-a#+g#-a#+h#-e#,;#-k#,;#-D#+Y#-D#+W#-D#+S#-@#+h#$r#+S#}U#,>#-i#,>#-n#,>#-i#,;$#v#,>#->#+S#-H#+S#-H#,>##C#+h##C#,,##Q##Q##Q##Q##Q$$W$$W$$W$$W$$W$$Z$$Z$$Z$$Z$$Z##D##D##C#+X##c##c##c##D##D##c$$W$$W$$W$$W##v#$<#$*##R#$,#$*##R#$<#$z##g#$,##R#$8#$,##R#$>#$z##j##r#$8##w##q##x##i##p##x##q##j##e##|##T$$j##Z##T$$j##]##T$$j##T##S##T$$j##V##U$$j##V##T$$j##X##U$$j##X##V$$j##X##W$$j##X##T$$j##Y##X$$j##Y##T$$j##[##V$$j##[##X$$j##[##Z$$j##[##T$$j##m##m##m##m##m##m##z##z##m##z##m##m##z##m##m##m##m##|##|##m##|##m##m#$2#$2#$2#$2#$2#$2#$?#$?#$2#$?#$2#$2#$?#$2#$2#$2#$2#$A#$A#$2#$A#$2#$2##S$$j##V$(M#,1$(O#,1$(Q#,1$)3#,1$)7#,1$)5#,1$)g#,1$)l#,1$)o#,1$*,#,1$*.#,1$*4$*4$*4$*4$*4$*7$*7$*7$*7$*7$*E#,1$*L#,1$*N#,1$*Q#,1##a#,1$*k#,1$*V#,1##`#,1##b#,1$*n#,1$*o#,1$*|#,1$*}#,1$+%#,1$+&#,1$+)#,1$+*#,1$+1#,1$+2#,1$+5#,1$+6#,1$+Q#,1$+W#,1$+X#,1$+Z#,1$++#,1$+,#,1$+@#,1$+A#,1$+b#,1$+c#,1$+d#,1$+e#,1##T##S##T##T##T##U##T##V##T##W##T##X##T##Y##T##Z##T##[##T##]##U##S##K##T##L##K##U##L##K##V##L##K##W##L##K##X##L##K##Y##L##K##Z##L##K##[##L##K##]##L##K##T##S##L##K##T##T##L##K##T##U##L##K##T##V##L##K##T##W##L##K##T##X##L##K##T##Y##L##K##T##Z##L##K##T##[##L##K##T##]##L##K##U##S##L##T##Q##U##Q##V##Q##W##Q##X##Q##Y##Q##Z##Q##[##Q##]##Q##T##S##Q##T##T##Q##T##U##Q##T##V##Q##T##W##Q##T##X##Q##T##Y##Q##T##Z##Q##T##[##Q##T##]##Q##U##S##Q##K#$*##L##K#$+##L##K#$,##L##K#$-##L##K#$.##L##K#$/##L##K#$0##L##K#$1##L##K#$2##L##K#$3##L##K#$4##L##K#$5##L##K#$6##L##K#$7##L##K#$8##L##K#$9##L##K#$:##L##K#$;##L##K#$<##L##K#$=##L##K#$>##L##K#$?##L##K#$@##L##K#$A##L##K#$B##L##K#$C##L$*4$*4$*4$*4##^##^##a##a##a##a##a##a$Bw#,1$RD$S8$RF$S8$RH$S8$RJ$S8$RL$S8$RN$S8$RP$S8$RR$S8$RT$S8$RV$S8$RX$S8$RZ$S8$R^$S8$R`$S8$Rb$S8$Ri$S8$Ri$S9$Rl$S8$Rl$S9$Ro$S8$Ro$S9$Rr$S8$Rr$S9$Ru$S8$Ru$S9$R?$S8##C$S8##C$S9$S<$S8$S'$S)$SJ$S8$SL$S8$SN$S8$SP$S8$SR$S8$ST$S8$SV$S8$SX$S8$SZ$S8$S]$S8$S_$S8$Sa$S8$Sd$S8$Sf$S8$Sh$S8$So$S8$So$S9$Sr$S8$Sr$S9$Su$S8$Su$S9$Sx$S8$Sx$S9$S{$S8$S{$S9$SE$S8$T4$S8$T5$S8$T6$S8$T7$S8$TB$S8$SR$Sh##K#SC##L##K#SE##L##K#SF##L##K#SH##L##K#SI##L##K#SJ##L##K#SL##L##K#SN##L##K#SO##L##K#SQ##L##K#SR##L##K#SS##L##K#ST##L##K#SU##L##K#SC#TJ##L##K#SE#TJ##L##K#SF#TJ##L##K#SH#TJ##L##K#SI#TJ##L##K#SJ#TJ##L##K#SL#TJ##L##K#SN#TJ##L##K#SO#TJ##L##K#SQ#TJ##L##K#SR#TJ##L##K#SS#TJ##L##K#ST#TJ##L##K#SU#TJ##L##K#SO#TW##L##K#SN#TR#SO#TN#U:##L##K#SN#TR#SU#TW##L##K%Lr##L##K%NI##L##K%L{##L##K%g(##L##K%NQ##L##K%VZ##L##K%Lu##L##K%VX##L##K%Mu##L##K%[m##L##K&:)##L##K&Ti##L##K&Hj##L##K&:I##L##K'Yi##L##K%gm##L##K&6o##L##K&==##L##K&:*##L##K&nr##L##K%_*##L##K&ZZ##L##K'K$##L##K&o6##L##K%Z9##L##K%OF##L##K%`?##L##K%s|##L##K&h2##L##K%Oe##L##K'KJ##L##K%]%##L##K&oF##L##K%Ou##L##K',S##L##K',]##L##t##x##i##U##T##U##U##U##V##U##W##U##X##U##Y##U##Z##U##[##U##]##V##S##V##T##V##U##V##V##V##W##V##X#SC#TJ#SE#TJ#SF#TJ#SH#TJ#SI#TJ#SJ#TJ#SL#TJ#SN#TJ#SO#TJ#SQ#TJ#SR#TJ#SS#TJ#ST#TJ#SU#TJ#SQ#TJ#UF#SC#TR#SO#TW#SN#T^#SN#TW##V##Y##V##Z##V##[##V##]##W##S##W##T##W##U##W##V##W##W##W##X##W##Y##W##Z##W##[##W##]##X##S##T&:)##U&:)##V&:)##W&:)##X&:)##Y&:)##Z&:)##[&:)##]&:)##T##S&:)##T##T&:)##T##U&:)##l#$0#$.#$;#$0#$.##z##p##x##h%OG%`O$SA$Sq$TA$Sh$SA$T0$Su$S@$SA$T8$Sz$SA$SA$TA$T0$SC$Sk$T8$SO$SC$T8$Sa$SE$SH$T8$SG$SX$SN$TA$Si$SG$TA$SJ$TA$SI$T8$SX$SI$TA$T%$SJ$SC$T/$SJ$T.$Sc$Sh$SJ$T2$T/$TA$SK$T2$T8$SK$T8$T#$SM$SK$SM$Sk$TA$SL$T*$T/$TA$SM$T0$S`$TA$SL$T2$SL$T2$SO$T.$T%$SL$T2$T&$TA$Sh$T0$SL$T2$T4$Sc$Sh$SO$T.$T%$SO$T.$T%$Sh$T8$SN$T0$S[$SC$T2$SN$T2$TA$Sm$SP$TA$SX$SR$T0$Sj$SR$TA$S}$ST$SC$SN$T0$ST$T8$Sa$TA$T%$SV$T/$T8$SO$SZ$T8$Sa$SZ$T8$Sh$S`$TA$SX$Sg$SV$Si$T0$Sh$T8$Sj$Sn$Sn$Sc$Sh$So$SC$Sd$Sq$TA$SZ$T8$Sh$Sq$TA$Sd$Sp$TA$T1$T0$St$SA$SX$Sh$T0$St$SN$T0$St$SR$Ss$T0$Su$S@$T.$Sc$Si$Su$SB$TA$Sh$Sv$Sc$SV$SF$T0$Su$T.$T8$Sx$SN$S_$TA$T0$Sz$S]$Sz$Sk$Sr$Sx$T0$Sd$Sz$T8$SX$Sz$TA$SW$Sy$TA$S_$S}$SC$T8$Sh$S|$T0$Sh$S{$T8$S}$T8$Si$S{$TA$T0$S{$TA$T8$T#$SC$SN$T2$T#$SC$T0$T#$Sc$So$T#$T0$SN$T#$T8$SV$T,$T8$T$$SN$T2$T8$T$$T/$T$$T/$Sp$TA$T0$T&$SK$T&$SK$Sh$T8$T&$TA$Sh$T0$T)$TA$Si$T)$TA$T0$T+$SA$T8$T/$Sc$Sh$T0$T/$T.$T0$St$TA$T0$TA$Sv$T0$T1$T%$T1$T8$Sh$SQ$T8$T4$Sc$Sh##S&U]##T&U]##U&U]##V&U]##W&U]##X&U]##Y&U]##Z&U]##[&U]##]&U]##T##S&U]##T##T&U]##T##U&U]##T##V&U]##T##W&U]##T##X&U]##T##Y&U]##T##Z&U]##T##[&U]##T##]&U]##U##S&U]##U##T&U]##U##U&U]##U##V&U]##U##W&U]#$1##t#$*#$-#$*##e##y#$+#$*#$;#$8##z#$9#$,#$-#$6#$-#$6#$|#$-#$6#$}##m##y%|_&+x&7]%`O%mX&FL&7=&J<&==&#F%P#&nr#$9##e#$7##e#-[##e#$6##e#$4##e##o##f##q##f##k##f#$,#$*#$5#$4#$,#$*#$5#$9##j#$7##j#-[##j#-[#$0#$6#$0#$4#$0##l#$C#$4##l#$C##q##l#$C##k##l#$C##x##l#$C#-[$'*#$6$'*#$-$'*#$4$'*#$/#$6#$7#$6#-[#$6#$6#$6#$,#$6#$4#$6#$6#$6#$|#$,#$6#$|#$6#$|#$4#$6#$|#$6#$6#$}#$,#$6#$}#$6#$}#$4#$6#$}#$6$)y#$<#$6$)y#$<#$|##t#$*#$4##t#$*##q##t#$*##k##t#$*#$;#$*#$-#$;#$*#$-$)y#$<#$;#$*#$-$)y#$<#$|#$9#$<#$7#$<#-[#$<#$6#$<#$9##z#$7##z#-[##z#$6##z#$4##z##q##z#$9##{#$7##{#-[##{#$6##{#$4##{##q##{#$4#-H##q#-H#$*##Q#$6##Q##f#$:#$,#$,#$,#$-##g$)y#$4#$0##g#$8##Q#$-##f##k#$B#$1#$*##l##t#$2#$7##o##o##o##q#$4#$=#$5#$6#$5#$7#$5#$8#$0#$5#$A#$6#$+#$6#$2#$5#$6#$8#$5##t##l#$9##Q#$6##Q##t##t##q##t##v#$<#$;##w#$?##{#$+##z$)y#$6##e$)y#$6##T&6o##U&6o##V&6o##W&6o##X&6o##Y&6o##Z&6o##[&6o##]&6o##T##S&6o##T##T&6o##T##U&6o##T##V&6o##T##W&6o##T##X&6o##T##Y&6o##T##Z&6o##T##[&6o##T##]&6o##U##S&6o##U##T&6o##U##U&6o##U##V&6o##U##W&6o##U##X&6o##U##Y&6o##U##Z&6o##U##[&6o##U##]&6o##V##S&6o##V##T&6o#$0#$*#$5#$/#$/#$/#$2#$/#$5#$/#$/#$2#$/#$/#$5#':#$=#$<#$=#2Q#2S#2Q#2B#2Q#2H#2[#2S#2Q#2J#3]#37#3v#3:#3m#3D#3m#3E*xi#3D*xi#3E#3S#3:#3S#3;#3S#3?#3T#3?#3U#3?#3V#3?#3W#3?#3X#3?#3Y#3?#3[#3?#3]#3?#3^#3?#3_#3?#3`#3?#3b#3?#3d#3?#3e#3?#3g#3?#3h#3?#3j#3?#3k#3?#3l#3?#3m#3?#3n#3?#3X#3<#3T#3B#3_#3B#3h#3B#3S#3`#4O#4P#4O#6J#4O#4r#4O#6<#4O#6;#4O#6=#4O#6E#4O#4s#4O#4U#4O#4V#4O#4o#4O#4t#4Q#4U#4Q#4V#4Q#4W#4Q#4o#4Q#4s#4Q#4t#4S#4U#4S#4V#4S#4W#4S#4o#4S#4s#4S#4t#4T#4U#4T#4o#4T#4s#4T#4t#4U#4V#4U#4o#4V#4U#4V#4o#4W#4U#4W#4V#4W#4o#4]#4U#4]#4V#4]#4W#4]#4o#4_#4V#4_#4o#4`#4U#4`#4V#4`#4W#4`#4o#4a#4V#4a#4o#4b#4o#4c#4U#4c#4o#4d#4U#4d#4o#4k#4U#4k#4V#4k#4W#4k#4o#4k#4s#4k#4t#4l#4V#4l#4o#4l#4s#4l#4t#4m#4P#4m#4U#4m#4V#4m#4W#4m#4n#4m#4o#4m#4s#4m#4t#4n#4U#4n#4V#4n#4W#4n#4o#4n#4s#4n#4t#4o#4U#4o#4V#4o#4W#4o#4o#4o#4s#4o#4t#4p#4U#4p#4V#4p#4W#4p#4o#4p#4s#4p#4t#4q#4U#4q#4o#4q#4s#4q#4t#4t#4U#4t#4V#4t#4W#4t#4o#4t#4s#4t#4t#4Y#5?#4Z#5?#4s#5?##C#4v#4{##C#4w#4{##C#4x#4{##C#4y#4{##C#4z#4{##C#4{#5?#4O#4Z#4O#4[#4O#4p#4Q#4Z#4Q#4[#4Q#4p#4S#4Z#4S#4[#4S#4p#4T#4Z#4T#4[#4T#4p#4o#4P#4p#4Z#4p#4[#4p#4p#4t#4Z#4t#4[#4t#4p#4O#4W#4O#4q#4Q#4q#4S#4q#4_#4W#4n#4q#4p#4q#4q#5?#4t#4q#4T#4q#4]#4q#4^#4o#4^#4q#4j#4x#4{#4j#4y#4{#4j#4z#4{#4a#4s#4a#4t#4c#4s#4c#4t#4d#4s#4d#4t#4]#4s#4]#4t#4^#4s#4^#4t#4V#4s#4V#4t#4U#4s#4U#4t#4W#4s#4W#4t#4_#4s#4_#4t#4`#4s#4`#4t#4^#4U#4^#4V#4^#4W#4^#4Z#4]#4Z#4_#4Z#4`#4Z#4P#4u#4S#4U#4o#4S#4V#4U#4S#4V#4o#4S#4W#4o#4S#4o#4U#4S#4o#4V#4S#4o#4W#4U#4o#4V#4V#4o#4t#4V#4o#4s#4]#4V#4U#4]#4U#4V#4]#4U#4s#4]#4o#4V#4]#4o#4U#4]#4o#4o#4_#4V#4V#4_#4o#4o#4^#4V#4o#4^#4U#4t#4^#4o#4W#4^#4o#4o#4`#4V#4s#4`#4W#4o#4a#4o#4V#4a#4o#4o#4a#4o#4t#4c#4U#4o#4c#4o#4o#4c#4o#4s#4d#4o#4o#4d#4o#4t#4d#4o#4s#4k#4W#4o#4l#4o#4V#4l#4o#4o#4n#4V#4o#4n#4V#4t#4n#4V#4s#4n#4U#4U#4n#4W#4o#4n#4o#4V#4o#4V#4U#4o#4V#4o#4o#4V#4t#4o#4U#4V#4o#4U#4o#4o#4W#4U#4o#4W#4o#4o#4U#4W#4q#4o#4U#4q#4o#4o#4p#4V#4o#4p#4V#4s#4p#4U#4o#4p#4U#4s#4p#4o#4t#4p#4o#4s#4t#4o#4o#4Q#4W#4t#4S#4U#4t#4S#4U#4s#4S#4W#4t#4S#4W#4s#4S#4o#4t#4S#4o#4s#4U#4o#4t#4U#4V#4s#4U#4o#4s#4]#4W#4s#4_#4V#4t#4^#4V#4t#4`#4V#4t#4n#4U#4t#4n#4o#4t#4t#4V#4t#4t#4U#4t#4t#4o#4t#4o#4o#4t#4l#4o#4t#4p#4V#4t#4c#4o#4t#4m#4o#4t#4p#4U#4V#4o#4W#4t#4n#4U#4o#4m#4o#4o#4U#4V#4t#4V#4U#4t#4o#4U#4t#4k#4o#4t#4Q#4V#4t#4]#4W#4t#4p#4U#4t#4_#4n#6G#4l#4n#6G#4P#4n#4n#4q#4P#4m#4Q#4Z#4o#4V#4o#4X#4_#4n#4c#4o#4Z#4]#4r#4n#4c#4n#4t#4q#4r#4]#4n#4o#4_#4n#4s#4_#4n#4s##C#4P#4n#4n#4q##C#4c#4n#4t#4q##C#4r#4]#4n#4o#4U#4n##C#4U#4n#4P#4n#4q#4Z#6A#4P#4n##C#4u#4j#4u##C#4v##C#4w##C#4x#4j#4x##C#4y#4j#4y##C#4z#4j#4z##C#4{#4j#4{##C#4|#4j#4|#4n#4K#4n#4L#4n#4N#4n#4P+;f#+Z+;n#+Z+ZF+Zh+ZH+Zh+ZR+Zh+]*+[{+]++[{+c$+bv+c$+c4+c`+dL+cb+d>+ci+dE+cn+dL+dE+dE+dE+d;+dE+dL+g.+g/+g.+g%+g.+g2+iz+iq+i{+iq+ss+sn.1I.1I.1I.1T.1I.1J.1T.1J.1I.1K.1L.1J.1M.1J.1L.1K.TD.TD.T@.TD.TF.TD1c]1ck1c^1ck1ce1ct1ce1cu1ce1cv1ce1cw1ce1cx1de1ck1df1ck1dg1ct1dh1ct1dg1cu1dh1cu##S##Q##S##O##T##O##U##O##V##O##W##O##X##O##Y##O##Z##O##[##O##]##O##K##e##L##K##f##L##K##g##L##K##h##L##K##i##L##K##j##L##K##k##L##K##l##L##K##m##L##K##n##L##K##o##L##K##p##L##K##q##L##K##r##L##K##s##L##K##t##L##K##u##L##K##v##L##K##w##L##K##x##L##K##y##L##K##z##L##K##{##L##K##|##L##K##}##L##K#$###L$Qh##w$Qi##g##h##{#$###l##z##w##h##w##w##t##t##z##{##g##q##g##q##h##q##v##h##n$Ru$RD$SR$SR$Qh&:M$Qi$Qh%L{$Qi$Qh%NI$Qi$Qh%tD$Qi$Qh&U]$Qi$Qh&,a$Qi$Qh&h&$Qi$Qh%Zc$Qi$Qh&5:$Qi"
+const tbl_cf_runs_count: usize = 198usize
+const tbl_cf_runs: view[]u8 = "#+7Sy$Q#+e]?t|#,mhyG/#.]O5yk#0u{r?>#17]8F3#2#9Ju(#4+C_|F#4/Lk*d#4H#87*#4P3a]i#4T<KAc#4e]lS`#4if%bW#4qvoJx#4z+wHA#5+DXzi#5/Ln1@#53U'AR#57^;OM#5?nds-#5Cvy(@#5L,FHg#5P4ZXv#5T<ogk#5e^fOs#5ifza+#5qwH&N#5v%S,*#63U|=p#67_5K[#6?o^oH#6L-@BV#6T=ifC#6XE}t/#6aVl][#6ihJ0z#6z-kC)#7#6$Po#73Vv7X#7T>c`-#7XFwp=#7aWE5a#7e`YEq#7mq'g9#7q|A$M#8edXJ(#9XHkhZ#9]QUNq#9mrv^L#9q{/o,#9v/E,k#;edA5%#;mwo_u#<v+37@#<z3F)W#='CoH/#=+L)y'#=7ef0d#=?v3Nv#=D#Gc&#=H+[s9#=L5Maq#I'O%x,#K#I65$#K;{$f*#Kak&D(#L#IYZQ#L+Zic>#L;{ybx#LD1hI$#LPOnGu#M@,|fZ#Nev(GJ#O@+{f{#OD44vf#OH<I+|#OX^?mp#O]fS}z#Oe{.Si#Pn-D`Q#Pr5Xpi#Q#N;F5#Q'VOVB#Q/gxxK#Q7xF=f#Q<%ZN$#QH?#eT#QT]C$b#R<1bcU#UvHHn$#Wn=J$(#Z<.$+V#Z@8V]7#[#ia86#`HX^rX%0N(z:^%29NFnc%2R%fuo%WF1Dcj&a`d:{d&adlO0v&ahtdA5&al}=s.&au2Erj&ay:Z('&a}Bo8P&b&K-S6&b*S=CU&bGAzQ?&dK=`)D&s/,1tD&z2{.b$&zGZ@qF'$.z*p/'$qGy}f'%Ws:Y3'&?ApN5''&kd[l''mA}/y'(OeZ-;',/$F@-',74o`h',GUD0w',qNbvb'-WxV*1'-a.$IQ'.?G0z3'.GWY>G'.Ohb?8'/&qfmr'//'43;'<iL*r,'<ym|N8'<}v5`i'=?Tjz5'?GmOaI'@}yyR5'g7tVwz(b(OsW?(fI*PhP(fQ:xkP(fUC2na(fYKF1((ffe{wY(g$;Gi2(g(C[yc(g,Kq.Q(g0T*>d(g8eS}u(gE#6SM(gjnW3c(gs5NPg(lfk6>n(m(I9%*8Oi8=*o8Ra'G@R8Z&n5w08ZiEIR88^}gvh%8_3-7V.8_77-g,8_mFHKC8_uVlWy8`&q)tD8`?J=s48a77>l-8a;?R|38a?Gh1H8aCO|Ad8aGX5Qr8aOi^sl8aSqs(e8aWz,908a]'Eh68aa2>TJ8bGY4bW8bKbC_78bOjXbA8bSsGjh8be8cez8biCaq{8cOkQhg8d]*3QE92/m?c%C}-HsegDZlIR.ADclOT@fDlRxYj6Dm*'fF@DmlNKC_Dn24J|ZEde?ESKEn35XGhG<nsRztRC>xKqARG`aLWJc7oN+%I"
+const tbl_cf_multi_count: usize = 104usize
+const tbl_cf_multi: view[]u8 = "#7PSS6nv/#>yqxQ}0=#A:(?(gq=#PYl*vmh7#wqvmN6%}#zlgE.NVs$K-m8#7jG*}|jmy2-l+#*)35THn+#2B.^s*1+#:[&#xQ7+#Bsg{LT=+#d}n1gg9+4+P3sD)l+4<'m7X?h+4LYJVmM4+4^1(w&[A+8T:-:PNY+8]R{RAfO+8elnk2}E+8n*b($9;+8vCT?pP1+9#]GWah'+9+v:pR#x+944.-C:n+9<LZ^G*=+9DfMv8A3+9M$A3)X)+9U=4Juoz+9^V'cg+p+9fou{WBf+9o-i8HY[+9wF[P9qQ+:$aVzMI`+:,zJ7>aU+:58=O/xK+:=Q0g|4A+:Ek$$mK7+:N(r<^c-+:VAeTNz#+:_ZWm@5t+:gt*BD%C+:p1xZ5<9+:xJks&S/+;%d_/rk%+;-}QGd&v+;6;D`T=l+;>T7xETb+;Fn+56lW+;O.OWZ.I+;WGBpKE?+;`a6-<]5+;hz)E-t++;q7w]z/|+;yPjukFr+<&j^2[^h+</(PJLu^+<7@}{Pe-+<?Yq8A|#+<GsdP37t+<P1Vi$Nj+<XJJ%pf`+<ad==a}U+<i}0UR9K+<r;#nCPA+=0+q26B)+=4ji;4]%+==(B|alp+=MZ5hC0r+=Ut$w{B2+>%;*nc>I+>ZQ'>u:1+>`5'X@uM+>hMKxwCW+>y%O*OI?+?&>>:,ZZ+?OaD0oVr+@'AA@|L1+@/Z0PXRs+@HJX&e|'+@PdG5&oK+AQgt5Ll`+AZ%cE)sF+Ac>A4&FA+Asq/v6@U+A|.z)R3z+C%gJD);d+C*JtUfdl+C2dx4MbG+CC;A'u8^+CKT07QIy+Cuw6.9F5e^NL8Vz*ne^Vf'g]7`e^`#qw?DQe^h<a+k@.e^pUO;GFre^xot]9-?e_&-clq4%e`8BQJpS|e`@[@Z*7xe`Hu/jnJve`Q3GrwUte`YKi/+]I"
+// Total table bytes: 58082
+// END GENERATED UNICODE TABLES

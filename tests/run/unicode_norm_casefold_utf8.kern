@@ -1,0 +1,149 @@
+//! phase: 6
+//! expect: output unicode_norm_casefold_utf8
+// std/unicode: default full case folding (CaseFolding.txt C + F), streaming
+// caseless equality, canonical caseless equality, explicit invalid UTF-8
+// handling (exact offset, untouched dst) and lossy U+FFFD replacement.
+module run
+
+import "std/str"
+import "std/unicode"
+import "std/utf8"
+
+func expect_cf(s: view[]u8, want: view[]u8) {
+    match unicode.casefold(s) {
+        Ok(got) => expect(str.equal(got.as_view(), want))
+        Err(e) => trap()
+    }
+}
+
+func expect_bad_str(r: own Result[str.String, utf8.Malformed], want_at: usize) {
+    match r {
+        Ok(s) => trap()
+        Err(e) => expect(e.at == want_at)
+    }
+}
+
+func expect_bad_bool(r: Result[bool, utf8.Malformed], want_at: usize) {
+    match r {
+        Ok(b) => trap()
+        Err(e) => expect(e.at == want_at)
+    }
+}
+
+func expect_bad_try(r: own Result[str.String, unicode.Error], want_at: usize) {
+    match r {
+        Ok(s) => trap()
+        Err(e) => match e {
+            Malformed(at) => expect(at == want_at)
+            OutOfMemory => trap()
+        }
+    }
+}
+
+func main() -> i32 {
+    // Default full case folding: ASCII, SWAR fast path, empty
+    expect_cf("", "")
+    expect_cf("Hello, World! 0123456789 ABCxyz", "hello, world! 0123456789 abcxyz")
+
+    // German sharp s (U+00DF -> "ss") and capital sharp s (U+1E9E -> "ss")
+    expect_cf("Stra\xc3\x9fe", "strasse")
+    expect_cf("STRA\xe1\xba\x9eE", "strasse")
+
+    // Multi-scalar ligatures (F status): U+FB00..U+FB06
+    expect_cf("\xef\xac\x80\xef\xac\x81\xef\xac\x83\xef\xac\x85", "fffiffist")
+
+    // Greek sigma: U+03A3 (\xce\xa3), U+03C3 (\xcf\x83), final U+03C2 (\xcf\x82) -> all fold to U+03C3
+    expect_cf("\xce\xa3\xcf\x83\xcf\x82", "\xcf\x83\xcf\x83\xcf\x83")
+    // 3-scalar folding: Greek U+0390 (\xce\x90) -> U+03B9 U+0308 U+0301 (\xce\xb9\xcc\x88\xcc\x81)
+    expect_cf("\xce\x90", "\xce\xb9\xcc\x88\xcc\x81")
+
+    // Default (non-Turkic) folding of Turkish I/İ/ı:
+    // U+0130 (\xc4\xb0) -> 'i' + U+0307 (i\xcc\x87); 'I' -> 'i'; U+0131 (\xc4\xb1) stays U+0131
+    expect_cf("I\xc4\xb0\xc4\xb1", "ii\xcc\x87\xc4\xb1")
+
+    // Special C foldings: micro sign U+00B5 -> U+03BC, Kelvin U+212A -> 'k', Angstrom U+212B -> U+00E5, long s U+017F -> 's'
+    expect_cf("\xc2\xb5\xe2\x84\xaa\xe2\x84\xab\xc5\xbf", "\xce\xbck\xc3\xa5s")
+
+    // Step-2 alternating Latin Extended-A: U+0100 (\xc4\x80) -> U+0101 (\xc4\x81), U+0101 unchanged
+    expect_cf("\xc4\x80\xc4\x81\xc4\x82\xc4\x83", "\xc4\x81\xc4\x81\xc4\x83\xc4\x83")
+
+    // Large-delta Cherokee (lowercase U+AB70 \xea\xad\xb0 -> U+13A0 \xe1\x8e\xa0) and supplementary Adlam (U+1E900 \xf0\x9e\xa4\x80 -> U+1E922 \xf0\x9e\xa4\xa2)
+    expect_cf("\xea\xad\xb0", "\xe1\x8e\xa0")
+    expect_cf("\xf0\x9e\xa4\x80", "\xf0\x9e\xa4\xa2")
+
+    // casefold_scalar directly
+    f := unicode.casefold_scalar(223u32) // ß -> s, s
+    expect(f.len == 2u8 && f.codes[0usize] == 115u32 && f.codes[1usize] == 115u32)
+    f3 := unicode.casefold_scalar(912u32) // U+0390 -> U+03B9, U+0308, U+0301
+    expect(f3.len == 3u8 && f3.codes[0usize] == 953u32 && f3.codes[1usize] == 776u32 && f3.codes[2usize] == 769u32)
+
+    // Streaming equal_casefold and equal_canonical_casefold
+    match unicode.equal_casefold("Stra\xc3\x9fe", "STRASSE") { Ok(b) => expect(b); Err(e) => trap() }
+    match unicode.equal_casefold("\xef\xac\x83", "FFI") { Ok(b) => expect(b); Err(e) => trap() }
+    match unicode.equal_casefold("e\xcc\x81", "\xc3\x89") { Ok(b) => expect(!b); Err(e) => trap() }
+    match unicode.equal_canonical_casefold("e\xcc\x81", "\xc3\x89") { Ok(b) => expect(b); Err(e) => trap() }
+    match unicode.equal_canonical_casefold("\xc3\x85", "A\xcc\x8a") { Ok(b) => expect(b); Err(e) => trap() }
+    match unicode.equal_casefold("abc", "abcd") { Ok(b) => expect(!b); Err(e) => trap() }
+
+    // casefold_into and try_casefold
+    dst := str.String.from("cf:")
+    match unicode.casefold_into("Stra\xc3\x9fe", dst) {
+        Ok(u) => expect(dst.equals("cf:strasse"))
+        Err(e) => trap()
+    }
+    match unicode.try_casefold("ABC\xc3\x9f") {
+        Ok(s) => expect(s.equals("abcss"))
+        Err(e) => trap()
+    }
+
+    // Explicit invalid UTF-8 handling: exact byte offset across all error classes
+    expect_bad_str(unicode.nfc("\x80"), 0usize)                          // stray continuation
+    expect_bad_str(unicode.nfd("abc\xbfdef"), 3usize)                    // stray continuation mid-string
+    expect_bad_str(unicode.nfkc("\xc0\xaf"), 0usize)                     // overlong 2-byte
+    expect_bad_str(unicode.nfkd("\xe0\x80\xaf"), 0usize)                 // overlong 3-byte
+    expect_bad_str(unicode.nfc("\xed\xa0\x80"), 0usize)                  // surrogate U+D800
+    expect_bad_str(unicode.nfc("\xed\xbf\xbf"), 0usize)                  // surrogate U+DFFF
+    expect_bad_str(unicode.nfc("\xf0\x80\x80\xaf"), 0usize)              // overlong 4-byte
+    expect_bad_str(unicode.nfc("\xf4\x90\x80\x80"), 0usize)              // > U+10FFFF
+    expect_bad_str(unicode.nfc("hello\xc3"), 5usize)                     // truncated 2-byte
+    expect_bad_str(unicode.nfc("hello\xe2\x82"), 5usize)                 // truncated 3-byte
+    expect_bad_str(unicode.nfc("hello\xf0\x9f\x98"), 5usize)             // truncated 4-byte
+    expect_bad_str(unicode.casefold("0123456789abcdef\xed\xa0\x80"), 16usize) // past SWAR prefix
+    expect_bad_try(unicode.try_nfc("xy\xff"), 2usize)
+    expect_bad_try(unicode.try_casefold("xy\xff"), 2usize)
+
+    // Predicates and equality reject invalid UTF-8 in either operand
+    expect_bad_bool(unicode.is_nfc("ok\x80"), 2usize)
+    expect_bad_bool(unicode.is_nfd("ok\x80"), 2usize)
+    expect_bad_bool(unicode.is_nfkc("ok\x80"), 2usize)
+    expect_bad_bool(unicode.is_nfkd("ok\x80"), 2usize)
+    expect_bad_bool(unicode.equal_normalized("abc", "x\xff", unicode.Form.NFC), 1usize)
+    expect_bad_bool(unicode.equal_casefold("abc", "x\xff"), 1usize)
+    expect_bad_bool(unicode.equal_canonical_casefold("abc", "x\xff"), 1usize)
+
+    // normalize_into and casefold_into leave dst untouched on Err
+    keep := str.String.from("KEEP:")
+    match unicode.normalize_into("ok\xc3", unicode.Form.NFC, keep) {
+        Ok(u) => trap()
+        Err(e) => { expect(e.at == 2usize); expect(keep.equals("KEEP:")) }
+    }
+    match unicode.casefold_into("ok\x80", keep) {
+        Ok(u) => trap()
+        Err(e) => { expect(e.at == 2usize); expect(keep.equals("KEEP:")) }
+    }
+
+    // Lossy replacement (Unicode §3.9 maximal subparts -> U+FFFD = \xef\xbf\xbd)
+    // Truncated 3-byte \xe2\x82 followed by '!' -> ONE U+FFFD + '!'
+    ln1 := unicode.normalize_lossy("e\xcc\x81\xe2\x82!", unicode.Form.NFC)
+    expect(ln1.equals("\xc3\xa9\xef\xbf\xbd!"))
+    // Overlong \xc0\xaf -> TWO U+FFFD (each byte is a 1-byte maximal subpart)
+    ln2 := unicode.normalize_lossy("\xc0\xaf", unicode.Form.NFC)
+    expect(ln2.equals("\xef\xbf\xbd\xef\xbf\xbd"))
+    // Surrogate \xed\xa0\x80 -> THREE U+FFFD (each byte is a 1-byte maximal subpart)
+    lc1 := unicode.casefold_lossy("A\xed\xa0\x80\xc3\x9f")
+    expect(lc1.equals("a\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdss"))
+
+    print_str("unicode_norm_casefold_utf8: ok")
+    println()
+    return 0i32
+}

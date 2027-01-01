@@ -1,0 +1,354 @@
+//! phase: 6
+//! expect: output http_loopback
+//! tsan: clean
+// std/http over TCP on the loopback: the client against the server, a
+// connection that is kept, clients that are wrong, slow or silent, servers
+// that are, and several connections served at once by a pool of threads.
+module hl
+import "std/http"
+import "std/io"
+import "std/net"
+import "std/str"
+import "std/sync"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func say_error(e: http.Error) {
+    print_str("error ")
+    match e {
+        Io(cause) => say("Io")
+        TimedOut => say("TimedOut")
+        Closed => say("Closed")
+        Truncated => say("Truncated")
+        NotReusable => say("NotReusable")
+        BadStartLine => say("BadStartLine")
+        BadLineEnding => say("BadLineEnding")
+        BadHeader => say("BadHeader")
+        BadHost => say("BadHost")
+        BadContentLength => say("BadContentLength")
+        BadChunk => say("BadChunk")
+        BadStatus => say("BadStatus")
+        BadUrl => say("BadUrl")
+        ConflictingFraming => say("ConflictingFraming")
+        UnsupportedTransferEncoding => say("UnsupportedTransferEncoding")
+        UnsupportedVersion => say("UnsupportedVersion")
+        UnsupportedMethod => say("UnsupportedMethod")
+        UnsupportedExpectation => say("UnsupportedExpectation")
+        UnsupportedScheme => say("UnsupportedScheme")
+        UnexpectedUpgrade => say("UnexpectedUpgrade")
+        StartLineTooLong => say("StartLineTooLong")
+        HeadTooLarge => say("HeadTooLarge")
+        TooManyHeaders => say("TooManyHeaders")
+        TooManyInterim => say("TooManyInterim")
+        BodyTooLarge => say("BodyTooLarge")
+        ManagedHeader => say("ManagedHeader")
+        BodyNotAllowed => say("BodyNotAllowed")
+    }
+}
+func count(label: view[]u8, n: u64) { print_str(label); print_str(": "); print_u64(n); println() }
+
+func pattern(n: usize) -> Vec[u8] {
+    v := Vec[u8].new()
+    v.reserve(n)
+    for i in 0usize..n { v.push(truncate[u8](97usize + i % 23usize)) }
+    return v
+}
+
+func answer(req: view[http.Request]) -> http.Response {
+    if req.is_method("POST") { return http.Response.with_body(201u32, "text/plain", req.body.as_view()) }
+    if str.equal(req.target.as_view(), "/big") {
+        body := pattern(200000usize)
+        return http.Response.with_body(200u32, "text/plain", body.as_view())
+    }
+    if str.equal(req.target.as_view(), "/chunks") {
+        body := pattern(40000usize)
+        resp := http.Response.with_body(200u32, "text/plain", body.as_view())
+        resp.framing = http.Framing.Chunked
+        resp.trailers.append("Parts", "3")
+        return resp
+    }
+    if str.equal(req.target.as_view(), "/") { return http.Response.with_body(200u32, "text/plain", "home") }
+    return http.Response.new(404u32)
+}
+
+func options(request_ms: u64) -> http.ServerOptions {
+    o := http.server_options()
+    o.request_timeout = time.millis(request_ms)
+    o.max_requests = 3usize
+    return o
+}
+
+func server(l: own net.TcpListener, request_ms: u64, stopped: own Shared[Atomic[u32]]) -> http.Served {
+    match http.serve(l, options(request_ms), || stopped.get().load(Ordering.acquire) != 0u32, |req| answer(req)) {
+        Ok(served) => { return served }
+        Err(e) => { return http.Served { connections: 0u64, requests: 0u64, failed: 999u64 } }
+    }
+}
+
+func show(label: view[]u8, r: own Result[http.Response, http.Error]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(resp) => {
+            print_u64(u64(resp.status))
+            if resp.body.len() <= 40usize {
+                print_str(" [")
+                print_str(resp.body.as_view())
+                print_str("]")
+            } else {
+                whole := pattern(resp.body.len())
+                print_str(" ")
+                print_u64(u64(resp.body.len()))
+                print_str(" bytes, right ")
+                print_bool(str.equal(whole.as_view(), resp.body.as_view()))
+            }
+            if resp.trailers.len() > 0usize {
+                print_str(" trailer ")
+                print_str(resp.trailers.value(0usize))
+            }
+            println()
+        }
+        Err(e) => say_error(e)
+    }
+}
+
+func url_of(at: net.SocketAddr, path: view[]u8) -> Vec[u8] {
+    u := Vec[u8].new()
+    u.extend("http://")
+    u.extend(net.format_addr(at).as_view())
+    u.extend(path)
+    return u
+}
+
+func fetch(at: net.SocketAddr, path: view[]u8) {
+    u := url_of(at, path)
+    show(path, http.get(u.as_view(), http.client_options()))
+}
+
+func request(method: view[]u8, path: view[]u8) -> http.Request {
+    r := http.Request.new(method, path)
+    r.headers.append("Host", "test")
+    return r
+}
+
+func ask(label: view[]u8, at: net.SocketAddr, req: own http.Request, ms: u64) {
+    o := http.client_options()
+    o.timeout = time.millis(ms)
+    show(label, http.send(at, req, o))
+}
+
+// raw sends text and shows the first line of what comes back before the end.
+func raw(label: view[]u8, at: net.SocketAddr, text: view[]u8) -> Result[(), io.IoErr] {
+    c := net.TcpStream.connect(at)?
+    c.write_all(text)?
+    back := Vec[u8].new()
+    n := io.read_to_end(c, back)?
+    print_str(label)
+    print_str(": [")
+    with b := back.as_view() {
+        match str.find_byte(b, 13u8) {
+            Some(k) => print_str(b[0usize:k])
+            None => print_str(b)
+        }
+    }
+    say("]")
+    return Ok(())
+}
+
+func against_server() -> Result[(), io.IoErr] {
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    stopped := Shared[Atomic[u32]].new(Atomic[u32].new(0u32))
+    match thread.spawn(server, l, 5000u64, stopped.clone()) {
+        Ok(running) => {
+            say("-- one request each")
+            fetch(at, "/")
+            fetch(at, "/none")
+            fetch(at, "/big")
+            fetch(at, "/chunks")
+            u := url_of(at, "/echo")
+            show("POST", http.post(u.as_view(), "text/plain", "hello", http.client_options()))
+            large := pattern(300000usize)
+            show("large POST", http.post(u.as_view(), "text/plain", large.as_view(), http.client_options()))
+            ask("HEAD", at, request("HEAD", "/big"), 30000u64)
+            small := http.client_options()
+            small.limits.body = 1000usize
+            u = url_of(at, "/big")
+            show("more than the client takes", http.get(u.as_view(), small))
+
+            say("-- one connection, three requests at most")
+            conn := http.Conn[http.TimedTcp].new(http.TimedTcp.new(net.TcpStream.connect(at)?, time.seconds(30u64)), http.limits())
+            for i in 0usize..4usize {
+                req := request("POST", "/")
+                req.body.extend("again")
+                if i == 1usize { req.framing = http.Framing.Chunked }
+                show("kept", conn.exchange(req, false))
+            }
+            drop(conn)
+
+            say("-- clients that are wrong")
+            raw("nonsense", at, "nonsense\r\n\r\n")?
+            raw("both lengths", at, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")?
+            raw("too large", at, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n")?
+            too_large := pattern(1500000usize)
+            u = url_of(at, "/")
+            show("too large, sent anyway", http.post(u.as_view(), "text/plain", too_large.as_view(), http.client_options()))
+
+            stopped.get().store(1u32, Ordering.release)
+            served := running.join()
+            count("connections", served.connections)
+            count("requests", served.requests)
+            count("failed", served.failed)
+        }
+        Err(e) => say("no thread")
+    }
+    return Ok(())
+}
+
+// slow_clients has a server that waits 200 ms for a request.
+func slow_clients() -> Result[(), io.IoErr] {
+    say("-- clients that are slow")
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    stopped := Shared[Atomic[u32]].new(Atomic[u32].new(0u32))
+    match thread.spawn(server, l, 200u64, stopped.clone()) {
+        Ok(running) => {
+            raw("says nothing", at, "")?
+            raw("stops in the head", at, "GET / HTTP/1.1\r\nHo")?
+            raw("stops in the body", at, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc")?
+            stopped.get().store(1u32, Ordering.release)
+            served := running.join()
+            count("failed", served.failed)
+        }
+        Err(e) => say("no thread")
+    }
+    return Ok(())
+}
+
+func forget(r: Result[(), io.IoErr]) { }
+
+// wrong_server accepts one connection, sends text and ends its side, or
+// when text is empty says nothing, and waits for the client to leave.
+func wrong_server(l: own net.TcpListener, text: own Vec[u8]) {
+    match l.accept() {
+        Ok(c) => {
+            if text.len() > 0usize {
+                forget(c.write_all(text.as_view()))
+                forget(c.shutdown(net.Shutdown.Write))
+            }
+            rest := Vec[u8].new()
+            n := io.read_to_end(c, rest)
+        }
+        Err(e) => { }
+    }
+}
+
+func against(label: view[]u8, text: view[]u8, ms: u64) -> Result[(), io.IoErr] {
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    said := Vec[u8].new()
+    said.extend(text)
+    match thread.spawn(wrong_server, l, said) {
+        Ok(running) => {
+            ask(label, at, request("GET", "/"), ms)
+            running.join()
+        }
+        Err(e) => say("no thread")
+    }
+    return Ok(())
+}
+
+func wrong_servers() -> Result[(), io.IoErr] {
+    say("-- servers that are wrong")
+    against("says nothing", "", 200u64)?
+    against("cut short", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", 20000u64)?
+    against("until close", "HTTP/1.0 200 OK\r\n\r\nabc", 20000u64)?
+    against("not HTTP", "SSH-2.0-x\r\n", 20000u64)?
+    // a port that was just let go has nobody listening
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    drop(l)
+    ask("nobody there", at, request("GET", "/"), 20000u64)
+    return Ok(())
+}
+
+func counted(req: view[http.Request], hits: view[Atomic[u64]]) -> http.Response {
+    before := hits.fetch_add(1u64, Ordering.relaxed)
+    return answer(req)
+}
+
+// worker serves the connections that come through the queue.
+func worker(queue: view[sync.Channel[net.TcpStream]], hits: view[Atomic[u64]]) {
+    while true {
+        match queue.recv() {
+            Some(c) => {
+                match http.serve_stream(c, options(5000u64), |req| counted(req, hits)) {
+                    Ok(n) => { }
+                    Err(e) => say_error(e)
+                }
+            }
+            None => { return }
+        }
+    }
+}
+
+func acceptor(l: edit[net.TcpListener], queue: view[sync.Channel[net.TcpStream]], n: usize) {
+    for i in 0usize..n {
+        match l.accept() {
+            Ok(c) => {
+                match queue.send(c) {
+                    Ok(u) => { }
+                    Err(back) => { }
+                }
+            }
+            Err(e) => { }
+        }
+    }
+    queue.close()
+}
+
+func visitor(at: net.SocketAddr, good: view[Atomic[u64]]) {
+    u := url_of(at, "/chunks")
+    want := pattern(40000usize)
+    for i in 0usize..5usize {
+        match http.get(u.as_view(), http.client_options()) {
+            Ok(r) => {
+                if str.equal(r.body.as_view(), want.as_view()) { before := good.fetch_add(1u64, Ordering.relaxed) }
+            }
+            Err(e) => say_error(e)
+        }
+    }
+}
+
+func pool() -> Result[(), io.IoErr] {
+    say("-- a pool of threads")
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    queue := sync.Channel[net.TcpStream].new(4usize)
+    hits := Atomic[u64].new(0u64)
+    good := Atomic[u64].new(0u64)
+    with s := thread.scope() {
+        a := s.spawn(acceptor, l, queue, 20usize)
+        for i in 0usize..3usize { w := s.spawn(worker, queue, hits) }
+        for i in 0usize..4usize { v := s.spawn(visitor, at, good) }
+    }
+    count("answered", hits.load(Ordering.relaxed))
+    count("received whole", good.load(Ordering.relaxed))
+    return Ok(())
+}
+
+func check(r: Result[(), io.IoErr]) {
+    match r {
+        Ok(u) => { }
+        Err(e) => say("FAILED")
+    }
+}
+
+func main() -> i32 {
+    check(against_server())
+    check(slow_clients())
+    check(wrong_servers())
+    check(pool())
+    return 0i32
+}

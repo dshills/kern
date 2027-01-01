@@ -1,0 +1,1515 @@
+// std/http: HTTP/1.1 messages, and a small client and server, by RFC 9110
+// and RFC 9112. Imported with `import "std/http"`; docs/http.md is the guide.
+//
+// There are three layers, each usable without the ones above it:
+//
+//   - read_request, read_response, write_request and write_response move one
+//     message through any io.Reader or io.Writer. Bytes read past the end of
+//     a message wait in an Input for the next one.
+//   - Conn owns a stream that is both, and keeps a connection open from one
+//     exchange to the next. A TLS stream fits here.
+//   - get, post and send are a client over TCP; serve and serve_stream are a
+//     server. Both put a deadline on everything they wait for.
+//
+// Messages are held whole, within Limits. What does not fit, ends early or
+// is ambiguous is an error and never a shortened message. In particular a
+// message with both Transfer-Encoding and Content-Length, with either of
+// them twice, or with any transfer coding but one "chunked" is refused, as
+// are folded header lines and lines that do not end in CR LF.
+//
+// Not here: TLS, HTTP/2, CONNECT, Upgrade, redirects, cookies, content
+// codings (gzip), proxies and pipelined requests from the client.
+module http
+
+import "std/ascii"
+import "std/bytes"
+import "std/io"
+import "std/net"
+import "std/str"
+import "std/time"
+import "std/url"
+
+// ---- errors and limits ----
+
+// Error is why a message could not be read or written.
+union Error {
+    Io(io.IoErr)  // the stream failed
+    TimedOut  // the stream reported that its time ran out
+    Closed  // the stream ended before the first byte of a message
+    Truncated  // the stream ended inside a message
+    NotReusable  // this Conn has finished or failed, or has unasked-for bytes
+
+    // what was read or is to be written is malformed
+    BadStartLine
+    BadLineEnding  // a line ended in LF without CR
+    BadHeader
+    BadHost  // missing, repeated or malformed
+    BadContentLength  // repeated or not a number
+    BadChunk
+    BadStatus
+    BadUrl
+
+    // it is well formed and not supported
+    ConflictingFraming  // both Transfer-Encoding and Content-Length
+    UnsupportedTransferEncoding
+    UnsupportedVersion
+    UnsupportedMethod  // CONNECT
+    UnsupportedExpectation
+    UnsupportedScheme  // a URL that is not http:
+    UnexpectedUpgrade  // a 101 response
+
+    // it exceeds a limit
+    StartLineTooLong
+    HeadTooLarge
+    TooManyHeaders
+    TooManyInterim  // more than max_interim 1xx responses
+    BodyTooLarge
+
+    // only when writing
+    ManagedHeader  // the writer sets Content-Length and Transfer-Encoding
+    BodyNotAllowed  // a body or trailers where the message cannot have them
+}
+
+// Limits bounds what reading one message may take, in bytes unless noted.
+struct Limits {
+    start_line: usize  // the request or status line, or a chunk's size line, with its CR LF
+    head: usize  // start line and headers; again for chunk extensions and trailers together
+    headers: usize  // number of header lines; again for trailers
+    body: usize  // the body after any chunked coding is removed
+}
+
+// limits is the default: 8 KiB, 32 KiB, 100 headers and 1 MiB.
+func limits() -> Limits {
+    return Limits { start_line: 8192usize, head: 32768usize, headers: 100usize, body: 1048576usize }
+}
+
+// max_interim is how many 1xx responses may come before the final one.
+const max_interim: usize = 16usize
+
+// error_from is the Error for a stream's failure.
+func error_from(e: io.IoErr) -> Error {
+    match io.kind(e) {
+        TimedOut => { return Error.TimedOut }
+        _ => { return Io(e) }
+    }
+}
+
+// error_status is the response status that tells a client about an error in
+// its request, or 0 when there is nobody to tell.
+func error_status(e: Error) -> u32 {
+    match e {
+        Io(cause) => { return 0u32 }
+        Closed => { return 0u32 }
+        Truncated => { return 0u32 }
+        NotReusable => { return 0u32 }
+        TimedOut => { return 408u32 }
+        BodyTooLarge => { return 413u32 }
+        StartLineTooLong => { return 414u32 }
+        UnsupportedExpectation => { return 417u32 }
+        HeadTooLarge => { return 431u32 }
+        TooManyHeaders => { return 431u32 }
+        UnsupportedMethod => { return 501u32 }
+        UnsupportedTransferEncoding => { return 501u32 }
+        UnsupportedVersion => { return 505u32 }
+        _ => { return 400u32 }
+    }
+}
+
+// ---- headers ----
+
+// Item is where one header lies in Headers.bytes.
+struct Item { name_lo: usize; name_hi: usize; value_lo: usize; value_hi: usize }
+
+// Headers is a list of header lines in the order they were added. Names
+// keep their spelling and are compared without regard to ASCII case.
+struct Headers { bytes: Vec[u8]; items: Vec[Item] }
+
+impl Headers {
+    func new() -> Headers { return Headers { bytes: Vec[u8].new(), items: Vec[Item].new() } }
+
+    func len(view self) -> usize { return self.items.len() }
+
+    // name and value are those of the header at i, which must be below len().
+    func name(view self, i: usize) -> view[]u8 {
+        return self.bytes.as_view()[self.items.get(i).name_lo:self.items.get(i).name_hi]
+    }
+    func value(view self, i: usize) -> view[]u8 {
+        return self.bytes.as_view()[self.items.get(i).value_lo:self.items.get(i).value_hi]
+    }
+
+    // find is the index of the first header with this name.
+    func find(view self, name: view[]u8) -> Option[usize] { return self.find_from(name, 0usize) }
+
+    // find_from is find at or after index start.
+    func find_from(view self, name: view[]u8, start: usize) -> Option[usize] {
+        i := start
+        while i < self.len() {
+            if bytes.equal_fold_ascii(self.name(i), name) { return Some(i) }
+            i = i + 1usize
+        }
+        return None
+    }
+
+    // count is the number of headers with this name.
+    func count(view self, name: view[]u8) -> usize {
+        n := 0usize
+        for i in 0usize..self.len() {
+            if bytes.equal_fold_ascii(self.name(i), name) { n = n + 1usize }
+        }
+        return n
+    }
+
+    // has_token reports whether any header with this name has token among
+    // its comma-separated elements, without regard to ASCII case.
+    func has_token(view self, name: view[]u8, token: view[]u8) -> bool {
+        for i in 0usize..self.len() {
+            if bytes.equal_fold_ascii(self.name(i), name) && list_has(self.value(i), token) { return true }
+        }
+        return false
+    }
+
+    // add appends a header, leaving others of the same name. Blanks around
+    // value are dropped. BadHeader, which adds nothing, is a name that is
+    // not a token or a value with a control byte, CR and LF included.
+    func add(edit self, name: view[]u8, value: view[]u8) -> Result[(), Error] {
+        v := trim_blanks(value)
+        if !is_token(name) || !is_text(value[v.lo:v.hi]) { return Err(BadHeader) }
+        self.append(name, value[v.lo:v.hi])
+        return Ok(())
+    }
+
+    // set replaces every header of this name with one, placed last.
+    func set(edit self, name: view[]u8, value: view[]u8) -> Result[(), Error] {
+        v := trim_blanks(value)
+        if !is_token(name) || !is_text(value[v.lo:v.hi]) { return Err(BadHeader) }
+        gone := self.remove(name)
+        self.append(name, value[v.lo:v.hi])
+        return Ok(())
+    }
+
+    // remove takes out every header of this name and returns how many.
+    func remove(edit self, name: view[]u8) -> usize {
+        n := self.count(name)
+        if n == 0usize { return 0usize }
+        kept := Headers.new()
+        for i in 0usize..self.len() {
+            if !bytes.equal_fold_ascii(self.name(i), name) { kept.append(self.name(i), self.value(i)) }
+        }
+        self.bytes = replace(kept.bytes, Vec[u8].new())
+        self.items = replace(kept.items, Vec[Item].new())
+        return n
+    }
+
+    // append is add without its checks; the writers check again.
+    func append(edit self, name: view[]u8, value: view[]u8) {
+        lo := self.bytes.len()
+        self.bytes.extend(name)
+        mid := self.bytes.len()
+        self.bytes.extend(value)
+        self.items.push(Item { name_lo: lo, name_hi: mid, value_lo: mid, value_hi: self.bytes.len() })
+    }
+}
+
+// is_token reports whether s is an RFC 9110 token: a method or header name.
+func is_token(s: view[]u8) -> bool {
+    for b in s {
+        if !ascii.is_alnum(b) {
+            match str.find_byte("!#$%&'*+-.^_`|~", b) {
+                Some(k) => { }
+                None => { return false }
+            }
+        }
+    }
+    return len(s) > 0usize
+}
+
+// is_text reports whether s has no control byte except tab: what a header
+// value, a reason phrase or a chunk extension may hold.
+func is_text(s: view[]u8) -> bool {
+    for b in s {
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return false }
+    }
+    return true
+}
+
+// trim_blanks is s without the spaces and tabs around it.
+func trim_blanks(s: view[]u8) -> str.Bounds {
+    lo := 0usize
+    hi := len(s)
+    while lo < hi && (s[lo] == 32u8 || s[lo] == 9u8) { lo = lo + 1usize }
+    while hi > lo && (s[hi - 1usize] == 32u8 || s[hi - 1usize] == 9u8) { hi = hi - 1usize }
+    return str.Bounds { lo: lo, hi: hi }
+}
+
+// list_has reports whether a comma-separated list has token in it.
+func list_has(s: view[]u8, token: view[]u8) -> bool {
+    lo := 0usize
+    for i in 0usize..len(s) + 1usize {
+        if i == len(s) || s[i] == 44u8 {
+            part := trim_blanks(s[lo:i])
+            if bytes.equal_fold_ascii(s[lo + part.lo:lo + part.hi], token) { return true }
+            lo = i + 1usize
+        }
+    }
+    return false
+}
+
+// ---- messages ----
+
+// Framing is how the end of a message's body is found. A reader sets it.
+// A writer looks only for Chunked, and otherwise sends the body's length.
+union Framing {
+    NoBody  // there is none
+    Length(u64)  // Content-Length
+    Chunked
+    UntilClose  // a response that ends with the connection
+}
+
+func is_chunked(f: Framing) -> bool {
+    match f {
+        Chunked => { return true }
+        _ => { return false }
+    }
+}
+
+// Request is a request. target is as it was sent: a path and query still
+// percent-encoded, an absolute URL, or "*".
+struct Request {
+    method: Vec[u8]
+    target: Vec[u8]
+    minor: u8  // the x of HTTP/1.x; the writer always sends 1
+    headers: Headers
+    body: Vec[u8]
+    trailers: Headers  // headers after a chunked body, never merged
+    framing: Framing
+}
+
+impl Request {
+    // new is a request with no headers or body. It is checked when written.
+    func new(method: view[]u8, target: view[]u8) -> Request {
+        return Request {
+            method: copied(method),
+            target: copied(target),
+            minor: 1u8,
+            headers: Headers.new(),
+            body: Vec[u8].new(),
+            trailers: Headers.new(),
+            framing: NoBody,
+        }
+    }
+
+    // is_method compares the method, which is case-sensitive.
+    func is_method(view self, name: view[]u8) -> bool { return str.equal(self.method.as_view(), name) }
+
+    // keep_alive reports whether the client can take another response on
+    // this connection. HTTP/1.0 connections are never kept.
+    func keep_alive(view self) -> bool { return self.minor >= 1u8 && !self.headers.has_token("connection", "close") }
+}
+
+// Response is a response. An empty reason is written as the usual one for
+// its status.
+//
+// When framing is UntilClose the protocol cannot tell the end of the body
+// from a connection that was cut: check such a body by other means.
+struct Response {
+    status: u32
+    reason: Vec[u8]
+    minor: u8
+    headers: Headers
+    body: Vec[u8]
+    trailers: Headers
+    framing: Framing
+}
+
+impl Response {
+    // new is a response with no headers or body.
+    func new(status: u32) -> Response {
+        return Response {
+            status: status,
+            reason: Vec[u8].new(),
+            minor: 1u8,
+            headers: Headers.new(),
+            body: Vec[u8].new(),
+            trailers: Headers.new(),
+            framing: NoBody,
+        }
+    }
+
+    // with_body is a response with a Content-Type and a body. Like the
+    // rest of a response, content_type is checked when it is written.
+    func with_body(status: u32, content_type: view[]u8, body: view[]u8) -> Response {
+        r := Response.new(status)
+        r.headers.append("Content-Type", content_type)
+        r.body.extend(body)
+        return r
+    }
+
+    // keep_alive reports whether the server will take another request on
+    // this connection.
+    func keep_alive(view self) -> bool {
+        match self.framing {
+            UntilClose => { return false }
+            _ => { return self.minor >= 1u8 && !self.headers.has_token("connection", "close") }
+        }
+    }
+}
+
+func copied(s: view[]u8) -> Vec[u8] {
+    v := Vec[u8].new()
+    v.extend(s)
+    return v
+}
+
+// ---- reading ----
+
+// Input is the bytes that were read from a stream and not used yet. Keep
+// one for as long as the stream, and pass it with that stream only.
+struct Input nocopy { buf: Vec[u8]; pos: usize; end: usize }
+
+impl Input {
+    func new() -> Input {
+        buf := Vec[u8].new()
+        buf.resize(16384usize, 0u8)
+        return Input { buf: buf, pos: 0usize, end: 0usize }
+    }
+
+    // pending is the number of bytes waiting.
+    func pending(view self) -> usize { return self.end - self.pos }
+
+    // fill reads once from the stream, behind the bytes that are waiting,
+    // and returns how many bytes came: 0 at the end.
+    func fill[R: io.Reader](edit self, r: edit[R]) -> Result[usize, Error] {
+        if self.pos == self.end {
+            self.pos = 0usize
+            self.end = 0usize
+        }
+        if self.end == self.buf.len() {
+            if self.pos > 0usize {
+                with b := self.buf.as_edit() { io.drop_front(b, self.pos) }
+                self.end = self.end - self.pos
+                self.pos = 0usize
+            } else {
+                // only a line within its limit grows the buffer
+                size := self.buf.len()
+                self.buf.resize(size + size, 0u8)
+            }
+        }
+        room := self.buf.len() - self.end
+        var got: Result[usize, io.IoErr] = Ok(0usize)
+        with b := self.buf.as_edit() { got = r.read(b[self.end:len(b)]) }
+        match got {
+            Ok(n) => {
+                if n > room { return Err(Io(io.IoErr.Other(0i32))) }
+                self.end = self.end + n
+                return Ok(n)
+            }
+            Err(e) => { return Err(error_from(e)) }
+        }
+    }
+
+    // line reads a line that ends in CR LF and takes at most max bytes with
+    // them. The result is where it lies in buf, without its end, until the
+    // next call. None is the end of the stream with no byte before it.
+    func line[R: io.Reader](edit self, r: edit[R], max: usize, too_long: Error) -> Result[Option[str.Bounds], Error] {
+        seen := 0usize  // bytes at pos that have no LF among them
+        while true {
+            var at: Option[usize] = None
+            with b := self.buf.as_view() { at = str.find_byte(b[self.pos + seen:self.end], 10u8) }
+            match at {
+                Some(k) => {
+                    n := seen + k
+                    if n >= max { return Err(too_long) }
+                    lo := self.pos
+                    self.pos = lo + n + 1usize
+                    if n == 0usize { return Err(BadLineEnding) }
+                    if self.buf.as_view()[lo + n - 1usize] != 13u8 { return Err(BadLineEnding) }
+                    return Ok(Some(str.Bounds { lo: lo, hi: lo + n - 1usize }))
+                }
+                None => {
+                    seen = self.pending()
+                    if seen >= max { return Err(too_long) }
+                    if self.fill(r)? == 0usize {
+                        if seen == 0usize { return Ok(None) }
+                        return Err(Truncated)
+                    }
+                }
+            }
+        }
+        trap()
+    }
+
+    // move_to appends exactly n bytes of the stream to dst.
+    func move_to[R: io.Reader](edit self, r: edit[R], n: usize, dst: edit[Vec[u8]]) -> Result[(), Error] {
+        left := n
+        while left > 0usize {
+            if self.pending() == 0usize {
+                if self.fill(r)? == 0usize { return Err(Truncated) }
+            }
+            k := self.pending()
+            if k > left { k = left }
+            with b := self.buf.as_view() { dst.extend(b[self.pos:self.pos + k]) }
+            self.pos = self.pos + k
+            left = left - k
+        }
+        return Ok(())
+    }
+}
+
+// read_request reads one request. Err(Closed) is a connection that ended
+// between requests. After any other error the stream is at no particular
+// place: answer if error_status says so, then close it.
+//
+// It does not answer "Expect: 100-continue"; Conn.next_request does. To
+// decide from the head whether to take the body, call read_request_head and
+// then read_request_body.
+func read_request[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits) -> Result[Request, Error] {
+    req := read_request_head(r, input, lim)?
+    read_request_body(r, input, lim, req)?
+    return Ok(req)
+}
+
+// read_request_head reads a request up to its body. framing says what
+// follows, and a Content-Length above lim.body is refused already.
+func read_request_head[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits) -> Result[Request, Error] {
+    left := lim.head
+    // one empty line before a request is ignored, as RFC 9112 2.2 asks
+    first := start_line(r, input, lim, left)?
+    if first.lo == first.hi { first = start_line(r, input, lim, left)? }
+    req := parse_request_line(input.buf.as_view()[first.lo:first.hi])?
+    read_fields(r, input, lim, left, req.headers)?
+    hosts := req.headers.count("host")
+    if hosts > 1usize || (hosts == 0usize && req.minor >= 1u8) { return Err(BadHost) }
+    match req.headers.find("host") {
+        Some(i) => {
+            if !is_host(req.headers.value(i)) { return Err(BadHost) }
+        }
+        None => { }
+    }
+    req.framing = framing_of(req.headers, req.minor)?
+    match req.framing {
+        Length(n) => {
+            if n > u64(lim.body) { return Err(BodyTooLarge) }
+        }
+        _ => { }
+    }
+    return Ok(req)
+}
+
+// read_request_body reads the body of a request from read_request_head, in
+// place of anything req.body and req.trailers hold.
+func read_request_body[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, req: edit[Request]) -> Result[(), Error] {
+    req.body.clear()
+    req.trailers = Headers.new()
+    return read_body(r, input, lim, req.framing, req.body, req.trailers)
+}
+
+// read_response reads the response to a request; to_head says that the
+// request was a HEAD, whose response has headers about a body and no body.
+// Interim (1xx) responses before it are dropped, except that a 101 is
+// UnexpectedUpgrade.
+func read_response[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, to_head: bool) -> Result[Response, Error] {
+    for i in 0usize..max_interim + 1usize {
+        left := lim.head
+        var line: str.Bounds = str.Bounds { lo: 0usize, hi: 0usize }
+        match start_line(r, input, lim, left) {
+            Ok(b) => { line = b }
+            Err(e) => {
+                match e {
+                    // the final response is still owed after an interim one
+                    Closed => {
+                        if i > 0usize { return Err(Truncated) }
+                        return Err(Closed)
+                    }
+                    _ => { return Err(e) }
+                }
+            }
+        }
+        resp := parse_status_line(input.buf.as_view()[line.lo:line.hi])?
+        read_fields(r, input, lim, left, resp.headers)?
+        if resp.status == 101u32 { return Err(UnexpectedUpgrade) }
+        if resp.status >= 200u32 {
+            bodyless := to_head || !allows_body(resp.status)
+            f := framing_of(resp.headers, resp.minor)?
+            if bodyless {
+                f = NoBody
+            } else {
+                match f {
+                    NoBody => { f = UntilClose }
+                    _ => { }
+                }
+            }
+            resp.framing = f
+            read_body(r, input, lim, f, resp.body, resp.trailers)?
+            return Ok(resp)
+        }
+    }
+    return Err(TooManyInterim)
+}
+
+// start_line reads the first line of a message and takes it from left.
+func start_line[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, left: edit[usize]) -> Result[str.Bounds, Error] {
+    max := lim.start_line
+    if max > left { max = left }
+    match input.line(r, max, StartLineTooLong)? {
+        Some(b) => {
+            left = left - (b.hi - b.lo) - 2usize
+            return Ok(b)
+        }
+        None => { return Err(Closed) }
+    }
+}
+
+// read_fields reads header lines and the empty line after them, which may
+// take left bytes together.
+func read_fields[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, left: edit[usize], into: edit[Headers]) -> Result[(), Error] {
+    while true {
+        match input.line(r, left, HeadTooLarge)? {
+            Some(b) => {
+                left = left - (b.hi - b.lo) - 2usize
+                if b.lo == b.hi { return Ok(()) }
+                if into.len() >= lim.headers { return Err(TooManyHeaders) }
+                add_line(into, input.buf.as_view()[b.lo:b.hi])?
+            }
+            None => { return Err(Truncated) }
+        }
+    }
+    trap()
+}
+
+func add_line(into: edit[Headers], line: view[]u8) -> Result[(), Error] {
+    match str.find_byte(line, 58u8) {
+        // add refuses a blank before the colon or at the front of a folded
+        // line, since neither is part of a token
+        Some(k) => { return into.add(line[0usize:k], line[k + 1usize:len(line)]) }
+        None => { return Err(BadHeader) }
+    }
+}
+
+// parse_minor is the x of "HTTP/1.x".
+func parse_minor(s: view[]u8) -> Result[u8, Error] {
+    if len(s) != 8usize || !str.starts_with(s, "HTTP/") { return Err(BadStartLine) }
+    if !ascii.is_digit(s[5usize]) || s[6usize] != 46u8 || !ascii.is_digit(s[7usize]) { return Err(BadStartLine) }
+    if s[5usize] != 49u8 { return Err(UnsupportedVersion) }
+    return Ok(s[7usize] - 48u8)
+}
+
+func parse_request_line(s: view[]u8) -> Result[Request, Error] {
+    match str.find_byte(s, 32u8) {
+        Some(a) => {
+            at := a + 1usize
+            match str.find_byte(s[at:len(s)], 32u8) {
+                Some(k) => {
+                    end := at + k
+                    if !is_token(s[0usize:a]) { return Err(BadStartLine) }
+                    minor := parse_minor(s[end + 1usize:len(s)])?
+                    check_target(s[0usize:a], s[at:end])?
+                    req := Request.new(s[0usize:a], s[at:end])
+                    req.minor = minor
+                    return Ok(req)
+                }
+                None => { return Err(BadStartLine) }
+            }
+        }
+        None => { return Err(BadStartLine) }
+    }
+}
+
+// parse_status_line also takes a line that ends at the status code, without
+// the space RFC 9112 asks for when there is no reason.
+func parse_status_line(s: view[]u8) -> Result[Response, Error] {
+    if len(s) < 12usize || s[8usize] != 32u8 { return Err(BadStartLine) }
+    minor := parse_minor(s[0usize:8usize])?
+    status := 0u32
+    for b in s[9usize:12usize] {
+        if !ascii.is_digit(b) { return Err(BadStartLine) }
+        status = status * 10u32 + u32(b - 48u8)
+    }
+    if status < 100u32 { return Err(BadStatus) }
+    resp := Response.new(status)
+    resp.minor = minor
+    if len(s) > 12usize {
+        if s[12usize] != 32u8 || !is_text(s) { return Err(BadStartLine) }
+        resp.reason.extend(s[13usize:len(s)])
+    }
+    return Ok(resp)
+}
+
+// check_target accepts a path, an absolute URL, or "*" with OPTIONS, in
+// visible ASCII without a fragment.
+func check_target(method: view[]u8, target: view[]u8) -> Result[(), Error] {
+    if str.equal(method, "CONNECT") { return Err(UnsupportedMethod) }
+    for b in target {
+        if b <= 32u8 || b >= 127u8 || b == 35u8 { return Err(BadStartLine) }
+    }
+    if str.starts_with(target, "/") || (str.equal(target, "*") && str.equal(method, "OPTIONS")) { return Ok(()) }
+    parts := url.split(target)
+    match parts.scheme {
+        Some(name) => { }
+        None => { return Err(BadStartLine) }
+    }
+    match parts.authority {
+        Some(a) => {
+            if a.hi > a.lo { return Ok(()) }
+        }
+        None => { }
+    }
+    return Err(BadStartLine)
+}
+
+// is_host reports whether s can be a Host value: empty, or a host and
+// perhaps a port as split_authority reads them.
+func is_host(s: view[]u8) -> bool {
+    if len(s) == 0usize { return true }
+    match split_authority(s) {
+        Ok(at) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+// allows_body reports whether a response with this status can have a body.
+func allows_body(status: u32) -> bool { return status >= 200u32 && status != 204u32 && status != 304u32 }
+
+// framing_of is the framing that headers declare, NoBody when they do not.
+func framing_of(h: view[Headers], minor: u8) -> Result[Framing, Error] {
+    lengths := h.count("content-length")
+    match h.find("transfer-encoding") {
+        Some(i) => {
+            if lengths > 0usize { return Err(ConflictingFraming) }
+            if minor == 0u8 || h.count("transfer-encoding") > 1usize || !bytes.equal_fold_ascii(h.value(i), "chunked") {
+                return Err(UnsupportedTransferEncoding)
+            }
+            return Ok(Chunked)
+        }
+        None => { }
+    }
+    match h.find("content-length") {
+        Some(i) => {
+            if lengths > 1usize { return Err(BadContentLength) }
+            return Ok(Length(parse_length(h.value(i))?))
+        }
+        None => { return Ok(NoBody) }
+    }
+}
+
+// parse_length reads digits and nothing else. A number past u64 is
+// BodyTooLarge.
+func parse_length(s: view[]u8) -> Result[u64, Error] {
+    if len(s) == 0usize { return Err(BadContentLength) }
+    for b in s {
+        if !ascii.is_digit(b) { return Err(BadContentLength) }
+    }
+    n := 0u64
+    for b in s {
+        d := u64(b - 48u8)
+        if n > (18446744073709551615u64 - d) / 10u64 { return Err(BodyTooLarge) }
+        n = n * 10u64 + d
+    }
+    return Ok(n)
+}
+
+func read_body[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, f: Framing, body: edit[Vec[u8]], trailers: edit[Headers]) -> Result[(), Error] {
+    match f {
+        NoBody => { return Ok(()) }
+        Length(n) => {
+            if n > u64(lim.body) { return Err(BodyTooLarge) }
+            return input.move_to(r, usize(n), body)
+        }
+        Chunked => { return read_chunks(r, input, lim, body, trailers) }
+        UntilClose => {
+            while true {
+                n := input.pending()
+                if n > lim.body - body.len() { return Err(BodyTooLarge) }
+                input.move_to(r, n, body)?
+                if input.fill(r)? == 0usize { return Ok(()) }
+            }
+            trap()
+        }
+    }
+}
+
+func read_chunks[R: io.Reader](r: edit[R], input: edit[Input], lim: Limits, body: edit[Vec[u8]], trailers: edit[Headers]) -> Result[(), Error] {
+    left := lim.head  // for extensions and trailers
+    while true {
+        size := 0u64
+        match input.line(r, lim.start_line, StartLineTooLong)? {
+            Some(b) => {
+                size = chunk_size(input.buf.as_view()[b.lo:b.hi], left)?
+            }
+            None => { return Err(Truncated) }
+        }
+        if size == 0u64 {
+            read_fields(r, input, lim, left, trailers)?
+            if manages_framing(trailers) { return Err(BadHeader) }
+            return Ok(())
+        }
+        if size > u64(lim.body - body.len()) { return Err(BodyTooLarge) }
+        input.move_to(r, usize(size), body)?
+        match input.line(r, 2usize, BadChunk)? {
+            Some(b) => { }
+            None => { return Err(Truncated) }
+        }
+    }
+    trap()
+}
+
+// chunk_size reads a chunk's size line. Extensions are checked for form,
+// taken from left and otherwise ignored.
+func chunk_size(line: view[]u8, left: edit[usize]) -> Result[u64, Error] {
+    n := 0usize
+    while n < len(line) && ascii.is_hex_digit(line[n]) { n = n + 1usize }
+    if n == 0usize || n > 16usize { return Err(BadChunk) }
+    size := 0u64
+    for c in line[0usize:n] { size = size << 4u32 | u64(url.hex_value(c)) }
+    rest := len(line) - n
+    if rest > 0usize {
+        at := trim_blanks(line[n:len(line)])
+        if at.lo == at.hi || line[n + at.lo] != 59u8 || !is_text(line) { return Err(BadChunk) }
+        if rest > left { return Err(HeadTooLarge) }
+        left = left - rest
+    }
+    return Ok(size)
+}
+
+func manages_framing(h: view[Headers]) -> bool {
+    return h.count("content-length") > 0usize || h.count("transfer-encoding") > 0usize
+}
+
+// ---- writing ----
+
+// write_request writes a request and flushes. The body goes with its
+// Content-Length, or in chunks with the trailers when req.framing is
+// Chunked. close adds "Connection: close". The request needs exactly one
+// Host header and no Content-Length or Transfer-Encoding of its own. An
+// error other than Io and TimedOut wrote nothing.
+func write_request[W: io.Writer](w: edit[W], req: view[Request], close: bool) -> Result[(), Error] {
+    head := Vec[u8].new()
+    push_request_head(head, req, close)?
+    if is_chunked(req.framing) { return finish_chunked(w, head, req.body.as_view(), req.trailers) }
+    return finish(w, head, req.body.as_view())
+}
+
+// write_response writes a response and flushes, by the same rules as
+// write_request. to_head says that it answers a HEAD: its headers are those
+// of the whole response and the body is left out. A 204, 205 or 304 cannot
+// have a body, and a 1xx status is refused.
+func write_response[W: io.Writer](w: edit[W], resp: view[Response], to_head: bool, close: bool) -> Result[(), Error] {
+    head := Vec[u8].new()
+    push_response_head(head, resp, close)?
+    if to_head { return finish(w, head, "") }
+    if is_chunked(resp.framing) { return finish_chunked(w, head, resp.body.as_view(), resp.trailers) }
+    return finish(w, head, resp.body.as_view())
+}
+
+// write_response_head writes only the head of a response whose framing is
+// Chunked, and ignores its body and trailers. Follow it with write_chunk
+// for each piece and one write_last_chunk. An HTTP/1.0 client cannot read
+// chunks: look at the request's minor first.
+func write_response_head[W: io.Writer](w: edit[W], resp: view[Response], close: bool) -> Result[(), Error] {
+    if !is_chunked(resp.framing) { return Err(UnsupportedTransferEncoding) }
+    head := Vec[u8].new()
+    push_response_head(head, resp, close)?
+    return finish(w, head, "")
+}
+
+// write_chunk writes data as one chunk and flushes. Empty data, which would
+// end the body, writes nothing.
+func write_chunk[W: io.Writer](w: edit[W], data: view[]u8) -> Result[(), Error] {
+    if len(data) == 0usize { return Ok(()) }
+    out_bytes := Vec[u8].new()
+    push_chunk(out_bytes, data)
+    return finish(w, out_bytes, "")
+}
+
+// write_last_chunk ends a chunked body, with trailers, and flushes.
+func write_last_chunk[W: io.Writer](w: edit[W], trailers: view[Headers]) -> Result[(), Error] {
+    return finish_chunked(w, Vec[u8].new(), "", trailers)
+}
+
+func push_request_head(dst: edit[Vec[u8]], req: view[Request], close: bool) -> Result[(), Error] {
+    if !is_token(req.method.as_view()) { return Err(BadStartLine) }
+    check_target(req.method.as_view(), req.target.as_view())?
+    if req.headers.count("host") != 1usize { return Err(BadHost) }
+    match req.headers.find("host") {
+        Some(i) => {
+            if !is_host(req.headers.value(i)) { return Err(BadHost) }
+        }
+        None => { }
+    }
+    dst.extend(req.method.as_view())
+    dst.push(32u8)
+    dst.extend(req.target.as_view())
+    dst.extend(" HTTP/1.1\r\n")
+    // a method that usually has a body says so when it is empty
+    sized := req.body.len() > 0usize || req.is_method("POST") || req.is_method("PUT") || req.is_method("PATCH")
+    return push_rest(dst, req.headers, req.trailers, req.framing, req.body.len(), sized, close)
+}
+
+func push_response_head(dst: edit[Vec[u8]], resp: view[Response], close: bool) -> Result[(), Error] {
+    if resp.status < 200u32 || resp.status > 999u32 { return Err(BadStatus) }
+    if !is_text(resp.reason.as_view()) { return Err(BadStatus) }
+    sized := allows_body(resp.status)
+    // a 205 says that its length is 0
+    if (!sized || resp.status == 205u32) && (resp.body.len() > 0usize || resp.trailers.len() > 0usize || is_chunked(resp.framing)) { return Err(BodyNotAllowed) }
+    dst.extend("HTTP/1.1 ")
+    push_number(dst, u64(resp.status), 10u64)
+    dst.push(32u8)
+    if resp.reason.len() > 0usize {
+        dst.extend(resp.reason.as_view())
+    } else {
+        push_reason(dst, resp.status)
+    }
+    dst.extend("\r\n")
+    return push_rest(dst, resp.headers, resp.trailers, resp.framing, resp.body.len(), sized, close)
+}
+
+// push_rest writes the headers, those that say how the body ends, and the
+// empty line.
+func push_rest(dst: edit[Vec[u8]], h: view[Headers], trailers: view[Headers], f: Framing, n: usize, sized: bool, close: bool) -> Result[(), Error] {
+    if manages_framing(h) || manages_framing(trailers) { return Err(ManagedHeader) }
+    push_fields(dst, h)?
+    if is_chunked(f) {
+        check_fields(trailers)?
+        dst.extend("Transfer-Encoding: chunked\r\n")
+    } else {
+        if trailers.len() > 0usize { return Err(BodyNotAllowed) }
+        if sized {
+            dst.extend("Content-Length: ")
+            push_number(dst, u64(n), 10u64)
+            dst.extend("\r\n")
+        }
+    }
+    if close && !h.has_token("connection", "close") { dst.extend("Connection: close\r\n") }
+    dst.extend("\r\n")
+    return Ok(())
+}
+
+// check_fields finds what Headers.add would have refused, in headers made
+// by append or by writing to the fields of a Headers.
+func check_fields(h: view[Headers]) -> Result[(), Error] {
+    for i in 0usize..h.len() {
+        if !is_token(h.name(i)) || !is_text(h.value(i)) { return Err(BadHeader) }
+    }
+    return Ok(())
+}
+
+func push_fields(dst: edit[Vec[u8]], h: view[Headers]) -> Result[(), Error] {
+    check_fields(h)?
+    for i in 0usize..h.len() {
+        dst.extend(h.name(i))
+        dst.extend(": ")
+        dst.extend(h.value(i))
+        dst.extend("\r\n")
+    }
+    return Ok(())
+}
+
+func push_chunk(dst: edit[Vec[u8]], data: view[]u8) {
+    push_number(dst, u64(len(data)), 16u64)
+    dst.extend("\r\n")
+    dst.extend(data)
+    dst.extend("\r\n")
+}
+
+func push_number(dst: edit[Vec[u8]], v: u64, base: u64) {
+    var digits: [20]u8 = zero()
+    at := 20usize
+    x := v
+    while at == 20usize || x > 0u64 {
+        at = at - 1usize
+        digits[at] = url.hex_digit(truncate[u8](x % base))
+        x = x / base
+    }
+    dst.extend(digits[at:20usize])
+}
+
+// finish writes start and then body, as one write when that is cheap.
+func finish[W: io.Writer](w: edit[W], start: edit[Vec[u8]], body: view[]u8) -> Result[(), Error] {
+    joined := len(body) <= 65536usize
+    if joined { start.extend(body) }
+    stream_result(io.write_to(w, start.as_view()))?
+    if !joined { stream_result(io.write_to(w, body))? }
+    return stream_result(w.flush())
+}
+
+func finish_chunked[W: io.Writer](w: edit[W], start: own Vec[u8], body: view[]u8, trailers: view[Headers]) -> Result[(), Error] {
+    if manages_framing(trailers) { return Err(ManagedHeader) }
+    check_fields(trailers)?
+    at := 0usize
+    while at < len(body) {
+        n := len(body) - at
+        if n > 16384usize { n = 16384usize }
+        push_chunk(start, body[at:at + n])
+        at = at + n
+        stream_result(io.write_to(w, start.as_view()))?
+        start.clear()
+    }
+    start.extend("0\r\n")
+    push_fields(start, trailers)?
+    start.extend("\r\n")
+    return finish(w, start, "")
+}
+
+func stream_result(r: Result[(), io.IoErr]) -> Result[(), Error] {
+    match r {
+        Ok(u) => { return Ok(()) }
+        Err(e) => { return Err(error_from(e)) }
+    }
+}
+
+// push_reason writes the usual reason for a status, or nothing for one it
+// does not know.
+func push_reason(dst: edit[Vec[u8]], status: u32) {
+    if status == 200u32 { dst.extend("OK") }
+    if status == 201u32 { dst.extend("Created") }
+    if status == 202u32 { dst.extend("Accepted") }
+    if status == 204u32 { dst.extend("No Content") }
+    if status == 205u32 { dst.extend("Reset Content") }
+    if status == 206u32 { dst.extend("Partial Content") }
+    if status == 301u32 { dst.extend("Moved Permanently") }
+    if status == 302u32 { dst.extend("Found") }
+    if status == 303u32 { dst.extend("See Other") }
+    if status == 304u32 { dst.extend("Not Modified") }
+    if status == 307u32 { dst.extend("Temporary Redirect") }
+    if status == 308u32 { dst.extend("Permanent Redirect") }
+    if status == 400u32 { dst.extend("Bad Request") }
+    if status == 401u32 { dst.extend("Unauthorized") }
+    if status == 403u32 { dst.extend("Forbidden") }
+    if status == 404u32 { dst.extend("Not Found") }
+    if status == 405u32 { dst.extend("Method Not Allowed") }
+    if status == 408u32 { dst.extend("Request Timeout") }
+    if status == 409u32 { dst.extend("Conflict") }
+    if status == 413u32 { dst.extend("Content Too Large") }
+    if status == 414u32 { dst.extend("URI Too Long") }
+    if status == 415u32 { dst.extend("Unsupported Media Type") }
+    if status == 417u32 { dst.extend("Expectation Failed") }
+    if status == 422u32 { dst.extend("Unprocessable Content") }
+    if status == 429u32 { dst.extend("Too Many Requests") }
+    if status == 431u32 { dst.extend("Request Header Fields Too Large") }
+    if status == 500u32 { dst.extend("Internal Server Error") }
+    if status == 501u32 { dst.extend("Not Implemented") }
+    if status == 502u32 { dst.extend("Bad Gateway") }
+    if status == 503u32 { dst.extend("Service Unavailable") }
+    if status == 504u32 { dst.extend("Gateway Timeout") }
+    if status == 505u32 { dst.extend("HTTP Version Not Supported") }
+}
+
+// ---- connections ----
+
+// Conn is one end of a connection over any stream. Use one as a client,
+// through exchange, or as a server, through serve or next_request and
+// respond. The stream is closed when the Conn is destroyed, if its own
+// destructor does that.
+//
+// A stream's read must return 0 only at a true end. A TLS stream whose peer
+// vanished without close_notify must fail instead, or a response that is
+// UntilClose could be cut short unnoticed.
+struct Conn[S: io.Reader + io.Writer] nocopy { stream: S; input: Input; limits: Limits; open: bool }
+
+impl [S: io.Reader + io.Writer] Conn[S] {
+    func new(stream: own S, lim: Limits) -> Conn[S] {
+        return Conn[S] { stream: stream, input: Input.new(), limits: lim, open: true }
+    }
+
+    // inner and inner_edit are the stream, to set its options or look at
+    // it. Reading or writing it between exchanges spoils the next one.
+    func inner(view self) -> view[S] { return self.stream }
+    func inner_edit(edit self) -> edit[S] { return self.stream }
+
+    // is_open reports whether the connection can take another exchange.
+    func is_open(view self) -> bool { return self.open }
+
+    // exchange sends a request and reads its response. last says that no
+    // other will follow, and asks the server to close. After an error, or a
+    // response that ends the connection, the next call is NotReusable.
+    //
+    // A server may refuse a request before it has read all of it. When
+    // sending fails and there is a response with an error status (400 and
+    // up), that response is the result.
+    func exchange(edit self, req: view[Request], last: bool) -> Result[Response, Error] {
+        if !self.open || self.input.pending() > 0usize {
+            self.open = false
+            return Err(NotReusable)
+        }
+        self.open = false
+        to_head := req.is_method("HEAD")
+        match write_request(self.stream, req, last) {
+            Ok(u) => { }
+            Err(e) => {
+                match e {
+                    Io(cause) => {
+                        match read_response(self.stream, self.input, self.limits, to_head) {
+                            Ok(early) => {
+                                if early.status >= 400u32 { return Ok(early) }
+                            }
+                            Err(second) => { }
+                        }
+                    }
+                    _ => { }
+                }
+                return Err(e)
+            }
+        }
+        resp := read_response(self.stream, self.input, self.limits, to_head)?
+        self.open = !last && resp.keep_alive() && !req.headers.has_token("connection", "close")
+        return Ok(resp)
+    }
+
+    // next_request reads a request, and answers "Expect: 100-continue" when
+    // the client is waiting for it. None is a client that has finished, or
+    // that sent nothing in the time the stream allows. A request that is in
+    // error is answered with error_status(e) before Err(e) is returned, and
+    // the connection is then over.
+    func next_request(edit self) -> Result[Option[Request], Error] {
+        if !self.open { return Ok(None) }
+        self.open = false
+        if self.input.pending() == 0usize {
+            match self.input.fill(self.stream) {
+                Ok(n) => {
+                    if n == 0usize { return Ok(None) }
+                }
+                Err(e) => {
+                    match e {
+                        TimedOut => { return Ok(None) }
+                        _ => { return Err(e) }
+                    }
+                }
+            }
+        }
+        match self.receive() {
+            Ok(req) => {
+                self.open = true
+                return Ok(Some(req))
+            }
+            Err(e) => {
+                match e {
+                    Closed => { return Ok(None) }
+                    _ => { }
+                }
+                self.refuse(error_status(e), false)
+                return Err(e)
+            }
+        }
+    }
+
+    func receive(edit self) -> Result[Request, Error] {
+        req := read_request_head(self.stream, self.input, self.limits)?
+        if req.minor >= 1u8 && req.headers.count("expect") > 0usize {
+            match req.headers.find("expect") {
+                Some(i) => {
+                    if req.headers.count("expect") > 1usize || !bytes.equal_fold_ascii(req.headers.value(i), "100-continue") {
+                        return Err(UnsupportedExpectation)
+                    }
+                }
+                None => { }
+            }
+            // bytes that are here already show a client that did not wait
+            waiting := self.input.pending() == 0usize
+            match req.framing {
+                NoBody => { waiting = false }
+                _ => { }
+            }
+            if waiting {
+                stream_result(io.write_to(self.stream, "HTTP/1.1 100 Continue\r\n\r\n"))?
+                stream_result(self.stream.flush())?
+            }
+        }
+        read_request_body(self.stream, self.input, self.limits, req)?
+        return Ok(req)
+    }
+
+    // refuse answers with a bare status and ends the connection. A failure
+    // to do so adds nothing to the error that led here.
+    func refuse(edit self, status: u32, to_head: bool) {
+        self.open = false
+        if status == 0u32 { return }
+        text := Vec[u8].new()
+        push_number(text, u64(status), 10u64)
+        text.push(32u8)
+        push_reason(text, status)
+        text.push(10u8)
+        resp := Response.with_body(status, "text/plain", text.as_view())
+        told := write_response(self.stream, resp, to_head, true)
+    }
+
+    // respond answers a request from next_request. last ends the connection
+    // after it. A response that cannot be written as it is, such as a 204
+    // with a body, is an error, and the client gets a 500 in its place. To an
+    // HTTP/1.0 client a chunked response is sent with its length and
+    // without trailers, which 1.0 does not have.
+    func respond(edit self, req: view[Request], resp: own Response, last: bool) -> Result[(), Error] {
+        if !self.open { return Err(NotReusable) }
+        self.open = false
+        if req.minor == 0u8 && is_chunked(resp.framing) {
+            resp.framing = NoBody
+            resp.trailers = Headers.new()
+        }
+        keep := !last && req.keep_alive() && !resp.headers.has_token("connection", "close")
+        match write_response(self.stream, resp, req.is_method("HEAD"), !keep) {
+            Ok(u) => {
+                self.open = keep
+                return Ok(())
+            }
+            Err(e) => {
+                match e {
+                    Io(cause) => { }
+                    TimedOut => { }
+                    _ => { self.refuse(500u32, req.is_method("HEAD")) }
+                }
+                return Err(e)
+            }
+        }
+    }
+
+    // serve answers requests with handler until the client finishes, an
+    // error, or max_requests, and returns how many it answered.
+    func serve(edit self, max_requests: usize, handler: closure(view[Request]) -> Response) -> Result[usize, Error] {
+        n := 0usize
+        while n < max_requests {
+            match self.next_request()? {
+                Some(req) => {
+                    n = n + 1usize
+                    self.respond(req, handler(req), n == max_requests)?
+                }
+                None => { break }
+            }
+        }
+        return Ok(n)
+    }
+}
+
+// ---- TCP ----
+
+// TimedTcp is a TcpStream whose reads and writes fail with an error of kind
+// TimedOut once a deadline has passed. The deadline is for everything until
+// it is moved, so a peer that sends a byte at a time does not extend it.
+struct TimedTcp nocopy { stream: net.TcpStream; deadline: time.Deadline }
+
+impl TimedTcp {
+    func new(stream: own net.TcpStream, d: time.Duration) -> TimedTcp {
+        return TimedTcp { stream: stream, deadline: time.after(d) }
+    }
+    // allow moves the deadline to d from now.
+    func allow(edit self, d: time.Duration) { self.deadline = time.after(d) }
+}
+
+impl io.Reader for TimedTcp {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        if self.deadline.expired() { return Err(io.error_of(io.ErrKind.TimedOut)) }
+        match self.stream.read_timeout(buf, self.deadline.remaining())? {
+            Some(n) => { return Ok(n) }
+            None => { return Err(io.error_of(io.ErrKind.TimedOut)) }
+        }
+    }
+}
+
+impl io.Writer for TimedTcp {
+    // write offers the bytes once even when the deadline has passed, so a
+    // server can still say that it has.
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        match self.stream.write_timeout(data, self.deadline.remaining())? {
+            Some(n) => { return Ok(n) }
+            None => { return Err(io.error_of(io.ErrKind.TimedOut)) }
+        }
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return self.stream.flush() }
+}
+
+// ---- client ----
+
+// ClientOptions is how a request is made. timeout covers connecting,
+// sending and receiving together, but not looking up a host name, which the
+// system does in its own time.
+struct ClientOptions { limits: Limits; timeout: time.Duration }
+
+// client_options is limits() and 30 seconds.
+func client_options() -> ClientOptions { return ClientOptions { limits: limits(), timeout: time.seconds(30u64) } }
+
+// get requests a URL such as "http://127.0.0.1:8080/path?query". Any status
+// is a response, not an error, and redirects are not followed.
+func get(address: view[]u8, options: ClientOptions) -> Result[Response, Error] {
+    u := parse_url(address)?
+    req := u.request("GET")?
+    return fetch(u, req, options)
+}
+
+// post sends body to a URL.
+func post(address: view[]u8, content_type: view[]u8, body: view[]u8, options: ClientOptions) -> Result[Response, Error] {
+    u := parse_url(address)?
+    req := u.request("POST")?
+    req.headers.add("Content-Type", content_type)?
+    req.body.extend(body)
+    return fetch(u, req, options)
+}
+
+// fetch connects to a URL's host, trying its addresses in turn, and sends
+// req. Once connected it does not try another: the request may have acted.
+func fetch(u: view[Url], req: view[Request], options: ClientOptions) -> Result[Response, Error] {
+    addrs := Vec[net.SocketAddr].new()
+    match net.parse_ip(u.host.as_view()) {
+        Some(ip) => { addrs.push(net.addr(ip, u.port)) }
+        None => {
+            match net.resolve(u.host.as_view(), u.port) {
+                Ok(found) => { addrs = found }
+                Err(e) => { return Err(error_from(e)) }
+            }
+        }
+    }
+    limit := time.after(options.timeout)
+    var why: Error = Io(io.error_of(io.ErrKind.NotFound))
+    for i in 0usize..addrs.len() {
+        match connect(addrs.as_view()[i], limit) {
+            Ok(stream) => { return exchange_once(stream, req, options, limit) }
+            Err(e) => { why = e }
+        }
+    }
+    return Err(why)
+}
+
+// send makes one request to an address, on a connection of its own.
+func send(to: net.SocketAddr, req: view[Request], options: ClientOptions) -> Result[Response, Error] {
+    limit := time.after(options.timeout)
+    return exchange_once(connect(to, limit)?, req, options, limit)
+}
+
+func connect(to: net.SocketAddr, limit: time.Deadline) -> Result[net.TcpStream, Error] {
+    match net.TcpStream.connect_timeout(to, limit.remaining()) {
+        Ok(got) => {
+            match move got {
+                Some(stream) => { return Ok(stream) }
+                None => { return Err(Error.TimedOut) }
+            }
+        }
+        Err(e) => { return Err(error_from(e)) }
+    }
+}
+
+func exchange_once(stream: own net.TcpStream, req: view[Request], options: ClientOptions, limit: time.Deadline) -> Result[Response, Error] {
+    quick := stream.set_nodelay(true)  // only a hint, so a failure is no error
+    conn := Conn[TimedTcp].new(TimedTcp { stream: stream, deadline: limit }, options.limits)
+    return conn.exchange(req, true)
+}
+
+// Url is the parts of an http: URL that a request needs.
+struct Url {
+    host: Vec[u8]  // without the brackets of an IPv6 address
+    port: u16
+    authority: Vec[u8]  // as written, for the Host header
+    target: Vec[u8]  // path and query, "/" at least
+}
+
+impl Url {
+    // request is a request for this URL with its Host header.
+    func request(view self, method: view[]u8) -> Result[Request, Error] {
+        req := Request.new(method, self.target.as_view())
+        req.headers.add("Host", self.authority.as_view())?
+        return Ok(req)
+    }
+}
+
+// parse_url splits an absolute http: URL. A fragment is dropped, as it is
+// not for the server. A user name is BadUrl, as is a byte that has to be
+// percent-encoded and is not.
+func parse_url(s: view[]u8) -> Result[Url, Error] {
+    parts := url.split(s)
+    match parts.scheme {
+        Some(at) => {
+            if !bytes.equal_fold_ascii(url.text(s, at), "http") { return Err(UnsupportedScheme) }
+        }
+        None => { return Err(BadUrl) }
+    }
+    target := copied(url.text(s, parts.path))
+    if target.len() == 0usize { target.push(47u8) }
+    match parts.query {
+        Some(q) => {
+            target.push(63u8)
+            target.extend(url.text(s, q))
+        }
+        None => { }
+    }
+    match check_target("GET", target.as_view()) {
+        Ok(u) => { }
+        Err(e) => { return Err(BadUrl) }
+    }
+    match parts.authority {
+        Some(at) => {
+            found := split_authority(url.text(s, at))?
+            return Ok(Url {
+                host: copied(url.text(s, at)[found.lo:found.hi]),
+                port: found.port,
+                authority: copied(url.text(s, at)),
+                target: target,
+            })
+        }
+        None => { return Err(BadUrl) }
+    }
+}
+
+// Authority is where the host lies in an authority, without the brackets of
+// an IPv6 address, and the port, 80 when none is written.
+struct Authority { lo: usize; hi: usize; port: u16 }
+
+// split_authority reads "host", "host:port" or "[address]:port". A host has
+// no byte that would end it or name two; its name is not checked further.
+func split_authority(a: view[]u8) -> Result[Authority, Error] {
+    for b in a {
+        if b <= 32u8 || b >= 127u8 { return Err(BadUrl) }
+        match str.find_byte(",/?#@\\", b) {
+            Some(k) => { return Err(BadUrl) }
+            None => { }
+        }
+    }
+    lo := 0usize
+    hi := len(a)
+    after := len(a)  // where ":port" begins, if it does
+    if str.starts_with(a, "[") {
+        match str.find_byte(a, 93u8) {
+            Some(k) => {
+                lo = 1usize
+                hi = k
+                after = k + 1usize
+            }
+            None => { return Err(BadUrl) }
+        }
+        match net.parse_ip(a[lo:hi]) {
+            Some(ip) => { }
+            None => { return Err(BadUrl) }
+        }
+    } else {
+        match str.find_byte(a, 58u8) {
+            Some(k) => {
+                hi = k
+                after = k
+            }
+            None => { }
+        }
+    }
+    if lo == hi { return Err(BadUrl) }
+    port := 80u16
+    if after < len(a) {
+        if a[after] != 58u8 { return Err(BadUrl) }
+        // "host:" is the default port
+        if after + 1usize < len(a) { port = parse_port(a[after + 1usize:len(a)])? }
+    }
+    return Ok(Authority { lo: lo, hi: hi, port: port })
+}
+
+func parse_port(s: view[]u8) -> Result[u16, Error] {
+    n := 0u32
+    for b in s {
+        if !ascii.is_digit(b) { return Err(BadUrl) }
+        n = n * 10u32 + u32(b - 48u8)
+        if n > 65535u32 { return Err(BadUrl) }
+    }
+    if n == 0u32 { return Err(BadUrl) }
+    return Ok(u16(n))
+}
+
+// ---- server ----
+
+// ServerOptions is how connections are served. request_timeout is for a
+// whole request to arrive, counted from the end of the response before it,
+// so it is also how long an idle connection is kept. response_timeout is for
+// the client to take a response.
+struct ServerOptions {
+    limits: Limits
+    request_timeout: time.Duration
+    response_timeout: time.Duration
+    max_requests: usize  // on one connection
+}
+
+// server_options is limits(), 10 seconds, 30 seconds and 100 requests.
+func server_options() -> ServerOptions {
+    return ServerOptions {
+        limits: limits(),
+        request_timeout: time.seconds(10u64),
+        response_timeout: time.seconds(30u64),
+        max_requests: 100usize,
+    }
+}
+
+// serve_stream answers the requests of one connection with handler, closes
+// it and returns how many were answered. To serve connections at the same
+// time, accept them in one thread and call this in others.
+func serve_stream(stream: own net.TcpStream, options: ServerOptions, handler: closure(view[Request]) -> Response) -> Result[usize, Error] {
+    quick := stream.set_nodelay(true)  // only a hint, so a failure is no error
+    conn := Conn[TimedTcp].new(TimedTcp.new(stream, options.request_timeout), options.limits)
+    result := serve_timed(conn, options, handler)
+    linger(conn)
+    return result
+}
+
+func serve_timed(conn: edit[Conn[TimedTcp]], options: ServerOptions, handler: closure(view[Request]) -> Response) -> Result[usize, Error] {
+    n := 0usize
+    while n < options.max_requests {
+        conn.stream.allow(options.request_timeout)
+        match conn.next_request()? {
+            Some(req) => {
+                n = n + 1usize
+                resp := handler(req)
+                conn.stream.allow(options.response_timeout)
+                conn.respond(req, resp, n == options.max_requests)?
+            }
+            None => { break }
+        }
+    }
+    return Ok(n)
+}
+
+// linger lets the client read the last response. Closing a socket that has
+// unread bytes resets the connection, and the reset can overtake the
+// response, so this ends the sending side and reads on for at most half a
+// second.
+func linger(conn: edit[Conn[TimedTcp]]) {
+    conn.stream.allow(time.millis(500u64))
+    match conn.stream.stream.shutdown(net.Shutdown.Write) {
+        Ok(u) => { }
+        Err(e) => { return }
+    }
+    var buf: [4096]u8 = zero()
+    while true {
+        match conn.stream.read(buf) {
+            Ok(n) => {
+                if n == 0usize { return }
+            }
+            Err(e) => { return }
+        }
+    }
+}
+
+// Served counts what serve did: connections accepted, requests answered on
+// those that ended well, and connections that ended in an error.
+struct Served { connections: u64; requests: u64; failed: u64 }
+
+// serve accepts connections and serves each to its end before the next,
+// until stop returns true. stop is asked between connections, and every
+// 100 ms while there are none. One connection's error does not stop it; a
+// listener that fails does. One slow client delays the others: see
+// serve_stream for threads.
+func serve(l: edit[net.TcpListener], options: ServerOptions, stop: closure() -> bool, handler: closure(view[Request]) -> Response) -> Result[Served, Error] {
+    total := Served { connections: 0u64, requests: 0u64, failed: 0u64 }
+    while !stop() {
+        match l.accept_timeout(time.millis(100u64)) {
+            Ok(got) => {
+                match move got {
+                    Some(stream) => {
+                        total.connections = total.connections + 1u64
+                        match serve_stream(stream, options, handler) {
+                            Ok(n) => { total.requests = total.requests + u64(n) }
+                            Err(e) => { total.failed = total.failed + 1u64 }
+                        }
+                    }
+                    None => { }
+                }
+            }
+            Err(e) => {
+                match io.kind(e) {
+                    // the client left before it was accepted
+                    ConnectionAborted => { }
+                    Interrupted => { }
+                    _ => { return Err(error_from(e)) }
+                }
+            }
+        }
+    }
+    return Ok(total)
+}

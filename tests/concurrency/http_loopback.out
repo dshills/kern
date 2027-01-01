@@ -1,0 +1,37 @@
+-- one request each
+/: 200 [home]
+/none: 404 []
+/big: 200 200000 bytes, right true
+/chunks: 200 40000 bytes, right true trailer 3
+POST: 201 [hello]
+large POST: 201 300000 bytes, right true
+HEAD: 200 []
+more than the client takes: error BodyTooLarge
+-- one connection, three requests at most
+kept: 201 [again]
+kept: 201 [again]
+kept: 201 [again]
+kept: error NotReusable
+-- clients that are wrong
+nonsense: [HTTP/1.1 400 Bad Request]
+both lengths: [HTTP/1.1 400 Bad Request]
+too large: [HTTP/1.1 413 Content Too Large]
+too large, sent anyway: 413 [413 Content Too Large
+]
+connections: 13
+requests: 11
+failed: 4
+-- clients that are slow
+says nothing: []
+stops in the head: [HTTP/1.1 408 Request Timeout]
+stops in the body: [HTTP/1.1 408 Request Timeout]
+failed: 2
+-- servers that are wrong
+says nothing: error TimedOut
+cut short: error Truncated
+until close: 200 [abc]
+not HTTP: error BadStartLine
+nobody there: error Io
+-- a pool of threads
+answered: 20
+received whole: 20

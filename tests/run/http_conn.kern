@@ -1,0 +1,219 @@
+//! phase: 6
+//! expect: output http_conn
+// std/http Conn over a stream in memory, as both ends: connections that stay
+// open and that do not, pipelined requests, Expect, and errors. Also URLs.
+module hc
+import "std/http"
+import "std/io"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func say_error(e: http.Error) {
+    print_str("error ")
+    match e {
+        Io(cause) => say("Io")
+        TimedOut => say("TimedOut")
+        Closed => say("Closed")
+        Truncated => say("Truncated")
+        NotReusable => say("NotReusable")
+        BadStartLine => say("BadStartLine")
+        BadLineEnding => say("BadLineEnding")
+        BadHeader => say("BadHeader")
+        BadHost => say("BadHost")
+        BadContentLength => say("BadContentLength")
+        BadChunk => say("BadChunk")
+        BadStatus => say("BadStatus")
+        BadUrl => say("BadUrl")
+        ConflictingFraming => say("ConflictingFraming")
+        UnsupportedTransferEncoding => say("UnsupportedTransferEncoding")
+        UnsupportedVersion => say("UnsupportedVersion")
+        UnsupportedMethod => say("UnsupportedMethod")
+        UnsupportedExpectation => say("UnsupportedExpectation")
+        UnsupportedScheme => say("UnsupportedScheme")
+        UnexpectedUpgrade => say("UnexpectedUpgrade")
+        StartLineTooLong => say("StartLineTooLong")
+        HeadTooLarge => say("HeadTooLarge")
+        TooManyHeaders => say("TooManyHeaders")
+        TooManyInterim => say("TooManyInterim")
+        BodyTooLarge => say("BodyTooLarge")
+        ManagedHeader => say("ManagedHeader")
+        BodyNotAllowed => say("BodyNotAllowed")
+    }
+}
+
+// Script is a stream in memory. It gives its input at most step bytes at a
+// time, then the end or, when cut is set, a failure. It takes at most step
+// bytes of a write, and fails once room is used up.
+struct Script nocopy { input: Vec[u8]; at: usize; step: usize; cut: bool; output: Vec[u8]; room: usize }
+
+func script(input: view[]u8, step: usize) -> Script {
+    s := Script { input: Vec[u8].new(), at: 0usize, step: step, cut: false, output: Vec[u8].new(), room: 1000000usize }
+    s.input.extend(input)
+    return s
+}
+
+impl io.Reader for Script {
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        n := self.input.len() - self.at
+        if n == 0usize && self.cut { return Err(io.error_of(io.ErrKind.ConnectionReset)) }
+        if n > self.step { n = self.step }
+        if n > len(buf) { n = len(buf) }
+        for i in 0usize..n { buf[i] = self.input.as_view()[self.at + i] }
+        self.at = self.at + n
+        return Ok(n)
+    }
+}
+
+impl io.Writer for Script {
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        n := len(data)
+        if n > self.step { n = self.step }
+        if n > self.room { n = self.room }
+        if n == 0usize { return Err(io.error_of(io.ErrKind.BrokenPipe)) }
+        self.room = self.room - n
+        self.output.extend(data[0usize:n])
+        return Ok(n)
+    }
+    func flush(edit self) -> Result[(), io.IoErr] { return Ok(()) }
+}
+
+// show writes bytes as text, with \\r and \\n for line ends.
+func show(s: view[]u8) {
+    for i in 0usize..len(s) {
+        if s[i] == 13u8 {
+            print_str("\\r")
+        } else if s[i] == 10u8 {
+            print_str("\\n")
+        } else {
+            print_str(s[i:i + 1usize])
+        }
+    }
+    println()
+}
+
+// answer is the handler of every server here.
+func answer(r: view[http.Request]) -> http.Response {
+    if r.target.len() == 6usize { return http.Response.with_body(204u32, "text/plain", "not allowed") }
+    resp := http.Response.with_body(200u32, "text/plain", r.target.as_view())
+    resp.body.extend(r.body.as_view())
+    if r.target.len() == 2usize {
+        resp.framing = http.Framing.Chunked
+        resp.trailers.append("T", "1")
+    }
+    return resp
+}
+
+func serve(label: view[]u8, text: view[]u8, max: usize, step: usize) {
+    print_str(label)
+    say(":")
+    conn := http.Conn[Script].new(script(text, step), http.limits())
+    match conn.serve(max, |r| answer(r)) {
+        Ok(n) => {
+            print_str("  answered ")
+            print_u64(u64(n))
+            println()
+        }
+        Err(e) => {
+            print_str("  ")
+            say_error(e)
+        }
+    }
+    print_str("  ")
+    show(conn.inner().output.as_view())
+}
+
+func client(label: view[]u8, answers: view[]u8, room: usize, last: bool) {
+    print_str(label)
+    say(":")
+    s := script(answers, 9usize)
+    s.room = room
+    conn := http.Conn[Script].new(s, http.limits())
+    req := http.Request.new("GET", "/")
+    req.headers.append("Host", "x")
+    for i in 0usize..3usize {
+        match conn.exchange(req, last) {
+            Ok(r) => {
+                print_str("  ")
+                print_u64(u64(r.status))
+                print_str(" ")
+                show(r.body.as_view())
+            }
+            Err(e) => {
+                print_str("  ")
+                say_error(e)
+            }
+        }
+    }
+}
+
+func address(s: view[]u8) {
+    print_str(s)
+    print_str(" -> ")
+    match http.parse_url(s) {
+        Ok(u) => {
+            print_str(u.host.as_view())
+            print_str(" ")
+            print_u64(u64(u.port))
+            print_str(" ")
+            print_str(u.authority.as_view())
+            print_str(" ")
+            say(u.target.as_view())
+        }
+        Err(e) => say_error(e)
+    }
+}
+
+func main() -> i32 {
+    say("-- server")
+    serve("nothing", "", 9usize, 1usize)
+    serve("one, then the end", "GET /one HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1usize)
+    serve("pipelined", "GET /one HTTP/1.1\r\nHost: x\r\n\r\nPOST /two HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiHEAD /three HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1000usize)
+    serve("asked to close", "GET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1000usize)
+    serve("at most one", "GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n", 1usize, 1000usize)
+    serve("chunked", "GET /c HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 4usize)
+    serve("chunked to HTTP/1.0", "GET /c HTTP/1.0\r\n\r\n", 9usize, 4usize)
+    serve("expect, waiting", "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-Continue\r\n\r\nhi", 9usize, 1usize)
+    serve("expect, not waiting", "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nhi", 9usize, 1000usize)
+    serve("expect, too large", "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 9999999\r\nExpect: 100-continue\r\n\r\n", 9usize, 1usize)
+    serve("expect something else", "GET /one HTTP/1.1\r\nHost: x\r\nExpect: tea\r\n\r\n", 9usize, 1usize)
+    serve("smuggled", "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1000usize)
+    serve("good, then bad", "GET /one HTTP/1.1\r\nHost: x\r\n\r\nnonsense\r\n", 9usize, 3usize)
+    serve("cut short", "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab", 9usize, 3usize)
+    serve("a handler's mistake", "GET /wrong HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1000usize)
+    serve("and to HEAD", "HEAD /wrong HTTP/1.1\r\nHost: x\r\n\r\n", 9usize, 1000usize)
+
+    say("-- client")
+    client("kept open", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 10000usize, false)
+    client("last", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", 10000usize, true)
+    client("server closes", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\na", 10000usize, false)
+    client("until close", "HTTP/1.1 200 OK\r\n\r\nabc", 10000usize, false)
+    client("unasked-for bytes", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHT", 10000usize, false)
+    client("refused while sending", "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno", 10usize, false)
+    client("answered while sending", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 10usize, false)
+
+    say("-- URLs")
+    address("http://example.com")
+    address("HTTP://Example.com:8080/a/b?c=d?e#f")
+    address("http://h?q")
+    address("http://h:/")
+    address("http://[::1]:81/x")
+    address("http://[::1]")
+    address("https://h/")
+    address("//h/")
+    address("h:80/")
+    address("http:/h")
+    address("http://")
+    address("http://:80/")
+    address("http://h:0/")
+    address("http://h:65535/")
+    address("http://h:65536/")
+    address("http://h:99999999999999999999/")
+    address("http://h:8x/")
+    address("http://user@h/")
+    address("http://[::1/")
+    address("http://[zz]/")
+    address("http://[::1]80/")
+    address("http://h/a b")
+    address("http://h/a\r\nX: y")
+    return 0i32
+}
