@@ -121,7 +121,11 @@ func test_ranges(x: i8, y: u64, z: bool) {}
 	g.corpus = [][]uint64{nil}
 	for k := uint64(7); k < 500; k++ {
 		tape := g.next(Test{}, k)
-		if len(tape) != 128 {
+		want := 128
+		if k%16 == 8 {
+			want = 240
+		}
+		if len(tape) != want {
 			t.Fatal(k, len(tape))
 		}
 		if k%4 != 0 {

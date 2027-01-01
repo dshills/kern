@@ -2731,3 +2731,39 @@ on-demand starts under the job and idle limits. Ten repetitions passed,
 as did Mac JIT, series and native prewarm tests, Go vet, the bootstrap
 with matching stages and 191 compiler tests, and focused Linux shared
 driver checks. Only the M4 measured this Apple silicon change.
+
+### Property coverage per run and JIT observation costs
+
+On the M4, 50 instrumented krg reruns after five warmups took a median
+5.077 ms end to end. Separate phase medians were 798 µs reading the
+project, 456 staging, 258 waiting for refill, 2886 observing and 111
+cleaning up. A second probe saw only 91 µs between first and last
+observer starts and 115 µs outside the observer interval in that phase.
+Further launch tuning looks less promising than avoiding redundant work.
+Neither timing probe ships in the driver.
+
+With seed 1, 83 of 97 noninitial manual tapes repeated with an offset
+of one to four words in the next four trials. The trial counter and
+draws used the same increment. Mixing the counter first reduced shifted
+matches for seeds 0, 1, 2, 9 and 42 from 97, 83, 93, 56 and 39 to one
+each. The remaining pair deliberately alternates zero and maximum words.
+Across 20,000 seed 1 trials the fraction with at least 64 initial nonzero
+choices rose from zero to 6.335%. This measures potential stateful depth,
+not executed operations. Periodic 240-word tapes stay within the native
+series frame. Small-value probes before binary search also shrink sparse
+modulo failures within the existing evaluation limit.
+
+M4 jit_standby.py, four rounds and 16 paired observations per row, ms.
+Generated inputs changed, so these quantify the cost of the new policy.
+
+| Workload | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| properties rerun | 46.648 | 49.238 | 6 |
+| property_lab rerun | 204.876 | 201.883 | 10 |
+| props-4x25 edit | 76.798 | 68.812 | 9 |
+| props-4x25 rerun | 66.074 | 64.023 | 8 |
+
+Accepted the small-suite regression for broader coverage. Mac and Linux
+passed focused property, replay, guided and series checks including
+cross-engine deep draws and modulo shrinking. Mac bootstrap reproduced
+stages 2 and 3 and passed 191 compiler tests. No new M1 timings.

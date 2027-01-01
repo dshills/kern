@@ -54,6 +54,17 @@ keeps returning zero choices. The runner's seven fixed boundary patterns
 apply to typed properties. For custom generators, test important upper
 bounds explicitly.
 
+For manual properties using `prop.Gen.new()`, the first five fresh tapes
+contain zeros, ones, maximum words, then alternating zeros and maximum
+words in both orders. Trial 9 and every 16th trial thereafter draw 240
+full-width words. Other fresh tapes contain 128 choices. Guided mutations
+can have different lengths. A generator that consumes more choices than
+the tape contains still receives zeros.
+
+The runner now mixes each trial index before drawing random choices for
+manual and typed properties. The same seed can produce different cases
+after an upgrade. Use the saved `--replay` tape to reproduce an old failure.
+
 ## Composing generators
 
 | Expression | Result |

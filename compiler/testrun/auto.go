@@ -82,7 +82,7 @@ func (t Test) trial(seed, k uint64) []uint64 {
 	if len(t.inputs) == 0 {
 		return generateTape(seed, k)
 	}
-	state := seed ^ (k+1)*0x9e3779b97f4a7c15
+	state := trialState(seed, k)
 	tape := make([]uint64, len(t.inputs))
 	for i, a := range t.inputs {
 		max := a.mask ^ a.sign

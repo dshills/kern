@@ -61,6 +61,29 @@ func compareProperties(t *testing.T) {
 		}
 		return got.Tests
 	}
+	// Exercise the first deep tape under every engine. The final draw
+	// before exhaustion must agree with the Go generator.
+	compare(`module m
+import "std/prop"
+//! prop: cases=9 seed=1
+func test_deep() {
+    g := prop.Gen.new()
+    for i in 0usize..239usize { word := g.next_u64() }
+    print_u64(g.next_u64())
+    expect(g.next_u64() == 0u64)
+}
+`, testrun.Options{})
+	modulo := compare(`module m
+import "std/prop"
+//! prop: cases=3
+func test_modulo() {
+    g := prop.Gen.new()
+    expect(g.next_u64() % 6u64 != 3u64)
+}
+`, testrun.Options{})
+	if p := modulo[0].Prop; p == nil || p.Replay != "3" {
+		t.Fatalf("modulo shrink: %+v", p)
+	}
 	tests := compare(`module m
 func setup() { print_str("s") }
 func teardown() { print_str("e") }

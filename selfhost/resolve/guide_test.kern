@@ -89,7 +89,7 @@ func test_guide_mutation_domains() {
     other.observe(seed[0usize:0usize], edges[0usize:1usize])
     for k in 7usize..200usize {
         tape := other.next(manual, k)
-        expect(tape.len() == 128usize)
+        if k % 16usize == 8usize { expect(tape.len() == 240usize) } else { expect(tape.len() == 128usize) }
         if k % 4usize != 0usize {
             changed := 0usize
             for word in tape.as_view() { if word != 0u64 { changed = changed + 1usize } }

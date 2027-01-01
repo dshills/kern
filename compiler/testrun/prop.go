@@ -78,15 +78,40 @@ func splitmix64(x *uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// generateTape produces a deterministic choice tape for trial k under seed.
-// Early trials intentionally bias toward edge values and small integers so
-// boundary bugs surface quickly, then widen across 8/16/32/64-bit draws.
-func generateTape(seed, trial uint64) []uint64 {
-	const tapeLen = 128
+// Mix the trial index before stepping through choices. Using the raw
+// counter here makes nearby trials traverse shifted copies of one stream.
+func trialState(seed, trial uint64) uint64 {
 	state := seed ^ (trial+1)*0x9e3779b97f4a7c15
-	tape := make([]uint64, tapeLen)
+	return splitmix64(&state)
+}
+
+func generateTape(seed, trial uint64) []uint64 {
+	// A full-width tape must fit the 4096-byte native series frame
+	// even when every word takes 16 hex digits plus a separator.
+	deep := trial%16 == 8
+	length := 128
+	if deep {
+		length = 240
+	}
+	tape := make([]uint64, length)
 	if trial == 0 {
-		// Trial 0: all zeros (empty/minimal edge case).
+		return tape
+	}
+	if trial <= 4 {
+		for i := range tape {
+			if trial == 1 {
+				tape[i] = 1
+			} else if trial == 2 || (uint64(i)+trial)%2 == 0 {
+				tape[i] = ^uint64(0)
+			}
+		}
+		return tape
+	}
+	state := trialState(seed, trial)
+	if deep {
+		for i := range tape {
+			tape[i] = splitmix64(&state)
+		}
 		return tape
 	}
 	for i := range tape {
@@ -193,8 +218,19 @@ func shrinkTape(initial []uint64, fails func([]uint64) bool, evalBudget int) ([]
 					}
 				}
 			}
-			// Binary search smallest value in (0, best[i]] that still fails.
+			// Modulo-based choices can preserve a failure at isolated
+			// small values that binary search would skip.
 			lo, hi := uint64(0), best[i]
+			for v := uint64(1); v <= 8 && v < hi && evals < evalBudget; v++ {
+				c2 := append([]uint64(nil), best...)
+				c2[i] = v
+				if tryCand(c2) {
+					improved = true
+					hi = v
+					break
+				}
+				lo = v
+			}
 			for lo+1 < hi && evals < evalBudget {
 				mid := lo + (hi-lo)/2
 				c2 := append([]uint64(nil), best...)

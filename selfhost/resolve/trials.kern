@@ -169,6 +169,12 @@ impl Trials {
                 }
                 lo := 0u64
                 hi := p.tape.as_view()[i]
+                // Small non-monotone choices, including stateful opcodes.
+                for v in 1u64..9u64 {
+                    if v >= hi || self.remaining == 0usize { break }
+                    if self.change(cfg, p, i, v)? { hi = v; break }
+                    lo = v
+                }
                 while lo + 1u64 < hi && self.remaining != 0usize {
                     mid := lo + (hi - lo) / 2u64
                     if self.change(cfg, p, i, mid)? { hi = mid } else { lo = mid }

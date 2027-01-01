@@ -224,9 +224,26 @@ impl Choices {
 impl Property {
     func trial(view self, k: usize) -> Vec[u64] {
         choices := Choices { state: self.seed ^ wrapping_mul(u64(k) + 1u64, 11400714819323198485u64) }
+        // Scramble the trial counter before stepping through choice words.
+        mixed := choices.draw()
+        choices.state = mixed
         words := Vec[u64].new()
         if self.inputs.len() == 0usize {
-            if k == 0usize { words.resize(128usize, 0u64) } else {
+            // Keep even a full-width tape inside the native series frame.
+            if k == 0usize {
+                words.resize(128usize, 0u64)
+            } else if k == 1usize {
+                words.resize(128usize, 1u64)
+            } else if k == 2usize {
+                words.resize(128usize, 18446744073709551615u64)
+            } else if k == 3usize || k == 4usize {
+                words.resize(128usize, 0u64)
+                for i in 0usize..128usize {
+                    if (i + k) % 2usize == 0usize { words.as_edit()[i] = 18446744073709551615u64 }
+                }
+            } else if k % 16usize == 8usize {
+                for i in 0usize..240usize { words.push(choices.draw()) }
+            } else {
                 for i in 0usize..128usize { words.push(choices.manual()) }
             }
         } else {
