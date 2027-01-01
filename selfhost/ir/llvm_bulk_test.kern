@@ -213,3 +213,24 @@ func test_vec_reserve_entry_alloca() {
         expect(!bulk_has(buf, "allocate:\n  %out = alloca"))
     }
 }
+
+func test_vec_clear_and_release() {
+    layouts := Vec[Layout].new()
+    bytes := NewLayout(Vector, "Bytes", 0usize, true)
+    bytes.Fields.push(Byte)
+    layouts.push(bytes)
+    for elem in [Byte, Aggregate] {
+        owned := Owns(layouts, elem)
+        vector := NewLayout(Vector, "Outer", 0usize, true)
+        vector.Fields.push(elem)
+        options := optimized_code()
+        clear := str.String.new()
+        clear_vector(clear, Aggregate + 1usize, elem, owned, true, options)
+        expect(bulk_has(clear, "call void @vec.remove") == owned)
+        expect(bulk_has(clear, "store i64 0, ptr %size, align 1") == !owned)
+        release := str.String.new()
+        vector.drop_glue(release, Aggregate + 1usize, layouts, false, options)
+        expect(bulk_has(release, "call void @vec.clear") == owned)
+        expect(bulk_has(release, "call void @vec.release"))
+    }
+}

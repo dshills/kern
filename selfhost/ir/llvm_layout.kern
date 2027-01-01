@@ -135,8 +135,13 @@ impl Layout {
         } else if self.Kind != System {
             inner := self.Fields.as_view()[0usize]
             if self.Kind == Vector {
-                ref(o, "  call void @vec.clear", ty)
-                o.push_str("(ptr %p)\n  call void @vec.release(ptr %p, ")
+                // Release reads capacity and data, never the dead length.
+                // Preserve element destruction and nested Wasm stack checks.
+                if options.Wasm || Owns(layouts, inner) {
+                    ref(o, "  call void @vec.clear", ty)
+                    o.push_str("(ptr %p)\n")
+                }
+                o.push_str("  call void @vec.release(ptr %p, ")
                 size_align(o, inner)
                 o.push_str(")\n")
             } else if self.Kind == Heap {

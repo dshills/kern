@@ -5572,3 +5572,78 @@ for missing target tools. M4 ran both widths. A scratch grid of 108
 record and array shapes matched independently generated values in
 debug, release and interpreter on both hosts. Each emitted 31 expected
 shuffles. Go seed check and bootstrap hash passed. No M1 Pro rerun.
+
+## 2027-01-01 · Release timing follow-up and vector cleanup
+
+Instrumented the compiler before and after fc810607 with monotonic
+timestamps at main entry, around program_objects and after link_units.
+Rebuilt krg from the same source with warm runtime support and verified
+output and binary identity, 32 pairs in alternating blocks after two
+warmups. Linux total wall medians were 219.17 → 219.08 ms (16 wins).
+Time before program_objects took 14.60 → 14.59 ms, objects 192.87 →
+192.38 and linking including support wait 10.18 → 10.17. On M4 Pro
+total wall was 172.67 → 171.92 (20), with the same stages at 14.05 →
+14.20, 132.52 → 131.83 and 21.50 → 21.61 ms. Medians do not add and
+total wall includes startup and cleanup. The previous Linux slowdown
+did not reproduce in this experiment.
+
+Two Linux kawk traces put the slowest unit at 273 and 269 ms against
+medians of 197 and 196. The most expensive single function, Interp.builtin,
+was in a different unit. Tried charging eight more steps for drops and
+vector growth when assigning work. Linux kawk took 309.11 → 305.91 ms
+but krg took 224.35 → 246.76 (one win in 12). Charging 24 steps pushed
+Linux kawk to 316.72 and M4 kawk execution on 500,000 rows from 39.90
+to 41.25 ms (one win in 30). Both policies discarded.
+
+Instead simplify the generated cleanup itself. Native clear for elements
+without ownership writes zero to the length and keeps capacity. Drop
+can release the allocation directly since release only needs capacity
+and data. Keep the original destruction path for owning elements and
+the existing nested stack checks on Wasm. A clear-only variant lost
+every Linux pinned kawk sum pair on three cores, so tested both changes
+together.
+
+Final release medians in ms against fc810607, warm runtime, fresh
+application objects, two warmups then 12 pairs for applications. Six
+alternating pairs for rebuilding the compiler after one warmup. Every
+rebuilt compiler checked the compiler sources. Application outputs on
+500,000 generated records matched system awk and grep.
+
+| Build | Linux (wins) | M4 Pro (wins) |
+| --- | ---: | ---: |
+| Compiler | 2284.52 → 2208.66 (5) | 1741.65 → 1693.21 (5) |
+| kawk | 304.47 → 293.98 (12) | 240.56 → 246.08 (6) |
+| krg | 228.48 → 219.77 (7) | 177.96 → 181.84 (4) |
+
+An earlier shared Mac trial had high variance, including krg at
+279.59 → 370.91 ms (four wins in 12). Compiler executable bytes fell
+from 3,949,224 to 3,911,816 on Linux and 3,325,976 to 3,292,664 on M4.
+
+Debug builds, 12 pairs after two warmups, in krg / kawk / kload order
+took 71.31 → 71.32, 84.64 → 83.14 and 40.38 → 40.09 ms on Linux,
+87.08 → 86.88, 95.59 → 95.73 and 83.34 → 82.98 on M4. All six
+binaries shrank. The largest saving was 18,496 bytes for Mac kawk.
+
+Runtime caveat. The Linux kawk sum took 27.05 → 30.70 ms in one
+unpinned block, losing all 30 pairs. Pinned to CPU 2, 4 and 6 in turn
+the same binaries measured 26.65 → 26.66, 26.63 → 26.63 and 26.64 →
+26.64 ms (16, 18 and 18 wins in 30). A further 32 pairs on CPU 2
+gave 26.57 → 26.90 for the sum, 16.77 → 16.82 filtering timeout rows
+and 31.71 → 31.90 summing field lengths. The M4 equivalents were
+40.43 → 40.61, 25.70 → 26.20 and 43.50 → 43.45. Small execution
+regressions remain possible. All 12 krg cases agreed on output and
+status on each host over 16 pairs, including recursive searches on the
+scratch source tree. Keep the change for smaller binaries and faster
+self-builds. There is no general runtime speedup.
+
+The first candidate was built with the old emitter. Stages 2 and 3
+matched byte for byte on both hosts. Each passed 224 tests in debug
+and release with zero live debug allocations, and 36 focused Go tests.
+Linux skipped two Wasm library subtests for missing tools. M4 ran both.
+Checked the container, prefix removal, resize, extend, string edges, CSV
+fields and line streaming fixtures with native debug, release and the
+interpreter. A separate case cleared and reused capacity 1,000 times
+and checked reverse destructor order and exactly-once cleanup. The
+small-string allocation fixture needed test hooks, which release rejects,
+so ran that one in debug and interpreter only. Go seed check and
+bootstrap hash passed. No M1 Pro rerun.

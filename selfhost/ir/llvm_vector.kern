@@ -119,9 +119,16 @@ func clear_vector(o: edit[str.String], ty: usize, elem: usize, owned: bool, unal
     options.glue_check(o)
     ref(o, "  %size = getelementptr %t", ty)
     o.push_str(", ptr %v, i32 0, i32 1\n")
-    word_header(o, narrow, "  %n = load ", ", ptr %size", unaligned)
-    ref(o, "  call void @vec.remove", ty)
-    word_text(o, narrow, "(ptr %v, ", " %n)\n  ret void\n}\n")
+    // Clearing leaves no suffix to move. Plain elements have no drop
+    // work either, so only the length changes. Keep Wasm stack checks.
+    if !owned && !options.Wasm {
+        word_header(o, narrow, "  store ", " 0, ptr %size", unaligned)
+        o.push_str("  ret void\n}\n")
+    } else {
+        word_header(o, narrow, "  %n = load ", ", ptr %size", unaligned)
+        ref(o, "  call void @vec.remove", ty)
+        word_text(o, narrow, "(ptr %v, ", " %n)\n  ret void\n}\n")
+    }
     ref(o, "define internal void @vec.remove", ty)
     word_text(o, narrow, "(ptr %v, ", " %n)")
     options.glue_header(o)
