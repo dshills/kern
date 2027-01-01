@@ -3960,3 +3960,45 @@ After two warmups, 14 alternating warm-runtime pairs with matching
 stdout gave generated 132.52 → 124.64 ms (7 wins), krg 89.91 → 91.42
 (3), kawk 118.19 → 115.11 (8) and ksort -r 91.63 → 86.25 (6).
 The lower medians were inconsistent within pairs. Leave Darwin unchanged.
+
+## 2026-12-31 · Compile Linux x86-64 debug runtime parts concurrently
+
+An empty-cache process trace showed runtime compilation ending after
+all application objects. Just enabling the existing release partitioner
+had little effect. A second trace showed it still built one object because
+debug preprocessing kept absolute markers. Normalize hosted markers
+for non-DWARF Linux x86-64 debug builds too, keeping expanded literals
+and system header paths intact. Pass the actual build mode to each
+part and cache lookup. Reserve the LLVM queue when an early launch has
+no final unit count yet so an explicit job cap can prevent extra jobs.
+
+Ryzen 9800X3D, Clang 18.1.3, same Linux snapshot as the batch experiment.
+Default compiler path with no worker, no project cache and fresh outputs.
+Cold used a new XDG_CACHE_HOME per build and checked for a published
+runtime entry. Two warmup pairs then 12 alternating cold pairs per input
+except the tiny print program (32). Ran each binary and checked stdout
+outside timing. Warm follow-up used 32 pairs starting in reverse order.
+
+| Input | Empty runtime cache ms | Cold wins | Warm runtime ms |
+| --- | ---: | ---: | ---: |
+| Print 42 | 101.91 → 79.07 | 32/32 | 40.18 → 40.42 |
+| Generated scale 1 | 146.35 → 126.79 | 12/12 | 105.05 → 105.20 |
+| krg | 108.08 → 88.15 | 12/12 | 72.47 → 72.96 |
+| kawk | 117.36 → 105.75 | 12/12 | 86.27 → 86.07 |
+| ksort demo | 100.00 → 79.04 | 12/12 | 48.70 → 48.68 |
+
+Warm medians moved by less than 0.5 ms in either direction. The first
+warm sweep (12 pairs) had kawk up 1.57 ms. No consistent warm win.
+The longer sweep completed remotely and wrote all five rows. The SSH
+client stalled on exit, so the tiny cold comparison was rerun separately.
+
+With the optional batch worker on both sides, another 12 cold pairs
+each gave generated 140.94 → 120.86 ms, krg 104.76 → 86.95, kawk
+114.52 → 100.69 and ksort 97.89 → 76.95. All 48 pairs improved.
+Generated and kawk still miss the 100 ms target with cold support.
+
+Linux passed 202 debug compiler tests with zero live allocations across
+203 reports, identical overflow diagnostics and status, and correct output
+under a four-job cap and DWARF. Cache and parallel codegen tests passed
+on Linux and M4 Pro. Extended Linux debug coverage checks shared mutable
+state, corruption recovery, job flags, warnings and whole-file fallback.

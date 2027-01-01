@@ -242,6 +242,12 @@ func runtime_markers(source: view[]u8, home: view[]u8) -> Vec[u8] {
     return result
 }
 
+// Keep absolute debug locations for DWARF. Only Linux x86-64 has been
+// measured with the unoptimized runtime split across multiple jobs.
+func runtime_parts_enabled(cfg: view[Driver], release: bool) -> bool {
+    return release || (!cfg.debug_info && cfg.target.equals("x86_64-unknown-linux-gnu"))
+}
+
 // Preprocess on every build so the compiler observes changed system
 // headers, include search order, predefined macros and __has_include.
 // Preserve diagnostics by using the ordinary C path on warnings or errors.
@@ -252,7 +258,7 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
     match cc.output("") {
         Ok(result) => {
             if result.status.success() && result.stderr.len() == 0usize {
-                if release && str.ends_with(src, "/runtime/hosted/src/kern_rt.c") {
+                if runtime_parts_enabled(cfg, release) && str.ends_with(src, "/runtime/hosted/src/kern_rt.c") {
                     return runtime_markers(result.stdout.as_view(), cfg.home.as_view())
                 }
                 return take(result.stdout)
@@ -263,7 +269,7 @@ func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
     return Vec[u8].new()
 }
 
-// A cold release runtime spends most of its time in one optimizer thread.
+// A cold runtime build can outlast the parallel LLVM jobs.
 // Cut the already hashed text at Clang's own line markers and compile the
 // parts at once. Each part repeats the text before the first unit, which
 // holds only types, prototypes and pure helpers (rt_local.h). Everything
@@ -345,11 +351,11 @@ func part_path(path: view[]u8, part: usize) -> str.String {
 
 // Discard any diagnostics. The caller compiles the whole runtime after a
 // failure, so messages, warnings and exit status come from that job.
-func compile_part(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool {
+func compile_part(cfg: view[Driver], release: bool, source: view[]u8, path: view[]u8) -> bool {
     input := str.String.from(path)
     input.push_str(".i")
     match io.write_file(input.as_view(), source) { Err(e) => return false; Ok(u) => {} }
-    cc := object_command(cfg, true, "cpp-output")
+    cc := object_command(cfg, release, "cpp-output")
     cc.arg(input.as_view())
     cc.arg("-o")
     cc.arg(path)
@@ -359,7 +365,7 @@ func compile_part(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool {
     }
 }
 
-func compile_parts(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool {
+func compile_parts(cfg: view[Driver], release: bool, source: view[]u8, path: view[]u8) -> bool {
     parts := runtime_parts(source)
     if parts.len() != RUNTIME_PARTS { return false }
     first := part_path(path, 0usize)
@@ -367,9 +373,9 @@ func compile_parts(cfg: view[Driver], source: view[]u8, path: view[]u8) -> bool 
     third := part_path(path, 2usize)
     done := true
     with scope := thread.scope() {
-        a := scope.spawn(compile_part, cfg, parts.get(1usize).as_view(), second.as_view())
-        b := scope.spawn(compile_part, cfg, parts.get(2usize).as_view(), third.as_view())
-        done = compile_part(cfg, parts.get(0usize).as_view(), first.as_view())
+        a := scope.spawn(compile_part, cfg, release, parts.get(1usize).as_view(), second.as_view())
+        b := scope.spawn(compile_part, cfg, release, parts.get(2usize).as_view(), third.as_view())
+        done = compile_part(cfg, release, parts.get(0usize).as_view(), first.as_view())
         match move a {
             Ok(handle) => { if !handle.get() { done = false } }
             Err(e) => { done = false }
@@ -446,17 +452,17 @@ func runtime_parallelism(target: view[]u8, jobs: usize, units: usize, capped: bo
 // from the whole object's to hash the source only once. The names differ,
 // so compilers that expect a plain object never read a packed entry.
 // Change the prefix with the packed format.
-func split_runtime(cfg: view[Driver], units: usize, whole: view[]u8, source: view[]u8, path: view[]u8,
+func split_runtime(cfg: view[Driver], release: bool, units: usize, whole: view[]u8, source: view[]u8, path: view[]u8,
                    paths: edit[Vec[str.String]]) -> bool {
     entry := object_entry(whole[0usize:base(whole)], "runtime parts 1", whole[base(whole):])
     ready := restore_parts(entry.as_view(), entry.as_view(), path)
     if !ready {
-        installed := installed_runtime(cfg, true, "cpp-output")
+        installed := installed_runtime(cfg, release, "cpp-output")
         if installed.len() != 0usize { ready = restore_parts(installed.as_view(), entry.as_view(), path) }
     }
     if !ready {
         // Reuse a whole object from an earlier compiler or fallback.
-        if reuse_object(cfg, true, "cpp-output", whole, path) {
+        if reuse_object(cfg, release, "cpp-output", whole, path) {
             paths.push(str.String.from(path))
             return true
         }
@@ -465,7 +471,7 @@ func split_runtime(cfg: view[Driver], units: usize, whole: view[]u8, source: vie
             Some(value) => capped = value.len() != 0usize
             None => {}
         }
-        if !runtime_parallelism(cfg.target.as_view(), codegen_jobs(), units, capped) || !compile_parts(cfg, source, path) { return false }
+        if !runtime_parallelism(cfg.target.as_view(), codegen_jobs(), units, capped) || !compile_parts(cfg, release, source, path) { return false }
         match pack_parts(path) {
             Ok(bytes) => { match save_entry(entry.as_view(), bytes.as_view(), path) { Ok(u) => {}; Err(e) => {} } }
             Err(e) => return false
@@ -564,7 +570,8 @@ func runtime_objects(cfg: view[Driver], release: bool, units: usize, input: view
         path.push_u64(u64(i))
         path.push_str(".o")
         entry := object_entry(dir.as_view(), job.as_view(), source.as_view())
-        if release && i == 0usize && split_runtime(cfg, units, entry.as_view(), source.as_view(), path.as_view(), paths) {
+        if i == 0usize && runtime_parts_enabled(cfg, release) &&
+            split_runtime(cfg, release, units, entry.as_view(), source.as_view(), path.as_view(), paths) {
             continue
         }
         code := compile_entry(cfg, release, "cpp-output", entry.as_view(), source.as_view(), input, path.as_view())?

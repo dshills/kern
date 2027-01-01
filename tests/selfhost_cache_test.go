@@ -243,7 +243,7 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 		cache = filepath.Join(dir, "private objects")
 		args = append(args, "--cache=private objects")
 	}
-	// A cold release build compiles the runtime in three parts when each
+	// Release and Linux x86-64 debug builds use three parts when each
 	// has a CPU. An explicit cache overlaps them with one LLVM unit.
 	t.Setenv("KERN_CODEGEN_JOBS", "")
 	cold, coldCache := 1, 1
@@ -280,7 +280,11 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 			t.Fatalf("%v: want %d support compilations, got %q, %v", flags, jobs, log, err)
 		}
 	}
-	build("42", 1)
+	debugCold := 1
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		debugCold = cold
+	}
+	build("42", debugCold)
 	build("42", 0)
 	entries, err := filepath.Glob(filepath.Join(cache, "kern-runtime-v1/*.obj"))
 	if err != nil || len(entries) != 1 {
@@ -289,20 +293,20 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	if err := os.WriteFile(entries[0], []byte("truncated"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	build("42", 1)
+	build("42", debugCold)
 	build("42", 0)
 	// An edit after preprocessing must affect the next build, and must
 	// never publish the new object under the previous snapshot's key.
 	write(src+"marker.h", "#define VALUE 41\n")
 	write("next-header", "#define VALUE 43\n")
-	build("41", 1)
-	build("43", 1)
+	build("41", debugCold)
+	build("43", debugCold)
 	build("43", 0)
 	write(src+"marker.h", "#define VALUE 41\n")
 	build("41", 0)
 	write(src+"local_marker.h", "#undef VALUE\n#define VALUE 44\n")
-	build("44", 1)
-	build("144", 1, "--test-hooks")
+	build("44", debugCold)
+	build("144", debugCold, "--test-hooks")
 	build("144", 0, "--test-hooks")
 	build("1044", cold, "--opt=release")
 	build("1044", 0, "--opt=release")
@@ -333,7 +337,7 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 		disable = "1"
 		build("1044", 1, "--opt=release")
 		disable = ""
-		build("144", 1, "--test-hooks")
+		build("144", debugCold, "--test-hooks")
 		write("new-job", "")
 		build("1044", cold, "--opt=release")
 		if err := os.Remove(filepath.Join(dir, "new-job")); err != nil {
@@ -385,7 +389,7 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 	// The same preprocessed source can produce a different object when
 	// Clang's effective flags change. A failed probe must bypass reuse.
 	write("new-job", "")
-	build("999", 1)
+	build("999", debugCold)
 	build("999", 0)
 	write("no-probe", "")
 	build("999", 1)
@@ -400,6 +404,13 @@ func main() { unsafe { print_u64(runtime_mark()) } }
 // has to end in the ordinary whole compilation, and every cached form has
 // to link the same program.
 func TestSelfhostRuntimeParts(t *testing.T) {
+	t.Run("release", func(t *testing.T) { testRuntimeParts(t, "--opt=release") })
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		t.Run("debug", func(t *testing.T) { testRuntimeParts(t, "--opt=debug") })
+	}
+}
+
+func testRuntimeParts(t *testing.T, opt string) {
 	if runtime.NumCPU() < 4 {
 		t.Skip("needs a CPU for the LLVM unit and each runtime part")
 	}
@@ -445,7 +456,7 @@ func main() {
 		write("jobs", "")
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, front, "build", "--root", root, "--std", std, "--opt=release", "--cache="+cache, "-o", "app", "app.kern")
+		cmd := exec.CommandContext(ctx, front, "build", "--root", root, "--std", std, opt, "--cache="+cache, "-o", "app", "app.kern")
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "REAL_CLANG="+clang, "PATH="+dir+":"+os.Getenv("PATH"),
 			"KERN_NO_RUNTIME_CACHE=", "KERN_CODEGEN_JOBS="+jobs, "KERN_ALLOC_REPORT=0")
@@ -599,7 +610,12 @@ exec "$REAL_CLANG" "$@"
 			t.Fatal("created project-local cache")
 		}
 	}
-	build("41", "compile\n")
+	t.Setenv("KERN_CODEGEN_JOBS", "")
+	cold := "compile\n"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && runtime.NumCPU() >= 3 {
+		cold = strings.Repeat(cold, 3)
+	}
+	build("41", cold)
 	build("42", "")
 	entries, err := os.ReadDir(filepath.Join(homeCache, "kern-runtime-v1"))
 	if err != nil || len(entries) != 1 {

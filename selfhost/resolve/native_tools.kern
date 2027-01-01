@@ -98,7 +98,9 @@ impl NativeStart {
                     Ok(dir) => {
                         binary := io.join(dir.as_view(), "program")
                         self.dir = str.String.from(dir.as_view())
-                        self.launch(cfg, false, 1usize, binary.as_view())
+                        // The split count is not known yet. Reserve the full
+                        // LLVM queue when checking a user-specified job cap.
+                        self.launch(cfg, false, codegen_jobs(), binary.as_view())
                     }
                 }
             }
