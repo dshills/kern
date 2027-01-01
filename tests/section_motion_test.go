@@ -27,7 +27,9 @@ import (
 
 // motionDriver reads solids, each with its planes, and prints a line for each
 // plane: the points and coplanar of section.Report, and what put_result does.
-const motionDriver = `module driver
+// Coordinates are the bits of their f32 and not in units of contourPrint, which
+// cuts off what is below 2^-40.
+var motionDriver = `module driver
 import "std/contour"
 import "std/geometry"
 import "std/io"
@@ -99,7 +101,17 @@ func main() -> i32 {
     }
     return 0i32
 }
-` + contourPrint
+
+contract { ensures "each pointer read is to one of six live f32, and u32 has the same size and alignment" }
+func put_segment(s: section.Segment) {
+    coordinates := Vec[f32].new()
+    for c in [s.start.x, s.start.y, s.start.z, s.end.x, s.end.y, s.end.z] { coordinates.push(c) }
+    for i in 0usize..6usize {
+        unsafe { put(usize(ptr_load(ptr_cast[u32, f32](coordinates.ptr_at(i))))) }
+    }
+    put(usize(s.triangle))
+}
+` + strings.Replace(contourPrint, "func put_segment(", "func put_scaled_segment(", 1)
 
 type motionVec [3]float64
 
@@ -394,8 +406,7 @@ type motionResult struct {
 // motionRun cuts solids[i] by every plane in planes[i].
 func motionRun(t *testing.T, solids []motionSolid, planes [][]motionPlane) [][]motionResult {
 	t.Helper()
-	out := runEdgesProgram(t, motionDriver, motionInput(solids, planes))
-	return motionRead(t, solids, planes, strings.Split(strings.TrimRight(out, "\n"), "\n"))
+	return motionRead(t, solids, planes, runEdgesProgram(t, motionDriver, motionInput(solids, planes)))
 }
 
 // motionInput is what motionDriver reads.
@@ -437,9 +448,10 @@ func motionInput(solids []motionSolid, planes [][]motionPlane) string {
 	return input.String()
 }
 
-// motionRead parses the lines that motionDriver prints, one for each plane.
-func motionRead(t *testing.T, solids []motionSolid, planes [][]motionPlane, lines []string) [][]motionResult {
+// motionRead parses what motionDriver prints, a line for each plane.
+func motionRead(t *testing.T, solids []motionSolid, planes [][]motionPlane, output string) [][]motionResult {
 	t.Helper()
+	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 	var out [][]motionResult
 	for i, s := range solids {
 		var results []motionResult
@@ -457,6 +469,9 @@ func motionRead(t *testing.T, solids []motionSolid, planes [][]motionPlane, line
 	}
 	return out
 }
+
+// motionFloat is the coordinate that put_segment prints as bits.
+func motionFloat(bits int64) float64 { return float64(math.Float32frombits(uint32(bits))) }
 
 // motionParse also checks what holds for every section of a closed solid: the
 // paths are joined and closed as they say, and as many segments start as end
@@ -501,7 +516,7 @@ func motionParse(t *testing.T, s motionSolid, p motionPlane, row []int64) motion
 			last = end
 			var a, b motionVec
 			for k := range 3 {
-				a[k], b[k] = float64(start[k])/contourUnit, float64(end[k])/contourUnit
+				a[k], b[k] = motionFloat(start[k]), motionFloat(end[k])
 			}
 			// as docs/section.md says
 			path.area += normal.dot(motionVec{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}) / (2 * length)
@@ -680,14 +695,6 @@ func TestSectionContourMotion(t *testing.T) {
 		s.name += " sheared"
 		s.shear = motionShear{xy: 1, xz: 1, yz: 2}
 		s.seams = true
-		// contourPrint cuts off what is below 2^-40, so points that differ only
-		// next to a coordinate of 0 would look equal. Here there is no 0.
-		for k, lines := range s.lines {
-			s.lines[k] = slices.Clone(lines)
-			for i := range lines {
-				s.lines[k][i] += 8
-			}
-		}
 		solids = append(solids, s)
 	}
 	normals := []motionVec{
@@ -733,7 +740,7 @@ func TestSectionContourMotion(t *testing.T) {
 		planes = append(planes, list)
 	}
 
-	var exact, merged, withHoles, withJunctions, flat, inside, outside int
+	var exact, merged, withHoles, withJunctions, flat, inside, outside, tiny int
 	for i, results := range motionRun(t, solids, planes) {
 		s := solids[i]
 		for j, r := range results {
@@ -747,6 +754,15 @@ func TestSectionContourMotion(t *testing.T) {
 			}
 			in, out := s.checkWinding(t, rng, p, r)
 			inside, outside = inside+in, outside+out
+			for _, path := range r.list {
+				for _, q := range path.points {
+					for _, x := range q {
+						if x != 0 && math.Abs(x) < 0x1p-40 {
+							tiny++
+						}
+					}
+				}
+			}
 			if want.coplanar != 0 {
 				flat++
 			}
@@ -778,8 +794,8 @@ func TestSectionContourMotion(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d exact, %d merged, %d with holes, %d with junctions, %d flat, %d points inside, %d outside", exact, merged, withHoles, withJunctions, flat, inside, outside)
-	if exact < 3000 || merged < 1000 || withHoles < 500 || withJunctions < 500 || flat < 500 || inside < 10000 || outside < 10000 {
+	t.Logf("%d exact, %d merged, %d with holes, %d with junctions, %d flat, %d points inside, %d outside, %d coordinates next to 0", exact, merged, withHoles, withJunctions, flat, inside, outside, tiny)
+	if exact < 3000 || merged < 1000 || withHoles < 500 || withJunctions < 500 || flat < 500 || inside < 10000 || outside < 10000 || tiny < 500 {
 		t.Fatal("too few cases of some kind")
 	}
 }
@@ -863,35 +879,6 @@ func TestSectionContourAlignments(t *testing.T) {
 	}
 }
 
-// motionExact is motionDriver with a second line for each plane: the
-// coordinates of the segments, as text that reads back as the same numbers.
-// contourPrint cuts off what is below 2^-40, so it cannot show that two
-// compilers agree on a coordinate smaller than 2^-17.
-func motionExact(t *testing.T) string {
-	t.Helper()
-	const call = "put_result(r, paths.as_view(), results.as_view())\n"
-	if strings.Count(motionDriver, call) != 1 {
-		t.Fatal("motionDriver does not call put_result once")
-	}
-	return strings.Replace(motionDriver, call, `{
-                    put_result(r, paths.as_view(), results.as_view())
-                    put_exact(results.as_view()[0usize:r.count])
-                }
-`, 1) + `
-func put_exact(segments: view[]section.Segment) {
-    text := str.String.new()
-    for s in segments {
-        for c in [s.start.x, s.start.y, s.start.z, s.end.x, s.end.y, s.end.z] {
-            text.push_f64(f64(c))
-            text.push(32u8)
-        }
-    }
-    print_str(text.as_view())
-    println()
-}
-`
-}
-
 // TestSectionContourMotionSelfhost runs a few of the sections through the
 // self-hosted compiler. Every bit must be as from the Go one, whose results
 // are checked here against the boxes.
@@ -921,18 +908,10 @@ func TestSectionContourMotionSelfhost(t *testing.T) {
 	}
 	planes = append(planes, []motionPlane{{motionVec{1, 0, 1}, near, 0}})
 
-	program, input := motionExact(t), motionInput(solids, planes)
-	want := runEdgesProgram(t, program, input)
-	var printed, exact []string
-	for i, line := range strings.Split(strings.TrimSuffix(want, "\n"), "\n") {
-		if i%2 == 0 {
-			printed = append(printed, line)
-		} else {
-			exact = append(exact, line)
-		}
-	}
+	input := motionInput(solids, planes)
+	want := runEdgesProgram(t, motionDriver, input)
 	holes, junctions, flat := 0, 0, 0
-	results := motionRead(t, solids, planes, printed)
+	results := motionRead(t, solids, planes, want)
 	for i, s := range solids {
 		for j, r := range results[i] {
 			p := planes[i][j]
@@ -947,24 +926,24 @@ func TestSectionContourMotionSelfhost(t *testing.T) {
 		t.Fatalf("%d holes, %d junctions and %d coplanar, want some of each", holes, junctions, flat)
 	}
 
-	// Next to the edge the section is a strip between x = near and z = near.
-	// contourPrint shows both sides of it as one line.
+	// Next to the edge the section is a strip between x = near and z = near,
+	// closer together than 2^-40.
 	strip := results[4][0]
-	x := strings.Fields(exact[len(exact)-1])
-	if strip.loops != 1 || strip.paths != 1 || len(x) != 6*strip.count {
-		t.Fatalf("near 0: %+v, %v", strip, x)
+	if strip.loops != 1 || strip.paths != 1 {
+		t.Fatalf("near 0: %+v", strip)
 	}
 	sides := map[[2]float64]bool{}
-	for i := 0; i < len(x); i += 3 {
-		a, errA := strconv.ParseFloat(x[i], 64)
-		c, errC := strconv.ParseFloat(x[i+2], 64)
-		if errA != nil || errC != nil || a < 0 || c < 0 || a+c != near {
-			t.Fatalf("near 0: %v is not on the plane", x[i:i+3])
+	for _, p := range strip.list[0].points {
+		if p[0] < 0 || p[2] < 0 || p[0]+p[2] != near {
+			t.Fatalf("near 0: %v is not on the plane", p)
 		}
-		sides[[2]float64{a, c}] = true
+		sides[[2]float64{p[0], p[2]}] = true
 	}
 	if !sides[[2]float64{near, 0}] || !sides[[2]float64{0, near}] {
-		t.Fatalf("near 0: a side is missing: %v", x)
+		t.Fatalf("near 0: a side is missing: %v", strip.list[0].points)
+	}
+	if got, want := strip.area(), 3*math.Sqrt2*near; math.Abs(got/want-1) > 1e-12 {
+		t.Fatalf("near 0: area %g, want %g", got, want)
 	}
 
 	root, err := filepath.Abs("..")
@@ -972,7 +951,7 @@ func TestSectionContourMotionSelfhost(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "driver.kern")
-	if err := os.WriteFile(path, []byte(program), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(motionDriver), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, opt := range []string{"debug", "release"} {
