@@ -87,6 +87,26 @@ while preserving the normals at band boundaries. Palette changes
 reuse the texture. A normal flight frame still takes 68 bytes including the
 header. The grip stretches on the outside of tight curves.
 
+## Studio reflections
+
+Metal shows little but what it reflects. An ambient light gives it nothing to
+show, so Kern represents a photo studio around the bridge with a 64 × 32 map of
+linear HDR light with a dark floor, a soft horizon, a broad softbox overhead
+and narrow upright strips at the sides. The two bright strips stand where the
+key and rim lights shine from, at up to 4.3 times white. The track turns
+through every heading, so a fainter pair stands between them.
+
+Each palette has its own studio, which takes over the fill that its ambient
+light gave. The directional lights are less than half as strong as before, and
+the ribs and deck are more metallic. The host does no tone mapping, so light
+above white is cut off. In twelve views, one or more color channels were cut
+off in at most 2.8% of the pixels, down from 9.2%.
+
+The host needs [scene op 17](../../../specs/web-graphics/PROTOCOL.md#environment-lighting).
+The 24,604-byte map replaces a 32-byte ambient light record. Setup now takes
+1,823,784 bytes. Each palette change takes 24,972 bytes and replaces the map
+under the same ID. Flight frames stay at 68 bytes.
+
 ## Offline build recipe
 
 Requires Go, Clang with WebAssembly backend, `wasm-ld`, and Node/npm. Run from
@@ -123,7 +143,8 @@ node tests/web-graphics/spline-flight.browser.mjs
 ```
 
 - `spline-flight-deck.test.mjs` checks the raw texture levels, tangent frames,
-  loop seam and map reuse across palettes.
+  loop seam and map reuse across palettes. It also looks up the studio's lights
+  by direction, and checks that each palette replaces the map.
 - `spline-flight.test.mjs` compiles `main.kern` to `wasm32`, steps the scene
   protocol session headlessly, and verifies constant arc-length camera speed,
   closed-loop seam continuity, parallel-transport arch framing closure, and

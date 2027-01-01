@@ -1,6 +1,6 @@
-// Spline Flight's deck relief, read straight from the bytes of the wasm32
+// Spline Flight's deck relief and studio lighting, read straight from the bytes of the wasm32
 // module by specs/web-graphics/PROTOCOL.md. This shares no code with the
-// JavaScript scene host, so it holds whether or not the host knows ops 15, 16.
+// JavaScript scene host, so it holds whether or not the host knows ops 15 to 17.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -12,13 +12,59 @@ import {fileURLToPath} from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const project = join(root, 'examples/web-graphics/spline-flight');
-const DECK = 13, MATERIAL = 23, TEXTURE = 50, SIZE = 512, RING = 12, STATIONS = 144;
+const DECK = 13, MATERIAL = 23, TEXTURE = 50, STUDIO = 40, SIZE = 512, RING = 12, STATIONS = 144;
 
 const sub = (a, b) => a.map((x, k) => x - b[k]);
 const scale = (a, s) => a.map(x => x * s);
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const unit = a => scale(a, 1 / Math.hypot(...a));
+
+// One op 17 record, looked up by direction as PROTOCOL.md maps its texels.
+function checkStudio(records) {
+  const found = records.filter(r => r.op === 17);
+  assert.deepEqual(found.map(r => r.id), [STUDIO], 'one environment, always under the same ID');
+  assert.ok(records.every(r => r.op !== 7), 'the studio replaces the ambient light');
+  const [map] = found, W = 64, H = 32;
+  assert.deepEqual([map.bytes, map.word(4), map.word(5), map.word(6)], [28 + 12 * W * H, W, H, 1]);
+  const texel = (col, row) => [0, 1, 2].map(k => map.float(7 + 3 * (W * row + (col + W) % W) + k));
+  const peak = c => Math.max(...c);
+  // The texel that looks along (x, y, z).
+  const toward = (x, y, z) => texel(
+    Math.floor(W * (Math.atan2(z, x) / (2 * Math.PI) + 0.5)),
+    Math.min(H - 1, Math.floor(H * (0.5 - Math.asin(y / Math.hypot(x, y, z)) / Math.PI))));
+
+  const all = [];
+  for (let row = 0; row < H; row++) for (let col = 0; col < W; col++) all.push(texel(col, row));
+  assert.ok(all.flat().every(x => Number.isFinite(x) && x > 0 && x < 8), 'radiance is positive and bounded');
+
+  // Dark floor, brighter horizon between the strips, and brighter softbox.
+  const gap = 94 * Math.PI / 180; // midway between two strips
+  const floor = peak(toward(0, -1, 0)), horizon = peak(toward(Math.cos(gap), 0.1, Math.sin(gap)));
+  const softbox = peak(toward(0, 1, 0));
+  assert.ok(floor < 0.03 && horizon > 5 * floor && softbox > 3 * horizon, `floor ${floor}, horizon ${horizon}, softbox ${softbox}`);
+  // The softbox is broad, and longer along x than along z.
+  assert.ok(peak(toward(0.8, 1, 0)) > 0.9 * softbox && peak(toward(0, 1, 1)) < 0.2 * softbox, 'softbox shape');
+
+  // Bright strips stand towards the key and rim lights, with fainter ones
+  // between. Each is above 1, which only HDR can hold, and narrow.
+  const row = 13; // about 14 degrees up
+  const strips = [];
+  for (let col = 0; col < W; col++) {
+    const here = peak(texel(col, row));
+    if (here > 1 && here >= peak(texel(col - 1, row)) && here > peak(texel(col + 1, row))) strips.push({col, here});
+  }
+  assert.equal(strips.length, 4, `strips at ${strips.map(x => x.col)}`);
+  const lit = Array.from({length: W}, (_, col) => peak(texel(col, row))).filter(x => x > 1).length;
+  assert.ok(lit <= 16, `strips cover ${lit} of ${W} columns`);
+  for (const id of [41, 42]) {
+    const light = records.find(r => r.op === 8 && r.id === id);
+    const away = [8, 9, 10].map(i => -light.float(i));
+    const strip = peak(toward(away[0], 0.25 * Math.hypot(away[0], away[2]), away[2]));
+    assert.ok(strip > 3 && strip > 4 * softbox, `strip at light ${id}: ${strip}`);
+  }
+  return Buffer.from(map.raw(28)).toString('base64');
+}
 
 function open(path) {
   const trap = (kind, start, end) => { throw Error(`trap ${kind} at ${start}..${end}`); };
@@ -56,7 +102,7 @@ function open(path) {
   }};
 }
 
-test('spline-flight deck relief, mip chain, tangents and palettes', t => {
+test('spline-flight deck relief, mip chain, tangents, studio and palettes', t => {
   const dir = mkdtempSync(join(tmpdir(), 'kern-spline-deck-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const kern = process.env.KERN || join(dir, 'kern');
@@ -178,17 +224,26 @@ test('spline-flight deck relief, mip chain, tangents and palettes', t => {
   assert.deepEqual([flight.length, flight.records.map(r => r.op)], [68, [9]]);
   const finish = r => [4, 5, 6, 7, 8].map(r.float);
   const seen = [finish(setup.records[index(16, MATERIAL)])];
+  const studios = [checkStudio(setup.records)];
+  let paletteBytes = 0;
   for (let p = 1; p <= 3; p++) {
-    const {records} = scene.step({pick: 30});
-    assert.ok(records.every(r => [3, 7, 8, 16].includes(r.op)), 'a palette uploads no geometry or texture');
+    const {records, length} = scene.step({pick: 30});
+    paletteBytes = length;
+    assert.ok(records.every(r => [3, 8, 16, 17].includes(r.op)), 'a palette uploads no geometry or texture');
     const metal = records.filter(r => r.id === MATERIAL);
     assert.deepEqual(metal.map(r => [r.op, r.word(9)]), [[16, TEXTURE]]);
     seen.push(finish(metal[0]));
+    studios.push(checkStudio(records));
   }
   assert.deepEqual(seen[3], seen[0]);
   assert.equal(new Set(seen.map(String)).size, 3);
+  assert.equal(studios[3], studios[0], 'the third palette change restores the studio');
+  assert.equal(new Set(studios).size, 3, 'every palette colors its studio');
+  // Room for a second copy of everything but the texture, which is sent once.
+  assert.ok(2 * setup.length - map.bytes < scene.capacity, `setup of ${setup.length} bytes in ${scene.capacity}`);
+  assert.ok(paletteBytes < 26000, `palette change takes ${paletteBytes} bytes`);
 
-  t.diagnostic(`setup ${setup.length} of ${scene.capacity} bytes in ${elapsed.toFixed(0)} ms, texture ${map.bytes}, ` +
+  t.diagnostic(`setup ${setup.length} of ${scene.capacity} bytes in ${elapsed.toFixed(0)} ms, texture ${map.bytes}, palette ${paletteBytes}, ` +
     `deck ${deck.bytes}; ${(100 * flat / SIZE / SIZE).toFixed(0)}% flat, steepest ${(Math.acos(steepest) * 180 / Math.PI).toFixed(0)} degrees; ` +
     `tangent cosine ${worst.toFixed(5)}, texel aspect ${Math.min(...ratios).toFixed(2)}..${Math.max(...ratios).toFixed(2)}`);
 });

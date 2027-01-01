@@ -70,7 +70,7 @@ const NODE_STRINGER_LEFT: u32 = 38u32
 const NODE_STRINGER_RIGHT: u32 = 39u32
 
 // Lights
-const LIGHT_AMBIENT: u32 = 40u32
+const LIGHT_STUDIO: u32 = 40u32
 const LIGHT_KEY: u32 = 41u32
 const LIGHT_RIM: u32 = 42u32
 const LIGHT_UPLIGHT: u32 = 43u32
@@ -90,6 +90,10 @@ const RELIEF_STRENGTH: f64 = 4.0f64 // texels from height 0 to height 255
 const PANEL_LENGTH: f64 = 512.0f64
 const PANEL_WIDTH: f64 = 256.0f64
 const GRIP_CELL: f64 = 16.0f64
+
+// Studio reflections: a 2:1 map of linear HDR light, about 5.6 degrees a texel.
+const STUDIO_WIDTH: usize = 64usize
+const STUDIO_HEIGHT: usize = 32usize
 
 // Persistent application state (pointer-free Copy, zero-initialized by host).
 struct State {
@@ -607,46 +611,135 @@ func emit_ribbon(
     return emit_track(s, st, path, geo_id, profile)
 }
 
+// ---- Studio reflections ----
+
+// The lights of the studio, as linear radiance. Metal shows little else, so
+// these set its look. They are brighter than 1 where they should sparkle.
+struct Studio {
+    floor: scene.Vec3
+    horizon: scene.Vec3
+    ceiling: scene.Vec3
+    softbox: scene.Vec3
+    key_strip: scene.Vec3
+    rim_strip: scene.Vec3
+}
+
+func mix(a: scene.Vec3, b: scene.Vec3, t: f64) -> scene.Vec3 {
+    w := f32(t)
+    return scene.xyz(a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w, a.z + (b.z - a.z) * w)
+}
+
+// 1 inside of `half`, falling smoothly to 0 over `soft` beyond it.
+func soft_edge(distance: f64, half: f64, soft: f64) -> f64 {
+    return 1.0f64 - smooth_step((math.abs(distance) - half) / soft)
+}
+
+// How much of a narrow upright strip light shows in direction d. The strip
+// stands at (x, z) = (cx, cz), one unit away.
+func strip_cover(d: geometry.Vec3, cx: f64, cz: f64) -> f64 {
+    ahead := d.x * cx + d.z * cz
+    if ahead < 0.05f64 { return 0.0f64 }
+    return soft_edge((d.z * cx - d.x * cz) / ahead, 0.10f64, 0.12f64) * soft_edge(d.y / ahead - 0.45f64, 0.55f64, 0.35f64)
+}
+
+// The light that arrives from the unit direction d.
+func studio_light(look: view[Studio], d: geometry.Vec3) -> scene.Vec3 {
+    // A dark floor, a soft glow along the horizon, and a dim ceiling.
+    var light: scene.Vec3 = mix(look.floor, look.horizon, smooth_step((d.y + 0.30f64) / 0.38f64))
+    light = mix(light, look.ceiling, smooth_step((d.y - 0.08f64) / 0.60f64))
+    // A broad softbox overhead, longer along x as the circuit is.
+    if d.y > 0.05f64 {
+        cover := soft_edge(d.x / d.y, 0.95f64, 0.50f64) * soft_edge(d.z / d.y, 0.55f64, 0.40f64)
+        light = mix(light, look.softbox, cover)
+    }
+    // The bright strips stand where the key and rim lights shine from. The
+    // track turns through every heading, so a fainter pair stands between
+    // them, and the metal has an edge to show all the way around.
+    key := math.max(strip_cover(d, -0.753f64, 0.658f64), 0.45f64 * strip_cover(d, 0.658f64, 0.753f64))
+    rim := math.max(strip_cover(d, 0.768f64, -0.640f64), 0.45f64 * strip_cover(d, -0.640f64, -0.768f64))
+    light = mix(light, look.key_strip, key)
+    return mix(light, look.rim_strip, rim)
+}
+
+// Draw the studio from north (+Y) to south, as the scene protocol lays out a
+// map. Every palette replaces it under the same ID, so the host reuses it.
+func emit_studio(s: edit[scene.Writer], look: view[Studio]) -> Result[(), scene.Error] {
+    var radiance: [2048]scene.Vec3 = zero() // STUDIO_WIDTH * STUDIO_HEIGHT
+    for row in 0usize..STUDIO_HEIGHT {
+        tilt := linalg.sin_cos(math.pi * (0.5f64 - (f64(row) + 0.5f64) / f64(STUDIO_HEIGHT)))
+        for col in 0usize..STUDIO_WIDTH {
+            turn := linalg.sin_cos(2.0f64 * math.pi * ((f64(col) + 0.5f64) / f64(STUDIO_WIDTH) - 0.5f64))
+            d := geometry.vec3(tilt.cos * turn.cos, tilt.sin, tilt.cos * turn.sin)
+            radiance[row * STUDIO_WIDTH + col] = studio_light(look, d)
+        }
+    }
+    return s.environment(scene.node(LIGHT_STUDIO), u32(STUDIO_WIDTH), u32(STUDIO_HEIGHT), radiance)
+}
+
 // ---- Architectural palettes & lighting ----
 
 func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Error] {
     if palette == 0u32 {
         // Palette 0: Nocturne Amber & Cyan
-        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.12f32, 0.17f32), 0.32f32, 0.62f32)?
+        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.12f32, 0.17f32), 0.28f32, 0.84f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.70f32, 0.28f32), 0.22f32, 0.02f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.28f32, 0.88f32, 0.98f32), 0.20f32, 0.08f32)?
-        deck_finish(s, scene.rgb(0.09f32, 0.115f32, 0.155f32), 0.58f32, 0.50f32)?
+        deck_finish(s, scene.rgb(0.09f32, 0.115f32, 0.155f32), 0.46f32, 0.74f32)?
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.24f32, 0.84f32, 0.94f32), 0.20f32, 0.10f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.78f32, 0.38f32), 0.20f32, 0.04f32)?
-        s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.42f32, 0.54f32, 0.70f32), 1.20f32)?
-        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.82f32, 0.54f32), 3.3f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
-        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.38f32, 0.82f32, 1.0f32), 2.7f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
-        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.66f32, 0.32f32), 2.3f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+        look := Studio {
+            floor: scene.xyz(0.01f32, 0.014f32, 0.022f32),
+            horizon: scene.xyz(0.102f32, 0.15f32, 0.216f32),
+            ceiling: scene.xyz(0.021f32, 0.03f32, 0.045f32),
+            softbox: scene.xyz(0.63f32, 0.72f32, 0.87f32),
+            key_strip: scene.xyz(4.2f32, 2.73f32, 1.33f32),
+            rim_strip: scene.xyz(1.19f32, 3.22f32, 4.34f32)
+        }
+        emit_studio(s, look)?
+        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.82f32, 0.54f32), 1.45f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.38f32, 0.82f32, 1.0f32), 1.05f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.66f32, 0.32f32), 0.8f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
     }
     if palette == 1u32 {
         // Palette 1: Solstice Terracotta & Alabaster
-        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.15f32, 0.11f32, 0.10f32), 0.36f32, 0.50f32)?
+        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.15f32, 0.11f32, 0.10f32), 0.28f32, 0.84f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.46f32, 0.22f32), 0.20f32, 0.04f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(1.0f32, 0.93f32, 0.78f32), 0.20f32, 0.06f32)?
-        deck_finish(s, scene.rgb(0.135f32, 0.105f32, 0.11f32), 0.58f32, 0.48f32)?
+        deck_finish(s, scene.rgb(0.135f32, 0.105f32, 0.11f32), 0.46f32, 0.74f32)?
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(1.0f32, 0.54f32, 0.26f32), 0.20f32, 0.08f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.92f32, 0.76f32), 0.18f32, 0.05f32)?
-        s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.60f32, 0.48f32, 0.58f32), 1.25f32)?
-        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.74f32, 0.50f32), 3.4f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
-        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.68f32, 0.58f32, 1.0f32), 2.7f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
-        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.52f32, 0.30f32), 2.2f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+        look := Studio {
+            floor: scene.xyz(0.018f32, 0.012f32, 0.012f32),
+            horizon: scene.xyz(0.216f32, 0.132f32, 0.114f32),
+            ceiling: scene.xyz(0.042f32, 0.027f32, 0.036f32),
+            softbox: scene.xyz(0.84f32, 0.696f32, 0.612f32),
+            key_strip: scene.xyz(4.34f32, 2.52f32, 1.26f32),
+            rim_strip: scene.xyz(2.38f32, 1.89f32, 4.2f32)
+        }
+        emit_studio(s, look)?
+        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.74f32, 0.50f32), 1.45f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.68f32, 0.58f32, 1.0f32), 1.05f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.52f32, 0.30f32), 0.8f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
     }
     // Palette 2: Glacier Cobalt & Mint
-    s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.13f32, 0.21f32), 0.30f32, 0.64f32)?
+    s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.13f32, 0.21f32), 0.28f32, 0.84f32)?
     s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(0.42f32, 0.98f32, 0.78f32), 0.18f32, 0.04f32)?
     s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.38f32, 0.70f32, 1.0f32), 0.20f32, 0.10f32)?
-    deck_finish(s, scene.rgb(0.08f32, 0.12f32, 0.18f32), 0.57f32, 0.52f32)?
+    deck_finish(s, scene.rgb(0.08f32, 0.12f32, 0.18f32), 0.46f32, 0.74f32)?
     s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.48f32, 0.98f32, 0.82f32), 0.16f32, 0.10f32)?
     s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(0.62f32, 0.86f32, 1.0f32), 0.16f32, 0.08f32)?
-    s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.44f32, 0.64f32, 0.76f32), 1.30f32)?
-    s.directional(scene.node(LIGHT_KEY), scene.rgb(0.84f32, 0.96f32, 1.0f32), 3.3f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
-    s.directional(scene.node(LIGHT_RIM), scene.rgb(0.36f32, 0.92f32, 0.76f32), 2.9f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
-    return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(0.44f32, 0.94f32, 0.86f32), 2.0f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+    look := Studio {
+        floor: scene.xyz(0.008f32, 0.016f32, 0.024f32),
+        horizon: scene.xyz(0.084f32, 0.18f32, 0.216f32),
+        ceiling: scene.xyz(0.018f32, 0.036f32, 0.048f32),
+        softbox: scene.xyz(0.6f32, 0.768f32, 0.87f32),
+        key_strip: scene.xyz(2.94f32, 3.78f32, 4.34f32),
+        rim_strip: scene.xyz(1.05f32, 3.78f32, 2.94f32)
+    }
+    emit_studio(s, look)?
+    s.directional(scene.node(LIGHT_KEY), scene.rgb(0.84f32, 0.96f32, 1.0f32), 1.45f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+    s.directional(scene.node(LIGHT_RIM), scene.rgb(0.36f32, 0.92f32, 0.76f32), 1.05f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+    return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(0.44f32, 0.94f32, 0.86f32), 0.8f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
 }
 
 // Emit the spline-guided flight camera at arc-length st.distance.
