@@ -5172,3 +5172,64 @@ requests measured 643.89 / 637.72 / 625.09 on Linux and 397.36 / 394.84 /
 185.57 / 182.58. The earlier first-request regression did not repeat
 consistently, and the all-or-nothing policy lost on Linux edits. Keep
 bounded reuse. The broader 10 ms target remains open.
+
+## 2027-01-01 · Cleanup helpers in parallel release builds
+
+Compared with `67e17269` on Ryzen 9800X3D Linux and M4 Pro macOS.
+Alternating pairs of fresh native release builds shared a warm runtime
+object in an isolated cache. Each pair built the same source tree.
+Times are median wall milliseconds. Checks outside the timer ran krg
+against its search corpus, kawk and kload against their expected outputs,
+the generated program against its scale-one checksum and the rebuilt
+compiler against selfhost/main.kern.
+
+LLVM deletes unreachable internal helpers after parsing. Running Kern's
+existing debug reachability pass first reduced LLVM input on Linux.
+The compiler's 16 units fell from 27,649,691 to 24,405,212 bytes and
+13,075 to 4,144 helper definitions. But input size alone was a poor
+predictor of build time. Six pairs after one warmup gave these results
+with unconditional pruning.
+
+| Program | Linux LLVM bytes saved | Linux ms | M4 ms |
+| --- | ---: | ---: | ---: |
+| krg | 260,578 | 222.21 → 208.18 | 177.01 → 181.38 |
+| kawk | 807,322 | 314.98 → 302.52 | 256.19 → 248.75 |
+| Generated | 172,056 | 300.81 → 306.80 | 329.04 → 333.80 |
+| kload | 29,290 | 169.25 → 167.82 | 163.02 → 162.20 |
+
+A threshold of 32 owned layouts skipped the generated case. After two
+warmups, 14 pairs on krg measured 218.53 → 221.45 on Linux and
+180.46 → 177.13 on M4. For kawk the corresponding medians were
+308.38 → 302.30 and 233.39 → 237.78. Each app produced one executable
+hash per host. Neither app showed a consistent win across hosts.
+
+The compiler itself improved in 6/6 Linux pairs (2277.20 → 2244.37)
+and 5/6 M4 pairs (1621.49 → 1585.62). Limiting the definition search
+to the helper prefix added complexity and measured 2262.25 → 2257.47
+and 1671.39 → 1695.01 respectively. Discarded that variant.
+
+For parallel release builds, keep the full scan only at 128 or more
+owned layouts. This is a conservative heuristic. It leaves LLVM input
+byte counts and helper counts unchanged on both machines for krg, kawk,
+generated, kload and stream-log. The normal release writer count is
+unchanged. The M4 compiler's 14 units went from 27,269,523 to 24,336,367
+bytes. Ten alternating compiler rebuild pairs after one warmup measured
+2282.17 → 2253.33 ms on Linux (9/10 faster) and 1576.69 → 1562.74 on M4
+(7/10). Each host produced byte-identical executables across both
+compilers and all rounds.
+
+Both hosts also reproduced the new compiler byte for byte, passed 220
+internal tests each in debug and release, and passed the focused Go
+suite covering parallel compilation, worker caching, drop targets,
+callbacks, traps and backtraces. Debug allocation reports showed zero
+live allocations. The bootstrap input hash matched. The new IR test
+checks that unused cleanup is absent while a live cleanup call and
+definition survive.
+
+Separate compiler_rebuild.py runs (five measured rounds after warmup)
+compared the candidate rebuilding its own source against Go rebuilding
+the seed with a stdlib-only Go cache. Linux took 2326.65 vs 1323.38 ms
+(1.76×) and M4 took 1656.97 vs 1474.97 ms (1.12×). Both meet the 2×
+rebuild target. The two compilers implement different workloads. This
+does not establish parity for matched programs or the 250 ms clean
+application target. No M1 Pro rerun for this change.

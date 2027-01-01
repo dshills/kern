@@ -666,3 +666,33 @@ func test_medium_library_partition() {
     expect(has_ir_text(units.get(17usize).as_view(), "define hidden void @f.16("))
     expect(has_ir_text(units.get(28usize).as_view(), "define hidden void @f.17("))
 }
+
+// Keep the box and vector cleanup used by the program but omit an
+// unreferenced drop definition from every optimized unit.
+func test_release_unit_cleanup() {
+    p := make_shift_program(0usize)
+    expect(!p.many_drop_helpers())
+    unused := str.String.new()
+    ref(unused, "define internal void @drop.", Aggregate + p.Layouts.len())
+    unused.push_str("(")
+    for i in 0usize..128usize {
+        box := NewLayout(Heap, "unused", 1usize, true)
+        box.Fields.push(U64)
+        box.ABI = box.measure(p.Layouts)
+        p.Layouts.push(box)
+    }
+    opts := zero[HostedCode]()
+    opts.Optimized = true
+    units := Vec[str.String].new()
+    p.parallel_units(units, opts, "", "aarch64-apple-macosx", UnitPlan { Count: 2usize, Small: true })
+    expect(units.len() == 2usize)
+    live := false
+    for unit in units.as_view() {
+        expect(!has_ir_text(unit.as_view(), unused.as_view()))
+        if has_ir_text(unit.as_view(), "call void @drop.") {
+            expect(has_ir_text(unit.as_view(), "define internal void @drop."))
+            live = true
+        }
+    }
+    expect(live)
+}

@@ -319,7 +319,7 @@ impl Program {
         sites.expansion = expansion
         least := 4usize
         if !options.Optimized { least = 8usize }
-        if part.prune { least = 2usize }
+        if part.prune && !options.Optimized { least = 2usize }
         // Share the whole-program scans when a writer would repeat them.
         // With one writer per unit, keep this work off the serial path.
         if part.count > 1usize && (part.count > jobs || part.count < least) {
@@ -636,6 +636,20 @@ impl Program {
         return UnitPlan { Count: count, Small: options.Optimized && total < 24000usize }
     }
 
+    // LLVM removes unused helpers during optimization, but first has to
+    // parse every copy. Only pay for the extra scan in release builds
+    // with substantial repeated cleanup code.
+    func many_drop_helpers(view self) -> bool {
+        count := 0usize
+        for layout in self.Layouts.as_view() {
+            if layout.Owned {
+                count = count + 1usize
+                if count == 128usize { return true }
+            }
+        }
+        return false
+    }
+
     func parallel_units(view self, units: edit[Vec[str.String]], options: HostedCode,
                         trim_prefix: view[]u8, target: view[]u8, plan: UnitPlan) {
         count := plan.Count
@@ -644,7 +658,7 @@ impl Program {
         // In one module, private linkage makes a body cheaper to inline.
         // Restore it where possible and hint the short bodies that lose it.
         // Both add too much LLVM work to a large program.
-        part.prune = !options.Optimized
+        part.prune = !options.Optimized || self.many_drop_helpers()
         part.small = plan.Small
         // Estimate potential inlining before assigning callers to units.
         // Zero denotes a body that callers cannot import.
