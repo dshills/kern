@@ -832,6 +832,7 @@ write into a caller-owned buffer instead.
 | `std/triangulate` | Hosted & freestanding | [Triangulation](triangulate.md) for simple concave polygons in either winding, retaining collinear boundary vertices. |
 | `std/extrude` | Hosted & freestanding | [Closed building meshes](extrude.md) from concave footprints with hard edges and continuous wall UVs. |
 | `std/frustum` | Hosted & freestanding | [View frustum culling](frustum.md) for points, spheres and boxes in WebGL and WebGPU clip space. |
+| `std/cull` | Hosted & freestanding | [Hierarchical scene culling](cull.md) with stable instance IDs, draw ranges and incremental bounds updates. |
 | `std/texture` | Hosted & freestanding | [RGBA8 mipmaps](texture.md) with linear-light filtering, alpha handling, height-to-normal conversion and normal map filtering in caller-owned buffers. |
 | `std/atlas` | Hosted & freestanding | [Texture atlas packing](atlas.md) with gutters, optional rotation, multiple pages and pixel-center UVs. |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |

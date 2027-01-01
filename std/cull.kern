@@ -1,0 +1,184 @@
+// Allocation-free hierarchy over spatially ordered world-space bounds.
+// Keep boxes and nodes together. Use update for a move, or build_into
+// again after bulk edits. See docs/cull.md.
+module cull
+import "std/frustum"
+import "std/geometry"
+import "std/math"
+import "std/spatial"
+
+const leaf_size: usize = 8usize
+
+// Preorder layout. A node spans boxes[first:end], with every leaf except
+// the last one full. Its entire subtree occupies node_count(end - first)
+// consecutive slots. This lets traversal skip subtrees without a stack.
+struct Node { bounds: spatial.Aabb; first: usize; end: usize }
+struct Range { first: usize; end: usize }
+struct Stats { count: usize; ranges: usize; groups: usize; objects: usize }
+union Error { ShortNodes; ShortOutput; BadBox(usize); BadFrustum; BadTree; BadIndex }
+
+func node_count(n: usize) -> usize {
+    if n == 0usize { return 0usize }
+    return 1usize + 2usize * ((n - 1usize) / leaf_size)
+}
+
+func joined(a: spatial.Aabb, b: spatial.Aabb) -> spatial.Aabb {
+    return spatial.Aabb {
+        min: geometry.vec3(math.min(a.min.x, b.min.x), math.min(a.min.y, b.min.y), math.min(a.min.z, b.min.z)),
+        max: geometry.vec3(math.max(a.max.x, b.max.x), math.max(a.max.y, b.max.y), math.max(a.max.z, b.max.z)),
+    }
+}
+
+// A full binary tree with L leaves has 2L-1 nodes. Split after floor(L/2)
+// full leaves so the right child's index is known before either is built.
+func right_offset(n: usize) -> usize {
+    return 2usize * ((node_count(n) + 1usize) / 4usize)
+}
+
+func fit(i: usize, boxes: view[]spatial.Aabb, nodes: edit[]Node) {
+    first := nodes[i].first
+    end := nodes[i].end
+    if end - first > leaf_size {
+        right := i + right_offset(end - first)
+        nodes[i].bounds = joined(nodes[i + 1usize].bounds, nodes[right].bounds)
+    } else {
+        bounds := boxes[first]
+        for j in first + 1usize..end { bounds = joined(bounds, boxes[j]) }
+        nodes[i].bounds = bounds
+    }
+}
+
+// Validate before writing. The forward pass assigns ranges, the backward
+// pass unions each pair once. Neither pass reorders the caller's boxes.
+func build_into(boxes: view[]spatial.Aabb, nodes: edit[]Node) -> Result[usize, Error] {
+    used := node_count(len(boxes))
+    if len(nodes) < used { return Err(ShortNodes) }
+    if used == 0usize { return Ok(0usize) }
+    for i in 0usize..len(boxes) {
+        if !boxes[i].valid() { return Err(BadBox(i)) }
+    }
+    nodes[0usize].first = 0usize
+    nodes[0usize].end = len(boxes)
+    for i in 0usize..used {
+        first := nodes[i].first
+        end := nodes[i].end
+        jump := right_offset(end - first)
+        if jump > 0usize {
+            mid := first + (jump / 2usize) * leaf_size
+            nodes[i + 1usize].first = first
+            nodes[i + 1usize].end = mid
+            nodes[i + jump].first = mid
+            nodes[i + jump].end = end
+        }
+    }
+    for i in 0usize..used { fit(used - 1usize - i, boxes, nodes) }
+    return Ok(used)
+}
+
+// Move one object and refit just its leaf and ancestors. The implicit
+// split halves the leaf count, so even usize64 needs fewer than 64 slots.
+func update(index: usize, box: spatial.Aabb, boxes: edit[]spatial.Aabb, nodes: edit[]Node) -> Result[(), Error] {
+    if index >= len(boxes) { return Err(BadIndex) }
+    if !box.valid() { return Err(BadBox(index)) }
+    if len(nodes) < node_count(len(boxes)) { return Err(ShortNodes) }
+    var path: [64]usize = zero()
+    var depth: usize = 0usize
+    var i: usize = 0usize
+    var first: usize = 0usize
+    var end: usize = len(boxes)
+    while true {
+        if nodes[i].first != first || nodes[i].end != end { return Err(BadTree) }
+        path[depth] = i
+        depth = depth + 1usize
+        jump := right_offset(end - first)
+        if jump == 0usize { break }
+        mid := first + (jump / 2usize) * leaf_size
+        if index < mid {
+            end = mid
+            i = i + 1usize
+        } else {
+            first = mid
+            i = i + jump
+        }
+    }
+    boxes[index] = box
+    while depth > 0usize {
+        depth = depth - 1usize
+        fit(path[depth], boxes, nodes)
+    }
+    return Ok(())
+}
+
+// Only intersecting leaves need scalar tests. ids must fit the all-visible
+// case. Stats count emitted indices, group classifications and scalar tests.
+func visible_into(f: view[frustum.Frustum], boxes: view[]spatial.Aabb, nodes: view[]Node, ids: edit[]usize) -> Result[Stats, Error] {
+    var unused: [1]Range = zero()
+    return collect(f, boxes, nodes, ids, unused, false)
+}
+
+// Return maximal runs of adjacent visible indices for instanced draws.
+// Alternating visible and hidden boxes give the largest possible output.
+func ranges_into(f: view[frustum.Frustum], boxes: view[]spatial.Aabb, nodes: view[]Node, ranges: edit[]Range) -> Result[Stats, Error] {
+    var unused: [1]usize = zero()
+    return collect(f, boxes, nodes, unused, ranges, true)
+}
+
+func append_run(ranges: edit[]Range, n: usize, first: usize, end: usize) -> usize {
+    if n > 0usize && ranges[n - 1usize].end == first {
+        ranges[n - 1usize].end = end
+        return n
+    }
+    ranges[n] = Range { first: first, end: end }
+    return n + 1usize
+}
+
+func collect(f: view[frustum.Frustum], boxes: view[]spatial.Aabb, nodes: view[]Node, ids: edit[]usize, ranges: edit[]Range, runs: bool) -> Result[Stats, Error] {
+    used := node_count(len(boxes))
+    if len(nodes) < used { return Err(ShortNodes) }
+    if runs {
+        if len(ranges) < len(boxes) / 2usize + len(boxes) % 2usize { return Err(ShortOutput) }
+    } else if len(ids) < len(boxes) { return Err(ShortOutput) }
+    if !f.valid() { return Err(BadFrustum) }
+    var stats: Stats = zero()
+    var i: usize = 0usize
+    var first: usize = 0usize
+    while i < used {
+        end := nodes[i].end
+        if nodes[i].first != first || end <= first || end > len(boxes) { return Err(BadTree) }
+        if i == 0usize && end != len(boxes) { return Err(BadTree) }
+        span := node_count(end - first)
+        stats.groups = stats.groups + 1usize
+        relation := f.classify_aabb(nodes[i].bounds)
+        if relation.is_intersecting() && span > 1usize {
+            i = i + 1usize
+            continue
+        }
+        if relation.is_inside() {
+            if runs {
+                stats.ranges = append_run(ranges, stats.ranges, first, end)
+                stats.count = stats.count + (end - first)
+            } else {
+                for j in first..end {
+                    ids[stats.count] = j
+                    stats.count = stats.count + 1usize
+                }
+            }
+        } else if relation.is_intersecting() {
+            stats.objects = stats.objects + (end - first)
+            for j in first..end {
+                if f.intersects_aabb(boxes[j]) {
+                    if runs {
+                        stats.ranges = append_run(ranges, stats.ranges, j, j + 1usize)
+                    } else {
+                        ids[stats.count] = j
+                    }
+                    stats.count = stats.count + 1usize
+                }
+            }
+        }
+        first = end
+        i = i + span
+    }
+    if first != len(boxes) || i != used { return Err(BadTree) }
+    return Ok(stats)
+}

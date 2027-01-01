@@ -7,6 +7,8 @@ and conservative bounding-volume classification built directly on
 interpreter, native builds, freestanding targets, and WebAssembly (`wasm32`
 and `wasm64`).
 
+For groups of objects, [`std/cull`](cull.md) reuses these tests across a hierarchy of world-space bounds.
+
 ```kern
 module demo
 import "std/frustum"

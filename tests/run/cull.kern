@@ -1,0 +1,157 @@
+//! phase: 6
+//! expect: output cull
+module t
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/spatial"
+
+func box(x: f64, z: f64) -> spatial.Aabb {
+    return spatial.Aabb { min: geometry.vec3(x, -0.25f64, z), max: geometry.vec3(x + 0.5f64, 0.25f64, z) }
+}
+
+func camera(gpu: bool) -> frustum.Frustum {
+    if gpu {
+        match frustum.Frustum.from_matrix_webgpu(linalg.Mat4.identity()) {
+            Ok(f) => return f
+            Err(e) => trap()
+        }
+    }
+    match frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()) {
+        Ok(f) => return f
+        Err(e) => trap()
+    }
+}
+
+func compare(f: view[frustum.Frustum], boxes: view[]spatial.Aabb, nodes: view[]cull.Node) -> cull.Stats {
+    var ids: [132]usize = zero()
+    for i in 0usize..len(ids) { ids[i] = 999usize }
+    match cull.visible_into(f, boxes, nodes, ids) {
+        Err(e) => trap()
+        Ok(s) => {
+            var n: usize = 0usize
+            for i in 0usize..len(boxes) {
+                if f.intersects_aabb(boxes[i]) {
+                    expect(ids[n] == i)
+                    n = n + 1usize
+                }
+            }
+            expect(n == s.count && ids[n] == 999usize)
+            expect(s.groups <= cull.node_count(len(boxes)) && s.objects <= len(boxes))
+            var ranges: [66]cull.Range = zero()
+            match cull.ranges_into(f, boxes, nodes, ranges) {
+                Err(e) => trap()
+                Ok(r) => {
+                    expect(r.count == n && r.groups == s.groups && r.objects == s.objects)
+                    var k: usize = 0usize
+                    for i in 0usize..r.ranges {
+                        run := ranges[i]
+                        expect(run.first < run.end)
+                        if i > 0usize { expect(ranges[i - 1usize].end < run.first) }
+                        for id in run.first..run.end {
+                            expect(ids[k] == id)
+                            k = k + 1usize
+                        }
+                    }
+                    expect(k == n)
+                }
+            }
+            return s
+        }
+    }
+}
+
+func main() -> i32 {
+    gl := camera(false)
+    gpu := camera(true)
+    var boxes: [131]spatial.Aabb = zero()
+    var nodes: [34]cull.Node = zero()
+    for i in 0usize..len(boxes) {
+        boxes[i] = box(f64((i * 11usize) % 17usize) * 0.5f64 - 4.0f64, f64(i % 5usize) * 0.5f64 - 1.0f64)
+    }
+    // Partial leaves and uneven splits. Include exact contacts at x=1 and x=-1.5.
+    sizes := [0usize, 1usize, 7usize, 8usize, 9usize, 16usize, 17usize, 33usize, 63usize, 65usize, 97usize, 131usize]
+    for n in sizes {
+        used := cull.node_count(n)
+        nodes[used].end = 999usize
+        match cull.build_into(boxes[0usize:n], nodes) {
+            Ok(k) => expect(k == used && nodes[used].end == 999usize)
+            Err(e) => trap()
+        }
+        compare(gl, boxes[0usize:n], nodes)
+        compare(gpu, boxes[0usize:n], nodes[0usize:used])
+    }
+    for i in 0usize..len(boxes) { boxes[i] = box(2.0f64, 0.0f64) }
+    match cull.build_into(boxes, nodes) {
+        Ok(k) => expect(k == 33usize)
+        Err(e) => trap()
+    }
+    outside := compare(gl, boxes, nodes)
+    expect(outside.groups == 1usize && outside.objects == 0usize && outside.count == 0usize)
+    for i in 0usize..len(boxes) {
+        match cull.update(i, box(0.0f64, 0.0f64), boxes, nodes) {
+            Ok(u) => {}
+            Err(e) => trap()
+        }
+        if i % 17usize == 0usize { compare(gl, boxes, nodes) }
+    }
+    inside := compare(gl, boxes, nodes)
+    expect(inside.groups == 1usize && inside.objects == 0usize && inside.count == len(boxes))
+    bad := box(3.0f64, 0.0f64)
+    bad.max.x = 1.0f64
+    match cull.update(0usize, bad, boxes, nodes) {
+        Ok(u) => trap()
+        Err(e) => expect(boxes[0usize].min.x == 0.0f64)
+    }
+    boxes[130usize] = bad
+    match cull.build_into(boxes, nodes) {
+        Ok(k) => trap()
+        Err(e) => expect(nodes[0usize].bounds.max.x == 0.5f64)
+    }
+    boxes[130usize] = boxes[0usize]
+    var short: [1]usize = [999usize]
+    match cull.visible_into(gl, boxes, nodes, short) {
+        Ok(s) => trap()
+        Err(e) => expect(short[0usize] == 999usize)
+    }
+    match cull.build_into(boxes, nodes[0usize:32usize]) {
+        Ok(k) => trap()
+        Err(e) => {}
+    }
+    for i in 0usize..len(boxes) {
+        if i % 2usize != 0usize { boxes[i] = box(2.0f64, 0.0f64) }
+    }
+    match cull.build_into(boxes, nodes) {
+        Ok(k) => expect(compare(gl, boxes, nodes).count == 66usize)
+        Err(e) => trap()
+    }
+    var runs: [66]cull.Range = zero()
+    runs[0usize].end = 999usize
+    match cull.ranges_into(gl, boxes, nodes, runs[0usize:65usize]) {
+        Ok(s) => trap()
+        Err(e) => expect(runs[0usize].end == 999usize)
+    }
+    var invalid: frustum.Frustum = zero()
+    match cull.ranges_into(invalid, boxes, nodes, runs) {
+        Ok(s) => trap()
+        Err(e) => expect(runs[0usize].end == 999usize)
+    }
+    match cull.ranges_into(gl, boxes[0usize:130usize], nodes, runs) {
+        Ok(s) => trap()
+        Err(e) => {}
+    }
+    match cull.update(130usize, box(3.0f64, 0.0f64), boxes, nodes) {
+        Ok(u) => expect(compare(gl, boxes, nodes).count == 65usize)
+        Err(e) => trap()
+    }
+    expect(nodes[0usize].bounds.max.x == 3.5f64)
+    nodes[1usize].first = 1usize
+    match cull.update(0usize, box(4.0f64, 0.0f64), boxes, nodes) {
+        Ok(u) => trap()
+        Err(e) => expect(boxes[0usize].min.x == 0.0f64)
+    }
+    print_str("cull ok")
+    println()
+    return 0i32
+}
