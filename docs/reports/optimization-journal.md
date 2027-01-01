@@ -3402,3 +3402,29 @@ Both hosts passed 197 compiler tests plus parallel code generation and
 runtime/build cache checks. Mac passed Apple and Homebrew backend parity.
 Linux passed shifted trap/backtrace checks and produced identical stage
 two and three release compilers.
+
+### Piped Clang prelaunch in complete debug builds
+
+Rejected both Linux prototypes based on 0469fe79 (Ryzen 7 9800X3D,
+LLVM 18). Once the split count was known, one worker or two concurrent
+workers started Clang processes during IR emission. Each received IR on
+stdin with the original source_filename. A trace confirmed 16 Clang
+launches and direct linking of their outputs on the generated workload.
+
+Clean debug builds with warm runtime support, two warmups, alternating
+order. Each cell gives baseline → prototype median ms and faster pairs.
+All executables matched byte for byte and every generated run printed
+12749891652333117353.
+
+| Application | One worker, 14 pairs | Two workers, 12 pairs |
+| --- | ---: | ---: |
+| Generated scale one | 108.52 → 108.76 (5) | 108.82 → 108.27 (7) |
+| krg | 73.30 → 74.40 (2) | 74.34 → 75.49 (6) |
+| ksort | 50.00 → 49.61 (7) | 50.37 → 49.77 (6) |
+| kawk | 87.42 → 89.39 (6) | 87.93 → 90.73 (5) |
+
+A separate 12-triplet run measured median child system CPU time of
+161/181/188 ms for generated builds and 74/94/97 ms for krg (baseline,
+one worker, two workers). Voluntary context switches for krg rose from
+1,615 to 5,228 and 5,715. The offline head start yielded no consistent
+end-to-end gain. Keep file inputs and avoid extra child cleanup paths.
