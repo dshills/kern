@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en" data-state="starting">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>A doe hears a sound, drawn by Kern</title>
+<style>
+/* --sky is the background of every direct frame. The rest is its low sun. */
+:root{--sky:#212b3b;--ground:#161d28;--rule:#3b485a;--text:#f3efe6;--soft:#b4bfca;--sun:#ffd9a0;color-scheme:dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--ground);color:var(--text);font:16px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif}
+main{height:100svh;min-height:520px;display:grid;grid-template-rows:minmax(0,1fr) auto}
+.view{position:relative;min-width:0;background:var(--sky)}
+#stage{position:absolute;inset:0;overflow:hidden}
+canvas{position:absolute;inset:0;display:block;width:100%;height:100%;cursor:grab}
+canvas:active{cursor:grabbing}
+.panel{display:grid;grid-template-columns:minmax(260px,1fr) auto minmax(280px,1fr);gap:20px 44px;align-items:start;
+  padding:22px max(30px,env(safe-area-inset-right)) max(22px,env(safe-area-inset-bottom)) max(30px,env(safe-area-inset-left))}
+h1{margin:0;font:500 30px/1.1 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;letter-spacing:-.01em;text-wrap:balance}
+h2{margin:0;font-size:14px;line-height:1.4;font-weight:600}
+p{margin:6px 0 0;color:var(--soft);font-size:14px;max-width:46ch}
+p:empty{display:none}
+.play{display:grid;gap:10px;justify-items:center}
+.actions{display:flex;gap:10px}
+button{min-height:46px;padding:8px 18px;font:inherit;font-weight:600;color:var(--text);background:none;
+  border:1px solid var(--rule);border-radius:4px;cursor:pointer;white-space:nowrap}
+#play{min-width:92px;color:var(--ground);background:var(--sun);border-color:var(--sun)}
+button:hover{border-color:var(--text)}
+button:focus-visible,a:focus-visible{outline:3px solid var(--sun);outline-offset:3px}
+:disabled{opacity:.5;cursor:default}
+#motion{margin:0}
+#status{margin:0;color:var(--text);font-size:16px;font-weight:600}
+.choices{display:flex;flex-wrap:wrap;gap:0 24px;margin-top:8px}
+nav{display:flex;align-items:center;gap:2px;font-size:14px}
+nav h2{margin-right:6px;color:var(--soft);font-weight:400}
+a{display:block;padding:8px;color:var(--soft);text-underline-offset:4px}
+a:hover{color:var(--text)}
+a[aria-current]{color:var(--sun);font-weight:600;text-decoration:none}
+#error{margin:0 0 8px;padding:12px 14px;border:2px solid var(--sun);border-radius:4px;color:var(--text);overflow-wrap:anywhere}
+#reason,#fallback{overflow-wrap:anywhere}
+/* Over the picture, so that a recovery does not resize it. */
+#recovery{position:absolute;left:16px;top:16px;max-width:min(46ch,calc(100% - 32px));margin:0;padding:10px 14px;border-radius:4px;
+  background:var(--ground);color:var(--text);overflow-wrap:anywhere;pointer-events:none}
+@media(max-width:1060px){
+.panel{grid-template-columns:1fr auto}
+.drawn{grid-column:1/-1}
+}
+@media(max-width:640px){
+main{height:auto;min-height:100svh;grid-template-rows:minmax(300px,56svh) auto}
+.panel{grid-template-columns:minmax(0,1fr);padding:18px 20px max(20px,env(safe-area-inset-bottom))}
+h1{font-size:26px}
+.play{justify-items:stretch}
+.actions button{flex:1;padding:8px 10px}
+#motion{text-align:center}
+}
+@media(max-height:560px) and (orientation:landscape) and (min-width:641px){
+main{height:auto;grid-template-rows:84svh auto}
+}
+</style>
+<main>
+<div class="view">
+<div id="stage"></div>
+<p id="recovery" role="status"></p>
+</div>
+<div class="panel">
+<header>
+<h1>A doe hears a sound</h1>
+<p>Tap her to replay the walk. Drag to orbit. Scroll or pinch to zoom.</p>
+</header>
+<div class="play">
+<div class="actions"><button id="play" type="button">Pause</button><button id="replay" type="button">Replay</button><button id="reset" type="button">Reset view</button></div>
+<p id="motion"></p>
+</div>
+<section class="drawn" aria-label="How it is drawn">
+<p id="error" role="alert" hidden></p>
+<p id="status" role="status">Starting…</p>
+<p id="reason"></p>
+<p id="fallback"></p>
+<div class="choices">
+<nav aria-labelledby="by-profile"><h2 id="by-profile">Doe</h2><a data-key="profile" data-value="">CPU</a><a data-key="profile" data-value="PAL1">PAL1</a></nav>
+<nav aria-labelledby="by-renderer"><h2 id="by-renderer">Renderer</h2><a data-key="renderer" data-value="auto">Auto</a><a data-key="renderer" data-value="webgpu">WebGPU</a><a data-key="renderer" data-value="webgl2">WebGL 2</a></nav>
+</div>
+</section>
+</div>
+</main>
+<script>/*BUNDLE*/</script>
+</html>

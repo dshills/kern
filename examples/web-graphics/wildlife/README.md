@@ -89,3 +89,7 @@ This writes two bare Wasm files and `wildlife-pair.json`. Load the files
 named in that manifest as byte arrays for [selectWildlife](../direct/wildlife-selection.mjs).
 Keep the CPU variant available for fallback. Only request `profile: 'PAL1'`
 for the direct renderer. The ordinary scene page still uses CPU skinning.
+
+For a self-contained page with both variants and no Three.js dependency,
+build the [offline direct demo](../direct/wildlife-demo/README.md).
+Open the resulting HTML from disk and select PAL1 to try GPU skinning.
