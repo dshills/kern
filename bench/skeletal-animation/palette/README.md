@@ -157,3 +157,5 @@ direct end-to-end step samples.
 The host was not isolated, so repeat before estimating tight headroom.
 GPU skinning, renderer preflight, and display costs must be measured
 separately.
+
+See [frame preflight and shadow fitting](PREFLIGHT.md) for CPU costs beyond transport.
