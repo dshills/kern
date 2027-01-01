@@ -4089,3 +4089,46 @@ timing difference cannot establish slower generated code. Reject both
 trials. The compiler and LLVM defaults stay unchanged. At 246 ms for
 objects alone, the generated clean build needs a substantial reduction
 in optimizer work to leave room for checking and linking under 250 ms.
+
+## 2027-01-01 · Forwarding single definitions across blocks
+
+Linux 9800X3D, Clang 18, parser fixed point. The earlier same-block
+experiment missed many parameter uses. In saved split IR, tried replacing
+loads directly with their input value when the only references were the
+allocation, one store and later loads. This textual experiment is an
+estimate of potential savings. It does not prove dominance or equivalence.
+
+Object generation medians in ms, 12 alternating pairs after two warmups,
+excluding rewriting. Generated debug IR shrank from 4,827,745 bytes to
+4,254,734 and release from 5,649,000 to 5,007,192.
+
+| Input | Debug | Wins | Release | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Generated | 52.95 → 49.17 | 12 | 248.56 → 244.04 | 11 |
+| krg | 46.76 → 41.78 | 11 | 176.97 → 191.26 | 5 |
+| kawk | 47.47 → 44.72 | 11 | 269.03 → 269.71 | 7 |
+
+A separate debug compiler prototype retained instruction numbers via
+freeze for simple scalar reads. Excluded borrowed and addressable
+storage, DWARF, closures and functions unpacking variants. Generated
+allocas dropped from 8,169 to 3,940. Across 12 alternating pairs after
+two warmups, full debug builds with warm runtime took 100.07 → 100.67
+ms generated, 71.34 → 73.79 krg, 84.86 → 84.00 kawk and 47.72 → 47.78
+ksort. A 200-iteration varying-seed chain then ran in 31.50 → 33.43 ms,
+losing eight of eight pairs. Reject this implementation.
+
+Separated the effects by compiling once per variant with the direct
+textual substitutions, then executing 24 alternating pairs after two
+warmups. Compared the chained checksum (13770469575284931057), regex
+results and sorted output against the expected records on 250,000 lines.
+No freeze instructions were added in this series. Medians in ms.
+
+| Forwarded values | Chained | krg | ksort |
+| --- | ---: | ---: | ---: |
+| All eligible | 32.46 → 32.66 | 78.82 → 76.30 | 29.86 → 28.24 |
+| Parameters only | 31.72 → 33.80 | 79.74 → 72.67 | 29.90 → 28.95 |
+| Locals only | 31.86 → 31.46 | 79.50 → 80.29 | 30.10 → 29.34 |
+
+Parameters alone lost all 24 chained pairs, even with a three- or
+six-load cap. Single-load parameters gave little benefit. The generated
+slowdown can occur without freeze. Keep current storage and codegen.
