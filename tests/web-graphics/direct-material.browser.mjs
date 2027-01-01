@@ -6,8 +6,9 @@
 //
 // CAPTURES names a directory for the pictures. CHROME_BIN chooses a browser.
 // Without a WebGPU adapter only WebGL 2 runs, unless REQUIRE_WEBGPU is set.
-// BASELINE names a commit to compare with instead. Without tone mapping, its
-// renderers must give the same shaders and the same bytes for every pixel.
+// BASELINE names a commit to compare with instead. Its renderers must give the
+// same shaders and the same bytes for every pixel, with each kind of shading,
+// shadow and tone mapping. It needs a commit that has soft shadows.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
@@ -213,9 +214,11 @@ async function checkBaseline(browser, modes, blank) {
         const host = await page[name].evaluateHandle(([m,w,h]) => fixture.open(m,w,h),[mode,WIDTH,HEIGHT]);
         taken[name] = [];
         for (const bytes of [scenes.materials,scenes.instances,ceramic,furnace]) {
-          for (const shading of ['diffuse','pbr']) for (const shadow of [undefined,{size:1024}]) {
-            const result = await host.evaluate((h,[b,o]) => h.draw(b,o),[bytes.toString('base64'),{shading,shadow}]);
-            taken[name].push(result.pixels);
+          for (const shading of ['diffuse','pbr']) for (const shadow of [undefined,{size:1024},{size:1024,softness:.1}]) {
+            for (const toneMapping of ['none','neutral']) {
+              const result = await host.evaluate((h,[b,o]) => h.draw(b,o),[bytes.toString('base64'),{shading,shadow,toneMapping}]);
+              taken[name].push(result.pixels);
+            }
           }
         }
         taken[name].push(await page[name].evaluate(() => fixture.sources));

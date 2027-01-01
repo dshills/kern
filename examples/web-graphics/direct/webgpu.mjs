@@ -12,6 +12,9 @@
 // frame compiles the shaders. Maps have no effect in either. A frame with
 // toneMapping:'neutral' replaces the clamp in either with tone.mjs.
 //
+// A frame with openness:true multiplies ambient light, and only that, by the
+// first texture coordinate. Geometry without coordinates keeps the other shader.
+//
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size.
@@ -28,8 +31,10 @@ const STRIDES = [6,8,12]; // f32 components per vertex in scene opcodes 2, 13 an
 const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 36, SHADOW_FLOATS = 24;
 
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},vec3f(1))`;
-// Shadow is false, 'hard' or 'soft'.
-const code = (pbr, shadow, tone) => `
+// Multisampling can extrapolate past the values at the vertices, so clamp here.
+const ambientLight = open => open ? 'frame.ambient*clamp(openness,0,1)' : 'frame.ambient';
+// Shadow is false, 'hard' or 'soft'. Open says that vertices have an openness.
+const code = (pbr, shadow, tone, open) => `
 struct Frame {
   viewProjection: mat4x4f,
   ambient: vec3f,
@@ -40,22 +45,22 @@ struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f${pbr ? ', meta
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> node: Node;
 
-struct Varyings { @builtin(position) clip: vec4f, @location(0) normal: vec3f${pbr ? ', @location(1) toEye: vec3f' : ''}${shadow ? ', @location(2) inLight: vec3f' : ''} }
+struct Varyings { @builtin(position) clip: vec4f, @location(0) normal: vec3f${pbr ? ', @location(1) toEye: vec3f' : ''}${shadow ? ', @location(2) inLight: vec3f' : ''}${open ? ', @location(3) openness: f32' : ''} }
 fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
 
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
-    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f) -> Varyings {
+    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f${open ? ', @location(6) vertexOpenness: f32' : ''}) -> Varyings {
   // The cofactors are the inverse transpose up to a positive factor. Scale the
   // axes first, so that tiny instances do not underflow.
   let size = max(max(largest(i0.xyz),largest(i1.xyz)),largest(i2.xyz));
   let a = i0.xyz/size; let b = i1.xyz/size; let c = i2.xyz/size;
   let n = cross(b,c)*normal.x+cross(c,a)*normal.y+cross(a,b)*normal.z;
   let p = node.world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
-  return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${shadow ? ',(shadow.toLight*p).xyz' : ''});
+  return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${shadow ? ',(shadow.toLight*p).xyz' : ''}${open ? ',vertexOpenness' : ''});
 }
-${shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
-${shadow ? '  visibility = seen(in.inLight);\n' : ''}  let n = normalize(in.normal);
-${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = frame.ambient;
+${open ? 'var<private> openness: f32;\n' : ''}${shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+${shadow ? '  visibility = seen(in.inLight);\n' : ''}${open ? '  openness = in.openness;\n' : ''}  let n = normalize(in.normal);
+${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = ${ambientLight(open)};
   for (var i = 0; i < ${MAX_SUNS}; i++) { light += ${shadow ? 'lit(i)' : 'frame.sun[i].xyz'}*max(dot(n,frame.toSun[i].xyz),0); }
   let c = ${limit('node.albedo*light',tone)};`}
   return vec4f(mix(12.92*c,1.055*pow(c,vec3f(1/2.4))-.055,step(vec3f(.0031308),c)),1);
@@ -74,7 +79,7 @@ struct Shadow { toLight: mat4x4f, settings: vec4f }
 
 // Keep in step with the GLSL in webgl2.mjs. The lights are irradiance over pi,
 // so the pi in the GGX distribution and in the diffuse term cancels.
-const pbrLight = shadow => `
+const pbrLight = (shadow, open) => `
 // Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
 fn bounce(c: f32, r: f32) -> vec2f {
   let s = c/(c+1.2*r*r+.002);
@@ -97,7 +102,7 @@ fn shade(n: vec3f, v: vec3f) -> vec3f {
   // diffuse layer. What its coat reflects, both ways, never gets there.
   let diffuse = node.albedo*(1-node.metalness)*(1-reflectance(vec3f(.04),e).x);
   // Ambient light is uniform, so its reflection needs no direction.
-  var light = frame.ambient*(diffuse+mirror);
+  var light = ${ambientLight(open)}*(diffuse+mirror);
   for (var i = 0; i < ${MAX_SUNS}; i++) {
     let l = frame.toSun[i].xyz;
     let nl = min(dot(n,l),1);
@@ -156,13 +161,14 @@ export async function createRenderer(canvas) {
     const pipelineLayout = device.createPipelineLayout({bindGroupLayouts:[layout]});
     // WebGPU fixes the vertex stride in the pipeline. Build the diffuse ones
     // now, so that a shader or pipeline error rejects createRenderer.
-    const buffers = stride => [
-      {arrayStride:4*stride,attributes:[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'}))},
+    const buffers = (stride, open) => [
+      {arrayStride:4*stride,attributes:[...[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'})),
+        ...open ? [{shaderLocation:6,offset:24,format:'float32'}] : []]},
       {arrayStride:64,stepMode:'instance',attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))},
     ];
-    const pipeline = (module, stride, layout = pipelineLayout) => ({
+    const pipeline = (module, stride, layout = pipelineLayout, open = false) => ({
       layout,
-      vertex:{module,entryPoint:'vertex',buffers:buffers(stride)},
+      vertex:{module,entryPoint:'vertex',buffers:buffers(stride,open)},
       fragment:{module,entryPoint:'fragment',targets:[{format}]},
       primitive:{topology:'triangle-list',cullMode:'back'},
       depthStencil:{format:DEPTH,depthWriteEnabled:true,depthCompare:'less'},
@@ -170,20 +176,23 @@ export async function createRenderer(canvas) {
     });
     const diffuse = new Map(await Promise.all(STRIDES.map(async stride =>
       [stride,await device.createRenderPipelineAsync(pipeline(module,stride))])));
-    const shaded = new Map([['diffuse,false,false',diffuse]]);
+    const shaded = new Map([['diffuse,false,false,false',diffuse]]);
     let caster;
     if (failure) throw failure;
 
     // The first frame that needs a shader compiles it.
-    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none'}) {
+    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none', openness}) {
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
       const tone = toneMapping !== 'none', filter = shadow ? shadow.softness ? 'soft' : 'hard' : false;
-      const key = [shading,filter,tone].join();
+      const open = !!openness, key = [shading,filter,tone,open].join();
       if (!shaded.has(key)) {
-        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone)});
+        // Geometry without texture coordinates looks the same in both frames.
+        const plain = open ? pipelinesFor({shading,shadow,toneMapping}) : new Map();
+        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open)});
         const layout = shadow ? caster.colorLayout : pipelineLayout;
-        shaded.set(key,new Map(STRIDES.map(stride => [stride,device.createRenderPipeline(pipeline(module,stride,layout))])));
+        shaded.set(key,new Map(STRIDES.map(stride => [stride,open && stride === 6 ? plain.get(6) :
+          device.createRenderPipeline(pipeline(module,stride,layout,open))])));
       }
       return shaded.get(key);
     }

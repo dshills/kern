@@ -55,7 +55,8 @@ renderer and redraw from the last committed registry before advancing.
 
 The diffuse pass uses linear albedo, ambient lighting and up to four
 directional lights. It accepts indexed geometry and instances, including
-UV and tangent layouts, but ignores UVs, tangents, metalness and roughness.
+UV and tangent layouts, but ignores tangents, metalness and roughness. It
+ignores UVs too, unless they hold [ambient openness](#ambient-openness).
 For physically based shading, pass `{shading:'pbr'}` as the fifth argument
 to `directFrame`. It adds GGX highlights and uniform ambient reflections
 using the scene's metalness and roughness. Roughness is clamped to at least
@@ -85,9 +86,43 @@ in either shading mode. Use `{shading:'pbr', shadow:{casters:[30,31]}}`
 to limit casting to two nodes while keeping other geometry visible. Add
 `softness` for [wider, softer edges](shadow.md#soft-edges).
 
+## Ambient openness
+
+Corners and contacts receive less ambient light than open surfaces. Bake how
+open each vertex is, for example with [`std/occlusion`](../../../docs/occlusion.md),
+and pass `{openness:true}` to `directFrame`:
+
+```js
+const frame = directFrame(session.registry, width, height, renderer.backend,
+  {shading:'pbr', shadow:true, openness:true});
+```
+
+Put the openness in `x` of each texture coordinate and send the mesh with
+`indexed_uv` or `indexed_uv_tangent` of [`std/scene`](../../../std/scene.kern).
+It is 0 where no ambient light arrives and 1 where nothing blocks it. If you
+have occlusion, store one minus it. `y` has no effect.
+
+- Openness multiplies ambient light only, both its diffuse part and its
+  reflection. Directional light, its highlights and its shadows stay as they
+  are. Tone mapping acts on the sum, as always.
+- It is interpolated across each triangle and then limited to 0 to 1.
+- Every instance of a mesh has the same openness.
+- Meshes without texture coordinates look the same as without the option.
+- **Every drawn mesh with texture coordinates is affected.** If some hold
+  ordinary coordinates, set their `x` to 1 or send those meshes without them.
+
+The option is `false` by default. Frames without it use the same shaders as
+before. The first frame with it compiles new ones. In WebGL 2, scenes that mix
+both kinds of meshes switch programs between them, so add the meshes of one
+kind together if there are many. The [picker](pick.mjs) ignores openness.
+
+## Limits
+
 Model assets, normal maps on drawn materials and HDR environments are
 unsupported. The [Orbital diagnostic](../orbital/diagnostic/README.md) uses
 the same draw list with its own projection and specialized shading.
+
+## Checks
 
 Run these checks from the repository root after installing the web graphics
 dependencies. The Chrome test builds the box, reads back pixels, resizes
@@ -99,10 +134,12 @@ node --test tests/web-graphics/direct*.test.mjs
 node tests/web-graphics/direct.browser.mjs
 node tests/web-graphics/direct-material.browser.mjs
 node tests/web-graphics/direct-shadow.browser.mjs
+node tests/web-graphics/direct-openness.browser.mjs
 ```
 
 To confirm that a change leaves default frames alone, name a commit to compare
-with. This checks every pixel and every shader source on both backends.
+with that already has soft shadows. This checks every pixel and every shader
+source on both backends, with each kind of shading, shadow and tone mapping.
 
 ```sh
 BASELINE=HEAD~1 node tests/web-graphics/direct-material.browser.mjs

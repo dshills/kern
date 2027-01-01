@@ -12,6 +12,9 @@
 // frame compiles the shaders. Maps have no effect in either. A frame with
 // toneMapping:'neutral' replaces the clamp in either with tone.mjs.
 //
+// A frame with openness:true multiplies ambient light, and only that, by the
+// first texture coordinate. Geometry without coordinates keeps the other shader.
+//
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size.
@@ -26,18 +29,18 @@ import {TONES, glslTone} from './tone.mjs';
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
-// Shadow is false, 'hard' or 'soft'.
-const vertexSource = (pbr, shadow) => `#version 300 es
+// Shadow is false, 'hard' or 'soft'. Open says that vertices have an openness.
+const vertexSource = (pbr, shadow, open) => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in mat4 instance;
-uniform mat4 viewProjection, world;
+${open ? 'layout(location=6) in float vertexOpenness;\nout float openness;\n' : ''}uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
 out vec3 shadingNormal;
 ${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}${shadow ? 'uniform mat4 toLight;\nout vec3 inLight;\n' : ''}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
 void main() {
-${pbr || shadow ? `  vec4 p = world*(instance*vec4(position,1.));
+${open ? '  openness = vertexOpenness;\n' : ''}${pbr || shadow ? `  vec4 p = world*(instance*vec4(position,1.));
 ${pbr ? '  toEye = eye-p.xyz;\n' : ''}${shadow ? '  inLight = (toLight*p).xyz;\n' : ''}  gl_Position = viewProjection*p;` :
 '  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));'}
   // Instances are right-handed, so cofactors are the inverse transpose up to
@@ -50,15 +53,17 @@ ${pbr ? '  toEye = eye-p.xyz;\n' : ''}${shadow ? '  inLight = (toLight*p).xyz;\n
 }`;
 
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},1.)`;
-const fragmentSource = (pbr, shadow, tone) => `#version 300 es
+// Multisampling can extrapolate past the values at the vertices, so clamp here.
+const ambientLight = open => open ? 'ambient*clamp(openness,0.,1.)' : 'ambient';
+const fragmentSource = (pbr, shadow, tone, open) => `#version 300 es
 precision highp float;
 in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow) : ''}${tone ? glslTone : ''}void main() {
+${open ? 'in float openness;\n' : ''}${shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? glslTone : ''}void main() {
 ${shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
-  vec3 c = ${limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ambient;
+  vec3 c = ${limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ${ambientLight(open)};
   for (int i = 0; i < ${MAX_SUNS}; i++) light += ${shadow ? 'lit(i)' : 'sun[i]'}*max(dot(n,toSun[i]),0.);
   vec3 c = ${limit('albedo*light',tone)};`}
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
@@ -82,7 +87,7 @@ void main() {}`;
 const glsl = numbers => numbers.map(x => Number.isInteger(x) ? x+'.' : x);
 // Keep in step with the WGSL in webgpu.mjs. The lights are irradiance over pi,
 // so the pi in the GGX distribution and in the diffuse term cancels.
-const pbrLight = shadow => `
+const pbrLight = (shadow, open) => `
 in vec3 toEye;
 uniform float metalness, roughness;
 // Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
@@ -107,7 +112,7 @@ vec3 shade(vec3 n, vec3 v) {
   // diffuse layer. What its coat reflects, both ways, never gets there.
   vec3 diffuse = albedo*(1.-metalness)*(1.-reflectance(vec3(.04),e).x);
   // Ambient light is uniform, so its reflection needs no direction.
-  vec3 light = ambient*(diffuse+mirror);
+  vec3 light = ${ambientLight(open)}*(diffuse+mirror);
   for (int i = 0; i < ${MAX_SUNS}; i++) {
     vec3 l = toSun[i];
     float nl = min(dot(n,l),1.);
@@ -188,12 +193,12 @@ export async function createRenderer(canvas) {
     gl.useProgram(item.program);
     return item.uniforms;
   }
-  function use(shading = 'diffuse', shadow = false, toneMapping = 'none') {
+  function use(shading = 'diffuse', shadow = false, toneMapping = 'none', open = false) {
     const pbr = shading === 'pbr';
     if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
-    return select([shading,shadow,tone].join(),() => [vertexSource(pbr,shadow),fragmentSource(pbr,shadow,tone)],
+    return select([shading,shadow,tone,open].join(),() => [vertexSource(pbr,shadow,open),fragmentSource(pbr,shadow,tone,open)],
       [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? ['toLight','shadow','shadowSun'] : [],...shadow === 'soft' ? ['softness'] : []]);
   }
   function build() {
@@ -238,7 +243,7 @@ export async function createRenderer(canvas) {
     }
     return item;
   }
-  function syncNode({id, matrices}, geometry) {
+  function syncNode({id, matrices}, geometry, open = false) {
     let item = nodes.get(id);
     if (!item) {
       item = {};
@@ -267,7 +272,14 @@ export async function createRenderer(canvas) {
         attribute(2+i,4,16,4*i);
         gl.vertexAttribDivisor(2+i,1);
       }
-      Object.assign(item,{geometry,stride,source:instances});
+      if (item.open) gl.disableVertexAttribArray(6);
+      Object.assign(item,{geometry,stride,source:instances,open:false});
+    }
+    // Other shaders ignore this attribute, so it stays until the next change.
+    if (open && !item.open) {
+      gl.bindBuffer(gl.ARRAY_BUFFER,geometry.vertices);
+      attribute(6,1,stride,6);
+      item.open = true;
     }
   }
   // Stride and offset count floats.
@@ -367,28 +379,41 @@ export async function createRenderer(canvas) {
   }
 
   function render(frame) {
-    const {draws, ambient, toSun, sun, viewProjection, eye, background, shading, shadow, toneMapping} = frame;
+    const {draws, ambient, toSun, sun, viewProjection, eye, background, shading, shadow, toneMapping, openness = false} = frame;
     if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
     tick++;
     if (shadow) drawMap(frame);
     else if (map) dropMap();
-    const uniforms = use(shading,shadow ? shadow.softness ? 'soft' : 'hard' : false,toneMapping), pbr = shading === 'pbr';
+    const filter = shadow ? shadow.softness ? 'soft' : 'hard' : false, pbr = shading === 'pbr';
+    const isOpen = draw => !!openness && draw?.geometry.stride > 6, ready = new Set();
+    let open = isOpen(draws[0]), uniforms = use(shading,filter,toneMapping,open);
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.clearColor(...background,1);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection);
-    gl.uniform3fv(uniforms.ambient,ambient);
-    gl.uniform3fv(uniforms.toSun,toSun);
-    gl.uniform3fv(uniforms.sun,sun);
-    if (pbr) gl.uniform3fv(uniforms.eye,eye);
-    if (shadow) { // The sampler reads texture unit 0, like every new sampler.
-      setShadow(uniforms,shadow);
-      gl.uniform1i(uniforms.shadowSun,shadow.sun);
-      if (shadow.softness) gl.uniform1f(uniforms.softness,shadow.softness);
+    // Each program of a frame needs these once.
+    function begin() {
+      ready.add(open);
+      gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection);
+      gl.uniform3fv(uniforms.ambient,ambient);
+      gl.uniform3fv(uniforms.toSun,toSun);
+      gl.uniform3fv(uniforms.sun,sun);
+      if (pbr) gl.uniform3fv(uniforms.eye,eye);
+      if (shadow) { // The sampler reads texture unit 0, like every new sampler.
+        setShadow(uniforms,shadow);
+        gl.uniform1i(uniforms.shadowSun,shadow.sun);
+        if (shadow.softness) gl.uniform1f(uniforms.softness,shadow.softness);
+      }
     }
-    for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
-      syncNode(node,syncGeometry(geometry));
+    begin();
+    for (const draw of draws) {
+      const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} = draw;
+      if (isOpen(draw) !== open) {
+        open = !open;
+        uniforms = use(shading,filter,toneMapping,open);
+        if (!ready.has(open)) begin();
+      }
+      syncNode(node,syncGeometry(geometry),open);
       gl.uniformMatrix4fv(uniforms.world,false,world);
       gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
       gl.uniform3fv(uniforms.albedo,albedo);

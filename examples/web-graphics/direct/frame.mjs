@@ -38,11 +38,13 @@ export function project({eye, target, fov, near, far}, aspect, backend) {
 // Diffuse shading is the default. Pass {shading:'pbr'} to light materials by
 // their metalness and roughness too, and {shadow:true} to let one directional
 // light cast shadows, as in shadow.md. {toneMapping:'neutral'} rolls off bright
-// light instead of clipping it. Reject resources that require a separate
-// texture or environment pass.
-export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse', shadow, toneMapping = 'none'} = {}) {
+// light instead of clipping it. {openness:true} dims ambient light by the first
+// texture coordinate of each vertex, where 0 is dark and 1 is open. Reject
+// resources that require a separate texture or environment pass.
+export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse', shadow, toneMapping = 'none', openness = false} = {}) {
   if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
   if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
+  if (typeof openness !== 'boolean') throw Error('The openness option is true or false');
   if (!camera) throw Error('Commit the scene before drawing');
   if (environment) throw Error('Direct lighting does not support HDR environments');
   if (!(width > 0 && height > 0)) throw Error('Invalid viewport');
@@ -52,5 +54,5 @@ export function directFrame({objects, camera, environment}, width, height, backe
   }
   const lights = collectLights(objects), cast = shadow && directionalShadow(objects, frame.draws, shadow);
   return {...frame, ...lights, background, shading, toneMapping, eye:camera.eye,
-    viewProjection:project(camera, width/height, backend), ...cast && {shadow:cast}};
+    viewProjection:project(camera, width/height, backend), ...cast && {shadow:cast}, ...openness && {openness}};
 }

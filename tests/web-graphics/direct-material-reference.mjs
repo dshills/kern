@@ -52,9 +52,9 @@ export function neutral(color) {
   return color.map(x => x*newPeak/peak*(1-g)+newPeak*g);
 }
 
-function shade(draw, n, v, frame, channel) {
+function shade(draw, n, v, frame, channel, openness) {
   const material = {...draw,albedo:draw.albedo[channel]};
-  let light = frame.ambient[channel]*(frame.shading === 'pbr' ? ambient(material,dot(n,v)) : material.albedo);
+  let light = openness*frame.ambient[channel]*(frame.shading === 'pbr' ? ambient(material,dot(n,v)) : material.albedo);
   for (let i = 0; i < 4; i++) {
     const l = frame.toSun.slice(3*i,3*i+3), sun = frame.sun[3*i+channel];
     if (!sun) continue;
@@ -87,7 +87,8 @@ export function picture(frame, {eye, target, fov}, width, height) {
         const corners = draw.indices.slice(i,i+3).map(k => draw.vertices.slice(k*draw.stride,k*draw.stride+6));
         const [a,b,c] = corners.map(p => apply(m,p,1)), ab = sub(b,a), ac = sub(c,a), face = cross(ab,ac), from = sub(eye,a);
         if (dot(face,from) > 0) out.push({draw,face,height:dot(from,face),u:cross(ac,from),v:cross(from,ab),
-          normals:corners.map(p => apply(m,p.slice(3),0))});
+          normals:corners.map(p => apply(m,p.slice(3),0)),
+          openness:draw.indices.slice(i,i+3).map(k => frame.openness && draw.stride > 6 ? draw.vertices[k*draw.stride+6] : 1)});
       }
     }
     return out;
@@ -105,9 +106,10 @@ export function picture(frame, {eye, target, fov}, width, height) {
       hit = {triangle,u,v};
     });
     if (!hit) { colors.set(frame.background.map(c => 255*c),3*at); continue; }
-    const {triangle:{normals:[a,b,c],draw},u,v} = hit;
+    const {triangle:{normals:[a,b,c],draw,openness:[p,q,r]},u,v} = hit;
     const n = unit([0,1,2].map(i => (1-u-v)*a[i]+u*b[i]+v*c[i])), view = unit(ray.map(x => -x));
-    const linear = [0,1,2].map(i => shade(draw,n,view,frame,i));
+    const openness = Math.min(1,Math.max(0,(1-u-v)*p+u*q+v*r));
+    const linear = [0,1,2].map(i => shade(draw,n,view,frame,i,openness));
     light.set(linear,3*at);
     colors.set(linear.map(encode),3*at);
   }
