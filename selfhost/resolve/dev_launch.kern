@@ -11,10 +11,20 @@ struct DevImage nocopy {
     size: usize
     prefix: str.String
     mode: u32
+    supervisors: Vec[CompilerChild]
 }
 
 impl DevImage {
+    // Send EOF to all idle supervisors together. Reap them after the
+    // next link so process teardown does not serialize an edit.
+    func retire(edit self) -> Vec[CompilerChild] {
+        for i in 0usize..self.supervisors.len() { self.supervisors.at(i).pipes.clear() }
+        return take(self.supervisors)
+    }
+
     destructor(edit self) {
+        children := self.retire()
+        drop(children)
         discard_file(self.file.as_view())
         match io.remove_dir(self.dir.as_view()) { Ok(u) => {}; Err(e) => {} }
     }
@@ -101,7 +111,7 @@ impl DevSession {
         }
         n := size
         if n > 4096usize { n = 4096usize }
-        image := DevImage { dir: str.String.from(dir), file: str.String.from(binary),
+        image := DevImage { supervisors: Vec[CompilerChild].new(), dir: str.String.from(dir), file: str.String.from(binary),
             size: size, prefix: str.String.from(self.objects.binary.as_view()[0usize:n]), mode: mode }
         if self.images.len() < 2usize {
             self.newest = self.images.len()

@@ -2843,3 +2843,42 @@ A 53-file regression exercises same-size edits with restored timestamps
 in all four partitions, diagnostic parity after a rejected module,
 repair and new files. Mac stages 2 and 3 matched and 191 compiler tests
 passed. No new M1 timings.
+
+### Reusing macOS test supervisors across native dev requests
+
+On the M4 Pro, timing the compiler suite's first test from Python gave
+4.873 ms for one-shot observation and 1.872 ms through an open KTS1
+supervisor (40 alternating pairs after four warmups, checked replies).
+This includes launcher overhead. Only the supervisor stays alive. Each
+test still runs in a fresh child with its own output and deadline.
+
+Native debug `dev --stdio` can park up to 16 supervisors per retained
+macOS test executable. Reuse requires the existing mode and full byte
+checks. A failed response after submission never triggers a retry.
+A regression logs supervisor and guest starts across failure, a filesystem
+change, an edit and a revert, while checking thread-local isolation.
+
+M4 Pro medians in ms against the prior native driver, using the same LLVM
+worker and `bench/dev/jit_standby.py --engine native --rerun-only --rounds 8`
+with alternating compiler order and checked responses.
+
+| Workload | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Selfhost lexer test | 8.225 | 6.527 | 30/32 |
+| Four tests | 4.968 | 2.730 | 32/32 |
+| krg-all | 7.291 | 4.411 | 32/32 |
+| 16 traps | 10.735 | 6.108 | 32/32 |
+| 64 tests | 20.009 | 16.890 | 32/32 |
+
+Serial shutdown on eviction regressed the 64-test edit from 109.665 to
+140.265 ms over 16 pairs. Closing the active image's pipes together
+before linking and reaping afterward removed that large penalty. In 12
+new pairs, four-test edits went from 101.048 to 97.046 ms (7 wins),
+64-test edits from 113.483 to 108.456 (8 wins), and krg repairs from
+113.796 to 114.634 (6 wins). No reliable edit speedup. Fresh guest
+startup and linking remain costly. No new M1 Pro timings.
+
+Targeted dev, property and affected krg tests passed on macOS and Linux
+x86-64. Linux retains the existing request-scoped behavior. The Mac also
+passed the debug driver lifetime checks and self-host rebuild with identical
+stage 2 and 3 binaries and 191 compiler tests with zero live allocations.

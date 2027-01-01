@@ -224,6 +224,9 @@ func test_third() { isolated() }
         fclose(log);
         return observe(argv, -1, environ);`, 1)
 			want := "SS"
+			if runtime.GOOS == "darwin" {
+				want = "S" // The second request reuses the validated supervisor.
+			}
 			switch mode {
 			case "legacy":
 				runner = strings.ReplaceAll(runner, "--kern-test-series", "--unsupported")
@@ -319,4 +322,54 @@ func test_input(x: u16) { expect(x <= 65535u16) }
 	if !r.OK || r.Result == nil || r.Result.Cases != 8 || r.Result.Tests.Pass != 1 {
 		t.Fatalf("fallback lost cases: %+v %v", r.Result, r.Diagnostics)
 	}
+}
+
+func TestSelfhostNativeSupervisorLifetime(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS retained debug images")
+	}
+	dir, write, _ := selfhostJSONProject(t)
+	root, std, runner := privateRuntime(t, dir, write)
+	// Record both process roles. Every guest must run even on image hits.
+	runner = strings.Replace(runner, "executable = argv[0];", `executable = argv[0];
+    if (argc >= 2) {
+        FILE *log = fopen("starts.log", "a");
+        if (!log) return 1;
+        fputc(!strcmp(argv[1], "--kern-test-series") ? 'S' :
+              !strcmp(argv[1], "--kern-observed") ? 'G' : '?', log);
+        fclose(log);
+    }`, 1)
+	write("private/selfhost/test_runner.c", runner)
+	const src = `module app
+import "std/io"
+thread_local seen: bool = false
+func test_marker() {
+    expect(!seen)
+    seen = true
+    expect(io.exists("marker"))
+}
+`
+	write("app_test.kern", src)
+	dev := nativeDevWithScratch(t, dir, dir, "--stdio", "--engine=native", "--root", root, "--std", std, "app_test.kern")
+	check := func(pass, reused bool, starts string) {
+		t.Helper()
+		r := dev("test")
+		if r.OK != pass || r.Result == nil || r.Result.ImageReused != reused || r.Result.Tests == nil ||
+			r.Result.Tests.Pass+r.Result.Tests.Fail != 1 {
+			t.Fatalf("unexpected run %+v diagnostics %+v", r.Result, r.Diagnostics)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "starts.log")); err != nil || string(got) != starts {
+			t.Fatalf("starts %q, want %q, error %v", got, starts, err)
+		}
+	}
+	check(false, false, "SG")
+	write("marker", "present")
+	check(true, true, "SGG")
+	// A relink changes both the test and its supervisor. A subsequent
+	// revert can reuse the old image, but its supervisor was retired.
+	write("app_test.kern", strings.Replace(src, "marker\"", "absent\"", 1))
+	check(false, false, "SGGSG")
+	write("app_test.kern", src)
+	check(true, true, "SGGSGSG")
+	check(true, true, "SGGSGSGG")
 }

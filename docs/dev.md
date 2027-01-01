@@ -24,7 +24,13 @@ If all build inputs match, it can skip the link and rerun the executable.
 On macOS, native debug sessions also keep up to two private executable
 files each for applications and tests. This speeds up [reruns and
 reversions](reports/dev.md#macos-executable-startup) when the executable
-bytes match. Every request still starts a fresh process.
+bytes match. Each application run and each ordinary native test still
+starts a fresh process. In self-hosted native debug `dev --stdio` sessions
+on macOS, Kern can keep idle test supervisors with each retained executable
+(up to 16, limited by `--jobs`). Kern checks the file mode and executable
+bytes before reuse. Supervisors exit on retirement or session shutdown.
+Older runners can fall back to one-shot supervision before dispatch.
+Kern never retries a submitted test to recover from a supervisor failure.
 For debug builds it [prepares the link](reports/dev.md#self-hosted-debug-linking)
 while compiling changed objects in parallel. On supported macOS and Linux
 x86-64 toolchains, later edits reuse the validated linker command with
@@ -682,8 +688,8 @@ See the [multi-function](reports/dev.md#multi-function-edits),
 [initializer](reports/dev.md#constants-and-thread-locals) benchmarks.
 
 Use `kern test` to compare debug and release across the interpreter and
-native code. `--opt=release` on `dev` applies to budgets and application
-runs and builds. Dev tests always use the debug interpreter.
+native code. In the Go reference compiler, `--opt=release` on `dev` applies
+to budgets and application runs and builds. Its dev tests use the debug interpreter.
 
 Native debug builds can reuse checked bodies as specializations appear
 and disappear. In larger applications, Kern groups functions by name

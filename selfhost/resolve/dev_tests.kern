@@ -190,11 +190,16 @@ impl DevSession {
                 c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release, self.jit)
             }
             if !c.cached {
+                retiring := Vec[CompilerChild].new()
+                if testing && self.images.len() != 0usize {
+                    retiring = self.images.at(self.newest).retire()
+                }
                 linked := false
                 match self.dev_link(cfg, c, units, incremental, dir, binary) {
                     Ok(code) => linked = code == 0i32
                     Err(e) => {}
                 }
+                drop(retiring)
                 if !linked {
                     c.errors.add("", 0usize, 0usize, "BUILD_LINK", "could not link native program")
                     return Ok(())
@@ -219,14 +224,22 @@ impl DevSession {
         }
         if !testing { return self.application(cfg, c, binary) }
         if !cfg.replay { self.retries.prepare(c.root.as_view(), tests) }
+        // Only a newly retained or byte-validated image can supply a
+        // persistent supervisor. Test guests are always fresh processes.
+        keep := cfg.stdio && !self.jit && !cfg.interp_tests && !cfg.dual_tests &&
+            cfg.opt == DEBUG_BUILD && cfg.companions.len() == 0usize &&
+            (c.retain_image || supervisor.len() != 0usize)
+        idle := Vec[CompilerChild].new()
+        if keep { idle = take(self.images.at(self.newest).supervisors) }
         if supervisor.len() == 0usize { supervisor.push_str(binary) }
         rows := Vec[Vec[Observation]].new()
         self.finish_refill()
         if self.spares.waiting.len() != 0usize { self.spares.validate_runner() }
-        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares) {
+        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares, keep, idle) {
             Ok(done) => rows = done
             Err(e) => { if !self.jit || jit_reason(binary).len() == 0usize { return Err(e) } }
         }
+        if keep { with image := self.images.at(self.newest) { image.supervisors = take(idle) } }
         if self.jit {
             // A link that failed in a test's own child looks like a test
             // result. Discard the whole report. Nothing runs again.
