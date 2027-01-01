@@ -1,0 +1,185 @@
+module closest_bench
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/rand"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+func dome(x: f64, y: f64) -> geometry.Vec3 {
+    return geometry.vec3(x, y, (x*(1.0f64-x) + y*(1.0f64-y))*0.5f64)
+}
+
+// Descending order forces the scan to replace its incumbent on ties.
+func scan(tris: view[]bvh.Triangle, p: geometry.Vec3) -> bvh.SurfacePoint {
+    var i: usize = len(tris) - 1usize
+    var best: bvh.SurfacePoint = tris[i].closest(p)
+    while i > 0usize {
+        i = i - 1usize
+        h := tris[i].closest(p)
+        if h.distance_squared <= best.distance_squared { best = h }
+    }
+    return best
+}
+
+func search(tree: view[bvh.Bvh], p: geometry.Vec3) -> bvh.SurfacePoint {
+    match tree.closest(p) {
+        Some(h) => return h
+        None => trap_kind(explicit)
+    }
+}
+
+struct Total { distance: f64; ids: usize }
+
+impl Total {
+    func add(edit self, h: bvh.SurfacePoint) {
+        self.distance = self.distance + h.distance_squared
+        self.ids = self.ids + h.triangle
+    }
+}
+
+func query(tree: view[bvh.Bvh], tris: view[]bvh.Triangle, count: usize, rounds: usize, clock: Clock, far: bool) {
+    points := Vec[geometry.Vec3].new()
+    var rng: rand.Rng = rand.Rng.seeded(42u64)
+    var expected: Total = zero()
+    var offset: f64 = 0.001f64
+    if far { offset = 2.0f64 }
+    for i in 0usize..count {
+        x := f64(rng.below(65536u64)) / 65536.0f64
+        y := f64(rng.below(65536u64)) / 65536.0f64
+        p := dome(x, y).add(geometry.vec3(0.0f64, 0.0f64, offset))
+        points.push(p)
+        best := scan(tris, p)
+        expect(search(tree, p) == best)
+        expected.add(best)
+    }
+    for round in 0usize..rounds {
+        var scan_ns: u64 = 0u64
+        var tree_ns: u64 = 0u64
+        for side in 0usize..2usize {
+            var total: Total = zero()
+            if ((round + side) % 2usize == 0usize) == far {
+                start := clock.now()
+                for p in points.as_view() { total.add(search(tree, p)) }
+                tree_ns = clock.now() - start
+            } else {
+                start := clock.now()
+                for p in points.as_view() { total.add(scan(tris, p)) }
+                scan_ns = clock.now() - start
+            }
+            expect(total == expected)
+        }
+        if far { print_str("far") } else { print_str("near") }
+        field(u64(round))
+        field(scan_ns)
+        field(tree_ns)
+        println()
+    }
+}
+
+func measure(n: usize, count: usize, rounds: usize, clock: Clock) -> i32 {
+    positions := Vec[geometry.Vec3].new()
+    indices := Vec[u32].new()
+    tris := Vec[bvh.Triangle].new()
+    stride := n + 1usize
+    for y in 0usize..stride {
+        for x in 0usize..stride {
+            positions.push(dome(f64(x)/f64(n), f64(y)/f64(n)))
+        }
+    }
+    for y in 0usize..n {
+        for x in 0usize..n {
+            a := y*stride + x
+            b := a + 1usize
+            c := a + stride
+            d := c + 1usize
+            for j in [a, b, d, a, d, c] { indices.push(u32(j)) }
+        }
+    }
+    for i in 0usize..(indices.len()/3usize) {
+        at := i*3usize
+        tris.push(bvh.Triangle {
+            a: positions.as_view()[usize(indices.as_view()[at])],
+            b: positions.as_view()[usize(indices.as_view()[at+1usize])],
+            c: positions.as_view()[usize(indices.as_view()[at+2usize])],
+            index: u32(i),
+        })
+    }
+    var built: Option[bvh.Bvh] = None
+    for round in 0usize..rounds {
+        built = None
+        start := clock.now()
+        match bvh.Bvh.build(positions.as_view(), indices.as_view()) {
+            Ok(tree) => {
+                spent := clock.now() - start
+                built = Some(tree)
+                print_str("build")
+                field(u64(round))
+                field(spent)
+                println()
+            }
+            Err(e) => return 1i32
+        }
+    }
+    match built {
+        Some(tree) => {
+            // Six faces meet at the central vertex. The NW cell in index
+            // order contributes both triangles, starting with its first.
+            mid := n/2usize
+            p := positions.as_view()[mid*stride + mid]
+            best := scan(tris.as_view(), p)
+            expect(best.triangle == 2usize*((mid-1usize)*n + mid-1usize))
+            expect(best.distance_squared == 0.0f64 && search(tree, p) == best)
+            print_str("verified")
+            field(u64(tris.len()))
+            field(u64(best.triangle))
+            println()
+            query(tree, tris.as_view(), count, rounds, clock, false)
+            query(tree, tris.as_view(), count, rounds, clock, true)
+        }
+        None => return 1i32
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 5usize { return 1i32 }
+    n := number(args, 1usize)
+    count := number(args, 2usize)
+    rounds := number(args, 3usize)
+    if n < 2usize || n > 1024usize || count == 0usize || rounds == 0usize { return 1i32 }
+    return measure(n, count, rounds, Clock.new(i32(number(args, 4usize))))
+}
