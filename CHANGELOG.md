@@ -15,6 +15,17 @@ The self-hosted compiler remains experimental. The Go compiler is the
 reference implementation. Both retain machine API schemas 0.2 through
 0.6, with 0.6 as the default. The diagnostic rule lock is unchanged.
 
+### Compatibility
+
+- Access checks now follow thread-local storage through calls, closures
+  and destructors. Lending a thread-local value while a callee can change
+  it may now produce `ACC_CONFLICT`. End the borrow first or pass a copy.
+- The Go compiler's `emit-asm` now defaults to debug. Use `--opt=release`
+  to keep RC1's optimized output. Tests run by Go `kern test` and
+  `kern dev` now honor the project stack size.
+- Seeded signed property draws now include zero when the range spans it.
+  A seed may produce different cases. Saved exact inputs still replay.
+
 ### Development and builds
 
 - In the native kit, run `scripts/setup-dev.sh` to build `kern-dev` on
@@ -37,7 +48,8 @@ reference implementation. Both retain machine API schemas 0.2 through
   freestanding code.
 - [SQLite](https://github.com/dshills/kern/blob/v0.4.0-rc.2/docs/sqlite.md)
   and [TLS](https://github.com/dshills/kern/blob/v0.4.0-rc.2/docs/tls.md)
-  require native C bridges from the source tree and their system libraries.
+  require system libraries. Both archive formats include the C bridges
+  under `extras/`. The native build script accepts `--sqlite` and `--tls`.
 - The experimental [browser examples](https://github.com/dshills/kern/tree/v0.4.0-rc.2/examples/web-graphics)
   include interactive geometry and section views built with Kern and Wasm.
 

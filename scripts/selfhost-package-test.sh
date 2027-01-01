@@ -59,6 +59,10 @@ fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
 cmp "$root/CHANGELOG.md" CHANGELOG.md
+cmp "$root/extras/unicode/UNICODE-LICENSE.txt" UNICODE-LICENSE.txt
+for source in extras/sqlite/sqlite_bridge.c extras/tls/kern_tls.{c,h}; do
+    cmp "$root/$source" "$source"
+done
 test -x scripts/setup-dev.sh
 cmp "$root/scripts/setup-dev.sh" scripts/setup-dev.sh
 for source in kern-llvm-worker/worker.c kern-llvm-worker/addr.cc kern-lld-worker/worker.cpp kern-jit-runner/runner.cpp; do

@@ -58,6 +58,10 @@ for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
   mkdir -p "$out"
   GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -buildid= -X main.version=${version}" -o "$out/kern" ./cmd/kern
   cp README.md LICENSE CHANGELOG.md "$out/"
+  cp extras/unicode/UNICODE-LICENSE.txt "$out/"
+  mkdir -p "$out/extras/sqlite" "$out/extras/tls"
+  cp extras/sqlite/sqlite_bridge.c "$out/extras/sqlite/"
+  cp extras/tls/kern_tls.{c,h} "$out/extras/tls/"
   mkdir -p "$out/docs/brand" "$out/docs/images"
   cp docs/brand/kern-logo.svg docs/brand/kern-logo-dark.svg "$out/docs/brand/"
   cp docs/images/kray.png "$out/docs/images/"

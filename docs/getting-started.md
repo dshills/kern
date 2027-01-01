@@ -218,7 +218,7 @@ Add `-w` to `format` to write the changes. For editor integration, see
 
 ## Install a release
 
-The examples below use the two archive formats for `v0.4.0-rc.1`.
+The examples below use the two archive formats for `v0.4.0-rc.2`.
 Look under prereleases on [GitHub Releases](https://github.com/dshills/kern/releases).
 If the kit for your host is unavailable, [build from source](#build-from-source).
 Use examples from the matching source tag. The older v0.3.0 predates
@@ -232,7 +232,7 @@ For Apple silicon, run the following there. On Linux x86-64 replace
 `darwin-arm64` with `linux-amd64`.
 
 ```sh
-kit=kern-self-v0.4.0-rc.1-darwin-arm64
+kit=kern-self-v0.4.0-rc.2-darwin-arm64
 shasum -a 256 -c "$kit.tar.gz.sha256" &&
   tar -xzf "$kit.tar.gz" &&
   export PATH="$PWD/$kit/bin:$PATH" &&
@@ -249,7 +249,7 @@ The `kern-v` archives cover arm64 and amd64 on macOS and Linux. Download
 the matching archive and `SHA256SUMS`. For example, on macOS arm64 use
 
 ```sh
-archive=kern-v0.4.0-rc.1-darwin-arm64
+archive=kern-v0.4.0-rc.2-darwin-arm64
 awk -v name="$archive.tar.gz" '$2 == name' SHA256SUMS | shasum -a 256 -c - &&
   tar -xzf "$archive.tar.gz" &&
   export PATH="$PWD/$archive:$PATH" &&
