@@ -5,15 +5,16 @@
 import {NDC_WEBGL} from '../projection.mjs';
 import {glslShading, viewRays} from './pbr.mjs';
 import {LAYERS, MAP_SIZE, receiverSource, sunlightSource, collectShadows, countShadows} from './shadow.mjs';
+import {MAP_LAYERS, surfaceOf, mappingSource, reliefSource} from './surface.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
-const vertexSource = shadows => `#version 300 es
+const vertexSource = (shadows, surfaces) => `#version 300 es
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in mat4 instance;
 uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
-out vec3 worldPosition, shadingNormal;${shadows ? shadowVertex : ''}
+out vec3 worldPosition, shadingNormal;${shadows ? shadowVertex : ''}${surfaces ? surfaceVertex : ''}
 void main() {
   vec4 p = world*instance*vec4(position,1.);
   worldPosition = p.xyz;
@@ -22,8 +23,22 @@ void main() {
   shadingNormal = worldNormal*(a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c)));
   gl_Position = viewProjection*p;${shadows ? `
   shadowPosition = layer < 0 ? vec3(0.) :
-    (shadowMatrix[layer]*vec4(receiver(p.xyz,normalize(shadingNormal),toKey,texel[layer]),1.)).xyz;` : ''}
+    (shadowMatrix[layer]*vec4(receiver(p.xyz,normalize(shadingNormal),toKey,texel[layer]),1.)).xyz;` : ''}${surfaces ? `
+  mapAt = gradientU = gradientV = vec3(0.);
+  if (surface >= 0.) {
+    mat3 axes = mat3(world*instance);
+    vec3 size = vec3(length(axes[0]),length(axes[1]),length(axes[2]));
+    float side = facing(normal/size,turned);
+    mapAt = vec3(mapPoint(position,size,side,surface,uv.x),mapped(size,side,surface,turned));
+    gradientU = axes*(alongU(position,size,side,surface)/size);
+    gradientV = axes*(alongV(size,side,surface)/size);
+  }` : ''}
 }`;
+const surfaceVertex = `
+layout(location=6) in vec2 uv;
+uniform float surface, turned;
+out vec3 mapAt, gradientU, gradientV;
+${mappingSource}`;
 const shadowVertex = `
 uniform mat4 shadowMatrix[${LAYERS}];
 uniform float texel[${LAYERS}];
@@ -56,7 +71,7 @@ void main() {
 }`;
 
 // The opt-in physically based shading. webgpu.mjs has the same entry points.
-const pbrSource = shadows => `#version 300 es
+const pbrSource = (shadows, surfaces) => `#version 300 es
 precision highp float;
 precision highp int;
 in vec3 worldPosition, shadingNormal;
@@ -64,13 +79,15 @@ uniform vec3 albedo, ambient, eye;
 uniform float metalness, roughness;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${glslShading}${shadows ? shadowFragment : ''}
+${glslShading}${shadows ? shadowFragment : ''}${surfaces ? surfaceFragment : ''}
 void main() {
   vec3 n = normalize(shadingNormal), v = normalize(eye-worldPosition);
-  float r = max(roughness,.05);
-  vec3 light = indirect(n,v,ambient,albedo,metalness,r);${shadows ? `
+  float r = max(roughness,.05);${surfaces ? surfaceBody : ''}
+  vec3 light = indirect(n,v,ambient,${surfaces ? 'base' : 'albedo'},metalness,r);${shadows ? surfaces ? `
+  // Folds can lean toward a sun that the surface itself faces away from.
+  float lit = layer < 0 ? 1. : dot(flatNormal,toSun[key]) <= 0. ? 0. : sunlight(shadowPosition,float(layer));` : `
   float lit = layer < 0 || dot(n,toSun[key]) <= 0. ? 1. : sunlight(shadowPosition,float(layer));` : ''}
-  for (int i=0; i<${MAX_SUNS}; i++) light += ${shadows ? '(i == key ? lit : 1.)*' : ''}direct(n,v,toSun[i],sun[i],albedo,metalness,r);
+  for (int i=0; i<${MAX_SUNS}; i++) light += ${shadows ? '(i == key ? lit : 1.)*' : ''}direct(n,v,toSun[i],sun[i],${surfaces ? 'base' : 'albedo'},metalness,r);
   color = vec4(display(light),1.);
 }`;
 const shadowFragment = `
@@ -80,6 +97,24 @@ uniform sampler2DArrayShadow shadowMap;
 uniform int layer, key;
 float tap(vec3 q, float layer) { return texture(shadowMap,vec4(q.xy,layer,q.z)); }
 ${sunlightSource}`;
+const surfaceFragment = `
+precision highp sampler2DArray;
+in vec3 mapAt, gradientU, gradientV;
+uniform sampler2DArray albedoMap, reliefMap;
+uniform float surface;
+vec3 reliefAt(vec2 p, float layer) { return texture(reliefMap,vec3(p,layer)).rgb; }
+${reliefSource}`;
+// The solar map is the final color. The blanket map tints the material.
+const surfaceBody = `
+  vec3 base = albedo, flatNormal = n;
+  if (surface >= 0.) {
+    vec3 tint = texture(albedoMap,vec3(mapAt.xy,surface)).rgb, shape = relief(mapAt.xy,surface);
+    if (mapAt.z > .5) {
+      base = tint*mix(vec3(1.),albedo,surface);
+      r = max(shape.z,.05);
+      n = raised(n,v,shape.xy,gradientU,gradientV);
+    }
+  }`;
 const skyVertexSource = `#version 300 es
 uniform vec4 rays[3];
 out vec3 ray;
@@ -97,8 +132,9 @@ out vec4 color;
 ${glslShading}
 void main() { color = vec4(display(backdrop(ray)),1.); }`;
 
-export function createRenderer(canvas, {projector, pbr = false, shadows = false} = {}) {
+export function createRenderer(canvas, {projector, pbr = false, shadows = false, surfaces} = {}) {
   if (!projector?.viewProjection) throw Error('WebGL 2 diagnostic requires a Kern projector');
+  if (surfaces && !pbr) throw Error('Surface maps need PBR shading');
   const gl = canvas.getContext('webgl2',{alpha:false,antialias:true});
   if (!gl) throw Error('WebGL 2 is unavailable');
   let program, uniforms, sky, rays, geometry, nodes, single, caster, map;
@@ -132,12 +168,13 @@ export function createRenderer(canvas, {projector, pbr = false, shadows = false}
     return program;
   }
   function build() {
-    program = link(vertexSource(shadows),pbr ? pbrSource(shadows) : fragmentSource);
+    program = link(vertexSource(shadows,surfaces),pbr ? pbrSource(shadows,surfaces) : fragmentSource);
     if (pbr) {
       sky = link(skyVertexSource,skySource);
       rays = gl.getUniformLocation(sky,'rays');
     }
-    const material = [...pbr ? ['metalness','roughness'] : [],...shadows ? ['shadowMatrix','texel','toKey','layer','key'] : []];
+    const material = [...pbr ? ['metalness','roughness'] : [],...shadows ? ['shadowMatrix','texel','toKey','layer','key'] : [],
+      ...surfaces ? ['surface','turned','albedoMap','reliefMap'] : []];
     uniforms = Object.fromEntries(['viewProjection','world','worldNormal','albedo','ambient','eye','toSun','sun',...material]
       .map(name => [name,gl.getUniformLocation(program,name)]));
     geometry = new Map();
@@ -149,6 +186,26 @@ export function createRenderer(canvas, {projector, pbr = false, shadows = false}
     gl.enable(gl.CULL_FACE);
     gl.clearColor(...background,1);
     if (shadows) buildShadows();
+    if (surfaces) buildSurfaces();
+  }
+  // Both textures stay bound for good, beside the shadow map in unit 0.
+  function buildSurfaces() {
+    const target = gl.TEXTURE_2D_ARRAY, filter = gl.getExtension('EXT_texture_filter_anisotropic');
+    for (const [unit,name,format] of [[1,'albedo',gl.SRGB8_ALPHA8],[2,'relief',gl.RGBA8]]) {
+      const levels = surfaces[name];
+      gl.activeTexture(gl.TEXTURE0+unit);
+      gl.bindTexture(target,gl.createTexture());
+      gl.texStorage3D(target,levels.length,format,surfaces.size,surfaces.size,MAP_LAYERS);
+      levels.forEach(({size,data},level) => {
+        gl.texSubImage3D(target,level,0,0,0,size,size,MAP_LAYERS,gl.RGBA,gl.UNSIGNED_BYTE,data);
+        uploads.count++;
+        uploads.bytes += data.byteLength;
+      });
+      gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR); // The rest default to repeat and linear.
+      if (filter) gl.texParameterf(target,filter.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(8,gl.getParameter(filter.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      gl.uniform1i(uniforms[name+'Map'],unit);
+    }
+    gl.activeTexture(gl.TEXTURE0);
   }
   function buildShadows() {
     const program = link(casterVertexSource,casterSource);
@@ -204,6 +261,7 @@ export function createRenderer(canvas, {projector, pbr = false, shadows = false}
       gl.bindBuffer(gl.ARRAY_BUFFER,shape.vertices);
       attribute(0,3,item.stride,0);
       attribute(1,3,item.stride,3);
+      if (surfaces) attribute(6,2,item.stride,6);
       gl.bindBuffer(gl.ARRAY_BUFFER,item.instances);
       for (let i = 0; i < 4; i++) {
         attribute(2+i,4,16,4*i);
@@ -297,6 +355,11 @@ export function createRenderer(canvas, {projector, pbr = false, shadows = false}
           gl.uniform1f(uniforms.roughness,roughness);
         }
         if (shade) gl.uniform1i(uniforms.layer,shade.layerOf[i]);
+        if (surfaces) {
+          const {layer,turned} = surfaceOf({node,geometry});
+          gl.uniform1f(uniforms.surface,layer);
+          gl.uniform1f(uniforms.turned,turned);
+        }
         gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
       }
       return stats;

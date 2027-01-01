@@ -10,13 +10,16 @@ const dest = resolve(root,'dist/web-graphics/orbital/diagnostic');
 mkdirSync(dest,{recursive:true});
 const kern = process.env.KERN || resolve(root,'dist/kern-orbital-diagnostic');
 if (!process.env.KERN) execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
-const module = resolve(dest,'orbital.wasm');
-execFileSync(kern,['build','--target=wasm32','--opt=release','-o',module],{cwd:resolve(here,'..'),stdio:'inherit'});
+const compile = (name, project, ...source) => {
+  const module = resolve(dest,name);
+  execFileSync(kern,['build','--target=wasm32','--opt=release','-o',module,...source],{cwd:resolve(here,project),stdio:'inherit'});
+  return JSON.stringify(readFileSync(module).toString('base64'));
+};
 
 const result = await build({
   absWorkingDir:here,entryPoints:['app.mjs'],bundle:true,write:false,metafile:true,
   minify:true,target:'es2022',format:'iife',
-  define:{SCENE_BYTES:JSON.stringify(readFileSync(module).toString('base64')),TESTING:'false'},
+  define:{SCENE_BYTES:compile('orbital.wasm','..'),SURFACE_BYTES:compile('surfaces.wasm','../surfaces','main.kern'),TESTING:'false'},
 });
 const packaged = Object.keys(result.metafile.inputs).filter(path => path.includes('node_modules'));
 if (packaged.length) throw Error('The diagnostic must not bundle packages: '+packaged.join(', '));

@@ -4,6 +4,7 @@ import {openScene} from '../../scene-session.mjs';
 import {openProjector} from '../projection.mjs';
 import {createRenderer} from './renderer.mjs';
 import {createRenderer as createWebGPU} from './webgpu.mjs';
+import {createMaps} from './surface.mjs';
 
 const canvas = document.querySelector('canvas');
 const held = new Map(), commands = [];
@@ -26,12 +27,15 @@ async function start() {
   const pbr = shading === 'pbr', shadowing = query.get('shadows') || '0', shadows = shadowing === '1';
   if (!['0','1'].includes(shadowing)) throw Error('Unknown shadow mode');
   if (shadows && !pbr) throw Error('Shadows need PBR shading');
-  const address = (mode, pbr, shadows) => '?renderer='+mode+(pbr ? '&shading=pbr' : '')+(shadows ? '&shadows=1' : '');
+  const surfacing = query.get('surfaces') || '0', surfaces = surfacing === '1';
+  if (!['0','1'].includes(surfacing)) throw Error('Unknown surface mode');
+  if (surfaces && !pbr) throw Error('Surface maps need PBR shading');
+  const address = (mode, pbr, shadows, surfaces) => '?renderer='+mode+(pbr ? '&shading=pbr' : '')+(shadows ? '&shadows=1' : '')+(surfaces ? '&surfaces=1' : '');
   const name = names[mode], other = mode === 'webgpu' ? 'webgl2' : 'webgpu';
   // Keep the way back available even when device creation fails.
   const toggle = document.querySelector('#switch');
   toggle.textContent = 'Use '+names[other];
-  toggle.onclick = () => { location.search = address(other,pbr,shadows); };
+  toggle.onclick = () => { location.search = address(other,pbr,shadows,surfaces); };
   toggle.hidden = false;
   const shade = document.querySelector('#shading');
   shade.textContent = pbr ? 'Flat shading' : 'PBR shading';
@@ -39,14 +43,19 @@ async function start() {
   shade.hidden = false;
   const shadowToggle = document.querySelector('#shadows');
   shadowToggle.textContent = shadows ? 'Shadows off' : 'Shadows on';
-  shadowToggle.onclick = () => { location.search = address(mode,true,!shadows); };
+  shadowToggle.onclick = () => { location.search = address(mode,true,!shadows,surfaces); };
   shadowToggle.hidden = !pbr;
-  const bytes = Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0));
-  const session = openScene(bytes,{profile:'ORB1',createExtension:openProjector});
+  const surfaceToggle = document.querySelector('#surfaces');
+  surfaceToggle.textContent = surfaces ? 'Surfaces off' : 'Surfaces on';
+  surfaceToggle.onclick = () => { location.search = address(mode,true,shadows,!surfaces); };
+  surfaceToggle.hidden = !pbr;
+  const decode = text => Uint8Array.from(atob(text),c => c.charCodeAt(0));
+  const maps = surfaces ? createMaps(decode(SURFACE_BYTES)) : undefined;
+  const session = openScene(decode(SCENE_BYTES),{profile:'ORB1',createExtension:openProjector});
   // An explicit request never falls back to the other API.
   const renderer = mode === 'webgpu'
-    ? await createWebGPU(canvas,{restored,fail,projector:session.extension,pbr,shadows})
-    : createRenderer(canvas,{projector:session.extension,pbr,shadows});
+    ? await createWebGPU(canvas,{restored,fail,projector:session.extension,pbr,shadows,surfaces:maps})
+    : createRenderer(canvas,{projector:session.extension,pbr,shadows,surfaces:maps});
   document.querySelector('#backend').textContent = name;
 
   function draw() {

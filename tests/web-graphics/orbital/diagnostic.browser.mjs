@@ -5,11 +5,13 @@ import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync, mkdirSync} from 'node:fs';
 import {collectShadows, MAP_SIZE} from '../../../examples/web-graphics/orbital/diagnostic/shadow.mjs';
 import {collectDraws, collectLights} from '../../../examples/web-graphics/orbital/diagnostic/scene.mjs';
+import {createMaps, halve} from '../../../examples/web-graphics/orbital/diagnostic/surface.mjs';
 import {openScene} from '../../../examples/web-graphics/scene-session.mjs';
 import {openChrome} from '../../../examples/web-graphics/test/launch.mjs';
 import {createOracle, compare} from './diagnostic-oracle.mjs';
 import {shade} from './diagnostic-pbr-oracle.mjs';
 import {createSunTracer} from './diagnostic-shadow-oracle.mjs';
+import {createSurfaceReader, generate, place} from './diagnostic-surface-oracle.mjs';
 
 const dist = new URL('../../../dist/web-graphics/orbital/diagnostic/',import.meta.url);
 const captures = new URL('captures/',dist);
@@ -26,7 +28,7 @@ after(() => browser?.close());
 // Uploads are geometry and instances. Uniforms count separately in WebGPU.
 function instrument() {
   const calls = window.calls = {draws:0,instances:0,triangles:0,uploads:0,bytes:0,buffers:0,
-    uniformWrites:0,uniformBytes:0,uniformBuffers:0,textures:0,pipelines:0,submits:0,wasmGrows:0,contexts:[]};
+    uniformWrites:0,uniformBytes:0,uniformBuffers:0,textures:0,texelWrites:0,texelBytes:0,pipelines:0,submits:0,wasmGrows:0,contexts:[]};
   function watch(prototype, name, note) {
     const original = prototype[name];
     prototype[name] = function(...args) { note(...args); return original.apply(this,args); };
@@ -45,6 +47,8 @@ function instrument() {
   watch(gl,'bufferSubData',(target,offset,data) => { calls.uploads++; calls.bytes += data.byteLength; });
   watch(gl,'createBuffer',() => { calls.buffers++; });
   watch(gl,'createTexture',() => { calls.textures++; });
+  const texels = data => { calls.texelWrites++; calls.texelBytes += data.byteLength; };
+  watch(gl,'texSubImage3D',(...args) => texels(args[10]));
   if (!window.GPUDevice) return;
   const pass = GPURenderPassEncoder.prototype;
   watch(pass,'drawIndexed',(count,instances = 1) => drawn(count,instances));
@@ -56,6 +60,7 @@ function instrument() {
     calls[uniform ? 'uniformWrites' : 'uploads']++;
     calls[uniform ? 'uniformBytes' : 'bytes'] += bytes;
   });
+  watch(GPUQueue.prototype,'writeTexture',(target,data) => texels(data));
   watch(GPUQueue.prototype,'submit',() => { calls.submits++; });
   for (const name of ['mapAsync','getMappedRange']) watch(GPUBuffer.prototype,name,() => { calls.uploads++; });
   const device = GPUDevice.prototype;
@@ -608,4 +613,217 @@ test('the header turns shadows on with PBR only, and bad requests are refused',a
   assert.deepEqual(problems,[]);
   assert.deepEqual(await refused(t,'?shadows=1'),{message:'Shadows need PBR shading',contexts:[]});
   assert.deepEqual(await refused(t,'?shading=pbr&shadows=soft'),{message:'Unknown shadow mode',contexts:[]});
+});
+
+// Kern's surface maps on top of either kind of PBR shading.
+const openSurfaces = (t,backend,shadows,...rest) =>
+  openQuery(t,'?renderer='+backend+'&shading=pbr'+(shadows ? '&shadows=1' : '')+'&surfaces=1',backend,...rest);
+const surfaceWasm = readFileSync(new URL('surfaces.wasm',dist));
+// Close enough that the GPU reads the full-size maps. The tender is held
+// 60 m out, clear of the station.
+const aside = {op:6,id:1,translation:[0,0,60],rotation:[0,0,0,1],scale:[1,1,1]};
+const near = (shows, eye, target) => ({shows,transform:aside,camera:{op:9,id:2,eye,target,fov:.5,near:.05,far:2000}});
+const closeups = {
+  cells:near(['solar'],[9.9,4.55,-9.3],[9.79,4.67,-9.84]),
+  'panel edge':near(['solar','foil','plain'],[9.25,3.75,-9.25],[9.3,3.65,-9.84]),
+  seam:near(['foil','plain','seam','dark'],[2.75,.4,-1.9],[1.72,.3,-2.02]),
+  box:near(['foil','dark'],[6.3,1.3,-7.9],[6.57,1.156,-8.97]),
+  cap:near(['foil','dark'],[9.1,1.75,-7.3],[9.16,1.61,-8.235]),
+  rods:near(['foil','plain','small','dark'],[1.0,.1,65.6],[.75,0,64.8]),
+  'sunlit panel':near(['solar','plain','lit'],[-5.1,.42,63.58],[-5.2,0,63.35]),
+  'sunlit blanket':near(['foil','lit'],[-2.6,.42,-2.0],[-1.723,.304,-2.0]),
+};
+
+for (const [name,pose] of Object.entries(closeups)) test('surface maps match Kern\'s tiles on both APIs: '+name,async t => {
+  const width = 640, height = 400, tiles = generate(surfaceWasm);
+  const names = ['webgl2','webgpu','webgl2 shadows','webgpu shadows'];
+  const pages = await Promise.all(names.map(name => openSurfaces(t,name.split(' ')[0],name.includes('shadows'),width,height,pointSample)));
+  const {session,oracle} = mirror(width,height,shade);
+  const images = (await Promise.all(pages.map(({page}) => advance(page,[],pose)))).map(image => image.pixels);
+  oracle.apply([pose.transform,pose.camera]);
+  const view = oracle.render(), {owner,inputs,surfaces} = view, read = createSurfaceReader(tiles,view);
+  const sun = inputs.find(Boolean).suns.reduce((a,b) => brightness(b) > brightness(a) ? b : a);
+  const tracer = createSunTracer(surfaces.filter(surface => surface && !surface.plume),sun.to);
+  const {draws,layers,layerOf} = shadowsOf({camera:pose.camera,
+    objects:new Map(session.registry.objects).set(1,{...session.registry.objects.get(1),transform:pose.transform})});
+  const reach = new Map(layers.map(({texel},i) => [draws[layerOf.indexOf(i)].node.parent,5*texel]));
+  const r = {solar:0,foil:0,plain:0,small:0,seam:0,lit:0,dark:0,wrong:[0,0,0,0],worst:[0,0,0,0],unmapped:0};
+  // Every second pixel each way.
+  for (let y = 0; y < height; y += 2) for (let x = 0; x < width; x += 2) {
+    const i = y*width+x, j = 4*((height-1-y)*width+x), surface = surfaces[owner[i]];
+    if (!surface || surface.plume) continue;
+    const input = read(i), names = {23:'foil',24:'solar'};
+    if (input.mapped && !(input.texels <= 1)) continue; // An edge, or a smaller mip level.
+    r[input.mapped ? names[surface.material] : 'plain']++;
+    if (!input.mapped && names[surface.material]) r.small++;
+    if (input.turn && Math.min(input.turn,1-input.turn) < .002) r.seam++;
+    const lit = shade(input).map(c => 255*c);
+    const unlit = shade({...input,suns:input.suns.filter(each => brightness(each) !== brightness(sun))}).map(c => 255*c);
+    const toward = input.flat.reduce((sum,c,k) => sum+c*input.suns.find(each => brightness(each) === brightness(sun)).to[k],0);
+    const {value} = toward <= 0 ? {value:0} : tracer.visibility(input.world,input.flat,reach.get(surface.vehicle));
+    if (value !== undefined) r[value ? 'lit' : 'dark']++;
+    images.forEach((pixels,k) => {
+      if (k > 1 && value === undefined) return;
+      const off = apart(pixels.subarray(j,j+3),k > 1 && !value ? unlit : lit,0);
+      if (off > 4) r.wrong[k]++;
+      r.worst[k] = Math.max(r.worst[k],Math.round(off));
+    });
+    // The comparison must be able to fail: without its map the pixel differs.
+    if (input.mapped && apart(images[0].subarray(j,j+3),shade(inputs[i]).map(c => 255*c),0) > 4) r.unmapped++;
+  }
+  t.diagnostic(name+' '+JSON.stringify(r));
+  const mapped = r.solar+r.foil;
+  assert.ok(mapped > 10000,name+' shows maps');
+  for (const key of pose.shows) assert.ok(r[key] > 500,name+' shows '+key);
+  // Sampled slopes scatter by a percent or two either way, which puts some
+  // pixels of glossy folds just over the limit.
+  r.wrong.forEach((wrong,k) => assert.ok(wrong <= .01*mapped,name+' '+names[k]+' '+wrong));
+  assert.ok(r.unmapped > .5*mapped,name+' differs without maps');
+  for (const {problems} of pages) assert.deepEqual(problems,[]);
+  oracle.dispose();
+  session.dispose();
+});
+
+for (const shadows of [false,true]) test('surface maps change only solar and foil'+(shadows ? ' with shadows' : '')+', alike on both APIs',async t => {
+  const width = 640, height = 400;
+  const pages = await Promise.all([openSurfaces(t,'webgl2',shadows,width,height,pointSample),openSurfaces(t,'webgpu',shadows,width,height,pointSample),
+    ...['webgl2','webgpu'].map(backend => (shadows ? openShadows : openPBR)(t,backend,width,height,pointSample))]);
+  const {session,oracle,step} = mirror(width,height,shade);
+  for (const [name,steps] of Object.entries(docking)) {
+    const [gl,gpu,plainGL,plainGPU] = (await Promise.all(pages.map(({page}) => advance(page,steps)))).map(image => image.pixels);
+    for (const args of steps) step(...args);
+    const {owner,surfaces} = oracle.render(), r = {mapped:0,changed:0,apis:0,other:0,leaked:0};
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const i = y*width+x, j = 4*((height-1-y)*width+x);
+      if (apart(gl,gpu,j) > 3) r.apis++;
+      if ([23,24].includes(surfaces[owner[i]]?.material)) {
+        r.mapped++;
+        if (apart(gl,plainGL,j) > 3) r.changed++;
+      } else {
+        r.other++;
+        if (apart(gl,plainGL,j) || apart(gpu,plainGPU,j)) r.leaked++;
+      }
+    }
+    t.diagnostic(name+' '+JSON.stringify(r));
+    assert.ok(r.apis <= .002*width*height,name+' APIs agree');
+    assert.ok(r.leaked <= .0005*r.other,name+' leaves other hardware and the sky alone');
+    assert.ok(r.changed > .5*r.mapped,name+' shows the maps');
+  }
+  for (const {problems} of pages) assert.deepEqual(problems,[]);
+  oracle.dispose();
+  session.dispose();
+});
+
+test('maps keep their real size on every part',t => {
+  const {session,oracle} = mirror(640,400), tally = {cells:0,tiles:0,plain:0}, cells = [], widths = [], ratios = [];
+  for (const r of session.registry.objects.values()) {
+    if (![23,24].includes(r.material)) continue;
+    for (let i = 0; i < r.matrices.length; i += 16) {
+      const size = [0,4,8].map(c => Math.hypot(...r.matrices.subarray(i+c,i+c+3)));
+      const part = {material:r.material,geometry:r.geometry,size}, face = place(part,[.25,.25,.5],[0,0,1]);
+      const lengths = ({U,V}) => [1/Math.hypot(...U),1/Math.hypot(...V)];
+      if (r.material === 24) {
+        cells.push(...lengths(face).map(x => x/4));
+        for (const edge of [[1,0,0],[0,1,0]]) assert.equal(place(part,[.5,.5,0],edge),undefined,'no cells on a thin edge');
+        for (const corner of [-.5,.5]) { // Cells start and end whole.
+          const {u,v} = place(part,[corner,corner,.5],[0,0,1]);
+          for (const x of [4*u,4*v]) assert.ok(Math.abs(x-Math.round(x)) < 1e-9);
+        }
+        tally.cells++;
+      } else if (face) {
+        // The inside of a rim is the tightest radius that wraps.
+        const sides = r.geometry === 10 ? [face] : [face,...(r.geometry === 12 ? [.79,1] : [1]).map(x => place(part,[x,0,0],[1,0,0]))];
+        for (const side of sides) { const [u,v] = lengths(side); widths.push(v); ratios.push(Math.max(u/v,v/u)); }
+        tally.tiles++;
+      } else tally.plain++;
+    }
+  }
+  const range = list => [Math.min(...list),Math.max(...list)].map(x => +x.toFixed(4));
+  t.diagnostic(JSON.stringify({...tally,cells:range(cells),tile:range(widths),stretch:range(ratios)}));
+  assert.ok(range(cells)[0] > .14 && range(cells)[1] < .16,'solar cells');
+  assert.ok(range(widths)[0] > 1.1 && range(widths)[1] < 1.55,'blanket tiles');
+  assert.ok(range(ratios)[1] < 1.3,'stretch');
+  assert.deepEqual([tally.cells,tally.plain],[126,8]);
+  oracle.dispose();
+  session.dispose();
+});
+
+test('mip levels average light and 16-bit heights down to one texel',() => {
+  const maps = createMaps(surfaceWasm), tiles = generate(surfaceWasm);
+  for (const name of ['albedo','relief']) {
+    assert.deepEqual(maps[name].map(level => level.size),[512,256,128,64,32,16,8,4,2,1]);
+    [24,23].forEach((id,layer) => assert.deepEqual(maps[name][0].data.subarray(layer<<20,layer+1<<20),tiles[id][name]));
+  }
+  // Heights 0x00ff and 0x0100 must average to 0x0100, not to 0x0180 or 0x0080.
+  const checker = Uint8Array.from([0,10,255,255, 1,20,0,255, 1,20,0,255, 0,10,255,255]);
+  assert.deepEqual([...halve(checker,2,true)],[1,15,0,255]);
+  // Half black and half white is half the light, which sRGB stores as 188.
+  const light = Uint8Array.from([0,0,0,255, 255,255,255,255, 255,255,255,255, 0,0,0,255]);
+  assert.deepEqual([...halve(light,2,false)],[188,188,188,255]);
+  for (const layer of [0,1]) {
+    const mean = ({size,data}) => {
+      let sum = 0;
+      for (let i = 0; i < size*size; i++) { const j = 4*(layer*size*size+i); sum += data[j]*256+data[j+2]; }
+      return sum/(size*size);
+    };
+    assert.ok(Math.abs(mean(maps.relief[0])-mean(maps.relief[9])) < 2,'the mean height survives');
+  }
+});
+
+for (const backend of ['webgl2','webgpu']) for (const shadows of [false,true]) {
+  test(backend+(shadows ? ' shadows' : '')+' surface maps upload once and survive a loss',async t => {
+    const [{page,problems},plain] = await Promise.all([openSurfaces(t,backend,shadows,640,400),
+      (shadows ? openShadows : openPBR)(t,backend,640,400)]);
+    const read = page => page.evaluate(() => ({...calls,reported:{...diagnostic.stats},own:{...diagnostic.renderer.uploads}}));
+    const [before,bare] = [await read(page),await read(plain.page)];
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','pipelines','draws']) assert.equal(before[key],bare[key],'setup '+key);
+    assert.deepEqual([bare.texelWrites,bare.texelBytes],[0,0]);
+    assert.equal(before.textures-bare.textures,2);
+    assert.deepEqual([before.texelWrites,before.texelBytes],[20,2*2*4*(4**10-1)/3]);
+    assert.deepEqual(before.own,{count:before.uploads+20,bytes:before.bytes+before.texelBytes});
+    await Promise.all([page,plain.page].map(page => advance(page,burn(32|4,20))));
+    const [now,also] = [await read(page),await read(plain.page)];
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','texelWrites','pipelines','wasmGrows']) assert.equal(now[key],before[key],key);
+    for (const key of ['draws','instances','triangles','submits','uniformWrites','uniformBytes']) assert.equal(now[key]-before[key],also[key]-bare[key],key);
+
+    const image = (await advance(page,[],closeups.seam)).pixels;
+    await lose(page,backend);
+    const restored = await read(page);
+    assert.deepEqual([restored.texelWrites,restored.texelBytes,restored.uploads],[40,2*before.texelBytes,2*before.uploads],'everything uploads again');
+    assert.equal(restored.wasmGrows,before.wasmGrows,'Kern does not generate the maps again');
+    const again = (await advance(page,[],closeups.seam)).pixels;
+    let changed = 0;
+    for (let i = 0; i < image.length; i += 4) if (apart(image,again,i) > 4) changed++;
+    t.diagnostic(JSON.stringify({changed,texelBytes:before.texelBytes}));
+    assert.ok(changed <= 100,changed+' pixels changed');
+    for (const list of [problems,plain.problems]) assert.deepEqual(list,[]);
+  });
+}
+
+test('the header turns surface maps on with PBR only, and bad requests are refused',async t => {
+  const {page,problems} = await open(t,'webgl2',1440,900);
+  const press = async (name, query) => {
+    await page.getByRole('button',{name}).click();
+    await page.waitForURL('**/index.html'+query);
+    await page.waitForFunction(() => window.diagnostic?.asleep,null,{timeout:15000});
+  };
+  assert.equal(await page.locator('#surfaces').isVisible(),false);
+  await press('PBR shading','?renderer=webgl2&shading=pbr');
+  const plain = await page.screenshot();
+  await press('Surfaces on','?renderer=webgl2&shading=pbr&surfaces=1');
+  assert.ok(!(await page.screenshot()).equals(plain));
+  await press('Shadows on','?renderer=webgl2&shading=pbr&shadows=1&surfaces=1');
+  for (const [backend,other,name] of [['webgl2','webgpu','WebGPU'],['webgpu','webgl2','WebGL 2']]) {
+    writeFileSync(new URL('surfaces-chase-'+backend+'.png',captures),await page.screenshot());
+    await advance(page,views.contact);
+    writeFileSync(new URL('surfaces-contact-'+backend+'.png',captures),await page.screenshot());
+    await press('Use '+name,'?renderer='+other+'&shading=pbr&shadows=1&surfaces=1');
+  }
+  await press('Shadows off','?renderer=webgl2&shading=pbr&surfaces=1');
+  await press('Surfaces off','?renderer=webgl2&shading=pbr');
+  await press('Surfaces on','?renderer=webgl2&shading=pbr&surfaces=1');
+  await press('Flat shading','?renderer=webgl2');
+  assert.deepEqual(problems,[]);
+  assert.deepEqual(await refused(t,'?surfaces=1'),{message:'Surface maps need PBR shading',contexts:[]});
+  assert.deepEqual(await refused(t,'?shading=pbr&surfaces=2'),{message:'Unknown surface mode',contexts:[]});
 });

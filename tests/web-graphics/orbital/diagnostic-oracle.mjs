@@ -16,6 +16,7 @@ export function createOracle(width, height, shade) {
 
   // The tender is node 1 and the station is node 3.
   const vehicle = node => [1,3].find(id => view.get(id) === node.parent);
+  const named = (from, to, item) => { for (let id = from; id < to; id++) if (view.get(id) === item) return id; };
 
   function render() {
     // mountScene applies the same aspect and portrait zoom.
@@ -36,7 +37,7 @@ export function createOracle(width, height, shade) {
     for (let i = 0; i < width*height; i++) color.set([.13*255,.17*255,.23*255],3*i);
     let surface = 0;
     // What each pixel shows, for the shadow tests: its inputs to 'shade' and
-    // world position, and every surface's world triangles, from index 1.
+    // world position, and every surface's world triangles and part, from index 1.
     const inputs = shade && new Array(width*height), surfaces = [undefined];
     const matrix = new T.Matrix4(), v = new T.Vector4(), n = new T.Vector3();
 
@@ -108,7 +109,8 @@ export function createOracle(width, height, shade) {
           n.fromBufferAttribute(normal,i).applyMatrix3(normals).normalize();
           points.push({world,normal:n.toArray(),clip:v.applyMatrix4(viewProjection).toArray()});
         }
-        if (shade) surfaces.push({index,points:points.map(p => p.world),vehicle:vehicle(node),plume:node.material === view.get(32)});
+        if (shade) surfaces.push({index,points:points.map(p => p.world),vehicle:vehicle(node),plume:node.material === view.get(32),
+          matrix:matrix.toArray(),material:named(20,33,node.material),geometry:named(10,16,node.geometry)});
         for (let i = 0; i < index.length; i += 3) {
           clipped([points[index[i]],points[index[i+1]],points[index[i+2]]],node.material);
         }

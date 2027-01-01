@@ -3,6 +3,7 @@
 import {NDC_WEBGPU} from '../projection.mjs';
 import {wgslShading, wgsl, viewRays} from './pbr.mjs';
 import {LAYERS, MAP_SIZE, receiverSource, sunlightSource, collectShadows, countShadows} from './shadow.mjs';
+import {MAP_LAYERS, surfaceOf, mappingSource, reliefSource} from './surface.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const SAMPLES = 4;
@@ -10,7 +11,7 @@ const SAMPLES = 4;
 const RAYS = 24+8*MAX_SUNS, SHADOWS = RAYS+12, NODE_FLOATS = 36;
 
 // Keep the lighting in step with the GLSL in renderer.mjs.
-const code = (pbr, shadows) => `
+const code = (pbr, shadows, surfaces) => `
 struct Frame {
   viewProjection: mat4x4f,
   eye: vec3f,
@@ -22,31 +23,47 @@ struct Frame {
   toKey: vec3f,
   key: f32,` : ''}
 }
-struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f, metalness: f32, roughness: f32${shadows ? ', layer: f32' : ''} }
+struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f, metalness: f32, roughness: f32${shadows || surfaces ? ', layer: f32' : ''}${surfaces ? ', surface: f32, turned: f32' : ''} }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> node: Node;
 
 struct Varyings {
   @builtin(position) clip: vec4f,
   @location(0) worldPosition: vec3f,
-  @location(1) shadingNormal: vec3f,${shadows ? '\n  @location(2) shadowPosition: vec3f,' : ''}
+  @location(1) shadingNormal: vec3f,${shadows ? '\n  @location(2) shadowPosition: vec3f,' : ''}${surfaces ? `
+  @location(3) mapAt: vec3f,
+  @location(4) gradientU: vec3f,
+  @location(5) gradientV: vec3f,` : ''}
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
-    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f) -> Varyings {
+    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f${surfaces ? ', @location(6) uv: vec2f' : ''}) -> Varyings {
   let p = node.world*mat4x4f(i0,i1,i2,i3)*vec4f(position,1);
   // Instance axes are orthogonal, so the inverse transpose is a rescale.
   let a = i0.xyz; let b = i1.xyz; let c = i2.xyz;
-  let n = a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c));${shadows ? `
+  let n = a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c));${surfaces ? surfaceVertex : ''}${shadows ? `
   let turned = node.worldNormal*n;
   var q = vec3f(0);
   if (node.layer >= 0) {
     let layer = i32(node.layer);
     q = (frame.shadowMatrix[layer]*vec4f(receiver(p.xyz,normalize(turned),frame.toKey,frame.texel[layer].x),1)).xyz;
   }
-  return Varyings(frame.viewProjection*p,p.xyz,turned,q);` : `
-  return Varyings(frame.viewProjection*p,p.xyz,node.worldNormal*n);`}
+  return Varyings(frame.viewProjection*p,p.xyz,turned,q${surfaces ? ',mapAt,gradientU,gradientV' : ''});` : `
+  return Varyings(frame.viewProjection*p,p.xyz,node.worldNormal*n${surfaces ? ',mapAt,gradientU,gradientV' : ''});`}
 }
-${pbr ? pbrCode(shadows) : flatCode}`;
+${pbr ? pbrCode(shadows,surfaces) : flatCode}`;
+const surfaceVertex = `
+  var mapAt = vec3f(0);
+  var gradientU = vec3f(0);
+  var gradientV = vec3f(0);
+  if (node.surface >= 0) {
+    let m = node.world*mat4x4f(i0,i1,i2,i3);
+    let axes = mat3x3f(m[0].xyz,m[1].xyz,m[2].xyz);
+    let size = vec3f(length(axes[0]),length(axes[1]),length(axes[2]));
+    let side = facing(normal/size,node.turned);
+    mapAt = vec3f(mapPoint(position,size,side,node.surface,uv.x),mapped(size,side,node.surface,node.turned));
+    gradientU = axes*(alongU(position,size,side,node.surface)/size);
+    gradientV = axes*(alongV(size,side,node.surface)/size);
+  }`;
 
 const instanceLayout = {arrayStride:64,stepMode:'instance',
   attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))};
@@ -61,18 +78,20 @@ const flatCode = `
 }`;
 
 // The same entry points as the GLSL in renderer.mjs.
-const pbrCode = shadows => `
-${wgslShading}${shadows ? shadowCode : ''}
+const pbrCode = (shadows, surfaces) => `
+${wgslShading}${shadows ? shadowCode : ''}${surfaces ? surfaceCode(shadows ? 2 : 1) : ''}
 @fragment fn fragment(in: Varyings) -> @location(0) vec4f {
-  let n = normalize(in.shadingNormal);
+  ${surfaces ? 'var' : 'let'} n = normalize(in.shadingNormal);
   let v = normalize(frame.eye-in.worldPosition);
-  let r = max(node.roughness,.05);
-  var light = indirect(n,v,frame.ambient,node.albedo,node.metalness,r);${shadows ? `
+  ${surfaces ? 'var' : 'let'} r = max(node.roughness,.05);${surfaces ? surfaceBody : ''}
+  var light = indirect(n,v,frame.ambient,${surfaces ? 'base' : 'node.albedo'},node.metalness,r);${shadows ? `
   let key = i32(frame.key);
   var lit = 1.;
-  if (node.layer >= 0 && dot(n,frame.toKey) > 0) { lit = sunlight(in.shadowPosition,node.layer); }` : ''}
+  ${surfaces ? `// Folds can lean toward a sun that the surface itself faces away from.
+  if (node.layer >= 0) { lit = select(0,sunlight(in.shadowPosition,node.layer),dot(flatNormal,frame.toKey) > 0); }` :
+  'if (node.layer >= 0 && dot(n,frame.toKey) > 0) { lit = sunlight(in.shadowPosition,node.layer); }'}` : ''}
   for (var i = 0; i < ${MAX_SUNS}; i++) {
-    light += ${shadows ? 'select(1,lit,i == key)*' : ''}direct(n,v,frame.toSun[i].xyz,frame.sun[i].xyz,node.albedo,node.metalness,r);
+    light += ${shadows ? 'select(1,lit,i == key)*' : ''}direct(n,v,frame.toSun[i].xyz,frame.sun[i].xyz,${surfaces ? 'base' : 'node.albedo'},node.metalness,r);
   }
   return vec4f(display(light),1);
 }
@@ -99,13 +118,34 @@ override casterLayer = 0;
   return vec4f(2*q.x-1,1-2*q.y,q.z,1);
 }`;
 
+// The same mapping and blending as the GLSL in renderer.mjs.
+const surfaceCode = group => `
+@group(${group}) @binding(0) var albedoMap: texture_2d_array<f32>;
+@group(${group}) @binding(1) var reliefMap: texture_2d_array<f32>;
+@group(${group}) @binding(2) var surfaceSampler: sampler;
+fn reliefAt(p: vec2f, layer: f32) -> vec3f { return textureSample(reliefMap,surfaceSampler,p,i32(layer)).rgb; }
+${wgsl(mappingSource+reliefSource)}`;
+const surfaceBody = `
+  var base = node.albedo;
+  let flatNormal = n;
+  if (node.surface >= 0) {
+    let tint = textureSample(albedoMap,surfaceSampler,in.mapAt.xy,i32(node.surface)).rgb;
+    let shape = relief(in.mapAt.xy,node.surface);
+    if (in.mapAt.z > .5) {
+      base = tint*mix(vec3f(1),node.albedo,node.surface);
+      r = max(shape.z,.05);
+      n = raised(n,v,shape.xy,in.gradientU,in.gradientV);
+    }
+  }`;
+
 // A lost device takes every resource with it. Start again on a new one, then
 // call restored. Errors that arrive between frames go to fail.
-export async function createRenderer(canvas, {restored, fail, projector, pbr = false, shadows = false} = {}) {
+export async function createRenderer(canvas, {restored, fail, projector, pbr = false, shadows = false, surfaces} = {}) {
   if (!projector?.viewProjection) throw Error('WebGPU diagnostic requires a Kern projector');
+  if (surfaces && !pbr) throw Error('Surface maps need PBR shading');
   const uploads = {count:0,bytes:0}, FRAME_FLOATS = shadows ? SHADOWS+20*LAYERS+4 : RAYS+(pbr ? 12 : 0);
   let context, device, format, module, layout, pipelineLayout, pipelines, sky, geometry, nodes, single;
-  let uniforms, bindings, values, targets, map;
+  let uniforms, bindings, values, targets, map, maps;
 
   async function build() {
     const adapter = await navigator.gpu?.requestAdapter();
@@ -126,7 +166,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     }).catch(fail);
     format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device,format,alphaMode:'opaque'});
-    module = device.createShaderModule({code:code(pbr,shadows)});
+    module = device.createShaderModule({code:code(pbr,shadows,surfaces)});
     const {VERTEX,FRAGMENT} = GPUShaderStage;
     layout = device.createBindGroupLayout({entries:[
       {binding:0,visibility:VERTEX|FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
@@ -135,6 +175,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     pipelineLayout = device.createPipelineLayout({bindGroupLayouts:[layout]});
     pipelines = new Map();
     if (shadows) buildShadows();
+    if (surfaces) buildSurfaces();
     // Drawn first and without depth, so the hardware covers it.
     if (pbr) sky = device.createRenderPipeline({
       layout:pipelineLayout,
@@ -157,12 +198,39 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       {binding:1,visibility:GPUShaderStage.FRAGMENT,sampler:{type:'comparison'}},
     ]});
     map = {
+      group,
       casters:new Map(),
       layout:device.createPipelineLayout({bindGroupLayouts:[layout,group]}),
       views:Array.from({length:LAYERS},(_,i) => texture.createView({dimension:'2d',baseArrayLayer:i,arrayLayerCount:1})),
       bindings:device.createBindGroup({layout:group,entries:[
         {binding:0,resource:texture.createView({dimension:'2d-array'})},
         {binding:1,resource:device.createSampler({minFilter:'linear',magFilter:'linear',compare:'less-equal'})},
+      ]}),
+    };
+  }
+
+  function buildSurfaces() {
+    const visibility = GPUShaderStage.FRAGMENT, texture = {viewDimension:'2d-array'};
+    const group = device.createBindGroupLayout({entries:[
+      {binding:0,visibility,texture},{binding:1,visibility,texture},{binding:2,visibility,sampler:{}},
+    ]});
+    const [albedo,relief] = [['albedo','rgba8unorm-srgb'],['relief','rgba8unorm']].map(([name,format]) => {
+      const levels = surfaces[name], made = device.createTexture({size:[surfaces.size,surfaces.size,MAP_LAYERS],format,
+        mipLevelCount:levels.length,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+      levels.forEach(({size,data},mipLevel) => {
+        device.queue.writeTexture({texture:made,mipLevel},data,{bytesPerRow:4*size,rowsPerImage:size},[size,size,MAP_LAYERS]);
+        uploads.count++;
+        uploads.bytes += data.byteLength;
+      });
+      return made.createView({dimension:'2d-array'});
+    });
+    maps = {
+      index:shadows ? 2 : 1,
+      layout:device.createPipelineLayout({bindGroupLayouts:[layout,...shadows ? [map.group] : [],group]}),
+      bindings:device.createBindGroup({layout:group,entries:[
+        {binding:0,resource:albedo},{binding:1,resource:relief},
+        {binding:2,resource:device.createSampler({addressModeU:'repeat',addressModeV:'repeat',
+          minFilter:'linear',magFilter:'linear',mipmapFilter:'linear',maxAnisotropy:8})},
       ]}),
     };
   }
@@ -181,9 +249,10 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
   // WebGPU fixes the vertex stride in the pipeline. ORB1 uses few strides.
   function pipeline(stride) {
     if (!pipelines.has(stride)) pipelines.set(stride,device.createRenderPipeline({
-      layout:shadows ? map.layout : pipelineLayout,
+      layout:surfaces ? maps.layout : shadows ? map.layout : pipelineLayout,
       vertex:{module,entryPoint:'vertex',buffers:[
-        {arrayStride:4*stride,attributes:[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'}))},
+        {arrayStride:4*stride,attributes:[...[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'})),
+          ...surfaces ? [{shaderLocation:6,offset:24,format:'float32x2'}] : []]},
         instanceLayout,
       ]},
       fragment:{module,entryPoint:'fragment',targets:[{format}]},
@@ -268,7 +337,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       values.set(toSun.subarray(3*shade.key,3*shade.key+3),SHADOWS+20*LAYERS);
       values[SHADOWS+20*LAYERS+3] = shade.key;
     }
-    draws.forEach(({world,worldNormal,albedo,metalness,roughness},i) => {
+    draws.forEach(({node,geometry,world,worldNormal,albedo,metalness,roughness},i) => {
       const at = start+stride*i;
       values.set(world,at);
       for (let c = 0; c < 3; c++) values.set(worldNormal.slice(3*c,3*c+3),at+16+4*c);
@@ -276,6 +345,11 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       values[at+31] = metalness;
       values[at+32] = roughness;
       if (shade) values[at+33] = shade.layerOf[i];
+      if (surfaces) {
+        const {layer,turned} = surfaceOf({node,geometry});
+        values[at+34] = layer;
+        values[at+35] = turned;
+      }
     });
     device.queue.writeBuffer(uniforms,0,values,0,length);
     return i => 4*(start+stride*i);
@@ -342,6 +416,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
         stats.triangles++;
       }
       if (shade) pass.setBindGroup(1,map.bindings);
+      if (surfaces) pass.setBindGroup(maps.index,maps.bindings);
       draws.forEach((item,i) => draw(pass,pipeline(item.geometry.stride),item,offset(i)));
       pass.end();
       device.queue.submit([encoder.finish()]);

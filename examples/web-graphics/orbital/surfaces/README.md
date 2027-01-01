@@ -2,8 +2,10 @@
 
 Tileable solar cells, thermal blanket and machined panels, generated in
 Kern. Use them as texture maps on Orbital hardware or any other model.
-The library does not allocate memory or depend on a renderer. Orbital
-does not use it yet.
+The library does not allocate memory or depend on a renderer. Orbital's
+[direct WebGPU and WebGL 2 renderers](../diagnostic/README.md) use the
+solar and blanket maps. Choose **PBR shading**, then **Surfaces on**.
+The machined panel is available in the swatch sheet.
 
 ## See the swatches
 
@@ -99,7 +101,7 @@ function maps(material, seed) {
 
 `reserve` grows memory on every call. Call it once and reuse the region.
 
-## Add it to Orbital
+## Using the maps in Orbital's Three.js host
 
 The Three.js materials are in [materials.mjs](../materials.mjs). Its
 `wrap` helper currently receives canvas textures for these IDs:
@@ -142,8 +144,8 @@ foil.bumpScale = 2; // a guess, not tuned in the renderer yet
   hull sections their own material before applying panels.
 - Dispose of the textures with the others in `cleanup`.
 
-The [diagnostic renderers](../diagnostic/README.md) have no texture
-support. They would need UVs, a sampler and two texture bindings.
+For the direct renderers, [surface.mjs](../diagnostic/surface.mjs)
+builds the mip levels once and scales the pattern to each part.
 
 ## Speed
 

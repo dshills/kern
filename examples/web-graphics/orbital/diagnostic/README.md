@@ -43,7 +43,7 @@ The mode uses the color, metalness and roughness already in the registry:
 
 [pbr.mjs](pbr.mjs) holds the lighting once, in a small part of GLSL, and
 translates it to WGSL so the two APIs cannot drift apart. There are no
-textures and no extra buffers or uploads.
+textures and no extra buffers or uploads unless you turn on surface maps.
 
 ## Shadows
 
@@ -72,6 +72,56 @@ Each frame adds 44 draw calls and 138,360 triangles while the vehicles' layers
 are apart, and up to 88 and 276,720 as they overlap. Nothing more is uploaded, and
 WebGPU's uniform write stays the same size. The depth texture takes 32 MiB.
 
+## Surface maps
+
+With PBR shading on, choose **Surfaces on** in the header or add
+`&surfaces=1`, with or without shadows and with either `renderer`. Surfaces
+without PBR shading are an error. The other modes compile the same shaders
+and make the same graphics calls as before.
+
+The solar panels and gold foil then use the solar and blanket maps from
+[Kern's surface library](../surfaces/README.md), which the build packages in
+the page as a second Wasm module. The maps supply color, roughness and
+height. Height only tilts the lighting. It does not move the surface or cast
+shadows.
+
+[surface.mjs](surface.mjs) places the maps by real size, not by the 0 to 1
+coordinates of each part:
+
+- Solar cells are about 15 cm wide. Each panel gets a whole number of cells,
+  14.4 to 15.4 cm wide in ORB1, so none is cut at an edge. The thin sides of
+  a panel stay plain.
+- A blanket tile is 1.2 m wide on flat faces. Around a cylinder it is the
+  nearest size that fits a whole number of times, 1.13 to 1.51 m in ORB1, so
+  the seam closes. It uses Kern's own coordinates around the axis.
+- Foil parts less than 20 cm thick in two directions, such as the eight feed
+  lines, stay plain. So do all other materials, including bolts.
+- The tile keeps its proportions, except on the inside and sloped edges of a
+  foil ring, where it can be up to 27% narrower around the axis.
+
+Kern generates two 512×512 materials once per page. JavaScript then builds
+the smaller mip levels, because a GPU would average the two bytes of each
+height separately. Both APIs upload the same bytes. Frames only reuse them. A
+restored context or device uploads them again without running Kern again.
+
+| Cost | |
+| --- | --- |
+| Startup | About 115 ms in Chrome on an Apple silicon desktop, before the first frame |
+| Uploads | 20 writes, 5.6 MB, once |
+| Memory | 5.6 MB on the GPU and the same in JavaScript, for restoring |
+| Each frame | No extra draws, uploads or uniform bytes. Five texture samples for each solar or foil pixel, filtered up to 8× anisotropically. |
+| Page | 38 KB larger, in every mode |
+
+Limitations:
+
+- Parts of the same shape and size show the same folds, and large panels
+  repeat every four cells.
+- Folds do not line up across the edges of a box or the rim of a cylinder.
+- Distant folds average out to a smooth surface. The lost roughness is not
+  added back, so highlights are a little too sharp far away.
+- The white hull, steel and gray fabric have no maps, although the library
+  could supply them.
+
 ## How it works
 
 [scene.mjs](scene.mjs) walks the registry and computes node transforms and
@@ -96,7 +146,8 @@ with an independent software rasterizer that takes its transforms and
 camera from the host's Three.js view. For PBR shading they compare the
 hardware with a separate double precision reference, and every pixel,
 including the sky, between the two APIs. For shadows they trace sun rays
-through the host's triangles in double precision. They need Chrome with a WebGPU
+through the host's triangles in double precision. For surface maps they sample
+Kern's tiles in double precision at eight close-ups. They need Chrome with a WebGPU
 adapter, as described in the [host README](../../README.md).
 
 ## Camera math
@@ -118,8 +169,8 @@ and normal matrices.
 - By default, surfaces use the flat Kern material color with diffuse light
   from the scene's lights and a weak light at the eye. There is no
   roughness, metalness, reflection or sky without `?shading=pbr`.
-- Neither shading mode has textures or glows, and lamps do not emit light.
-  Without `&shadows=1`, sunlight passes through hardware.
+- Only `&surfaces=1` adds textures, and only to solar panels and foil. There
+  are no glows, and lamps do not emit light. Without `&shadows=1`, sunlight passes through hardware.
 - Exhaust cones are opaque and can hide the nozzle behind them.
 - There is no docking overlay, coast forecast, touch thruster or picking.
 - Model assets are unsupported. ORB1 does not use any.
