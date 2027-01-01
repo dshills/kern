@@ -2,6 +2,7 @@
 // visible comes from the registry that the normal Orbital host consumes.
 import {openScene} from '../../scene-session.mjs';
 import {createRenderer} from './renderer.mjs';
+import {createRenderer as createWebGPU} from './webgpu.mjs';
 
 const canvas = document.querySelector('canvas');
 const held = new Map(), commands = [];
@@ -15,10 +16,21 @@ function fail(error) {
   box.textContent = error.message;
 }
 
-function start() {
+async function start() {
+  const mode = new URLSearchParams(location.search).get('renderer') || 'webgl2';
+  const names = {webgl2:'WebGL 2',webgpu:'WebGPU'};
+  if (!Object.hasOwn(names,mode)) throw Error('Unknown rendering mode');
+  const name = names[mode], other = mode === 'webgpu' ? 'webgl2' : 'webgpu';
+  // Keep the way back available even when device creation fails.
+  const toggle = document.querySelector('#switch');
+  toggle.textContent = 'Use '+names[other];
+  toggle.onclick = () => { location.search = '?renderer='+other; };
+  toggle.hidden = false;
   const bytes = Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0));
   const session = openScene(bytes,{profile:'ORB1'});
-  const renderer = createRenderer(canvas);
+  // An explicit request never falls back to the other API.
+  const renderer = mode === 'webgpu' ? await createWebGPU(canvas,{restored,fail}) : createRenderer(canvas);
+  document.querySelector('#backend').textContent = name;
 
   function draw() {
     stats = renderer.render(session.registry);
@@ -28,6 +40,9 @@ function start() {
       (renderer.uploads.bytes/1e6).toFixed(2)+' MB uploaded\n'+
       'Range '+Math.hypot(t.x,t.y,t.z).toFixed(2)+' m · closing '+(-t.vz).toFixed(2)+' m/s · '+
       (t.status ? ['','Soft capture','Port missed','Hard contact','Out of range'][t.status] : t.pause ? 'Paused' : 'Flying');
+  }
+  function restored() {
+    try { if (session.summary) draw(); } catch (error) { fail(error); }
   }
   function advance(delta = 0, controls) {
     const ratio = Math.min(2,devicePixelRatio,renderer.limit/innerWidth,renderer.limit/innerHeight);
@@ -94,4 +109,4 @@ function start() {
     get asleep() { return !!session.summary && pending === undefined; }};
   wake();
 }
-try { start(); } catch (error) { fail(error); }
+start().catch(fail);

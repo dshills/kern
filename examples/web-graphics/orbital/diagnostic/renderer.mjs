@@ -2,8 +2,7 @@
 // The registry replaces a record whenever it changes, so record identity
 // tells us what to upload. An empty cache rebuilds everything, which is
 // also how a restored context recovers.
-const MAX_SUNS = 4;
-const background = [.13,.17,.23]; // sRGB. Dark hardware must still have an outline.
+import {MAX_SUNS, background, identity, viewProjection, collectLights, collectDraws} from './scene.mjs';
 
 const vertexSource = `#version 300 es
 layout(location=0) in vec3 position;
@@ -36,45 +35,6 @@ void main() {
   vec3 c = min(albedo*light,1.);
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
 }`;
-
-const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
-const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
-const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-const unit = v => v.map(x => x/Math.hypot(...v));
-
-function multiply(a, b) {
-  const out = new Array(16);
-  for (let c = 0; c < 16; c += 4) for (let r = 0; r < 4; r++) {
-    out[c+r] = a[r]*b[c]+a[r+4]*b[c+1]+a[r+8]*b[c+2]+a[r+12]*b[c+3];
-  }
-  return out;
-}
-
-function local({translation, rotation, scale}) {
-  const [x,y,z,w] = unit(rotation), [a,b,c] = scale;
-  return [
-    a*(1-2*(y*y+z*z)), a*2*(x*y+z*w), a*2*(x*z-y*w), 0,
-    b*2*(x*y-z*w), b*(1-2*(x*x+z*z)), b*2*(y*z+x*w), 0,
-    c*2*(x*z+y*w), c*2*(y*z-x*w), c*(1-2*(x*x+y*y)), 0,
-    ...translation, 1,
-  ];
-}
-
-// Inverse transpose up to a positive factor. Scene scales are positive.
-function normals(m) {
-  const a = m.slice(0,3), b = m.slice(4,7), c = m.slice(8,11);
-  const columns = [...cross(b,c),...cross(c,a),...cross(a,b)];
-  const largest = Math.max(...columns.map(Math.abs));
-  return columns.map(x => x/largest);
-}
-
-// The same framing as the Three.js host, which zooms out below square.
-function viewProjection({eye, target, fov, far}, near, aspect) {
-  const z = unit(eye.map((v,i) => v-target[i])), x = unit(cross([0,1,0],z)), y = cross(z,x);
-  const view = [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,eye),-dot(y,eye),-dot(z,eye),1];
-  const f = Math.min(1,aspect)/Math.tan(fov/2), d = near-far;
-  return multiply([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)/d,-1, 0,0,2*far*near/d,0],view);
-}
 
 export function createRenderer(canvas) {
   const gl = canvas.getContext('webgl2',{alpha:false,antialias:true});
@@ -171,59 +131,29 @@ export function createRenderer(canvas) {
     }
   }
 
-  function setLights(objects) {
-    const ambient = [0,0,0], toSun = new Float32Array(3*MAX_SUNS), sun = new Float32Array(3*MAX_SUNS);
-    let n = 0;
-    for (const r of objects.values()) {
-      if (r.op !== 7 && r.op !== 8) continue;
-      // Intensities are irradiance. A diffuse surface returns 1/pi of it.
-      const light = r.color.map(x => x*r.intensity/Math.PI);
-      if (r.op === 7) light.forEach((x,i) => { ambient[i] += x; });
-      else {
-        if (n === MAX_SUNS) throw Error('The diagnostic supports '+MAX_SUNS+' directional lights');
-        sun.set(light,3*n);
-        toSun.set(r.direction.map(x => -x),3*n++);
-      }
-    }
-    gl.uniform3fv(uniforms.ambient,ambient);
-    gl.uniform3fv(uniforms.toSun,toSun);
-    gl.uniform3fv(uniforms.sun,sun);
-  }
-
   build();
   return {
     gl, uploads,
     limit:gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
     restore:build,
-    // Draw every node in the committed registry. Nothing is culled on the
-    // CPU, so the draw count depends only on the scene.
     render({objects, camera}) {
-      const stats = {draws:0,instances:0,triangles:0};
-      if (gl.isContextLost()) return stats;
-      const {width,height} = canvas;
+      const {draws,stats} = collectDraws(objects);
+      if (gl.isContextLost()) return {draws:0,instances:0,triangles:0};
+      const {width,height} = canvas, {ambient,toSun,sun} = collectLights(objects);
       gl.viewport(0,0,width,height);
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
       gl.uniform3fv(uniforms.eye,camera.eye);
-      setLights(objects);
+      gl.uniform3fv(uniforms.ambient,ambient);
+      gl.uniform3fv(uniforms.toSun,toSun);
+      gl.uniform3fv(uniforms.sun,sun);
+      gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection(camera,width/height,-1));
       sweep(objects);
-      gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection(camera,camera.near,width/height));
-      const worlds = new Map([[0,identity]]);
-      for (const r of objects.values()) { // Parents precede children.
-        if (r.parent === undefined) continue;
-        const parent = worlds.get(r.parent);
-        const world = r.transform ? multiply(parent,local(r.transform)) : parent;
-        if (r.op === 1) { worlds.set(r.id,world); continue; }
-        if (r.op === 10) throw Error('The diagnostic does not draw model assets');
-        const shape = syncGeometry(objects.get(r.geometry)), node = syncNode(r,shape);
-        gl.bindVertexArray(node.array);
+      for (const {node,geometry,instances,world,worldNormal,albedo} of draws) {
+        gl.bindVertexArray(syncNode(node,syncGeometry(geometry)).array);
         gl.uniformMatrix4fv(uniforms.world,false,world);
-        gl.uniformMatrix3fv(uniforms.worldNormal,false,normals(world));
-        gl.uniform3fv(uniforms.albedo,objects.get(r.material).color);
-        const indices = shape.record.indices.length, count = r.matrices ? r.matrices.length/16 : 1;
-        gl.drawElementsInstanced(gl.TRIANGLES,indices,gl.UNSIGNED_INT,0,count);
-        stats.draws++;
-        stats.instances += count;
-        stats.triangles += count*indices/3;
+        gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
+        gl.uniform3fv(uniforms.albedo,albedo);
+        gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
       }
       return stats;
     },

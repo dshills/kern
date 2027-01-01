@@ -1,4 +1,4 @@
-// The raw WebGL 2 diagnostic in Chrome, from its offline file. Build first:
+// Both raw diagnostic backends in Chrome, from the offline file. Build first:
 // node examples/web-graphics/orbital/diagnostic/build.mjs
 import test, {before, after} from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,34 +18,65 @@ before(async () => {
 });
 after(() => browser?.close());
 
-// Count at the WebGL prototype, so the renderer cannot misreport its work.
+// Count at the browser's prototypes, so a renderer cannot misreport its work.
+// Uploads are geometry and instances. Uniforms count separately in WebGPU.
 function instrument() {
-  const calls = window.calls = {draws:0,instances:0,triangles:0,uploads:0,bytes:0,buffers:0};
-  const gl = WebGL2RenderingContext.prototype;
-  function watch(name, note) {
-    const original = gl[name];
-    gl[name] = function(...args) { note(...args); return original.apply(this,args); };
+  const calls = window.calls = {draws:0,instances:0,triangles:0,uploads:0,bytes:0,buffers:0,
+    uniformWrites:0,uniformBytes:0,uniformBuffers:0,textures:0,pipelines:0,submits:0,contexts:[]};
+  function watch(prototype, name, note) {
+    const original = prototype[name];
+    prototype[name] = function(...args) { note(...args); return original.apply(this,args); };
   }
-  watch('drawElementsInstanced',(mode,count,type,offset,instances) => {
+  function drawn(count, instances) {
     calls.draws++;
     calls.instances += instances;
     calls.triangles += count/3*instances;
+  }
+  watch(HTMLCanvasElement.prototype,'getContext',type => { calls.contexts.push(type); });
+  const gl = WebGL2RenderingContext.prototype;
+  watch(gl,'drawElementsInstanced',(mode,count,type,offset,instances) => drawn(count,instances));
+  for (const name of ['drawElements','drawArrays','drawArraysInstanced','drawRangeElements']) watch(gl,name,() => { calls.draws++; });
+  watch(gl,'bufferData',(target,data) => { calls.uploads++; calls.bytes += data.byteLength; });
+  watch(gl,'bufferSubData',(target,offset,data) => { calls.uploads++; calls.bytes += data.byteLength; });
+  watch(gl,'createBuffer',() => { calls.buffers++; });
+  if (!window.GPUDevice) return;
+  const pass = GPURenderPassEncoder.prototype;
+  watch(pass,'drawIndexed',(count,instances = 1) => drawn(count,instances));
+  for (const name of ['draw','drawIndirect','drawIndexedIndirect','executeBundles']) watch(pass,name,() => { calls.draws++; });
+  watch(GPUQueue.prototype,'writeBuffer',(buffer,offset,data,from = 0,size) => {
+    // Typed arrays count in elements.
+    const bytes = size === undefined ? data.byteLength-from*(data.BYTES_PER_ELEMENT ?? 1) : size*(data.BYTES_PER_ELEMENT ?? 1);
+    const uniform = buffer.usage & GPUBufferUsage.UNIFORM;
+    calls[uniform ? 'uniformWrites' : 'uploads']++;
+    calls[uniform ? 'uniformBytes' : 'bytes'] += bytes;
   });
-  for (const name of ['drawElements','drawArrays','drawArraysInstanced','drawRangeElements']) watch(name,() => { calls.draws++; });
-  watch('bufferData',(target,data) => { calls.uploads++; calls.bytes += data.byteLength; });
-  watch('bufferSubData',(target,offset,data) => { calls.uploads++; calls.bytes += data.byteLength; });
-  watch('createBuffer',() => { calls.buffers++; });
+  watch(GPUQueue.prototype,'submit',() => { calls.submits++; });
+  for (const name of ['mapAsync','getMappedRange']) watch(GPUBuffer.prototype,name,() => { calls.uploads++; });
+  const device = GPUDevice.prototype;
+  watch(device,'createBuffer',d => { calls[d.usage & GPUBufferUsage.UNIFORM ? 'uniformBuffers' : 'buffers']++; });
+  watch(device,'createTexture',() => { calls.textures++; });
+  watch(device,'createRenderPipeline',() => { calls.pipelines++; });
 }
 
 // Point samples can be compared exactly. Release pages keep antialiasing.
 function pointSample() {
   const original = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function(type, options) {
-    return original.call(this,type,{...options,antialias:false});
+    return original.call(this,type,type === 'webgl2' ? {...options,antialias:false} : options);
+  };
+  if (!window.GPUDevice) return;
+  // Draw straight to the canvas in place of resolving four samples.
+  const device = GPUDevice.prototype, {createTexture,createRenderPipeline} = device;
+  device.createTexture = function(d) { return createTexture.call(this,{...d,sampleCount:1}); };
+  device.createRenderPipeline = function(d) { return createRenderPipeline.call(this,{...d,multisample:{count:1}}); };
+  const encoder = GPUCommandEncoder.prototype, {beginRenderPass} = encoder;
+  encoder.beginRenderPass = function(d) {
+    const colorAttachments = d.colorAttachments.map(({resolveTarget,...a}) => ({...a,view:resolveTarget,storeOp:'store'}));
+    return beginRenderPass.call(this,{...d,colorAttachments});
   };
 }
 
-async function open(t, width, height, ...scripts) {
+async function open(t, backend, width, height, ...scripts) {
   const page = await browser.newPage({viewport:{width,height}});
   const problems = [];
   page.on('pageerror',e => problems.push(e.message));
@@ -53,9 +84,12 @@ async function open(t, width, height, ...scripts) {
   page.on('request',r => { if (!/^(file|data|blob):/.test(r.url())) problems.push(r.url()); });
   t.after(async () => { await page.close(); });
   for (const script of [instrument,...scripts]) await page.addInitScript(script);
-  await page.goto(new URL('index.html',dist).href);
+  // WebGL 2 is the default, so open it as a visitor would.
+  await page.goto(new URL('index.html'+(backend === 'webgpu' ? '?renderer=webgpu' : ''),dist).href);
   await page.waitForFunction(() => window.diagnostic?.asleep || !document.querySelector('#failure').hidden,null,{timeout:15000});
   assert.equal(await page.textContent('#failure'),'');
+  assert.equal(await page.textContent('#backend'),{webgl2:'WebGL 2',webgpu:'WebGPU'}[backend]);
+  assert.deepEqual(await page.evaluate(() => calls.contexts),[backend]);
   return {page,problems};
 }
 
@@ -64,9 +98,16 @@ async function advance(page, steps) {
   const {data,summary} = await page.evaluate(steps => {
     let summary;
     for (const [delta,controls] of steps) summary = diagnostic.advance(delta,controls);
-    const {gl} = diagnostic.renderer, {drawingBufferWidth:w,drawingBufferHeight:h} = gl;
+    const canvas = document.querySelector('canvas'), {width:w,height:h} = canvas, {gl} = diagnostic.renderer;
     const pixels = new Uint8Array(w*h*4);
-    gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    if (gl) gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    else {
+      // Copy what the canvas shows, bottom row first like readPixels.
+      const copy = new OffscreenCanvas(w,h).getContext('2d',{willReadFrequently:true});
+      copy.drawImage(canvas,0,0);
+      const {data} = copy.getImageData(0,0,w,h);
+      for (let y = 0; y < h; y++) pixels.set(data.subarray(4*w*y,4*w*(y+1)),4*w*(h-1-y));
+    }
     let text = '';
     for (let i = 0; i < pixels.length; i += 8192) text += String.fromCharCode(...pixels.subarray(i,i+8192));
     return {data:btoa(text),summary};
@@ -97,113 +138,180 @@ function mirror(width, height) {
   return {session,oracle,step,setup:step(0)};
 }
 
-for (const [width,height] of [[640,400],[300,480]]) test('silhouettes, depth and shading match the host scene at '+width+'x'+height,async t => {
-  const {page,problems} = await open(t,width,height,pointSample);
-  const {session,oracle,step} = mirror(width,height);
-  for (const [name,steps] of Object.entries(views)) {
-    const {pixels,summary} = await advance(page,steps);
-    for (const [delta,controls] of steps) step(delta,controls);
-    assert.deepEqual(summary,JSON.parse(JSON.stringify(session.summary)),name+' telemetry');
-    if (name === 'burn') assert.ok(summary.ax && summary.ay && summary.az,'thrusters fire');
-    if (name === 'contact') assert.equal(summary.status,1);
-    const r = compare(oracle.render(),pixels);
-    t.diagnostic(name+' '+JSON.stringify(r));
-    assert.ok(r.covered > 250,name+' shows hardware');
-    assert.ok(r.outline <= Math.max(8,.001*r.covered),name+' outline');
-    assert.ok(r.shade <= Math.max(8,.005*r.covered),name+' depth and shading');
-  }
-  assert.deepEqual(problems,[]);
-  oracle.dispose();
-  session.dispose();
-});
-
-test('the comparison notices a missing depth test',async t => {
-  const {page} = await open(t,640,400,pointSample,() => {
-    const gl = WebGL2RenderingContext.prototype, enable = gl.enable;
-    gl.enable = function(flag) { if (flag !== this.DEPTH_TEST) enable.call(this,flag); };
+for (const backend of ['webgl2','webgpu']) {
+  for (const [width,height] of [[640,400],[300,480]]) test(backend+' silhouettes, depth and shading match the host scene at '+width+'x'+height,async t => {
+    const {page,problems} = await open(t,backend,width,height,pointSample);
+    const {session,oracle,step} = mirror(width,height);
+    for (const [name,steps] of Object.entries(views)) {
+      const {pixels,summary} = await advance(page,steps);
+      for (const [delta,controls] of steps) step(delta,controls);
+      assert.deepEqual(summary,JSON.parse(JSON.stringify(session.summary)),name+' telemetry');
+      if (name === 'burn') assert.ok(summary.ax && summary.ay && summary.az,'thrusters fire');
+      if (name === 'contact') assert.equal(summary.status,1);
+      const r = compare(oracle.render(),pixels);
+      t.diagnostic(name+' '+JSON.stringify(r));
+      assert.ok(r.covered > 250,name+' shows hardware');
+      assert.ok(r.outline <= Math.max(8,.001*r.covered),name+' outline');
+      assert.ok(r.shade <= Math.max(8,.005*r.covered),name+' depth and shading');
+    }
+    assert.deepEqual(problems,[]);
+    oracle.dispose();
+    session.dispose();
   });
-  const {session,oracle,step} = mirror(640,400);
-  const {pixels} = await advance(page,views.chase);
-  for (const args of views.chase) step(...args);
-  const r = compare(oracle.render(),pixels);
-  assert.ok(r.shade > .05*r.covered,JSON.stringify(r));
-  oracle.dispose();
-  session.dispose();
-});
 
-test('draws every node once per frame from buffers uploaded once',async t => {
-  const {page,problems} = await open(t,640,400);
-  const {session,oracle,setup} = mirror(640,400);
-  const expected = {draws:0,instances:0,triangles:0};
-  let bytes = 64, buffers = 1; // One identity matrix serves every plain mesh.
-  const indices = new Map();
-  for (const r of setup) {
-    if (r.op === 2) {
-      indices.set(r.id,r.indices.length);
-      bytes += r.vertices.byteLength+r.indices.byteLength;
-      buffers += 2;
+  test(backend+' comparison notices a missing depth test',async t => {
+    const {page} = await open(t,backend,640,400,pointSample,() => {
+      const gl = WebGL2RenderingContext.prototype, enable = gl.enable;
+      gl.enable = function(flag) { if (flag !== this.DEPTH_TEST) enable.call(this,flag); };
+      if (!window.GPUDevice) return;
+      const device = GPUDevice.prototype, {createRenderPipeline} = device;
+      device.createRenderPipeline = function(d) {
+        return createRenderPipeline.call(this,{...d,depthStencil:{...d.depthStencil,depthCompare:'always'}});
+      };
+    });
+    const {session,oracle,step} = mirror(640,400);
+    const {pixels} = await advance(page,views.chase);
+    for (const args of views.chase) step(...args);
+    const r = compare(oracle.render(),pixels);
+    assert.ok(r.shade > .05*r.covered,JSON.stringify(r));
+    oracle.dispose();
+    session.dispose();
+  });
+
+  test(backend+' draws every node once per frame from buffers uploaded once',async t => {
+    const {page,problems} = await open(t,backend,640,400);
+    const {session,oracle,setup} = mirror(640,400);
+    const expected = {draws:0,instances:0,triangles:0};
+    let bytes = 64, buffers = 1; // One identity matrix serves every plain mesh.
+    const indices = new Map();
+    for (const r of setup) {
+      if (r.op === 2) {
+        indices.set(r.id,r.indices.length);
+        bytes += r.vertices.byteLength+r.indices.byteLength;
+        buffers += 2;
+      }
+      if (r.op === 4 || r.op === 5) {
+        const count = r.op === 5 ? r.matrices.length/16 : 1;
+        expected.draws++;
+        expected.instances += count;
+        expected.triangles += count*indices.get(r.geometry)/3;
+        if (r.op === 5) { bytes += r.matrices.byteLength; buffers++; }
+      }
     }
-    if (r.op === 4 || r.op === 5) {
-      const count = r.op === 5 ? r.matrices.length/16 : 1;
-      expected.draws++;
-      expected.instances += count;
-      expected.triangles += count*indices.get(r.geometry)/3;
-      if (r.op === 5) { bytes += r.matrices.byteLength; buffers++; }
+    const before = await page.evaluate(() => ({...calls}));
+    assert.equal(before.bytes,bytes);
+    assert.equal(before.uploads,buffers);
+    assert.equal(before.buffers,buffers);
+    const steps = [command(3),...burn(0,60),command(7),...burn(32|4,19)];
+    const {summary} = await advance(page,steps);
+    assert.ok(summary.ticks > 200);
+    const now = await page.evaluate(() => ({...calls,reported:diagnostic.stats,own:{...diagnostic.renderer.uploads}}));
+    for (const key of Object.keys(expected)) assert.equal(now[key]-before[key],steps.length*expected[key],key);
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','pipelines']) assert.equal(now[key],before[key],key);
+    assert.deepEqual(now.own,{count:now.uploads,bytes:now.bytes});
+    const gpu = backend === 'webgpu', uniforms = gpu ? 256*(1+expected.draws) : 0;
+    assert.equal(now.uniformWrites-before.uniformWrites,gpu ? steps.length : 0);
+    assert.equal(now.uniformBytes-before.uniformBytes,steps.length*uniforms);
+    assert.equal(now.submits-before.submits,gpu ? steps.length : 0);
+    assert.equal(now.uniformBuffers,gpu ? 1 : 0);
+    assert.deepEqual(now.reported,expected);
+    t.diagnostic(JSON.stringify({...expected,bytes,buffers,uniformBytesPerFrame:uniforms,pipelines:now.pipelines}));
+    assert.deepEqual(problems,[]);
+    oracle.dispose();
+    session.dispose();
+  });
+
+  test(backend+' flies from the keyboard, sleeps when paused and survives a lost '+(backend === 'webgpu' ? 'device' : 'context'),async t => {
+    const {page,problems} = await open(t,backend,1000,640);
+    const wait = fn => page.waitForFunction(fn,null,{timeout:15000});
+    const asleep = async () => {
+      await wait(() => diagnostic.asleep);
+      const draws = await page.evaluate(() => calls.draws);
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await page.evaluate(() => calls.draws),draws);
+    };
+    await asleep();
+    const standby = await page.screenshot();
+    await page.keyboard.press('w'); // A tap between ticks still counts.
+    await wait(() => diagnostic.session.summary.reserve < 12);
+    await page.keyboard.press('g');
+    await wait(() => diagnostic.session.summary.pilot === 1 && diagnostic.session.summary.ticks > 20);
+    await page.keyboard.press('Space');
+    await wait(() => diagnostic.session.summary.pause);
+    await asleep();
+    const paused = await page.screenshot();
+    assert.ok(!paused.equals(standby),'the visible page changed');
+    writeFileSync(new URL('paused-'+backend+'.png',captures),paused);
+
+    const first = await advance(page,views.chase);
+    const lost = await page.evaluate(() => calls.uploads);
+    if (backend === 'webgpu') {
+      await page.evaluate(() => { window.old = diagnostic.renderer.device; old.destroy(); });
+      await wait(() => diagnostic.renderer.device && diagnostic.renderer.device !== old && diagnostic.stats.draws);
+    } else await page.evaluate(() => new Promise(done => {
+      const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
+      gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
+      gl.canvas.addEventListener('webglcontextrestored',() => done());
+      extension.loseContext();
+    }));
+    assert.equal(await page.evaluate(() => calls.uploads),2*lost,'everything uploads again');
+    const second = await advance(page,views.chase);
+    // On Metal the first frames of a new device differ by up to 3 levels in
+    // about 20 pixels of 640,000, then match. WebGL has no such difference.
+    let changed = 0, largest = 0;
+    for (let i = 0; i < first.pixels.length; i += 4) {
+      const off = Math.max(...[0,1,2].map(k => Math.abs(first.pixels[i+k]-second.pixels[i+k])));
+      if (off) changed++;
+      largest = Math.max(largest,off);
     }
+    t.diagnostic('restored '+JSON.stringify({changed,largest}));
+    assert.ok(backend === 'webgpu' ? changed <= 100 && largest <= 4 : !changed,'the restored image matches');
+    await page.setViewportSize({width:420,height:700});
+    await wait(() => document.querySelector('canvas').width === 420);
+    await page.getByRole('button',{name:'Scope'}).click();
+    await wait(() => diagnostic.session.summary.camera === 1);
+    assert.deepEqual(problems,[]);
+  });
+}
+
+test('the header switches APIs in both directions from the offline file',async t => {
+  const {page,problems} = await open(t,'webgl2',1000,640);
+  for (const [mode,name] of [['webgpu','WebGPU'],['webgl2','WebGL 2']]) {
+    await page.getByRole('button',{name:'Use '+name}).click();
+    await page.waitForURL('**/index.html?renderer='+mode);
+    await page.waitForFunction(() => window.diagnostic?.asleep,null,{timeout:15000});
+    assert.equal(await page.textContent('#backend'),name);
+    assert.deepEqual(await page.evaluate(() => calls.contexts),[mode]);
   }
-  const before = await page.evaluate(() => ({...calls}));
-  assert.equal(before.bytes,bytes);
-  assert.equal(before.uploads,buffers);
-  assert.equal(before.buffers,buffers);
-  const steps = [command(3),...burn(0,60),command(7),...burn(32|4,19)];
-  const {summary} = await advance(page,steps);
-  assert.ok(summary.ticks > 200);
-  const now = await page.evaluate(() => ({...calls,reported:diagnostic.stats}));
-  for (const key of Object.keys(expected)) assert.equal(now[key]-before[key],steps.length*expected[key],key);
-  for (const key of ['uploads','bytes','buffers']) assert.equal(now[key],before[key],key);
-  assert.deepEqual(now.reported,expected);
-  t.diagnostic(JSON.stringify({...expected,bytes,buffers}));
   assert.deepEqual(problems,[]);
-  oracle.dispose();
-  session.dispose();
 });
 
-test('flies from the keyboard, sleeps when paused and survives context loss',async t => {
-  const {page,problems} = await open(t,1000,640);
-  const wait = fn => page.waitForFunction(fn,null,{timeout:15000});
-  const asleep = async () => {
-    await wait(() => diagnostic.asleep);
-    const draws = await page.evaluate(() => calls.draws);
-    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-    assert.equal(await page.evaluate(() => calls.draws),draws);
-  };
-  await asleep();
-  const standby = await page.screenshot();
-  await page.keyboard.press('w'); // A tap between ticks still counts.
-  await wait(() => diagnostic.session.summary.reserve < 12);
-  await page.keyboard.press('g');
-  await wait(() => diagnostic.session.summary.pilot === 1 && diagnostic.session.summary.ticks > 20);
-  await page.keyboard.press('Space');
-  await wait(() => diagnostic.session.summary.pause);
-  await asleep();
-  const paused = await page.screenshot();
-  assert.ok(!paused.equals(standby),'the visible page changed');
-  writeFileSync(new URL('paused.png',captures),paused);
+// Open a page that should fail. Report its message and the contexts it made.
+async function refused(t, query, script = () => {}) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  for (const each of [instrument,script]) await page.addInitScript(each);
+  await page.goto(new URL('index.html'+query,dist).href);
+  await page.waitForFunction(() => !document.querySelector('#failure').hidden,null,{timeout:15000});
+  return {message:await page.textContent('#failure'),contexts:await page.evaluate(() => calls.contexts)};
+}
 
-  const first = await advance(page,views.chase);
-  await page.evaluate(() => new Promise(done => {
-    const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
-    gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
-    gl.canvas.addEventListener('webglcontextrestored',() => done());
-    extension.loseContext();
-  }));
-  const second = await advance(page,views.chase);
-  assert.ok(second.pixels.equals(first.pixels),'the restored image is identical');
-  await page.setViewportSize({width:420,height:700});
-  await wait(() => diagnostic.renderer.gl.canvas.width === 420);
-  await page.getByRole('button',{name:'Scope'}).click();
-  await wait(() => diagnostic.session.summary.camera === 1);
-  assert.deepEqual(problems,[]);
+test('a WebGPU request never falls back, and unknown backends are refused',async t => {
+  const noAdapter = () => { GPU.prototype.requestAdapter = async () => null; };
+  const noGPU = () => { Object.defineProperty(Navigator.prototype,'gpu',{value:undefined}); };
+  for (const script of [noAdapter,noGPU]) {
+    assert.deepEqual(await refused(t,'?renderer=webgpu',script),{message:'WebGPU is unavailable',contexts:[]});
+  }
+  assert.deepEqual(await refused(t,'?renderer=metal'),{message:'Unknown rendering mode',contexts:[]});
+});
+
+test('a WebGPU validation error reaches the page',async t => {
+  const {message,contexts} = await refused(t,'?renderer=webgpu',() => {
+    const device = GPUDevice.prototype, {createShaderModule} = device;
+    device.createShaderModule = function(d) { return createShaderModule.call(this,{code:d.code+'nonsense'}); };
+  });
+  assert.match(message,/shader|nonsense/i);
+  assert.deepEqual(contexts,['webgpu']);
 });
 
 test('the page holds no Three.js and refers to nothing external',() => {
