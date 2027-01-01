@@ -379,9 +379,10 @@ impl Function {
             // OutReady refers to a call that must survive. Its target
             // has an output parameter, so cannot be an inline candidate.
             if (op == OutAddr || op == OutReady) && s.x < self.params { return skip }
-            // remap_args carries closure captures. Raw reads have only
-            // instruction operands, already remapped by renumber.
-            if single && (op == MakeClosure || op == PtrOffset || op == PtrLoad) { continue }
+            // remap_args carries closure captures. renumber handles raw
+            // and atomic operands, preserving the memory ordering.
+            if single && (op == MakeClosure || op == PtrOffset || op == PtrLoad ||
+                op == AtomicLoad || op == AtomicStore) { continue }
             if op == Jump || op == Branch || op == Trap || (op >= Label && op <= ToFloat) ||
                 op == OutAddr || op == OutReady || (op >= FunctionRef && op <= AlignOf) ||
                 (op >= SysNew && op <= WorkerJoin) || op == ArrayClone { continue }

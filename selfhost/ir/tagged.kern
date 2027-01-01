@@ -11,6 +11,12 @@ func variant_call(o: edit[str.String], ty: usize, which: usize) {
 }
 
 impl Layout {
+    // A single full-width integer needs neither type punning nor padding.
+    func integer_payload(view self) -> bool {
+        return self.Fields.len() == 1usize && self.ABI.Alignment == 8usize && self.ABI.Size == 16usize &&
+            self.Offsets.as_view()[0usize] == 8usize && (self.Fields.as_view()[0usize] == U64 || self.Fields.as_view()[0usize] == S64)
+    }
+
     func tag_type(view self, o: edit[str.String]) {
         if self.Count > 256usize { o.push_str("i16") } else { o.push_str("i8") }
     }
@@ -192,10 +198,29 @@ impl Function {
             return
         }
         if s.op == Variant {
+            // Avoid an aggregate freeze on both sides of the inlined
+            // return join so LLVM can promote tag and payload separately.
+            scalar := s.origin != 0usize && layouts.get(s.ty - Aggregate).integer_payload()
+            if scalar && s.y != 0usize {
+                ref(o, "  %word.", i)
+                ref(o, " = freeze i64 %v", self.Args.as_view()[s.x])
+                ref(o, "\n  %tag.", i)
+                ref(o, " = insertvalue %t", s.ty)
+                o.push_str(" zeroinitializer, ")
+                layouts.get(s.ty - Aggregate).tag_type(o)
+                ref(o, " ", s.z)
+                o.push_str(", 0\n")
+                result_name(o, i)
+                ref(o, "insertvalue %t", s.ty)
+                ref(o, " %tag.", i)
+                ref(o, ", i64 %word.", i)
+                o.push_str(", 1, 0\n")
+                return
+            }
             result_name(o, i)
-            if layouts.get(s.ty - Aggregate).Fields.len() == 0usize {
-                // The tag is the only data. Retain the layout's empty
-                // payload array and the same tag width used by Tag.
+            if scalar || layouts.get(s.ty - Aggregate).Fields.len() == 0usize {
+                // The tag is the only data. Retain the layout's payload
+                // array and the same tag width used by Tag.
                 ref(o, "insertvalue %t", s.ty)
                 o.push_str(" zeroinitializer, ")
                 layouts.get(s.ty - Aggregate).tag_type(o)

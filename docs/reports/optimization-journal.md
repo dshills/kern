@@ -6898,3 +6898,48 @@ repeatable warm Linux gain.
 Rejected a separate 33rd object for line and call-site data. It missed
 three objects per edit instead of two and slowed both Linux affected
 workloads in all six pairs, 122.27 → 123.65 and 103.11 → 105.19 ms.
+
+## 2027-01-01 · Inline single-use atomic helpers and word variants
+
+Allow single-use helpers containing atomic loads and stores through the
+existing operand remapper. Preserve ordering. For inlined tagged returns
+with one full-width integer payload, freeze the word before constructing
+the aggregate. LLVM can then promote the two fields independently.
+The layout and calling convention stay unchanged.
+
+Linux Ryzen, release builds from the self-hosted driver before and after,
+one warmup then 24 alternating pairs, median internal ms. The 8M queue
+went from 8.15 to 6.63 and its failure twin from 8.19 to 6.58 (1,024
+expected failures). The 50M ring went from 50.55 to 49.47. All 24 pairs
+favored the candidate in each workload. Matching operation counts and
+checksums throughout. Separate Clang 18 -O2 harness runs gave 7.70 to
+6.94, 7.64 to 6.67 and 50.52 to 49.43. Loaded M4 driver medians moved
+14.23 to 10.97, 12.70 to 11.11 and 55.53 to 54.59, with just 17, 16
+and 14 wins. These are single-process workloads, not contention results.
+
+Both hosts reproduced the compiler byte for byte across stages and passed
+235 internal tests in debug and release, focused ordering and layout
+checks and the six affected run fixtures. Of 614 LLVM comparisons, 576
+matched exactly, 19 retained diagnostics and 19 changed IR. Rejected
+a broader i128 return experiment despite Linux queue and B-tree gains.
+It changed the ABI and Mac timings were inconsistent.
+
+## 2027-01-01 · Remaining compile costs
+
+Linux, fixed inputs and warm runtime, one warmup and five rounds.
+krg release median 204.02 ms (198.37–221.00), six verified queries.
+Worker first request 100.22 ms, failure and repair 9.19 and 9.26 ms.
+Scale-one generated workload debug/release 94.89/275.07 ms versus
+Go 1.27.3 at 210.60/410.74. Release still misses 250 ms.
+
+Two rejected changes to 63-way debug partitioning on Linux. Grouping
+by size improved first request 482.67 to 472.40 ms but slowed distributed
+edits 82.72 to 94.08 (10/52 wins). Byte-based line tables moved 82.26
+to 83.23 (18/52 wins) and first request 468.76 to 483.02.
+
+LLVM 18 InstCombine experiments, eight rotating rounds after warmup.
+Baseline, disabling sinking, disabling negator and limiting aggressive
+scans to 16 respectively gave 276.89/271.87/277.42/273.76 ms generated,
+297.96/297.50/299.85/300.96 kawk and 217.79/200.62/205.47/205.47 krg
+(including its sibling sources). No general win worth changing emitted
+code or depending on internal LLVM switches.
