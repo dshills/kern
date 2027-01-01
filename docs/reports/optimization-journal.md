@@ -3770,3 +3770,33 @@ Mac prelaunch checks and Go test lint passed. Keep the existing driver.
 Only kawk showed a convincing direction on this Mac. Repeat on quiet
 Apple silicon before accepting the additional process lifecycle and
 failure handling. The generated release build still exceeds 250 ms.
+
+### Keep the Linux worker and partition limits
+
+Ryzen 9800X3D, same three cases and toolchain as the startup trial.
+One warmup per configuration followed by six rounds in rotating order.
+Each of 210 builds ran with its corresponding output check. Warm runtime,
+no application cache. Medians in ms.
+
+| Stock worker cap | 8 | 10 | 12 | 14 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scale 1 debug | 107.53 | 104.18 | 104.10 | 103.07 | 103.04 |
+| Scale 1 release | 522.38 | 518.85 | 366.51 | 400.06 | 312.98 |
+| krg release | 214.02 | 222.61 | 223.07 | 229.90 | 218.16 |
+| kawk release | 379.04 | 342.81 | 326.90 | 321.29 | 307.55 |
+
+Tried twice as many partitions as workers in a scratch compiler. Scale 1
+took 361.35 ms at 10 workers and 338.76 at 16 versus 307.87 on stock
+16. To isolate partitioning, held the object queue at 16 workers and
+varied the release plan ceiling independently in the same compiler.
+
+| Partition ceiling | 16 | 20 | 24 | 28 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scale 1 release | 308.28 | 346.54 | 321.83 | 332.79 | 346.17 |
+| krg release | 222.44 | 223.68 | 231.09 | 217.16 | 232.33 |
+| kawk release | 312.28 | 313.64 | 313.67 | 318.02 | 318.79 |
+
+Separate execve traces counted Clang IR invocations. Scale 1 reached
+every ceiling. kawk stopped at 17 and krg always used nine. The krg
+spread illustrates run variability. Neither sweep justifies a change.
+Next investigate work inside the slowest unit before adding more jobs.
