@@ -3564,3 +3564,30 @@ so initial contention no longer counts against the requested timeout.
 Preserve the original deadline before considering integration. The
 proposed linked JIT supervisor also needs independent protocol and
 isolation checks before it can replace any existing execution path.
+
+### Channel notification experiments
+
+Kept the current implementation and added coverage for expired timed
+receivers alongside permanent receivers, mixed blocking and polling,
+and the visibility of writes before close. The expanded fixture passed
+three Mac harness runs and 100 debug plus 100 release runs on Linux.
+
+In scratch, restored the timeout origin to function entry in 640af851.
+Then compared six producers and six consumers (two timed) sending 48,000
+values. Verified totals every time. With two warmups and 14 alternating
+Linux pairs, limiting notifications by the queue contents improved a
+64-slot queue from 8.13 to 6.66 ms but slowed a single slot from 104.95
+to 126.91 ms. Allowing a notification for any unsignalled waiter took
+8.56 → 6.74 ms at 64 and 98.78 → 88.01 ms at one. After consolidating
+the wake paths, the same policy on a loaded M4 Pro took 54.33 → 14.77
+ms at 64 but 53.95 → 125.92 ms at one (16 pairs, all one-slot pairs
+slower). Special handling for one slot, moving the signal after unlock,
+and simpler registration under lock failed to produce consistent wins.
+An initial scratch registration edit missed the untimed receive path
+and was excluded. The corrected version lost 10/14 Linux four-slot pairs.
+
+On Linux, six-worker krg and ksearch searched 1,346 Kern files for
+`func main` and returned all 666 matching paths checked against Python.
+Over 32 alternating pairs the consolidated policy won 16 and 17 pairs
+respectively. No application speedup established. The Mac results are
+sensitive to scheduling under load and need quiet-host confirmation.

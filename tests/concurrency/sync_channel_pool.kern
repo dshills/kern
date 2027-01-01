@@ -13,6 +13,8 @@
 //    woken senders retain ownership of their unsent nocopy values, and the
 //    already queued values stay intact until drained in FIFO order.
 // 4. Closing an empty channel releases both timed receivers.
+// 5. Expired timed receives leave other receivers able to wake.
+// 6. Mixed blocking and polling operations preserve the sum and publish close.
 module cc
 import "std/sync"
 
@@ -475,6 +477,157 @@ func close_with_full_sender() {
     println()
 }
 
+func wait_one_value(ch: view[sync.Channel[u64]], ready: view[sync.WaitGroup]) -> u64 {
+    ready.done()
+    match ch.recv() {
+        Some(v) => { return v }
+        None => { trap() }
+    }
+    trap()
+}
+
+func timeout_once(ch: view[sync.Channel[u64]]) -> u64 {
+    match ch.recv_ns(2000000u64) {
+        Some(v) => { trap() }
+        None => { return 1u64 }
+    }
+    trap()
+}
+
+// Timed receivers that expire while permanent receivers stay parked must
+// leave the channel's waiter/wakeup accounting exact so later sends wake
+// every remaining receiver.
+func timed_timeout_leaves_waiter_wakeable() {
+    ch := sync.Channel[u64].new(2usize)
+    perm_ready := sync.WaitGroup.new()
+    perm_ready.add(2u32)
+    var sum: u64 = 0u64
+    with perm := thread.scope() {
+        match perm.spawn(wait_one_value, ch, perm_ready) {
+            Ok(w1) => {
+                match perm.spawn(wait_one_value, ch, perm_ready) {
+                    Ok(w2) => {
+                        perm_ready.wait()
+                        with timed := thread.scope() {
+                            for i in 0usize..2usize {
+                                match timed.spawn(timeout_once, ch) {
+                                    Ok(handle) => drop(handle)
+                                    Err(e) => trap()
+                                }
+                            }
+                        }
+                        match ch.try_send(31u64) {
+                            Ok(u) => { }
+                            Err(v) => { trap() }
+                        }
+                        match ch.send(39u64) {
+                            Ok(u) => { }
+                            Err(v) => { trap() }
+                        }
+                        sum = w1.get() + w2.get()
+                    }
+                    Err(e) => { ch.close(); trap() }
+                }
+            }
+            Err(e) => { ch.close(); trap() }
+        }
+    }
+    if sum != 70u64 { trap() }
+    print_str("timed timeout wake: ")
+    print_u64(sum)
+    println()
+}
+
+func mixed_producer(ch: view[sync.Channel[u64]], count: u64) -> u64 {
+    var i: u64 = 1u64
+    while i <= count {
+        if (i & 1u64) == 0u64 {
+            match ch.try_send(i) {
+                Ok(u) => { }
+                Err(v) => {
+                    match ch.send(v) {
+                        Ok(u2) => { }
+                        Err(v2) => { trap() }
+                    }
+                }
+            }
+        } else {
+            match ch.send(i) {
+                Ok(u) => { }
+                Err(v) => { trap() }
+            }
+        }
+        i = i + 1u64
+    }
+    return count
+}
+
+func mixed_consumer(ch: view[sync.Channel[u64]], close_flag: view[Atomic[u64]], sum: view[Atomic[u64]]) -> u64 {
+    var local: u64 = 0u64
+    var step: u64 = 0u64
+    while true {
+        step = step + 1u64
+        if (step & 3u64) == 0u64 {
+            match ch.try_recv() {
+                Some(v) => { local = local + v; continue }
+                None => { }
+            }
+        }
+        if (step & 3u64) == 1u64 {
+            match ch.recv_ns(50000u64) {
+                Some(v) => { local = local + v }
+                None => {
+                    if ch.is_closed() && ch.len() == 0usize {
+                        if close_flag.load(Ordering.relaxed) != 1u64 { trap() }
+                        break
+                    }
+                }
+            }
+        } else {
+            match ch.recv() {
+                Some(v) => { local = local + v }
+                None => {
+                    if close_flag.load(Ordering.relaxed) != 1u64 { trap() }
+                    break
+                }
+            }
+        }
+    }
+    old := sum.fetch_add(local, Ordering.seq_cst)
+    return local
+}
+
+func mixed_try_and_close_hb() {
+    ch := sync.Channel[u64].new(3usize)
+    close_flag := Atomic[u64].new(0u64)
+    sum := Atomic[u64].new(0u64)
+    with cons := thread.scope() {
+        for i in 0usize..3usize {
+            match cons.spawn(mixed_consumer, ch, close_flag, sum) {
+                Ok(handle) => drop(handle)
+                Err(e) => trap()
+            }
+        }
+        with prods := thread.scope() {
+            for i in 0usize..3usize {
+                match prods.spawn(mixed_producer, ch, 120u64) {
+                    Ok(handle) => drop(handle)
+                    Err(e) => trap()
+                }
+            }
+        }
+        // Relaxed store before close must be visible to receivers observing None.
+        close_flag.store(1u64, Ordering.relaxed)
+        ch.close()
+    }
+    // 3 * (1 + ... + 120) = 3 * 7260 = 21780
+    got := sum.load(Ordering.seq_cst)
+    if got != 21780u64 { trap() }
+    print_str("mixed try close hb: ")
+    print_u64(got)
+    println()
+}
+
 // every value sent is received exactly once, FIFO holds over wraparound,
 // and closing with blocked senders on a full channel retains ownership
 func main() -> i32 {
@@ -482,5 +635,7 @@ func main() -> i32 {
     pool()
     fifo_wraparound()
     close_with_full_sender()
+    timed_timeout_leaves_waiter_wakeable()
+    mixed_try_and_close_hb()
     return 0i32
 }

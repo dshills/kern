@@ -2,3 +2,5 @@ recv_ns close wakeup: 2
 2400
 fifo wraparound: 14 30
 close full sender: 203 204 101 102
+timed timeout wake: 70
+mixed try close hb: 21780
