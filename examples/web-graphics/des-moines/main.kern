@@ -1290,8 +1290,11 @@ func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
         b.send(s, 0u32)?
     }
     // Dry concrete return between the promenade and the first spill bay.
-    beam(b, soffit, scene.xyz(54.0f32, 0.9f32, -445.0f32), scene.xyz(64.0f32, 0.9f32, -443.5f32), 3.2f32, 5.0f32)
-    beam(b, cream, scene.xyz(64.0f32, 0.9f32, -443.5f32), scene.xyz(82.0f32, 0.9f32, -443.0f32), 3.2f32, 8.0f32)
+    // Step the overlapping slabs by 3 cm to keep their tops distinct.
+    beam(b, soffit, scene.xyz(54.0f32, 0.87f32, -445.0f32), scene.xyz(64.0f32, 0.87f32, -443.5f32), 3.2f32, 5.0f32)
+    beam(b, cream, scene.xyz(64.0f32, 0.9f32, -443.5f32), scene.xyz(82.35f32, 0.9f32, -443.0f32), 3.2f32, 8.0f32)
+    // A low wing wall carries the exposed edge of the spillway down to the river.
+    b.box(soffit, 81.65f32, 0.2f32, -435.5f32, 1.2f32, 1.8f32, 8.5f32)
     for j in 0usize..24usize {
         x := 82.0f32 + 4.125f32 * f32(j)
         xx := x + 4.125f32

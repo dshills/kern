@@ -454,9 +454,24 @@ const promenadeBanks = [
   },
 ];
 const returns = [...boxes(0, 16), ...boxes(0, 15)]
-  .filter((m) => Math.abs(m[13] - 0.9) < 0.01 && Math.abs(m[5] - 3.2) < 0.01)
+  .filter((m) => Math.abs(m[13] - 0.9) < 0.05 && Math.abs(m[5] - 3.2) < 0.01)
   .map((m) => unitBox(new Matrix4().fromArray(m)));
 assert.equal(returns.length, 2);
+const slabTops = returns.map((box) => box.center.y + box.halfSize.y);
+assert.ok(Math.abs(slabTops[0] - slabTops[1]) > 0.02, 'Coplanar return slabs');
+const wing = boxes(0, 16).find((m) => Math.abs(m[12] - 81.65) < 0.01 && Math.abs(m[14] + 435.5) < 0.01);
+assert.ok(wing, 'Missing spillway wing wall');
+const westSupport = [...returns, unitBox(new Matrix4().fromArray(wing))];
+for (let j = 1; j < sheetRows; j++) {
+  const a = sheetPoint(0, j - 1), b = sheetPoint(0, j);
+  for (let k = 0; k <= 10; k++) {
+    const t = k / 10;
+    const y = a.y + t * (b.y - a.y) + Math.abs(reachOf(a.d + t * (b.d - a.d)));
+    if (y <= 0) continue;
+    const p = new Vector3(a.x, y, a.z + t * (b.z - a.z));
+    assert.ok(westSupport.some((box) => box.containsPoint(p)), 'Open spillway edge at ' + p.toArray());
+  }
+}
 const inWall = (p) => p.y >= -1.7 && p.y <= 2.6 && promenadeBanks.some(({wall}) => sdSurface(wall, p.x, p.z) <= 0);
 // Check between the vertices as well, where a chord can cut a bend.
 const along = (a, b) => [0, 0.25, 0.5, 0.75, 1].map((f) => a.clone().lerp(b, f));
@@ -522,7 +537,7 @@ for (const [bankIdx, bank] of promenadeBanks.entries()) {
     assert.ok(gap < 4.6, `Oversized post span (${gap.toFixed(2)} m) on ${bank.name} bank`);
   }
   if (bankIdx === 0) {
-    // Untouched dry concrete return (54,-445)->(64,-443.5) remains seated in the west wall.
+    // Dry concrete return (54,-445)->(64,-443.5) remains seated in the west wall.
     const ret = boxes(0, 16).find((m) => Math.abs(m[12] - 59) < 0.1 && Math.abs(m[13] - 0.9) < 0.05);
     assert.ok(ret, 'Missing dry concrete return');
     const hx = [ret[0] * 0.5, ret[2] * 0.5],
