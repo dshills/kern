@@ -1,0 +1,120 @@
+# Is it worth keeping filtered HDR maps for palettes that come back?
+
+Three.js filters each new environment map into a cube, one blurred level for
+each roughness. [Spline Flight](../../../examples/web-graphics/spline-flight/README.md)
+cycles through three palettes, so after three taps it filters maps that it has
+filtered before. This tries a host that keeps the last three.
+
+**Keep the current renderer for Spline Flight.** On WebGPU, returning to a
+cached palette took 0.5 ms of GPU time compared with 20.1 ms for a fresh
+filtering pass. Each palette still needs that pass on first use. Keeping
+three maps adds about 8 MiB of texture storage, and the fastest version
+depends on Three.js noticing a tiny change in lighting intensity.
+
+Look again if a scene switches between a few maps while it moves, or if taps
+visibly stutter on a phone.
+
+```sh
+npm --prefix examples/web-graphics ci             # once
+npm --prefix examples/web-graphics run spline-flight
+node bench/scene/reuse/bench.mjs --smoke          # pictures and memory, 10 seconds
+node bench/scene/reuse/bench.mjs                  # and times, 100 seconds
+```
+
+Add `webgpu` or `webgl2` for one backend and `-o FILE.json` to keep the samples.
+It uses installed Chrome, headless and offline, with no server. The times need an
+otherwise idle machine. It uses the [HDR benchmark](../environment/README.md)
+for clicks and timing. Main-thread times measure elapsed time in the host
+callback, including scheduling delays.
+
+## What is compared
+
+[view.mjs](view.mjs) takes the place of the host's `scene-view.mjs` when the page is
+bundled. Nothing in the host or the demo changes.
+
+| | What a returning map does |
+| --- | --- |
+| Ordinary | The host as it ships: one texture, filtered again |
+| Another object | `scene.environment` becomes the kept texture |
+| Behind one node | The same, but materials refer to one `scene.environmentNode`, whose texture is exchanged |
+| Map withheld | The palette changes and the map is dropped. The least a change can cost |
+
+A map counts as the same only if all its numbers are equal. The pool holds
+three. A fourth map overwrites the least recently used texture and cube.
+
+## Results
+
+Apple M4 Pro, macOS arm64, headless Chrome 159.0.8154.113, Three.js 0.188.0,
+canvas of 1022 × 768. Two fresh pages for each column and backend, with 20
+changes to a map already filtered (the last column has 24). WebGPU splits
+those samples evenly between GPU timestamps and completion notifications,
+so its GPU timer and completion rows each have 10 returning changes per
+mode and 12 withheld maps. **The machine was
+busy**, with a one-minute load of 12 to 27 on 14 cores. Medians in ms, with the
+range in brackets.
+
+| WebGPU | Ordinary | Another object | Behind one node | Map withheld |
+| --- | ---: | ---: | ---: | ---: |
+| Main thread: whole host frame | 1.2 (1.0 to 1.5) | 6.7 (6.2 to 7.6) | 0.5 (0.3 to 0.7) | 0.4 (0.4 to 0.6) |
+| GPU timer | 20.1 (18.3 to 21.9) | 0.5 (0.5 to 0.5) | 0.5 (0.5 to 0.6) | 0.4 (0.2 to 0.5) |
+| frame start to GPU done | 22.3 (20.2 to 24.3) | 8.8 (8.4 to 9.4) | 1.9 (1.4 to 2.1) | 1.6 (1.4 to 2.0) |
+| the same, next frame | 5.7 (3.1 to 9.4) | 1.5 (1.2 to 2.1) | 1.5 (1.3 to 1.8) | 1.3 (1.1 to 1.5) |
+
+| WebGL 2 | Ordinary | Another object | Behind one node | Map withheld |
+| --- | ---: | ---: | ---: | ---: |
+| Main thread: whole host frame | 0.9 (0.6 to 4.1) | 10.4 (9.2 to 11.7) | 0.5 (0.3 to 0.6) | 0.5 (0.2 to 2.5) |
+| frame start to GPU done | 27.6 (20.1 to 32.9) | 13.1 (12.0 to 14.5) | 2.5 (2.3 to 2.7) | 2.7 (1.7 to 6.8) |
+| the same, next frame | 11.6 (4.2 to 16.5) | 2.2 (1.9 to 2.3) | 2.2 (2.0 to 2.4) | 2.2 (1.4 to 5.8) |
+
+[Every sample](m4-pro.json). Reproduce the tables with
+`node bench/scene/reuse/bench.mjs --report bench/scene/reuse/m4-pro.json`.
+
+| Textures on the GPU | Ordinary | Pool of three |
+| --- | ---: | ---: |
+| WebGPU | 54.26 MiB | 62.29 MiB |
+| WebGL 2, without renderbuffers | 18.33 MiB | 26.36 MiB |
+
+Each kept map takes 4.01 MiB, nearly all of it the filtered cube: Three.js makes
+its faces 256 pixels wide even for this 64 × 32 map. Sizes are computed from the
+calls that allocate textures. What the driver adds is not known. The pool also
+keeps 24 KB of numbers per map on the CPU, to compare.
+
+## Two traps
+
+- **The obvious way is slow.** A texture assigned to `scene.environment` becomes
+  part of each material's identity. Another one makes Three.js rebuild its
+  materials, 7 to 10 ms on the main thread for every change, even to a map it knows.
+- **The fast way can be wrong.** Three.js binds textures again only for objects
+  that it sees change, and it does not check whether the environment was
+  exchanged. The palettes of Spline Flight hide this, since they change materials
+  too. With only the map changed, 15 of 32 pictures were wrong on both backends.
+  The prototype gives each map an `environmentIntensity` that differs from 1 by
+  less than the shader's float can hold. That is enough for Three.js to notice. This
+  behavior could change with a Three.js upgrade.
+
+## What is checked
+
+Both pool modes passed on both backends. The run fails otherwise.
+
+- **Pictures.** 32 states have exactly the same pixels as in the ordinary host,
+  each in the first frame after its change: real clicks through all palettes
+  twice, changes of the map alone, and a map in which one of 6,144 numbers
+  differs. Different maps must also look different.
+- **Lifetime.** Ten new maps in a row do not raise memory above three maps. One
+  that was pushed out is filtered again and looks as before. Removing the
+  environment frees the pool, and disposing of the host leaves no texture.
+- **A lost renderer.** The host's recovery path brings back the same picture.
+  Kept maps are filtered again for the new renderer when they are next used.
+
+The mode `?reuse=unmarked` leaves the trick out, and its wrong pictures are printed
+but allowed. Copies broken on purpose were refused: a pool that was not
+disposed, one without a limit, and a comparison that stopped early.
+
+## Limits
+
+- Recovery was started by calling the host. No device was really lost.
+- The GPU timer is for WebGPU only, for the reason given in
+  `bench/scene/environment`. The GPU's clock speed varies with load, so 20 ms is
+  not a constant. That benchmark measured 20.9 ms for the map alone.
+- Nothing was shown on a display, so late frames were inferred and not seen.
+- One fast desktop and one browser. Phones and Safari were not tried.

@@ -21,6 +21,9 @@ Add `webgpu` or `webgl2` for one backend, `--pages N` for more samples and
 `-o FILE.json` to keep them all. It uses installed Chrome, headless and offline,
 with no server. Run nothing else meanwhile.
 
+The [reuse experiment](../reuse/README.md) measures the time and memory
+cost of keeping filtered maps when a palette returns.
+
 ## What is compared
 
 | Frame | What happens |
