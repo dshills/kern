@@ -6060,3 +6060,36 @@ checksum, kawk demo and krg search oracle passed. Median wall ms.
 
 No default change. Reducing concurrency saved CPU but missed 250 ms
 on the generated build. krg used identical binaries at 10 and above.
+
+### Release stack reuse, machine code and linker trials
+
+The scale-one release traces put 15 of the 16 most expensive Linux
+machine functions in large callers with repeated aggregate setup.
+In saved IR only, marked the start of each private result buffer and
+the end after its final borrowed call in those generated rows. Across
+512 buffers this cut Linux f.52's stack subtraction from 10,648 to
+2,328 bytes. Mac executable size fell from 588,840 to 572,328 bytes.
+
+Twelve alternating pairs after two warmups, with a Clang wrapper replaying
+the same original or marked units. The execution workload is a chain
+of 2,000 varying seeds with fixed depth and an accumulator starting at
+zero. Every result matched 2668303414855674890, one less than the older
+trial. Use this run’s baseline for comparison. Median build / run wall ms on Linux
+300.16 → 297.84 / 127.81 → 127.87, and Mac 413.11 → 426.33 / 125.48 →
+125.36. Do not ship lifetime annotations on that evidence. A general
+implementation would also need proof of each borrow's last use.
+
+With the same unmarked inputs, kept default O2 passes but switched
+the LLVM machine from Default to Less in scratch helpers. Eight pairs
+after two warmups, object generation / execution wall ms. Linux
+216.56 → 215.46 / 129.32 → 128.28 and M4 Pro 190.41 → 198.80 /
+125.56 → 125.65. No convincing compilation saving.
+
+M4 worker timings with a timestamping launcher, eight samples after two
+warmups. Corrected an initial clock mismatch before measuring. Median
+before / during / after the worker, ms, with normal scale-one input
+38 / 221 / 27, kawk 26 / 150 / 26 and krg 19 / 111 / 24. Replaying the
+repeated workload link job ten pairs after warmup took 24.03 ms with
+Xcode ld and 28.14 with ld64.lld. Omitting the outlining option on
+Xcode ld gave identical executables in 23.28 vs 22.96 ms over 16 pairs.
+Keep Xcode ld and its normal flags.
