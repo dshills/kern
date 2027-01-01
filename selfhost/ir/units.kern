@@ -441,6 +441,7 @@ func group_root(roots: view[]usize, id: usize) -> usize {
 const HelperSteps: usize = 64usize
 const GroupWork: usize = 4000usize
 
+struct CallEdge { caller: usize; target: usize; rank: usize }
 struct UnitWork { id: usize; cost: usize }
 
 // Stable largest-first assignment. Equal estimates retain source order.
@@ -524,33 +525,39 @@ impl Program {
         }
         limit = limit / (count * 4usize)
         if limit < GroupWork { limit = GroupWork }
+        // Classify calls once. Replay eligible edges in the same source
+        // and priority order so ties still choose the same partitions.
+        edges := Vec[CallEdge].new()
+        for i in 0usize..self.Funcs.len() {
+            if self.Funcs.get(i).Omitted { continue }
+            k := self.Funcs.get(i).code.len()
+            head := k
+            while k != 0usize {
+                k = k - 1usize
+                s := self.Funcs.get(i).code.as_view()[k]
+                head = self.Funcs.get(i).loop_head(s, head)
+                // LLVM must see the caller, the body it passes and every
+                // callee along the way to inline a callback.
+                passes := s.op == FunctionRef || s.op == MakeClosure || self.passes_callback(i, s)
+                if (!direct_call(s.op) && !passes) || s.x == i || self.Funcs.get(s.x).Imported { continue }
+                sole := passes || uses.as_view()[s.x] == 1usize
+                large := share[s.x] == 0usize || share[s.x] > SingleSiteSteps
+                rank := 3usize
+                if passes || (sole && k >= head) { rank = 0usize } else if sole { rank = 1usize } else if k >= head { rank = 2usize }
+                if sole || large { edges.push(CallEdge { caller: i, target: s.x, rank: rank }) }
+            }
+        }
         for pass in 0usize..4usize {
-            for i in 0usize..self.Funcs.len() {
-                if self.Funcs.get(i).Omitted { continue }
-                k := self.Funcs.get(i).code.len()
-                head := k
-                while k != 0usize {
-                    k = k - 1usize
-                    s := self.Funcs.get(i).code.as_view()[k]
-                    head = self.Funcs.get(i).loop_head(s, head)
-                    // LLVM must see the caller, the body it passes and every
-                    // callee along the way to inline a callback.
-                    passes := s.op == FunctionRef || s.op == MakeClosure || self.passes_callback(i, s)
-                    if (!direct_call(s.op) && !passes) || s.x == i || self.Funcs.get(s.x).Imported { continue }
-                    sole := passes || uses.as_view()[s.x] == 1usize
-                    large := share[s.x] == 0usize || share[s.x] > SingleSiteSteps
-                    rank := 3usize
-                    if passes || (sole && k >= head) { rank = 0usize } else if sole { rank = 1usize } else if k >= head { rank = 2usize }
-                    if rank != pass || (!sole && !large) { continue }
-                    a := group_root(roots.as_view(), i)
-                    b := group_root(roots.as_view(), s.x)
-                    load := loads.as_view()[a] + loads.as_view()[b]
-                    if a == b || load > limit { continue }
-                    // The lower ID stays the root to keep the order stable.
-                    if b < a { a = b; b = group_root(roots.as_view(), i) }
-                    roots.as_edit()[b] = a
-                    loads.as_edit()[a] = load
-                }
+            for edge in edges.as_view() {
+                if edge.rank != pass { continue }
+                a := group_root(roots.as_view(), edge.caller)
+                b := group_root(roots.as_view(), edge.target)
+                load := loads.as_view()[a] + loads.as_view()[b]
+                if a == b || load > limit { continue }
+                // The lower ID stays the root to keep the order stable.
+                if b < a { tmp := a; a = b; b = tmp }
+                roots.as_edit()[b] = a
+                loads.as_edit()[a] = load
             }
         }
         return roots

@@ -5358,3 +5358,68 @@ and 92.33 → 94.45. On M4 just one revert won and all six applied edit
 medians rose, including stream-log 10.33 → 10.46 and krg body 12.25 →
 12.36. Keep the direct table for now. The memory saving could justify
 revisiting this if larger projects become memory constrained.
+
+## 2027-01-01 · Classify calls once for release partitioning
+
+Rechecked the Linux krg regression from the specialization index.
+A temporary Clang wrapper recorded monotonic start and finish times and
+preserved the actual LLVM files. The driver probe runs concurrently
+with compilation. The tail after the last IR job includes linking and
+cleanup. The wrapper adds overhead, so these are diagnostic runs.
+
+The old and indexed compiler produced identical nine-unit inputs and
+executables for krg. Over 24 alternating pairs the median paired change
+through first IR job launch was −0.29 ms. The Clang job window rose
+4.72 ms and total rose 5.03 ms. In 40 further pairs with order reversed
+in blocks (AB, BA, BA, AB), those changes were −0.18, +0.27 and +0.39 ms
+respectively. The indexed build won 19/40. The earlier slowdown did not
+repeat consistently. Unit zero took about 178 ms, versus 96 ms for
+unit five. Keep monitoring the slowest job.
+
+A rejected estimate charged 12 extra steps per Drop or DropField after
+call groups were chosen. All four application binaries changed on both
+machines. In ten alternating pairs krg lost every time, 211.85 → 251.21 ms
+on Linux and 178.70 → 190.55 on M4. The generated build also slipped
+301.06 → 302.16 and 321.43 → 323.57 respectively. kawk was mixed.
+
+Instead, retain the original cost model, grouping limit and traversal
+order. Record eligible calls and their priority during one reverse
+instruction walk. Scan those edges in each priority pass. The temporary
+vector costs three machine words per eligible edge before spare capacity.
+The debug path still exits before constructing it.
+
+Temporary timers around call_groups, median ms over two builds per
+compiler with 16 measured repetitions each after one warmup per build.
+These timings isolate grouping and do not measure a complete build.
+
+| Workload | Linux 9800X3D | M4 Pro |
+| --- | ---: | ---: |
+| krg | 0.304 → 0.097 | 0.267 → 0.082 |
+| kawk | 0.736 → 0.250 | 0.509 → 0.183 |
+| Generated scale one | 1.524 → 0.495 | 1.041 → 0.333 |
+| Compiler | 7.367 → 2.487 | 6.831 → 2.278 |
+
+With timers removed, compared all Clang program inputs by unit number
+and the resulting executables on krg, kawk, generated scale one, kload,
+stream-log and the compiler. All 63 Linux units and 57 M4 units matched
+byte for byte, as did all six executables on each machine.
+
+Twelve paired full release builds after warmup with isolated warm
+runtime support, rotating order in blocks, no Clang wrapper. Executed
+the search fixture, kawk demo, scale-one checksum and kload input each
+time. Median milliseconds and number of faster pairs below.
+
+| Program | Linux | M4 Pro |
+| --- | ---: | ---: |
+| krg | 222.24 → 214.07 (8) | 186.84 → 185.26 (9) |
+| kawk | 308.40 → 308.13 (6) | 258.49 → 255.27 (7) |
+| Generated | 302.65 → 302.18 (5) | 324.19 → 329.35 (6) |
+| kload | 169.39 → 170.28 (5) | 159.16 → 158.90 (6) |
+
+These differences exceed the grouping savings in both directions.
+No consistent overall speedup established. LLVM compilation remains
+the larger cost. Both hosts reproduced the compiler byte for byte,
+passed 222 internal tests per mode and passed 23 focused Go tests.
+Debug allocation reports had zero live allocations. The priority test
+forces a callback and a direct call to compete for the last space.
+Go seed check and bootstrap hash passed. No M1 rerun.

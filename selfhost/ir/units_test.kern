@@ -696,3 +696,18 @@ func test_release_unit_cleanup() {
     }
     expect(live)
 }
+
+// The reverse instruction walk encounters the direct call first. The
+// callback must win the only available space in the caller's group.
+func test_unit_group_priority() {
+    sizes := [100usize, 100usize, GroupWork - 100usize]
+    p := group_program(sizes[:])
+    at := zero[Span]()
+    with fn := p.Funcs.at(2usize) {
+        body := fn.emit(Op(FunctionRef, Aggregate, 1usize, 0usize, 0usize, at))
+        fn.effect(Call, 0usize, 0usize, 0usize, at)
+    }
+    roots := p.call_groups(2usize, sizes[:], sizes[:])
+    expect(group_root(roots.as_view(), 2usize) == 1usize)
+    expect(group_root(roots.as_view(), 0usize) == 0usize)
+}
