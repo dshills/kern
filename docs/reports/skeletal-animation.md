@@ -279,9 +279,17 @@ On macOS arm64, Apple M4 Pro, Chrome 159.0.8154.113 at 1200 × 780,
 `node tests/web-graphics/wildlife.browser.mjs` passed all eight cases.
 Default auto chose WebGPU. Both forced backends and auto recovered during
 playback and pause under normal and reduced motion. Paused recovery repainted
-once without updating geometry. Same-backend screenshots matched exactly.
+once without updating geometry. Same-backend screenshots matched exactly in that run.
 With WebGPU disabled at startup or unavailable on retry, explicit auto
 used WebGL 2. The cross-backend case checked state and canvas type only.
+
+In a follow-up with the clips on Apple Metal WebGPU, two of 40 paused
+recoveries differed by one red-channel level in one pixel. Waiting for
+queue completion and another second did not remove the difference.
+A redraw did, but would hide the first recovered frame. The cause remains
+unconfirmed. The Chrome test still requires identical PNG bytes and now
+reports the pixel count, maximum channel difference and location on
+failure. A subsequent eight-case run passed.
 
 The [Firefox smoke test](../../tests/skeletal-animation/firefox/README.md)
 passed on the revised Wildlife mesh in Playwright Firefox 148.0.2 on

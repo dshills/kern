@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {pictures} from '../skeletal-animation/wildlife-demo/pixels.mjs';
 import {withBrowser} from '../../examples/web-graphics/test/launch.mjs';
 
 async function verifyBackend(page,expected) {
@@ -65,6 +66,27 @@ async function still(page,z) {
   assert.equal(await page.evaluate(()=>host.view.get(1).position.z),z);
 }
 
+// Decode only on failure. Keep the original pair, since repainting can
+// erase a difference on the first frame after device recovery.
+async function compareRecovery(browser,before,after,z) {
+  if (before.equals(after)) return;
+  const decode = await pictures(browser);
+  const a = await decode(before), b = await decode(after);
+  assert.deepEqual([b.width,b.height],[a.width,a.height],'Recovered canvas resized');
+  let pixels = 0, max = 0, worst;
+  for (let i=0;i<a.data.length;i+=4) {
+    let delta = 0;
+    for (let j=i;j<i+4;j++) delta = Math.max(delta,Math.abs(a.data[j]-b.data[j]));
+    if (delta) pixels++;
+    if (delta > max) {
+      max = delta;
+      worst = [i/4 % a.width,Math.floor(i/4/a.width)];
+    }
+  }
+  assert.fail(`Paused pose changed on recovery at z=${z}: ${pixels} differing pixels, max ${max}/255` +
+    (worst ? ` at (${worst})` : ' (PNG bytes differ with identical decoded pixels)'));
+}
+
 async function check(browser,mode,reducedMotion,fallback) {
   const page = await browser.newPage({viewport:{width:1200,height:780},offline:true,reducedMotion});
   console.log('Checking',mode,reducedMotion);
@@ -104,7 +126,7 @@ async function check(browser,mode,reducedMotion,fallback) {
     if (rest) assert.ok(!rest.equals(pose),'Walk stayed at rest');
     assert.equal(await recover(page,true,fallback==='recovery'),z);
     await still(page,z);
-    if (fallback!=='recovery') assert.ok(pose.equals(await canvas.screenshot()),'Paused pose changed on recovery');
+    if (fallback!=='recovery') await compareRecovery(browser,pose,await canvas.screenshot(),z);
     if (process.env.CAPTURES && !rest) await canvas.screenshot({path:process.env.CAPTURES+'/'+mode+'.png'});
     await play.click();
     await page.waitForFunction(z=>host.view.get(1).position.z < z,z,{timeout:5000});
