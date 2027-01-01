@@ -2,6 +2,7 @@
 // in view space. The two browser APIs disagree on the near clip plane.
 import {background, collectDraws, collectLights, cross, multiply} from './scene.mjs';
 import {directionalShadows} from './shadow.mjs';
+import {paletteDraws, checkPaletteViews} from './palette-preflight.mjs';
 import {TONES} from './tone.mjs';
 
 function unit(v) {
@@ -42,18 +43,23 @@ export function project({eye, target, fov, near, far}, aspect, backend) {
 // light instead of clipping it. {openness:true} dims ambient light by the first
 // texture coordinate of each vertex, where 0 is dark and 1 is open. Reject
 // resources that require a separate texture or environment pass.
-export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse', shadow, toneMapping = 'none', openness = false} = {}) {
+export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse', shadow, toneMapping = 'none', openness = false, profile} = {}) {
   if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
   if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
   if (typeof openness !== 'boolean') throw Error('The openness option is true or false');
   if (!camera) throw Error('Commit the scene before drawing');
   if (environment) throw Error('Direct lighting does not support HDR environments');
   if (!(width > 0 && height > 0)) throw Error('Invalid viewport');
-  const frame = collectDraws(objects);
+  if (profile !== undefined && profile !== 'PAL1') throw Error('Unknown direct frame profile');
+  const posed = profile === 'PAL1' ? paletteDraws(objects) : undefined;
+  const frame = collectDraws(objects, posed && new Map(posed.map(draw=>[draw.node.id,draw])));
   for (const {node} of frame.draws) {
     if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
   }
+  if (posed?.length && shadow) throw Error('PAL1 shadow preparation unavailable');
   const lights = collectLights(objects), cast = shadow && directionalShadows(objects, frame.draws, shadow);
+  const viewProjection = project(camera, width/height, backend);
+  if (posed) checkPaletteViews(posed,viewProjection,cast);
   return {...frame, ...lights, background, shading, toneMapping, eye:camera.eye,
-    viewProjection:project(camera, width/height, backend), ...cast && {shadow:cast}, ...openness && {openness}};
+    viewProjection, ...cast && {shadow:cast}, ...openness && {openness}};
 }

@@ -139,3 +139,13 @@ These tests cover wire validation, stale commits, failed preparation,
 CPU picking against the posed mesh and numeric bounds. The view checks
 run independently of device preparation. They do not establish that
 either browser backend renders a PAL1 draw or recovers after submission.
+
+## P7 · WebGPU feasibility
+
+The [storage-buffer probe](../../tests/skeletal-animation/palette-webgpu/README.md)
+ran on Chrome 159 with a non-fallback Apple Metal 3 adapter. For 45
+model-space vertex samples, maximum position error was 2.3842e-7 m and
+normal error was 6.0786e-8. This is a compute readback, not a rendering
+benchmark. The opt-in direct frame tests also check mixed static and
+skinned draw lists, sharing and rejection of unsafe placements before
+publication. Device preparation, drawing and presentation remain separate.

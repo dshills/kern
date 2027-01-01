@@ -89,7 +89,7 @@ export function sameIndices(a, b) {
 
 // Every node in the committed registry. Nothing is culled on the CPU, so the
 // draw count depends only on the scene.
-export function collectDraws(objects) {
+export function collectDraws(objects, posed) {
   const draws = [], stats = {draws:0,instances:0,triangles:0}, worlds = new Map([[0,identity]]);
   for (const r of objects.values()) { // Parents precede children.
     if (r.parent === undefined) continue;
@@ -97,9 +97,13 @@ export function collectDraws(objects) {
     const world = r.transform ? multiply(parent,local(r.transform)) : parent;
     if (r.op === 1) { worlds.set(r.id,world); continue; }
     if (r.op === 10) throw Error('The direct renderer does not draw model assets');
-    const geometry = objects.get(r.geometry), instances = r.matrices ? r.matrices.length/16 : 1;
+    const pose = r.op === 20 ? posed?.get(r.id) : undefined;
+    if (r.op === 20 && !pose) throw Error('Skinned mesh requires PAL1 preflight');
+    const geometry = pose ? pose.geometry : objects.get(r.geometry);
+    const instances = r.matrices ? r.matrices.length/16 : 1;
     const {color:albedo,metalness,roughness} = objects.get(r.material);
-    draws.push({node:r,geometry,instances,world,worldNormal:normals(world),albedo,metalness,roughness});
+    if (pose) draws.push({...pose,instances,albedo,metalness,roughness});
+    else draws.push({node:r,geometry,instances,world,worldNormal:normals(world),albedo,metalness,roughness});
     stats.draws++;
     stats.instances += instances;
     stats.triangles += instances*geometry.indices.length/3;
