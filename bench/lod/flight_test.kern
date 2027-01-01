@@ -1,0 +1,246 @@
+// Tests of flight.kern: kern test, in this directory.
+module flight
+import "std/frustum"
+import "std/geometry"
+import "std/icosphere"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+import "std/rand"
+import "std/refine"
+import "std/scene"
+
+// A small flight that the interpreter can do too.
+const few: usize = 300usize
+const short: usize = 16usize
+
+func camera_of() -> Camera {
+    match make_camera() {
+        Some(c) => return c
+        None => trap_kind(explicit)
+    }
+}
+
+func test_triangles() {
+    for level in 0usize..levels {
+        match icosphere.measure(u32(level)) {
+            Ok(size) => expect(triangles(level) * 3u64 == u64(size.indices))
+            Err(e) => expect(false)
+        }
+    }
+}
+
+func test_scene_has_many_sizes() {
+    scene := make_scene(2000usize)
+    small := 0usize
+    large := 0usize
+    for s in scene.as_view() {
+        expect(s.radius > 0.0499f64 && s.radius < 6.0001f64)
+        expect(math.abs(s.center.x) <= 100.0f64 && math.abs(s.center.y) <= 30.0f64 && math.abs(s.center.z) <= 80.0f64)
+        if s.radius < 0.1f64 { small = small + 1usize }
+        if s.radius > 3.0f64 { large = large + 1usize }
+    }
+    expect(small > 900usize && small < 1100usize)
+    expect(large > 5usize && large < 35usize)
+}
+
+// A sphere with a point in the view is never culled.
+func test_culling_hides_nothing_visible() {
+    camera := camera_of()
+    frames := make_flight(camera, Motion.Shaky, 8usize)
+    expect(frames.len() == 8usize)
+    scene := make_scene(few)
+    var r: rand.Rng = rand.Rng.seeded(5u64)
+    inside := 0usize
+    culled := 0usize
+    for f in 0usize..8usize {
+        clip := camera.projection.mul(frames.as_view()[f].view_matrix)
+        for s in scene.as_view() {
+            seen := frames.as_view()[f].frustum.intersects_sphere(frustum.sphere(s.center, s.radius))
+            if !seen { culled = culled + 1usize }
+            for k in 0usize..3usize {
+                offset := geometry.vec3(spread(r, 1.0f64), spread(r, 1.0f64), spread(r, 1.0f64))
+                if offset.length() > 1.0f64 { continue }
+                p := clip.mul_vec(linalg.point4(s.center.add(offset.scale(s.radius))))
+                if p.w > 0.0f64 && math.abs(p.x) < p.w && math.abs(p.y) < p.w && p.z > 0.0f64 && p.z < p.w {
+                    inside = inside + 1usize
+                    expect(seen)
+                }
+            }
+        }
+    }
+    expect(inside > 100usize && culled > 1000usize)
+}
+
+func test_update_stays_between() {
+    camera := camera_of()
+    frames := make_flight(camera, Motion.Smooth, short)
+    scene := make_scene(few)
+    kept := 0usize
+    for s in scene.as_view() {
+        level := 0u32
+        for f in 0usize..short {
+            frame := frames.as_view()[f]
+            coarsest := choose(camera.lens, frame, s)
+            expect(update(camera.lens, frame, s, level, 0.0f64) == coarsest)
+            level = update(camera.lens, frame, s, level, usual_slack)
+            // from the finest level it goes back as far as it ever will
+            held := update(camera.lens, frame, s, top, usual_slack)
+            expect(level >= coarsest && level <= held)
+            if level > coarsest { kept = kept + 1usize }
+        }
+    }
+    expect(kept > 10usize)
+}
+
+// mesh returns the vertices of a level, for radius 1.
+func mesh(level: u32) -> Vec[scene.Vertex] {
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    match icosphere.measure(level) {
+        Ok(size) => {
+            blank := scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32))
+            var indices: Vec[u32] = Vec[u32].new()
+            var coarse: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var coarse_indices: Vec[u32] = Vec[u32].new()
+            var work: Vec[refine.Side] = Vec[refine.Side].new()
+            for i in 0usize..size.vertices { vertices.push(blank) }
+            for i in 0usize..size.indices { indices.push(0u32) }
+            for i in 0usize..size.coarse_vertices { coarse.push(blank) }
+            for i in 0usize..size.coarse_indices {
+                coarse_indices.push(0u32)
+                work.push(refine.Side { a: 0u32, b: 0u32, corner: 0u32 })
+            }
+            match icosphere.build(level, 1.0f32, vertices.as_edit(), indices.as_edit(), coarse.as_edit(), coarse_indices.as_edit(), work.as_edit()) {
+                Ok(made) => expect(made == size)
+                Err(e) => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+    return vertices
+}
+
+// gap is how far the image of a mesh stops short of the true sphere's in the
+// direction (u, v), in pixels. Along one direction the sphere looks like a
+// circle in the plane of that direction and the view's axis.
+func gap(focal: f64, c: geometry.Vec3, r: f64, vertices: view[]scene.Vertex, u: f64, v: f64) -> f64 {
+    x := c.x * u + c.y * v
+    z := -c.z
+    d := sqrt(x * x + z * z)
+    sin_a := r / d
+    cos_a := sqrt(1.0f64 - sin_a * sin_a)
+    edge := (x * cos_a + z * sin_a) / (z * cos_a - x * sin_a)
+    reached := -1.0f64 / 0.0f64
+    for p in vertices {
+        px := c.x + r * f64(p.position.x)
+        py := c.y + r * f64(p.position.y)
+        pz := z - r * f64(p.position.z)
+        reached = math.max(reached, (px * u + py * v) / pz)
+    }
+    return focal * (edge - reached)
+}
+
+// The meshes that are drawn are as good as std/lod says.
+func test_meshes_are_within_the_bound() {
+    camera := camera_of()
+    frames := make_flight(camera, Motion.Smooth, short)
+    spheres := make_scene(few)
+    worst := 0.0f64
+    for level in 0u32..4u32 {
+        vertices := mesh(level)
+        found := 0usize
+        for f in 0usize..short {
+            for s in spheres.as_view() {
+                if found == 6usize { break }
+                frame := frames.as_view()[f]
+                c := frame.view_matrix.transform_point(s.center)
+                if !frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) || cut(c, s.radius) { continue }
+                if choose(camera.lens, frame, s) != level { continue }
+                found = found + 1usize
+                bound := error_of(camera.lens, c, s.radius, usize(level))
+                expect(bound <= tolerance)
+                for k in 0usize..8usize {
+                    way := linalg.sin_cos(0.785398f64 * f64(k))
+                    g := gap(camera.lens.scale, c, s.radius, vertices.as_view(), way.cos, way.sin)
+                    expect(g > -0.0001f64 && g <= bound + 0.0001f64)
+                    worst = math.max(worst, g / bound)
+                }
+            }
+        }
+        expect(found == 6usize)
+    }
+    // the bound is not just generous
+    expect(worst > 0.5f64)
+}
+
+func test_checks_refuse_wrong_levels() {
+    errors := [8.0f64, 2.0f64, 0.45f64, 0.1f64, 0.03f64, 0.01f64, 0.002f64]
+    expect(check_levels(errors, 2usize, 2usize))
+    expect(check_levels(errors, 2usize, 3usize))
+    expect(!check_levels(errors, 1usize, 2usize))  // too coarse
+    expect(!check_levels(errors, 3usize, 3usize))  // finer than needed
+    expect(!check_levels(errors, 2usize, 1usize))  // update coarser than choose
+    expect(!check_levels(errors, 2usize, 7usize))
+}
+
+func test_switches() {
+    var h: History = zero()
+    var total: Switches = zero()
+    // appears, holds, refines, goes back soon
+    note(h, 1u32, 3u32, total)
+    note(h, 2u32, 3u32, total)
+    note(h, 3u32, 4u32, total)
+    note(h, 4u32, 3u32, total)
+    expect(total.all == 2u64 && total.reversed == 1u64)
+    // refines after more than `recent` frames: a switch, but not reversed
+    for frame in 5u32..40u32 { note(h, frame, 3u32, total) }
+    note(h, 40u32, 4u32, total)
+    expect(total.all == 3u64 && total.reversed == 1u64)
+    // the same direction again is not reversed
+    note(h, 41u32, 5u32, total)
+    expect(total.all == 4u64 && total.reversed == 1u64)
+    // a change while hidden is not seen, and starts afresh
+    note(h, 50u32, 2u32, total)
+    note(h, 51u32, 3u32, total)
+    expect(total.all == 5u64 && total.reversed == 1u64)
+}
+
+func test_statistics() {
+    odd := [5u64, 1u64, 9u64]
+    even := [4u64, 1u64, 9u64, 2u64]
+    expect(median(odd) == 5.0f64)
+    expect(median(even) == 3.0f64)
+    most := [98u64, 1u64, 1u64, 0u64]
+    half := [1u64, 1u64]
+    expect(percentile(most, 0.99f64) == 0.02f64)
+    expect(!math.is_finite(percentile(half, 0.99f64)))
+}
+
+// The survey checks every sphere itself. Its totals are the same on every
+// machine, and the timed passes draw exactly the same.
+func test_survey_and_passes_agree() {
+    camera := camera_of()
+    frames := make_flight(camera, Motion.Smooth, short)
+    spheres := make_scene(few)
+    match survey(spheres.as_view(), camera.lens, frames.as_view()) {
+        Some(s) => {
+            fixed_level := s.policies.as_view()[4usize].drawn
+            chosen := s.policies.as_view()[7usize].drawn
+            kept := s.policies.as_view()[8usize].drawn
+            // from a separate program that used angles
+            expect(s.visible == 855u64)
+            expect(fixed_level == s.visible * 5120u64)
+            expect(chosen == 145800u64)
+            expect(kept == 149280u64)
+            expect(count_switches(spheres.as_view(), camera.lens, frames.as_view(), 0.0f64).triangles == chosen)
+            expect(count_switches(spheres.as_view(), camera.lens, frames.as_view(), usual_slack).triangles == kept)
+            match measure(spheres.as_view(), camera.lens, frames.as_view(), 2usize) {
+                Some(times) => {
+                    expect(agree(s, times.as_view()))
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+}

@@ -1,0 +1,849 @@
+// Flies a camera through many spheres of different sizes, and compares fixed
+// levels of std/icosphere with those that std/lod chooses, after culling with
+// std/frustum. README.md explains the measurement.
+//
+//     flight                            the full run
+//     flight smoke                      a small one: answers, no times
+//     flight INSTANCES FRAMES ROUNDS    another size; 0 rounds give no times
+//
+// Everything but the times is the same in every run. The checks cover every
+// sphere in every frame; a wrong answer prints an error and exits 1.
+module flight
+import "std/frustum"
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+import "std/rand"
+import "std/sort"
+import "std/str"
+import "std/time"
+
+const width: f64 = 1920.0f64
+const height: f64 = 1080.0f64
+const field_of_view: f64 = 60.0f64  // vertical, in degrees
+const near: f64 = 0.1f64
+const far: f64 = 250.0f64
+const tolerance: f64 = 0.5f64  // pixels
+const usual_slack: f64 = 0.2f64
+const levels: usize = 7usize  // 0 to 6
+const top: u32 = 6u32
+const hidden: u8 = 255u8
+
+func limits() -> lod.Limits { return lod.Limits { tolerance: tolerance, least: 0u32, most: top } }
+
+// triangles is how many a level has.
+func triangles(level: usize) -> u64 { return 20u64 << u32(2usize * level) }
+
+// ---- the scene ----
+
+struct Instance { center: geometry.Vec3; radius: f64 }
+
+// unit is a number in 0..1, without 1.
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.next_u64() >> 11u32) / 9007199254740992.0f64 }
+
+func spread(r: edit[rand.Rng], half: f64) -> f64 { return (unit(r) * 2.0f64 - 1.0f64) * half }
+
+// make_scene fills a box of 200 x 60 x 160 units. Radii go from 0.05 to 6, and
+// the number of spheres above a radius falls as one over it: half are below
+// 0.1 and one in 120 is above 3. Only + - * / are used, so that every machine
+// gets the same scene.
+func make_scene(n: usize) -> Vec[Instance] {
+    var r: rand.Rng = rand.Rng.seeded(2027u64)
+    var scene: Vec[Instance] = Vec[Instance].new()
+    for i in 0usize..n {
+        x := spread(r, 100.0f64)
+        y := spread(r, 30.0f64)
+        z := spread(r, 80.0f64)
+        scene.push(Instance { center: geometry.vec3(x, y, z), radius: 0.3f64 / (6.0f64 - unit(r) * 5.95f64) })
+    }
+    return scene
+}
+
+// ---- the camera ----
+
+union Motion {
+    Smooth  // one lap around the scene
+    Shaky  // the same lap, up to 0.05 off on each axis, anew in each frame
+    Hover  // the same shaking around one place
+}
+
+struct Frame { view_matrix: linalg.Mat4; frustum: frustum.Frustum }
+
+// Camera is what all frames share.
+struct Camera { projection: linalg.Mat4; lens: lod.Camera }
+
+func make_camera() -> Option[Camera] {
+    match linalg.Mat4.perspective_zo(linalg.radians(field_of_view), width / height, near, far) {
+        Ok(p) => return Some(Camera { projection: p, lens: lod.perspective(p.m[5usize] * height / 2.0f64, near) })
+        Err(e) => return None
+    }
+}
+
+// place is where the camera is at angle t of its lap.
+func place(t: f64) -> geometry.Vec3 {
+    once := linalg.sin_cos(t)
+    return geometry.vec3(75.0f64 * once.sin, 15.0f64 * linalg.sin_cos(3.0f64 * t).sin, 55.0f64 * once.cos)
+}
+
+func make_frame(camera: Camera, eye: geometry.Vec3, target: geometry.Vec3) -> Option[Frame] {
+    match linalg.Mat4.look_at(eye, target, geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+        Ok(m) => {
+            match frustum.Frustum.from_matrix_webgpu(camera.projection.mul(m)) {
+                Ok(f) => return Some(Frame { view_matrix: m, frustum: f })
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// make_flight returns n frames, or fewer if a matrix was refused.
+func make_flight(camera: Camera, motion: Motion, n: usize) -> Vec[Frame] {
+    var r: rand.Rng = rand.Rng.seeded(60u64)
+    var frames: Vec[Frame] = Vec[Frame].new()
+    for i in 0usize..n {
+        t := 6.283185307179586f64 * f64(i) / f64(n)
+        shake := 0.05f64
+        match motion {
+            Smooth => shake = 0.0f64
+            Shaky => shake = 0.05f64
+            Hover => t = 1.0f64
+        }
+        offset := geometry.vec3(spread(r, shake), spread(r, shake), spread(r, shake))
+        match make_frame(camera, place(t).add(offset), place(t + 0.4f64)) {
+            Some(f) => frames.push(f)
+            None => return frames
+        }
+    }
+    return frames
+}
+
+// ---- the passes that are timed ----
+
+// Each pass writes the level of every instance, or hidden, and returns how
+// many there are of each level: what a renderer needs for its batches.
+
+func cull_fixed(scene: view[]Instance, frame: view[Frame], level: usize, shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            shown[i] = u8(level)
+            counts[level] = counts[level] + 1u32
+        }
+    }
+    return counts
+}
+
+func choose(lens: lod.Camera, frame: view[Frame], s: Instance) -> u32 {
+    match lod.choose(lens, frame.view_matrix.transform_point(s.center), s.radius, limits()) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func update(lens: lod.Camera, frame: view[Frame], s: Instance, previous: u32, slack: f64) -> u32 {
+    match lod.update(lens, frame.view_matrix.transform_point(s.center), s.radius, limits(), previous, slack) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func choose_all(scene: view[]Instance, lens: lod.Camera, frame: view[Frame], shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        level := choose(lens, frame, scene[i])
+        shown[i] = u8(level)
+        counts[usize(level)] = counts[usize(level)] + 1u32
+    }
+    return counts
+}
+
+func cull_choose(scene: view[]Instance, lens: lod.Camera, frame: view[Frame], shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := choose(lens, frame, s)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+// cull_update also keeps each sphere's last level in held. A hidden sphere
+// keeps the one it had.
+func cull_update(scene: view[]Instance, lens: lod.Camera, frame: view[Frame], slack: f64, held: edit[]u8, shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := update(lens, frame, s, u32(held[i]), slack)
+            held[i] = u8(level)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+func sum_triangles(counts: [7]u32) -> u64 {
+    sum := 0u64
+    for level in 0usize..levels { sum = sum + u64(counts[level]) * triangles(level) }
+    return sum
+}
+
+func sum_instances(counts: [7]u32) -> u64 {
+    sum := 0u64
+    for level in 0usize..levels { sum = sum + u64(counts[level]) }
+    return sum
+}
+
+// ---- checks that share no code with the library ----
+
+// planes is the least distance by which a sphere reaches into the view, over
+// the six planes: below 0 it is outside one of them. c is in view space.
+func planes(c: geometry.Vec3, r: f64) -> f64 {
+    half := linalg.sin_cos(linalg.radians(field_of_view / 2.0f64))
+    up := half.sin / half.cos
+    across := up * width / height
+    z := -c.z
+    side := (z * across - math.abs(c.x)) / sqrt(1.0f64 + across * across)
+    rise := (z * up - math.abs(c.y)) / sqrt(1.0f64 + up * up)
+    return math.min(math.min(side, rise), math.min(z - near, far - z)) + r
+}
+
+// tangent is tan(c + a) for the angle c between the view's axis and the center
+// and the angular radius a. It comes from the sines and cosines, which the
+// triangles of the scene give.
+func tangent(c: geometry.Vec3, r: f64) -> f64 {
+    d := c.length()
+    sin_c := sqrt(c.x * c.x + c.y * c.y) / d
+    cos_c := -c.z / d
+    sin_a := r / d
+    cos_a := sqrt(1.0f64 - sin_a * sin_a)
+    return (sin_c * cos_a + cos_c * sin_a) / (cos_c * cos_a - sin_c * sin_a)
+}
+
+// expected_error is lod.error from the formula with tangents in docs/lod.md.
+func expected_error(focal: f64, c: geometry.Vec3, r: f64, level: usize) -> f64 {
+    inner := r * (1.0f64 - 0.3f64 / f64(1u64 << u32(2usize * level)) - 1.0f64 / 8388608.0f64)
+    return focal * (tangent(c, r) - tangent(c, inner))
+}
+
+func cut(c: geometry.Vec3, r: f64) -> bool { return -c.z - r <= near && -c.z + r > near }
+
+// error_of is lod.error, or infinity where it fails; that makes a check fail.
+func error_of(lens: lod.Camera, c: geometry.Vec3, r: f64, level: usize) -> f64 {
+    match lod.error(lens, c, r, u32(level)) {
+        Ok(e) => return e
+        Err(e) => return 1.0f64 / 0.0f64
+    }
+}
+
+// ---- survey: triangles and errors ----
+
+const policies: usize = 9usize  // levels 0 to 6, choose, update
+const bins: usize = 2000usize  // of 0.01 pixels; the last one has all the rest
+
+struct Policy nocopy {
+    drawn: u64  // triangles of visible spheres
+    everything: u64  // triangles without culling
+    worst: u64  // the most drawn in one frame
+    frame: u64  // those drawn in this frame
+    over: u64  // visible spheres above the tolerance, without those cut
+    histogram: Vec[u64]  // errors of the visible spheres that are not cut
+}
+
+struct Band { spheres: u64; smallest: f64; largest: f64; sum: f64; worst: f64 }
+
+struct Survey nocopy {
+    frames: u64
+    visible: u64
+    most_visible: u64
+    fewest_visible: u64
+    cut: u64
+    policies: Vec[Policy]
+    bands: [7]Band  // what choose gives each level, without the spheres that are cut
+}
+
+impl Policy {
+    func new() -> Policy {
+        var histogram: Vec[u64] = Vec[u64].new()
+        for i in 0usize..bins { histogram.push(0u64) }
+        return Policy { drawn: 0u64, everything: 0u64, worst: 0u64, frame: 0u64, over: 0u64, histogram: histogram }
+    }
+
+    func draw(edit self, level: usize) { self.frame = self.frame + triangles(level) }
+
+    func add_error(edit self, e: f64) {
+        if e > tolerance { self.over = self.over + 1u64 }
+        bin := bins - 1usize
+        if e < f64(bin) / 100.0f64 { bin = usize(e * 100.0f64) }
+        self.histogram.as_edit()[bin] = self.histogram.as_view()[bin] + 1u64
+    }
+
+    func end_frame(edit self) {
+        self.drawn = self.drawn + self.frame
+        if self.frame > self.worst { self.worst = self.frame }
+        self.frame = 0u64
+    }
+}
+
+// percentile is the upper edge, in pixels, of the bin with that part of the
+// errors below it, or infinity for the last bin.
+func percentile(histogram: view[]u64, part: f64) -> f64 {
+    total := 0u64
+    for n in histogram { total = total + n }
+    seen := 0u64
+    for bin in 0usize..len(histogram) - 1usize {
+        seen = seen + histogram[bin]
+        if f64(seen) >= part * f64(total) { return f64(bin + 1usize) / 100.0f64 }
+    }
+    return 1.0f64 / 0.0f64
+}
+
+func wrong(why: view[]u8, frame: usize, instance: usize) -> bool {
+    print_str("error: ")
+    print_str(why)
+    print_str(", frame ")
+    print_u64(u64(frame))
+    print_str(" instance ")
+    print_u64(u64(instance))
+    println()
+    return false
+}
+
+// check_levels tests choose and update for one visible sphere.
+func check_levels(errors: view[]f64, chosen: usize, held: usize) -> bool {
+    if chosen < levels - 1usize && errors[chosen] > tolerance { return false }
+    if chosen > 0usize && errors[chosen - 1usize] <= tolerance { return false }
+    return held >= chosen && held < levels
+}
+
+func survey(scene: view[]Instance, lens: lod.Camera, frames: view[]Frame) -> Option[Survey] {
+    var all: Survey = Survey { frames: u64(len(frames)), visible: 0u64, most_visible: 0u64, fewest_visible: u64(len(scene)), cut: 0u64, policies: Vec[Policy].new(), bands: zero() }
+    for p in 0usize..policies { all.policies.push(Policy.new()) }
+    var held: Vec[u32] = Vec[u32].new()  // with culling: hidden spheres keep their level
+    var held_all: Vec[u32] = Vec[u32].new()
+    for i in 0usize..len(scene) {
+        held.push(0u32)
+        held_all.push(0u32)
+    }
+    var errors: [7]f64 = zero()
+    for f in 0usize..len(frames) {
+        visible := 0u64
+        for i in 0usize..len(scene) {
+            s := scene[i]
+            c := frames[f].view_matrix.transform_point(s.center)
+            seen := frames[f].frustum.intersects_sphere(frustum.sphere(s.center, s.radius))
+            reach := planes(c, s.radius)
+            if math.abs(reach) > 0.000000001f64 && seen != (reach > 0.0f64) {
+                wrong("culling differs", f, i)
+                return None
+            }
+            chosen := usize(choose(lens, frames[f], s))
+            kept := usize(update(lens, frames[f], s, held_all.as_view()[i], usual_slack))
+            held_all.as_edit()[i] = u32(kept)
+            all.policies.as_edit()[7usize].everything = all.policies.as_view()[7usize].everything + triangles(chosen)
+            all.policies.as_edit()[8usize].everything = all.policies.as_view()[8usize].everything + triangles(kept)
+            if !seen { continue }
+
+            visible = visible + 1u64
+            kept = usize(update(lens, frames[f], s, held.as_view()[i], usual_slack))
+            held.as_edit()[i] = u32(kept)
+            is_cut := cut(c, s.radius)
+            if is_cut { all.cut = all.cut + 1u64 }
+            for level in 0usize..levels {
+                errors[level] = error_of(lens, c, s.radius, level)
+                if is_cut {
+                    if math.is_finite(errors[level]) {
+                        wrong("a sphere that is cut has a finite error", f, i)
+                        return None
+                    }
+                } else if chosen < 6usize {
+                    // the tangents lose precision close to the sphere, where chosen is 6
+                    want := expected_error(lens.scale, c, s.radius, level)
+                    if !(math.abs(errors[level] - want) <= 0.000001f64 * (1.0f64 + want)) {
+                        wrong("the error differs", f, i)
+                        return None
+                    }
+                }
+            }
+            if !check_levels(errors, chosen, kept) {
+                wrong("a wrong level", f, i)
+                return None
+            }
+            for p in 0usize..policies {
+                level := p
+                if p == 7usize { level = chosen }
+                if p == 8usize { level = kept }
+                all.policies.as_edit()[p].draw(level)
+                if !is_cut { all.policies.as_edit()[p].add_error(errors[level]) }
+            }
+            if !is_cut {
+                d := c.length()
+                image := lens.scale * s.radius / sqrt((d - s.radius) * (d + s.radius))
+                band := all.bands[chosen]
+                if band.spheres == 0u64 || image < band.smallest { band.smallest = image }
+                band.largest = math.max(band.largest, image)
+                band.worst = math.max(band.worst, errors[chosen])
+                band.sum = band.sum + errors[chosen]
+                band.spheres = band.spheres + 1u64
+                all.bands[chosen] = band
+            }
+        }
+        all.visible = all.visible + visible
+        if visible > all.most_visible { all.most_visible = visible }
+        if visible < all.fewest_visible { all.fewest_visible = visible }
+        for p in 0usize..policies {
+            all.policies.as_edit()[p].end_frame()
+            if p < levels { all.policies.as_edit()[p].everything = all.policies.as_view()[p].everything + u64(len(scene)) * triangles(p) }
+        }
+    }
+    return Some(all)
+}
+
+// ---- hysteresis ----
+
+const recent: u32 = 30u32  // frames: half a second
+
+// History is what one sphere did lately. Frames count from 1, and 0 is never.
+struct History { level: u32; seen: u32; switched: u32; finer: bool }
+
+struct Switches { all: u64; reversed: u64; triangles: u64 }
+
+// note records a sphere that is visible in a frame. Only a switch that can be
+// seen counts: the sphere was visible in the frame before too. It is reversed
+// if it undoes the direction of one in the recent frames.
+func note(h: edit[History], frame: u32, level: u32, total: edit[Switches]) {
+    if h.seen == 0u32 || h.seen + 1u32 != frame {
+        h.switched = 0u32
+    } else if level != h.level {
+        finer := level > h.level
+        total.all = total.all + 1u64
+        if h.switched != 0u32 && finer != h.finer && frame - h.switched <= recent { total.reversed = total.reversed + 1u64 }
+        h.switched = frame
+        h.finer = finer
+    }
+    h.seen = frame
+    h.level = level
+}
+
+func count_switches(scene: view[]Instance, lens: lod.Camera, frames: view[]Frame, slack: f64) -> Switches {
+    var total: Switches = zero()
+    var histories: Vec[History] = Vec[History].new()
+    for i in 0usize..len(scene) { histories.push(History { level: 0u32, seen: 0u32, switched: 0u32, finer: false }) }
+    for f in 0usize..len(frames) {
+        for i in 0usize..len(scene) {
+            s := scene[i]
+            if !frames[f].frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) { continue }
+            level := update(lens, frames[f], s, histories.as_view()[i].level, slack)
+            total.triangles = total.triangles + triangles(usize(level))
+            note(histories.as_edit()[i], u32(f) + 1u32, level, total)
+        }
+    }
+    return total
+}
+
+// ---- timing ----
+
+const passes: usize = 4usize
+
+// Timing is one pass. fastest has the least time of each frame over all
+// rounds, and rounds the time of each whole flight.
+struct Timing nocopy { fastest: Vec[u64]; rounds: Vec[u64]; triangles: u64; instances: u64 }
+
+impl Timing {
+    func add_frame(edit self, f: usize, spent: u64) {
+        if spent < self.fastest.as_view()[f] { self.fastest.as_edit()[f] = spent }
+    }
+
+    // add_round tells whether the round gave the same answer as the first.
+    func add_round(edit self, spent: u64, triangles: u64, instances: u64) -> bool {
+        if self.rounds.len() == 0usize {
+            self.triangles = triangles
+            self.instances = instances
+        }
+        self.rounds.push(spent)
+        return self.triangles == triangles && self.instances == instances
+    }
+}
+
+func run_pass(pass: usize, scene: view[]Instance, lens: lod.Camera, frame: view[Frame], held: edit[]u8, shown: edit[]u8) -> [7]u32 {
+    if pass == 0usize { return cull_fixed(scene, frame, 4usize, shown) }
+    if pass == 1usize { return cull_choose(scene, lens, frame, shown) }
+    if pass == 2usize { return cull_update(scene, lens, frame, usual_slack, held, shown) }
+    return choose_all(scene, lens, frame, shown)
+}
+
+// matches tells whether shown has the levels that counts says.
+func matches(shown: view[]u8, counts: [7]u32) -> bool {
+    var again: [7]u32 = zero()
+    for level in shown {
+        if level == hidden { continue }
+        if usize(level) >= levels { return false }
+        again[usize(level)] = again[usize(level)] + 1u32
+    }
+    for level in 0usize..levels { if again[level] != counts[level] { return false } }
+    return true
+}
+
+// measure flies each pass once a round, in an order that turns. Each answer is
+// checked outside the clock.
+func measure(scene: view[]Instance, lens: lod.Camera, frames: view[]Frame, rounds: usize) -> Option[Vec[Timing]] {
+    var times: Vec[Timing] = Vec[Timing].new()
+    for p in 0usize..passes {
+        var fastest: Vec[u64] = Vec[u64].new()
+        for f in 0usize..len(frames) { fastest.push(18446744073709551615u64) }
+        times.push(Timing { fastest: fastest, rounds: Vec[u64].new(), triangles: 0u64, instances: 0u64 })
+    }
+    var held: Vec[u8] = Vec[u8].new()
+    var shown: Vec[u8] = Vec[u8].new()
+    for i in 0usize..len(scene) {
+        held.push(0u8)
+        shown.push(hidden)
+    }
+    for round in 0usize..rounds {
+        for turn in 0usize..passes {
+            pass := (round + turn) % passes
+            for i in 0usize..len(scene) { held.as_edit()[i] = 0u8 }
+            whole := 0u64
+            drawn := 0u64
+            instances := 0u64
+            for f in 0usize..len(frames) {
+                begun := now_ns()
+                counts := run_pass(pass, scene, lens, frames[f], held.as_edit(), shown.as_edit())
+                spent := now_ns() - begun
+                if !matches(shown.as_view(), counts) {
+                    wrong("a timed pass miscounted", f, pass)
+                    return None
+                }
+                whole = whole + spent
+                drawn = drawn + sum_triangles(counts)
+                instances = instances + sum_instances(counts)
+                times.as_edit()[pass].add_frame(f, spent)
+            }
+            if !times.as_edit()[pass].add_round(whole, drawn, instances) {
+                wrong("a timed pass changed its answer", round, pass)
+                return None
+            }
+        }
+    }
+    return Some(times)
+}
+
+// agree tells whether the timed passes drew what the survey checked.
+func agree(s: view[Survey], times: view[]Timing) -> bool {
+    return times[0usize].triangles == s.policies.as_view()[4usize].drawn && times[1usize].triangles == s.policies.as_view()[7usize].drawn && times[2usize].triangles == s.policies.as_view()[8usize].drawn && times[3usize].triangles == s.policies.as_view()[7usize].everything && times[1usize].instances == s.visible && times[2usize].instances == s.visible
+}
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+func median(xs: view[]u64) -> f64 {
+    var sorted: Vec[u64] = Vec[u64].new()
+    for x in xs { sorted.push(x) }
+    sort.by(sorted.as_edit(), less)
+    n := sorted.len()
+    return (f64(sorted.as_view()[(n - 1usize) / 2usize]) + f64(sorted.as_view()[n / 2usize])) / 2.0f64
+}
+
+func total(xs: view[]u64) -> f64 {
+    sum := 0u64
+    for x in xs { sum = sum + x }
+    return f64(sum)
+}
+
+// ---- tables ----
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+// fixed prints x, which is not negative, with that many decimals.
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+func cell() { print_str(" | ") }
+
+func row_end() {
+    print_str(" |")
+    println()
+}
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+func ratio(a: u64, b: u64) -> f64 {
+    if b == 0u64 { return 0.0f64 }
+    return f64(a) / f64(b)
+}
+
+func policy_name(p: usize) {
+    print_str("| ")
+    if p < levels {
+        print_str("fixed level ")
+        print_u64(u64(p))
+    } else if p == levels {
+        print_str("`choose`")
+    } else {
+        print_str("`update`, slack 0.2")
+    }
+}
+
+func print_policy(policy: view[Policy], frames: u64, spheres: u64) {
+    cell()
+    fixed(ratio(policy.everything, frames), 0u32)
+    cell()
+    fixed(ratio(policy.drawn, frames), 0u32)
+    cell()
+    commas(policy.worst)
+    cell()
+    fixed(100.0f64 * ratio(policy.over, spheres), 2u32)
+    print_str("%")
+    cell()
+    e := percentile(policy.histogram.as_view(), 0.99f64)
+    if math.is_finite(e) { fixed(e, 2u32) } else { print_str("over 19.99") }
+    print_str(" px")
+    row_end()
+}
+
+func print_survey(s: view[Survey]) {
+    print_str("Visible in a frame: ")
+    fixed(ratio(s.visible, s.frames), 0u32)
+    print_str(" on average, ")
+    commas(s.fewest_visible)
+    print_str(" to ")
+    commas(s.most_visible)
+    print_str(". Cut by the near plane: ")
+    fixed(ratio(s.cut, s.frames), 2u32)
+    print_str(" on average.")
+    println()
+    println()
+    line("| Level | Triangles a frame, no culling | Culled | Most in a frame | Above 0.5 px | 99th percentile error |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for p in 0usize..policies {
+        policy_name(p)
+        print_policy(s.policies.as_view()[p], s.frames, s.visible - s.cut)
+    }
+    println()
+    line("| Chosen level | Spheres a frame | Triangles a frame | Image radius | Mean error | Largest error |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for level in 0usize..levels {
+        band := s.bands[level]
+        print_str("| ")
+        print_u64(u64(level))
+        cell()
+        fixed(ratio(band.spheres, s.frames), 2u32)
+        cell()
+        fixed(ratio(band.spheres * triangles(level), s.frames), 0u32)
+        cell()
+        if band.spheres == 0u64 {
+            print_str("– | – | –")
+        } else {
+            fixed(band.smallest, 1u32)
+            print_str(" to ")
+            fixed(band.largest, 1u32)
+            print_str(" px")
+            cell()
+            fixed(band.sum / f64(band.spheres), 3u32)
+            print_str(" px")
+            cell()
+            fixed(band.worst, 3u32)
+            print_str(" px")
+        }
+        row_end()
+    }
+    print_str("| 6, cut by the near plane | ")
+    fixed(ratio(s.cut, s.frames), 2u32)
+    cell()
+    fixed(ratio(s.cut * triangles(6usize), s.frames), 0u32)
+    line(" | – | – | no bound |")
+    println()
+}
+
+func print_switches(name: view[]u8, scene: view[]Instance, lens: lod.Camera, frames: view[]Frame) -> bool {
+    base := 0u64
+    before := 0u64
+    for slack in [0.0f64, 0.1f64, 0.2f64, 0.3f64] {
+        s := count_switches(scene, lens, frames, slack)
+        if slack == 0.0f64 { base = s.triangles }
+        if s.triangles < before { return wrong("more slack drew fewer triangles", 0usize, 0usize) }
+        before = s.triangles
+        print_str("| ")
+        print_str(name)
+        cell()
+        fixed(slack, 1u32)
+        cell()
+        fixed(ratio(s.all, u64(len(frames))), 2u32)
+        cell()
+        fixed(ratio(s.reversed, u64(len(frames))), 2u32)
+        cell()
+        print_str("+")
+        fixed(100.0f64 * ratio(s.triangles - base, base), 2u32)
+        print_str("%")
+        row_end()
+    }
+    return true
+}
+
+func print_time(t: view[Timing], name: view[]u8, instances: usize, base: Option[f64]) {
+    frames := f64(t.fastest.len())
+    fastest := total(t.fastest.as_view())
+    print_str("| ")
+    print_str(name)
+    cell()
+    fixed(fastest / frames / 1000.0f64, 1u32)
+    print_str(" µs")
+    cell()
+    fixed(median(t.rounds.as_view()) / frames / 1000.0f64, 1u32)
+    print_str(" µs")
+    cell()
+    fixed(fastest / frames / f64(instances), 1u32)
+    print_str(" ns")
+    cell()
+    match base {
+        Some(b) => {
+            fixed(math.max(0.0f64, fastest - b) / f64(t.instances), 1u32)
+            print_str(" ns")
+        }
+        None => print_str("–")
+    }
+    row_end()
+}
+
+func print_times(times: view[]Timing, instances: usize) {
+    line("| Pass | Fastest, a frame | Median round, a frame | Per sphere in the scene | Added per visible sphere |")
+    line("| --- | ---: | ---: | ---: | ---: |")
+    base := total(times[0usize].fastest.as_view())
+    print_time(times[0usize], "cull, fixed level", instances, None)
+    print_time(times[1usize], "cull, `choose`", instances, Some(base))
+    print_time(times[2usize], "cull, `update`", instances, Some(base))
+    print_time(times[3usize], "`choose`, no culling", instances, None)
+    println()
+}
+
+// ---- main ----
+
+func run(instances: usize, count: usize, rounds: usize) -> bool {
+    flown := rounds
+    if flown == 0usize { flown = 1usize }
+    match make_camera() {
+        Some(camera) => {
+            scene := make_scene(instances)
+            smooth := make_flight(camera, Motion.Smooth, count)
+            shaky := make_flight(camera, Motion.Shaky, count)
+            hover := make_flight(camera, Motion.Hover, count)
+            if smooth.len() != count || shaky.len() != count || hover.len() != count {
+                return wrong("no matrix for a frame", 0usize, 0usize)
+            }
+            commas(u64(instances))
+            print_str(" spheres, ")
+            commas(u64(count))
+            print_str(" frames, ")
+            print_u64(u64(rounds))
+            line(" timed rounds.")
+            println()
+            match survey(scene.as_view(), camera.lens, smooth.as_view()) {
+                Some(s) => {
+                    print_survey(s)
+                    // without rounds the passes still fly once, for their answers
+                    match measure(scene.as_view(), camera.lens, smooth.as_view(), flown) {
+                        Some(times) => {
+                            if !agree(s, times.as_view()) { return wrong("the timed passes and the survey differ", 0usize, 0usize) }
+                            if rounds > 0usize { print_times(times.as_view(), instances) }
+                        }
+                        None => return false
+                    }
+                }
+                None => return false
+            }
+            line("| Camera | Slack | Switches a frame | Reversed within 30 frames | Triangles |")
+            line("| --- | ---: | ---: | ---: | ---: |")
+            if !print_switches("smooth", scene.as_view(), camera.lens, smooth.as_view()) { return false }
+            if !print_switches("shaky", scene.as_view(), camera.lens, shaky.as_view()) { return false }
+            if !print_switches("hovering, shaky", scene.as_view(), camera.lens, hover.as_view()) { return false }
+            println()
+            line("Every answer passed.")
+            return true
+        }
+        None => return wrong("no projection", 0usize, 0usize)
+    }
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> Option[usize] {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => if n <= 10000000u64 { return Some(usize(n)) }
+        None => return None
+    }
+    return None
+}
+
+func usage() -> i32 {
+    line("usage: flight [smoke | INSTANCES FRAMES ROUNDS]")
+    return 2i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    instances := 10000usize
+    frames := 1200usize
+    rounds := 20usize
+    if args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "smoke") {
+        instances = 1000usize
+        frames = 120usize
+        rounds = 0usize
+    } else if args.len() == 4usize {
+        match number(args, 1usize) {
+            Some(n) => instances = n
+            None => return usage()
+        }
+        match number(args, 2usize) {
+            Some(n) => frames = n
+            None => return usage()
+        }
+        match number(args, 3usize) {
+            Some(n) => rounds = n
+            None => return usage()
+        }
+        if instances == 0usize || frames == 0usize { return usage() }
+    } else if args.len() != 1usize {
+        return usage()
+    }
+    if !run(instances, frames, rounds) { return 1i32 }
+    return 0i32
+}
