@@ -4,7 +4,9 @@ import contextlib
 import csv
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -30,6 +32,31 @@ def event(name, start, duration, detail="f.7", thread=1):
 
 
 class TestFunctions(unittest.TestCase):
+    def test_phi_budget_only_reaches_program_objects(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            wrapper = root / "clang"
+            wrapper.write_text(llvm_units.WRAPPER)
+            wrapper.chmod(0o700)
+            probe = root / "print args"
+            probe.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+            probe.chmod(0o700)
+            unit = root / "program.ll1.o.ll"
+            unit.write_bytes(ROOT)
+            for budget in ("", "32"):
+                trace = root / ("trace " + budget)
+                trace.mkdir()
+                env = dict(os.environ, UNIT_CLANG=str(probe), UNIT_DIR=str(trace),
+                           UNIT_DETAIL="1", UNIT_PHI_BUDGET=budget)
+                def flags(source):
+                    return subprocess.check_output([wrapper, "-c", source], env=env, text=True).splitlines()
+
+                self.assertEqual(flags("runtime.c"), ["-c", "runtime.c"])
+                self.assertEqual(flags("program.ll1.o"), ["-c", "program.ll1.o"])
+                extra = ["-mllvm", "-slp-phi-vectorization-budget=32"] if budget else []
+                self.assertEqual(flags(unit), [f"-ftime-trace={trace / unit.name}.json",
+                                               "-ftime-trace-granularity=0", *extra, "-c", str(unit)])
+
     def test_unit_counts_ignore_emitter_literals(self):
         with tempfile.TemporaryDirectory() as work:
             unit = Path(work) / "program.ll0.o.ll"

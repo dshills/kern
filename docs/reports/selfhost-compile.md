@@ -808,6 +808,14 @@ KERN_ROOT="$PWD" python3 -B bench/dev/llvm_units.py tools/krg \
   --selfhost "$AFTER" --functions "$work/krg-functions.csv" > "$work/krg-units.csv"
 ```
 
+On Apple silicon with Homebrew Clang 23, add `--slp-phi-budget 128`
+to reproduce the current self-hosted driver's uncached split release
+settings. The wrapper hides Clang's canonical path, so the driver skips
+that option during profiling. The explicit budget applies to both drivers'
+LLVM object jobs. Omit it to measure the toolchain defaults, including
+when reproducing older builds or using other toolchains. Compare runs
+with different settings separately.
+
 The current definitions column counts numbered Kern bodies with hidden
 or internal linkage. Older reports missed internal bodies and counted
 hidden glue. Unit durations include all Clang work in either version.

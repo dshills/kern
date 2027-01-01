@@ -24,6 +24,9 @@ for arg do
         *program.ll*.o.ll)
             file="$UNIT_DIR/${arg##*/}"
             ln "$arg" "$file" 2>/dev/null || cp "$arg" "$file"
+            if [ -n "$UNIT_PHI_BUDGET" ]; then
+                set -- -mllvm "-slp-phi-vectorization-budget=$UNIT_PHI_BUDGET" "$@"
+            fi
             if [ "$UNIT_DETAIL" = 1 ]; then set -- -ftime-trace-granularity=0 "$@"; fi
             exec "$UNIT_CLANG" -ftime-trace="$file.json" "$@" ;;
     esac
@@ -75,6 +78,8 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--opt", choices=("release", "debug"), default="release")
+    parser.add_argument("--slp-phi-budget", type=int,
+                        help="set LLVM's PHI search budget for both drivers' release IR jobs")
     parser.add_argument("--expect", help="execute each build and check its stripped stdout")
     parser.add_argument("--functions", type=Path, metavar="CSV",
                         help="record detailed traces and write median function costs to CSV")
@@ -82,6 +87,14 @@ def main():
     clang = shutil.which("clang")
     if not clang or args.rounds < 1:
         parser.error("need clang on PATH and at least one round")
+    if args.slp_phi_budget is not None:
+        if args.slp_phi_budget <= 0 or args.opt != "release":
+            parser.error("--slp-phi-budget requires a positive integer and a release build")
+        print("SLP PHI budget:", args.slp_phi_budget, file=sys.stderr)
+    elif args.opt == "release" and sys.platform == "darwin" and re.fullmatch(
+            r"/opt/homebrew/Cellar/llvm/23[.][^/]+/bin/clang-23", os.path.realpath(clang)):
+        print("The Clang wrapper disables Kern's Homebrew 23 PHI budget. "
+              "Use --slp-phi-budget to reproduce the driver's setting.", file=sys.stderr)
     drivers = [("selfhost", args.selfhost.resolve())]
     if args.reference:
         drivers.insert(0, ("reference", args.reference.resolve()))
@@ -98,7 +111,8 @@ def main():
         wrapper.chmod(0o700)
         env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
                    UNIT_CLANG=os.path.abspath(clang), XDG_CACHE_HOME=str(root / "cache"),
-                   KERN_NO_RUNTIME_CACHE="", UNIT_DETAIL="1" if args.functions else "0")
+                   KERN_NO_RUNTIME_CACHE="", UNIT_DETAIL="1" if args.functions else "0",
+                   UNIT_PHI_BUDGET=str(args.slp_phi_budget or ""))
         for i in range(args.rounds + 1):
             for name, compiler in (drivers if i % 2 == 0 else drivers[::-1]):
                 functions = llvm_functions.Functions() if args.functions and i else None

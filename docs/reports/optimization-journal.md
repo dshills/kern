@@ -2939,3 +2939,30 @@ differed even on repeat builds by the same compiler. Excluding only
 UUIDs and code signatures left identical bytes on all three workloads.
 The backend job test passed under the interpreter and in native debug
 and release. No consistent speedup on this configuration.
+
+### Reproducing the release vectorizer settings in Clang profiles
+
+The profiler's Clang wrapper obscured the canonical Homebrew 23 path.
+The driver therefore skipped its PHI search budget on Apple silicon.
+On M4 Pro, a saved generated unit (unit 4) took 48.03 ms in SLP with
+Clang defaults and 13.19 ms at the driver's budget of 128. Unit 1 took
+27.33 and 9.33 ms respectively. Six serial traces per setting after
+warmup. Both produced identical objects. The corresponding krg unit 0
+spent about 2 ms in SLP either way. Use `llvm_units.py --slp-phi-budget
+128` to profile the current release policy on this toolchain.
+
+Tried a tighter budget of 32. Full clean releases, warm runtime cache,
+alternating drivers with one warmup pair. Each generated executable
+printed checksum=12749891652333117353. Each pair produced identical
+binary bytes. These are wall medians in ms, 128 → 32.
+
+| Series | Generated | Faster | krg | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 319.08 → 305.58 | 11/12 | 201.72 → 198.66 | 8/12 |
+| Reversed | 343.01 → 341.46 | 6/12 | 211.22 → 216.82 | 5/12 |
+| Longer | 337.67 → 332.59 | 13/24 | 213.88 → 213.29 | 10/24 |
+
+Kload, ksort, kzip, kq, klisp, kawk, krg and Forge also matched byte
+for byte across five pairs each. Retained 128. The initial benefit did
+not repeat reliably and does not close the generated workload's gap to
+250 ms. The new profiler option affects only the requested measurement.
