@@ -243,17 +243,16 @@ func testWasmRelocation(t *testing.T, arch string) {
 	for _, name := range []string{"original", "a longer location"} {
 		project := filepath.Join(root, name)
 		std := filepath.Join(root, name+" kit", "library")
-		for _, dir := range []string{project, std} {
-			if err := os.MkdirAll(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
+		if err := os.MkdirAll(project, 0700); err != nil {
+			t.Fatal(err)
 		}
-		for _, path := range []string{"main.kern", "kern.mod", "scene.kern", "core.kern"} {
-			src, dst := filepath.Join("..", "examples", "web-graphics", "box"), project
-			if path == "scene.kern" || path == "core.kern" {
-				src, dst = filepath.Join("..", "std"), std
-			}
-			if err := os.WriteFile(filepath.Join(dst, path), read(filepath.Join(src, path)), 0600); err != nil {
+		// Relocate the full library so changes to scene's imports travel with it.
+		if err := os.CopyFS(std, os.DirFS("../std")); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"main.kern", "kern.mod"} {
+			src := filepath.Join("..", "examples", "web-graphics", "box", path)
+			if err := os.WriteFile(filepath.Join(project, path), read(src), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
