@@ -2404,3 +2404,38 @@ Rejected. Four tests use the same launch count and parallelism in
 both variants, so small differences deserve caution. The affected
 krg edit loop regressed and remains above the 3 ms rerun target.
 This Apple silicon JIT trial ran only on M4 Pro.
+
+### Counting ordinary workers before running properties
+
+The trial capped the worker count at the number of ordinary tests
+eligible in each mode. Property and schedule workers run later.
+Linux strace on the dev parent counted 45 → 29 CLONE_THREAD calls over
+eight property_lab requests. All eight passed five tests and ran 400
+cases on both compilers. The trial passed the matrix, schedules,
+interpreter, property and series checks on Linux and M4, JIT checks
+on M4, and 191 debug and release compiler tests with matching successive
+release rebuilds on both.
+
+Native dev sessions without a configured LLVM worker, 32 pairs across
+four alternating blocks. Reproduce with bench/dev/jit_standby.py
+--engine native --baseline-compiler BASE --compiler TRIAL --rounds 8
+--workloads props-4x25 property_lab properties tests-4. The first run
+used a scratch adaptation of the JIT harness. The checked-in switch
+also verifies test and property case counts against known totals.
+
+| Native median ms | Linux x86-64 | M4 Pro |
+| --- | ---: | ---: |
+| Four properties, edit | 34.582 → 34.647 | 349.377 → 351.834 |
+| Four properties, rerun | 20.373 → 20.328 | 215.579 → 216.715 |
+| property_lab, rerun | 76.568 → 76.531 | 748.145 → 907.671 |
+| properties, rerun | 19.002 → 19.006 | 206.257 → 210.804 |
+| Four ordinary tests, edit | 14.154 → 14.407 | 132.009 → 131.100 |
+| Four ordinary tests, rerun | 0.853 → 0.854 | 5.877 → 5.963 |
+
+Rejected. Other tests overlapped the first M4 run, where the trial
+won only 2/32 property_lab pairs. Swapping the compiler arguments and
+running 16 more pairs without the concurrent checks gave 745.228 ms
+original versus 819.716 ms trial, again just 2 trial wins. The cause
+of the macOS regression is unresolved. Keep the original scheduling.
+The native comparison option passed a second Linux run with all four
+workloads. No M1 Pro data for this experiment.

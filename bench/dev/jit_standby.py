@@ -3,7 +3,9 @@
 Run each session separately so background launches cannot slow its competitor.
 Alternate session order across four blocks. Sleep outside each request timer.
 Supply --baseline-compiler or --baseline-runner to compare two prewarmed
-builds. Use --rerun-only to isolate a continuous stream of unchanged tests.
+builds. Use --engine native with --baseline-compiler for a paired native
+comparison without standby runners. Use --rerun-only to isolate a continuous
+stream of unchanged tests.
 """
 import argparse
 import os
@@ -19,7 +21,8 @@ from jit_tests import ROOT, WORKLOADS, normal, request
 
 # Unmodified example projects. Check counts as well as verdicts so a
 # regression that silently omits generated cases cannot look faster.
-EXAMPLES = {"properties": 100, "property_lab": 400}
+EXAMPLES = ("properties", "property_lab")
+PROPERTY_COUNTS = {"properties": (1, 100), "property_lab": (5, 400), "props-4x25": (4, 100)}
 
 
 def session(args, name, compiler, runner, enabled):
@@ -27,9 +30,10 @@ def session(args, name, compiler, runner, enabled):
         phases, flags = [], []
     else:
         phases, flags, prepare = WORKLOADS[name]
-    command = [compiler, "dev", "--stdio", "--engine=jit", *flags]
-    env = dict(os.environ, KERN_ROOT=str(ROOT), KERN_DEV_JIT=str(runner),
-               KERN_DEV_JIT_PREWARM=str(enabled))
+    command = [compiler, "dev", "--stdio", f"--engine={args.engine}", *flags]
+    env = dict(os.environ, KERN_ROOT=str(ROOT))
+    if args.engine == "jit":
+        env.update(KERN_DEV_JIT=str(runner), KERN_DEV_JIT_PREWARM=str(enabled))
     samples = {"rerun": []} if args.rerun_only else {phase: [] for phase in phases + ["rerun"]}
     replies = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -50,9 +54,12 @@ def session(args, name, compiler, runner, enabled):
                             time.sleep(args.gap_ms / 1000)
                         # The first request in an unedited project builds its image.
                         first = (args.rerun_only or name in EXAMPLES) and i == 0
-                        ns, reply = request(proc, "jit", "edit" if first else phase)
-                        if name in EXAMPLES and reply["result"]["property_cases"] != EXAMPLES[name]:
-                            raise RuntimeError(f"{name}: unexpected case count: {reply}")
+                        ns, reply = request(proc, args.engine, "edit" if first else phase)
+                        if name in PROPERTY_COUNTS:
+                            result = reply["result"]
+                            counts = (result["tests"]["pass"], result["property_cases"])
+                            if counts != PROPERTY_COUNTS[name]:
+                                raise RuntimeError(f"{name}: unexpected test or case count: {reply}")
                         replies.append(reply)
                         if i >= 2:
                             samples[phase].append(ns / 1e6)
@@ -77,7 +84,7 @@ def compare(args, name):
         for index in (block % 2, 1 - block % 2):
             samples, replies = session(args, name, *variants[index])
             if reference is not None and reference != replies:
-                raise RuntimeError(f"{name} block {block}: JIT results differ")
+                raise RuntimeError(f"{name} block {block}: {args.engine} results differ")
             reference = replies
             for phase, values in samples.items():
                 results[index].setdefault(phase, []).extend(values)
@@ -90,15 +97,18 @@ def compare(args, name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=("jit", "native"), default="jit")
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
-    parser.add_argument("--baseline-compiler", type=Path, help="reference compiler with prewarming enabled")
+    parser.add_argument("--baseline-compiler", type=Path, help="reference compiler (prewarmed in JIT mode)")
     parser.add_argument("--baseline-runner", type=Path, help="reference runner with prewarming enabled")
     parser.add_argument("--rerun-only", action="store_true", help="build once and repeat unchanged test requests")
     parser.add_argument("--workloads", nargs="+", choices=[*WORKLOADS, *EXAMPLES], default=["tests-4", "krg", "tests-64"])
     parser.add_argument("--rounds", type=int, default=6, help="measured rounds per block")
     parser.add_argument("--gap-ms", type=int, default=0)
     args = parser.parse_args()
+    if args.engine == "native" and (not args.baseline_compiler or args.baseline_runner):
+        parser.error("native comparisons require --baseline-compiler and omit --baseline-runner")
     args.compiler = args.compiler.resolve()
     args.runner = args.runner.resolve()
     if args.baseline_compiler:
