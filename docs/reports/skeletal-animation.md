@@ -357,6 +357,17 @@ contact, inspector parity, CPU and PAL1 scene comparisons and picking.
 The revised shared wasm32 replay completed 10,000 steps with 4,259,840
 bytes of linear memory and 1,135,464 retained scene bytes.
 
+Firefox 148.0.2 on macOS arm64 repeated the interaction checks with
+the clips enabled. The shared viewer and direct CPU build used the same
+wasm32 module (`cf73abde`). Shared auto selected WebGPU headless and
+WebGL 2 in a desktop window, as it did before the clip update. Two
+headless direct runs passed all six combinations of CPU and PAL1
+(`8c75c93f`) with auto, WebGPU and WebGL 2. Every PAL1 run retained GPU
+skinning. These runs checked playback controls and camera interaction.
+They did not simulate device loss or judge the motion visually. The
+[34 clip tests](../../tests/skeletal-animation/carriage/carriage.test.mjs)
+separately verified the animation data and fades.
+
 ### Offline direct viewer
 
 The [Chrome suite](../../tests/skeletal-animation/wildlife-demo/README.md)
