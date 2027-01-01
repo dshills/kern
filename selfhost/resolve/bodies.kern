@@ -193,6 +193,7 @@ impl Typing {
         }
         self.define(n, first)
         origin := self.local_root(f, iter)
+        if self.guard_access(f, iter) { origin = 0usize }
         id := self.id(n)
         projection := iter
         if two && seq.tag != NAMED { projection = 0usize }
@@ -278,6 +279,7 @@ impl Typing {
             wildcard := false
             editable := owned || self.place_mutable(f, a)
             origin := self.local_root(f, a)
+            if self.guard_access(f, a) { origin = 0usize }
             i := 0usize
             while i < f.ast.child_count(b) {
                 arm := f.ast.child(b, i)

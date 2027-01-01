@@ -166,7 +166,7 @@ impl Typing {
             // A named constant has a declaration but no storage to alias.
             // Keep accesses on the private value created by this binding.
             origin := 0usize
-            if mode != 0usize { origin = self.storage_root(f, value) }
+            if mode != 0usize && !self.guard_access(f, value) { origin = self.storage_root(f, value) }
             with local := self.symbols.at(id) {
                 local.ty = actual
                 local.origin = origin

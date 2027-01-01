@@ -55,10 +55,10 @@ impl Typing {
             return
         }
         binding := f.ast.child(names, 0usize)
-        // A mutex is borrowed by view. The exclusive access is to its
-        // protected data, with a lifetime tied to this guard. Keep the
+        // A lock guard borrows its lock by view. The exclusive access is to
+        // its protected data, with a lifetime tied to this guard. Keep the
         // source for release checks but give the guard its own loan root.
-        if self.mutex_lock(f, subject) { origin = 0usize }
+        if self.guard_access(f, subject) { origin = 0usize }
         self.bind_access(binding, subject, t, origin)
     }
 

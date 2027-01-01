@@ -25,6 +25,40 @@ impl Typing {
             str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "lock")
     }
 
+    // A view-borrowed release accessor on an Interior type that escalates
+    // to an edit (such as Mutex.lock or std/sync.RwLock.write) borrows its
+    // lock by view and serializes exclusive access to the guarded data.
+    func guard_call(view self, f: view[Unit], call: usize) -> bool {
+        if f.ast.kind(call) != syntax.N_CALL { return false }
+        mode := self.call_modes.as_view()[self.offset + call]
+        if !mode.releases || mode.receiver != 1u8 { return false }
+        if self.shape(self.fact(call)).tag != EDIT { return false }
+        owner := self.shape(mode.owner)
+        return owner.tag == NAMED && self.symbols.as_view()[owner.key].interior
+    }
+
+    // Follow projections and derived access calls to see whether expr
+    // accesses data behind a runtime-exclusive lock guard. Stop at named
+    // bindings: a binding already owns its own loan root for its payload.
+    func guard_access(view self, f: view[Unit], expr: usize) -> bool {
+        return self.guard_receiver(f, expr) != 0usize
+    }
+
+    func guard_receiver(view self, f: view[Unit], expr: usize) -> usize {
+        n := expr
+        while n != 0usize {
+            k := f.ast.kind(n)
+            if k == syntax.N_CALL {
+                if self.guard_call(f, n) { return self.projection_source(f, n) }
+                if !self.access_result(self.fact(n)) { return 0usize }
+                n = self.projection_source(f, n)
+            } else if k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                n = f.ast.child(n, 0usize)
+            } else { return 0usize }
+        }
+        return 0usize
+    }
+
     // A variable of type Ordering is not a constant ordering, even if
     // its name happens to be "acquire" or "release".
     func ordering(view self, f: view[Unit], arg: usize) -> usize {

@@ -178,11 +178,34 @@ impl Typing {
     }
 
     func worker_conflict(view self, f: view[Unit], st: view[Flow], storage: usize, path: usize, write: bool) -> bool {
+        return self.worker_conflict_at(f, st, storage, path, write, 0usize)
+    }
+
+    // A view of the lock or its container may coexist with a guard.
+    // A worker viewing a field inside the lock has no such guarantee.
+    func shares_receiver(view self, f: view[Unit], receiver: usize, worker: usize) -> bool {
+        ty := self.value(self.fact(worker))
+        n := receiver
+        while n != 0usize {
+            if ty != 0usize && self.value(self.fact(n)) == ty { return true }
+            k := f.ast.kind(n)
+            if k == syntax.N_IDENT || self.qualified_place(f, n) {
+                n = self.symbol(n).source
+            } else if k == syntax.N_CALL && self.access_result(self.fact(n)) {
+                n = self.projection_source(f, n)
+            } else if k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
+                n = f.ast.child(n, 0usize)
+            } else { break }
+        }
+        return false
+    }
+
+    func worker_conflict_at(view self, f: view[Unit], st: view[Flow], storage: usize, path: usize, write: bool, receiver: usize) -> bool {
         i := 0usize
         while i < st.loans.len() {
             loan := st.loans.as_view()[i]
             i = i + 1usize
-            if !write && !loan.mutable { continue }
+            if !loan.mutable && (!write || (receiver != 0usize && self.shares_receiver(f, receiver, loan.expr))) { continue }
             // Split results can be borrowed independently. The worker
             // still prevents reuse of their backing pool after the with.
             root := loan.root

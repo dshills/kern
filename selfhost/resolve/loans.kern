@@ -7,6 +7,7 @@ import "std/str"
 // later arguments run. Only reads ending before that call may overlap it.
 const FREEZE: usize = 0usize
 const LOOP_VIEW: usize = 5usize
+const VIEW_FREEZE: usize = 6usize
 struct Holding { root: usize; path: usize; write: bool; reserved: bool; loop_view: bool; binding: usize }
 struct Overlap { found: bool; binding: usize }
 
@@ -55,13 +56,18 @@ impl Typing {
     }
 
     func overlaps_live(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, mark: usize) -> Overlap {
+        return self.overlaps_live_with(f, st, root, path, write, write, mark)
+    }
+
+    func overlaps_live_with(view self, f: view[Unit], st: view[Flow], root: usize, path: usize, write: bool, worker_write: bool, mark: usize) -> Overlap {
         if st.loans.len() != 0usize {
             // A worker can still be using storage after its local alias
             // has gone out of scope. Compare the original paths as well.
             // Locking through a shared view can coexist with a worker's
             // view. The local freeze and an exclusive worker still apply.
-            exclusive := write && !self.mutex_lock(f, path)
-            if self.worker_conflict(f, st, self.storage_root(f, path), path, exclusive) { return Overlap { found: true, binding: 0usize } }
+            receiver := 0usize
+            if worker_write { receiver = self.guard_receiver(f, path) }
+            if self.worker_conflict_at(f, st, self.storage_root(f, path), path, worker_write, receiver) { return Overlap { found: true, binding: 0usize } }
         }
         return self.overlaps_active(f, st, root, path, write, mark)
     }
@@ -93,7 +99,8 @@ impl Typing {
         root := self.local_root(f, path)
         if root == 0usize && !self.raw_projection(f, path) { return }
         write := mode != 1usize
-        overlap := self.overlaps_live(f, st, root, path, write, mark)
+        worker_write := write && mode != LOOP_VIEW && mode != VIEW_FREEZE
+        overlap := self.overlaps_live_with(f, st, root, path, write, worker_write, mark)
         if overlap.found {
             self.conflict(f, site, overlap, "overlapping borrows of the same place", errors)
             return

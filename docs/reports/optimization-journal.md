@@ -2966,3 +2966,18 @@ Kload, ksort, kzip, kq, klisp, kawk, krg and Forge also matched byte
 for byte across five pairs each. Retained 128. The initial benefit did
 not repeat reliably and does not close the generated workload's gap to
 250 ms. The new profiler option affects only the requested measurement.
+
+### Scoped worker guard parity
+
+The first self-hosted candidate allowed a worker viewing a field inside
+a user-defined lock to coexist with a parent editing through the lock.
+Restricted the shared-worker exception to views matching the receiver
+or a container on its projection path. Exclusive worker loans and local
+freezes still apply. This is a correctness prerequisite for measuring
+concurrent workloads. No speedup is claimed.
+
+All 66 guard cases matched the Go reference on the local Mac and Linux.
+The focused ownership and type suites passed on both. On the Mac, 26
+worker programs built in debug and release and passed three executions
+per build. Stages 2 and 3 matched byte for byte and 191 compiler tests
+passed with zero live allocations. M1 Pro verification remains open.

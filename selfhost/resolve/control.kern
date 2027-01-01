@@ -110,7 +110,11 @@ impl Typing {
         } else if k == syntax.N_WITH {
             self.flow_expr(f, b, READ, st, errors)
             held := st.active.len()
-            if self.access_result(self.fact(b)) { self.freeze(f, st, b, b, FREEZE, held, errors) }
+            if self.access_result(self.fact(b)) {
+                mode := FREEZE
+                if self.view_only_access(self.fact(b)) { mode = VIEW_FREEZE }
+                self.freeze(f, st, b, b, mode, held, errors)
+            }
             mark := st.slots.len()
             i := 0usize
             while i < f.ast.child_count(a) {
@@ -140,7 +144,9 @@ impl Typing {
                 // Protect its owner just as a with binding would.
                 value = ungroup(f, value)
                 if self.is_place(f, value) && f.ast.kind(value) != syntax.N_IDENT && !self.qualified_place(f, value) {
-                    self.freeze(f, st, value, value, FREEZE, held, errors)
+                    mode := FREEZE
+                    if self.place_mode(f, value) == VIEW { mode = VIEW_FREEZE }
+                    self.freeze(f, st, value, value, mode, held, errors)
                 }
                 i = i + 1usize
             }
@@ -307,7 +313,9 @@ impl Typing {
             }
             if freeze {
                 mark := branch.active.len()
-                self.freeze(f, branch, subject, subject, FREEZE, mark, errors)
+                hold := FREEZE
+                if !self.place_mutable(f, subject) { hold = VIEW_FREEZE }
+                self.freeze(f, branch, subject, subject, hold, mark, errors)
                 if !noncopy && branch.active.len() > mark {
                     with held := branch.active.at(mark) { held.binding = first_edit }
                 }

@@ -25,6 +25,18 @@ impl Typing {
         return false
     }
 
+    func view_only_access(view self, id: usize) -> bool {
+        result := self.shape(id)
+        if result.tag == VIEW { return true }
+        if result.tag != TUPLE || result.a == 0usize { return false }
+        list := result.a
+        while list != 0usize {
+            if !self.view_only_access(self.shape(list).a) { return false }
+            list = self.shape(list).b
+        }
+        return true
+    }
+
     func closure_expr(edit self, f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) -> usize {
         sig := self.shape(want)
         params := f.ast.child(n, 0usize)

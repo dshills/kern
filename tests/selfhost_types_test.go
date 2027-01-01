@@ -828,6 +828,150 @@ func f(c: bool, p: edit[Pool[u8]], i: PoolId[u8], k: PoolId[u8]) {
 			})
 		}
 	})
+	t.Run("scoped lock guard reborrows", func(t *testing.T) {
+		checkCase := func(t *testing.T, header, body, want string) {
+			t.Helper()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "main.kern"), []byte(header+body+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			pr := project.Load(dir, []string{"main.kern"})
+			if len(pr.Diags) != 0 {
+				t.Fatal(pr.Diags)
+			}
+			ds := checkFiles(pr.Files)
+			if (want == "" && len(ds) != 0) || (want != "" && (len(ds) == 0 || string(ds[0].Code) != want)) {
+				t.Fatalf("reference expected %q, got %v", want, ds)
+			}
+			status := 0
+			if want != "" {
+				status = 1
+			}
+			out := run(t, dir, status, "main.kern")
+			if want == "" {
+				if !strings.HasSuffix(out, " deferred=0\n") {
+					t.Fatalf("unexpected output: %s", out)
+				}
+			} else if !strings.Contains(out, " "+want+" ") {
+				t.Fatalf("expected %s, got: %s", want, out)
+			}
+		}
+		for _, tc := range []struct{ name, arg, want string }{
+			{"custom lock", "share, c", ""},
+			{"custom lock field", "peek, c.n", "ACC_CONFLICT"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				checkCase(t, "", fmt.Sprintf(`module t
+struct Cell nocopy { n: u64; data: RawPtr[u64] }
+unsafe assert Interior for Cell
+unsafe assert Share for Cell
+impl Cell {
+    contract { invariant "the edit is exclusive until unpin" }
+    func pin(view self) -> edit[u64] release unpin { unsafe { return ptr_edit(self.data) } }
+    func unpin(view self) {}
+}
+func bump(v: edit[u64]) { v = v + 1u64 }
+func share(c: view[Cell]) -> u64 { return 0u64 }
+func peek(n: view[u64]) -> u64 { return n }
+func run(c: view[Cell]) -> Result[u64, SpawnErr] {
+    with s := thread.scope() {
+        j := s.spawn(%s)?
+        with g := c.pin() { bump(g) }
+        return Ok(j.get())
+    }
+}
+`, tc.arg), tc.want)
+			})
+		}
+		for _, kind := range []struct{ name, ty, acquire string }{
+			{"mutex", "Mutex[Pair]", "lock"},
+			{"rwlock", "sync.RwLock[Pair]", "write"},
+		} {
+			t.Run(kind.name, func(t *testing.T) {
+				header := fmt.Sprintf(`module app
+import "std/sync"
+struct Pair { n: u64; items: [2]u64 }
+struct Holder nocopy { m: %s; spare: u64 }
+struct Gate { v: u64 }
+impl Gate {
+    func enter(edit self) -> edit[u64] release leave { return self.v }
+    func leave(edit self) {}
+}
+func bump(v: edit[u64]) { v = v + 1u64 }
+func bumpPair(v: edit[Pair]) { bump(v.n) }
+func readPair(v: view[Pair]) -> u64 { return v.n }
+func first(v: edit[Pair]) -> edit[u64] { return v.n }
+func bothPair(a: edit[Pair], b: edit[Pair]) {}
+func add(m: view[%s]) -> u64 { with g := m.%s() { bumpPair(g) }; return 0u64 }
+func addHeld(h: view[Holder]) -> u64 { return add(h.m) }
+func editHeld(h: edit[Holder]) -> u64 { return add(h.m) }
+func addFirst(v: view[Vec[%s]]) -> u64 { return add(v.get(0usize)) }
+func obsGate(g: view[Gate]) -> u64 { return g.v }
+func apply(f: closure()) { f() }
+`, kind.ty, kind.ty, kind.acquire, kind.ty)
+				wrap := func(body string) string {
+					return fmt.Sprintf(`func f(h: edit[Holder], v: edit[Vec[%s]], gate: edit[Gate], cv: view[Condvar], c: bool) -> Result[(), SpawnErr] {
+    with s := thread.scope() {
+        %s
+    }
+    return Ok(())
+}`, kind.ty, strings.ReplaceAll(body, "ACQ", kind.acquire))
+				}
+				for _, tc := range []struct{ name, body, want string }{
+					{"store", "j := s.spawn(add, h.m)?; with g := h.m.ACQ() { g.n = g.n + 1u64 }", ""},
+					{"reborrow", "j := s.spawn(add, h.m)?; with g := h.m.ACQ() { bumpPair(g); bump(g.n) }", ""},
+					{"closure inside guard", "j := s.spawn(add, h.m)?; with g := h.m.ACQ() { apply(|| { bump(g.n) }) }", ""},
+					{"closure acquires guard", "j := s.spawn(add, h.m)?; apply(|| { with g := h.m.ACQ() { bumpPair(g) } })", ""},
+					{"loop inside guard", "j := s.spawn(add, h.m)?; with g := h.m.ACQ() { for x in g.items { bump(x) }; bump(g.n) }", ""},
+					{"containing struct", "j := s.spawn(addHeld, h)?; with g := h.m.ACQ() { bumpPair(g) }", ""},
+					{"container element", "j := s.spawn(addFirst, v)?; with g := v.get(0usize).ACQ() { bumpPair(g) }", ""},
+					{"projected element", "j := s.spawn(add, v.get(0usize))?; with g := v.get(0usize).ACQ() { bumpPair(g) }", ""},
+					{"direct argument", "j := s.spawn(add, h.m)?; bumpPair(h.m.ACQ())", ""},
+					{"derived binding", "j := s.spawn(add, h.m)?; with n := first(h.m.ACQ()) { bump(n) }", ""},
+					{"derived argument", "j := s.spawn(add, h.m)?; bump(first(h.m.ACQ()))", ""},
+					{"field target", "j := s.spawn(add, h.m)?; h.m.ACQ().n = 5u64; with g := h.m.ACQ() { g.n = 7u64 }", ""},
+					{"exchange", "j := s.spawn(add, h.m)?; old := replace(h.m.ACQ().n, 5u64)", ""},
+					{"loop over guard", "j := s.spawn(add, h.m)?; for x in h.m.ACQ().items[0usize:2usize] { bump(x) }", ""},
+					{"cross iteration loop", "while c { with g := h.m.ACQ() { bumpPair(g) }; j := s.spawn(add, h.m)? }", ""},
+					{"exclusive worker rejects guard", "j := s.spawn(editHeld, h)?; with g := h.m.ACQ() { bumpPair(g) }", "ACC_CONFLICT"},
+					{"exclusive worker rejects derived", "j := s.spawn(editHeld, h)?; bump(first(h.m.ACQ()))", "ACC_CONFLICT"},
+					{"exclusive worker rejects exchange", "j := s.spawn(editHeld, h)?; old := replace(h.m.ACQ().n, 5u64)", "ACC_CONFLICT"},
+					{"exclusive worker rejects loop over guard", "j := s.spawn(editHeld, h)?; for x in h.m.ACQ().items[0usize:2usize] { bump(x) }", "ACC_CONFLICT"},
+					{"sibling field still conflicts", "j := s.spawn(addHeld, h)?; with g := h.m.ACQ() { h.spare = 1u64 }", "ACC_CONFLICT"},
+					{"edit container projection conflicts", "j := s.spawn(addFirst, v)?; with g := v.at(0usize).ACQ() { bumpPair(g) }", "ACC_CONFLICT"},
+					{"local freeze on lock", "j := s.spawn(add, h.m)?; with g := h.m.ACQ() { n := add(h.m) }", "ACC_CONFLICT"},
+					{"local freeze on derived", "j := s.spawn(add, h.m)?; with n := first(h.m.ACQ()) { x := add(h.m) }", "ACC_CONFLICT"},
+					{"double guard argument", "j := s.spawn(add, h.m)?; bothPair(h.m.ACQ(), h.m.ACQ())", "ACC_CONFLICT"},
+					{"inner worker conflicts with guard edit", "with g := h.m.ACQ() { with t := thread.scope() { k := t.spawn(readPair, g)?; bumpPair(g) } }", "ACC_CONFLICT"},
+					{"guard cannot escape to outer scope", "with g := h.m.ACQ() { j := s.spawn(bumpPair, g)? }", "ACC_LIVE_ACROSS_SPAWN"},
+					{"derived guard cannot escape to outer scope", "with n := first(h.m.ACQ()) { j := s.spawn(bump, n)? }", "ACC_LIVE_ACROSS_SPAWN"},
+					{"condvar rejects derived guard", "with n := first(h.m.ACQ()) { cv.wait(n) }", "CONDVAR_NOT_GUARD"},
+					{"non-interior edit release conflicts", "j := s.spawn(obsGate, gate)?; with x := gate.enter() { bump(x) }", "ACC_CONFLICT"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						checkCase(t, header, wrap(tc.body), tc.want)
+					})
+				}
+				t.Run("release escape", func(t *testing.T) {
+					checkCase(t, header, fmt.Sprintf("func esc(m: view[%s]) -> edit[u64] { with n := first(m.%s()) { return n } }", kind.ty, kind.acquire), "ACC_RELEASE_ESCAPE")
+				})
+				if kind.name == "rwlock" {
+					t.Run("read guard with view worker", func(t *testing.T) {
+						checkCase(t, header, wrap("j := s.spawn(add, h.m)?; with r := h.m.read() { n := readPair(r) }"), "")
+					})
+					t.Run("read guard freezes locally", func(t *testing.T) {
+						checkCase(t, header, wrap("j := s.spawn(add, h.m)?; with r := h.m.read() { n := add(h.m) }"), "ACC_CONFLICT")
+					})
+					t.Run("read guard conflicts with edit worker", func(t *testing.T) {
+						checkCase(t, header, wrap("j := s.spawn(editHeld, h)?; with r := h.m.read() { n := readPair(r) }"), "ACC_CONFLICT")
+					})
+					t.Run("condvar rejects rwlock write guard", func(t *testing.T) {
+						checkCase(t, header, wrap("with g := h.m.write() { cv.wait(g) }"), "CONDVAR_NOT_GUARD")
+					})
+				}
+			})
+		}
+	})
 	t.Run("scoped view", func(t *testing.T) {
 		check(t, `func get(x: view[u8]) -> bool { return x != 0u8 }
 func f(x: u8) -> Result[bool, SpawnErr] {
