@@ -74,6 +74,8 @@ func main() {
 
 func checkNativeLoop(t *testing.T, bin, program, want string, vector bool) {
 	t.Helper()
+	// KERN_FRONT may point to a compiler built outside the checkout.
+	t.Setenv("KERN_ROOT", selfhostRoot(t))
 	dir := t.TempDir()
 	src := filepath.Join(dir, "main.kern")
 	if err := os.WriteFile(src, []byte(program), 0600); err != nil {
