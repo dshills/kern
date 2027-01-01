@@ -177,9 +177,12 @@ impl Typing {
             return v
         }
         if k == syntax.N_CONV {
-            if !f.ast.flagged(n, syntax.F_VIEW) { fn.SourceEffects = fn.SourceEffects | ir.MayConvert }
             raw := self.concrete(a, ctx)
             source := self.value(raw)
+            // Integer-to-float conversions can round but never trap.
+            if !f.ast.flagged(n, syntax.F_VIEW) && !(ir.Floating(ty) && integer(source)) {
+                fn.SourceEffects = fn.SourceEffects | ir.MayConvert
+            }
             if integer(self.value(actual)) && (source == F32 || source == F64) {
                 v := self.lower_expr(f, a, ctx, fn, errors)
                 return fn.emit(ir.Op(ir.FromFloat, ty, v, 0usize, 0usize, at))
@@ -229,6 +232,9 @@ impl Typing {
             op := binary_op(f.ast.spelling(n))
             if op != 0usize && !(self.concrete(a, ctx) == BOOL && op > ir.Ne) {
                 rhs := self.lower_expr(f, b, ctx, fn, errors)
+                // Inlining can substitute a literal for a dynamic parameter.
+                // Keep the original shift effect across that substitution.
+                if op == ir.ShiftRight { fn.record_shift(rhs) }
                 return fn.emit(ir.Op(op, ty, lhs, rhs, 0usize, at))
             }
         }

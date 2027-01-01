@@ -135,7 +135,7 @@ func TestAllocationSitesAgreeWithEffects(t *testing.T) {
 					t.Errorf("%s (%s): the %s site at %s changed: %+v", path, level, key, k, s)
 				}
 			}
-			summaries, _ := effectSummaries(mod)
+			summaries, _ := effectSummaries(mod, "")
 			for _, f := range mod.Funcs {
 				if f.Library || f.Inlined {
 					continue
@@ -208,7 +208,7 @@ func TestAllocationTableEntriesAllocate(t *testing.T) {
 	if !ok {
 		t.Fatalf("the table program does not check:\n%s", src)
 	}
-	summaries, _ := effectSummaries(mod)
+	summaries, _ := effectSummaries(mod, "")
 	seen := map[string]bool{}
 	for _, f := range mod.Funcs {
 		if f.Library {

@@ -97,8 +97,8 @@ statically resolved callee or destructor contains:
 | `CheckOverflow` with `+`, `-`, `*` | `overflow` |
 | `CheckOverflow` with `/`, `%` | `div_zero`, and `overflow` for a signed type |
 | `CheckOverflow` with `<<` | `shift`, `overflow` |
-| `CheckOverflow` with `>>` | `shift` |
-| `CheckConv` | `conversion` |
+| `CheckOverflow` with `>>` | `shift` unless the count is a literal proven below the target operand width |
+| `CheckConv` | `conversion` except for integer-to-floating-point conversions, which may round but cannot trap |
 | `Trap` | its kind |
 | an `Unreachable` terminator, unless a `Trap` precedes it in its block (the terminator after a trap is dead) | `unreachable` |
 | `Mutex.lock`, `Condvar.wait`, a release of a `Mutex` lock | `explicit` |

@@ -90,6 +90,12 @@ func stack_only() { trap_kind(stack) }
 func byte_load(b: view[]u8, i: usize) -> u8 { return load_le[u8](b, i) }
 func byte_store(b: edit[]u8, i: usize) { store_be[i8](b, i, 1i8) }
 func wide_store(b: edit[]u8, i: usize) { store_le[u16](b, i, 1u16) }
+func safe_shift(a: u64) -> u64 { return a >> 63u32 }
+func bad_shift(a: u8) -> u8 { return a >> 8u32 }
+func round_int(a: i64) -> f32 { return f32(a) }
+func unit(a: u64) -> f64 { return f64(a >> 11u32) }
+func dynamic_shift(a: u64, n: u32) -> f64 { return f64(a >> n) }
+func from_float(a: f64) -> u64 { return u64(a) }
 func pure(x: f64) -> f64 { return -x }
 func choose(x: u8) -> u64 { return u64(x) }
 func main() { print_u64(choose(1u8)) }
@@ -109,7 +115,13 @@ func main() { print_u64(choose(1u8)) }
 	for name, want := range map[string]string{
 		"app.partial": "oom", "app.complete": "vacant oom", "app.success": "", "app.either": "", "app.overwrite": "oom",
 		"app.stack_only": "", "app.byte_load": "bounds", "app.byte_store": "bounds", "app.wide_store": "bounds overflow",
-		"app.recursive": "overflow vacant", "app.again": "overflow vacant", "app.cleanup": "oom", "app.use": "generation", "app.pure": "", "app.main": "conversion"} {
+		"app.safe_shift":    "",
+		"app.bad_shift":     "shift",
+		"app.round_int":     "",
+		"app.unit":          "",
+		"app.dynamic_shift": "shift",
+		"app.from_float":    "conversion",
+		"app.recursive":     "overflow vacant", "app.again": "overflow vacant", "app.cleanup": "oom", "app.use": "generation", "app.pure": "", "app.main": "conversion"} {
 		f, ok := got[name]
 		if !ok || strings.Join(f.TrapKinds, " ") != want || f.Traps != (want != "") || f.Label != diag.LabelProven || f.Allocates != strings.Contains(want, "oom") {
 			t.Errorf("%s: %+v", name, f)

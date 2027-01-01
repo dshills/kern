@@ -142,7 +142,7 @@ type CallStructure struct {
 func NewCallStructure(prog *resolve.Program, plain *ir.Module) *CallStructure {
 	cs := newCallStructure(plain)
 	cs.prog = prog
-	cs.summaries, _ = effectSummaries(plain)
+	cs.summaries, _ = effectSummaries(plain, prog.Target)
 	cs.indexDecls(prog)
 	cs.attach()
 	for _, f := range plain.Funcs {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/dshills/kern/compiler/diag"
 	"github.com/dshills/kern/compiler/ir"
+	"github.com/dshills/kern/compiler/layout"
 	"github.com/dshills/kern/compiler/resolve"
 )
 
@@ -115,7 +116,7 @@ type effects struct {
 // label assumed-unsafe; otherwise the summary is proven.
 func Effects(mod *ir.Module, target string) diag.ShowEffectsResult {
 	res := diag.ShowEffectsResult{Target: target, Functions: []diag.FunctionEffects{}}
-	summaries, defined := effectSummaries(mod)
+	summaries, defined := effectSummaries(mod, target)
 	for _, f := range defined {
 		e := summaries[f.Name]
 		res.Functions = append(res.Functions, diag.FunctionEffects{Name: f.Name, Allocates: e.allocates, Traps: e.kinds != 0, TrapKinds: e.kinds.list(), Spawns: e.spawns, Unsafe: e.unsafe, Label: e.label})
@@ -128,7 +129,8 @@ func Effects(mod *ir.Module, target string) diag.ShowEffectsResult {
 // of the module that has one (all but intrinsics and inlined functions),
 // by name, and returns the functions with a body in module order. An
 // extern declaration without a body has every effect, assumed-unsafe.
-func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
+func effectSummaries(mod *ir.Module, target string) (map[string]*effects, []*ir.Func) {
+	sizes := layout.ForTarget(target)
 	summaries := map[string]*effects{}
 	var defined []*ir.Func
 	for _, f := range mod.Funcs {
@@ -153,14 +155,24 @@ func effectSummaries(mod *ir.Module) (map[string]*effects, []*ir.Func) {
 	for _, f := range defined {
 		d := &direct{e: effects{label: diag.LabelProven}}
 		for _, b := range f.Blocks {
-			for _, in := range b.Instrs {
+			for index, in := range b.Instrs {
 				switch i := in.(type) {
 				case *ir.CheckBounds:
 					d.e.kinds |= kindsOf("bounds")
 				case *ir.CheckOverflow:
+					// Lowering emits a literal count immediately before its check.
+					// Require the same SSA value, even after inlining.
+					if i.Op == ">>" && index > 0 {
+						if n, ok := b.Instrs[index-1].(*ir.Const); ok && n.Dst == i.R && !n.Neg && n.Int < uint64(8*sizes.Of(i.L.Type).Size) {
+							continue
+						}
+					}
 					d.e.kinds |= checkKinds(i.Op, i.Type)
 				case *ir.CheckConv:
-					d.e.kinds |= kindsOf("conversion")
+					// Integer-to-float rounding cannot trap.
+					if (i.To != "f64" && i.To != "f32") || !resolve.IsInteger(i.X.Type) {
+						d.e.kinds |= kindsOf("conversion")
+					}
 				case *ir.Trap:
 					d.e.kinds |= kindOf(i.Kind)
 				case *ir.UnsafeBegin:

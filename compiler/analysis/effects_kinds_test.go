@@ -58,6 +58,12 @@ func TestTrapKindsPerSource(t *testing.T) {
 		{"signed rem", "func f(a: i64, b: i64) -> i64 { return a % b }", []string{"overflow", "div_zero"}},
 		{"shl", "func f(a: u64, n: u32) -> u64 { return a << n }", []string{"overflow", "shift"}},
 		{"shr", "func f(a: u64, n: u32) -> u64 { return a >> n }", []string{"shift"}},
+		{"safe_shift", "func f(a: u64) -> u64 { return a >> 63u32 }", []string{}},
+		{"bad_shift", "func f(a: u8) -> u8 { return a >> 8u32 }", []string{"shift"}},
+		{"round_int", "func f(a: i64) -> f32 { return f32(a) }", []string{}},
+		{"unit", "func f(a: u64) -> f64 { return f64(a >> 11u32) }", []string{}},
+		{"dynamic_shift", "func f(a: u64, n: u32) -> f64 { return f64(a >> n) }", []string{"shift"}},
+		{"from_float", "func f(a: f64) -> u64 { return u64(a) }", []string{"conversion"}},
 		{"conversion", "func f(a: u64) -> u32 { return u32(a) }", []string{"conversion"}},
 		{"stack excluded", "func f() { trap_kind(stack) }", []string{}},
 		{"trap", "func f() { trap() }", []string{"explicit"}},
@@ -109,6 +115,16 @@ func TestRuntimeTryNewAllocates(t *testing.T) {
 		e := effectsOf(t, lowerPlain(t, "module m\n"+body+"\n"), "m.f")
 		if !e.Allocates || e.Traps {
 			t.Errorf("%s: allocates %v traps %v, want an allocation and no trap", body, e.Allocates, e.Traps)
+		}
+	}
+}
+
+func TestShiftEffectUsesTargetWidth(t *testing.T) {
+	mod := lowerPlain(t, "module m\nfunc f(a: usize) -> usize { return a >> 32u32 }\n")
+	for target, want := range map[string]bool{"wasm32": true, "wasm64": false} {
+		got := analysis.Effects(mod, target).Functions
+		if len(got) != 1 || got[0].Traps != want {
+			t.Errorf("%s shift by 32: %+v", target, got)
 		}
 	}
 }

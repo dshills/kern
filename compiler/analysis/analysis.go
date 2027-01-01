@@ -172,7 +172,7 @@ var allocating = map[string]bool{
 func Allocations(mod *ir.Module) diag.ShowAllocationsResult {
 	target := mod.Target
 	res := diag.ShowAllocationsResult{Sites: []diag.AllocationSite{}}
-	summaries, _ := effectSummaries(mod)
+	summaries, _ := effectSummaries(mod, "")
 	for _, f := range mod.Funcs {
 		if f.Library || f.Inlined {
 			continue // the library's own allocations are attributed to the user-level call

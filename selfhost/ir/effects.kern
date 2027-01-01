@@ -33,6 +33,12 @@ func host_effects(id: usize) -> usize {
     return 0usize
 }
 
+impl Function {
+    func record_shift(edit self, rhs: usize) {
+        if self.code.as_view()[rhs].op != Literal { self.SourceEffects = self.SourceEffects | MayShift }
+    }
+}
+
 func local_effects(s: Step, code: view[]Step) -> usize {
     op := s.op
     if indirect_call(op) || op == PtrInit || (op == BoxBuild && s.z != BoxTry) { return opaque_effects(UnknownCall) }
@@ -53,7 +59,11 @@ func local_effects(s: Step, code: view[]Step) -> usize {
         return MayDivideZero | MayOverflow
     }
     if op == ShiftLeft { return MayShift | MayOverflow }
-    if op == ShiftRight { return MayShift }
+    if op == ShiftRight {
+        count := code[s.y]
+        if count.op == Literal && !count.negative && count.magnitude < u64(width(s.ty)) { return 0usize }
+        return MayShift
+    }
     if op == Narrow || op == FromFloat { return MayConvert }
     if op == Spawn { return MaySpawn }
     if op == BoxNew || op == HandleNew || op == NewScope || op == VecReserve || op == VecResize { return MayOOM }

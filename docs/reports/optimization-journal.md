@@ -2767,3 +2767,15 @@ Accepted the small-suite regression for broader coverage. Mac and Linux
 passed focused property, replay, guided and series checks including
 cross-engine deep draws and modulo shrinking. Mac bootstrap reproduced
 stages 2 and 3 and passed 191 compiler tests. No new M1 timings.
+
+### Reducing false trap reports
+
+Both compilers flagged noise.mix64 and noise.unit_from_u64. Their right
+shift counts fit the operand widths and integer-to-float rounding cannot
+trap. Both now report empty trap sets. Runtime checks are unchanged.
+The first release comparison disagreed on std_process_first_err because
+inlining substituted literal arguments for a dynamic shift count in the
+self-hosted IR. Retaining the source effect for dynamic counts restored
+agreement. The 304-project effects corpus passed in debug and release
+on Mac and Linux. Mac gate and reach tests passed, stages 2 and 3 matched,
+and 191 compiler tests passed. No speedup attributed to this change.
