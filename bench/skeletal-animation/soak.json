@@ -1,0 +1,46 @@
+{
+  "platform": "darwin",
+  "release": "27.2.0",
+  "arch": "arm64",
+  "cpu": "Apple M4 Pro",
+  "node": "v26.15.1",
+  "compiler": {
+    "version": "v0.4.0-rc.2",
+    "commit": "b979351db2e1",
+    "go": "",
+    "os": "darwin",
+    "arch": "arm64",
+    "schema_versions": [
+      "0.2",
+      "0.3",
+      "0.4",
+      "0.5",
+      "0.6"
+    ]
+  },
+  "warm": 0,
+  "frames": 10000,
+  "pairs": 1,
+  "runs": [
+    {
+      "count": 1,
+      "pair": 1,
+      "target": "wasm32",
+      "capacity": 953888,
+      "wire": 952864,
+      "retained": 952824,
+      "state": 3433728,
+      "memory": 4980736
+    },
+    {
+      "count": 4,
+      "pair": 1,
+      "target": "wasm32",
+      "capacity": 3812432,
+      "wire": 3811408,
+      "retained": 3811296,
+      "state": 3433728,
+      "memory": 7864320
+    }
+  ]
+}
