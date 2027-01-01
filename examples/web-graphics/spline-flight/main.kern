@@ -85,6 +85,7 @@ const TEX_DECK_RELIEF: u32 = 50u32
 const DECK_TILES: f64 = 72.0f64 // around the loop, 2 * NUM_ARCHES
 const DECK_HALF_WIDTH: f64 = 2.85f64
 const RELIEF_SIZE: usize = 512usize // texels of about 4 mm
+const RELIEF_BAND: usize = 16usize // rows of heights turned into normals at a time
 const RELIEF_STRENGTH: f64 = 4.0f64 // texels from height 0 to height 255
 const PANEL_LENGTH: f64 = 512.0f64
 const PANEL_WIDTH: f64 = 256.0f64
@@ -98,9 +99,8 @@ struct State {
     frames: [144]sweep.Frame
     distance: f64
     palette: u32
-    // Room to draw the deck relief, used in setup only. It is too large for
-    // the 1 MiB stack: 512 * 512 RGBA8 texels, then all levels down to 1 x 1.
-    relief: [1048576]u8
+    // The deck's normal map, used in setup only. It is too large for the 1 MiB
+    // stack: 512 * 512 RGBA8 texels, then all levels down to 1 x 1.
     relief_chain: [1398100]u8
 }
 
@@ -555,17 +555,30 @@ func relief_height(col: usize, row: usize) -> f64 {
 // Draw the relief once and send it as a normal map with all its levels. Row 0
 // is the edge v = 1, and green points towards it, as std/texture and the
 // scene protocol agree.
-func emit_deck_relief(s: edit[scene.Writer], height: edit[]u8, chain: edit[]u8) -> Result[(), scene.Error] {
-    for row in 0usize..RELIEF_SIZE {
-        for col in 0usize..RELIEF_SIZE {
-            at := 4usize * (RELIEF_SIZE * row + col)
-            height[at] = u8(relief_height(col, row) + 0.5f64)
-            height[at + 3usize] = 255u8
+//
+// A normal depends on the rows next to it only, so heights are drawn in bands
+// with one more row on each side, which repeat across the edges of the tile.
+// Only the rows between those two have the right neighbors, and are kept.
+func emit_deck_relief(s: edit[scene.Writer], chain: edit[]u8) -> Result[(), scene.Error] {
+    row_bytes := 4usize * RELIEF_SIZE
+    band_bytes := RELIEF_BAND * row_bytes
+    var heights: [36864]u8 = zero() // (RELIEF_BAND + 2) * row_bytes
+    var normals: [36864]u8 = zero()
+    for band in 0usize..RELIEF_SIZE / RELIEF_BAND {
+        first := band * RELIEF_BAND
+        for line in 0usize..RELIEF_BAND + 2usize {
+            row := (first + line + RELIEF_SIZE - 1usize) % RELIEF_SIZE
+            for col in 0usize..RELIEF_SIZE {
+                at := line * row_bytes + 4usize * col
+                heights[at] = u8(relief_height(col, row) + 0.5f64)
+                heights[at + 3usize] = 255u8
+            }
         }
-    }
-    match texture.height_to_normal(RELIEF_SIZE, RELIEF_SIZE, height, RELIEF_STRENGTH, texture.Edge.Repeat, chain) {
-        Ok(n) => {}
-        Err(e) => return Err(scene.Error.Application)
+        match texture.height_to_normal(RELIEF_SIZE, RELIEF_BAND + 2usize, heights, RELIEF_STRENGTH, texture.Edge.Repeat, normals) {
+            Ok(n) => {}
+            Err(e) => return Err(scene.Error.Application)
+        }
+        for i in 0usize..band_bytes { chain[band * band_bytes + i] = normals[row_bytes + i] }
     }
     match texture.generate_chain_in_place(RELIEF_SIZE, RELIEF_SIZE, texture.Mode.NormalMap, chain) {
         Ok(n) => return s.normal_texture(scene.texture(TEX_DECK_RELIEF), u32(RELIEF_SIZE), u32(RELIEF_SIZE), chain[:n])
@@ -658,7 +671,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     st.palette = 0u32
 
     s.group(scene.node(ID_WORLD), scene.root())?
-    emit_deck_relief(s, st.relief, st.relief_chain)? // before the palette, whose deck material uses it
+    emit_deck_relief(s, st.relief_chain)? // before the palette, whose deck material uses it
     apply_palette(s, 0u32)?
 
     // Procedural architectural arch geometries (instanced 36 times along loop)

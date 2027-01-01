@@ -81,7 +81,9 @@ The host needs [scene ops 15 and 16](../../../specs/web-graphics/PROTOCOL.md#nor
 
 With the swept arches, setup grows from 359,320 to 1,799,212 bytes, including
 a 1,398,128-byte texture record. The scene reserves 2,300,000 output bytes
-and keeps about 2.4 MB of texture scratch space in its state. Palette changes
+and keeps the 1.4 MB normal mip chain in its state. Generating heights in
+16-row bands with a neighboring row on each side saves 1 MiB per session
+while preserving the normals at band boundaries. Palette changes
 reuse the texture. A normal flight frame still takes 68 bytes including the
 header. The grip stretches on the outside of tight curves.
 

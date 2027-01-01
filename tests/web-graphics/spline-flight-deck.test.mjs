@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -28,7 +29,7 @@ function open(path) {
   const state = x.memory.grow(Math.ceil((stateBytes + 80 + capacity) / 65536)) * 65536;
   const input = state + stateBytes, output = input + 80;
   let tick = 0;
-  return {capacity, step({delta = 0, pick = 0} = {}) {
+  return {capacity, stateBytes, step({delta = 0, pick = 0} = {}) {
     const f = new DataView(x.memory.buffer, input, 80);
     [1, tick, tick ? (pick ? 4 : 0) : 1].forEach((v, i) => f.setUint32(4 * i, v, true));
     f.setFloat32(12, delta, true);
@@ -78,8 +79,15 @@ test('spline-flight deck relief, mip chain, tangents and palettes', t => {
   for (let d = SIZE; d; d >>= 1) chainBytes += 4 * d * d;
   assert.equal(map.bytes, 28 + chainBytes);
 
+  // The state holds the finished chain, but no second image to draw it from.
+  assert.ok(scene.stateBytes < chainBytes + 65536, `state takes ${scene.stateBytes} bytes`);
+
   // Level 0: unit normals out of the surface, mostly flat but not blank.
   const chain = map.raw(28);
+  // The relief is drawn in bands. These are the bytes of the whole tile drawn at
+  // once, so a wrong row where two bands meet shows here. Update the digest only
+  // when the design of the relief changes.
+  assert.equal(createHash('sha256').update(chain).digest('hex'), '02e6a2994635f669856ad063d9da13d9a904c2a2b9488562422c16fd4dd4aa8d');
   const decode = o => [0, 1, 2].map(k => 2 * chain[o + k] / 255 - 1);
   const texel = (col, row) => decode(4 * (SIZE * ((row + SIZE) % SIZE) + (col + SIZE) % SIZE));
   let steepest = 1, flat = 0, sum = [0, 0, 0];
