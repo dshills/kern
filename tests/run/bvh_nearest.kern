@@ -1,0 +1,257 @@
+//! phase: 6
+//! expect: output bvh_nearest
+// std/bvh: what nearest reports about a hit, edges and corners, ties,
+// limits, sides, degenerate triangles, refused meshes and rays, storage,
+// and both ends of the accepted range.
+module t
+import "std/bvh"
+import "std/geometry"
+import "std/spatial"
+import "std/str"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func ray(origin: geometry.Vec3, direction: geometry.Vec3) -> spatial.Ray {
+    return spatial.Ray { origin: origin, direction: direction }
+}
+
+func down(x: f64, y: f64) -> spatial.Ray { return ray(v(x, y, 2.0f64), v(0.0f64, 0.0f64, -1.0f64)) }
+
+func number(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func built(positions: view[]geometry.Vec3, indices: view[]u32) -> bvh.Bvh {
+    match bvh.Bvh.build(positions, indices) {
+        Ok(mesh) => return mesh
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func show_in(label: view[]u8, mesh: view[bvh.Bvh], r: spatial.Ray, limits: spatial.Interval) {
+    print_str(label)
+    match mesh.nearest(r, limits) {
+        Some(hit) => {
+            print_str(": #")
+            print_u64(u64(hit.triangle))
+            print_str(" t ")
+            number(hit.t)
+            print_str(" at ")
+            number(hit.a)
+            print_str(" ")
+            number(hit.b)
+            print_str(" ")
+            number(hit.c)
+            if hit.front { print_str(" front") } else { print_str(" back") }
+        }
+        None => print_str(": miss")
+    }
+    println()
+}
+
+func show(label: view[]u8, mesh: view[bvh.Bvh], r: spatial.Ray) { show_in(label, mesh, r, spatial.forward()) }
+
+func refused(label: view[]u8, positions: view[]geometry.Vec3, indices: view[]u32) {
+    print_str(label)
+    match bvh.Bvh.build(positions, indices) {
+        Ok(mesh) => print_str(": built")
+        Err(e) => {
+            match e {
+                Partial(n) => { print_str(": partial "); print_u64(u64(n)) }
+                BadIndex(at) => { print_str(": bad index "); print_u64(u64(at)) }
+                BadPosition(at) => { print_str(": bad position "); print_u64(u64(at)) }
+                TooMany => print_str(": too many")
+                NoMemory => print_str(": no memory")
+                Short(n) => print_str(": short")
+            }
+        }
+    }
+    println()
+}
+
+func one_triangle() {
+    corners := [v(0.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 0.0f64), v(0.0f64, 4.0f64, 0.0f64)]
+    order := [0u32, 1u32, 2u32]
+    mesh := built(corners, order)
+    show("inside", mesh, down(1.0f64, 2.0f64))
+    show("from below", mesh, ray(v(1.0f64, 2.0f64, -3.0f64), v(0.0f64, 0.0f64, 2.0f64)))
+    show("oblique", mesh, ray(v(3.0f64, 3.0f64, 2.0f64), v(-1.0f64, -1.0f64, -1.0f64)))
+    show("corner a", mesh, down(0.0f64, 0.0f64))
+    show("corner b", mesh, down(4.0f64, 0.0f64))
+    show("corner c", mesh, down(0.0f64, 4.0f64))
+    show("long edge", mesh, down(2.0f64, 2.0f64))
+    show("past the long edge", mesh, down(2.0f64, 2.001f64))
+    show("past a side", mesh, down(-0.001f64, 1.0f64))
+    show("origin on it", mesh, ray(v(1.0f64, 1.0f64, 0.0f64), v(0.0f64, 0.0f64, -1.0f64)))
+    show("edge-on", mesh, ray(v(-1.0f64, 1.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64)))
+    show("behind", mesh, ray(v(1.0f64, 1.0f64, -1.0f64), v(0.0f64, 0.0f64, -1.0f64)))
+    all := spatial.Interval { start: -bvh.infinity, end: bvh.infinity }
+    show_in("behind, whole line", mesh, ray(v(1.0f64, 1.0f64, -1.0f64), v(0.0f64, 0.0f64, -1.0f64)), all)
+    show_in("limit ends there", mesh, down(1.0f64, 1.0f64), spatial.Interval { start: 0.0f64, end: 2.0f64 })
+    show_in("limit ends before", mesh, down(1.0f64, 1.0f64), spatial.Interval { start: 0.0f64, end: 1.999f64 })
+    show_in("limit starts there", mesh, down(1.0f64, 1.0f64), spatial.Interval { start: 2.0f64, end: 9.0f64 })
+    show_in("limit starts after", mesh, down(1.0f64, 1.0f64), spatial.Interval { start: 2.001f64, end: 9.0f64 })
+    show_in("reversed limits", mesh, down(1.0f64, 1.0f64), spatial.Interval { start: 9.0f64, end: 0.0f64 })
+    show("zero direction", mesh, ray(v(1.0f64, 1.0f64, 2.0f64), v(0.0f64, 0.0f64, 0.0f64)))
+    show("NaN origin", mesh, ray(v(1.0f64, bvh.infinity - bvh.infinity, 2.0f64), v(0.0f64, 0.0f64, -1.0f64)))
+    show("infinite direction", mesh, ray(v(1.0f64, 1.0f64, 2.0f64), v(0.0f64, 0.0f64, -bvh.infinity)))
+    show("negative zeros", mesh, ray(v(1.0f64, 2.0f64, 2.0f64), v(-0.0f64, -0.0f64, -1.0f64)))
+    match mesh.nearest(down(1.0f64, 2.0f64), spatial.forward()) {
+        Some(hit) => check("blend finds the point", hit.blend(corners[0], corners[1], corners[2]) == v(1.0f64, 2.0f64, 0.0f64))
+        None => check("blend finds the point", false)
+    }
+}
+
+// sheets is the same square, as two triangles, at several heights, the
+// first height given twice.
+func sheets() {
+    positions := Vec[geometry.Vec3].new()
+    indices := Vec[u32].new()
+    for height in [1.0f64, 0.0f64, 1.0f64, -1.0f64, -2.0f64] {
+        base := u32(positions.len())
+        for p in [v(0.0f64, 0.0f64, height), v(1.0f64, 0.0f64, height), v(1.0f64, 1.0f64, height), v(0.0f64, 1.0f64, height)] { positions.push(p) }
+        for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { indices.push(base + k) }
+    }
+    mesh := built(positions.as_view(), indices.as_view())
+    show("sheets, two level", mesh, down(0.75f64, 0.25f64))
+    show("sheets, on the diagonal", mesh, down(0.5f64, 0.5f64))
+    show_in("sheets, next", mesh, down(0.75f64, 0.25f64), spatial.Interval { start: 1.5f64, end: 9.0f64 })
+    show("sheets, from below", mesh, ray(v(0.25f64, 0.75f64, -5.0f64), v(0.0f64, 0.0f64, 1.0f64)))
+}
+
+// repeated is one triangle many times, which no plane divides.
+func repeated() {
+    positions := [v(0.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64)]
+    indices := Vec[u32].new()
+    for i in 0usize..1000usize { for k in 0u32..3u32 { indices.push(k) } }
+    mesh := built(positions, indices.as_view())
+    show("a thousand alike", mesh, down(0.25f64, 0.25f64))
+    check("bounded storage", mesh.bytes() <= 136usize * mesh.len())
+}
+
+// spread is triangles each twice as far out as the last, which equal slices
+// of an axis barely divide.
+func spread() {
+    positions := Vec[geometry.Vec3].new()
+    indices := Vec[u32].new()
+    var x: f64 = 1.0f64
+    for i in 0u32..300u32 {
+        for p in [v(x, 0.0f64, 0.0f64), v(x, x, 0.0f64), v(x, 0.0f64, x)] { positions.push(p) }
+        for k in 0u32..3u32 { indices.push(3u32 * i + k) }
+        x = x * 2.0f64
+    }
+    mesh := built(positions.as_view(), indices.as_view())
+    var right: bool = true
+    x = 1.0f64
+    for i in 0usize..300usize {
+        r := ray(v(x * 0.75f64, x * 0.25f64, x * 0.25f64), v(1.0f64, 0.0f64, 0.0f64))
+        match mesh.nearest(r, spatial.forward()) {
+            Some(hit) => { if hit.triangle != i || hit.t != x * 0.25f64 { right = false } }
+            None => { right = false }
+        }
+        x = x * 2.0f64
+    }
+    check("spread over 2^300", right)
+}
+
+func edges_of_range() {
+    big := bvh.coordinate_limit
+    corners := [v(-big, -big, big), v(big, -big, big), v(0.0f64, big, big)]
+    order := [0u32, 1u32, 2u32]
+    mesh := built(corners, order)
+    show("largest, unit weights", mesh, ray(v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, big)))
+    match mesh.nearest(ray(v(0.0f64, 0.0f64, -big), v(0.0f64, 0.0f64, bvh.direction_minimum)), spatial.forward()) {
+        Some(hit) => check("slowest ray arrives", hit.t == big * big * 2.0f64)
+        None => check("slowest ray arrives", false)
+    }
+    check("slower is refused", !bvh.in_range(ray(v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, bvh.direction_minimum * 0.5f64))))
+    check("farther is refused", !bvh.in_range(ray(v(big * 2.0f64, 0.0f64, 0.0f64), v(0.0f64, 0.0f64, 1.0f64))))
+    // components of 2^-1028, whose inverse is beyond f64
+    low := bvh.direction_minimum
+    tiny := low * low * low / bvh.two_to_64 / 16.0f64
+    check("tiny is not zero", tiny > 0.0f64 && 1.0f64 / tiny == bvh.infinity)
+    show("nearly parallel", mesh, ray(v(0.0f64, 0.0f64, 0.0f64), v(tiny, -tiny, big)))
+}
+
+func refusals() {
+    nan := bvh.infinity - bvh.infinity
+    positions := [v(0.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64), v(0.0f64, nan, 0.0f64), v(bvh.coordinate_limit * 2.0f64, 0.0f64, 0.0f64)]
+    five := [0u32, 1u32, 2u32, 0u32, 1u32]
+    refused("five indices", positions, five)
+    past := [0u32, 1u32, 2u32, 0u32, 5u32, 1u32]
+    refused("index past the end", positions, past)
+    unset := [0u32, 1u32, 2u32, 0u32, 1u32, 3u32]
+    refused("NaN position", positions, unset)
+    far := [0u32, 4u32, 2u32]
+    refused("position beyond the limit", positions, far)
+    good := [0u32, 1u32, 2u32]
+    refused("unused bad positions", positions, good)
+    none := Vec[u32].new()
+    empty := built(positions, none.as_view())
+    show("empty mesh", empty, down(0.0f64, 0.0f64))
+    match empty.bounds() {
+        Some(box) => check("empty has no bounds", false)
+        None => check("empty has no bounds", true)
+    }
+    check("empty holds nothing", empty.bytes() == 0usize && empty.len() == 0usize)
+    // a repeated corner, and three in a line
+    flat := [v(0.0f64, 0.0f64, 0.0f64), v(1.0f64, 1.0f64, 0.0f64), v(2.0f64, 2.0f64, 0.0f64)]
+    twice := [0u32, 1u32, 1u32]
+    needle := built(flat, twice)
+    show("repeated corner", needle, down(0.5f64, 0.5f64))
+    line := built(flat, good)
+    show("no area", line, down(1.0f64, 1.0f64))
+}
+
+// borrowed builds in slices longer than the mesh needs, and then in slices
+// one entry too short.
+func borrowed() {
+    corners := [v(0.0f64, 0.0f64, 0.0f64), v(1.0f64, 0.0f64, 0.0f64), v(1.0f64, 1.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64)]
+    order := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    var nodes: [4]bvh.Node = zero()
+    var triangles: [4]bvh.Triangle = zero()
+    triangles[2usize].index = 77u32
+    match bvh.build_into(corners, order, nodes, triangles) {
+        Ok(used) => {
+            check("borrowed, one node", used == 1usize && triangles[2usize].index == 77u32)
+            match bvh.nearest_in(nodes[0usize:used], triangles[0usize:2usize], down(0.25f64, 0.75f64), spatial.forward()) {
+                Some(hit) => check("borrowed, hit", hit.triangle == 1usize && hit.t == 2.0f64)
+                None => check("borrowed, hit", false)
+            }
+        }
+        Err(e) => check("borrowed", false)
+    }
+    match bvh.build_into(corners, order, nodes[0usize:1usize], triangles) {
+        Ok(used) => check("few nodes", false)
+        Err(e) => {
+            match e {
+                Short(n) => check("few nodes", n == 2usize)
+                _ => check("few nodes", false)
+            }
+        }
+    }
+    match bvh.build_into(corners, order, nodes, triangles[0usize:1usize]) {
+        Ok(used) => check("few triangles", false)
+        Err(e) => {
+            match e {
+                Short(n) => check("few triangles", n == 2usize)
+                _ => check("few triangles", false)
+            }
+        }
+    }
+}
+
+func main() -> i32 {
+    one_triangle()
+    sheets()
+    repeated()
+    spread()
+    edges_of_range()
+    refusals()
+    borrowed()
+    return 0i32
+}

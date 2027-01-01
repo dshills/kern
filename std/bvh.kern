@@ -1,0 +1,649 @@
+// std/bvh: the nearest triangle of an indexed mesh along a ray, found
+// through a bounding volume hierarchy. Imported with `import "std/bvh"`;
+// every declaration is exported (spec/types.md §1). The guide is
+// docs/bvh.md.
+//
+//     mesh := bvh.Bvh.build(positions, indices)?
+//     match mesh.nearest(ray, spatial.forward()) {
+//         Some(hit) => select(hit.triangle, ray.at(hit.t))
+//         None => deselect()
+//     }
+//
+// Everything here is safe Kern over std/geometry and std/spatial. build
+// allocates twice, up front; nearest allocates nothing. build_into and
+// nearest_in do the same work in the caller's slices, without a heap.
+//
+// The answer does not depend on the tree. It is exactly, to the last bit,
+// what testing every triangle in turn would give:
+//   - Parent bounds contain child bounds exactly: they are minima and
+//     maxima of the vertices, and nothing rounds.
+//   - Probe.clip is monotonic in floating point: a box inside another one
+//     never gets a wider span. Each step is one rounded operation with one
+//     varying operand, and rounding keeps order.
+//   - Probe.meet holds each hit's t within the span of the triangle's own
+//     box, so no box on the way down to the triangle has a span that
+//     leaves the hit out.
+//   - A box is passed over only when its span starts after the best hit. One
+//     that starts level with it is searched, so ties are settled by index.
+module bvh
+import "std/geometry"
+import "std/sort"
+import "std/spatial"
+
+// Exact powers of two. Floating-point literals have no exponent form.
+const two_to_64: f64 = 18446744073709551616.0f64
+const two_to_256: f64 = two_to_64 * two_to_64 * two_to_64 * two_to_64
+
+// coordinate_limit is the largest magnitude accepted in a position, a ray
+// origin or a ray direction: 2^320, about 2.1e96. Within it no product in
+// this module overflows.
+const coordinate_limit: f64 = two_to_256 * two_to_64
+
+// direction_minimum is the least magnitude accepted for a ray direction's
+// largest component: 2^-320. Every hit then has a finite t.
+const direction_minimum: f64 = 1.0f64 / coordinate_limit
+
+// t_limit exceeds the t of any hit, which is below 2^642.
+const t_limit: f64 = two_to_256 * two_to_256 * two_to_256
+
+// slack times the reach of a mesh, its largest coordinate distance from the
+// ray's origin, widens every box: 2^-48, or 32 units of rounding. The
+// roundings in Probe.meet and Probe.clip move a ray by less than that, so
+// a box never loses a triangle that meet accepts.
+const slack: f64 = 1.0f64 / 281474976710656.0f64
+
+const infinity: f64 = 1.0f64 / 0.0f64
+
+// leaf_size is the most triangles in a leaf.
+const leaf_size: usize = 4usize
+
+// bins is how many slices of an axis build considers splitting between.
+const bins: usize = 16usize
+
+// max_depth bounds the depth of a tree, and so the fixed stacks of build
+// and nearest. Halving 2^32 triangles takes 30 levels to reach leaves.
+const max_depth: usize = 64usize
+
+// Error is why a mesh has no Bvh.
+union Error {
+    // len(indices), which this holds, is not a multiple of three.
+    Partial(usize)
+    // indices[at] is not a position. at is the first such index, unless an
+    // earlier triangle has a BadPosition.
+    BadIndex(usize)
+    // positions[at], which a triangle uses, has a component that is a NaN
+    // or beyond coordinate_limit. Unused positions are not looked at.
+    BadPosition(usize)
+    // There are 2^32 triangles or more.
+    TooMany
+    // build only: the storage could not be allocated.
+    NoMemory
+    // build_into only: a slice has fewer entries than the mesh has
+    // triangles, which is this number.
+    Short(usize)
+}
+
+// Hit is where a ray meets a triangle.
+struct Hit {
+    // triangle is the place in the mesh: its corners are the positions at
+    // indices[3 * triangle], [3 * triangle + 1] and [3 * triangle + 2].
+    triangle: usize
+    // t is the ray parameter: ray.at(t) is the point, to rounding.
+    t: f64
+    // a, b and c are the barycentric coordinates, the weights of the three
+    // corners in that order. Each is from 0 to 1 and they add up to 1, to
+    // rounding. A weight is exactly 0 on the edge facing its corner.
+    a: f64
+    b: f64
+    c: f64
+    // front is whether the ray meets the side from which the corners run
+    // counter-clockwise, the one (b - a) x (c - a) points out of.
+    front: bool
+}
+
+impl Hit {
+    // blend is the weighted mean of a value given at each corner: of the
+    // positions, the point that was hit; of vertex normals, the smooth
+    // normal there, not normalized.
+    func blend(view self, a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) -> geometry.Vec3 {
+        return a.scale(self.a).add(b.scale(self.b)).add(c.scale(self.c))
+    }
+}
+
+// Triangle is a triangle of the mesh with its place there.
+struct Triangle { a: geometry.Vec3; b: geometry.Vec3; c: geometry.Vec3; index: u32 }
+
+impl Triangle {
+    func bounds(view self) -> spatial.Aabb {
+        return spatial.Aabb {
+            min: lower(lower(self.a, self.b), self.c),
+            max: upper(upper(self.a, self.b), self.c),
+        }
+    }
+}
+
+// Node is a box of the tree. With count > 0 it is a leaf, holding
+// triangles[link : link + count]. Otherwise its children are the next node
+// and nodes[link].
+struct Node { bounds: spatial.Aabb; link: u32; count: u32 }
+
+func least(a: f64, b: f64) -> f64 { if b < a { return b }; return a }
+func greatest(a: f64, b: f64) -> f64 { if b > a { return b }; return a }
+
+func lower(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(least(a.x, b.x), least(a.y, b.y), least(a.z, b.z))
+}
+
+func upper(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(greatest(a.x, b.x), greatest(a.y, b.y), greatest(a.z, b.z))
+}
+
+// nothing is the box that union_of leaves the other operand of. It is not
+// valid().
+func nothing() -> spatial.Aabb {
+    return spatial.Aabb {
+        min: geometry.vec3(infinity, infinity, infinity),
+        max: geometry.vec3(-infinity, -infinity, -infinity),
+    }
+}
+
+func union_of(a: spatial.Aabb, b: spatial.Aabb) -> spatial.Aabb {
+    return spatial.Aabb { min: lower(a.min, b.min), max: upper(a.max, b.max) }
+}
+
+func centre(b: spatial.Aabb) -> geometry.Vec3 { return b.min.add(b.max).scale(0.5f64) }
+
+// half_area is half the surface of a valid box: the chance that a ray
+// through its parent goes through it too is proportional to it.
+func half_area(b: spatial.Aabb) -> f64 {
+    d := b.max.subtract(b.min)
+    return d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+// along is a component of v: x, y or z for axis 0, 1 or 2.
+func along(v: geometry.Vec3, axis: u8) -> f64 {
+    if axis == 0u8 { return v.x }
+    if axis == 1u8 { return v.y }
+    return v.z
+}
+
+// turned renames the axes, in a cycle so that right-handed stays so, to
+// make the given one z.
+func turned(v: geometry.Vec3, axis: u8) -> geometry.Vec3 {
+    if axis == 0u8 { return geometry.vec3(v.y, v.z, v.x) }
+    if axis == 1u8 { return geometry.vec3(v.z, v.x, v.y) }
+    return v
+}
+
+func in_limit(v: geometry.Vec3) -> bool { return v.largest() <= coordinate_limit && spatial.finite3(v) }
+
+// ---- building ----
+
+// Bin is the triangles whose centre is in one slice of an axis.
+struct Bin { bounds: spatial.Aabb; count: usize }
+
+// Split sends bins [0 : at] of an axis to the left child.
+struct Split { axis: u8; at: usize; cost: f64 }
+
+// bin_of is the slice for a centre c from low to low + extent. extent is
+// not zero.
+func bin_of(c: f64, low: f64, extent: f64) -> usize {
+    i := usize((c - low) / extent * f64(bins))
+    if i >= bins { return bins - 1usize }
+    return i
+}
+
+// best_split is the cheapest division between bins of any axis, by the
+// surface area heuristic, that leaves two triangles or more on each side.
+// centres is the box of the triangles' centres.
+func best_split(triangles: view[]Triangle, centres: spatial.Aabb) -> Option[Split] {
+    extent := centres.max.subtract(centres.min)
+    empty := Bin { bounds: nothing(), count: 0usize }
+    var table: [48]Bin = zero()
+    for i in 0usize..48usize { table[i] = empty }
+    for triangle in triangles {
+        box := triangle.bounds()
+        c := centre(box)
+        for axis in 0u8..3u8 {
+            e := along(extent, axis)
+            if e > 0.0f64 {
+                i := usize(axis) * bins + bin_of(along(c, axis), along(centres.min, axis), e)
+                table[i] = Bin { bounds: union_of(table[i].bounds, box), count: table[i].count + 1usize }
+            }
+        }
+    }
+    var best: Option[Split] = None
+    var lowest: f64 = infinity
+    for axis in 0u8..3u8 {
+        if along(extent, axis) > 0.0f64 {
+            base := usize(axis) * bins
+            // the cost of everything from bin i up, were it the right side
+            var above: [16]f64 = zero()
+            var right: Bin = empty
+            var i: usize = bins
+            while i > 1usize {
+                i = i - 1usize
+                bin := table[base + i]
+                right = Bin { bounds: union_of(right.bounds, bin.bounds), count: right.count + bin.count }
+                above[i] = infinity
+                if right.count >= 2usize { above[i] = half_area(right.bounds) * f64(right.count) }
+            }
+            var left: Bin = empty
+            for at in 1usize..bins {
+                bin := table[base + at - 1usize]
+                left = Bin { bounds: union_of(left.bounds, bin.bounds), count: left.count + bin.count }
+                if left.count >= 2usize {
+                    cost := half_area(left.bounds) * f64(left.count) + above[at]
+                    if cost < lowest {
+                        lowest = cost
+                        best = Some(Split { axis: axis, at: at, cost: cost })
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+// partition moves the triangles for the left child to the front and
+// returns how many there are.
+func partition(triangles: edit[]Triangle, centres: spatial.Aabb, split: Split) -> usize {
+    low := along(centres.min, split.axis)
+    extent := along(centres.max, split.axis) - low
+    var left: usize = 0usize
+    for i in 0usize..len(triangles) {
+        if bin_of(along(centre(triangles[i].bounds()), split.axis), low, extent) < split.at {
+            if i != left { swap_at(triangles, i, left) }
+            left = left + 1usize
+        }
+    }
+    return left
+}
+
+func precedes(a: Triangle, b: Triangle, axis: u8) -> bool {
+    p := along(centre(a.bounds()), axis)
+    q := along(centre(b.bounds()), axis)
+    return p < q || (p == q && a.index < b.index)
+}
+
+func precedes_x(a: Triangle, b: Triangle) -> bool { return precedes(a, b, 0u8) }
+func precedes_y(a: Triangle, b: Triangle) -> bool { return precedes(a, b, 1u8) }
+func precedes_z(a: Triangle, b: Triangle) -> bool { return precedes(a, b, 2u8) }
+
+// halve orders the triangles along the longest axis of their centres, for
+// a split in the middle.
+func halve(triangles: edit[]Triangle, centres: spatial.Aabb) {
+    e := centres.max.subtract(centres.min)
+    if e.x >= e.y && e.x >= e.z {
+        // all in one place: any half is as good
+        if e.x > 0.0f64 { sort.by(triangles, precedes_x) }
+    } else if e.y >= e.z {
+        sort.by(triangles, precedes_y)
+    } else {
+        sort.by(triangles, precedes_z)
+    }
+}
+
+// halvings is how many levels of halving turn count triangles into leaves.
+func halvings(count: usize) -> usize {
+    var levels: usize = 0usize
+    var n: usize = count
+    while n > leaf_size {
+        n = n - n / 2usize
+        levels = levels + 1usize
+    }
+    return levels
+}
+
+// Pending is a right child still to be built: triangles[first : first +
+// count], for the node numbered parent.
+struct Pending { first: usize; count: usize; depth: usize; parent: usize }
+
+// Bvh is a mesh's triangles, grouped in a tree of boxes. It keeps its own
+// copy of the corners, so the slices it was built from may change or go; a
+// mesh that has changed needs a new Bvh. A view of one may be shared
+// between threads.
+struct Bvh nocopy { nodes: Vec[Node]; triangles: Vec[Triangle] }
+
+impl Bvh {
+    // build makes the tree of an indexed triangle list: each three indices
+    // are one triangle. No indices make an empty mesh, which nothing hits.
+    //
+    // It takes O(n log n) time for usual meshes and O(n log^2 n) for any.
+    // For n triangles it allocates n Triangles and at most n Nodes, before
+    // anything else, and no more. The same mesh gives the same tree
+    // everywhere.
+    func build(positions: view[]geometry.Vec3, indices: view[]u32) -> Result[Bvh, Error] {
+        n := count_of(indices)?
+        var nodes: Vec[Node] = Vec[Node].new()
+        var triangles: Vec[Triangle] = Vec[Triangle].new()
+        match nodes.try_reserve(n) {
+            Ok(u) => { }
+            Err(e) => return Err(NoMemory)
+        }
+        match triangles.try_reserve(n) {
+            Ok(u) => { }
+            Err(e) => return Err(NoMemory)
+        }
+        nodes.resize(n, zero())
+        triangles.resize(n, zero())
+        used := build_into(positions, indices, nodes.as_edit(), triangles.as_edit())?
+        nodes.resize(used, zero())
+        return Ok(Bvh { nodes: nodes, triangles: triangles })
+    }
+
+    // len is the number of triangles.
+    func len(view self) -> usize { return self.triangles.len() }
+
+    // bounds is the smallest box holding every triangle; None for an empty
+    // mesh.
+    func bounds(view self) -> Option[spatial.Aabb] {
+        if self.nodes.len() == 0usize { return None }
+        return Some(self.nodes.as_view()[0usize].bounds)
+    }
+
+    // bytes is the heap storage held: at most 136 bytes a triangle.
+    func bytes(view self) -> usize {
+        return self.nodes.capacity() * size_of[Node]() + self.triangles.capacity() * size_of[Triangle]()
+    }
+
+    // nearest is the hit with the least t in limits, both ends included, or
+    // None. spatial.forward() asks for the first hit from the origin
+    // onwards.
+    //
+    //   - Of hits with equal t, the one with the lowest triangle number
+    //     wins. Equal means the same f64: where a ray goes through an edge
+    //     that two triangles share, rounding may put either first.
+    //   - Both sides of a triangle can be hit; Hit.front tells which was.
+    //   - Edges and corners belong to their triangles, so a ray cannot slip
+    //     between two that share an edge.
+    //   - A triangle seen exactly edge-on, or without area, is not hit.
+    //   - An origin on a triangle hits it at 0.
+    //   - Limits that are not valid(), or a ray that is not in_range, give
+    //     None.
+    func nearest(view self, ray: spatial.Ray, limits: spatial.Interval) -> Option[Hit] {
+        return nearest_in(self.nodes.as_view(), self.triangles.as_view(), ray, limits)
+    }
+}
+
+// count_of is the number of triangles in a list of indices.
+func count_of(indices: view[]u32) -> Result[usize, Error] {
+    if len(indices) % 3usize != 0usize { return Err(Partial(len(indices))) }
+    n := len(indices) / 3usize
+    if u64(n) > 4294967295u64 { return Err(TooMany) }
+    return Ok(n)
+}
+
+// build_into is Bvh.build in the caller's slices: it allocates nothing, so
+// it also serves where there is no heap, as on WebAssembly. It returns how
+// many nodes it used. For n triangles,
+//
+//     used := bvh.build_into(positions, indices, nodes, triangles)?
+//     bvh.nearest_in(nodes[0usize:used], triangles[0usize:n], ray, limits)
+//
+// Each slice needs n entries and may be longer; what is past the n
+// triangles and the used nodes is left alone. After Partial, TooMany or
+// Short nothing has been written. After BadIndex or BadPosition the
+// triangles are unspecified.
+func build_into(positions: view[]geometry.Vec3, indices: view[]u32, nodes: edit[]Node, triangles: edit[]Triangle) -> Result[usize, Error] {
+    n := count_of(indices)?
+    if len(nodes) < n || len(triangles) < n { return Err(Short(n)) }
+    for i in 0usize..n {
+        at := i * 3usize
+        for corner in at..at + 3usize {
+            p := usize(indices[corner])
+            if p >= len(positions) { return Err(BadIndex(corner)) }
+            if !in_limit(positions[p]) { return Err(BadPosition(p)) }
+        }
+        triangles[i] = Triangle {
+            a: positions[usize(indices[at])],
+            b: positions[usize(indices[at + 1usize])],
+            c: positions[usize(indices[at + 2usize])],
+            index: u32(i),
+        }
+    }
+    if n == 0usize { return Ok(0usize) }
+    return Ok(grow_tree(nodes, triangles[0usize:n]))
+}
+
+// grow_tree orders the triangles, of which there is at least one, and
+// writes the nodes over them, each followed by its left child. It returns
+// how many there are. Leaves of two or more triangles in all hold at least
+// two each, so there are at most n / 2 leaves and n - 1 nodes.
+func grow_tree(nodes: edit[]Node, triangles: edit[]Triangle) -> usize {
+    var used: usize = 0usize
+    var waiting: [64]Pending = zero()
+    var held: usize = 0usize
+    var first: usize = 0usize
+    var count: usize = len(triangles)
+    var depth: usize = 0usize
+    while true {
+        var bounds: spatial.Aabb = nothing()
+        var centres: spatial.Aabb = nothing()
+        for triangle in triangles[first:first + count] {
+            box := triangle.bounds()
+            c := centre(box)
+            bounds = union_of(bounds, box)
+            centres = spatial.Aabb { min: lower(centres.min, c), max: upper(centres.max, c) }
+        }
+        if count > leaf_size {
+            // Halve when no bins divide the triangles, and when only
+            // halving still fits in max_depth.
+            var left: usize = 0usize
+            if depth + halvings(count) + 1usize < max_depth {
+                match best_split(triangles[first:first + count], centres) {
+                    Some(split) => { left = partition(triangles[first:first + count], centres, split) }
+                    None => { }
+                }
+            }
+            if left == 0usize {
+                halve(triangles[first:first + count], centres)
+                left = count / 2usize
+            }
+            waiting[held] = Pending { first: first + left, count: count - left, depth: depth + 1usize, parent: used }
+            held = held + 1usize
+            nodes[used] = Node { bounds: bounds, link: 0u32, count: 0u32 }
+            used = used + 1usize
+            count = left
+            depth = depth + 1usize
+            continue
+        }
+        nodes[used] = Node { bounds: bounds, link: u32(first), count: u32(count) }
+        used = used + 1usize
+        if held == 0usize { return used }
+        held = held - 1usize
+        next := waiting[held]
+        nodes[next.parent].link = u32(used)
+        first = next.first
+        count = next.count
+        depth = next.depth
+    }
+}
+
+// ---- searching ----
+
+// in_range reports whether nearest can follow a ray: it is valid(), no
+// component exceeds coordinate_limit, and the direction's largest one is at
+// least direction_minimum.
+func in_range(ray: spatial.Ray) -> bool {
+    return in_limit(ray.origin) && in_limit(ray.direction) && ray.direction.largest() >= direction_minimum
+}
+
+// nearest_in is Bvh.nearest over what build_into wrote. It allocates
+// nothing. Nodes and triangles that are not from the same build_into give
+// wrong answers, trap, or keep it from returning.
+func nearest_in(nodes: view[]Node, triangles: view[]Triangle, ray: spatial.Ray, limits: spatial.Interval) -> Option[Hit] {
+    if len(nodes) == 0usize || !limits.valid() || !in_range(ray) { return None }
+    root := nodes[0usize].bounds
+    probe := Probe.aim(ray, root)
+    start := greatest(limits.start, -t_limit)
+    var best: Hit = Hit { triangle: 0usize, t: least(limits.end, t_limit), a: 0.0f64, b: 0.0f64, c: 0.0f64, front: false }
+    var found: bool = false
+    if !probe.clip(root).meets(start, best.t) { return None }
+    // the farther children still to be searched, and where they start
+    var waiting: [64]u32 = zero()
+    var starts: [64]f64 = zero()
+    var depth: usize = 0usize
+    var at: usize = 0usize
+    while true {
+        node := nodes[at]
+        if node.count == 0u32 {
+            left := at + 1usize
+            right := usize(node.link)
+            l := probe.clip(nodes[left].bounds)
+            r := probe.clip(nodes[right].bounds)
+            into_left := l.meets(start, best.t)
+            into_right := r.meets(start, best.t)
+            if into_left && into_right {
+                if r.start < l.start {
+                    waiting[depth] = u32(left)
+                    starts[depth] = l.start
+                    at = right
+                } else {
+                    waiting[depth] = u32(right)
+                    starts[depth] = r.start
+                    at = left
+                }
+                depth = depth + 1usize
+                continue
+            }
+            if into_left { at = left; continue }
+            if into_right { at = right; continue }
+        } else {
+            first := usize(node.link)
+            for i in first..first + usize(node.count) {
+                match probe.meet(triangles[i]) {
+                    Some(hit) => {
+                        if hit.t >= start && (hit.t < best.t || (hit.t == best.t && (!found || hit.triangle < best.triangle))) {
+                            best = hit
+                            found = true
+                        }
+                    }
+                    None => { }
+                }
+            }
+        }
+        // on to the last box put aside that may still hold a better hit
+        var more: bool = false
+        while depth > 0usize && !more {
+            depth = depth - 1usize
+            more = starts[depth] <= best.t
+        }
+        if !more { break }
+        at = usize(waiting[depth])
+    }
+    if found { return Some(best) }
+    return None
+}
+
+// Span is the part of a ray in a box; there is none when start > end.
+struct Span { start: f64; end: f64 }
+
+impl Span {
+    // meets reports whether the span reaches into from..to.
+    func meets(view self, from: f64, to: f64) -> bool {
+        return self.start <= self.end && self.start <= to && self.end >= from
+    }
+}
+
+// Probe is a ray made ready for one mesh.
+struct Probe {
+    origin: geometry.Vec3
+    // inverse is 1 / direction by component: an infinity for a zero, or for
+    // one too small to have an inverse.
+    inverse: geometry.Vec3
+    // pad is what every box grows by on each side.
+    pad: f64
+    // axis is the direction's largest component, and forward its value.
+    axis: u8
+    forward: f64
+    // shear_x and shear_y are the other two, turned, over forward. Moving
+    // points by them times their depth makes the ray run along z.
+    shear_x: f64
+    shear_y: f64
+}
+
+impl Probe {
+    // aim readies a ray that is in_range for a mesh with these bounds.
+    func aim(ray: spatial.Ray, bounds: spatial.Aabb) -> Probe {
+        d := ray.direction
+        most := d.largest()
+        var axis: u8 = 2u8
+        if d.x == most || d.x == -most { axis = 0u8 } else if d.y == most || d.y == -most { axis = 1u8 }
+        along_z := turned(d, axis)
+        reach := greatest(bounds.min.subtract(ray.origin).largest(), bounds.max.subtract(ray.origin).largest())
+        return Probe {
+            origin: ray.origin,
+            inverse: geometry.vec3(1.0f64 / d.x, 1.0f64 / d.y, 1.0f64 / d.z),
+            pad: reach * slack,
+            axis: axis,
+            forward: along_z.z,
+            shear_x: along_z.x / along_z.z,
+            shear_y: along_z.y / along_z.z,
+        }
+    }
+
+    // clip is the span of the ray in a box grown by pad. Where the inverse
+    // is infinite, the ray is parallel to the faces. An origin between them
+    // gives a slab from -infinity to infinity, and one outside gives a slab
+    // that starts and ends at the same infinity, which no meets() of finite
+    // limits accepts. On a grown face 0 * infinity is a NaN, which narrow
+    // passes over, so the origin counts as between.
+    func clip(view self, box: spatial.Aabb) -> Span {
+        x := narrow(Span { start: -infinity, end: infinity }, box.min.x - self.origin.x - self.pad, box.max.x - self.origin.x + self.pad, self.inverse.x)
+        y := narrow(x, box.min.y - self.origin.y - self.pad, box.max.y - self.origin.y + self.pad, self.inverse.y)
+        return narrow(y, box.min.z - self.origin.z - self.pad, box.max.z - self.origin.z + self.pad, self.inverse.z)
+    }
+
+    // meet is where the whole line of the ray meets a triangle. It is the
+    // watertight test of Woop, Benthin and Wald (2013): with the ray along
+    // z, the signs of three areas tell whether it passes inside. Two
+    // triangles sharing an edge compute the same area for it, negated, and
+    // an area whose sign is lost to rounding is 0, which counts as inside
+    // for both.
+    func meet(view self, triangle: Triangle) -> Option[Hit] {
+        a := self.sheared(triangle.a)
+        b := self.sheared(triangle.b)
+        c := self.sheared(triangle.c)
+        u := b.x * c.y - b.y * c.x
+        v := c.x * a.y - c.y * a.x
+        w := a.x * b.y - a.y * b.x
+        if (u < 0.0f64 || v < 0.0f64 || w < 0.0f64) && (u > 0.0f64 || v > 0.0f64 || w > 0.0f64) { return None }
+        area := u + v + w
+        if area == 0.0f64 { return None }
+        wa := u / area
+        wb := v / area
+        wc := w / area
+        // the depth is between the corners' depths, whatever the rounding
+        mean := wa * a.z + wb * b.z + wc * c.z
+        deep := least(greatest(mean, least(least(a.z, b.z), c.z)), greatest(greatest(a.z, b.z), c.z))
+        // and the hit is in the triangle's box, which every box above holds
+        span := self.clip(triangle.bounds())
+        if !span.meets(-t_limit, t_limit) { return None }
+        t := least(greatest(deep / self.forward, span.start), span.end)
+        return Some(Hit {
+            triangle: usize(triangle.index),
+            // adding 0 turns -0 into 0
+            t: t + 0.0f64,
+            // likewise for the weights
+            a: wa + 0.0f64,
+            b: wb + 0.0f64,
+            c: wc + 0.0f64,
+            front: (area > 0.0f64) == (self.forward < 0.0f64),
+        })
+    }
+
+    // sheared is p as seen from the origin with the ray running along z.
+    func sheared(view self, p: geometry.Vec3) -> geometry.Vec3 {
+        q := turned(p.subtract(self.origin), self.axis)
+        return geometry.vec3(q.x - self.shear_x * q.z, q.y - self.shear_y * q.z, q.z)
+    }
+}
+
+// narrow is the part of a span between two faces at these distances.
+func narrow(span: Span, low: f64, high: f64, inverse: f64) -> Span {
+    if inverse < 0.0f64 {
+        return Span { start: greatest(span.start, high * inverse), end: least(span.end, low * inverse) }
+    }
+    return Span { start: greatest(span.start, low * inverse), end: least(span.end, high * inverse) }
+}

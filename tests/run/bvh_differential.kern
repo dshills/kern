@@ -1,0 +1,259 @@
+//! phase: 6
+//! expect: output bvh_differential
+// std/bvh against a test of every triangle: the same triangle, t and
+// weights to the last bit, on loose triangles, on a flat grid full of ties
+// and on a closed surface, which no ray from inside may escape. Each tree's
+// nodes are walked too.
+module t
+import "std/bvh"
+import "std/geometry"
+import "std/rand"
+import "std/spatial"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.below(2000001u64)) / 1000000.0f64 - 1.0f64 }
+
+func point(r: edit[rand.Rng]) -> geometry.Vec3 {
+    x := unit(r)
+    y := unit(r)
+    return v(x, y, unit(r))
+}
+
+// Mesh is what Bvh.build takes, the tree it makes, and the same tree with
+// its parts in reach.
+struct Mesh nocopy {
+    positions: Vec[geometry.Vec3]
+    indices: Vec[u32]
+    nodes: Vec[bvh.Node]
+    triangles: Vec[bvh.Triangle]
+}
+
+impl Mesh {
+    func new() -> Mesh {
+        return Mesh { positions: Vec[geometry.Vec3].new(), indices: Vec[u32].new(), nodes: Vec[bvh.Node].new(), triangles: Vec[bvh.Triangle].new() }
+    }
+
+    func corner(view self, at: usize) -> geometry.Vec3 { return self.positions.as_view()[usize(self.indices.as_view()[at])] }
+
+    func grow(edit self) -> bvh.Bvh {
+        n := self.indices.len() / 3usize
+        self.nodes.resize(n, zero())
+        self.triangles.resize(n, zero())
+        match bvh.build_into(self.positions.as_view(), self.indices.as_view(), self.nodes.as_edit(), self.triangles.as_edit()) {
+            Ok(used) => self.nodes.resize(used, zero())
+            Err(e) => trap_kind(explicit)
+        }
+        match bvh.Bvh.build(self.positions.as_view(), self.indices.as_view()) {
+            Ok(tree) => return tree
+            Err(e) => trap_kind(explicit)
+        }
+    }
+
+    // scan is nearest without a tree.
+    func scan(view self, ray: spatial.Ray, limits: spatial.Interval) -> Option[bvh.Hit] {
+        probe := bvh.Probe.aim(ray, self.nodes.as_view()[0usize].bounds)
+        var best: Option[bvh.Hit] = None
+        for triangle in self.triangles.as_view() {
+            match probe.meet(triangle) {
+                Some(hit) => {
+                    if hit.t >= limits.start && hit.t <= limits.end {
+                        match best {
+                            Some(old) => { if hit.t < old.t || (hit.t == old.t && hit.triangle < old.triangle) { best = Some(hit) } }
+                            None => { best = Some(hit) }
+                        }
+                    }
+                }
+                None => { }
+            }
+        }
+        return best
+    }
+}
+
+// walked returns the triangles below a node, checking on the way that they
+// are the next ones, that boxes hold what is in them, and the sizes of
+// leaves.
+func walked(mesh: view[Mesh], at: usize, first: usize, ok: edit[bool]) -> usize {
+    node := mesh.nodes.as_view()[at]
+    if node.count > 0u32 {
+        if usize(node.link) != first || node.count > 4u32 || (node.count < 2u32 && mesh.triangles.len() > 1usize) { ok = false }
+        for i in first..first + usize(node.count) {
+            if bvh.union_of(node.bounds, mesh.triangles.as_view()[i].bounds()) != node.bounds { ok = false }
+        }
+        return usize(node.count)
+    }
+    for child in [at + 1usize, usize(node.link)] {
+        if bvh.union_of(node.bounds, mesh.nodes.as_view()[child].bounds) != node.bounds { ok = false }
+    }
+    left := walked(mesh, at + 1usize, first, ok)
+    return left + walked(mesh, usize(node.link), first + left, ok)
+}
+
+func sound(mesh: view[Mesh]) -> bool {
+    var ok: bool = true
+    n := mesh.triangles.len()
+    return walked(mesh, 0usize, 0usize, ok) == n && ok && (n == 1usize || mesh.nodes.len() < n)
+}
+
+func same(a: Option[bvh.Hit], b: Option[bvh.Hit]) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => return x == y
+                None => return false
+            }
+        }
+        None => {
+            match b {
+                Some(y) => return false
+                None => return true
+            }
+        }
+    }
+}
+
+func soups(r: edit[rand.Rng]) {
+    var agree: bool = true
+    var shaped: bool = true
+    var hits: usize = 0usize
+    for n in [1usize, 2usize, 4usize, 5usize, 9usize, 60usize, 200usize] {
+        mesh := Mesh.new()
+        for i in 0usize..n {
+            centre := point(r)
+            for k in 0usize..3usize {
+                mesh.indices.push(u32(mesh.positions.len()))
+                mesh.positions.push(centre.add(point(r).scale(0.5f64)))
+            }
+        }
+        tree := mesh.grow()
+        if !sound(mesh) { shaped = false }
+        for i in 0usize..40usize {
+            origin := point(r).scale(2.0f64)
+            ray := spatial.Ray { origin: origin, direction: point(r).scale(0.5f64).subtract(origin) }
+            var limits: spatial.Interval = spatial.forward()
+            if i % 4usize == 1usize { limits = spatial.Interval { start: -bvh.infinity, end: bvh.infinity } }
+            if i % 4usize == 2usize { limits = spatial.Interval { start: 0.5f64, end: 1.5f64 } }
+            got := tree.nearest(ray, limits)
+            if !same(got, mesh.scan(ray, limits)) { agree = false }
+            match got {
+                Some(hit) => { hits = hits + 1usize }
+                None => { }
+            }
+        }
+    }
+    check("loose: same as a scan", agree)
+    check("loose: sound trees", shaped)
+    check("loose: enough hits", hits > 60usize)
+}
+
+// grids has two equal layers of a flat grid, each corner belonging to up to
+// twelve triangles, with rays at corners, edges and diagonals.
+func grids(r: edit[rand.Rng]) {
+    mesh := Mesh.new()
+    side := 7usize
+    for y in 0usize..side { for x in 0usize..side { mesh.positions.push(v(f64(x), f64(y), 0.0f64)) } }
+    for layer in 0usize..2usize {
+        for y in 0usize..side - 1usize {
+            for x in 0usize..side - 1usize {
+                a := u32(y * side + x)
+                for k in [0u32, 1u32, 8u32, 0u32, 8u32, 7u32] { mesh.indices.push(a + k) }
+            }
+        }
+    }
+    tree := mesh.grow()
+    var agree: bool = true
+    var covered: bool = true
+    var lowest: bool = true
+    for i in 0usize..100usize {
+        x := f64(r.below(13u64)) * 0.5f64
+        y := f64(r.below(13u64)) * 0.5f64
+        // directions that reach exactly (x, y, 0), for which t is exact
+        direction := v(f64(r.below(5u64)) - 2.0f64, f64(r.below(5u64)) - 2.0f64, -4.0f64)
+        ray := spatial.Ray { origin: v(x, y, 0.0f64).subtract(direction.scale(2.0f64)), direction: direction }
+        got := tree.nearest(ray, spatial.forward())
+        if !same(got, mesh.scan(ray, spatial.forward())) { agree = false }
+        match got {
+            Some(hit) => {
+                if hit.t != 2.0f64 { covered = false }
+                // the second layer never wins
+                if hit.triangle >= 72usize { lowest = false }
+            }
+            None => { covered = false }
+        }
+    }
+    check("grid: same as a scan", agree)
+    check("grid: no gaps", covered)
+    check("grid: first of equals", lowest)
+    check("grid: sound tree", sound(mesh))
+}
+
+// Edge is a split edge and the corner put on it.
+struct Edge { p: u32; q: u32; middle: u32 }
+
+// closed is a lumpy ball around the origin. Rays from inside aim at its
+// corners and at points of its edges, where a gap would be.
+func closed(r: edit[rand.Rng]) {
+    mesh := Mesh.new()
+    for p in [v(1.0f64, 0.0f64, 0.0f64), v(-1.0f64, 0.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64), v(0.0f64, -1.0f64, 0.0f64), v(0.0f64, 0.0f64, 1.0f64), v(0.0f64, 0.0f64, -1.0f64)] { mesh.positions.push(p) }
+    var faces: Vec[u32] = Vec[u32].new()
+    for k in [0u32, 2u32, 4u32, 2u32, 1u32, 4u32, 1u32, 3u32, 4u32, 3u32, 0u32, 4u32, 2u32, 0u32, 5u32, 1u32, 2u32, 5u32, 3u32, 1u32, 5u32, 0u32, 3u32, 5u32] { faces.push(k) }
+    // split each face in four, twice, naming a new corner by its edge
+    for round in 0usize..2usize {
+        next := Vec[u32].new()
+        known := Vec[Edge].new()
+        for f in 0usize..faces.len() / 3usize {
+            var middle: [3]u32 = zero()
+            for k in 0usize..3usize {
+                p := faces.as_view()[3usize * f + k]
+                q := faces.as_view()[3usize * f + (k + 1usize) % 3usize]
+                var found: bool = false
+                for e in known.as_view() { if (e.p == p && e.q == q) || (e.p == q && e.q == p) { found = true; middle[k] = e.middle } }
+                if !found {
+                    middle[k] = u32(mesh.positions.len())
+                    known.push(Edge { p: p, q: q, middle: middle[k] })
+                    sum := mesh.positions.as_view()[usize(p)].add(mesh.positions.as_view()[usize(q)])
+                    mesh.positions.push(sum.scale((0.9f64 + 0.1f64 * unit(r)) / sum.length()))
+                }
+            }
+            a := faces.as_view()[3usize * f]
+            b := faces.as_view()[3usize * f + 1usize]
+            c := faces.as_view()[3usize * f + 2usize]
+            for k in [a, middle[0usize], middle[2usize], middle[0usize], b, middle[1usize], middle[2usize], middle[1usize], c, middle[0usize], middle[1usize], middle[2usize]] { next.push(k) }
+        }
+        faces = next
+    }
+    mesh.indices.extend(faces.as_view())
+    tree := mesh.grow()
+    var held: bool = true
+    var agree: bool = true
+    var outward: bool = true
+    for i in 0usize..mesh.indices.len() {
+        p := mesh.corner(i)
+        q := mesh.corner(i / 3usize * 3usize + (i + 1usize) % 3usize)
+        k := f64(r.below(5u64)) * 0.25f64
+        target := p.scale(1.0f64 - k).add(q.scale(k))
+        origin := point(r).scale(0.2f64)
+        ray := spatial.Ray { origin: origin, direction: target.subtract(origin) }
+        got := tree.nearest(ray, spatial.forward())
+        if i % 8usize == 0usize && !same(got, mesh.scan(ray, spatial.forward())) { agree = false }
+        match got {
+            Some(hit) => { if hit.front { outward = false } }
+            None => { held = false }
+        }
+    }
+    check("closed: no ray escapes", held)
+    check("closed: backs seen from inside", outward)
+    check("closed: same as a scan", agree)
+    check("closed: sound tree", sound(mesh))
+}
+
+func main() -> i32 {
+    var r: rand.Rng = rand.Rng.seeded(20261231u64)
+    soups(r)
+    grids(r)
+    closed(r)
+    return 0i32
+}

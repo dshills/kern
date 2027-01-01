@@ -1,0 +1,11 @@
+loose: same as a scan true
+loose: sound trees true
+loose: enough hits true
+grid: same as a scan true
+grid: no gaps true
+grid: first of equals true
+grid: sound tree true
+closed: no ray escapes true
+closed: backs seen from inside true
+closed: same as a scan true
+closed: sound tree true

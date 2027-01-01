@@ -1,0 +1,50 @@
+inside: #0 t 2 at 0.25 0.25 0.5 front
+from below: #0 t 1.5 at 0.25 0.25 0.5 back
+oblique: #0 t 2 at 0.5 0.25 0.25 front
+corner a: #0 t 2 at 1 0 0 front
+corner b: #0 t 2 at 0 1 0 front
+corner c: #0 t 2 at 0 0 1 front
+long edge: #0 t 2 at 0 0.5 0.5 front
+past the long edge: miss
+past a side: miss
+origin on it: #0 t 0 at 0.5 0.25 0.25 front
+edge-on: miss
+behind: miss
+behind, whole line: #0 t -1 at 0.5 0.25 0.25 front
+limit ends there: #0 t 2 at 0.5 0.25 0.25 front
+limit ends before: miss
+limit starts there: #0 t 2 at 0.5 0.25 0.25 front
+limit starts after: miss
+reversed limits: miss
+zero direction: miss
+NaN origin: miss
+infinite direction: miss
+negative zeros: #0 t 2 at 0.25 0.25 0.5 front
+blend finds the point true
+sheets, two level: #0 t 1 at 0.25 0.5 0.25 front
+sheets, on the diagonal: #0 t 1 at 0.5 0 0.5 front
+sheets, next: #2 t 2 at 0.25 0.5 0.25 front
+sheets, from below: #9 t 3 at 0.25 0.25 0.5 back
+a thousand alike: #0 t 2 at 0.5 0.25 0.25 front
+bounded storage true
+spread over 2^300 true
+largest, unit weights: #0 t 1 at 0.25 0.25 0.5 back
+slowest ray arrives true
+slower is refused true
+farther is refused true
+tiny is not zero true
+nearly parallel: #0 t 1 at 0.25 0.25 0.5 back
+five indices: partial 5
+index past the end: bad index 4
+NaN position: bad position 3
+position beyond the limit: bad position 4
+unused bad positions: built
+empty mesh: miss
+empty has no bounds true
+empty holds nothing true
+repeated corner: miss
+no area: miss
+borrowed, one node true
+borrowed, hit true
+few nodes true
+few triangles true
