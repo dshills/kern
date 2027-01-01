@@ -17,8 +17,9 @@ import (
 )
 
 type cachedStdLex struct {
-	file *source.File
-	toks []lexer.Token
+	file  *source.File
+	toks  []lexer.Token
+	diags []diag.Diagnostic
 }
 
 var (
@@ -73,16 +74,18 @@ func cachedStd(name string) (*cachedStdLex, bool) {
 	if !ok {
 		return nil, false
 	}
-	toks, lerrs := lexer.Lex(b)
-	if len(lerrs) > 0 {
-		panic("std/" + name + " does not lex: " + lerrs[0].Msg)
-	}
-	entry := &cachedStdLex{
-		file: &source.File{Name: "std/" + name + ".kern", Bytes: b},
-		toks: toks,
-	}
-	actual, _ := stdLexCache.LoadOrStore(name, entry)
+	actual, _ := stdLexCache.LoadOrStore(name, lexStd(name, b))
 	return actual.(*cachedStdLex), true
+}
+
+func lexStd(name string, b []byte) *cachedStdLex {
+	f := &source.File{Name: "std/" + name + ".kern", Bytes: b}
+	toks, errs := lexer.Lex(b)
+	entry := &cachedStdLex{file: f, toks: toks}
+	for _, e := range errs {
+		entry.diags = append(entry.diags, diag.New("SYNTAX", f.Name, diag.Span{Start: e.Start, End: e.End}, "%s", e.Msg))
+	}
+	return entry
 }
 
 // StdModules are the embedded standard-library modules beyond the prelude,
@@ -110,22 +113,18 @@ func (r *resolver) loadStd(name string, stack map[string]bool) *Module {
 	if m, ok := r.prog.Modules[name]; ok {
 		return m
 	}
-	entry, ok := cachedStd(name)
-	if !ok || stack[name] {
+	// countTypeNames has already parsed every reachable standard module.
+	af := r.stdFiles[name]
+	if af == nil || stack[name] {
 		return nil
 	}
 	stack[name] = true
-	af := r.stdFiles[name]
-	if af == nil {
-		var ds []diag.Diagnostic
-		af, ds = parser.ParseTokens(entry.file, entry.toks, parser.Options{AllowBodyless: true})
-		if len(ds) > 0 {
-			panic("std/" + name + " does not parse: " + ds[0].Message)
-		}
-	}
 	for _, imp := range af.Imports {
 		if strings.HasPrefix(imp.Path, "std/") {
 			r.loadStd(imp.Path[4:], stack)
+			if len(r.prog.Diags) > 0 {
+				return nil
+			}
 		}
 	}
 	m := newModule(name)
@@ -134,8 +133,7 @@ func (r *resolver) loadStd(name string, stack map[string]bool) *Module {
 	r.prog.Modules[name] = m
 	r.collect(m)
 	if len(r.prog.Diags) > 0 {
-		d := r.prog.Diags[0]
-		panic(fmt.Sprintf("std/%s does not resolve: %s (%s at %d-%d)", name, d.Message, d.Code, d.Span.Start, d.Span.End))
+		return nil
 	}
 	r.stdLoaded = append(r.stdLoaded, m)
 	return m
@@ -269,6 +267,10 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 		own[name] = mf.mod.Files
 	}
 	r.countTypeNames(own)
+	if len(prog.Diags) > 0 {
+		diag.Sort(prog.Diags)
+		return prog
+	}
 	// embedded std modules the program imports, declarations first
 	for _, name := range sorted {
 		for _, f := range byName[name].mod.Files {
@@ -276,6 +278,9 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 				if strings.HasPrefix(imp.Path, "std/") && imp.Path != "std/core" {
 					if _, user := byName[imp.Path[4:]]; !user {
 						r.loadStd(imp.Path[4:], map[string]bool{})
+						if len(prog.Diags) > 0 {
+							return prog
+						}
 					}
 				}
 			}
@@ -284,8 +289,8 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 	for _, m := range r.stdLoaded {
 		r.checkBodies(m)
 		if len(prog.Diags) > 0 {
-			d := prog.Diags[0]
-			panic(fmt.Sprintf("std/%s does not resolve: %s (%s at %d-%d)", m.Name, d.Message, d.Code, d.Span.Start, d.Span.End))
+			diag.Sort(prog.Diags)
+			return prog
 		}
 	}
 	for _, name := range sorted {
@@ -427,9 +432,16 @@ func (r *resolver) countTypeNames(user map[string][]*ast.File) {
 		if !ok {
 			return
 		}
+		// Remember failures too, so a shared dependency is diagnosed once.
+		r.stdFiles[name] = nil
+		if len(entry.diags) != 0 {
+			r.prog.Diags = append(r.prog.Diags, entry.diags...)
+			return
+		}
 		af, ds := parser.ParseTokens(entry.file, entry.toks, parser.Options{AllowBodyless: true})
 		if len(ds) > 0 {
-			panic("std/" + name + " does not parse: " + ds[0].Message)
+			r.prog.Diags = append(r.prog.Diags, ds...)
+			return
 		}
 		r.stdFiles[name] = af
 		seen := map[string]bool{}
@@ -598,12 +610,12 @@ func (r *resolver) collect(m *Module) {
 	for _, f := range m.Files {
 		for _, imp := range f.Imports {
 			alias := imp.Path[strings.LastIndex(imp.Path, "/")+1:]
-			if mod, ok := r.prog.Modules[alias]; ok {
+			mod := r.prog.Modules[alias]
+			if mod == nil && m.Std && strings.HasPrefix(imp.Path, "std/") {
+				mod = r.loadStd(alias, map[string]bool{})
+			}
+			if mod != nil {
 				m.Imports[alias] = mod
-			} else if strings.HasPrefix(imp.Path, "std/") && m.Std {
-				if mod := r.loadStd(alias, map[string]bool{}); mod != nil {
-					m.Imports[alias] = mod
-				}
 			} else if alias != "core" {
 				r.errorf("NAME_UNRESOLVED", f.Name, imp.Pos, "module %q is not available", imp.Path)
 			}
