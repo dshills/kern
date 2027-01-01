@@ -144,7 +144,8 @@ impl Map[K, V] {
     func each_mut(edit self, f: closure(view[K], edit[V])) { self.t.each_mut(f) }
 
     // insert stores val under key and returns the value it replaced, if
-    // any. When slots are running out the table is rebuilt first, doubled
+    // any. On replacement the original key stays and the incoming key
+    // is dropped. When slots are running out the table is rebuilt first, doubled
     // when the live entries need it and otherwise at the same size to drop
     // the tombstones (MapIn.grow_bits); a table that cannot be allocated
     // traps oom with key and val still alive.
@@ -238,7 +239,7 @@ func reserve_room(cap: usize, used: usize, n: usize) -> bool {
     match checked_add(used, n) {
         Some(t) => {
             match checked_mul(t, 4usize) {
-                Some(x) => return x < cap * 3usize
+                Some(x) => return x / 3usize < cap
                 None => return false
             }
         }
@@ -259,9 +260,15 @@ func reserve_bits(from: u32, count: usize, n: usize) -> Option[u32] {
         Some(x) => need = x
         None => return None
     }
+    // floor(need / 3) < cap is equivalent to need < 3 * cap, even
+    // when the candidate capacity fits usize but its triple does not.
+    threshold := need / 3usize
     b := from
     while b <= 58u32 {
-        if need < 3usize * (1usize << b) { return Some(b) }
+        match checked_shl(1usize, b) {
+            Some(cap) => { if threshold < cap { return Some(b) } }
+            None => return None
+        }
         b = b + 1u32
     }
     return None

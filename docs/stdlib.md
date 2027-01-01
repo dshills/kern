@@ -66,6 +66,10 @@ Each search uses logarithmically many comparisons and allocates nothing.
   without allocating. An empty heap stays empty and returns `None`.
   To keep the largest k values, build a min-heap from the first k and
   replace the root only when the next value is larger.
+- `std/map` provides `Hashable` implementations for `u8`, `u32`, `u64`,
+  `usize`, `i64` and `str.String`. Both maps and sets use this interface.
+  When an equal key already exists, `Map.insert` keeps the original key,
+  drops the incoming key and returns the old value in `Some`.
 - `deque.Deque[T].new()` in `std/deque` accepts move-only elements.
   Use `with_capacity(n)` to prepare exactly n slots in O(n) time or
   `try_with_capacity(n)` to handle allocation failure. Zero slots cost
