@@ -24,12 +24,18 @@ func (g *callGraph) boundDrop(v *resolve.Named) *callNode {
 			return d.node
 		}
 	}
-	targets := g.methods(v, nil, false)
-	if len(targets) == 0 {
-		return nil
-	}
+	// A destructor is a generic call too. Substitute the owner's arguments
+	// before its parameter drops can reach an unrelated enclosing call.
 	n := g.node()
-	n.calls(targets...)
+	n.callee = g.destructors[v.Decl.Destructor]
+	n.calls(n.callee)
+	n.actuals = make(map[string]resolve.Type, len(v.Args))
+	for i, tp := range v.Decl.TypeParams {
+		if i < len(v.Args) {
+			n.actuals[tp.Name] = v.Args[i]
+		}
+	}
+	n.calls(g.methods(v, nil, false)...)
 	g.boundDrops = append(g.boundDrops, boundDrop{v, n})
 	return n
 }
@@ -77,19 +83,21 @@ func (f *fn) dropFields(t resolve.Type, pos ast.Pos, depth map[*resolve.TypeDecl
 
 			if g != nil {
 				if f.graphNode != nil {
-					f.graphNode.calls(g.destructors[d])
-					if len(v.Args) != 0 && g.destructors[d] != nil {
-						f.graphNode.calls(g.boundDrop(v))
+					target := g.destructors[d]
+					if len(v.Args) != 0 && target != nil {
+						target = g.boundDrop(v)
 					}
+					f.graphNode.calls(target)
 				}
 			} else {
-				f.destructorAccess(f.c.effects.destructors[d], pos)
+				accs := f.c.effects.destructors[d]
 				for _, spec := range f.c.effects.boundDrops {
 					if resolve.Identical(spec.owner, v) {
-						f.destructorAccess(spec.node.accs, pos)
+						accs = spec.node.accs
 						break
 					}
 				}
+				f.destructorAccess(accs, pos)
 			}
 		}
 		for _, field := range v.Decl.Fields {
@@ -152,7 +160,7 @@ func (g *callGraph) linkDrops() map[*resolve.TypeParamType]*callNode {
 			prior := len(n.drops) + len(n.succs)
 			for _, target := range n.succs {
 				for _, tp := range target.drops {
-					if actual := n.actuals[tp.Name]; actual != nil {
+					if actual := n.actuals[tp.Name]; target == n.callee && actual != nil {
 						f := fn{c: g.c, graphNode: n}
 						f.dropAccess(actual, ast.Pos{})
 					} else if !slices.Contains(n.drops, tp) {
@@ -171,18 +179,16 @@ func (g *callGraph) linkDrops() map[*resolve.TypeParamType]*callNode {
 	// independent. Forwarded parameters form edges in the same solver.
 	params := map[*resolve.TypeParamType]*callNode{}
 	for _, n := range g.nodes {
-		if len(n.actuals) == 0 {
+		if n.callee == nil {
 			continue
 		}
-		for _, target := range n.succs {
-			for _, tp := range target.drops {
-				if actual := n.actuals[tp.Name]; actual != nil {
-					if params[tp] == nil {
-						params[tp] = g.node()
-					}
-					f := fn{c: g.c, graphNode: params[tp]}
-					f.dropAccess(actual, ast.Pos{})
+		for _, tp := range n.callee.drops {
+			if actual := n.actuals[tp.Name]; actual != nil {
+				if params[tp] == nil {
+					params[tp] = g.node()
 				}
+				f := fn{c: g.c, graphNode: params[tp]}
+				f.dropAccess(actual, ast.Pos{})
 			}
 		}
 	}

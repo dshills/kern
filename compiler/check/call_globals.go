@@ -28,6 +28,7 @@ type callNode struct {
 	preds   []*callNode
 	queue   bool
 	drops   []*resolve.TypeParamType // generic values destroyed by this body
+	callee  *callNode                // only this edge receives the call substitution
 	actuals map[string]resolve.Type  // substitution at a generic call
 }
 
@@ -390,6 +391,7 @@ func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type,
 		if len(args) > 0 && len(g.destructors) > 0 {
 			site := g.node()
 			site.calls(n)
+			site.callee = n
 			site.actuals = args
 			n = site
 		}
