@@ -2574,3 +2574,19 @@ Mac protocol, order, fallback, isolation and matrix tests passed.
 Mac and Linux produced identical successive stages on each host and
 passed 191 compiler tests. Linux exercised shared driver paths only.
 The rebuilt Mac launcher ran both 100-case requests. No M1 Pro run.
+
+### Keep entry test discovery consistent across warm checks
+
+A separate program's test file could invalidate an explicit entry even
+when Go ignored it. Filter by the entry module after lexing and checking
+the prologue, retaining diagnostics for invalid prologues, lexical errors
+and imported directories. The first disk cache experiment revalidated
+the skipped bytes but accidentally returned the extra path on cache
+hits. A separate inventory tag fixes that. Directories containing skipped
+tests use full discovery on warm checks because names alone cannot
+establish membership. This trades some speed for correct invalidation.
+Tests with an unchanged prior tree reuse its module name.
+
+Mac and Linux passed sibling selection, cache edits, dev recovery and
+the focused tests. Both produced matching consecutive release compilers
+in the isolated checkout. No timing claim for this correctness fix.

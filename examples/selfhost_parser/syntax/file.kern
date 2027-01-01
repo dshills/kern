@@ -32,9 +32,20 @@ func ParsePrefix(src: own Vec[u8], bodyless: bool, end: usize) -> File {
 // Sibling discovery uses only the module and import prologue. A syntax
 // error in a declaration must not hide the file from an editor check.
 func PrologueModule(src: own Vec[u8]) -> str.String {
+    return read_prologue_module(src, false)
+}
+
+// Match the project loader's full-file lexer. A lexical error anywhere
+// prevents excluding a test file by its module declaration.
+func TestModule(src: own Vec[u8]) -> str.String {
+    return read_prologue_module(src, true)
+}
+
+func read_prologue_module(src: own Vec[u8], strict: bool) -> str.String {
     toks := Vec[Tok].new()
     errors := Vec[LexErr].new()
     with s := src.as_view() { Lex(s, toks, errors) }
+    if strict && errors.len() != 0usize { return str.String.new() }
     p := new_parser(src, toks, false)
     p.skip_nl()
     root := p.prologue()

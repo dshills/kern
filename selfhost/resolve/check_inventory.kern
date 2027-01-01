@@ -11,6 +11,8 @@ const CHECK_MODULE_DIR: u8 = 2u8
 const CHECK_CORE: u8 = 3u8
 const CHECK_STD: u8 = 4u8
 const CHECK_SOURCE_FILE: u8 = 5u8
+// Revalidate the bytes without listing the file in a successful reply.
+const CHECK_SKIPPED_TEST: u8 = 6u8
 
 func save_check(temp: view[]u8, path: view[]u8, bytes: view[]u8) -> bool {
     match io.write_file(temp, bytes) { Err(e) => return false; Ok(u) => {} }
@@ -54,7 +56,7 @@ func current_check_input(tag: u8, path: view[]u8, expected: view[]u8, release: b
             Ok(paths) => return listing_digest(paths).equals(expected)
         }
     }
-    if tag < CHECK_CORE || tag > CHECK_SOURCE_FILE || !regular(path) { return false }
+    if tag < CHECK_CORE || tag > CHECK_SKIPPED_TEST || !regular(path) { return false }
     match io.read_file(path) {
         Err(e) => return false
         Ok(src) => {

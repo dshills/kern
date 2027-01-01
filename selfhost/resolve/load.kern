@@ -105,13 +105,14 @@ impl Graph {
     }
 
     func add(edit self, path: view[]u8, expected: view[]u8, standard: bool, errors: edit[Diagnostics]) -> bool {
-        return self.add_file(path, expected, standard, false, errors)
+        return self.add_file(path, expected, standard, false, false, errors)
     }
 
-    func add_file(edit self, path: view[]u8, expected: view[]u8, standard: bool, known_regular: bool, errors: edit[Diagnostics]) -> bool {
+    func add_file(edit self, path: view[]u8, expected: view[]u8, standard: bool, known_regular: bool, sibling: bool, errors: edit[Diagnostics]) -> bool {
         existing := 0usize
         if standard { existing = lookup(self.std_table, path) } else { existing = lookup(self.file_table, path) }
         if existing != 0usize {
+            if sibling { return true }
             if standard {
                 with f := self.files.get(existing - 1usize) {
                     if len(expected) > 0usize && !str.equal(expected, f.ast.module_name()) {
@@ -134,12 +135,44 @@ impl Graph {
         match res {
             Err(e) => { self.scratch = buf; return false }
             Ok(u) => {
+                if sibling && self.other_test_module(path, expected, buf) {
+                    // A change of module does not change the directory listing.
+                    // Track skipped bytes on disk and rescan on warm dev checks.
+                    self.fast_dirs_ok = false
+                    match self.check_listing {
+                        Some(log) => {
+                            log.push(CHECK_SKIPPED_TEST)
+                            log.push_str(path)
+                            log.push(0u8)
+                            log.push_str(object_digest("source:", buf.as_view()).as_view())
+                        }
+                        None => {}
+                    }
+                    self.scratch = buf
+                    return true
+                }
                 if self.snapshot && !standard { self.originals.push(copy(buf)) }
                 self.include_buf(path, expected, standard, buf, errors)
                 self.scratch = buf
                 return true
             }
         }
+    }
+
+    func other_test_module(view self, path: view[]u8, expected: view[]u8, buf: view[Vec[u8]]) -> bool {
+        i := self.files.len()
+        if i < self.prior.len() {
+            match self.prior.get(i) {
+                Some(prev) => {
+                    if !prev.standard && prev.path.equals(path) && str.equal(prev.ast.source(), buf.as_view()) {
+                        return !str.equal(prev.ast.module_name(), expected)
+                    }
+                }
+                None => {}
+            }
+        }
+        name := syntax.TestModule(copy(buf))
+        return name.len() != 0usize && !name.equals(expected)
     }
 
     func record_unit(edit self, path: view[]u8, standard: bool, mid: usize, idx: usize) {
@@ -387,7 +420,7 @@ func cached_module_paths(g: edit[Graph], dir: view[]u8, tests: bool) -> Result[V
     return Ok(paths)
 }
 
-func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, errors: edit[Diagnostics]) -> bool {
+func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, entry: bool, errors: edit[Diagnostics]) -> bool {
     match cached_module_paths(g, dir, tests) {
         Err(e) => { g.check_listing = None; return false }
         Ok(paths) => {
@@ -396,7 +429,7 @@ func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, erro
                 None => {}
             }
             for path in paths.as_view() {
-                if !g.add_file(path.as_view(), alias, false, true, errors) { g.check_listing = None; return false }
+                if !g.add_file(path.as_view(), alias, false, true, entry, errors) { g.check_listing = None; return false }
             }
             return paths.len() != 0usize
         }
@@ -421,7 +454,7 @@ func follow(g: edit[Graph], root: view[]u8, std: view[]u8, at: Ref, path: view[]
                 }
             } else if !frozen {
                 dir := io.join(root, path)
-                if !directory(g, dir.as_view(), alias, false, errors) {
+                if !directory(g, dir.as_view(), alias, false, false, errors) {
                     g.error(at, "MODULE_NOT_FOUND", path, errors)
                     return
                 }
@@ -456,6 +489,9 @@ func load(g: edit[Graph], root: view[]u8, std: view[]u8, entries: view[Vec[str.S
 // Rechecking an edit uses the original project inventory. Only standard
 // library imports can introduce new files into that snapshot.
 func connect_modules(g: edit[Graph], root: view[]u8, std: view[]u8, tests: bool, frozen: bool, errors: edit[Diagnostics]) {
+    // Imported directories require every test file to match their module.
+    // Only explicitly named entries share a directory with other programs.
+    entry_end := g.files.len()
     visited := NameTable.new()
     i := 0usize
     while i < g.files.len() {
@@ -466,7 +502,7 @@ func connect_modules(g: edit[Graph], root: view[]u8, std: view[]u8, tests: bool,
             alias := str.String.from(g.files.get(i).ast.module_name())
             end := base(file.as_view())
             if end > 1usize { end = end - 1usize }
-            found := directory(g, file.as_view()[0usize:end], alias.as_view(), true, errors)
+            found := directory(g, file.as_view()[0usize:end], alias.as_view(), true, i < entry_end, errors)
         }
         list := g.files.get(i).ast.imports()
         j := 0usize

@@ -264,10 +264,10 @@ func TestSelfhostDevCheckRecovery(t *testing.T) {
 			check(2, 0, "")
 			write("main.kern", main)
 			check(0, 0, "")
-			// Reject the unchanged first test file, then load the second
-			// into its discovery slot. Rollback must retain both originals.
+			// Skip the unrelated first sibling and load a broken second
+			// into its slot. Rollback must retain both originals.
 			write("main.kern", strings.Replace(main, "app", "changed", 1))
-			write("b_test.kern", strings.Replace(second, "app", "changed", 1))
+			write("b_test.kern", "module changed\nfunc test_b() { expect(1u64) }\n")
 			check(2, 0, "")
 			write("main.kern", main)
 			write("b_test.kern", second)
