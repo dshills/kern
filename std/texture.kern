@@ -59,7 +59,7 @@ const bytes_per_pixel: usize = 4usize
 
 // max_levels is the maximum number of mipmap levels possible for any 64-bit
 // `usize` texture dimension (`1 + floor(log2(u64::MAX)) == 64`). Callers may
-// stack-allocate `[64]texture.Level` (or `[texture.max_levels]texture.Level`)
+// stack-allocate `[64]texture.Level`
 // to hold any valid mip chain's descriptors without heap allocation.
 const max_levels: usize = 64usize
 
