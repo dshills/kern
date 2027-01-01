@@ -107,7 +107,8 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[
     if f.setup || before.Overlay != st.Summary.Overlay || (st.Summary.Overlay != 0u32 && before.Tick != st.Summary.Tick) {
         queues(s,st.App.city,st.Summary.Overlay != 0u32,f.setup)?
     }
-    if f.setup || before.Selected != st.Summary.Selected || before.Closed != st.Summary.Closed {
+    if f.setup || before.Closed != st.Summary.Closed { barriers(s,st.App.city,f.setup)? }
+    if f.setup || before.Selected != st.Summary.Selected {
         highlight(s,st.App.city,st.Summary.Selected,f.setup)?
     }
     return Ok(())

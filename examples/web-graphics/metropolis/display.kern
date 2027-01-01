@@ -75,21 +75,27 @@ func queues(s: edit[scene.Writer], city: view[traffic.City], visible: bool, setu
     return batch(s,90u32,1u32,29u32,bars,setup)
 }
 
-func highlight(s: edit[scene.Writer], city: view[traffic.City], selected: u32, setup: bool) -> Result[(),scene.Error] {
-    road := traffic.Road(city,selected)
+func barriers(s: edit[scene.Writer], city: view[traffic.City], setup: bool) -> Result[(),scene.Error] {
     closed := traffic.Road(city,city.Closed)
-    var rails: [2]scene.Matrix = zero()
     var gates: [2]scene.Matrix = zero()
     var stripes: [10]scene.Matrix = zero()
     for i in 0usize..2usize {
         sign := 1.0f32-2.0f32*f32(i)
-        rails[i] = strip(road,0.0f32,sign*6.4f32,0.07f32,102.0f32,1.0f32,0.12f32)
         gates[i] = strip(closed,sign*49.5f32,0.0f32,1.6f32,1.2f32,14.0f32,3.2f32)
         for j in 0usize..5usize {
             stripes[5usize*i+j] = strip(closed,sign*49.5f32,2.8f32*f32(j)-5.6f32,1.6f32,1.32f32,1.4f32,3.32f32)
         }
     }
     batch(s,91u32,1u32,28u32,gates,setup)?
-    batch(s,92u32,1u32,24u32,stripes,setup)?
+    return batch(s,92u32,1u32,24u32,stripes,setup)
+}
+
+func highlight(s: edit[scene.Writer], city: view[traffic.City], selected: u32, setup: bool) -> Result[(),scene.Error] {
+    road := traffic.Road(city,selected)
+    var rails: [2]scene.Matrix = zero()
+    for i in 0usize..2usize {
+        sign := 1.0f32-2.0f32*f32(i)
+        rails[i] = strip(road,0.0f32,sign*6.4f32,0.07f32,102.0f32,1.0f32,0.12f32)
+    }
     return batch(s,93u32,1u32,27u32,rails,setup)
 }

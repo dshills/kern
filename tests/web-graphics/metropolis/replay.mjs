@@ -12,7 +12,7 @@ const viewport = {width:1440,height:900};
 const digest = s => String(BigInt(s.digest_hi) << 32n | BigInt(s.digest_lo));
 const fleet = [60,61,62,63,64,65];
 const signals = [70,71,72];
-const barriers = [91,92,93];
+const barriers = [91,92];
 
 function checkUpdates(tx, before, after, frame, pinned) {
   assert.ok(tx.bytes <= 512*1024, 'ordinary frame exceeds 512 KiB');
@@ -22,7 +22,8 @@ function checkUpdates(tx, before, after, frame, pinned) {
   if (current) for (const id of fleet) expected.add(id);
   if (moved) for (const id of signals) expected.add(id);
   if (before.overlay !== after.overlay || (moved && after.overlay)) expected.add(90);
-  if (before.closed !== after.closed || before.selected !== after.selected) {
+  if (before.selected !== after.selected) expected.add(93);
+  if (before.closed !== after.closed) {
     for (const id of barriers) expected.add(id);
   }
   const lighting = Math.floor(after.tick/10) !== Math.floor(before.tick/10);
