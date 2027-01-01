@@ -14,14 +14,14 @@ import (
 
 // IfaceVersion is the interface-file format version; it is part of every
 // incremental cache key (PLAN.md 4.1).
-const Version = "1"
+const Version = "2"
 
 // Interface is the canonical serialization of everything checking or
 // analysis consumes from an imported module: exported type definitions with
 // layout and derived markers, constants, function signatures with
 // conventions and contract blocks, generic bodies in full (they are
-// specialized at the use site), thread-locals, interfaces, and each
-// exported function's effect summary. src maps file names to their bytes
+// specialized at the use site), thread-locals, interfaces, capabilities,
+// and each exported function's effect summary. src maps file names to their bytes
 // (generic bodies and constant values are carried as source text).
 func Interface(m *resolve.Module, src map[string][]byte) []byte {
 	return serialize(m, src, false, "")
@@ -74,9 +74,7 @@ func serialize(m *resolve.Module, src map[string][]byte, private bool, triple st
 	for _, n := range names {
 		td := m.Types[n]
 		fmt.Fprintf(&b, "type %s kind=%d nocopy=%v packed=%v view=%v dtor=%v asserts=%v/%v/%v if=%v/%v", n, td.Kind, td.NoCopy, td.Packed, td.View, td.Destructor != nil, td.AssertSend, td.AssertShare, td.AssertInterior, td.AssertSendIf, td.AssertShareIf)
-		for _, tp := range td.TypeParams {
-			fmt.Fprintf(&b, " [%s]", tp.Name)
-		}
+		writeTypeParams(&b, td.TypeParams)
 		b.WriteString("\n")
 		for _, f := range td.Fields {
 			fmt.Fprintf(&b, "  field %s: %s\n", f.Name, f.Type)
@@ -114,7 +112,11 @@ func serialize(m *resolve.Module, src map[string][]byte, private bool, triple st
 	sort.Strings(names)
 	for _, n := range names {
 		id := m.Ifaces[n]
-		fmt.Fprintf(&b, "interface %s\n", n)
+		fmt.Fprintf(&b, "interface %s", n)
+		// An importer's arguments bind by position, so a method's signature
+		// alone does not say which of them it returns.
+		writeTypeParams(&b, id.TypeParams)
+		b.WriteString("\n")
 		var ms []string
 		for mn := range id.Methods {
 			ms = append(ms, mn)
@@ -123,6 +125,17 @@ func serialize(m *resolve.Module, src map[string][]byte, private bool, triple st
 		for _, mn := range ms {
 			writeFunc(&b, "  method", id.Methods[mn], text, fileOf)
 		}
+	}
+	names = names[:0]
+	for n := range m.Caps {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		cd := m.Caps[n]
+		fmt.Fprintf(&b, "capability %s edit=%v", n, cd.Edit)
+		writeConstraint(&b, &resolve.Constraint{Iface: cd.Iface, Args: cd.Args})
+		b.WriteString("\n")
 	}
 	names = names[:0]
 	for n := range m.Consts {
@@ -161,15 +174,41 @@ func serialize(m *resolve.Module, src map[string][]byte, private bool, triple st
 	return []byte(b.String())
 }
 
-func writeFunc(b *strings.Builder, kind string, fd *resolve.FuncDecl, text func(string, ast.Pos) string, fileOf func(any) string) {
-	fmt.Fprintf(b, "%s %s", kind, fd.Name)
-	for _, tp := range fd.TypeParams {
+func writeTypeParams(b *strings.Builder, tps []*resolve.TypeParamType) {
+	for _, tp := range tps {
 		fmt.Fprintf(b, " [%s", tp.Name)
 		for _, c := range tp.Constraints {
-			fmt.Fprintf(b, ":%+v", c)
+			writeConstraint(b, c)
 		}
 		b.WriteString("]")
 	}
+}
+
+// writeConstraint names an interface by its module as well: a capability's
+// constraint is not in the text of a function that needs it. Formatting the
+// struct would print the declaration's address, which no two runs share.
+func writeConstraint(b *strings.Builder, c *resolve.Constraint) {
+	if c.Iface == nil {
+		fmt.Fprintf(b, ":%s", c.Marker)
+		return
+	}
+	fmt.Fprintf(b, ":%s.%s", c.Iface.Module, c.Iface.Name)
+	for i, a := range c.Args {
+		if i == 0 {
+			b.WriteString("[")
+		} else {
+			b.WriteString(", ")
+		}
+		b.WriteString(a.String())
+	}
+	if len(c.Args) > 0 {
+		b.WriteString("]")
+	}
+}
+
+func writeFunc(b *strings.Builder, kind string, fd *resolve.FuncDecl, text func(string, ast.Pos) string, fileOf func(any) string) {
+	fmt.Fprintf(b, "%s %s", kind, fd.Name)
+	writeTypeParams(b, fd.TypeParams)
 	b.WriteString(" (")
 	for i, p := range fd.Params {
 		if i > 0 {
