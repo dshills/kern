@@ -17,5 +17,8 @@ func ClipIsValid(which: usize) -> bool {
 }
 
 func Sample(which: usize, joints: view[]skeleton.Joint, time: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
-    return sample(which, joints, time, dst)
+    var clips: Clips = zero()
+    Prepare(clips)
+    Prepare(clips)
+    return sample(clips, which, joints, time, dst)
 }

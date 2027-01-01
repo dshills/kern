@@ -2,7 +2,7 @@
 // to come to a stop and one to stand, faded into each other on the clock of
 // the gait.
 //
-//     carriage.Apply(plan, joints, walking, seconds, locals)?
+//     carriage.Apply(clips, plan, joints, walking, seconds, locals)?
 //
 // Each clip turns five joints that carry no leg, and is added to the pose in
 // `walking`. The root, trunk and legs are an exact copy, so the gait alone
@@ -172,13 +172,13 @@ func keys() -> [74]Key {
 // Clip is one clip as std/motion plays it. Linear keys follow a smooth curve
 // through the turns above, steps to a span.
 const steps: usize = 6usize
-const room: usize = 160usize
+// Five tracks of at most four spans, plus one initial key per track.
 
 struct Clip {
     about: motion.Clip
     tracks: [5]motion.Track
-    times: [160]f64
-    turns: [160]linalg.Quat
+    times: [125]f64
+    turns: [125]linalg.Quat
     used: usize
 }
 
@@ -254,12 +254,25 @@ func build(which: usize, clip: edit[Clip]) {
     }
 }
 
+// The expanded tracks are immutable after preparation. The same bank can
+// serve any number of actors and seek times with this joint order.
+struct Clips { bank: [3]Clip }
+
+func Prepare(clips: edit[Clips]) {
+    for i in 0usize..3usize {
+        clips.bank[i].used = 0usize
+        build(i, clips.bank[i])
+    }
+}
+
 // sample writes the rest pose turned by one clip at a time of its own clock.
-func sample(which: usize, joints: view[]skeleton.Joint, time: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
-    var clip: Clip = zero()
-    build(which, clip)
+func sample(clips: view[Clips], which: usize, joints: view[]skeleton.Joint, time: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    return sampleClip(clips.bank[which], joints, time, loops[which], dst)
+}
+
+func sampleClip(clip: view[Clip], joints: view[]skeleton.Joint, time: f64, looping: bool, dst: edit[]skeleton.Local) -> Result[(), Error] {
     var none: [1]geometry.Vec3 = zero()
-    match motion.sample_into(clip.about, rig_id, joints, clip.tracks, clip.times[0usize:clip.used], none[0usize:0usize], clip.turns[0usize:clip.used], time, loops[which], false, dst) {
+    match motion.sample_into(clip.about, rig_id, joints, clip.tracks, clip.times[0usize:clip.used], none[0usize:0usize], clip.turns[0usize:clip.used], time, looping, false, dst) {
         Ok(done) => return Ok(())
         Err(e) => return Err(Motion(e))
     }
@@ -298,7 +311,7 @@ func weight(c: Cue, t: f64) -> Result[f64, Error] {
 // blended writes the rest pose turned by the clips that play at t. Cues are
 // laid over each other in order, so the result is continuous even if a rest
 // is too short for the deer to settle.
-func blended(p: gait.Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+func blended(clips: view[Clips], p: gait.Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
     var cues: [7]Cue = zero()
     cues[0usize] = Cue { clip: Idle, start: p.Start, fade: 0.0f64, from: 0.0f64, rate: 1.0f64 }
     bout(cues, 1usize, p, p.Start, p.stops())
@@ -319,7 +332,7 @@ func blended(p: gait.Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skel
         if weights[i] == 0.0f64 { continue }
         c := cues[i]
         var over: [29]skeleton.Local = zero()
-        sample(c.clip, joints, c.from + (t - c.start) * c.rate, over)?
+        sample(clips, c.clip, joints, c.from + (t - c.start) * c.rate, over)?
         if i == base {
             for j in 0usize..joint_count { dst[j] = over[j] }
             continue
@@ -354,10 +367,10 @@ func check(p: gait.Plan, joints: view[]skeleton.Joint, walking: view[]skeleton.L
 
 // Apply writes `walking`, the pose of plan at this time, with the clips added
 // to dst. Only the rotations of the neck, head, ears and tail differ from it.
-func Apply(plan: gait.Plan, joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+func Apply(clips: view[Clips], plan: gait.Plan, joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
     check(plan, joints, walking, seconds, len(dst))?
     var turned: [29]skeleton.Local = zero()
-    blended(plan, joints, seconds, turned)?
+    blended(clips, plan, joints, seconds, turned)?
     for j in 0usize..joint_count { dst[j] = walking[j] }
     for j in moving { dst[j].rotation = turned[j].rotation.mul(walking[j].rotation) }
     return Ok(())

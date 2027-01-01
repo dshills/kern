@@ -15,6 +15,7 @@ struct State {
     Body: anatomy.Mesh
     Joints: [29]skeleton.Joint
     inverse: [29]geometry.Transform
+    clips: carriage.Clips
     Weights: [16000]skin.Influence4
     Vertices: [16000]scene.Vertex
     Seconds: f64
@@ -29,6 +30,7 @@ struct PaletteState {
     Body: anatomy.Mesh
     Joints: [29]skeleton.Joint
     inverse: [29]geometry.Transform
+    clips: carriage.Clips
     Seconds: f64
     Actor: geometry.Vec3
 }
@@ -59,6 +61,7 @@ func bindSkeleton(body: edit[anatomy.Mesh], joints: edit[]skeleton.Joint, invers
 
 func Bind(st: edit[State]) -> Result[(), scene.Error] {
     var points: [29]scene.Vec3 = zero()
+    carriage.Prepare(st.clips)
     bindSkeleton(st.Body, st.Joints, st.inverse, points)?
     n := st.Body.VertexCount
     match binding.WeightsInto(points, st.Body.Vertices[:n], st.Body.Regions[:n], st.Weights) {
@@ -71,6 +74,7 @@ func Bind(st: edit[State]) -> Result[(), scene.Error] {
 // PAL1 without retaining a whole-mesh CPU weight buffer in persistent state.
 func BindPalette(st: edit[PaletteState]) -> Result[(), scene.Error] {
     var points: [29]scene.Vec3 = zero()
+    carriage.Prepare(st.clips)
     return bindSkeleton(st.Body, st.Joints, st.inverse, points)
 }
 
@@ -100,7 +104,7 @@ func PartInfluences(body: view[anatomy.Mesh], i: usize, dst: edit[]scene.Influen
     return Ok(p.VertexCount)
 }
 
-func paletteAt(joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, seconds: f64, plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
+func paletteAt(clips: view[carriage.Clips], joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, seconds: f64, plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var walk: [29]skeleton.Local = zero()
     var carried: [29]skeleton.Local = zero()
     var locals: [29]skeleton.Local = zero()
@@ -109,7 +113,7 @@ func paletteAt(joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, 
         Err(e) => return Err(scene.Error.Application)
         Ok(now) => { moment = now }
     }
-    match carriage.Apply(plan, joints, walk, seconds, carried) {
+    match carriage.Apply(clips, plan, joints, walk, seconds, carried) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
@@ -130,13 +134,13 @@ func paletteAt(joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, 
 // Palette evaluates the pose at st.Seconds without touching a vertex. Both
 // destinations hold one model-space transform per joint.
 func Palette(st: view[PaletteState], plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
-    return paletteAt(st.Joints, st.inverse, st.Seconds, plan, globals, palette)
+    return paletteAt(st.clips, st.Joints, st.inverse, st.Seconds, plan, globals, palette)
 }
 
 // Pose also deforms the bind vertices into st.Vertices on the CPU.
 func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var palette: [29]geometry.Transform = zero()
-    moment := paletteAt(st.Joints, st.inverse, st.Seconds, plan, globals, palette)?
+    moment := paletteAt(st.clips, st.Joints, st.inverse, st.Seconds, plan, globals, palette)?
     n := st.Body.VertexCount
     match skin.deform_into(st.Body.Vertices[:n], st.Weights[:n], palette, st.Vertices[:n]) {
         Err(e) => return Err(scene.Error.Application)

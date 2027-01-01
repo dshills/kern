@@ -466,7 +466,33 @@ rendering. The machine was heavily loaded, so the absolute timings may
 vary. Shared CPU skinning showed a small increase with the seed and no
 repeatable increase with the installed compiler.
 
-The demo rebuilds the active clip when sampling. The extra work is small
+That initial version rebuilt the active clip when sampling. The extra work is small
 for one animal and keeps arbitrary seeks independent of playback history.
 For a crowd, measure sharing prepared clips across actors before adding
 per-actor caches.
+
+### Prepared Wildlife clips
+
+The rig now builds the three carriage clips once at bind time and skips
+the listening gesture outside its active window. The clips add 15,408
+bytes of wasm32 state. Neither profile required another Wasm memory page.
+Time remains an input, so actors can seek independently.
+
+Run `node bench/skeletal-animation/wildlife-pair.mjs pal1 before.wasm after.wasm`
+with matching release builds from one compiler. Use `cpu` for the shared
+viewer. The [runner](../../bench/skeletal-animation/wildlife-pair.mjs)
+alternates order each tick, verifies packet bytes and memory, warms up
+one 20-second replay and measures five more. Each number below is the
+median of five per-run statistics for `scene_step` in microseconds, measured
+against `c034e5f4` on the M4 Pro. Paired deltas are computed per tick.
+
+| Driver | Profile | Median before | Median after | Median paired delta | p95 before | p95 after |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Go seed | PAL1 | 13.71 | 7.29 | −6.42 | 38.42 | 17.21 |
+| Installed rc.2 | PAL1 | 24.42 | 14.79 | −9.50 | 46.71 | 26.42 |
+| Go seed | CPU | 265.00 | 259.63 | −6.00 | 441.29 | 398.42 |
+| Installed rc.2 | CPU | 632.04 | 630.79 | −0.17 | 922.04 | 962.08 |
+
+Other tests ran concurrently. The installed CPU tail worsened in this
+run and its paired median barely changed. These timings exclude decoding,
+GPU work and presentation.

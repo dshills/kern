@@ -4,11 +4,13 @@
 of the deer. The [gait](../gait/README.md) generates the rest of the body.
 
 ```kern
-carriage.Apply(plan, joints, walking, seconds, locals)?
+var clips: carriage.Clips = zero()
+carriage.Prepare(clips)  // once when binding the rig
+carriage.Apply(clips, plan, joints, walking, seconds, locals)?
 ```
 
 `walking` is the pose that `gait.PoseInto` wrote for the same plan and time.
-The result is that pose with the clips added. There is no state, so a seek,
+The result is that pose with the clips added. The prepared keys are read-only. A seek,
 a pause and playing backwards need nothing extra. An `Error` leaves the
 destination unchanged.
 

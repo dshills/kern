@@ -44,7 +44,9 @@ func posed(s: edit[State], seconds: f64, clips: bool) -> u32 {
     if clips {
         // The plan of ../../../examples/web-graphics/wildlife/main.kern.
         plan := gait.Walk(gait.Ramp(0.08f64), 7u64, 4u32, 3.0f64, 4u32)
-        match carriage.Apply(plan, joints, rest, seconds, locals) { Err(e) => return 9u32; Ok(u) => { } }
+        var bank: carriage.Clips = zero()
+        carriage.Prepare(bank)
+        match carriage.Apply(bank, plan, joints, rest, seconds, locals) { Err(e) => return 9u32; Ok(u) => { } }
         rest = locals
         heard = seconds - plan.stops()
     }

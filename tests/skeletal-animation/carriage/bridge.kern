@@ -83,7 +83,9 @@ func evaluate(n: view[]f64, reply: edit[]f64) {
             Err(e) => { }
         }
         if n[12usize] >= 0.0f64 { walking[usize(n[12usize])].rotation = linalg.quat(0.0f64, 0.0f64, 0.0f64, 0.0f64) }
-        match carriage.Apply(plan, joints[0usize:usize(n[2usize])], walking[0usize:usize(n[3usize])], n[1usize], dst[0usize:usize(n[4usize])]) {
+        var bank: carriage.Clips = zero()
+        carriage.Prepare(bank)
+        match carriage.Apply(bank, plan, joints[0usize:usize(n[2usize])], walking[0usize:usize(n[3usize])], n[1usize], dst[0usize:usize(n[4usize])]) {
             Ok(done) => { }
             Err(e) => report(reply, e)
         }
