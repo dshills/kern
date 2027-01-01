@@ -1776,6 +1776,15 @@ function river(view, grain) {
   return mirror;
 }
 
+function classicOcclusion(depth, camera) {
+  const contact = ao(depth, null, camera);
+  contact.radius.value = 8;
+  contact.thickness.value = 7;
+  contact.samples.value = 12;
+  contact.resolutionScale = 0.67;
+  return contact.getTextureNode().r.mul(0.66).add(0.34);
+}
+
 function lighting(view, renderer, sky) {
   const {scene} = view;
   scene.environment = sky;
@@ -1929,7 +1938,7 @@ async function start() {
   const waterline = mirror.target;
   lighting(view, renderer, sky);
   const renderMode = query.get('render') || 'classic';
-  configureRender(view, renderer, sky, renderMode, surfaces);
+  const contacts = configureRender(view, renderer, sky, renderMode, surfaces);
   // ?cull=0 keeps the renderer's own culling of each whole batch. ?lod=1
   // adapts the detail of the trees that remain, so it needs culling.
   if (query.get('cull') !== '0')
@@ -1951,12 +1960,7 @@ async function start() {
   const scenePass = pass(scene, camera);
   const color = scenePass.getTextureNode('output');
   const depth = scenePass.getTextureNode('depth');
-  const contact = ao(depth, null, camera);
-  contact.radius.value = 8;
-  contact.thickness.value = 7;
-  contact.samples.value = 12;
-  contact.resolutionScale = 0.67;
-  const occlusion = contact.getTextureNode().r.mul(0.66).add(0.34);
+  const occlusion = contacts ? contacts(depth, camera) : classicOcclusion(depth, camera);
   const glare = bloom(color, 0.17, 0.55, 1.02);
   const vignette = screenUV.sub(0.5).dot(screenUV.sub(0.5)).mul(-0.53).add(1.06);
   const exposed = color.rgb.mul(occlusion).add(glare.rgb).mul(vignette);

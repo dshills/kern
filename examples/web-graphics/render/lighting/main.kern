@@ -1,0 +1,180 @@
+// Cascaded directional shadow and contact-occlusion parameters for outdoor
+// city scenes. Every export is pure and takes numbers only, so a host needs
+// no linear memory and can call WebAssembly.Instance.exports directly.
+module lighting
+import "std/math"
+
+const ln2: f64 = 0.693147180559945309417f64
+const sqrt2: f64 = 1.414213562373095048802f64
+const inv_sqrt2: f64 = 0.707106781186547524401f64
+
+// Natural logarithm for x > 0 via binary range reduction and atanh series.
+func ln_f64(x: f64) -> f64 {
+    if !(x > 0.0f64) || !math.is_finite(x) { return 0.0f64 }
+    m := x
+    k := 0i32
+    while m > sqrt2 {
+        m = m * 0.5f64
+        k = k + 1i32
+    }
+    while m < inv_sqrt2 {
+        m = m * 2.0f64
+        k = k - 1i32
+    }
+    t := (m - 1.0f64) / (m + 1.0f64)
+    t2 := t * t
+    series := 1.0f64 + t2 * (1.0f64 / 3.0f64 + t2 * (1.0f64 / 5.0f64 + t2 * (1.0f64 / 7.0f64 + t2 * (1.0f64 / 9.0f64 + t2 * (1.0f64 / 11.0f64 + t2 * (1.0f64 / 13.0f64))))))
+    return 2.0f64 * t * series + f64(k) * ln2
+}
+
+// Exponential e^x via base-2 range reduction and a degree-10 Horner series.
+func exp_f64(x: f64) -> f64 {
+    if !math.is_finite(x) { return 1.0f64 }
+    c := math.clamp(x, -700.0f64, 700.0f64)
+    k := math.round(c / ln2)
+    r := c - k * ln2
+    y := 1.0f64 + r * (1.0f64 + r / 2.0f64 * (1.0f64 + r / 3.0f64 * (1.0f64 + r / 4.0f64 * (1.0f64 + r / 5.0f64 * (1.0f64 + r / 6.0f64 * (1.0f64 + r / 7.0f64 * (1.0f64 + r / 8.0f64 * (1.0f64 + r / 9.0f64 * (1.0f64 + r / 10.0f64)))))))))
+    steps := i32(k)
+    if steps > 0i32 {
+        for i in 0i32..steps { y = y * 2.0f64 }
+    } else if steps < 0i32 {
+        neg := -steps
+        for i in 0i32..neg { y = y * 0.5f64 }
+    }
+    return y
+}
+
+// Cascade count chosen for quality and texture-sampler budget.
+// WebGPU uses 3 cascades; WebGL 2 uses 2 to stay comfortably within the
+// 16-sampler limit alongside Des Moines material textures and keep shadow
+// rasterization fast on fallback drivers.
+extern "C" func lighting_cascade_count(is_webgl: u32) -> u32 {
+    if is_webgl != 0u32 { return 2u32 }
+    return 3u32
+}
+
+// Maximum shadow reach in metres. Beyond atmospheric haze, shadows fade out,
+// so capping far preserves near- and mid-field texel density.
+extern "C" func lighting_shadow_max_far(camera_far: f64, is_webgl: u32) -> f64 {
+    limit := 1800.0f64
+    if is_webgl != 0u32 { limit = 1200.0f64 }
+    if !(camera_far > 0.0f64) || !math.is_finite(camera_far) { return limit }
+    return math.min(math.max(camera_far, 1.0f64), limit)
+}
+
+// Practical split blend factor (0 = uniform, 1 = logarithmic).
+extern "C" func lighting_cascade_lambda(is_webgl: u32) -> f64 {
+    if is_webgl != 0u32 { return 0.91f64 }
+    return 0.90f64
+}
+
+// Power-of-two shadow map resolution per cascade. Total texels stay well
+// below the single 4096x4096 map (16.78M): WebGPU uses 2048/2048/1024
+// (9.44M) and WebGL 2 uses 1024/1024 (2.10M).
+extern "C" func lighting_cascade_map_size(index: u32, count: u32, is_webgl: u32) -> u32 {
+    if is_webgl != 0u32 { return 1024u32 }
+    if count <= 1u32 || index + 1u32 < count { return 2048u32 }
+    return 1024u32
+}
+
+// Normalized cascade far split in (0, 1] using Zhang et al.'s practical split
+// scheme anchored at max(near, 4 m) so ultra-close camera near planes (0.26 m
+// in freefall) do not collapse the first cascade onto the lens.
+extern "C" func lighting_cascade_break(index: u32, count: u32, near: f64, max_far: f64, lambda: f64) -> f64 {
+    if count <= 1u32 || index + 1u32 >= count { return 1.0f64 }
+    safe_far := math.max(max_far, 1.0f64)
+    if !math.is_finite(safe_far) { safe_far = 2200.0f64 }
+    safe_near := near
+    if !(safe_near > 0.0f64) || !math.is_finite(safe_near) { safe_near = 0.5f64 }
+    safe_near = math.clamp(safe_near, 0.05f64, safe_far * 0.5f64)
+    anchor := math.clamp(math.max(safe_near, 4.0f64), safe_near, safe_far * 0.25f64)
+    p := f64(index + 1u32) / f64(count)
+    log_split := anchor * exp_f64(ln_f64(safe_far / anchor) * p)
+    uni_split := anchor + (safe_far - anchor) * p
+    l := math.clamp(lambda, 0.0f64, 1.0f64)
+    dist := uni_split + (log_split - uni_split) * l
+    return math.clamp(dist / safe_far, 0.005f64, 0.995f64)
+}
+
+// Upstream distance toward the sun (metres) so off-frustum towers (such as
+// 801 Grand at ~192 m) cast complete shadows into the visible frustum.
+extern "C" func lighting_light_margin(cascade_index: u32, count: u32, cascade_span: f64) -> f64 {
+    span := cascade_span
+    if !(span > 0.0f64) || !math.is_finite(span) { span = 0.0f64 }
+    boost := 1.0f64
+    if count > 1u32 && cascade_index + 1u32 >= count { boost = 1.15f64 }
+    return math.clamp((260.0f64 + 0.18f64 * span) * boost, 260.0f64, 750.0f64)
+}
+
+// Tight orthographic shadow camera far distance (with near = 1 m) covering
+// upstream casters, the frustum depth span, and downstream receiver slack.
+extern "C" func lighting_cascade_depth_far(light_margin: f64, depth_span: f64) -> f64 {
+    m := light_margin
+    if !(m > 0.0f64) || !math.is_finite(m) { m = 260.0f64 }
+    d := depth_span
+    if !(d > 0.0f64) || !math.is_finite(d) { d = 10.0f64 }
+    return math.max(math.max(m, 20.0f64) + math.max(d, 10.0f64) + 40.0f64, 100.0f64)
+}
+
+// World-space normal bias scaled to the cascade's actual texel footprint.
+// Keeps street-level contact attached in cascade 0 while preventing acne on
+// coarse distant cascades.
+extern "C" func lighting_cascade_normal_bias(texel_world_size: f64, cascade_index: u32) -> f64 {
+    t := texel_world_size
+    if !(t > 0.0f64) || !math.is_finite(t) { t = 0.05f64 }
+    scale := 1.15f64 + 0.15f64 * f64(cascade_index)
+    return math.clamp(t * scale, 0.035f64, 0.85f64)
+}
+
+// Normalized depth bias scaled to texel-to-depth ratio for the cascade's
+// tightened orthographic range.
+extern "C" func lighting_cascade_bias(texel_world_size: f64, depth_range: f64, cascade_index: u32) -> f64 {
+    t := texel_world_size
+    if !(t > 0.0f64) || !math.is_finite(t) { t = 0.05f64 }
+    r := depth_range
+    if !(r > 0.0f64) || !math.is_finite(r) { r = 400.0f64 }
+    r = math.max(r, 50.0f64)
+    raw := -(t / r) * (0.45f64 + 0.10f64 * f64(cascade_index))
+    return math.clamp(raw, -0.0012f64, -0.00004f64)
+}
+
+// PCF Vogel-disk filter radius in shadow-map texels.
+extern "C" func lighting_cascade_radius(cascade_index: u32, is_webgl: u32) -> f64 {
+    if is_webgl != 0u32 {
+        return math.clamp(1.2f64 + 0.3f64 * f64(cascade_index), 1.0f64, 2.0f64)
+    }
+    return math.clamp(1.5f64 + 0.4f64 * f64(cascade_index), 1.2f64, 2.6f64)
+}
+
+// Snap a light-space coordinate to the shadow-map texel grid to suppress
+// shadow-edge swimming during camera flight.
+extern "C" func lighting_snap_texel(coord: f64, texel_size: f64) -> f64 {
+    if !math.is_finite(coord) { return 0.0f64 }
+    if !(texel_size > 0.0f64) || !math.is_finite(texel_size) { return coord }
+    return math.floor(coord / texel_size) * texel_size
+}
+
+// Tuned contact-occlusion and GTAO parameters indexed by kind:
+//   0: GTAO world radius (m)          7: micro-contact min concavity (m)
+//   1: GTAO thickness cutoff (m)      8: micro-contact max delta (m)
+//   2: GTAO sample count              9: micro-contact strength
+//   3: GTAO contrast power           10: micro-contact fade start (m)
+//   4: GTAO resolution scale         11: micro-contact fade end (m)
+//   5: bilateral edge depth ratio    12: ambient occlusion floor
+//   6: micro-contact radius (px)
+extern "C" func lighting_ao_param(kind: u32) -> f64 {
+    if kind == 0u32 { return 5.0f64 }
+    if kind == 1u32 { return 2.8f64 }
+    if kind == 2u32 { return 12.0f64 }
+    if kind == 3u32 { return 1.2f64 }
+    if kind == 4u32 { return 0.67f64 }
+    if kind == 5u32 { return 0.035f64 }
+    if kind == 6u32 { return 3.0f64 }
+    if kind == 7u32 { return 0.06f64 }
+    if kind == 8u32 { return 1.8f64 }
+    if kind == 9u32 { return 0.52f64 }
+    if kind == 10u32 { return 75.0f64 }
+    if kind == 11u32 { return 240.0f64 }
+    if kind == 12u32 { return 0.36f64 }
+    return 0.0f64
+}
