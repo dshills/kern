@@ -3,9 +3,28 @@
 
 // ---- std/str floating-point text (specs/float-text) ----
 //
-// The runtime never calls setlocale or fesetround, so snprintf and strtod
-// run in the C locale with round-to-nearest, both correctly rounded; the
-// interpreter runs the same search with Go's strconv.
+// Foreign code can change LC_NUMERIC. Use the C locale only on the
+// calling thread during conversion, then restore its previous locale.
+// Share the immutable locale for the process lifetime.
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+
+static pthread_once_t kern_float_once = PTHREAD_ONCE_INIT;
+static locale_t kern_float_locale;
+
+static void kern_float_locale_init(void) {
+    kern_float_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+}
+
+static locale_t kern_float_enter(const kern_loc *at) {
+    pthread_once(&kern_float_once, kern_float_locale_init);
+    if (!kern_float_locale) kern_trap_loc(9, at);
+    locale_t previous = uselocale(kern_float_locale);
+    if (!previous) kern_trap_loc(9, at);
+    return previous;
+}
 
 static int kern_f64_bits_eq(double a, uint64_t bbits) {
     uint64_t abits;
@@ -17,6 +36,7 @@ static int kern_f64_bits_eq(double a, uint64_t bbits) {
 // exponent form ([-]d[.ddd]e+XX): the fewest correctly rounded
 // significant digits, 1 to 17, that read back as v. Returns the length.
 int64_t kern_str_f64_digits(double v, char *buf, int64_t n) {
+    locale_t previous = kern_float_enter(NULL);
     uint64_t bits;
     memcpy(&bits, &v, sizeof bits);
     char tmp[40];
@@ -61,6 +81,7 @@ int64_t kern_str_f64_digits(double v, char *buf, int64_t n) {
             }
         }
     }
+    uselocale(previous);
     if (n < 0) n = 0;
     if (len > n) len = (int)n;
     kern_copy(buf, tmp, (size_t)len);
@@ -81,7 +102,9 @@ double kern_str_parse_f64(const char *p, int64_t n, const kern_loc *at) {
     }
     kern_copy(s, p, (size_t)n);
     s[n] = 0;
+    locale_t previous = kern_float_enter(at);
     double v = strtod(s, NULL);
+    uselocale(previous);
     if (s != small) free(s);
     return v;
 }

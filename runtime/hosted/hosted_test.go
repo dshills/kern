@@ -202,16 +202,61 @@ func linearGoDigits(v float64) string {
 	return s
 }
 
-// TestHostedF64DigitsDifferential verifies that kern_str_f64_digits in the
-// hosted runtime matches the exact 1..17 linear reference across special
-// values, all powers of two, subnormals, truncation bounds, and 100k random
-// finite doubles.
-func TestHostedF64DigitsDifferential(t *testing.T) {
+func buildFloatDriver(t *testing.T, driver string) string {
+	t.Helper()
 	clang, err := exec.LookPath("clang")
 	if err != nil {
 		t.Skip("clang not on PATH")
 	}
 	dir := t.TempDir()
+	src := filepath.Join(dir, "driver.c")
+	if err := os.WriteFile(src, []byte(Source+"\n"+driver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "driver")
+	args := []string{"-O2", "-Wall", "-Wextra", "-Wshadow", "-Wmissing-prototypes", "-Wstrict-prototypes", "-Wvla", "-Werror", "-o", exe, src, "-lpthread", "-lm"}
+	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
+		t.Fatalf("clang failed: %v\n%s", err, out)
+	}
+
+	return exe
+}
+
+// Linked C code can select a decimal comma. Kern must still read and write
+// decimal points and leave the caller's numeric locale intact.
+func TestHostedFloatLocale(t *testing.T) {
+	exe := buildFloatDriver(t, `
+#include <locale.h>
+int main(void) {
+    const char *names[] = {"de_DE.UTF-8", "fr_FR.UTF-8", "de_DE", "fr_FR", NULL};
+    for (int i = 0; names[i]; i++) {
+        if (!setlocale(LC_NUMERIC, names[i])) continue;
+        if (strcmp(localeconv()->decimal_point, ",") != 0) continue;
+        double parsed = kern_str_parse_f64("1.5", 3, NULL);
+        if (strcmp(localeconv()->decimal_point, ",") != 0) return 1;
+        char buf[40];
+        int64_t n = kern_str_f64_digits(1.5, buf, sizeof buf);
+        if (strcmp(localeconv()->decimal_point, ",") != 0) return 2;
+        if (parsed != 1.5 || n != 7 || memcmp(buf, "1.5e+00", 7) != 0) return 3;
+        return 0;
+    }
+    return 77;
+}
+`)
+	cmd := exec.Command(exe)
+	if err := cmd.Run(); err != nil {
+		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 77 {
+			t.Skip("no comma-decimal locale installed")
+		}
+		t.Fatal(err)
+	}
+}
+
+// TestHostedF64DigitsDifferential verifies that kern_str_f64_digits in the
+// hosted runtime matches the exact 1..17 linear reference across special
+// values, all powers of two, subnormals, truncation bounds, and 100k random
+// finite doubles.
+func TestHostedF64DigitsDifferential(t *testing.T) {
 	driver := `
 #include <inttypes.h>
 int main(void) {
@@ -230,16 +275,7 @@ int main(void) {
     return 0;
 }
 `
-	src := filepath.Join(dir, "driver.c")
-	if err := os.WriteFile(src, []byte(Source+"\n"+driver), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(dir, "driver")
-	args := []string{"-O2", "-Wall", "-Wextra", "-Wshadow", "-Wmissing-prototypes", "-Wstrict-prototypes", "-Wvla", "-Werror", "-o", exe, src, "-lpthread", "-lm"}
-	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
-		t.Fatalf("clang failed: %v\n%s", err, out)
-	}
-
+	exe := buildFloatDriver(t, driver)
 	vs := []float64{
 		0, math.Copysign(0, -1),
 		math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64,
