@@ -296,7 +296,9 @@ passed on the revised Wildlife mesh in Playwright Firefox 148.0.2 on
 macOS arm64 at 1200 × 780. Auto used WebGPU headless and WebGL 2 in a
 desktop window. Both exposed `navigator.gpu`. The test verified the canvas
 context and viewer header, reduced-motion startup, play, pause, click
-to replay and orbit while paused. It did not force either API or simulate
+to replay and orbit while paused. Headless checks with the clips also
+passed with WebGPU and WebGL 2 explicitly selected. Each forced run
+requires the requested backend. The Firefox checks did not simulate
 device loss. Safari and physical iOS remain unverified.
 
 `node tests/skeletal-animation/wildlife.mjs` checked replay of all five parts
