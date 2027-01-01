@@ -9,11 +9,13 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
-  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'},
+  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
 const {target} = args;
+const inspect = args['wildlife-inspect'];
+if (inspect && (!args.project || args.cutaway)) throw Error('Use --wildlife-inspect with the wildlife project only');
 if (!['wasm32','wasm64'].includes(target)) throw Error('Expected wasm32 or wasm64');
 const here = import.meta.dirname;
 const root = resolve(here,'../..');
@@ -36,10 +38,10 @@ async function pack(name,title,guide) {
   const assets = await readAssets(cwd);
   const base = resolve(dest,name+(target==='wasm64'?'64':''));
   const path = args.module ?? base+'.wasm';
-  if (!args.module) execFileSync(kern,['build','--target='+target,'--opt=release','-o',path],{cwd,stdio:'inherit'});
+  if (!args.module) execFileSync(kern,['build','--target='+target,'--opt=release','-o',path,...(inspect ? ['inspect/main.kern'] : [])],{cwd,stdio:'inherit'});
   const wasm = readFileSync(path);
   // Check the ABI, storage and initial asset references before publishing.
-  const session = openScene(wasm,{target,controlExport:args.cutaway ? 'flange_cutaway' : undefined,assets:assets.map(a=>a.id)});
+  const session = openScene(wasm,{target,controlExport:inspect ? 'wildlife_pose' : args.cutaway ? 'flange_cutaway' : undefined,assets:assets.map(a=>a.id)});
   session.step({width:1200,height:780}).commit();
   session.dispose();
   const inventory = {target,bytes:wasm.length,sha256:createHash('sha256').update(wasm).digest('hex'),
@@ -49,10 +51,10 @@ async function pack(name,title,guide) {
     const result = await build({
       absWorkingDir:here,entryPoints:['stage.mjs'],bundle:true,write:false,
       minify:true,target:'es2022',format:'iife',
-      define:{CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
+      define:{WILDLIFE_INSPECT:String(!!inspect), CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
         SCENE_MODELS:JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
     });
-    const page = template.replace('<button id="play"',name==='box'?'<button hidden id="play"':'<button id="play"')
+    const page = template.replace('<button id="play"',name==='box'||inspect?'<button hidden id="play"':'<button id="play"')
       .replace(/SCENE_TITLE|SCENE_GUIDE|\/\*BUNDLE\*\//g, key =>
         key === 'SCENE_TITLE' ? escapeText(title) : key === 'SCENE_GUIDE' ? escapeText(guide) : result.outputFiles[0].text) + '\n<!-- Three.js\n'+license+'-->\n';
     const path = base+(test?'-test':'')+'.html';

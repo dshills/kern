@@ -1,116 +1,36 @@
 module wildlife
-import "anatomy"
-import "attention"
-import "binding"
+import "rig"
 import "clearing"
 import "gait"
 import "std/geometry"
 import "std/scene"
-import "std/skeleton"
-import "std/skin"
-
-const grade: f64 = 0.08f64
-
-struct State {
-    body: anatomy.Mesh
-    joints: [29]skeleton.Joint
-    inverse: [29]geometry.Transform
-    weights: [16000]skin.Influence4
-    vertices: [16000]scene.Vertex
-    seconds: f64
-    actor: geometry.Vec3
-}
-
-func bind(st: edit[State]) -> Result[(), scene.Error] {
-    anatomy.Build(st.body)
-    var points: [29]scene.Vec3 = zero()
-    var parents: [29]i32 = zero()
-    for i in 0usize..anatomy.JointCount {
-        landmark := anatomy.Joint(i)
-        points[i] = landmark.Position
-        parents[i] = landmark.Parent
-    }
-    match binding.BindInto(points, parents, st.joints) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
-    }
-    match skeleton.bind_inverse_into(st.joints, st.inverse) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
-    }
-    n := st.body.VertexCount
-    match binding.WeightsInto(points, st.body.Vertices[:n], st.body.Regions[:n], st.weights) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => return Ok(())
-    }
-}
-
-func animate(st: edit[State], plan: gait.Plan) -> Result[geometry.Vec3, scene.Error] {
-    var walk: [29]skeleton.Local = zero()
-    var locals: [29]skeleton.Local = zero()
-    var globals: [29]geometry.Transform = zero()
-    var palette: [29]geometry.Transform = zero()
-    var actor: geometry.Vec3 = zero()
-    match gait.PoseInto(plan, st.joints, st.seconds, walk) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(now) => { actor = now.Actor }
-    }
-    match attention.Apply(st.joints, walk, st.seconds - plan.stops(), locals) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
-    }
-    match skeleton.globals_into(st.joints, locals, globals) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
-    }
-    match skin.palette_into(globals, st.inverse, palette) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
-    }
-    n := st.body.VertexCount
-    match skin.deform_into(st.body.Vertices[:n], st.weights[:n], palette, st.vertices[:n]) {
-        Err(e) => return Err(scene.Error.Application)
-        Ok(u) => return Ok(actor)
-    }
-}
 
 func shifted(p: scene.Vec3, delta: geometry.Vec3) -> scene.Vec3 {
     return scene.xyz(p.x+f32(delta.x), p.y+f32(delta.y), p.z+f32(delta.z))
 }
 
-func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
-    plan := gait.Walk(gait.Ramp(grade), 7u64, 4u32, 3.0f64, 4u32)
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> Result[(), scene.Error] {
+    plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
     if f.setup {
-        bind(st)?
-        clearing.Setup(s, grade)?
+        rig.Bind(st)?
+        clearing.Setup(s, rig.Grade)?
         s.group(scene.node(1u32), scene.root())?
         s.ambient(scene.node(2u32), scene.rgb(0.83f32,0.91f32,1.0f32), 1.6f32)?
         s.directional(scene.node(3u32), scene.rgb(1.0f32,0.86f32,0.65f32), 3.0f32, scene.xyz(-0.48f32,-0.64f32,0.60f32))?
         s.directional(scene.node(4u32), scene.rgb(1.0f32,0.86f32,0.70f32), 1.8f32, scene.xyz(0.8f32,-0.6f32,0.0f32))?
     } else {
         if f.pick && f.pick_node >= 30u32 && f.pick_node < 35u32 {
-            st.seconds = 0.0f64
+            st.Seconds = 0.0f64
         } else {
             if f.delta == 0.0f32 { return Ok(()) }
-            st.seconds = st.seconds + f64(f.delta)
+            st.Seconds = st.Seconds + f64(f.delta)
         }
     }
-    actor := animate(st, plan)?
-    for i in 0usize..5usize {
-        p := st.body.Parts[i]
-        shape := scene.geometry(10u32+u32(i))
-        s.indexed(shape, st.vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
-        if f.setup {
-            finish := scene.material(20u32+u32(i))
-            var roughness: f32 = 0.85f32
-            if i == 3usize { roughness = 0.19f32 }
-            s.standard(finish,p.Color,roughness,0.0f32)?
-            s.mesh(scene.node(30u32+u32(i)),scene.node(1u32),shape,finish)?
-        }
-    }
+    actor := rig.Animate(st, plan)?
+    rig.Surface(s, st, f.setup, false)?
     s.transform(scene.node(1u32), scene.translation(shifted(scene.uniform(0.0f32),actor)))?
     // Translate the user's orbit with the actor, preserving its direction.
-    delta := actor.subtract(st.actor)
+    delta := actor.subtract(st.Actor)
     if f.setup || delta.length() > 0.0f64 {
         var eye: scene.Vec3 = f.eye
         var target: scene.Vec3 = f.target
@@ -120,12 +40,12 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Resul
         }
         s.camera(scene.node(5u32),shifted(eye,delta),shifted(target,delta),0.58f32,0.025f32,65.0f32)?
     }
-    st.actor = actor
+    st.Actor = actor
     return Ok(())
 }
 
 extern "C" func scene_version() -> u32 { return 1u32 }
-extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[rig.State]()) }
 extern "C" func scene_output_bytes() -> u32 { return 2097152u32 }
 extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
     return scene.step(state, input, output, capacity, draw)

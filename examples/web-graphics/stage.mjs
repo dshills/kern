@@ -1,3 +1,4 @@
+import {poseControls} from './wildlife/controls.mjs';
 import {mountScene,decode} from './scene-host.mjs';
 const $ = id=>document.getElementById(id);
 let paused = $('play').hidden || matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -6,8 +7,9 @@ const samples = [];
 function measure(sample) { if (samples.length<1200) samples.push(sample); }
 if (TESTING && params.has('benchmark')) measure.fixedDelta = 1/60;
 const cutaway = typeof CUTAWAY !== "undefined" && CUTAWAY;
+const inspect = typeof WILDLIFE_INSPECT !== 'undefined' && WILDLIFE_INSPECT;
 const host = mountScene($('stage'), decode(SCENE_BYTES), {
-  controlExport:cutaway ? 'flange_cutaway' : undefined,
+  controlExport:inspect ? 'wildlife_pose' : cutaway ? 'flange_cutaway' : undefined,
   models:SCENE_MODELS, target:SCENE_TARGET, mode:params.get('renderer') || 'auto', paused,
   onStatus({backend,target,reason}) {
     $('status').textContent = '● '+backend.toUpperCase()+'  /  '+target;
@@ -31,6 +33,7 @@ function pause(value) {
 pause(paused);
 $('play').onclick=()=>pause(!paused);
 $('reset').onclick=()=>host.reset();
+if (inspect) poseControls(host);
 if (cutaway) {
   const panel = document.createElement('div');
   panel.style.cssText = 'pointer-events:auto;margin-top:16px;width:calc(100% - 4vw);max-width:265px;accent-color:#98efd1';

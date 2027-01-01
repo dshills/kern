@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import {withBrowser} from '../../examples/web-graphics/test/launch.mjs';
+
+await withBrowser(async browser => {
+  for (const mode of ['auto','webgpu','webgl2']) {
+    const page = await browser.newPage({viewport:{width:1200,height:780},offline:true});
+    try {
+      const url = new URL('../../dist/web-graphics/inspect/scene-test.html',import.meta.url);
+      url.searchParams.set('renderer',mode);
+      await page.goto(url.href);
+      await page.waitForFunction(()=>globalThis.host?.stats.frameCount || globalThis.host?.stats.stopped);
+      const status = await page.locator('#status').textContent();
+      assert.match(status,mode==='auto' ? /WEBGPU|WEBGL2/ : new RegExp(mode.toUpperCase()));
+      const canvas = page.locator('#stage canvas');
+      async function change(fn) {
+        const n = await page.evaluate(()=>host.stats.frameCount);
+        await fn();
+        await page.waitForFunction(n=>host.stats.frameCount>n || host.stats.stopped,n,{timeout:3000});
+        assert.equal(await page.locator('#error').textContent(),'');
+        return canvas.screenshot();
+      }
+      const click = name=>change(()=>page.getByRole('button',{name,exact:true}).click());
+      const select = index=>change(()=>page.locator('select').selectOption({index}));
+      const walk = await click('Walk');
+      assert.ok(!walk.equals(await click('+1')));
+      assert.ok(walk.equals(await click('−1')));
+      const neck = await select(4);
+      assert.ok(!walk.equals(neck));
+      if (process.env.CAPTURES) await page.screenshot({path:process.env.CAPTURES+'/'+mode+'.png'});
+      assert.ok(!neck.equals(await select(1)));
+      assert.ok(walk.equals(await select(0)));
+      assert.ok(!(await click('Listen')).equals(await click('Restart')));
+      console.log(mode,status);
+    } finally { await page.close(); }
+  }
+});

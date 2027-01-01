@@ -1,0 +1,58 @@
+module inspect
+import "rig"
+import "gait"
+import "weights"
+import "std/scene"
+
+struct State {
+    doe: rig.State
+    heat: weights.Scratch
+    selection: u32
+    dirty: bool
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if f.setup {
+        rig.Bind(st.doe)?
+        s.group(scene.node(1u32), scene.root())?
+        s.ambient(scene.node(2u32), scene.uniform(1.0f32), 1.6f32)?
+        s.directional(scene.node(3u32), scene.uniform(1.0f32), 2.5f32, scene.xyz(-0.48f32,-0.64f32,0.6f32))?
+        s.camera(scene.node(5u32),scene.xyz(2.8f32,0.84f32,-0.5f32),scene.xyz(0.0f32,0.7f32,-0.12f32),0.58f32,0.025f32,65.0f32)?
+    } else {
+        if !st.dirty { return Ok(()) }
+    }
+    plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
+    actor := rig.Animate(st.doe, plan)?
+    if st.selection == 0u32 {
+        rig.Surface(s,st.doe,f.setup,true)?
+    } else {
+        n := st.doe.Body.VertexCount
+        weights.Draw(s,st.doe.Body,st.doe.Vertices[:n],st.doe.Weights[:n],usize(st.selection-1u32),f.setup,st.heat)?
+    }
+    st.dirty = false
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 2097152u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
+
+extern "C" func wildlife_pose(state: RawPtr[State], value: u32) -> i32 {
+    return seek(state,value)
+}
+
+contract { requires "state is the exclusive aligned State allocation used by scene_step" }
+func seek(state: RawPtr[State], value: u32) -> i32 {
+    if value / 32u32 > 780u32 || value % 32u32 > 29u32 { return -1i32 }
+    unsafe {
+        with st := ptr_edit(state) {
+            st.doe.Seconds = f64(value / 32u32) / 60.0f64
+            st.selection = value % 32u32
+            st.dirty = true
+        }
+    }
+    return 0i32
+}

@@ -1,0 +1,90 @@
+module rig
+import "anatomy"
+import "attention"
+import "binding"
+import "gait"
+import "std/geometry"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+
+const Grade: f64 = 0.08f64
+
+struct State {
+    Body: anatomy.Mesh
+    joints: [29]skeleton.Joint
+    inverse: [29]geometry.Transform
+    Weights: [16000]skin.Influence4
+    Vertices: [16000]scene.Vertex
+    Seconds: f64
+    Actor: geometry.Vec3
+}
+
+func Bind(st: edit[State]) -> Result[(), scene.Error] {
+    anatomy.Build(st.Body)
+    var points: [29]scene.Vec3 = zero()
+    var parents: [29]i32 = zero()
+    for i in 0usize..anatomy.JointCount {
+        landmark := anatomy.Joint(i)
+        points[i] = landmark.Position
+        parents[i] = landmark.Parent
+    }
+    match binding.BindInto(points, parents, st.joints) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match skeleton.bind_inverse_into(st.joints, st.inverse) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    n := st.Body.VertexCount
+    match binding.WeightsInto(points, st.Body.Vertices[:n], st.Body.Regions[:n], st.Weights) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => return Ok(())
+    }
+}
+
+func Animate(st: edit[State], plan: gait.Plan) -> Result[geometry.Vec3, scene.Error] {
+    var walk: [29]skeleton.Local = zero()
+    var locals: [29]skeleton.Local = zero()
+    var globals: [29]geometry.Transform = zero()
+    var palette: [29]geometry.Transform = zero()
+    var actor: geometry.Vec3 = zero()
+    match gait.PoseInto(plan, st.joints, st.Seconds, walk) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(now) => { actor = now.Actor }
+    }
+    match attention.Apply(st.joints, walk, st.Seconds - plan.stops(), locals) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match skeleton.globals_into(st.joints, locals, globals) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match skin.palette_into(globals, st.inverse, palette) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    n := st.Body.VertexCount
+    match skin.deform_into(st.Body.Vertices[:n], st.Weights[:n], palette, st.Vertices[:n]) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => return Ok(actor)
+    }
+}
+
+func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool) -> Result[(), scene.Error] {
+    for i in 0usize..5usize {
+        p := st.Body.Parts[i]
+        shape := scene.geometry(10u32+u32(i))
+        s.indexed(shape, st.Vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.Body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
+        if setup || restore {
+            finish := scene.material(20u32+u32(i))
+            var roughness: f32 = 0.85f32
+            if i == 3usize { roughness = 0.19f32 }
+            s.standard(finish,p.Color,roughness,0.0f32)?
+            if setup { s.mesh(scene.node(30u32+u32(i)),scene.node(1u32),shape,finish)? }
+        }
+    }
+    return Ok(())
+}

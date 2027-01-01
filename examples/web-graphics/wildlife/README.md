@@ -24,6 +24,27 @@ paused screenshots before and after recovery and checks replay by picking.
 The headless test runs 10,000
 updates including replays and builds direct draw lists for both backends.
 
+## Inspect a pose
+
+Build the separate inspector from the repository root.
+
+```sh
+node examples/web-graphics/build-scenes.mjs --project examples/web-graphics/wildlife --wildlife-inspect --out dist/web-graphics/inspect --title Pose --guide "Step at 60 Hz or select a joint to see its influence."
+node tests/web-graphics/inspect.browser.mjs
+```
+
+Open `dist/web-graphics/inspect/scene.html`. Scrub the 13-second timeline,
+use −1 and +1 to step one sixtieth of a second, or jump to a preset.
+The inspector holds the animal in model space under neutral lights. Select
+a joint to see its [weight bands](weights/README.md). Choose Natural coat
+to restore all five original materials. The inspection build alone reserves
+the extra 992,000 bytes and exposes the optional `wildlife_pose` control.
+Each control encodes the absolute tick times 32 plus zero for coat or
+the joint index plus one. No intermediate frames are needed when seeking.
+
+For timestamped side views with the original actor translation, use the
+[cycle capture tool](../../../tests/skeletal-animation/cycle/README.md).
+
 ## How the pose reaches the screen
 
 1. [Anatomy](anatomy/README.md) generates five material ranges and the
@@ -32,7 +53,7 @@ updates including replays and builds direct draw lists for both backends.
 2. [Gait](gait/README.md) generates a local pose and actor translation.
    [Attention](attention/attention.kern) adds the listening gesture
    relative to the start of the stop. The two motions share one clock.
-3. [The scene](main.kern) combines joint transforms, computes the
+3. [The shared rig](rig/rig.kern) combines joint transforms, computes the
    palette and skins the original vertices into a separate buffer.
    Each range has its own local indices. Only the actor group moves
    in world space. The host receives the five replacement meshes via v1.

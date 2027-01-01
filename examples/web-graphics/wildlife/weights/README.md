@@ -1,13 +1,8 @@
 # Inspect a joint on the posed doe
 
-Import `"weights"` and add `heat: weights.Scratch` to wildlife's State
-(992,000 bytes on wasm32). Keep this storage off the stack. After
-`animate`, use this in place of the five-part loop while inspecting:
-
-```kern
-n := st.body.VertexCount
-weights.Draw(s, st.body, st.vertices[:n], st.weights[:n], selected, f.setup, st.heat)?
-```
+The [pose inspector](../README.md#inspect-a-pose) stores `weights.Scratch`
+in its own state (992,000 bytes on wasm32). After `rig.Animate`, it calls
+`weights.Draw` in place of `rig.Surface`. See [the entry](../inspect/main.kern).
 
 `selected` is a zero-based usize in 0..28. Start with 3 (neck) to see
 a blend. The muzzle (5) and toe tips (13, 18, 23, 28) have no direct
