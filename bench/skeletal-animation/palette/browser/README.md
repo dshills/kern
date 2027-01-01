@@ -9,6 +9,8 @@ node bench/skeletal-animation/palette/browser/bench.mjs
 node bench/skeletal-animation/palette/browser/bench.mjs --renderer webgl2
 node bench/skeletal-animation/palette/browser/bench.mjs --renderer webgpu --full --out /tmp/gpu-pairs.json
 node bench/skeletal-animation/palette/browser/bench.mjs --renderer webgl2 --full --out /tmp/gl-pairs.json
+node bench/skeletal-animation/palette/browser/bench.mjs --renderer webgpu --qualification --out /tmp/gpu-qualification.json
+node bench/skeletal-animation/palette/browser/bench.mjs --renderer webgl2 --qualification --out /tmp/gl-qualification.json
 ```
 
 Each invocation forces one backend (default WebGPU) and runs one actor, then
@@ -20,6 +22,17 @@ indexed geometry every tick. PAL1 shares bind data and updates one palette per
 actor. Both receive the same encoded tick and 1/60 s step, alternating first
 mode each tick. Setup and 8 warm pairs precede 20 measured pairs. With
 `--full`, 60 warm pairs precede 240 measured pairs (one pose cycle).
+
+Use `--qualification` on its own without `--full` for the
+[PLAN protocol](../../../../specs/skeletal-animation/PLAN.md#measurement-protocol).
+It runs five trials with one actor, then five with four actors. Each trial
+loads a fresh document and creates new players in the same Chrome process.
+After setup and 120 warm pairs, ticks 121–1,120 are measured. v1 goes first
+on the first measured tick in runs 1, 3 and 5, PAL1 in runs 2 and 4.
+Each mode leads 500 measured pairs per run. The JSON `runs` array records
+`runNumber` and `firstMeasured`. For each actor count and metric, `medians`
+reports the middle of five run p50s and the middle of five run p95s.
+This preserves the pairing for differences and gives each run equal weight.
 
 The transport scene has no sun or placement. Before directFrame the probe
 copies the candidate map, adds one directional light and centers the actor
@@ -95,3 +108,78 @@ between tables cannot be attributed to the compiler alone.
 
 These are single-cycle measurements. The [qualification protocol](../../../../specs/skeletal-animation/PLAN.md#measurement-protocol)
 calls for five runs of 1,000 measured updates after 120 warmups.
+
+## Five-run qualification on Apple M4 Pro
+
+Measured WebGPU first and WebGL 2 second in headless Chrome 159.0.8154.113
+on macOS 27.2.1 (Apple M4 Pro, 60 Hz attached display). The default
+compiler was built from checkout `51d76c6d` with Go 1.27.5 (`./cmd/kern`,
+`KERN` unset). Both workloads used release wasm32, a 524,288-byte stack
+and the checkout standard library. The host had clang and wasm-ld 23.1.8,
+Node 26.15.1 and Playwright 1.59.1. Chrome reported Apple metal-3
+(non-fallback) for WebGPU and ANGLE Metal on Apple M4 Pro for WebGL 2.
+
+Each row gives the median run p50 / median run p95 in milliseconds across
+five runs. Differences use PAL1 minus v1 at the same tick. Total includes
+observed completion. The 16.7 ms one-actor target applies here only to
+simulated updates on detached canvases. Host load was uncontrolled.
+
+| Backend | Actors | v1 total | PAL1 total | Paired difference |
+| --- | ---: | ---: | ---: | ---: |
+| WebGPU | 1 | 3.295 / 4.505 | 1.890 / 3.150 | -1.435 / -0.220 |
+| WebGPU | 4 | 7.825 / 8.545 | 2.810 / 3.150 | -5.030 / -4.350 |
+| WebGL 2 | 1 | 2.865 / 3.570 | 1.615 / 2.275 | -1.150 / -0.760 |
+| WebGL 2 | 4 | 7.140 / 8.005 | 2.695 / 3.275 | -4.380 / -3.575 |
+
+PAL1 had lower total p50 and p95 in all 20 runs. At four actors the
+paired median saving before directFrame was 3.630 ms on both backends.
+WebGPU's awaited submission actually took 0.120 ms longer at the paired
+median. The overall win does not imply a faster shader.
+
+All 20,000 measured pairs passed the submitted-data checks, as did setup
+and warmup. Maximum component error was below 1.11e-7. There was no GPU
+readback, pixel comparison or isolated GPU timing in this probe. These
+results cover the PLAN timing workload only and leave visual and device
+recovery qualification open.
+
+### Phase timings
+
+| Backend | Actors | Phase | v1 | PAL1 | Paired difference |
+| --- | ---: | --- | ---: | ---: | ---: |
+| WebGPU | 1 | `evaluateMs` | 0.015 / 0.020 | 0.015 / 0.020 | 0.000 / 0.005 |
+| WebGPU | 1 | `deformMs` | 0.610 / 0.680 | 0.000 / 0.000 | -0.610 / -0.595 |
+| WebGPU | 1 | `stepMs` | 0.925 / 1.065 | 0.030 / 0.045 | -0.895 / -0.855 |
+| WebGPU | 1 | `apiSubmitMs` | 0.015 / 0.035 | 0.015 / 0.030 | 0.000 / 0.010 |
+| WebGPU | 1 | `submitMs` | 1.465 / 2.515 | 1.585 / 2.815 | 0.100 / 1.265 |
+| WebGPU | 4 | `evaluateMs` | 0.045 / 0.050 | 0.045 / 0.050 | 0.000 / 0.010 |
+| WebGPU | 4 | `deformMs` | 2.425 / 2.575 | 0.000 / 0.000 | -2.425 / -2.360 |
+| WebGPU | 4 | `stepMs` | 3.710 / 4.020 | 0.080 / 0.095 | -3.630 / -3.480 |
+| WebGPU | 4 | `apiSubmitMs` | 0.030 / 0.050 | 0.020 / 0.035 | -0.010 / 0.010 |
+| WebGPU | 4 | `submitMs` | 2.095 / 2.365 | 2.220 / 2.425 | 0.120 / 0.340 |
+| WebGL 2 | 1 | `evaluateMs` | 0.015 / 0.020 | 0.015 / 0.020 | 0.000 / 0.005 |
+| WebGL 2 | 1 | `deformMs` | 0.600 / 0.655 | 0.000 / 0.000 | -0.600 / -0.585 |
+| WebGL 2 | 1 | `stepMs` | 0.910 / 0.995 | 0.025 / 0.040 | -0.890 / -0.845 |
+| WebGL 2 | 1 | `apiSubmitMs` | 0.110 / 0.200 | 0.100 / 0.175 | -0.005 / 0.025 |
+| WebGL 2 | 1 | `submitMs` | 0.110 / 0.200 | 0.100 / 0.175 | -0.005 / 0.025 |
+| WebGL 2 | 4 | `evaluateMs` | 0.045 / 0.050 | 0.045 / 0.050 | 0.000 / 0.010 |
+| WebGL 2 | 4 | `deformMs` | 2.455 / 2.705 | 0.000 / 0.000 | -2.455 / -2.380 |
+| WebGL 2 | 4 | `stepMs` | 3.705 / 4.065 | 0.075 / 0.090 | -3.630 / -3.395 |
+| WebGL 2 | 4 | `apiSubmitMs` | 0.175 / 0.225 | 0.150 / 0.200 | -0.020 / 0.035 |
+| WebGL 2 | 4 | `submitMs` | 0.175 / 0.225 | 0.150 / 0.200 | -0.020 / 0.035 |
+
+### Bytes per mode
+
+Both APIs reported the same sizes. Wire is the entire scene message per
+update. Pose upload is the expected changing vertex or palette payload
+from the renderer code, excluding uniforms and setup. Both renderers reuse
+unchanged indices. These estimates count 20,000 × 6 floats or 64 × 12
+floats per actor, without measuring driver traffic. Registry counts retained
+scene bytes and Wasm counts linear memory capacity. Neither measures GPU
+residency or whole-process memory.
+
+| Actors | Mode | Wire | Pose upload | Registry | Wasm |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | v1 | 952,864 | 480,000 | 952,824 | 4,980,736 |
+| 1 | PAL1 | 3,108 | 3,072 | 1,435,896 | 3,604,480 |
+| 4 | v1 | 3,811,408 | 1,920,000 | 3,811,296 | 7,864,320 |
+| 4 | PAL1 | 12,384 | 12,288 | 1,445,112 | 3,604,480 |

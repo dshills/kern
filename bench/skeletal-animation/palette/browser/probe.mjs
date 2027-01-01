@@ -189,7 +189,7 @@ export async function run(plan) {
     const previous = new Map();
     for (let tick=0; tick<=warm+count; tick++) {
       encodeInput(encoded,{tick,setup:tick===0,width,height,delta});
-      const order = tick%2 ? ['v1','pal1'] : ['pal1','v1'];
+      const order = (tick + (plan.runIndex ?? 0))%2 ? ['v1','pal1'] : ['pal1','v1'];
       const pair = {tick,first:order[0]};
       for (const mode of order) pair[mode] = await (mode === 'v1' ? v1 : pal1).step(tick,encoded);
       maxPoseError = Math.max(maxPoseError,verify(v1.frame,pal1.frame,actors));

@@ -8,9 +8,32 @@ import {parseArgs} from 'node:util';
 const root = resolve(import.meta.dirname, '../../../..');
 const graphics = join(root, 'examples/web-graphics');
 const {chromium} = createRequire(join(graphics, 'package.json'))('playwright');
-const {values} = parseArgs({options:{renderer:{type:'string',default:'webgpu'}, full:{type:'boolean'}, out:{type:'string'}}});
+const {values} = parseArgs({options:{
+  renderer:{type:'string',default:'webgpu'}, full:{type:'boolean'},
+  qualification:{type:'boolean'}, out:{type:'string'},
+}});
 if (!['webgpu','webgl2'].includes(values.renderer)) throw Error('Expected --renderer webgpu or webgl2');
-const plan = {backend:values.renderer, width:1280, height:720, shadow:{size:2048,bounds:{center:[0,0,0],radius:4}}, delta:1/60, warm:values.full ? 60 : 8, count:values.full ? 240 : 20};
+if (values.full && values.qualification) throw Error('Choose either --full or --qualification');
+const sampling = values.qualification ? {warm:120,count:1000,repetitions:5}
+  : values.full ? {warm:60,count:240} : {warm:8,count:20};
+const plan = {
+  backend:values.renderer, width:1280, height:720,
+  shadow:{size:2048,bounds:{center:[0,0,0],radius:4}}, delta:1/60, ...sampling,
+};
+
+// Reduce each percentile independently, keeping the within-pair differences.
+function medianSummary(runs) {
+  const summary = structuredClone(runs[0].summary);
+  for (const [key, modes] of Object.entries(summary)) {
+    for (const [mode, stats] of Object.entries(modes)) {
+      for (const p of Object.keys(stats)) {
+        const samples = runs.map(run => run.summary[key][mode][p]);
+        stats[p] = samples.sort((a,b) => a-b)[Math.floor(samples.length/2)];
+      }
+    }
+  }
+  return summary;
+}
 
 function build() {
   const dir = mkdtempSync(join(import.meta.dirname, '.build-'));
@@ -46,16 +69,19 @@ try {
     if (!/^\/(web-graphics\/(direct\/)?[a-z0-9-]+|wasm64\/host)\.mjs$/.test(path)) return route.abort();
     return route.fulfill({path:join(root,'examples',path), contentType:'text/javascript'});
   });
-  await page.goto('https://palette.test/');
-  const runs = [];
-  for (const actors of [1,4]) {
-    const timer = setTimeout(() => browser.close(), values.full ? 180000 : 60000).unref();
-    const result = await page.evaluate(async plan => (await import('/probe.mjs')).run(plan), {...plan,actors});
+
+  const runs = [], medians = [];
+  async function measure(actors, runIndex) {
+    if (values.qualification || !runs.length) await page.goto('https://palette.test/');
+    const timer = setTimeout(() => browser.close(), values.qualification ? 600000 : values.full ? 180000 : 60000).unref();
+    const result = await page.evaluate(async plan => (await import('/probe.mjs')).run(plan), {...plan,actors,runIndex});
     clearTimeout(timer);
     assert.deepEqual(errors, []);
     const {pairs,...metadata} = result;
     assert.equal(pairs.length, plan.count);
-    for (const {v1,pal1} of pairs) {
+    for (const [i,{tick,first,v1,pal1}] of pairs.entries()) {
+      assert.equal(tick, plan.warm+1+i);
+      assert.equal(first, (i+runIndex)%2 ? 'pal1' : 'v1');
       for (const t of [v1,pal1]) {
         assert(Object.values(t).every(x => Number.isFinite(x) && x >= 0));
         assert(t.apiSubmitMs <= t.submitMs && t.apiTotalMs <= t.totalMs);
@@ -76,10 +102,27 @@ try {
       summary[key] = {v1:stats(pairs.map(p => p.v1[key])), pal1:stats(pairs.map(p => p.pal1[key])),
         pal1MinusV1:stats(pairs.map(p => p.pal1[key]-p.v1[key]))};
     }
-    runs.push({actors,...metadata,summary,pairs});
-    console.error(plan.backend, actors, 'actors', summary.totalMs);
+    console.error(plan.backend, actors, 'actors', 'run', runIndex+1, summary.totalMs);
+    return {actors,...metadata,summary,pairs};
+  }
+
+  for (const actors of [1,4]) {
+    const group = [];
+    for (let i=0; i<(plan.repetitions ?? 1); i++) {
+      const run = await measure(actors,i);
+      if (values.qualification) {
+        if (runs.length) assert.deepEqual(run.adapter, runs[0].adapter);
+        if (group.length) assert.deepEqual(run.sizes, group[0].sizes);
+        run.runNumber = i+1;
+        run.firstMeasured = run.pairs[0].first;
+      }
+      group.push(run);
+      runs.push(run);
+    }
+    if (values.qualification) medians.push({actors,summary:medianSummary(group)});
   }
   const report = {chrome:browser.version(), plan, runs};
+  if (values.qualification) report.medians = medians;
   console.log(JSON.stringify({...report,runs:runs.map(({pairs,...run}) => run)}, null, 2));
   if (values.out) writeFileSync(values.out, JSON.stringify(report, null, 2)+'\n');
 } finally {

@@ -276,3 +276,13 @@ Safari, Firefox and physical iOS were not exercised for Wildlife.
 `node tests/skeletal-animation/wildlife.mjs` checked replay of all five parts
 over 10,000 steps with 4,259,840 bytes of Wasm memory and 1,135,464 retained
 registry bytes. Both stayed constant.
+
+### Five-run browser benchmark
+
+The [browser qualification results](../../bench/skeletal-animation/palette/browser/README.md#five-run-qualification-on-apple-m4-pro)
+cover 20,000 paired updates across two backends and two actor counts.
+Each pair compared positions and normals outside the timers. On the M4 Pro
+both paths met the one-actor p95 goal through observed queue completion.
+With four actors the median of the five p95 measurements fell from 8.545
+to 3.150 ms on WebGPU and from 8.005 to 3.275 ms on WebGL 2. These detached
+canvases measure neither display cadence nor isolated shader execution.
