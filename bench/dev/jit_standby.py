@@ -5,7 +5,9 @@ Alternate session order across four blocks. Sleep outside each request timer.
 Supply --baseline-compiler or --baseline-runner to compare two prewarmed
 builds. Use --engine native with --baseline-compiler for a paired native
 comparison without standby runners. Use --rerun-only to isolate a continuous
-stream of unchanged tests.
+stream of unchanged tests. When comparing test_runner.c changes, supply
+--baseline-root for the old compiler support tree. Both sides always run
+the benchmark sources from this checkout.
 """
 import argparse
 import os
@@ -25,13 +27,13 @@ EXAMPLES = ("properties", "property_lab")
 PROPERTY_COUNTS = {"properties": (1, 100), "property_lab": (5, 400), "props-4x25": (4, 100)}
 
 
-def session(args, name, compiler, runner, enabled):
+def session(args, name, compiler, runner, enabled, root):
     if name in EXAMPLES:
         phases, flags = [], []
     else:
         phases, flags, prepare = WORKLOADS[name]
     command = [compiler, "dev", "--stdio", f"--engine={args.engine}", *flags]
-    env = dict(os.environ, KERN_ROOT=str(ROOT))
+    env = dict(os.environ, KERN_ROOT=str(root))
     if args.engine == "jit":
         env.update(KERN_DEV_JIT=str(runner), KERN_DEV_JIT_PREWARM=str(enabled))
     samples = {"rerun": []} if args.rerun_only else {phase: [] for phase in phases + ["rerun"]}
@@ -73,11 +75,11 @@ def session(args, name, compiler, runner, enabled):
 
 
 def compare(args, name):
-    baseline = args.baseline_compiler or args.baseline_runner
+    baseline = args.baseline_compiler or args.baseline_runner or args.baseline_root
     labels = ("baseline", "candidate") if baseline else ("off", "on")
     variants = [(args.baseline_compiler or args.compiler,
-                 args.baseline_runner or args.runner, int(bool(baseline))),
-                (args.compiler, args.runner, 1)]
+                 args.baseline_runner or args.runner, int(bool(baseline)), args.baseline_root or args.root),
+                (args.compiler, args.runner, 1, args.root)]
     results = [{}, {}]
     for block in range(4):
         reference = None
@@ -100,6 +102,8 @@ if __name__ == "__main__":
     parser.add_argument("--engine", choices=("jit", "native"), default="jit")
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
+    parser.add_argument("--root", type=Path, default=ROOT, help="compiler support tree for both variants unless overridden")
+    parser.add_argument("--baseline-root", type=Path, help="separate reference support tree, including selfhost/test_runner.c")
     parser.add_argument("--baseline-compiler", type=Path, help="reference compiler (prewarmed in JIT mode)")
     parser.add_argument("--baseline-runner", type=Path, help="reference runner with prewarming enabled")
     parser.add_argument("--rerun-only", action="store_true", help="build once and repeat unchanged test requests")
@@ -107,8 +111,11 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6, help="measured rounds per block")
     parser.add_argument("--gap-ms", type=int, default=0)
     args = parser.parse_args()
-    if args.engine == "native" and (not args.baseline_compiler or args.baseline_runner):
-        parser.error("native comparisons require --baseline-compiler and omit --baseline-runner")
+    if args.engine == "native" and (not (args.baseline_compiler or args.baseline_root) or args.baseline_runner):
+        parser.error("native comparisons require --baseline-compiler or --baseline-root and omit --baseline-runner")
+    args.root = args.root.resolve()
+    if args.baseline_root:
+        args.baseline_root = args.baseline_root.resolve()
     args.compiler = args.compiler.resolve()
     args.runner = args.runner.resolve()
     if args.baseline_compiler:

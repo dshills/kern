@@ -2439,3 +2439,51 @@ original versus 819.716 ms trial, again just 2 trial wins. The cause
 of the macOS regression is unresolved. Keep the original scheduling.
 The native comparison option passed a second Linux run with all four
 workloads. No M1 Pro data for this experiment.
+
+### Waking the macOS test supervisor at process exit
+
+A native child can close stdout and stderr before waitpid can reap it.
+In a 500-case empty test series on M4 Pro, 18 polls expired while the
+child was still outstanding. A separate timestamped 250-case run put
+median spawn at 117 µs, return from spawn to test entry at 1,529 µs,
+and entry to pipe closure or completion at 203 µs. The last wait had
+a median of 1 µs but a mean of 227 µs. Instrumentation adds work.
+The new path addresses only that last wait.
+
+On macOS only, after both pipes close and a nonblocking waitpid has
+found no exit, try one EVFILT_PROC NOTE_EXIT wait bounded to 1 ms.
+Always recheck waitpid and the original deadline. Keep bounded polling
+for long waits or registration failures. Linux keeps its pidfd path.
+A new protocol case closes both streams, sleeps 20 ms and exits 43.
+The existing timeout case closes both streams and sleeps five seconds.
+
+M4 Pro native dev, same compiler and application inputs, separate
+support trees. The initial prototype kept the queue open through cleanup.
+It took 230.089 → 187.502 ms on 100 cases, winning 17/20 pairs.
+The final version closes the queue immediately. In a fresh comparison
+with compiler order reversed, results in ms reoriented as old → new were
+
+| Workload | Request | Median ms | New wins |
+| --- | --- | ---: | ---: |
+| properties, 100 cases | Rerun | 194.353 → 184.041 | 14/16 |
+| property_lab, 400 cases | Rerun | 824.132 → 781.563 | 10/16 |
+| Four tests | Edit | 125.968 → 125.581 | 10/16 |
+| Four tests | Rerun | 6.222 → 5.315 | 13/16 |
+
+An earlier experiment with exit notifications regressed the 64-test
+p95. A separate unchanged-only check this time gave 19.219 → 18.378 ms
+for 64 tests (52/64 wins) and 6.255 → 5.218 ms for four (50/64).
+Nearest-rank p95 moved 37.795 → 19.707 and 12.646 → 6.997 respectively.
+The high baseline tails were noisy. Do not extrapolate those ratios.
+
+Reproduce with bench/dev/jit_standby.py --engine native --compiler BIN
+--baseline-root OLD --root NEW --rounds 4 --workloads properties
+property_lab tests-4. For continuous requests use --rerun-only --rounds
+16 --workloads tests-64 tests-4. The first runs selected KERN_ROOT with
+wrappers. A final run using the new root flags directly confirmed 100
+cases at 192.435 → 187.227 ms (13/16) and 64-test reruns at 19.241 →
+18.860 ms (11/16). Replies and expected case counts matched.
+
+Mac and Linux passed focused property, series, matrix, guided and
+schedule tests. The Mac also passed repeated protocol checks and a
+JIT harness smoke test. No M1 Pro measurements for this change.

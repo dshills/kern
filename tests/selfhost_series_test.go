@@ -86,6 +86,8 @@ static void trial(void) {
     uint64_t x = kern_test_input(0);
     if (x == 2) { close(1); close(2); sleep(5); return; }
     if (x == 3) _exit(42);
+    // Pipe EOF alone must never count as process exit.
+    if (x == 5) { close(1); close(2); usleep(20000); _exit(43); }
     if (x == 4) {
         for (int i = 0; i < 70000; i++) { putchar(i % 251); fputc(i % 253, stderr); }
     }
@@ -104,7 +106,7 @@ int main(int argc, char **argv) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	tapes := []string{"1", "4", "3", "2", "", "ff,12"}
+	tapes := []string{"1", "4", "3", "5", "2", "", "ff,12"}
 	cmd := exec.CommandContext(ctx, exe, "--kern-property-series", "1", "n", "", "0")
 	cmd.Stdin = strings.NewReader(strings.Join(tapes, "\n") + "\n")
 	data, err := cmd.Output()
@@ -122,7 +124,8 @@ int main(int argc, char **argv) {
 		if err != nil || len(stdout) < 5 || len(data) < 13 {
 			t.Fatalf("tape %q: %v, stdout %d, frame %d", tape, err, len(stdout), len(data))
 		}
-		if stdout[0] == 88 || stdout[0] == 89 || tape == "2" && stdout[2] != 1 || tape == "3" && stdout[0] != 42 || tape == "4" && stdout[3] != 1 {
+		if stdout[0] == 88 || stdout[0] == 89 || tape == "2" && stdout[2] != 1 || tape == "3" && stdout[0] != 42 ||
+			tape == "5" && (stdout[0] != 43 || stdout[2] != 0) || tape == "4" && stdout[3] != 1 {
 			t.Fatalf("bad one-shot outcome for %q: %v", tape, stdout[:5])
 		}
 		frame := binary.LittleEndian.AppendUint32(nil, uint32(len(stdout)-5))

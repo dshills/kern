@@ -19,6 +19,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -164,6 +167,9 @@ static int observe(char **argv, int empty_input, char **envp) {
     int result = 1, status = 0, timeout = 0, pending[2] = {-1, -1};
     pid_t child = -1;
     int exit_fd = -1;
+#ifdef __APPLE__
+    int tried_exit = 0;
+#endif
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
     if (posix_spawnattr_init(&attr)) return 1;
@@ -240,6 +246,24 @@ static int observe(char **argv, int empty_input, char **envp) {
         int wait = p[0].fd < 0 && p[1].fd < 0 ? 1 : 20;
         if (left < wait) wait = left > 0 ? (int)left : 0;
         if (child < 0) wait = 0;
+#ifdef __APPLE__
+        // Both pipes can close just before waitpid sees the exit. Wait for
+        // the process event instead of sleeping through a full timer tick.
+        // Keep a bounded fallback if registration races exit or fails.
+        if (child > 0 && wait && p[0].fd < 0 && p[1].fd < 0 && !tried_exit) {
+            tried_exit = 1;
+            int queue = kqueue();
+            if (queue >= 0) {
+                struct kevent change, event;
+                EV_SET(&change, child, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+                struct timespec bound = {0, 1000000};
+                // On error or EINTR the next waitpid still decides the result.
+                (void)kevent(queue, &change, 1, &event, 1, &bound);
+                close(queue);
+                continue;
+            }
+        }
+#endif
         int ready = poll(p, child > 0 && exit_fd >= 0 ? 3 : 2, wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) goto done;
