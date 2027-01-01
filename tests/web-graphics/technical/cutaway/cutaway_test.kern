@@ -1,0 +1,275 @@
+// Small meshes that show one rule of cutaway each. cutaway.test.mjs runs them.
+module technical
+
+import "cutaway"
+import "std/geometry"
+import "std/mass"
+import "std/math"
+import "std/scene"
+import "std/section"
+
+struct Mesh nocopy { vertex: Vec[scene.Vertex]; index: Vec[u32] }
+
+func no_mesh() -> Mesh { return Mesh { vertex: Vec[scene.Vertex].new(), index: Vec[u32].new() } }
+
+func zeros(h: out cutaway.Half) -> Result[(), ()] {
+    h = zero()
+    return Ok(())
+}
+
+func empty_half() -> Box[cutaway.Half] {
+    match Box[cutaway.Half].new_with(zeros) {
+        Ok(b) => return b
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+// A cube around (x, 0, z), size units from its middle to each side. With
+// inward, its faces look into it, as those of a cavity do.
+func add_cube(m: edit[Mesh], x: f32, z: f32, size: f32, inward: bool) {
+    first := u32(m.vertex.len())
+    for i in 0u32..8u32 {
+        side := [-size, size]
+        at := scene.xyz(x + side[usize(i & 1u32)], side[usize((i >> 1u32) & 1u32)], z + side[usize(i >> 2u32)])
+        m.vertex.push(scene.vertex(at, scene.xyz(0.0f32, 0.0f32, 1.0f32)))
+    }
+    faces := [[0u32, 2u32, 3u32, 1u32], [4u32, 5u32, 7u32, 6u32], [0u32, 1u32, 5u32, 4u32], [2u32, 6u32, 7u32, 3u32], [0u32, 4u32, 6u32, 2u32], [1u32, 3u32, 7u32, 5u32]]
+    for f in faces {
+        corners := [f[0usize], f[1usize], f[2usize], f[0usize], f[2usize], f[3usize]]
+        for c in 0usize..6usize {
+            if inward { m.index.push(first + corners[5usize - c]) } else { m.index.push(first + corners[c]) }
+        }
+    }
+}
+
+func cube() -> Mesh {
+    m := no_mesh()
+    add_cube(m, 0.0f32, 0.0f32, 1.0f32, false)
+    return m
+}
+
+// whole cubes under the plane z = 0, and then some that it cuts.
+func cubes(whole: usize, cut: usize) -> Mesh {
+    m := no_mesh()
+    for i in 0usize..whole { add_cube(m, f32(i) * 4.0f32, -3.0f32, 1.0f32, false) }
+    for i in whole..whole + cut { add_cube(m, f32(i) * 4.0f32, 0.0f32, 1.0f32, false) }
+    return m
+}
+
+func level(z: f64, up: f64) -> section.Plane {
+    return section.Plane { point: geometry.vec3(0.0f64, 0.0f64, z), normal: geometry.vec3(0.0f64, 0.0f64, up) }
+}
+
+func slice(h: edit[cutaway.Half], m: view[Mesh], plane: section.Plane) -> Result[cutaway.Report, cutaway.Error] {
+    return h.Slice(m.vertex.as_view(), m.index.as_view(), plane)
+}
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) < 0.00001f64 }
+
+// The body and cap together are closed and have this volume, and the cap
+// alone has this area.
+func expect_closed(h: view[cutaway.Half], volume: f64, area: f64) {
+    r := h.Report()
+    both := Vec[u32].new()
+    both.resize(r.Body + r.CapIndices, 0u32)
+    match h.Indices(both.as_edit()) {
+        Ok(n) => expect(n == both.len())
+        Err(e) => expect(false)
+    }
+    found := audit(h.Vertices(), both.as_view())
+    expect(found.open == 0usize && found.crowded == 0usize)
+    match mass.measure(h.Vertices(), both.as_view()) {
+        Ok(q) => expect(near(q.volume, volume))
+        Err(e) => expect(false)
+    }
+    match mass.measure(h.Cap(), h.CapIndices()) {
+        Ok(q) => expect(near(q.area, area))
+        Err(e) => expect(false)
+    }
+}
+
+func expect_empty(h: view[cutaway.Half]) {
+    r := h.Report()
+    expect(r.Body == 0usize && r.Cap == 0usize && r.CapIndices == 0usize && r.Loops == 0usize)
+    expect(len(h.Body()) == 0usize && len(h.Cap()) == 0usize && len(h.CapIndices()) == 0usize && len(h.Vertices()) == 0usize)
+    var none: [0]u32 = zero()
+    match h.Indices(none) {
+        Ok(n) => expect(n == 0usize)
+        Err(e) => expect(false)
+    }
+}
+
+func test_ranges_of_a_cut_cube() {
+    made := empty_half()
+    m := cube()
+    with h := made.at() {
+        match slice(h, m, level(0.0f64, 1.0f64)) {
+            Ok(r) => {
+                // The plane cuts each side twice, once a triangle. Two
+                // triangles of the bottom stay, and three of each side.
+                expect(r.Body == 42usize && r.Cap == 8usize && r.CapIndices == 18usize)
+                expect(r.Loops == 1usize && r.Segments == 8usize)
+                expect(h.Report() == r)
+                expect(len(h.Body()) == r.Body && len(h.Cap()) == r.Cap && len(h.CapIndices()) == r.CapIndices)
+                expect(len(h.Vertices()) == r.Body + r.Cap)
+            }
+            Err(e) => expect(false)
+        }
+        for v in h.Body() { expect(v.position.z <= 0.0f32) }
+        for v in h.Cap() { expect(v.position.z == 0.0f32 && v.normal == scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
+        for i in h.CapIndices() { expect(i < 8u32) }
+        expect_closed(h, 4.0f64, 4.0f64)
+    }
+}
+
+func test_empty_cuts() {
+    made := empty_half()
+    m := cube()
+    nothing := no_mesh()
+    with h := made.at() {
+        expect_empty(h)  // zeros are an empty Half
+        // All of it is below, then none.
+        match slice(h, m, level(2.0f64, 1.0f64)) {
+            Ok(r) => {
+                expect(r.Body == 36usize && r.Cap == 0usize && r.CapIndices == 0usize && r.Loops == 0usize)
+                expect(len(h.Body()) == 36usize && len(h.Cap()) == 0usize && len(h.CapIndices()) == 0usize)
+            }
+            Err(e) => expect(false)
+        }
+        match slice(h, m, level(2.0f64, -1.0f64)) {
+            Ok(r) => expect_empty(h)
+            Err(e) => expect(false)
+        }
+        match slice(h, nothing, level(0.0f64, 1.0f64)) {
+            Ok(r) => expect_empty(h)
+            Err(e) => expect(false)
+        }
+    }
+}
+
+func test_tolerance() {
+    expect(cutaway.Tolerance == 0.000001f64)
+    made := empty_half()
+    m := cube()
+    with h := made.at() {
+        // Half the tolerance inside the top counts as on it: nothing is above.
+        match slice(h, m, level(1.0f64 - 0.5f64 * cutaway.Tolerance, -1.0f64)) {
+            Ok(r) => expect_empty(h)
+            Err(e) => expect(false)
+        }
+        // Twice the tolerance does not.
+        match slice(h, m, level(1.0f64 - 2.0f64 * cutaway.Tolerance, -1.0f64)) {
+            Ok(r) => expect(r.Body > 0usize && r.Loops == 1usize)
+            Err(e) => expect(false)
+        }
+        // On the top itself, the cap takes its place.
+        match slice(h, m, level(1.0f64, 1.0f64)) {
+            Ok(r) => expect_closed(h, 8.0f64, 4.0f64)
+            Err(e) => expect(false)
+        }
+    }
+}
+
+func expect_capacity(h: edit[cutaway.Half], m: view[Mesh]) {
+    match slice(h, m, level(0.0f64, 1.0f64)) {
+        Ok(r) => expect(false)
+        Err(e) => match e {
+            Capacity => { }
+            _ => expect(false)
+        }
+    }
+    expect_empty(h)
+}
+
+// The body alone fills the vertices, then is one cube too many, and then
+// leaves too little room for the cap.
+func test_vertex_capacity() {
+    made := empty_half()
+    fits := cubes(384usize, 0usize)
+    body := cubes(385usize, 0usize)
+    cap := cubes(380usize, 3usize)
+    with h := made.at() {
+        match slice(h, fits, level(0.0f64, 1.0f64)) {
+            Ok(r) => expect(r.Body == 13824usize && r.Cap == 0usize)
+            Err(e) => expect(false)
+        }
+        expect_capacity(h, body)
+        expect_capacity(h, cap)
+    }
+}
+
+func test_segment_capacity() {
+    made := empty_half()
+    fits := cubes(0usize, 40usize)
+    over := cubes(0usize, 41usize)
+    with h := made.at() {
+        match slice(h, fits, level(0.0f64, 1.0f64)) {
+            Ok(r) => expect(r.Segments == 320usize && r.Loops == 40usize && r.Cap == 320usize)
+            Err(e) => expect(false)
+        }
+        expect_closed(h, 160.0f64, 160.0f64)
+        expect_capacity(h, over)
+    }
+}
+
+func test_short_indices() {
+    made := empty_half()
+    m := cube()
+    with h := made.at() {
+        match slice(h, m, level(0.0f64, 1.0f64)) {
+            Ok(r) => { }
+            Err(e) => expect(false)
+        }
+        var short: [59]u32 = zero()
+        match h.Indices(short) {
+            Ok(n) => expect(false)
+            Err(e) => match e {
+                Capacity => { }
+                _ => expect(false)
+            }
+        }
+        for i in short { expect(i == 0u32) }
+        expect(h.Report().Body == 42usize)
+    }
+}
+
+// An error leaves nothing of the cut before it.
+func test_refusals() {
+    made := empty_half()
+    m := cube()
+    hollow := cube()
+    add_cube(hollow, 0.0f32, 0.0f32, 0.5f32, true)
+    with h := made.at() {
+        for which in 0usize..4usize {
+            match slice(h, m, level(0.0f64, 1.0f64)) {
+                Ok(r) => expect(r.Cap == 8usize)
+                Err(e) => expect(false)
+            }
+            var got: Result[cutaway.Report, cutaway.Error] = slice(h, hollow, level(0.0f64, 1.0f64))
+            // Triangle 4, of a side, is missing.
+            if which == 1usize {
+                torn := no_mesh()
+                torn.vertex.extend(m.vertex.as_view())
+                torn.index.extend(m.index.as_view()[0usize:12usize])
+                torn.index.extend(m.index.as_view()[15usize:36usize])
+                got = slice(h, torn, level(0.0f64, 1.0f64))
+            }
+            if which == 2usize { got = slice(h, m, level(0.0f64, 0.0f64)) }
+            if which == 3usize { got = h.Slice(m.vertex.as_view()[0usize:7usize], m.index.as_view(), level(0.0f64, 1.0f64)) }
+            match got {
+                Ok(r) => expect(false)
+                Err(e) => match e {
+                    Hole => expect(which == 0usize)
+                    Open => expect(which == 1usize)
+                    Section(why) => match why {
+                        Plane => expect(which == 2usize)
+                        Index => expect(which == 3usize)
+                        _ => expect(false)
+                    }
+                    _ => expect(false)
+                }
+            }
+            expect_empty(h)
+        }
+    }
+}

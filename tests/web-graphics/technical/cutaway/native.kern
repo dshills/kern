@@ -1,0 +1,171 @@
+// Compares every cut of the sweep, to the bit, with the same cut by the
+// growing reference in bench/section/flange/half. Argument: 0 for the flange
+// or 1 for the gasket. Prints the tally as JSON, or the first cut that
+// differs and exits 1.
+module technical
+
+import "cutaway"
+import "half"
+import "std/io"
+import "std/mass"
+import "std/math"
+import "std/scene"
+import "std/section"
+
+const TOLERANCE: f64 = 0.000001f64
+
+func zeros[T: Copy](room: out T) -> Result[(), ()] {
+    room = zero()
+    return Ok(())
+}
+
+func storage[T: Copy]() -> Box[T] {
+    match Box[T].new_with(zeros[T]) {
+        Ok(b) => return b
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func reference_code(e: half.Error) -> u64 {
+    match e {
+        Section(why) => return 1u64
+        Contour(why) => return 2u64
+        Triangulate(why) => return 3u64
+        Open => return 4u64
+        Hole => return 5u64
+        Merged => return 6u64
+        Capacity => return 7u64
+    }
+}
+
+func same(h: view[cutaway.Half], r: cutaway.Report, want: view[half.Half], w: half.Report, index: edit[]u32) -> bool {
+    if r.Body != w.Body || r.Loops != w.Loops || r.Segments != w.Segments { return false }
+    if r.Body + r.Cap != want.Vertex.len() || r.Body + r.CapIndices != want.Index.len() { return false }
+    for i in 0usize..want.Vertex.len() {
+        a := h.Vertices()[i]
+        b := want.Vertex.as_view()[i]
+        if a.position != b.position || a.normal != b.normal { return false }
+    }
+    match h.Indices(index) {
+        Ok(n) => for i in 0usize..n { if index[i] != want.Index.as_view()[i] { return false } }
+        Err(e) => return false
+    }
+    return true
+}
+
+// On a part 2^40 times as large the tolerance is as good as 0. Some cuts are
+// refused, exactly when the reference refuses them. Returns how many for
+// Merged, or None if the two differ.
+func large(m: edit[Solids], h: edit[cutaway.Half], want: edit[half.Half], index: edit[]u32, part: usize) -> Option[usize] {
+    s := m.solid[part]
+    for i in s.first..s.first + s.count {
+        p := m.vertex[i].position
+        m.vertex[i].position = scene.xyz(p.x * 1099511627776.0f32, p.y * 1099511627776.0f32, p.z * 1099511627776.0f32)
+    }
+    merged := 0usize
+    for a in 0usize..ANGLES {
+        plane := plane_of(2usize * OFFSETS * a)  // through the axis
+        got := h.Slice(m.vertex[s.first:s.first + s.count], m.index[0usize:s.count], plane)
+        match want.Slice(m.vertex[s.first:s.first + s.count], m.index[0usize:s.count], plane, TOLERANCE) {
+            Ok(w) => match got {
+                Ok(r) => if !same(h, r, want, w, index) { return None }
+                Err(e) => return None
+            }
+            Err(w) => match got {
+                Ok(r) => return None
+                Err(e) => {
+                    if code_of(e) != reference_code(w) || len(h.Vertices()) != 0usize { return None }
+                    if code_of(e) == 6u64 { merged = merged + 1usize }
+                }
+            }
+        }
+    }
+    return Some(merged)
+}
+
+func field(name: view[]u8, n: u64) {
+    print_str(", \"")
+    print_str(name)
+    print_str("\": ")
+    print_u64(n)
+}
+
+contract { requires "the host allocator provides aligned storage" }
+func main() -> i32 {
+    part := io.args().len() - 1usize  // so "native" is the flange and "native x" the gasket
+    solids := storage[Solids]()
+    halves := storage[cutaway.Half]()
+    index := Vec[u32].new()
+    index.resize(14778usize, 0u32)
+    cell := heap_alloc_zeroed(16usize, 16usize)
+    want := half.Half.New()
+    var t: Tally = zero()
+    with m := solids.at() {
+        match make_solids(m) {
+            Ok(u) => { }
+            Err(e) => return 1i32
+        }
+        with h := halves.at() {
+            s := m.solid[part]
+            for cut in 0usize..CUTS {
+                plane := plane_of(cut)
+                got := h.Slice(m.vertex[s.first:s.first + s.count], m.index[0usize:s.count], plane)
+                wanted := want.Slice(m.vertex[s.first:s.first + s.count], m.index[0usize:s.count], plane, TOLERANCE)
+                unsafe { count(t, h, got, cell) }
+                good := false
+                match got {
+                    Ok(r) => match wanted {
+                        Ok(w) => good = same(h, r, want, w, index.as_edit())
+                        Err(e) => { }
+                    }
+                    Err(e) => {
+                        good = len(h.Vertices()) == 0usize && len(h.CapIndices()) == 0usize
+                        if code_of(e) == 7u64 {
+                            // Only at a slant, and only for want of room.
+                            vertices := want.Vertex.len()
+                            match want.Cut(m.vertex[s.first:s.first + s.count], m.index[0usize:s.count], plane, TOLERANCE) {
+                                Ok(n) => good = good && cut >= AXIAL && (n > 320usize || vertices > 13824usize)
+                                Err(why) => good = false
+                            }
+                        } else {
+                            match wanted {
+                                Ok(w) => good = false
+                                Err(w) => good = good && reference_code(w) == code_of(e) && cut >= AXIAL
+                            }
+                        }
+                    }
+                }
+                if !good {
+                    print_str("cut ")
+                    print_u64(u64(cut))
+                    print_str(" differs\n")
+                    return 1i32
+                }
+            }
+        }
+    }
+    merged := 0usize
+    with m := solids.at() {
+        with h := halves.at() {
+            match large(m, h, want, index.as_edit(), part) {
+                Some(n) => merged = n
+                None => {
+                    print_str("a large part differs\n")
+                    return 1i32
+                }
+            }
+        }
+    }
+    print_str("{\"digest\": \"")
+    print_u64(t.digest)
+    print_str("\"")
+    field("cuts", u64(CUTS))
+    field("vertices", u64(t.vertices))
+    field("segments", u64(t.segments))
+    field("empty", u64(t.empty))
+    field("full", u64(t.full))
+    field("refused", u64(t.refused))
+    field("merged", u64(merged))
+    print_str("}\n")
+    return 0i32
+}

@@ -1,0 +1,52 @@
+// The sweep as a wasm32 library. The host owns the memory.
+module technical
+
+import "cutaway"
+
+struct State {
+    solids: Solids
+    half: cutaway.Half
+    tally: Tally
+}
+
+contract { requires "state is a zeroed State, aligned to 16, that nothing else uses during the call" }
+func set_up(state: RawPtr[State]) -> i32 {
+    unsafe {
+        with st := ptr_edit(state) {
+            match make_solids(st.solids) {
+                Ok(u) => return 0i32
+                Err(e) => return -1i32
+            }
+        }
+    }
+}
+
+contract { requires "state was set up, cell is 4 aligned bytes outside it, and nothing else uses either during the call" }
+func run(state: RawPtr[State], cell: RawPtr[u8], part: u32, from: u32, to: u32) {
+    unsafe {
+        with st := ptr_edit(state) {
+            s := st.solids.solid[usize(part)]
+            for cut in usize(from)..usize(to) {
+                got := st.half.Slice(st.solids.vertex[s.first:s.first + s.count], st.solids.index[0usize:s.count], plane_of(cut))
+                count(st.tally, st.half, got, cell)
+            }
+        }
+    }
+}
+
+contract { requires "state was set up, and nothing else uses it during the call" }
+func read(state: RawPtr[State], what: u32) -> u64 {
+    unsafe {
+        with st := ptr_edit(state) {
+            t := [st.tally.digest, u64(st.tally.vertices), u64(st.tally.segments), u64(st.tally.empty), u64(st.tally.full), u64(st.tally.refused)]
+            return t[usize(what)]
+        }
+    }
+}
+
+extern "C" func state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func half_bytes() -> u32 { return u32(size_of[cutaway.Half]()) }
+extern "C" func cuts() -> u32 { return u32(CUTS) }
+extern "C" func setup(state: RawPtr[State]) -> i32 { return set_up(state) }
+extern "C" func sweep(state: RawPtr[State], cell: RawPtr[u8], part: u32, from: u32, to: u32) { run(state, cell, part, from, to) }
+extern "C" func tally(state: RawPtr[State], what: u32) -> u64 { return read(state, what) }

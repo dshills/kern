@@ -1,0 +1,94 @@
+// The cuts that the native and the wasm32 build both make, and a digest of
+// every bit of their results.
+module technical
+
+import "cutaway"
+import "std/geometry"
+import "std/math"
+import "std/scene"
+import "std/section"
+
+const ANGLES: usize = 192usize  // every corner of the 96-sided rings, and the middles between
+const OFFSETS: usize = 21usize
+const GRID: usize = 2usize * ANGLES * OFFSETS
+const AXIAL: usize = GRID + 8192usize  // and then planes at random, parallel to the axis
+const CUTS: usize = AXIAL + 2048usize  // and then at any slant
+
+struct Tally {
+    digest: u64
+    vertices: usize  // the most in one result
+    segments: usize
+    empty: usize  // results without a cap
+    full: usize  // refused for Capacity
+    refused: usize  // refused for anything else
+}
+
+func scramble(x: u64) -> u64 {
+    a := wrapping_mul(x ^ (x >> 30u32), 13787848793156543929u64)
+    b := wrapping_mul(a ^ (a >> 27u32), 10723151780598845931u64)
+    return b ^ (b >> 31u32)
+}
+
+// The same number from 0 to 1 for the same cut, everywhere.
+func chance(cut: usize, which: u64) -> f64 { return f64(scramble(u64(cut) * 4u64 + which + 1u64) >> 11u32) / 9007199254740992.0f64 }
+
+func plane_of(cut: usize) -> section.Plane {
+    pair := cut / 2usize
+    n := polar(1.0f64, 2.0f64 * math.pi * f64(pair / OFFSETS) / f64(ANGLES), 0.0f64)
+    d := 2.0f64 * f64(pair % OFFSETS) / f64(OFFSETS - 1usize)
+    if cut >= GRID {
+        n = polar(1.0f64, 2.0f64 * math.pi * chance(pair, 0u64), 0.0f64)
+        d = 2.0f64 * chance(pair, 1u64)
+    }
+    if cut >= AXIAL {
+        up := 2.0f64 * chance(pair, 2u64) - 1.0f64
+        n = geometry.vec3(n.x * sqrt(1.0f64 - up * up), n.y * sqrt(1.0f64 - up * up), up)
+    }
+    // Both ways round.
+    if cut % 2usize == 1usize { return section.Plane { point: n.scale(d), normal: n.scale(-1.0f64) } }
+    return section.Plane { point: n.scale(d), normal: n }
+}
+
+func code_of(e: cutaway.Error) -> u64 {
+    match e {
+        Section(why) => return 1u64
+        Contour(why) => return 2u64
+        Triangulate(why) => return 3u64
+        Open => return 4u64
+        Hole => return 5u64
+        Merged => return 6u64
+        Capacity => return 7u64
+    }
+}
+
+func mix(h: u64, x: u64) -> u64 { return wrapping_mul((h ^ (h >> 29u32)) ^ x, 1099511628211u64) }
+
+contract { requires "cell is 4 writable bytes, aligned to 4, that nothing else uses during the call" }
+func bits(x: f32, cell: RawPtr[u8]) -> u64 {
+    unsafe {
+        ptr_store(ptr_cast[f32, u8](cell), x)
+        return u64(ptr_load(ptr_cast[u32, u8](cell)))
+    }
+}
+
+// Add one result to the tally.
+contract { requires "cell is 4 writable bytes, aligned to 4, that nothing else uses during the call" }
+func count(t: edit[Tally], h: view[cutaway.Half], got: Result[cutaway.Report, cutaway.Error], cell: RawPtr[u8]) {
+    match got {
+        Ok(r) => {
+            for n in [r.Body, r.Cap, r.CapIndices, r.Loops, r.Segments] { t.digest = mix(t.digest, u64(n)) }
+            for v in h.Vertices() {
+                for x in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z] { t.digest = mix(t.digest, bits(x, cell)) }
+            }
+            for i in h.CapIndices() { t.digest = mix(t.digest, u64(i)) }
+            if r.Body + r.Cap > t.vertices { t.vertices = r.Body + r.Cap }
+            if r.Segments > t.segments { t.segments = r.Segments }
+            if r.Cap == 0usize { t.empty = t.empty + 1usize }
+        }
+        Err(e) => {
+            code := code_of(e)
+            t.digest = mix(t.digest, code)
+            if code == 7u64 { t.full = t.full + 1usize } else { t.refused = t.refused + 1usize }
+        }
+    }
+}

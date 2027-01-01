@@ -43,6 +43,9 @@ The page header names the one in use.
 | [styles.kern](styles.kern) | Widths and colors of the four styles |
 | [main.kern](main.kern) | Setup, picks and the scene exports |
 
+[cutaway](cutaway/README.md) cuts a part in half and closes it, in fixed storage.
+The demo does not use it yet.
+
 **Contours and creases.** Setup saves the corner angles as it builds each
 triangle, then welds each part and calls `prepare_welded` once. The prepared
 face normals and corner angles give the shading normal at each vertex.

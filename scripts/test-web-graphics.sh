@@ -92,7 +92,7 @@ if [[ "$reuse" == 0 ]]; then
 else
     "$python" -B "$web/test/artifacts.py" --verify --same-revision
 fi
-node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs "$metro"/*.test.mjs
+node --test "$web"/test/*.test.mjs tests/web-graphics/*.test.mjs tests/web-graphics/technical/cutaway.test.mjs "$metro"/*.test.mjs
 for target in wasm32 wasm64; do
     node "$metro/replay.mjs" --quick --target "$target"
 done

@@ -1,0 +1,254 @@
+// cutaway: what a plane leaves of a closed mesh, as a closed mesh again, in
+// fixed storage. The part below the plane is the body, and a flat cap closes
+// it. This is geometry alone: it knows nothing of scenes, lines or input.
+//
+//     // in the scene's state, which starts as zeros
+//     half: cutaway.Half
+//
+//     match st.half.Slice(vertices, indices, plane) {
+//         Ok(r) => {
+//             // the body's indices are 0, 1, 2 and so on
+//             if r.Body > 0usize { s.indexed(BODY, st.half.Body(), sequence[0usize:r.Body])? }
+//             if r.Cap > 0usize { s.indexed(CAP, st.half.Cap(), st.half.CapIndices())? }
+//         }
+//         Err(e) => report(e)
+//     }
+//
+// The method is that of bench/section/flange/half, which grows its storage
+// on the heap, and the results are equal to the bit. section.cut_triangle
+// finds the outline of the cap, contour.join puts it in order and
+// triangulate.triangulate_into fills it. Body and outline take their points
+// from the same function, so the result is closed without a weld.
+//
+// The mesh must be closed and wound counter-clockwise seen from outside.
+// Its cap may have several outlines, but no holes. README.md has the limits.
+module cutaway
+
+import "std/contour"
+import "std/geometry"
+import "std/linalg"
+import "std/mesh"
+import "std/scene"
+import "std/section"
+import "std/triangulate"
+
+// Corners this close to the plane count as on it. It suits parts about 4
+// units across, whose f32 corners are off by about 1e-7. With 0, rounding
+// can leave an outline that nothing can fill.
+const Tolerance: f64 = 0.000001f64
+
+union Error {
+    Section(section.Error)  // the mesh or the plane is not valid
+    Contour(contour.Error)
+    Triangulate(triangulate.Error)
+    Open  // the outline has a gap or meets itself, so some path is not a loop
+    Hole  // the cap has a hole
+    Merged  // two points of the outline are one in the plane, and a crack would stay
+    Capacity  // the result does not fit in Half, or in the slice given to Indices
+}
+
+// Report gives the ranges of a result.
+//
+//               vertices              indices, from Half.Indices
+//     body      0 to Body             0 to Body
+//     cap       Body to Body + Cap    Body to Body + CapIndices
+//
+// Each is 0 long if there is nothing there. A plane beside the mesh leaves
+// all of the body or none of it, and no cap. That is not an error.
+struct Report {
+    Body: usize  // vertices of the body: loose triangles, three each
+    Cap: usize  // vertices of the cap
+    CapIndices: usize
+    Loops: usize  // outlines of the cap
+    Segments: usize  // segments cut, before opposite ones cancel
+}
+
+// Half holds a result and the storage to make it, 380,416 bytes on wasm32.
+// All zeros is a valid, empty Half. Each Slice replaces the one before.
+//
+// It has room for the flange, and so for the gasket, cut by any plane
+// parallel to their axis. The most seen in 240,000 such cuts at random was
+// 13,430 vertices and 262 segments. A segment is where the plane cuts one
+// triangle. To change the room for N segments, change every array but vertex.
+struct Half {
+    report: Report
+    vertex: [13824]scene.Vertex  // the body, and then the cap
+    cap_index: [954]u32  // 3N - 6, counted from the cap's first vertex
+    segment: [320]section.Segment
+    joined: [320]section.Segment  // the cap's outlines, one after another
+    path: [320]contour.Path
+    link: [320]contour.Link
+    flat: [320]linalg.Vec2  // joined, in the plane
+    scratch: [960]u32  // 3N
+}
+
+impl Half {
+    // Slice replaces the result with the part of the mesh below plane, the
+    // side its normal points away from. After an Err the result is empty, so
+    // that nobody draws half of one.
+    func Slice(edit self, vertices: view[]scene.Vertex, indices: view[]u32, plane: section.Plane) -> Result[Report, Error] {
+        self.report = zero()
+        match self.slice(vertices, indices, plane) {
+            Ok(r) => {
+                self.report = r
+                return Ok(r)
+            }
+            Err(e) => return Err(e)
+        }
+    }
+
+    func Report(view self) -> Report { return self.report }
+
+    // Body is loose triangles, three vertices each.
+    func Body(view self) -> view[]scene.Vertex { return self.vertex[0usize:self.report.Body] }
+
+    // Cap and CapIndices are a mesh of their own.
+    func Cap(view self) -> view[]scene.Vertex { return self.vertex[self.report.Body:self.report.Body + self.report.Cap] }
+    func CapIndices(view self) -> view[]u32 { return self.cap_index[0usize:self.report.CapIndices] }
+
+    // Vertices and Indices are body and cap together, as one closed mesh.
+    // Indices writes to the caller's slice, and returns how many it wrote.
+    func Vertices(view self) -> view[]scene.Vertex { return self.vertex[0usize:self.report.Body + self.report.Cap] }
+    func Indices(view self, results: edit[]u32) -> Result[usize, Error] {
+        body := self.report.Body
+        count := body + self.report.CapIndices
+        if len(results) < count { return Err(Error.Capacity) }
+        for i in 0usize..body { results[i] = u32(i) }
+        for i in body..count { results[i] = u32(body) + self.cap_index[i - body] }
+        return Ok(count)
+    }
+
+    func slice(edit self, vertices: view[]scene.Vertex, indices: view[]u32, plane: section.Plane) -> Result[Report, Error] {
+        var r: Report = zero()
+        match section.check(vertices, indices, plane, Tolerance) {
+            Ok(level) => {
+                for t in 0usize..len(indices) / 3usize {
+                    match section.cut_triangle(vertices, indices, t, level) {
+                        Line(segment) => {
+                            if r.Segments == len(self.segment) { return Err(Error.Capacity) }
+                            self.segment[r.Segments] = segment
+                            r.Segments = r.Segments + 1usize
+                        }
+                        _ => { }
+                    }
+                    corner := [vertices[usize(indices[3usize * t])], vertices[usize(indices[3usize * t + 1usize])], vertices[usize(indices[3usize * t + 2usize])]]
+                    self.keep(r, corner, level)?
+                }
+            }
+            Err(e) => return Err(Error.Section(e))
+        }
+        self.join(r)?
+        self.fill(r, plane)?
+        return Ok(r)
+    }
+
+    // keep adds what is below the plane of one triangle to the body.
+    func keep(edit self, r: edit[Report], corner: [3]scene.Vertex, level: section.Level) -> Result[(), Error] {
+        var height: [3]f64 = zero()
+        below := 0usize
+        for j in 0usize..3usize {
+            height[j] = section.height(level, section.wide(corner[j].position))
+            if height[j] < 0.0f64 { below = below + 1usize }
+        }
+        if below == 0usize { return Ok(()) }
+        // One corner below leaves a triangle, and two a quadrilateral.
+        var left: [4]scene.Vertex = zero()
+        n := 0usize
+        for j in 0usize..3usize {
+            k := (j + 1usize) % 3usize
+            if height[j] < 0.0f64 {
+                left[n] = corner[j]
+                n = n + 1usize
+            }
+            if (height[j] < 0.0f64) != (height[k] < 0.0f64) {
+                // From below to above, so that triangles sharing an edge agree.
+                low := j
+                high := k
+                if height[k] < 0.0f64 {
+                    low = k
+                    high = j
+                }
+                p := corner[low]
+                q := corner[high]
+                at := section.crossing(section.wide(p.position), height[low], section.wide(q.position), height[high])
+                left[n] = scene.vertex(at, between(p.normal, q.normal, height[low] / (height[low] - height[high])))
+                n = n + 1usize
+            }
+        }
+        for t in 2usize..n { self.push(r, left[0usize], left[t - 1usize], left[t])? }
+        return Ok(())
+    }
+
+    // A triangle with two equal corners goes: its other two sides are one
+    // edge, there and back. One that is merely thin stays, or the mesh would
+    // have a slit.
+    func push(edit self, r: edit[Report], a: scene.Vertex, b: scene.Vertex, c: scene.Vertex) -> Result[(), Error] {
+        if a.position == b.position || b.position == c.position || c.position == a.position { return Ok(()) }
+        n := r.Body
+        if len(self.vertex) - n < 3usize { return Err(Error.Capacity) }
+        self.vertex[n] = a
+        self.vertex[n + 1usize] = b
+        self.vertex[n + 2usize] = c
+        r.Body = n + 3usize
+        return Ok(())
+    }
+
+    // join puts the segments in order, and accepts nothing but loops.
+    func join(edit self, r: edit[Report]) -> Result[(), Error] {
+        match contour.join(self.segment[0usize:r.Segments], self.joined, self.path, self.link) {
+            Ok(found) => {
+                if found.loops != found.paths { return Err(Error.Open) }
+                r.Cap = found.count
+                r.Loops = found.loops
+                return Ok(())
+            }
+            Err(e) => return Err(Error.Contour(e))
+        }
+    }
+
+    // fill makes the cap from the joined outlines.
+    func fill(edit self, r: edit[Report], plane: section.Plane) -> Result[(), Error] {
+        if r.Cap > len(self.vertex) - r.Body { return Err(Error.Capacity) }
+        normal := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+        match plane.normal.normalized() {
+            Some(n) => normal = n
+            None => return Err(Error.Section(section.Error.Plane))
+        }
+        // right, up and normal are a right-handed frame, so that a loop has
+        // the same winding in the plane as seen from above it.
+        right := mesh.any_perpendicular(normal)
+        up := normal.cross(right)
+        for i in 0usize..r.Cap {
+            start := self.joined[i].start
+            p := section.wide(start).subtract(plane.point)
+            self.flat[i] = linalg.vec2(p.dot(right), p.dot(up))
+            self.vertex[r.Body + i] = scene.vertex(start, mesh.narrow(normal))
+        }
+        for l in 0usize..r.Loops {
+            p := self.path[l]
+            // n points in one loop need 3n - 6 indices and in more loops fewer,
+            // so they always fit.
+            first := r.CapIndices
+            last := first + triangulate.indices_len(p.count)
+            match triangulate.triangulate_into(self.flat[p.first:p.first + p.count], self.scratch, self.cap_index[first:last]) {
+                Ok(made) => {
+                    if made.clockwise { return Err(Error.Hole) }
+                    // Fewer triangles mean that a point was skipped.
+                    if made.count != last - first { return Err(Error.Merged) }
+                }
+                Err(e) => return Err(Error.Triangulate(e))
+            }
+            for i in first..last { self.cap_index[i] = self.cap_index[i] + u32(p.first) }
+            r.CapIndices = last
+        }
+        return Ok(())
+    }
+}
+
+// between is the normal at a crossing.
+func between(below: scene.Vec3, above: scene.Vec3, t: f64) -> scene.Vec3 {
+    match linalg.vec3_lerp(mesh.wide(below), mesh.wide(above), t).normalized() {
+        Some(n) => return mesh.narrow(n)
+        None => return below
+    }
+}
