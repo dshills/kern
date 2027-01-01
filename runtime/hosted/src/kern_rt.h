@@ -190,6 +190,8 @@ int64_t kern_io_arg(int64_t i, char *buf, int64_t n);
 
 // ---- rt_proc.c: std/process ----
 
+// Returns the process ABI. Linux x86-64 and Arm64 return 1 and 2, macOS x86-64 and Arm64 return 3 and 4, and unknown targets return 0.
+uint32_t kern_proc_target(void);
 // Returns the number of entries in the environment the program started with.
 int64_t kern_proc_env_count(void);
 // Copies at most n bytes of environment entry i into buf: the entry's length, 0 when there is none.

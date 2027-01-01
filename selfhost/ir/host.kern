@@ -120,7 +120,8 @@ const NetClose: usize = 105usize
 const NetResolve: usize = 106usize
 const SetHandler: usize = 107usize
 const SeedSharedCount: usize = 108usize
-const Hosts: usize = 109usize
+const ProcTarget: usize = 109usize
+const Hosts: usize = 110usize
 
 func ThreadQuery(name: view[]u8) -> usize {
     if str.equal(name, "set_stack_bytes") { return SetStack }
@@ -191,6 +192,7 @@ func target_signature(id: usize, word: usize) -> Signature {
         h.args[3] = U64
         return h
     }
+    if id == ProcTarget { return host("proc_target", U32, Void, Void, Void) }
     if id == ProcEnvCount { return host("proc_env_count", word, Void, Void, Void) }
     if id == ProcEnvAt { return host("proc_env_at", word, word, ByteSpan, Void) }
     if id == ProcSpawn {

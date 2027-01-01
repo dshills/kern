@@ -50,6 +50,21 @@ void kern_env_init(void) {
     }
     free(seen);
 }
+// Process ABI, not hardware. Keep in sync with std/process and the Go interpreter.
+uint32_t kern_proc_target(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    return 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    return 2;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return 3;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return 4;
+#else
+    return 0;
+#endif
+}
+
 int64_t kern_proc_env_count(void) { return kern_envc; }
 // kern_proc_env_at copies at most n bytes of entry i into buf and returns
 // the entry's length, 0 when there is no entry i.

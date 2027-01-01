@@ -345,6 +345,20 @@ func init() {
 			return []Value{mkInt(tyI64, uint64(len(name)))}
 		},
 		// std/process (hosted): the start-time environment
+		"proc_target": func(_ *Interp, _ []Value, _ callCtx) []Value {
+			var abi uint64
+			switch runtime.GOOS + "/" + runtime.GOARCH {
+			case "linux/amd64":
+				abi = 1
+			case "linux/arm64":
+				abi = 2
+			case "darwin/amd64":
+				abi = 3
+			case "darwin/arm64":
+				abi = 4
+			}
+			return []Value{mkInt(tyU32, abi)}
+		},
 		"proc_env_count": func(it *Interp, a []Value, _ callCtx) []Value {
 			return []Value{mkInt(tyUsize, uint64(len(it.envSlice())))}
 		},

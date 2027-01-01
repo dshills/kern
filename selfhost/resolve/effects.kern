@@ -20,6 +20,13 @@ func elf_target(header: view[]u8) -> Option[str.String] {
 }
 
 func host_target() -> Result[str.String, io.IoErr] {
+    // The runtime was built for the process ABI, including under
+    // Rosetta or Linux user emulation. Keep probing for unknown hosts.
+    abi := process.proc_target()
+    if abi == 1u32 { return Ok(str.String.from("x86_64-unknown-linux-gnu")) }
+    if abi == 2u32 { return Ok(str.String.from("aarch64-unknown-linux-gnu")) }
+    if abi == 3u32 { return Ok(str.String.from("x86_64-apple-macosx")) }
+    if abi == 4u32 { return Ok(str.String.from("aarch64-apple-macosx")) }
     match io.open_read("/proc/self/exe") {
         Ok(file) => {
             var header: [20]u8 = zero()

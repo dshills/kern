@@ -1,0 +1,12 @@
+//! phase: 6
+//! expect: output
+// TestProcessTarget checks the exact process ABI on each host.
+module t
+import "std/process"
+func main() {
+    abi := process.proc_target()
+    if abi >= 1u32 && abi <= 4u32 && process.proc_target() == abi {
+        print_str("known process ABI")
+        println()
+    }
+}

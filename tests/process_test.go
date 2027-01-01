@@ -249,6 +249,30 @@ func expectEngines(t *testing.T, src string, dir string, env []string, files []u
 	}
 }
 
+func TestProcessTarget(t *testing.T) {
+	want := map[string]string{
+		"x86_64-unknown-linux-gnu":  "1",
+		"aarch64-unknown-linux-gnu": "2",
+		"x86_64-apple-macosx":       "3",
+		"aarch64-apple-macosx":      "4",
+	}[native.HostTriple()]
+	if want == "" {
+		t.Fatalf("unknown native target %s", native.HostTriple())
+	}
+	src := `module app
+import "std/process"
+func main() { print_u64(u64(process.proc_target())) }
+`
+	expectEngines(t, src, "", os.Environ(), nil, func(string) string { return want })
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("app.kern", src)
+	out, errs := interpretSource(t, frontBinary(t), dir, 0)
+	if string(out) != want || len(errs) != 0 {
+		t.Fatalf("self-hosted interpreter returned %q %q, want %q", out, errs, want)
+	}
+}
+
 func TestProcessFileStdin(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "input"), []byte("prefix:data"), 0600); err != nil {

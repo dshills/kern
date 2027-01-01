@@ -23,7 +23,7 @@ func new_host() -> VmHost {
 }
 
 func vm_host_supported(id: usize) -> bool {
-    return id >= IoOpen && id <= SeedSharedCount
+    return id >= IoOpen && id <= ProcTarget
 }
 
 // A span contains an offset and an element count. Integer arguments
@@ -127,6 +127,8 @@ impl Machine {
             value = vm_status(self.host.random_bytes(output_bytes(self.memory.as_edit(), args[0usize])))
         } else if id >= SignalOpen && id <= SignalFd {
             value = vm_signal(id, args)
+        } else if id == ProcTarget {
+            value = u64(process.proc_target())
         } else if id == ProcFaultArm && !self.hooks {
             return 11usize
         } else if id >= ProcEnvCount && id <= ProcFaultTake {

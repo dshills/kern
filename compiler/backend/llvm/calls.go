@@ -716,6 +716,8 @@ func (fe *fnEmit) intrinsic(c *ir.Call) {
 		p, l := fe.seqParts(a[1])
 		setDst(fe.rt("kern_io_arg", "i64 (i64, ptr, i64)", "i64 "+fe.v(a[0])+", ptr "+p+", i64 "+l))
 	// std/process (hosted): the start-time environment
+	case "proc_target":
+		setDst(fe.rt("kern_proc_target", "i32 ()", ""))
 	case "proc_env_count":
 		setDst(fe.rt("kern_proc_env_count", "i64 ()", ""))
 	case "proc_env_at":

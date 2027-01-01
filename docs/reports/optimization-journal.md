@@ -5897,3 +5897,52 @@ and release self-tests, aggregate fixtures, inlining, parallel emission,
 library trap and dev rerun checks. The kawk corpus matched 562 cases on
 Mac and 535 on Linux in both modes. Linux skipped 27 Mac-specific cases
 and both Wasm library subtests. Mac passed both widths. No M1 Pro rerun.
+
+## 2027-01-01 · Ask the runtime for the process ABI
+
+Rejected an LLVM experiment on high fan-out arithmetic leaves. Adding
+nounwind, willreturn and memory(none) to calls in a scratch scale-one
+build gave 321.71 → 317.39 ms on M4 Pro and 289.83 → 289.87 on Linux.
+Both checksums passed. There was no consistent win, and the prototype
+did not account for trapping left shifts. No attribute changes landed.
+
+A direct libc uname probe cut M4 Pro LLVM emission for a tiny program
+from 5.85 to 4.71 ms and a clean release build from 78.97 to 77.71 ms.
+Rejected it because the interpreter trapped on the foreign call in
+test_linker_preference. The hosted runtime now identifies its own ABI
+using C target macros. Both interpreters expose the same process query.
+The old ELF and command probes remain fallbacks for unknown targets.
+
+Paired wall medians in ms after four warmup pairs. Alternated order,
+compared LLVM after removing the new declaration, and ran every binary.
+
+| Host | Tiny emission (100 pairs) | Aggregate emission (60) | Tiny release (30) |
+|---|---:|---:|---:|
+| M4 Pro under load | 15.49 → 11.41 (83 wins) | 17.58 → 11.64 (52) | 126.75 → 123.68 (19) |
+| Linux x86-64 | 2.43 → 2.51 (62) | 2.89 → 2.82 (42) | 41.49 → 41.47 (16) |
+
+Linux release build medians over eight pairs with warm runtime support
+and fresh application objects were 156.01 → 156.70 for mesh, 300.76 →
+302.34 for kawk, 211.38 → 205.73 for krg and 287.29 → 288.64 for
+generated scale one. No convincing Linux wall-time win. M4 Pro ran
+concurrent test suites, so its timings do not establish quiet build
+performance. A Mac generated run failed the stable binary hash check
+during a runtime header update. Repeated with fixed inputs. Application
+checks covered mesh completion, kawk demo output, krg search matches and
+the scale-one checksum. No M1 Pro rerun.
+
+Loaded Mac application medians in the same order were 283.71 → 286.94,
+351.36 → 332.20, 733.06 → 776.10 and 964.17 → 860.90 ms. The last two
+come from the repeat. These fluctuated too much to attribute to the patch.
+
+Bootstrap, byte-identical second and third stages, 228 self-tests in both
+modes, host target tests and the ABI table and corpus passed on both
+machines after adding the missing header contract and process fixture.
+The hosted inventory lowered 603/603. An x86-64 compiler under Rosetta
+emitted the x86-64 triple and passed the interpreted linker preference test.
+The full Mac Go interpreter suite had one timing mismatch in io_linebuf
+under load (1.95 s vs its 1.72 s limit). Two focused repeats of compiled
+vs generic interpretation of that fixture and process_target passed in
+debug and release without changing the limit. LLVM, hosted runtime and
+focused lint passed. The separate Linux target fixture adjustment checks
+all three C jobs when splitting the debug runtime.

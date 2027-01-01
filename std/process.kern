@@ -29,6 +29,11 @@ impl ExitStatus {
 // Output is a finished child's status and captured output.
 struct Output { status: ExitStatus; stdout: Vec[u8]; stderr: Vec[u8] }
 
+// proc_target identifies the runtime's ABI, independent of the physical
+// CPU. Linux x86_64 and arm64 are 1 and 2, macOS x86_64 and arm64 are
+// 3 and 4. Other hosts return zero.
+func proc_target() -> u32
+
 // Runtime intrinsics (hosted). The environment is a snapshot taken when
 // the program started, keeping only the first entry of a name that
 // occurs more than once.
