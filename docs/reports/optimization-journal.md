@@ -2369,3 +2369,38 @@ allocations, identical successive release rebuilds and focused integration
 checks including the new odd-tail and mixed-source cases in debug,
 release and interpreter modes. M4 passed the Go bootstrap and formatter
 corpus. The M1 Pro was not measured for this change.
+
+### Container diagnostics and a four-way JIT refill trial
+
+At 1954d7d the Go and self-hosted compilers diagnose explicit access
+and unsized slice elements during resolution. Previously some programs
+passed checking and failed in IR validation or Clang. Nine negative
+cases cover both compilers and native build diagnostics, including
+Vec, Deque and Map. Borrowed parameters and stored callback signatures
+remain valid. Linux x86-64 and M4 Pro passed 191 compiler tests in each
+mode, zero live allocations in debug and identical consecutive release
+rebuilds in the isolated trial. The integrated Mac bootstrap, inventory
+and focused test passed after the concurrent std/map update.
+
+On M4 Pro I compared the two-way refill to recursively splitting batches
+of four or more launches, up to four threads for eight helpers. Same
+process cap, single-use runners and LLVM worker. Ran bench/dev/jit_standby.py
+with --rounds 12 --workloads tests-4 krg krg-all tests-64 and no gap.
+Normalized responses matched. Medians in ms over 48 pairs follow.
+
+| Workload | Request | Two-way | Recursive | Recursive wins |
+| --- | --- | ---: | ---: | ---: |
+| Four tests | Edit | 4.904 | 4.661 | 28 |
+| Four tests | Rerun | 2.663 | 2.594 | 26 |
+| krg affected | Fail | 17.313 | 17.558 | 24 |
+| krg affected | Repair | 16.540 | 17.298 | 19 |
+| krg affected | Rerun | 5.440 | 5.622 | 20 |
+| krg all | Repair | 18.094 | 17.900 | 23 |
+| krg all | Rerun | 5.274 | 5.184 | 32 |
+| 64 tests | Edit | 21.300 | 20.260 | 29 |
+| 64 tests | Rerun | 16.696 | 16.282 | 24 |
+
+Rejected. Four tests use the same launch count and parallelism in
+both variants, so small differences deserve caution. The affected
+krg edit loop regressed and remains above the 3 ms rerun target.
+This Apple silicon JIT trial ran only on M4 Pro.
