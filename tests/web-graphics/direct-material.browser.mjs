@@ -6,17 +6,20 @@
 //
 // CAPTURES names a directory for the pictures. CHROME_BIN chooses a browser.
 // Without a WebGPU adapter only WebGL 2 runs, unless REQUIRE_WEBGPU is set.
+// BASELINE names a commit to compare with instead. Without tone mapping, its
+// renderers must give the same shaders and the same bytes for every pixel.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {withBrowser} from '../../examples/web-graphics/test/launch.mjs';
-import {encode, picture, unit} from './direct-material-reference.mjs';
+import {encode, picture, tonePicture, unit} from './direct-material-reference.mjs';
 import {floats, frame, record, words} from './protocol-fixtures.mjs';
 
-const base = new URL('../../examples/web-graphics/',import.meta.url), {CAPTURES} = process.env;
+const base = new URL('../../examples/web-graphics/',import.meta.url), {CAPTURES, BASELINE} = process.env;
 const WIDTH = 320, HEIGHT = 240, BACKGROUND = [.13,.17,.23].map(x => 255*x);
 
 // Runs in the page.
@@ -24,6 +27,12 @@ const entry = `
 import {createRenderer} from './direct/renderer.mjs';
 import {directFrame} from './direct/frame.mjs';
 import {SceneRegistry} from './scene-protocol.mjs';
+export const sources = [];
+for (const [type,name,read] of [[window.WebGL2RenderingContext,'shaderSource',args => args[1]],
+  [window.GPUDevice,'createShaderModule',args => args[0].code]]) if (type) {
+  const original = type.prototype[name];
+  type.prototype[name] = function(...args) { sources.push(read(args)); return original.apply(this,args); };
+}
 export const supported = async () => !!await navigator.gpu?.requestAdapter();
 export async function open(mode, width, height) {
   const {canvas,renderer} = await createRenderer(mode,() => Object.assign(document.createElement('canvas'),{width,height}));
@@ -93,6 +102,12 @@ const furnace = frame(...shapes(7,10),...grid([1,1,1],[10,11,12]),sky(50,[1,1,1]
 const scaled = size => frame(ball(10,2,7,10),material(20,[.9,.3,.2],.3,.2),mesh(30,10,20),transform(30,[0,0,0],[0,0,0,1],size),
   ...lights,record(9,90,floats(0,0,4*size,0,0,0,.75,size,10*size)));
 
+// Glossy white ceramic under lights that clip the glaze and much of the clay.
+const ceramic = frame(...shapes(7,10),...grid([.92,.9,.85],[10,11,12]),
+  sky(50,[.8,.9,1],.9),sun(51,[1,.93,.82],4.2,[-.6,-.7,-.8]),sun(52,[.5,.7,1],1.6,[1,-.1,.35]),view);
+// This highlight overflows f32.
+const glare = frame(...shapes(7,10),...grid([.9,.3,.2],[10,11,12]),sun(51,[1,.9,.8],1e38,[-.1,-.1,-1]),view);
+
 const decode = result => Buffer.from(result.pixels,'base64');
 function capture(name, result) {
   if (!CAPTURES) return;
@@ -120,21 +135,114 @@ function difference(name, a, b, places, step, limit) {
   assert.ok(places.length > 2000 && worst <= limit,name+' differs by '+worst);
 }
 
-async function check(browser) {
+const peak = (light, at) => Math.max(light[3*at],light[3*at+1],light[3*at+2]);
+
+// Compares toned frames with the CPU and with clamped ones.
+async function checkTone(mode, draw, take, expected) {
+  const toneMapping = 'neutral', all = {};
+  for (const shading of ['pbr','diffuse']) {
+    const name = 'ceramic '+shading, clamped = await take(name,ceramic,{shading}), toned = await take(name+' toned',ceramic,{shading,toneMapping});
+    const cpu = expected[name] ??= picture(clamped.frame,camera,WIDTH,HEIGHT);
+    expected[name+' toned'] ??= tonePicture(cpu);
+    const places = inner(cpu.ids), {light} = cpu, surface = places.filter(at => cpu.ids[at] >= 0);
+    difference(name+' and the CPU',clamped.pixels,cpu.colors,places,3,2);
+    difference(name+' toned and the CPU',toned.pixels,expected[name+' toned'].colors,places,3,2);
+    // Below the shoulder nothing may change. Two shaders can round apart.
+    const low = places.filter(at => peak(light,at) < .799);
+    difference(name+' below the shoulder',toned.pixels,clamped.pixels,low,4,1);
+    const over = surface.filter(at => peak(light,at) > 1);
+    const colors = ({pixels}) => new Set(over.map(at => pixels.readUIntBE(4*at,3))).size;
+    const full = ({pixels}) => over.filter(at => [0,1,2].some(i => pixels[4*at+i] === 255)).length;
+    const white = ({pixels}) => over.filter(at => pixels.readUIntBE(4*at,3) === 0xffffff).length;
+    console.log('  '+name+': '+over.length+' of '+surface.length+' pixels exceed 1, up to '+Math.max(...over.map(at => peak(light,at))).toFixed(2)
+      +'. Clamped to toned: '+full(clamped)+' to '+full(toned)+' with a channel at 255, '+white(clamped)+' to '+white(toned)
+      +' pure white, '+colors(clamped)+' to '+colors(toned)+' colors');
+    assert.ok(over.length > 1000 && full(clamped) === over.length && full(toned) < over.length/20 && white(toned) < white(clamped)/20);
+    // Diffuse light barely exceeds 1 here, so only highlights must gain detail.
+    if (shading === 'pbr') assert.ok(colors(toned) > colors(clamped),'The highlights gained no detail');
+    all[shading] = {clamped,toned,places};
+  }
+  const {clamped,toned,places} = all.pbr;
+
+  // A map that covers only empty space leaves everything lit.
+  const away = {bounds:{center:[0,500,0],radius:1}};
+  const open = await draw(ceramic,{shading:'pbr',toneMapping,shadow:away});
+  difference('toned with an empty shadow',decode(open),toned.pixels,places,4,1);
+  const shadow = {light:52,size:1024}, dark = decode(await draw(ceramic,{shading:'pbr',shadow}));
+  const darkToned = decode(await draw(ceramic,{shading:'pbr',toneMapping,shadow})), shoulder = encode(.799);
+  const low = places.filter(at => [0,1,2].every(i => dark[4*at+i] < shoulder));
+  difference('shadowed below the shoulder',darkToned,dark,low,4,1);
+  const shaded = places.filter(at => [0,1,2].some(i => darkToned[4*at+i] < toned.pixels[4*at+i]-8)).length;
+  console.log('  toned shadows darken '+shaded+' pixels');
+  assert.ok(shaded > 200,'Toned frames lost the shadow');
+
+  const blind = await take('glare',glare,{shading:'pbr',toneMapping}), cpu = expected.glare ??= picture(blind.frame,camera,WIDTH,HEIGHT);
+  const lit = inner(cpu.ids).filter(at => cpu.ids[at] >= 0 && Math.min(...cpu.light.slice(3*at,3*at+3)) > 1e7);
+  const dimmest = Math.min(...lit.flatMap(at => [...blind.pixels.subarray(4*at,4*at+3)]));
+  console.log('  glare: '+lit.length+' pixels, dimmest channel '+dimmest);
+  assert.ok(lit.length > 2000 && dimmest >= 254,'Glare is not white');
+
+  for (const [shading,{clamped}] of Object.entries(all)) {
+    const again = decode(await draw(ceramic,{shading}));
+    assert.ok(again.equals(clamped.pixels),'Tone mapping leaked into a '+shading+' frame');
+  }
+}
+
+async function bundled(directory) {
   const {build} = createRequire(new URL('package.json',base))('esbuild');
-  const bundle = await build({stdin:{contents:entry,resolveDir:fileURLToPath(base)},
+  const bundle = await build({stdin:{contents:entry,resolveDir:directory},
     bundle:true,write:false,metafile:true,target:'es2022',format:'iife',globalName:'fixture'});
   assert.ok(!Object.keys(bundle.metafile.inputs).some(path => path.includes('node_modules')));
+  return bundle.outputFiles[0].text;
+}
+
+async function checkBaseline(browser, modes, blank) {
+  const dir = mkdtempSync(join(tmpdir(),'kern-direct-baseline-')), page = {};
+  try {
+    const tar = execFileSync('git',['archive',BASELINE,'examples/web-graphics/direct',
+      'examples/web-graphics/scene-protocol.mjs','examples/web-graphics/scene-met1.mjs','examples/web-graphics/scene-orb1.mjs'],
+      {cwd:fileURLToPath(new URL('../..',base)),maxBuffer:1<<28});
+    execFileSync('tar',['-xf','-','-C',dir],{input:tar});
+    const code = {now:await bundled(fileURLToPath(base)),then:await bundled(join(dir,'examples/web-graphics'))};
+    for (const mode of modes) {
+      const taken = {};
+      for (const name of ['now','then']) {
+        page[name] = await browser.newPage({offline:true});
+        await page[name].goto(blank);
+        await page[name].addScriptTag({content:code[name]});
+        const host = await page[name].evaluateHandle(([m,w,h]) => fixture.open(m,w,h),[mode,WIDTH,HEIGHT]);
+        taken[name] = [];
+        for (const bytes of [scenes.materials,scenes.instances,ceramic,furnace]) {
+          for (const shading of ['diffuse','pbr']) for (const shadow of [undefined,{size:1024}]) {
+            const result = await host.evaluate((h,[b,o]) => h.draw(b,o),[bytes.toString('base64'),{shading,shadow}]);
+            taken[name].push(result.pixels);
+          }
+        }
+        taken[name].push(await page[name].evaluate(() => fixture.sources));
+        await page[name].close();
+      }
+      const shaders = taken.now.at(-1).length;
+      assert.ok(shaders >= 4);
+      assert.deepEqual(taken.now,taken.then,'The default pictures or shaders differ from '+BASELINE);
+      console.log('  '+mode+' equals '+BASELINE+': '+(taken.now.length-1)+' pictures of '+WIDTH*HEIGHT+' pixels and '+shaders+' shader sources');
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+}
+
+async function check(browser) {
+  const script = await bundled(fileURLToPath(base));
   const dir = mkdtempSync(join(tmpdir(),'kern-direct-material-')), page = await browser.newPage({offline:true}), errors = [];
   page.on('pageerror',e => errors.push(e.message));
   page.on('console',m => { if (['error','warning'].includes(m.type())) errors.push(m.text()); });
   try {
     writeFileSync(join(dir,'index.html'),'<!doctype html><meta charset="utf-8"><title>Direct materials</title>');
-    await page.goto(pathToFileURL(join(dir,'index.html')).href);
-    await page.addScriptTag({content:bundle.outputFiles[0].text});
+    const blank = pathToFileURL(join(dir,'index.html')).href;
+    await page.goto(blank);
+    await page.addScriptTag({content:script});
     const available = await page.evaluate(() => fixture.supported());
     if (process.env.REQUIRE_WEBGPU) assert.ok(available,'This browser has no WebGPU adapter');
     if (!available) console.log('No WebGPU adapter. Only WebGL 2 is checked.');
+    if (BASELINE) return await checkBaseline(browser,available ? ['webgl2','webgpu'] : ['webgl2'],blank);
     const drawn = {}, expected = {};
 
     for (const mode of available ? ['webgl2','webgpu'] : ['webgl2']) {
@@ -165,6 +273,8 @@ async function check(browser) {
         [0,1,2].some(i => Math.abs(lit[4*at+i]-plain.pixels[4*at+i]) > 8)).length;
       assert.ok(changed > 3000,'Material shading changed only '+changed+' pixels');
 
+      await checkTone(mode,draw,take,expected);
+
       // White balls that lose or make no light vanish in front of their sky.
       const oven = await take('furnace',furnace,{shading:'pbr'}), glow = encode(.5), {ids} = expected.materials;
       expected.furnace ??= picture(oven.frame,camera,WIDTH,HEIGHT);
@@ -193,7 +303,7 @@ async function check(browser) {
 
       await host.evaluate(h => h.dispose());
     }
-    for (const name of available ? ['diffuse',...Object.keys(scenes),'furnace'] : []) {
+    for (const name of available ? ['diffuse',...Object.keys(scenes),'furnace','ceramic pbr','ceramic pbr toned','ceramic diffuse toned','glare'] : []) {
       const {ids} = expected[name];
       difference(name+' on WebGPU and WebGL 2',drawn[name+'webgpu'].pixels,drawn[name+'webgl2'].pixels,inner(ids),4,2);
     }

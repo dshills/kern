@@ -484,7 +484,7 @@ async function measure(mode, host) {
     await host.evaluate((h,b) => { h.reset(); h.commit(b); },scene.toString('base64'));
     if (extra.length) await host.evaluate((h,b) => h.commit(b),frame(...extra).toString('base64'));
     const choices = {off:{},1024:{shadow:{light:52,size:1024}},2048:{shadow:{light:52}},4096:{shadow:{light:52,size:4096}},
-      'pbr off':{shading:'pbr'},'pbr 2048':{shading:'pbr',shadow:{light:52}},
+      'pbr off':{shading:'pbr'},'pbr toned':{shading:'pbr',toneMapping:'neutral'},'pbr 2048':{shading:'pbr',shadow:{light:52}},
       // Moving bounds force a depth pass in every frame.
       '2048 redrawn':[0,.5].map(y => ({shadow:{light:52,bounds:{center:[0,y,0],radius:6}}}))};
     const times = await host.evaluate((h,[o,n]) => h.time(o,n,31),[Object.values(choices),extra.length ? 20 : 80]);

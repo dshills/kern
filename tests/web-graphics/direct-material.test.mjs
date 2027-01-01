@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {directFrame} from '../../examples/web-graphics/direct/frame.mjs';
 import {createRenderer} from '../../examples/web-graphics/direct/webgl2.mjs';
 import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
-import {ambient, brdf, fitted, ggx} from './direct-material-reference.mjs';
+import {ambient, brdf, fitted, ggx, neutral} from './direct-material-reference.mjs';
 import {camera, frame, material, record, triangle, words} from './protocol-fixtures.mjs';
 
 const ROUGHNESS = [.05,.12,.3,.5,.75,1], COSINES = [.02,.08,.2,.45,.7,.95,1];
@@ -91,6 +91,27 @@ test('a frame asks for the shading, and diffuse is the default', () => {
   for (const shading of ['PBR',null,'toString']) assert.throws(() => read({shading}),/Unknown direct shading/);
 });
 
+test('the neutral shoulder keeps colors up to .8, never clips and keeps their order', () => {
+  const ratios = [1,.7,.2], at = peak => neutral(ratios.map(x => x*peak));
+  for (const peak of [0,.3,.8]) at(peak).forEach((x,i) => assert.ok(Math.abs(x-ratios[i]*peak) < 1e-12));
+  assert.ok(Math.abs((at(.8+1e-6)[0]-at(.8)[0])/1e-6-1) < 1e-4,'The slope jumps');
+  let last = at(.8);
+  for (let peak = .81; peak < 1e6; peak *= 1.05) {
+    const c = at(peak);
+    assert.ok(c.every((x,i) => x > last[i]) && c[0] < 1 && c[0] > c[1] && c[1] > c[2],'Peak '+peak);
+    last = c;
+  }
+  assert.ok(Math.min(...last) > .999,'Glare must fade to white');
+});
+
+test('a frame asks for tone mapping, and none is the default', () => {
+  const scene = registry(), read = options => directFrame(scene,64,64,'webgl2',options);
+  assert.equal(read().toneMapping,'none');
+  assert.equal(read({shading:'pbr'}).toneMapping,'none');
+  for (const shading of ['diffuse','pbr']) assert.equal(read({shading,toneMapping:'neutral'}).toneMapping,'neutral');
+  for (const toneMapping of ['Neutral',null,true,'toString']) assert.throws(() => read({toneMapping}),/Unknown tone mapping/);
+});
+
 test('WebGL 2 compiles the material shader once, on first use, and frees it', async () => {
   const live = new Set(), sources = [], set = new Map();
   const gl = new Proxy({},{get(_,name) {
@@ -116,10 +137,22 @@ test('WebGL 2 compiles the material shader once, on first use, and frees it', as
   assert.equal(sources.length,4);
   assert.equal(live.size,before+1);
   assert.deepEqual([set.get('roughness'),set.get('metalness'),set.get('eye')],[.25,0,[0,0,5]]);
+  // Tone mapping adds one program to each shading and leaves the others alone.
+  const clamped = [...sources];
+  assert.ok(!clamped.join().includes('tone'));
+  for (const toneMapping of ['neutral','none','neutral']) for (const shading of ['diffuse','pbr']) {
+    renderer.draw(read({shading,toneMapping}));
+  }
+  assert.equal(sources.length,8);
+  assert.equal(live.size,before+3);
+  assert.deepEqual(sources.slice(4).map(s => s.includes('tone(')),[false,true,false,true]);
+  assert.deepEqual([sources[4],sources[6]],[clamped[0],clamped[2]]);
   renderer.dispose();
   assert.equal(live.size,0);
 
   const other = await open();
   assert.throws(() => other.draw({...read(),shading:'toon'}),/Unknown direct shading toon/);
+  const last = await open();
+  assert.throws(() => last.draw({...read(),toneMapping:'film'}),/Unknown tone mapping film/);
   assert.equal(live.size,0);
 });

@@ -9,7 +9,8 @@
 // background is sRGB already. Roughness, metalness and eye have no effect,
 // unless the frame has shading:'pbr'. Then a GGX highlight and a reflection of
 // the ambient light share the energy with the diffuse part. The first such
-// frame compiles the shaders. Maps have no effect in either.
+// frame compiles the shaders. Maps have no effect in either. A frame with
+// toneMapping:'neutral' replaces the clamp in either with tone.mjs.
 //
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
 // draws comes first, unless the map already shows them. The map lives until a
@@ -20,12 +21,14 @@
 // WebGPU reports its own errors late, so the next draw throws those.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
 import {wgslShadow, mapContent, sameContent} from './shadow.mjs';
+import {TONES, wgslTone} from './tone.mjs';
 
 const MAX_SUNS = 4, SAMPLES = 4, DEPTH = 'depth24plus', MAP = 'depth32float';
 const STRIDES = [6,8,12]; // f32 components per vertex in scene opcodes 2, 13 and 14
 const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 36, SHADOW_FLOATS = 24;
 
-const code = (pbr, shadow) => `
+const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},vec3f(1))`;
+const code = (pbr, shadow, tone) => `
 struct Frame {
   viewProjection: mat4x4f,
   ambient: vec3f,
@@ -49,11 +52,11 @@ fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
   let p = node.world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
   return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${shadow ? ',(shadow.toLight*p).xyz' : ''});
 }
-${shadow ? wgslShadow : ''}${pbr ? pbrLight(shadow) : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+${shadow ? wgslShadow : ''}${pbr ? pbrLight(shadow) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
 ${shadow ? '  visibility = seen(in.inLight);\n' : ''}  let n = normalize(in.normal);
-${pbr ? '  let c = min(shade(n,normalize(in.toEye/largest(in.toEye))),vec3f(1));' : `  var light = frame.ambient;
+${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = frame.ambient;
   for (var i = 0; i < ${MAX_SUNS}; i++) { light += ${shadow ? 'lit(i)' : 'frame.sun[i].xyz'}*max(dot(n,frame.toSun[i].xyz),0); }
-  let c = min(node.albedo*light,vec3f(1));`}
+  let c = ${limit('node.albedo*light',tone)};`}
   return vec4f(mix(12.92*c,1.055*pow(c,vec3f(1/2.4))-.055,step(vec3f(.0031308),c)),1);
 }`;
 
@@ -166,17 +169,21 @@ export async function createRenderer(canvas) {
     });
     const diffuse = new Map(await Promise.all(STRIDES.map(async stride =>
       [stride,await device.createRenderPipelineAsync(pipeline(module,stride))])));
-    let physical, caster;
+    const shaded = new Map([['diffuse,false,false',diffuse]]);
+    let caster;
     if (failure) throw failure;
 
-    function pipelinesFor(shading = 'diffuse') {
-      if (shading === 'diffuse') return diffuse;
-      if (shading !== 'pbr') throw Error('Unknown direct shading '+shading);
-      if (!physical) {
-        const module = device.createShaderModule({code:code(true)});
-        physical = new Map(STRIDES.map(stride => [stride,device.createRenderPipeline(pipeline(module,stride))]));
+    // The first frame that needs a shader compiles it.
+    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none'}) {
+      if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
+      if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
+      const tone = toneMapping !== 'none', key = [shading,!!shadow,tone].join();
+      if (!shaded.has(key)) {
+        const module = device.createShaderModule({code:code(shading === 'pbr',!!shadow,tone)});
+        const layout = shadow ? caster.colorLayout : pipelineLayout;
+        shaded.set(key,new Map(STRIDES.map(stride => [stride,device.createRenderPipeline(pipeline(module,stride,layout))])));
       }
-      return physical;
+      return shaded.get(key);
     }
     // Everything that only shadows need. The first frame with one creates it.
     function createCaster() {
@@ -189,9 +196,9 @@ export async function createRenderer(canvas) {
       const buffer = device.createBuffer({size:4*SHADOW_FLOATS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
       const module = device.createShaderModule({code:depthCode});
       const depthLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings]});
-      const colorLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings,read]}), shaded = new Map();
+      const colorLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings,read]});
       return {
-        buffer, read,
+        buffer, read, colorLayout,
         values:new Float32Array(SHADOW_FLOATS),
         bindings:device.createBindGroup({layout:settings,entries:[{binding:0,resource:{buffer}}]}),
         sampler:device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear'}),
@@ -201,14 +208,6 @@ export async function createRenderer(canvas) {
           primitive:{topology:'triangle-list',cullMode:'none'},
           depthStencil:{format:MAP,depthWriteEnabled:true,depthCompare:'less'},
         })])),
-        pipelinesFor(shading = 'diffuse') {
-          if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
-          if (!shaded.has(shading)) {
-            const module = device.createShaderModule({code:code(shading === 'pbr',true)});
-            shaded.set(shading,new Map(STRIDES.map(stride => [stride,device.createRenderPipeline(pipeline(module,stride,colorLayout))])));
-          }
-          return shaded.get(shading);
-        },
       };
     }
     function syncMap(shadow) {
@@ -308,7 +307,7 @@ export async function createRenderer(canvas) {
     function render(frame) {
       const {draws, shadow} = frame, shapes = new Set(), batches = new Set();
       if (shadow) caster ??= createCaster();
-      const pipelines = (shadow ? caster : {pipelinesFor}).pipelinesFor(frame.shading);
+      const pipelines = pipelinesFor(frame);
       for (const {node,geometry} of draws) {
         if (!pipelines.has(geometry.stride)) throw Error('Unknown vertex stride '+geometry.stride+' (ID '+geometry.id+')');
         shapes.add(geometry.id);

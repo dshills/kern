@@ -59,7 +59,26 @@ UV and tangent layouts, but ignores UVs, tangents, metalness and roughness.
 For physically based shading, pass `{shading:'pbr'}` as the fifth argument
 to `directFrame`. It adds GGX highlights and uniform ambient reflections
 using the scene's metalness and roughness. Roughness is clamped to at least
-0.05. The first use compiles the shaders. Bright highlights clip to white.
+0.05. The first use compiles the shaders. Light above 1 clips by default,
+which flattens bright highlights.
+
+Pass `{shading:'pbr', toneMapping:'neutral'}` to roll highlights off instead.
+The neutral shoulder works with either shading mode and with shadows:
+
+- It acts on linear light, just before sRGB encoding. Colors with no channel
+  above 0.8 stay as they are.
+- Above that, the brightest channel `p` becomes `1 - 0.04 / (p - 0.6)`. Linear
+  1 thus becomes 0.9, and 2 becomes 0.971. The slope is continuous at 0.8.
+- The other channels keep their ratio to the brightest one, so colors do not
+  shift as they would when channels clip one by one. Then the color blends
+  toward white, slowly at first and completely in extreme glare.
+
+This is the [Khronos PBR Neutral](https://github.com/KhronosGroup/ToneMapping)
+curve without its toe, which would also darken ordinary colors. Since white
+at exactly 1 gets dimmer, tone mapping is opt-in. Without it, or with
+`toneMapping:'none'`, the shaders and pixels are the same as before. The
+background is an sRGB color and is never tone mapped. There is no exposure
+control: scale the light intensities in the scene.
 
 Pass `{shadow:true}` to `directFrame` to cast [directional shadows](shadow.md)
 in either shading mode. Use `{shading:'pbr', shadow:{casters:[30,31]}}`
@@ -79,4 +98,11 @@ node --test tests/web-graphics/direct*.test.mjs
 node tests/web-graphics/direct.browser.mjs
 node tests/web-graphics/direct-material.browser.mjs
 node tests/web-graphics/direct-shadow.browser.mjs
+```
+
+To confirm that a change leaves default frames alone, name a commit to compare
+with. This checks every pixel and every shader source on both backends.
+
+```sh
+BASELINE=HEAD~1 node tests/web-graphics/direct-material.browser.mjs
 ```

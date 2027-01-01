@@ -44,6 +44,14 @@ export function ambient({albedo, metalness, roughness}, nv) {
   return reflectance(.04+(albedo-.04)*metalness,c,r)+albedo*(1-metalness)*(1-reflectance(.04,c,r));
 }
 
+// Khronos PBR Neutral without its toe, written like the published code.
+export function neutral(color) {
+  const start = .8, desaturation = .15, peak = Math.max(...color);
+  if (peak < start) return color;
+  const d = 1-start, newPeak = 1-d*d/(peak+d-start), g = 1-1/(desaturation*(peak-newPeak)+1);
+  return color.map(x => x*newPeak/peak*(1-g)+newPeak*g);
+}
+
 function shade(draw, n, v, frame, channel) {
   const material = {...draw,albedo:draw.albedo[channel]};
   let light = frame.ambient[channel]*(frame.shading === 'pbr' ? ambient(material,dot(n,v)) : material.albedo);
@@ -55,12 +63,20 @@ function shade(draw, n, v, frame, channel) {
   return light;
 }
 
+// The same picture with the neutral shoulder. The background stays.
+export function tonePicture({colors, light, ids}) {
+  const out = colors.slice();
+  ids.forEach((id,at) => { if (id >= 0) out.set(neutral([...light.subarray(3*at,3*at+3)]).map(encode),3*at); });
+  return {colors:out,light,ids};
+}
+
 // Node and instance matrices here are rotations, translations and uniform
 // scales, so normals turn with the same axes.
 const multiply = (a,b) => [0,4,8,12].flatMap(c => [0,1,2,3].map(r => [0,1,2,3].reduce((s,k) => s+a[4*k+r]*b[c+k],0)));
 const apply = (m, v, w) => [0,1,2].map(r => m[r]*v[0]+m[4+r]*v[1]+m[8+r]*v[2]+m[12+r]*w);
 
-// Colors at pixel centers, and the triangle there or -1.
+// Colors at pixel centers, the linear light behind them before any clipping,
+// and the triangle there or -1.
 export function picture(frame, {eye, target, fov}, width, height) {
   const back = unit(sub(eye,target)), right = unit(cross([0,1,0],back)), up = cross(back,right), t = Math.tan(fov/2);
   const triangles = frame.draws.flatMap(draw => {
@@ -76,7 +92,7 @@ export function picture(frame, {eye, target, fov}, width, height) {
     }
     return out;
   });
-  const colors = new Float64Array(3*width*height), ids = new Int32Array(width*height).fill(-1);
+  const colors = new Float64Array(3*width*height), light = new Float64Array(3*width*height), ids = new Int32Array(width*height).fill(-1);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const sx = (2*(x+.5)/width-1)*t*width/height, sy = (1-2*(y+.5)/height)*t, at = y*width+x;
     const ray = [0,1,2].map(i => sx*right[i]+sy*up[i]-back[i]);
@@ -91,7 +107,9 @@ export function picture(frame, {eye, target, fov}, width, height) {
     if (!hit) { colors.set(frame.background.map(c => 255*c),3*at); continue; }
     const {triangle:{normals:[a,b,c],draw},u,v} = hit;
     const n = unit([0,1,2].map(i => (1-u-v)*a[i]+u*b[i]+v*c[i])), view = unit(ray.map(x => -x));
-    for (let i = 0; i < 3; i++) colors[3*at+i] = encode(shade(draw,n,view,frame,i));
+    const linear = [0,1,2].map(i => shade(draw,n,view,frame,i));
+    light.set(linear,3*at);
+    colors.set(linear.map(encode),3*at);
   }
-  return {colors,ids};
+  return {colors,light,ids};
 }
