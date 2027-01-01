@@ -286,8 +286,10 @@ type fn struct {
 	params       map[string]*resolve.Symbol
 	watchLoop    bool
 	loopUses     []*access
+	loopEnds     []scopeEnd
 	parent       *fn          // enclosing function for a closure body
 	returned     []workerLoan // borrows surviving a callback invocation
+	leftResults  handleFlow   // results of workers it started on scopes outside
 	globals      []*access    // what a closure body does to thread_locals
 	heldValues   []ast.Expr   // consumed operands awaiting transfer if a later operand propagates an error
 	graphNode    *callNode    // the body's node while the call graph is built
@@ -295,8 +297,17 @@ type fn struct {
 	isDestructor bool
 	bindRoots    map[*resolve.Symbol]*result
 	loopExits    []loopExit
-	guards       map[*resolve.Symbol]bool     // with-bindings of a Mutex lock (Condvar.wait takes one)
-	captureConv  map[*resolve.Symbol]ast.Conv // inside a closure body: how each captured symbol was captured
+	body         *ast.Block // of an outermost function
+	handleFacts  *handleFacts
+	handled      *ast.CallExpr                     // a call whose failure has a path of its own
+	spawnScopes  map[*ast.CallExpr]*resolve.Symbol // the scope each spawn was made on
+	dropSym      *resolve.Symbol                   // the variable being dropped
+	dropSite     *ast.CallExpr                     // the spawn its handle came from
+	dropLevel    int                               // scopes still open at a drop on the way out, or -1
+	joinsEnded   bool                              // the handles being dropped are of ended scopes
+	scopeEnded   bool                              // and so is the scope of a result being dropped
+	guards       map[*resolve.Symbol]bool          // with-bindings of a Mutex lock (Condvar.wait takes one)
+	captureConv  map[*resolve.Symbol]ast.Conv      // inside a closure body: how each captured symbol was captured
 
 	// cursorConflicts are the spans of desugared cursor calls already
 	// reported: the calls of one loop share its span, so its conflict is
@@ -329,21 +340,25 @@ func (f *fn) exitSyms(st *flow, stop int) []*resolve.Symbol {
 		// alive until the arm exits, even on a return or a loop jump.
 		if m, ok := s.node.(*ast.Match); ok && !m.Move && f.tracksDrops() {
 			if t := f.c.info.Types[m.Subject]; f.owningConstant(m.Subject, t) {
-				f.exitDrop(st, i, t, m.Subject.Span())
+				f.exitDrop(st, i, nil, t, m.Subject.Span())
 			}
 		}
 		for j := len(s.bindings) - 1; j >= 0; j-- {
 			sym := s.bindings[j]
 			out = append(out, sym)
 			if w, ok := s.node.(*ast.With); ok && f.c.info.OwnedSubject[w] && f.c.info.Decls[w] == sym {
-				f.exitDrop(st, i, sym.Type, sym.Pos)
+				if s.scopeSym == sym {
+					f.endScope(st, i)
+				} else {
+					f.exitDrop(st, i, sym, sym.Type, sym.Pos)
+				}
 			}
 		}
 		for j := len(s.owned) - 1; j >= 0; j-- {
 			sym := s.owned[j]
 			if vs, ok := st.vars[sym]; ok && vs.st == stInit {
 				out = append(out, sym)
-				f.exitDrop(st, i, sym.Type, sym.Pos)
+				f.exitDrop(st, i, sym, sym.Type, sym.Pos)
 			}
 		}
 	}
@@ -369,7 +384,7 @@ func (f *fn) fix(ops ...diag.StructuredEditOp) { f.c.fix(ops...) }
 func (f *fn) tick() int { f.now++; return f.now }
 
 func (c *checker) checkFunc(file string, fd *resolve.FuncDecl, body *ast.Block, isDtor bool) {
-	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: isDtor}
+	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: isDtor, body: body, dropLevel: -1}
 	if c.graph != nil {
 		f.graphNode = c.graph.funcs[fd]
 	}
@@ -421,7 +436,7 @@ func (c *checker) checkFunc(file string, fd *resolve.FuncDecl, body *ast.Block, 
 func (c *checker) checkDestructor(file string, d *ast.ImplDecl) {
 	fd := &resolve.FuncDecl{Name: "destructor", Pos: d.Destructor.Pos, Type: &resolve.Func{}}
 	self := c.info.Decls[d.Destructor]
-	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: true}
+	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: true, body: d.Destructor.Body, dropLevel: -1}
 	if c.graph != nil {
 		f.graphNode = c.graph.destructors[d.Destructor]
 	}

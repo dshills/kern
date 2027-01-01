@@ -29,7 +29,10 @@ type callNode struct {
 	queue   bool
 	drops   []*resolve.TypeParamType // generic values destroyed by this body
 	callee  *callNode                // only this edge receives the call substitution
+	handles handleTypes              // of scoped workers
+	apart   []*callNode              // callees that matter only for handles
 	actuals map[string]resolve.Type  // substitution at a generic call
+	params  []*resolve.TypeParamType // declared by this function or destructor
 }
 
 func (n *callNode) calls(targets ...*callNode) {
@@ -68,6 +71,8 @@ type implKey struct {
 
 // callGraph is the graph while it is built.
 type callGraph struct {
+	escaped     map[*resolve.FuncDecl]bool
+	unknownDrop *callNode
 	c           *checker
 	nodes       []*callNode
 	library     []*resolve.FuncDecl
@@ -76,12 +81,17 @@ type callGraph struct {
 	closures    map[*ast.ClosureExpr]*callNode
 	destructors map[*ast.Destructor]*callNode
 	boundDrops  []boundDrop
+	workers     map[*ast.CallExpr]*callNode   // what each spawn starts
+	bodies      map[*ast.Block]*callNode      // all that an outermost function runs
+	results     bool                          // a scoped worker has a result to destroy
 	params      map[*resolve.Symbol]*callNode // by-value function parameters
 	sites       map[*ast.CallExpr]*callNode
 	releases    map[*ast.CallExpr]*callNode // what runs when the result's access ends
 	sets        []*typeSet
 	members     []typeSet // the values that flow into sets
 	impls       map[implKey]*callNode
+	boundCalls  []boundCall
+	foreign     foreignParams
 }
 
 func (g *callGraph) node() *callNode {
@@ -90,12 +100,21 @@ func (g *callGraph) node() *callNode {
 	return n
 }
 
+func (g *callGraph) declare(fd *resolve.FuncDecl) {
+	n := g.node()
+	n.params = slices.Concat(fd.TypeParams, fd.OwnerParams, fd.BodyParams())
+	g.funcs[fd] = n
+}
+
 // callEffects are the accesses to thread_locals that the callee of each call
 // can make, and those of the release function its result carries.
 type callEffects struct {
+	unknownDrop     []*access
+	scoped          bool // some resolved call can create a scoped worker
 	calls, releases map[*ast.CallExpr][]*access
 	destructors     map[*ast.Destructor][]*access
 	boundDrops      []boundDrop
+	handles         *handleEffects
 	paramDrops      map[*resolve.TypeParamType][]*access
 }
 
@@ -117,6 +136,19 @@ func programEffects(prog *resolve.Program) callEffects {
 	if !declared {
 		return callEffects{}
 	}
+	g := buildGraph(prog, files, nil)
+	paramDrops := g.link()
+	if g.results {
+		handles := g.solveHandles()
+		g = buildGraph(prog, files, handles)
+		paramDrops = g.link()
+	}
+	return g.solve(paramDrops)
+}
+
+// buildGraph finds the calls and accesses of every body. handles is nil
+// in the pass that finds it.
+func buildGraph(prog *resolve.Program, files []*ast.File, handles *handleEffects) *callGraph {
 	// The ownership facts and the diagnostics of this pass are discarded.
 	info := *prog.Info
 	info.Drops = map[any][]*resolve.Symbol{}
@@ -124,16 +156,26 @@ func programEffects(prog *resolve.Program) callEffects {
 	info.TwoPhase = map[resolve.TwoPhaseArg]bool{}
 	info.OwnedSubject = map[any]bool{}
 	g := &callGraph{
-		c:           &checker{prog: prog, info: &info},
+		c:           &checker{prog: prog, info: &info, effects: callEffects{handles: handles}},
 		funcs:       map[*resolve.FuncDecl]*callNode{},
 		closures:    map[*ast.ClosureExpr]*callNode{},
 		destructors: map[*ast.Destructor]*callNode{},
 		params:      map[*resolve.Symbol]*callNode{},
 		sites:       map[*ast.CallExpr]*callNode{},
 		releases:    map[*ast.CallExpr]*callNode{},
+		workers:     map[*ast.CallExpr]*callNode{},
+		bodies:      map[*ast.Block]*callNode{},
 		impls:       map[implKey]*callNode{},
 	}
 	g.c.graph = g
+	// Include imports and library bodies. Checking only the outer call
+	// misses generic helpers that start a worker on a borrowed scope.
+	for _, call := range info.Calls {
+		if call != nil && call.Intrinsic == "scope.spawn" {
+			g.c.effects.scoped = true
+			break
+		}
+	}
 
 	type destructor struct {
 		file string
@@ -142,7 +184,7 @@ func programEffects(prog *resolve.Program) callEffects {
 	var destructors []destructor
 	declare := func(d *ast.FuncDecl) {
 		if fd := info.Funcs[d]; fd != nil && d.Body != nil {
-			g.funcs[fd] = g.node()
+			g.declare(fd)
 			g.order = append(g.order, fd)
 		}
 	}
@@ -163,6 +205,7 @@ func programEffects(prog *resolve.Program) callEffects {
 		}
 	}
 	escaped := map[*resolve.FuncDecl]bool{}
+	g.escaped = escaped
 	for _, f := range files {
 		g.findValues(f, escaped)
 	}
@@ -189,13 +232,12 @@ func programEffects(prog *resolve.Program) callEffects {
 		fd := g.library[i]
 		g.c.checkFunc(fd.File, fd, fd.AST.Body, false)
 	}
-	return g.solve()
+	return g
 }
 
-// solve propagates accesses against the calls until nothing changes, which
-// also covers recursion: no access is rewritten on the way, so the places
-// are finitely many.
-func (g *callGraph) solve() callEffects {
+// link connects function types to their values and generic drops to the
+// types they stand for.
+func (g *callGraph) link() map[*resolve.TypeParamType]*callNode {
 	for _, s := range g.sets {
 		for _, v := range g.members {
 			if resolve.MayMatch(s.t, v.t) {
@@ -203,7 +245,32 @@ func (g *callGraph) solve() callEffects {
 			}
 		}
 	}
-	paramDrops := g.linkDrops()
+	if !g.results || g.c.effects.handles != nil {
+		for _, call := range g.boundCalls {
+			g.boundArguments(call.site, call.info)
+		}
+	}
+	return g.linkDrops()
+}
+
+// solve propagates accesses against the calls until nothing changes, which
+// also covers recursion: no access is rewritten on the way, so the places
+// are finitely many.
+func (g *callGraph) solve(paramDrops map[*resolve.TypeParamType]*callNode) callEffects {
+	// A widened result may call any user destructor or bound method.
+	if g.unknownDrop != nil {
+		for _, n := range g.destructors {
+			g.unknownDrop.calls(n)
+		}
+		for _, d := range g.boundDrops {
+			g.unknownDrop.calls(d.node)
+		}
+		for _, fd := range g.order {
+			if implements(fd) {
+				g.unknownDrop.calls(g.funcs[fd])
+			}
+		}
+	}
 	// A call inside a generic body can destroy an open parameter while
 	// a local loan is live. Use all instantiations for this check only.
 	if len(paramDrops) != 0 {
@@ -246,7 +313,10 @@ func (g *callGraph) solve() callEffects {
 		}
 		return out
 	}
-	out := callEffects{calls: found(g.sites), releases: found(g.releases)}
+	out := callEffects{scoped: g.c.effects.scoped, calls: found(g.sites), releases: found(g.releases), handles: g.c.effects.handles}
+	if g.unknownDrop != nil {
+		out.unknownDrop = g.unknownDrop.accs
+	}
 	for tp, n := range paramDrops {
 		if len(n.accs) != 0 {
 			if out.paramDrops == nil {
@@ -405,7 +475,7 @@ func (s boundSet) visit(t resolve.Type, iface *resolve.InterfaceDecl) bool {
 // instance is a declared function with its type arguments.
 func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type, inside bool, seen boundSet) []*callNode {
 	if len(g.destructors) != 0 && len(args) != 0 && g.funcs[fd] == nil && fd.AST != nil && fd.AST.Body != nil && g.c.prog.IsStd(fd.Module) {
-		g.funcs[fd] = g.node()
+		g.declare(fd)
 		g.library = append(g.library, fd)
 	}
 	var out []*callNode
@@ -552,6 +622,32 @@ func (g *callGraph) flow(fd *resolve.FuncDecl, args []*ast.Arg) {
 	}
 }
 
+// boundArguments specializes the method's own parameters at an interface
+// call. A bound supplies the receiver separately. The implementation can
+// rename these parameters, so pair them by declaration order.
+func (g *callGraph) boundArguments(n *callNode, info *resolve.CallInfo) {
+	fd := info.Fn
+	if len(fd.TypeParams) == 0 || len(g.destructors) == 0 {
+		return
+	}
+	for _, impl := range g.order {
+		if impl.Name != fd.Name || impl.Receiver == nil || !impl.Receiver.Impls[fd.Iface] {
+			continue
+		}
+		args := map[string]resolve.Type{}
+		for i, tp := range impl.TypeParams {
+			if i < len(fd.TypeParams) {
+				if actual := info.TypeArgs[fd.TypeParams[i].Name]; actual != nil {
+					args[tp.Name] = actual
+				}
+			}
+		}
+		if len(args) != 0 {
+			n.calls(g.instance(impl, args, true, boundSet{})...)
+		}
+	}
+}
+
 // call records a call made by f. args include the receiver and the
 // capabilities, so that they line up with the parameters.
 func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []*ast.Arg) {
@@ -560,11 +656,30 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 	}
 	site := g.node()
 	g.sites[x] = site
+	g.inside(f).around(site)
+	// The closure can invoke callbacks captured from its enclosing
+	// function. These are visible at the call site inside the closure.
+	if f.parent != nil {
+		f.graphNode.around(site)
+	}
+	// Another thread can take out what these hold, and destroy it.
+	if fd := info.Fn; f.graphNode != nil && fd != nil && fd.Receiver != nil && fd.Receiver.Module == "core" && (fd.Receiver.Name == "Mutex" || fd.Receiver.Name == "Shared") {
+		for _, t := range info.TypeArgs {
+			addType(&f.graphNode.handles.shared, t)
+		}
+	}
 	g.flow(info.Fn, args)
 	for _, inside := range [2]bool{true, false} {
 		n := site
 		if !inside {
 			n = f.graphNode
+			if n != nil && g.c.effects.handles == nil && f.localScopeCall(info, args) {
+				// Keep full effects at the call site. Only this edge to
+				// the enclosing body knows the scopes will end here.
+				n = g.node()
+				n.handles.local = true
+				f.graphNode.calls(n)
+			}
 		}
 		if n == nil {
 			continue
@@ -574,6 +689,8 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 		} else {
 			if fd.Iface != nil && inside {
 				n.calls(g.impl(fd.Iface, fd.Name))
+
+				g.boundCalls = append(g.boundCalls, boundCall{site, info})
 			}
 			n.calls(g.instance(fd, info.TypeArgs, inside, boundSet{})...)
 			if info.Release {
@@ -590,6 +707,8 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 				// argument, which must not conflict with themselves.
 				if unwrapClosure(a.X) == nil || !inside {
 					n.calls(g.value(a.X, inside)...)
+				} else {
+					n.around(g.value(a.X, inside)...)
 				}
 			} else if info.Fn != nil && (g.funcs[info.Fn] == nil || g.c.prog.IsStd(info.Fn.Module)) && i < len(info.Fn.Params) {
 				// Include callbacks stored in library arguments, even when

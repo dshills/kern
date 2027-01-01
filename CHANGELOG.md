@@ -53,12 +53,13 @@ reference implementation. Both retain machine API schemas 0.2 through
 - The experimental [browser examples](https://github.com/dshills/kern/tree/v0.4.0-rc.2/examples/web-graphics)
   include interactive geometry and section views built with Kern and Wasm.
 
-### Known limitation
+### Scoped threads
 
-Both checkers can miss an access conflict when a helper drops a scoped
-thread handle and the abandoned result's destructor writes storage still
-borrowed by another worker. Explicitly join the workers and end the
-borrow before destroying the result.
+Both compilers now check whether destroying an abandoned worker result
+can write to storage another worker still borrows, including when a helper
+drops the handle. If ownership is unclear, the checker can reject safe
+code. Explicitly join the workers and end the borrow before destroying
+the result to make the ordering clear.
 
 ### Runtime
 

@@ -3,6 +3,7 @@ package check
 import (
 	"slices"
 
+	"github.com/dshills/kern/compiler/ast"
 	"github.com/dshills/kern/compiler/resolve"
 )
 
@@ -11,6 +12,7 @@ import (
 type workerLoan struct {
 	scope *resolve.Symbol
 	acc   *access
+	site  *ast.CallExpr // the spawn
 }
 
 func mergeWorkers(dst, src []workerLoan) []workerLoan {
@@ -76,24 +78,35 @@ func (st *flow) endWith(sc *bindScope, r *result) {
 	st.workers = keep
 }
 
-// Record only loans whose scope outlives this invocation. A return or
+// Record only loans and results whose scope outlives this invocation. A return or
 // error propagation can bypass the normal exit of several with-blocks.
 func (f *fn) callbackExit(st *flow) {
 	if f.parent == nil {
 		return
 	}
-	for _, w := range st.workers {
-		if f.scopeFor(w.scope) != nil {
-			continue
-		}
+	outside := func(w workerLoan) workerLoan {
 		for {
 			r := f.bindRoots[w.acc.pl.root]
 			if r == nil || !r.isAccess || r.pl.root == nil || r.pl.root == w.acc.pl.root {
-				break
+				return w
 			}
 			w = w.rebase(r)
 		}
-		f.returned = mergeWorkers(f.returned, []workerLoan{w})
+	}
+	for _, w := range st.workers {
+		if f.scopeFor(w.scope) == nil {
+			f.returned = mergeWorkers(f.returned, []workerLoan{outside(w)})
+		}
+	}
+	for _, r := range st.handles.results {
+		if f.scopeFor(r.scope) == nil {
+			later := r.later
+			r.later = nil
+			for _, w := range later {
+				r.follow([]workerLoan{outside(w)})
+			}
+			f.leftResults.add(r)
+		}
 	}
 }
 
@@ -116,7 +129,7 @@ func (f *fn) checkCarried(workers []workerLoan, uses []*access) {
 		prev := *w.acc
 		prev.start = 0
 		for _, a := range uses {
-			if conflicts(&prev, a) {
+			if !slices.Contains(a.ended, w.scope) && conflicts(&prev, a) {
 				f.errorf("ACC_CONFLICT", a.pos, "%s conflicts with a worker from an earlier iteration", describePlace(a.pl))
 				break
 			}

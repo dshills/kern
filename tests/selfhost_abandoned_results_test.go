@@ -149,6 +149,7 @@ func main() {}
 			dev := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
 			for _, place := range []string{"other", "n", "other"} {
 				edit(place)
+				assertScopedParityDiags(t, place, tc.conflict && place == "n", checkScopedParityGo(caller, "module app\nfunc touch() { "+place+" = 2u8 }\n"))
 				checkDropLoan(t, place, tc.conflict && place == "n", "caller.kern", len(header), dev, clean, args...)
 			}
 		})
@@ -243,6 +244,7 @@ func main() { e := via_cb(spawn_inner) }`, true},
 				if !strings.HasPrefix(tc.name, "iface ") {
 					start = len(header)
 				}
+				assertScopedParityDiags(t, place, tc.conflict && place == "n", checkScopedParityGo(caller, "module app\nfunc touch() { "+place+" = 2u8 }\n"))
 				checkDropLoan(t, place, tc.conflict && place == "n", "caller.kern", start, dev, clean, args...)
 			}
 		})
@@ -307,6 +309,7 @@ impl[T: Runner] Hold[T] {
 				if tc.conflict && place == "n" {
 					status = 2
 				}
+				assertScopedParityDiags(t, place, tc.conflict && place == "n", checkScopedParityGo(header+tc.src+"\n", "module app\nfunc touch() { "+place+" = 2u8 }\n"))
 				var res struct{ Files []string }
 				ds := run(status, &res, "check", "caller.kern", "touch.kern")
 				if status != 0 && (len(ds) != 1 || ds[0].Code != "ACC_CONFLICT" || ds[0].File != "caller.kern") {

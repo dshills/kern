@@ -34,7 +34,8 @@ type varState struct {
 type flow struct {
 	vars    map[*resolve.Symbol]*varState
 	workers []workerLoan
-	dead    bool // unreachable (after return/break/continue)
+	handles handleFlow // results an open scope may have to destroy
+	dead    bool       // unreachable (after return/break/continue)
 }
 
 func newFlow() *flow { return &flow{vars: map[*resolve.Symbol]*varState{}} }
@@ -42,6 +43,7 @@ func newFlow() *flow { return &flow{vars: map[*resolve.Symbol]*varState{}} }
 func (f *flow) clone() *flow {
 	n := &flow{vars: make(map[*resolve.Symbol]*varState, len(f.vars)), dead: f.dead}
 	n.workers = append(n.workers, f.workers...)
+	n.handles = f.handles.clone()
 	for k, v := range f.vars {
 		vs := *v
 		if v.fields != nil {
@@ -157,6 +159,9 @@ type access struct {
 	callee string
 	// readOnly marks the freeze of a binding that is only a view
 	readOnly bool
+	// ended are the scopes that have joined when a drop makes this access
+	// on the way out of them
+	ended []*resolve.Symbol
 }
 
 const forever = math.MaxInt32

@@ -16,25 +16,25 @@ func (f *fn) failedOutputs(st *flow, pos ast.Pos) {
 		return
 	}
 	for _, o := range slices.Backward(f.outParams) {
-		f.dropOutput(o, st.vars[o], pos)
+		f.dropOutput(st, o, st.vars[o], pos)
 	}
 }
 
 // Replacing or forwarding partial output storage destroys just its
 // initialized fields. A complete object owns its own destructor too.
-func (f *fn) dropOutput(sym *resolve.Symbol, v *varState, pos ast.Pos) {
+func (f *fn) dropOutput(st *flow, sym *resolve.Symbol, v *varState, pos ast.Pos) {
 	if v == nil || v.st == stMoved {
 		return
 	}
 	if v.st == stInit || v.outputs != nil && v.outputs.whole {
-		f.dropAccess(sym.Type, pos)
+		f.dropAccess(st, sym.Type, pos)
 		return
 	}
 	if n, ok := sym.Type.(*resolve.Named); ok {
 		for _, field := range n.Decl.Fields {
 			if v.ownsField(field.Name) {
 				_, t := resolve.FieldType(n, field.Name)
-				f.dropAccess(t, pos)
+				f.dropAccess(st, t, pos)
 			}
 		}
 	}
@@ -48,7 +48,7 @@ func (f *fn) forwardOutputs(st *flow, args []*access, ret resolve.Type) {
 			continue
 		}
 		v := st.get(a.pl.root)
-		f.dropOutput(a.pl.root, v, a.pos)
+		f.dropOutput(st, a.pl.root, v, a.pos)
 		v.st, v.fields, v.outputs = stUninit, nil, nil
 		if n, ok := ret.(*resolve.Named); !ok || n.Decl.Name != "Result" || n.Decl.Module != "core" {
 			v.st = stInit

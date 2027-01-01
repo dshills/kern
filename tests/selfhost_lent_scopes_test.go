@@ -263,6 +263,7 @@ func count_far(v: edit[Vec[Join[Res]]]) { with q := thread.scope() { w := q.spaw
 			dev := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
 			for _, place := range []string{"other", "n", "other"} {
 				edit(place)
+				assertScopedParityDiags(t, place, tc.conflict && place == "n", checkScopedParityGo(caller, "module app\nfunc touch() { "+place+" = 2u8 }\n"))
 				checkDropLoan(t, place, tc.conflict && place == "n", "caller.kern", len(pre), dev, clean, args...)
 			}
 		})
@@ -880,6 +881,7 @@ func main() { e := spawn_with_cb(make, give) }`, true},
 				dev := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
 				for _, place := range []string{"other", "n", "other"} {
 					edit(place)
+					assertScopedParityDiags(t, place, tc.conflict && place == "n", checkScopedParityGo(caller, "module app\nfunc touch() { "+place+" = 2u8 }\n"))
 					checkDropLoan(t, place, tc.conflict && place == "n", "caller.kern", 0, dev, clean, args...)
 				}
 			})

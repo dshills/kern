@@ -7512,3 +7512,19 @@ independently rebuilt identical stage 2 and 3 binaries on each machine.
 All 239 compiler tests passed with zero live allocations on both. This
 milestone covers the self-hosted compiler. The separate Go checker work
 and the exact release archives still need qualification together.
+
+### Scoped result checks in the Go compiler
+
+Both checkers now account for destruction in worker creation order. Track
+direct moves and disjoint fields so retaining a handle while replacing an
+unrelated scope stays legal. Bound recursive summaries and fall back to
+conservative effects when a generic call graph keeps expanding. The
+regressions compare diagnostics without running conflicting programs.
+
+Linux amd64 native checks over 20 alternating pairs gave median ms for
+krg 8.13 → 8.19, kcache 8.73 → 8.85, kdb 5.72 → 5.65 and the compiler
+88.97 → 87.17. Wins were 8, 9, 9 and 9. An M4 sample of the Go checker
+before the final ownership refinement gave 19.37 → 19.73, 28.57 → 29.08,
+14.63 → 14.71 and 237.41 → 239.39 ms respectively. All outputs matched.
+These are small mixed changes to check time. The reason to keep the work
+is the additional diagnostics.

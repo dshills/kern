@@ -22,6 +22,10 @@ type FieldDecl struct {
 	Pos  ast.Pos
 }
 
+// BodyParams are the owner's parameters as the body sees them when a where
+// clause adds bounds to them. Each is a copy of one in OwnerParams.
+func (f *FuncDecl) BodyParams() []*TypeParamType { return f.bodyParams }
+
 // VariantDecl is a union variant.
 type VariantDecl struct {
 	Name   string

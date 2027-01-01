@@ -34,7 +34,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 	case *ast.VarDecl:
 		sym := f.c.info.Decls[s]
 		if s.Init != nil {
-			f.consumeValue(st, s.Init)
+			f.consumeLocal(st, sym, s.Init)
 			f.finish(st, s)
 			if sym != nil {
 				st.vars[sym] = &varState{st: stInit}
@@ -48,7 +48,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		}
 		return st
 	case *ast.ShortDecl:
-		f.consumeValue(st, s.Value)
+		f.consumeLocal(st, f.c.info.Decls[s], s.Value)
 		f.finish(st, s)
 		if sym := f.c.info.Decls[s]; sym != nil {
 			st.vars[sym] = &varState{st: stInit}
@@ -94,7 +94,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		if r != nil && r.isAccess {
 			f.closeAccess(r)
 		} else {
-			f.dropTemporary(s.X, r)
+			f.dropTemporary(st, s.X, r)
 		}
 		f.finish(st, s)
 		if f.c.info.Terminates(s.X) {
@@ -253,8 +253,12 @@ func describePlace(p place) string {
 
 func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 	// RHS first (spec §4), then the target's edit access at store time.
-	f.consumeValue(st, s.Value)
+	id, _ := unparen(s.Target).(*ast.Ident)
+	f.consumeLocal(st, f.c.info.Idents[id], s.Value)
 	target := f.placeOf(st, s.Target, false)
+	if target != nil && id == nil {
+		st.handles.forgetOwner(target.root, target.path)
+	}
 	if target == nil {
 		r := f.expr(st, s.Target)
 		if r != nil && r.isAccess {
@@ -270,7 +274,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			}
 			// the projected place holds a value, which the store replaces
 			f.c.info.AssignDrop[s] = true
-			f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
+			f.dropAccess(st, valueType(f.c.info.Types[s.Target]), s.Target.Span())
 		}
 		f.finish(st, s)
 		return st
@@ -279,12 +283,13 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 	vs := st.vars[root]
 	if len(target.path) == 0 {
 		// whole-variable assignment: initializes or replaces
+		st.handles.releaseHolder(root)
 		if vs != nil {
 			vs.invalid = false
 		}
 		if vs != nil && (vs.st == stUninit || vs.st == stMoved || vs.st == stPartial) {
 			if root.Conv == ast.ConvOut {
-				f.dropOutput(root, vs, s.Target.Span())
+				f.dropOutput(st, root, vs, s.Target.Span())
 			}
 			if vs.st == stPartial {
 				t := f.tick()
@@ -292,6 +297,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			}
 			f.finish(st, s)
 			st.vars[root] = &varState{st: stInit}
+			f.assignHolder(st, root, s.Value)
 			return st
 		}
 		// A callback receives a capture as an access, even when the
@@ -300,10 +306,10 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 		_, captured := f.captureConv[root]
 		if captured || root.Kind == resolve.SymAccess || root.Kind == resolve.SymParam && (root.Conv == ast.ConvView || root.Conv == ast.ConvEdit) {
 			f.c.info.AssignDrop[s] = true
-			f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
+			f.dropAccess(st, valueType(f.c.info.Types[s.Target]), s.Target.Span())
 		} else if (vs == nil || vs.st == stInit) && !resolve.IsCopy(root.Type) && (root.Kind == resolve.SymLocal || root.Kind == resolve.SymParam) {
 			f.c.info.Drops[s] = []*resolve.Symbol{root}
-			f.dropAccess(root.Type, s.Target.Span())
+			f.dropAccess(st, root.Type, s.Target.Span())
 		}
 	} else if vs != nil && vs.st != stInit {
 		// field assignment on uninitialized or moved storage
@@ -321,7 +327,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 				f.c.info.AssignDrop[s] = true
 			}
 			if vs.ownsField(target.path[0].name) {
-				f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
+				f.dropAccess(st, valueType(f.c.info.Types[s.Target]), s.Target.Span())
 			}
 			t := f.tick()
 			f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
@@ -349,7 +355,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 		// a field or an element of an initialized value: the store
 		// replaces the value it holds
 		f.c.info.AssignDrop[s] = true
-		f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
+		f.dropAccess(st, valueType(f.c.info.Types[s.Target]), s.Target.Span())
 	}
 	t := f.tick()
 	f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
@@ -413,6 +419,10 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 			sc.bindings = append(sc.bindings, single)
 			if n, ok := single.Type.(*resolve.Named); ok && r.owned && n.Decl.Name == "Scope" && n.Decl.Module == "core" {
 				sc.scopeSym = single
+				if call := unwrapCall(s.Subject); call == nil || !isCoreMethod(f.c.info.Calls[call], "thread", "scope") {
+					// Workers can have started before the block.
+					f.leaveTypes(st, s, single, s.Subject.Span(), nil)
+				}
 			}
 			if call, ok := s.Subject.(*ast.CallExpr); ok && isCoreMethod(f.c.info.Calls[call], "Mutex", "lock") {
 				if f.guards == nil {
@@ -437,9 +447,15 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	out.endWith(sc, r)
 	for _, jump := range f.loopExits[firstJump:] {
 		jump.st.endWith(sc, r)
+		if sc.scopeSym != nil {
+			jump.st.handles.forget(sc.scopeSym)
+		}
 	}
 	if !out.dead {
 		f.c.info.Drops[s] = f.exitSyms(out, len(f.scopes)-1)
+	}
+	if sc.scopeSym != nil {
+		out.handles.forget(sc.scopeSym)
 	}
 	f.popScope()
 	return out
@@ -468,7 +484,8 @@ func (f *fn) bindAccess(sym *resolve.Symbol, r *result) {
 }
 
 func (f *fn) match(st *flow, s *ast.Match) *flow {
-	r := f.exprUse(st, s.Subject, outHandled)
+	prior := f.beforeSpawn(st, s.Subject)
+	r := f.handledUse(st, s.Subject)
 	if r != nil && r.owned && r.ownedRoot != nil {
 		t := f.tick()
 		f.accs = append(f.accs, &access{pl: place{root: r.ownedRoot}, kind: accConsume, start: t, end: t, pos: s.Subject.Span()})
@@ -489,7 +506,7 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 	if r != nil && (r.owned || s.Move) {
 		for _, arm := range s.Arms {
 			if arm.Wild {
-				f.dropAccess(r.t, arm.Pos)
+				f.dropFrom(nil, nil, s.Subject, r.t, arm.Pos)
 				break
 			}
 		}
@@ -506,15 +523,25 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 	var results []*flow
 	for _, arm := range s.Arms {
 		armSt := st.clone()
+		if arm.Variant == "Err" {
+			armSt = f.failing(armSt, &prior, s.Subject)
+			armSt.handles.settle(f.spawnOf(s.Subject))
+		}
+		// After an explicit Err, a wildcard is the success arm for both
+		// spawn arguments and fallible output initialization.
+		success := arm.Variant == "Ok" || arm.Wild && seenErr
+		if success {
+			f.joinedByWorker(armSt, s.Subject)
+		} else if arm.Wild {
+			f.failedArgs(armSt, s.Subject)
+		}
+		if r != nil && (r.owned || s.Move) {
+			f.dropUnbound(armSt, s.Subject, r.t, arm)
+		}
 		if len(outputs) != 0 {
-			// An explicit Err followed by a wildcard makes that wildcard
-			// the success arm. All output arguments share the same result.
-			success := arm.Variant == "Ok" || arm.Wild && seenErr
 			if arm.Wild && seenOk == seenErr {
 				f.errorf("INIT_OUT_RESULT_UNHANDLED", arm.Pos, "wildcard arm matches both Ok and Err of a fallible out call")
 			}
-			seenOk = seenOk || arm.Variant == "Ok"
-			seenErr = seenErr || arm.Variant == "Err"
 			for _, sym := range outputs {
 				v := armSt.get(sym)
 				v.fields = nil
@@ -525,6 +552,8 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 				}
 			}
 		}
+		seenOk = seenOk || arm.Variant == "Ok"
+		seenErr = seenErr || arm.Variant == "Err"
 		armScope := f.pushScope(arm)
 		// The subject is frozen in an arm that holds an access binding, and
 		// only there: an arm that binds nothing, or only Copy values it
@@ -686,12 +715,19 @@ func (f *fn) loopBody(entry *flow, body func(*flow) *flow, pos ast.Pos) *flow {
 // loopBodyWith is loopBody with a transfer function applied to every back
 // edge (the while condition's re-evaluation) before the comparison.
 func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*flow), pos ast.Pos, unconditional bool) *flow {
-	watching, firstUse := f.watchLoop, len(f.loopUses)
+	// A later iteration can see a different handle at the same site.
+	entry.handles.owners = nil
+	for i := range entry.handles.results {
+		entry.handles.results[i].holder = nil
+	}
+	watching, firstUse, firstEnd := f.watchLoop, len(f.loopUses), len(f.loopEnds)
 	before := len(f.c.diags)
 	f.watchLoop = f.hasWorkerScope()
 	saved := f.loopExits
 	f.loopExits = nil
-	end := body(entry.clone())
+	start := entry.clone()
+	start.handles.dropped = nil
+	end := body(start)
 	backEdges := []*flow{end}
 	var breaks []*flow
 	for _, e := range f.loopExits {
@@ -740,25 +776,32 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 			}
 		}
 	}
+	var left handleFlow
 	for _, be := range backEdges {
 		if !be.dead {
 			out.workers = mergeWorkers(out.workers, be.workers)
+			left.merge(be.handles)
 		}
 	}
 	carried := out.workers[len(entry.workers):]
+	left.sweep(entry.handles)
 	// A failing back edge (including a conflict while evaluating the
 	// condition) cannot proceed to another iteration.
 	if len(f.c.diags) == before {
 		f.checkCarried(carried, f.loopUses[firstUse:])
+		f.recheckEnds(f.loopEnds[firstEnd:], entry, &left, carried)
 	}
 	f.watchLoop = watching
 	if !watching {
 		f.loopUses = f.loopUses[:firstUse]
+		f.loopEnds = f.loopEnds[:firstEnd]
 	}
 	// Even a literal-true loop can break on a later iteration.
 	for _, exit := range breaks {
+		exit.handles.carry(entry.handles, left, slices.Concat(loansSince(exit.workers, entry.workers), carried))
 		exit.workers = mergeWorkers(exit.workers, carried)
 	}
+	out.handles.carry(entry.handles, left, carried)
 	// There is no zero-iteration edge for a literal true condition.
 	if unconditional {
 		out.dead = true
@@ -826,6 +869,13 @@ func (f *fn) join(states []*flow, pos ast.Pos) *flow {
 	out := live[0].clone()
 	for _, s := range live[1:] {
 		out.workers = mergeWorkers(out.workers, s.workers)
+		out.handles.merge(s.handles)
+		for site, owner := range out.handles.owners {
+			other := s.handles.owners[site]
+			if owner.root != other.root || !slices.Equal(owner.path, other.path) {
+				delete(out.handles.owners, site)
+			}
+		}
 		for sym, v := range out.vars {
 			w, ok := s.vars[sym]
 			if !ok {
@@ -887,9 +937,9 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 	out := st.clone()
 	out.dead = true
 	defer func() {
-		f.callbackExit(st)
 		f.endBindings(st, f.scopes)
 		f.c.info.Drops[s] = f.exitSyms(st, 0)
+		f.callbackExit(st)
 	}()
 	if s.Value == nil {
 		f.normalReturn(st, s.Pos)
