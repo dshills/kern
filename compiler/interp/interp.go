@@ -117,6 +117,8 @@ type sharedState struct {
 	socks         map[int64]*sock    // open sockets by descriptor (std/net)
 	sigSock       int64              // the descriptor that stands for the signal pipe's read end
 	sigSockOnce   sync.Once
+	signals       signalState
+	signaled      atomic.Bool
 	fileOpts      map[int64]uint32    // the OpenOptions bits each open file was opened with
 	maps          map[uint64]*fileMap // file mappings by address (std/mem)
 	nextSock      int64
@@ -292,8 +294,13 @@ func (it *Interp) fatalTrap(tr *Trap) {
 
 // fatalExit records an exit requested on a spawned thread.
 func (it *Interp) fatalExit(code exitCode) {
+	it.endProgram(code, false)
+}
+
+func (it *Interp) endProgram(code exitCode, signaled bool) {
 	it.sh.fatalOnce.Do(func() {
 		c := int32(code)
+		it.sh.signaled.Store(signaled)
 		it.sh.exit.Store(&c)
 		close(it.sh.fatalCh)
 	})

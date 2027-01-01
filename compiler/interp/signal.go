@@ -12,8 +12,9 @@ import (
 // std/signal and std/rand (specs/runtime RI1, RI2), as the hosted
 // runtime's rt_signal.c and rt_rand.c do them.
 //
-// Signals belong to the process, so their state is the package's, not an
-// interpreter's. A caught signal is recorded as a bit; os/signal delivers
+// Each interpreted program shares one signal state across its threads.
+// Concurrent test runs must not share dispositions or pending signals.
+// A caught signal is recorded as a bit; os/signal delivers
 // to a channel that one goroutine turns into bits.
 //
 // The interpreter is a Go program, and the Go runtime has its own way
@@ -25,8 +26,8 @@ import (
 // (specs/runtime RM6). Quit, User1 and User2 it asks for, and one that
 // the program neither catches nor ignores ends the process by that
 // signal; Pipe cannot be asked for (see below), so it is the program's
-// own raise of it that ends the process. A program run inside another
-// process (a test) leaves the process's signals alone.
+// own raise of it that ends the process. An embedded self-raise never sends
+// an OS signal to the host or other tests.
 //
 // An ignored signal is one the interpreter receives and drops, not one
 // the system discards: a disposition of "ignored" set in the system
@@ -37,9 +38,9 @@ import (
 
 var sigNumbers = [...]syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGPIPE, syscall.SIGCHLD}
 
-var sigs struct {
+type signalState struct {
 	mu      sync.Mutex
-	owner   *sharedState // interpreter run that currently owns process signal state
+	drop    [len(sigNumbers)]chan os.Signal // independent ignore subscriptions
 	live    bool
 	held    uint32
 	pending uint32
@@ -51,21 +52,21 @@ var sigs struct {
 	// pipe is the runtime's signal pipe (rt_signal.c): a byte is written
 	// for every arrival recorded, so that its read end is readable while
 	// one waits and a Poller can watch it (specs/std-streams R9). It is
-	// made at the first catch and kept for the life of the process.
+	// made at the first catch and kept until this run ends.
 	pipe    [2]int
 	hasPipe bool
 }
 
 // sigNote writes the byte that says "look at the bits"; a full pipe
 // already says it. The caller holds sigs.mu.
-func sigNote() {
+func (sigs *signalState) sigNote() {
 	if sigs.hasPipe {
 		_, _ = syscall.Write(sigs.pipe[1], []byte{0})
 	}
 }
 
 // sigDrain empties the pipe. The caller holds sigs.mu.
-func sigDrain() {
+func (sigs *signalState) sigDrain() {
 	if !sigs.hasPipe {
 		return
 	}
@@ -81,6 +82,7 @@ func sigDrain() {
 // signalFD is the runtime's kern_signal_fd: a descriptor of the program's
 // that stands for the pipe's read end, the same one every time.
 func signalFD(it *Interp, _ []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	sigs.mu.Lock()
 	ok, fd := sigs.hasPipe, sigs.pipe[0]
 	sigs.mu.Unlock()
@@ -101,13 +103,13 @@ var sigFatal = []os.Signal{syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT}
 // the Go runtime would treat otherwise, for a program that owns the
 // process.
 func defaultSignals(sh *sharedState) {
+	sigs := &sh.signals
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	if sigs.dflt == nil {
 		sigs.dflt = make(chan os.Signal, 64)
-		go receiveSignals(sigs.dflt, true)
+		go sigs.receiveSignals(sigs.dflt, true)
 	}
-	sigs.owner = sh
 	sigs.own = true
 	signal.Notify(sigs.dflt, sigFatal...)
 }
@@ -116,14 +118,14 @@ func defaultSignals(sh *sharedState) {
 // an interpreter-supplied default stay on sigs.dflt even during a catch.
 // A second subscription could classify the same signal as fatal after
 // the first subscription woke the waiter and the catch closed.
-func receiveSignals(ch <-chan os.Signal, defaults bool) {
+func (sigs *signalState) receiveSignals(ch <-chan os.Signal, defaults bool) {
 	for s := range ch {
 		sigs.mu.Lock()
 		fatal := false
 		for i, n := range sigNumbers {
 			if s == n {
 				if sigs.held&(1<<i) != 0 {
-					recordSignal(i)
+					sigs.recordSignal(i)
 				} else {
 					fatal = defaults && sigs.own && sigs.ignored&(1<<i) == 0
 				}
@@ -138,9 +140,9 @@ func receiveSignals(ch <-chan os.Signal, defaults bool) {
 }
 
 // recordSignal wakes both pollers and direct waiters. The caller holds sigs.mu.
-func recordSignal(i int) {
+func (sigs *signalState) recordSignal(i int) {
 	sigs.pending |= 1 << i
-	sigNote()
+	sigs.sigNote()
 	select {
 	case sigs.wake <- struct{}{}:
 	default:
@@ -164,7 +166,7 @@ func dieBySignal(sig syscall.Signal) {
 // asked for through sigs.dflt, and ignoring it is a bit the reader of
 // that channel consults: no change of what the Go runtime is asked
 // leaves a moment in which the signal would pass.
-func ownDefault(sig syscall.Signal) bool {
+func (sigs *signalState) ownDefault(sig syscall.Signal) bool {
 	if !sigs.own {
 		return false
 	}
@@ -175,10 +177,6 @@ func ownDefault(sig syscall.Signal) bool {
 	}
 	return false
 }
-
-// sigDrop receives the signals the program ignores; nothing reads it, and
-// os/signal drops what a full channel cannot take.
-var sigDrop = make(chan os.Signal, 1)
 
 func init() {
 	for k, v := range map[string]func(*Interp, []Value, callCtx) []Value{
@@ -195,29 +193,39 @@ func init() {
 	}
 }
 
-// releaseSignals ends what this program did to the process's signals: its
-// caught signals and its ignored ones go back to the Go runtime's
-// default, and a later program in this process starts clean. A concurrent
-// interpreter run that never touched signals leaves another run's state
-// untouched.
+// Stop only this run's subscriptions. Reset would also remove another
+// interpreter's notification for the same OS signal.
 func releaseSignals(sh *sharedState) {
+	sigs := &sh.signals
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
-	if sh != nil && sigs.owner != sh {
-		return
+	sigs.held, sigs.ignored, sigs.pending, sigs.live, sigs.own = 0, 0, 0, false, false
+	for i, ch := range sigs.drop {
+		if ch != nil {
+			signal.Stop(ch)
+			sigs.drop[i] = nil
+		}
 	}
 	if sigs.ch != nil {
 		signal.Stop(sigs.ch)
+		close(sigs.ch)
+		sigs.ch = nil
 	}
-	signal.Stop(sigDrop)
 	if sigs.dflt != nil {
 		signal.Stop(sigs.dflt)
+		close(sigs.dflt)
+		sigs.dflt = nil
 	}
-	sigs.owner, sigs.held, sigs.pending, sigs.ignored, sigs.live, sigs.own = nil, 0, 0, 0, false, false
-	sigDrain()
+	if sigs.hasPipe {
+		for _, fd := range sigs.pipe {
+			_ = syscall.Close(fd)
+		}
+		sigs.hasPipe = false
+	}
 }
 
 func signalOpen(it *Interp, _ []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	if sigs.live {
@@ -234,17 +242,17 @@ func signalOpen(it *Interp, _ []Value, _ callCtx) []Value {
 		}
 		sigs.pipe, sigs.hasPipe = p, true
 	}
-	sigs.owner = it.sh
 	sigs.live = true
 	if sigs.ch == nil {
 		sigs.ch = make(chan os.Signal, 64)
 		sigs.wake = make(chan struct{}, 1)
-		go receiveSignals(sigs.ch, false)
+		go sigs.receiveSignals(sigs.ch, false)
 	}
 	return i32Val(0)
 }
 
-func signalCatch(_ *Interp, a []Value, _ callCtx) []Value {
+func signalCatch(it *Interp, a []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	i := int(u64(a[0]))
 	if i < 0 || i >= len(sigNumbers) {
 		return i32Val(-int32(syscall.EINVAL))
@@ -254,27 +262,29 @@ func signalCatch(_ *Interp, a []Value, _ callCtx) []Value {
 	if sigs.held&(1<<i) != 0 {
 		return i32Val(0)
 	}
-	if !ownDefault(sigNumbers[i]) {
+	if !sigs.ownDefault(sigNumbers[i]) {
 		signal.Notify(sigs.ch, sigNumbers[i])
 	}
 	sigs.held |= 1 << i
 	return i32Val(0)
 }
 
-func signalClose(_ *Interp, _ []Value, _ callCtx) []Value {
+func signalClose(it *Interp, _ []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	sigs.mu.Lock()
 	defer sigs.mu.Unlock()
 	// a signal goes back to what it was: dropped, when the program had
-	// ignored it (sigDrop still asks for it), else the Go runtime's default
+	// ignored it (its ignore subscription remains), else the Go runtime's default
 	if sigs.ch != nil {
 		signal.Stop(sigs.ch)
 	}
 	sigs.held, sigs.pending, sigs.live = 0, 0, false
-	sigDrain()
+	sigs.sigDrain()
 	return nil
 }
 
 func signalSet(it *Interp, a []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	i, how := int(u64(a[0])), int32(a[1].(Int).Bits)
 	if i < 0 || i >= len(sigNumbers) || how < 0 || how > 1 {
 		return i32Val(-int32(syscall.EINVAL))
@@ -284,18 +294,17 @@ func signalSet(it *Interp, a []Value, _ callCtx) []Value {
 	if sigs.held&(1<<i) != 0 {
 		return i32Val(-int32(syscall.EBUSY))
 	}
-	if sigs.owner == nil {
-		sigs.owner = it.sh
-	}
 	if how == 1 {
 		sigs.ignored |= 1 << i
-		if !ownDefault(sigNumbers[i]) {
-			signal.Notify(sigDrop, sigNumbers[i])
+		if !sigs.ownDefault(sigNumbers[i]) && sigs.drop[i] == nil {
+			sigs.drop[i] = make(chan os.Signal, 1)
+			signal.Notify(sigs.drop[i], sigNumbers[i])
 		}
 	} else {
 		sigs.ignored &^= 1 << i
-		if !ownDefault(sigNumbers[i]) {
-			signal.Reset(sigNumbers[i]) // no channel asks for it any more
+		if sigs.drop[i] != nil {
+			signal.Stop(sigs.drop[i])
+			sigs.drop[i] = nil
 		}
 	}
 	return i32Val(0)
@@ -305,6 +314,7 @@ func signalSet(it *Interp, a []Value, _ callCtx) []Value {
 // order, and forgets it; it waits for one, at most the given time when
 // timed.
 func signalWait(it *Interp, a []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	mask := uint32(a[0].(Int).Bits)
 	timed := bool(a[2].(Bool))
 	var end time.Time
@@ -312,6 +322,9 @@ func signalWait(it *Interp, a []Value, _ callCtx) []Value {
 		end = time.Now().Add(time.Duration(min(a[1].(Int).Bits, uint64(1<<62))))
 	}
 	for {
+		if code, ok := it.terminated(); ok {
+			panic(exitCode(code))
+		}
 		sigs.mu.Lock()
 		for i := range sigNumbers {
 			if bit := uint32(1) << i; sigs.pending&mask&bit != 0 {
@@ -326,14 +339,13 @@ func signalWait(it *Interp, a []Value, _ callCtx) []Value {
 		// recorded from here on. The lock that guards the record also
 		// guards the byte written for it, so no arrival lies between
 		// this look and the emptying.
-		sigDrain()
+		sigs.sigDrain()
 		wake := sigs.wake
 		sigs.mu.Unlock()
 		if !timed {
 			select {
 			case <-wake:
 			case <-it.sh.fatalCh:
-				return i64Val(timedOut)
 			}
 			continue
 		}
@@ -345,12 +357,14 @@ func signalWait(it *Interp, a []Value, _ callCtx) []Value {
 		select {
 		case <-wake:
 		case <-t.C:
+		case <-it.sh.fatalCh:
 		}
 		t.Stop()
 	}
 }
 
-func signalRaise(_ *Interp, a []Value, _ callCtx) []Value {
+func signalRaise(it *Interp, a []Value, _ callCtx) []Value {
+	sigs := &it.sh.signals
 	i := int(u64(a[0]))
 	if i < 0 || i >= len(sigNumbers) {
 		return i32Val(-int32(syscall.EINVAL))
@@ -359,25 +373,29 @@ func signalRaise(_ *Interp, a []Value, _ callCtx) []Value {
 	// Apply a self-raise under the current disposition. Going through
 	// os/signal could deliver it after the catch closed or ignore was reset.
 	if sigs.held&(1<<i) != 0 {
-		recordSignal(i)
+		sigs.recordSignal(i)
 		sigs.mu.Unlock()
 		return i32Val(0)
 	}
 	ignored := sigs.ignored&(1<<i) != 0
-	fatal := sigs.own && !ignored && sigNumbers[i] != syscall.SIGCHLD
+	own := sigs.own
 	sigs.mu.Unlock()
-	if fatal {
-		// the system's default ends the program before raise returns
-		dieBySignal(sigNumbers[i])
-	}
-	if ignored || sigNumbers[i] == syscall.SIGPIPE {
+	if ignored || sigNumbers[i] == syscall.SIGCHLD {
 		return i32Val(0)
 	}
-	if err := syscall.Kill(syscall.Getpid(), sigNumbers[i]); err != nil {
-		return i32Val(-int32(errnoOf(err)))
+	if own {
+		dieBySignal(sigNumbers[i])
 	}
-	return i32Val(0)
+	// An embedded program must not signal its host. Propagate a fatal
+	// disposition to every thread and distinguish it from an explicit exit.
+	code := exitCode(128 + int(sigNumbers[i]))
+	it.endProgram(code, true)
+	status, _ := it.terminated()
+	panic(exitCode(status))
 }
+
+// Signaled distinguishes a fatal self-raise from an explicit exit.
+func (it *Interp) Signaled() bool { return it.sh.signaled.Load() }
 
 // randFill fills the buffer from the system's generator in requests of at
 // most 256 bytes, as the runtime does, so that testing.fail_random fails

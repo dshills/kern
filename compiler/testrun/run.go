@@ -903,7 +903,7 @@ func executeInterp(it *interp.Interp, out, errb *capture, timeout time.Duration,
 		if d.panic != nil {
 			return Run{}, false, fmt.Errorf("interpreter: %v", d.panic)
 		}
-		return classify(d.status, false, false, out.output(), errb.tailBytes(), time.Since(start)), it.Deadlocked(), nil
+		return classify(d.status, false, it.Signaled(), out.output(), errb.tailBytes(), time.Since(start)), it.Deadlocked(), nil
 	case <-time.After(timeout):
 		elapsed := time.Since(start)
 		out.Close()
