@@ -1,0 +1,183 @@
+//! phase: 6
+//! expect: output extrude_errors
+// std/extrude: every error that a program can reach, the order they are
+// tested in, and what rounding to f32 does to a footprint. No error may
+// change the results.
+module t
+import "std/extrude"
+import "std/linalg"
+import "std/scene"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+const two_127: f64 = extrude.max_length
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+func number(x: usize) { print_str(" "); print_u64(u64(x)) }
+
+func report(e: extrude.Error) {
+    match e {
+        TooManyPoints => print_str("TooManyPoints")
+        WorkTooSmall(n) => { print_str("WorkTooSmall"); number(n) }
+        ScratchTooSmall(n) => { print_str("ScratchTooSmall"); number(n) }
+        VerticesTooSmall(n) => { print_str("VerticesTooSmall"); number(n) }
+        UvsTooSmall(n) => { print_str("UvsTooSmall"); number(n) }
+        IndicesTooSmall(n) => { print_str("IndicesTooSmall"); number(n) }
+        Origin => print_str("Origin")
+        Height => print_str("Height")
+        NonFinite(i) => { print_str("NonFinite"); number(i) }
+        OutOfRange(i) => { print_str("OutOfRange"); number(i) }
+        Collapsed(i) => { print_str("Collapsed"); number(i) }
+        TooFewPoints(n) => { print_str("TooFewPoints"); number(n) }
+        TooLong => print_str("TooLong")
+        Collinear => print_str("Collinear")
+        SelfContact(edges) => { print_str("SelfContact"); number(edges.first); number(edges.second) }
+    }
+}
+
+struct Room { work: usize; scratch: usize; vertices: usize; uvs: usize; indices: usize }
+
+func try_with(label: view[]u8, points: view[]linalg.Vec2, solid: extrude.Prism, room: Room) {
+    var work: [12]linalg.Vec2 = zero()
+    var scratch: [36]u32 = zero()
+    var vertices: [72]scene.Vertex = zero()
+    var uvs: [72]scene.Vec2 = zero()
+    var indices: [132]u32 = zero()
+    mark := scene.uniform(77.0f32)
+    for i in 0usize..72usize {
+        vertices[i] = scene.Vertex { position: mark, normal: mark }
+        uvs[i] = scene.vec2(77.0f32, 77.0f32)
+    }
+    for i in 0usize..132usize { indices[i] = 77u32 }
+    print_str(label)
+    print_str(": ")
+    var vertices_used: usize = 0usize
+    var indices_used: usize = 0usize
+    match extrude.extrude_into(points, solid, work[0usize:room.work], scratch[0usize:room.scratch], vertices[0usize:room.vertices], uvs[0usize:room.uvs], indices[0usize:room.indices]) {
+        Ok(r) => {
+            print_str("ok")
+            number(r.corners)
+            vertices_used = r.vertices
+            indices_used = r.indices
+            for i in 0usize..r.vertices {
+                expect(scene.finite3(vertices[i].position) && scene.unit(vertices[i].normal))
+                expect(scene.finite(uvs[i].x) && scene.finite(uvs[i].y))
+            }
+            for i in 0usize..r.indices { expect(usize(indices[i]) < r.vertices) }
+        }
+        Err(e) => report(e)
+    }
+    // nothing past the result, and nothing at all after an error
+    for i in vertices_used..72usize {
+        expect(vertices[i].position == mark && vertices[i].normal == mark && uvs[i] == scene.vec2(77.0f32, 77.0f32))
+    }
+    for i in indices_used..132usize { expect(indices[i] == 77u32) }
+    println()
+}
+
+func try_at(label: view[]u8, points: view[]linalg.Vec2, solid: extrude.Prism) {
+    try_with(label, points, solid, Room { work: 12usize, scratch: 36usize, vertices: 72usize, uvs: 72usize, indices: 132usize })
+}
+
+func prism(base: f64, height: f64) -> extrude.Prism { return extrude.Prism { origin: p(0.0f64, 0.0f64), base: base, height: height } }
+
+func from(x: f64, y: f64) -> extrude.Prism { return extrude.Prism { origin: p(x, y), base: 0.0f64, height: 3.0f64 } }
+
+func try_it(label: view[]u8, points: view[]linalg.Vec2) { try_at(label, points, prism(0.0f64, 3.0f64)) }
+
+func main() -> i32 {
+    a := p(0.0f64, 0.0f64)
+    b := p(4.0f64, 0.0f64)
+    c := p(4.0f64, 4.0f64)
+    d := p(0.0f64, 4.0f64)
+    nan := infinity - infinity
+    square := [a, b, c, d]
+
+    exact := Room {
+        work: extrude.work_len(4usize),
+        scratch: extrude.scratch_len(4usize),
+        vertices: extrude.vertices_len(4usize),
+        uvs: extrude.vertices_len(4usize),
+        indices: extrude.indices_len(4usize),
+    }
+    try_with("exact room", square, prism(0.0f64, 3.0f64), exact)
+    var room: Room = exact
+    room.work = room.work - 1usize
+    try_with("short work", square, prism(0.0f64, 3.0f64), room)
+    room = exact
+    room.scratch = room.scratch - 1usize
+    try_with("short scratch", square, prism(0.0f64, 3.0f64), room)
+    room = exact
+    room.vertices = room.vertices - 1usize
+    try_with("short vertices", square, prism(0.0f64, 3.0f64), room)
+    room = exact
+    room.uvs = room.uvs - 1usize
+    try_with("short uvs", square, prism(0.0f64, 3.0f64), room)
+    room = exact
+    room.indices = room.indices - 1usize
+    try_with("short indices", square, prism(nan, nan), room)
+
+    try_at("nan origin", square, from(nan, 0.0f64))
+    try_at("infinite origin", square, from(0.0f64, -infinity))
+    try_at("no height", square, prism(1.0f64, 0.0f64))
+    try_at("negative height", square, prism(1.0f64, -1.0f64))
+    try_at("nan height", square, prism(1.0f64, nan))
+    try_at("infinite height", square, prism(1.0f64, infinity))
+    try_at("nan base", square, prism(nan, 1.0f64))
+    try_at("base past f32", square, prism(-4.0f64 * two_127, 4.0f64 * two_127))
+    try_at("top past f32", square, prism(two_127, two_127))
+    try_at("height lost to rounding", square, prism(16777216.0f64, 1.0f64))
+    try_at("height kept by rounding", square, prism(16777216.0f64, 2.0f64))
+    try_at("tallest", square, prism(-0.5f64 * two_127, two_127))
+    try_at("too tall", square, prism(-0.75f64 * two_127, 1.5f64 * two_127))
+
+    try_it("no points", square[0usize:0usize])
+    s1 := [a, a, a]
+    try_it("one place", s1)
+    s2 := [a, b, b, a]
+    try_it("two places", s2)
+    s3 := [a, b, p(4.0f64, nan), p(infinity, 0.0f64)]
+    try_it("nan", s3)
+    s4 := [a, p(-infinity, 0.0f64), c]
+    try_it("infinity", s4)
+    s5 := [a, b, p(4.0f64, 2.0f64 * two_127)]
+    try_it("past f32", s5)
+    s6 := [a, b, p(4.0f64, 2.0f64 * two_127 * two_127)]
+    try_at("far past f32", s6, from(0.0f64, 1.0f64))
+    s7 := [a, p(0.25f64 * two_127, 0.0f64), p(0.25f64 * two_127, 0.25f64 * two_127), p(0.0f64, 0.25f64 * two_127)]
+    try_it("longest outline", s7)
+    s8 := [a, p(two_127, 0.0f64), p(two_127, two_127), p(0.0f64, two_127)]
+    try_it("too long", s8)
+    s9 := [a, p(1.0f64, 1.0f64), c]
+    try_it("flat", s9)
+
+    // repeated points must not shift the edges that are named
+    bow := [a, a, c, c, b, d, a]
+    try_it("bow tie", bow)
+    spike := [a, b, b, p(6.0f64, 0.0f64), b, c, d]
+    try_it("spike", spike)
+    pinch := [a, b, p(2.0f64, 2.0f64), c, d, p(2.0f64, 2.0f64)]
+    try_it("corner visited twice", pinch)
+
+    // a shed of 4 by 3 in map coordinates, where f32 has steps of 1/2
+    east := 4649776.5f64
+    shed := [p(east, 500000.0f64), p(east + 4.0f64, 500000.0f64), p(east + 4.0f64, 500003.0f64), p(east + 0.125f64, 500003.0f64), p(east, 500003.0f64)]
+    try_it("map coordinates", shed)
+    try_at("near origin", shed, from(east, 500000.0f64))
+    // points[3] is not a copy of points[0], and only rounds to one
+    tiny := 1.0f64 / 1073741824.0f64
+    nearly := [p(1.0f64, 1.0f64), b, c, p(1.0f64, 1.0f64 + tiny)]
+    try_it("nearly closed", nearly)
+    closed := [p(1.0f64, 1.0f64), b, c, p(1.0f64, 1.0f64)]
+    try_it("closed", closed)
+    // a dent that stops short of the wall, by less than an f32 can say
+    dent := [a, b, c, p(1.0f64, 2.0f64 * tiny / 8.0f64), d]
+    try_it("dent", dent)
+    touch := [p(-4.0f64, 1.0f64), p(4.0f64, 1.0f64), p(4.0f64, 5.0f64), p(0.0f64, 1.0f64 + tiny), p(-4.0f64, 5.0f64)]
+    try_it("dent rounded to the wall", touch)
+    // the smallest f32 steps
+    least := 1.0f64 / two_127 / 4194304.0f64
+    speck := [a, p(least, 0.0f64), p(0.0f64, least)]
+    try_it("smallest", speck)
+    return 0i32
+}

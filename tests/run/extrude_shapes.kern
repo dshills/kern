@@ -1,0 +1,158 @@
+//! phase: 6
+//! expect: output extrude_shapes
+// std/extrude: one small mesh in full, then building footprints in both
+// windings, from several starting points and with repeated points. Each mesh
+// is checked for its area, volume, closure, normals and texture coordinates,
+// and both windings must give the same walls. Coordinates are small multiples
+// of 1/4, so areas and volumes are exact.
+module t
+import "std/extrude"
+import "std/linalg"
+import "std/scene"
+import "std/str"
+
+struct Mesh {
+    work: [32]linalg.Vec2
+    scratch: [96]u32
+    vertices: [192]scene.Vertex
+    uvs: [192]scene.Vec2
+    indices: [384]u32
+}
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+func number(x: f64) {
+    s := str.String.new()
+    s.push_str(" ")
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func build(points: view[]linalg.Vec2, solid: extrude.Prism, mesh: edit[Mesh]) -> extrude.Extrusion {
+    match extrude.extrude_into(points, solid, mesh.work, mesh.scratch, mesh.vertices, mesh.uvs, mesh.indices) {
+        Ok(r) => return r
+        Err(e) => trap()
+    }
+}
+
+func minus(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 { return scene.xyz(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+func near(a: f64, b: f64) -> bool { return a - b < 0.00001f64 && b - a < 0.00001f64 }
+
+func verify(mesh: view[Mesh], r: extrude.Extrusion, area: f64, height: f64) {
+    m := r.corners
+    expect(r.vertices == 6usize * m)
+    expect(r.indices == 12usize * m - 12usize)
+    var roof: f64 = 0.0f64
+    var floor: f64 = 0.0f64
+    var volume: f64 = 0.0f64
+    for t in 0usize..r.indices / 3usize {
+        corners := [usize(mesh.indices[3usize * t]), usize(mesh.indices[3usize * t + 1usize]), usize(mesh.indices[3usize * t + 2usize])]
+        a := mesh.vertices[corners[0usize]]
+        b := mesh.vertices[corners[1usize]]
+        c := mesh.vertices[corners[2usize]]
+        ab := minus(b.position, a.position)
+        ac := minus(c.position, a.position)
+        twice := scene.cross(ab, ac)
+        size := sqrt(scene.dot64(twice, twice))
+        // one normal for the face, and the triangle winds around it
+        expect(a.normal == b.normal && a.normal == c.normal && scene.unit(a.normal))
+        expect(size > 0.0f64 && near(scene.dot64(twice, a.normal) / size, 1.0f64))
+        // texture coordinates keep the area, and are not mirrored
+        p0 := mesh.uvs[corners[0usize]]
+        p1 := mesh.uvs[corners[1usize]]
+        p2 := mesh.uvs[corners[2usize]]
+        flat := (f64(p1.x) - f64(p0.x)) * (f64(p2.y) - f64(p0.y)) - (f64(p2.x) - f64(p0.x)) * (f64(p1.y) - f64(p0.y))
+        expect(near(flat / size, 1.0f64))
+        if a.normal.y == 1.0f32 { roof = roof + 0.5f64 * size }
+        if a.normal.y == -1.0f32 { floor = floor + 0.5f64 * size }
+        volume = volume + scene.dot64(a.position, scene.cross(b.position, c.position)) / 6.0f64
+        // each edge meets one that runs the other way at the same positions
+        for k in 0usize..3usize {
+            from := mesh.vertices[corners[k]].position
+            to := mesh.vertices[corners[(k + 1usize) % 3usize]].position
+            var opposite: usize = 0usize
+            for s in 0usize..r.indices / 3usize {
+                for j in 0usize..3usize {
+                    first := mesh.vertices[usize(mesh.indices[3usize * s + j])].position
+                    second := mesh.vertices[usize(mesh.indices[3usize * s + (j + 1usize) % 3usize])].position
+                    if first == to && second == from { opposite = opposite + 1usize }
+                }
+            }
+            expect(opposite == 1usize)
+        }
+    }
+    expect(roof == area && floor == area)
+    expect(near(volume, area * height))
+}
+
+// turned writes points from `start` on, backwards if asked, each twice, and
+// closes the ring.
+func turned(points: view[]linalg.Vec2, start: usize, backwards: bool, all: edit[]linalg.Vec2) -> usize {
+    n := len(points)
+    for i in 0usize..n + 1usize {
+        var k: usize = (start + i) % n
+        if backwards { k = (start + n - i) % n }
+        all[2usize * i] = points[k]
+        all[2usize * i + 1usize] = points[k]
+    }
+    return 2usize * n + 2usize
+}
+
+func show(label: view[]u8, points: view[]linalg.Vec2, area: f64, clockwise: bool) {
+    solid := extrude.Prism { origin: p(1.0f64, -2.0f64), base: -0.5f64, height: 8.0f64 }
+    print_str(label)
+    print_str(":")
+    var mesh: Mesh = zero()
+    r := build(points, solid, mesh)
+    expect(r.corners == len(points) && r.clockwise == clockwise)
+    verify(mesh, r, area, 8.0f64)
+    number(f64(r.corners))
+    number(f64(r.vertices))
+    number(f64(r.indices))
+    number(f64(mesh.uvs[r.vertices - 3usize].x))
+    if r.clockwise { print_str(" clockwise") }
+    println()
+    for start in 0usize..len(points) {
+        var all: [32]linalg.Vec2 = zero()
+        var one: Mesh = zero()
+        var other: Mesh = zero()
+        n := turned(points, start, false, all)
+        a := build(all[0usize:n], solid, one)
+        verify(one, a, area, 8.0f64)
+        n = turned(points, start, true, all)
+        b := build(all[0usize:n], solid, other)
+        verify(other, b, area, 8.0f64)
+        expect(a.corners == r.corners && b.corners == r.corners && a.clockwise == clockwise && b.clockwise != clockwise)
+        for i in 0usize..a.vertices {
+            expect(one.vertices[i] == other.vertices[i] && one.uvs[i] == other.uvs[i])
+        }
+    }
+}
+
+func main() -> i32 {
+    // a 3 by 4 right triangle, clockwise, whose mesh is printed in full
+    triangle := [p(10.0f64, 20.0f64), p(10.0f64, 23.0f64), p(14.0f64, 20.0f64), p(10.0f64, 20.0f64)]
+    var mesh: Mesh = zero()
+    r := build(triangle, extrude.Prism { origin: p(10.0f64, 20.0f64), base: 1.0f64, height: 2.0f64 }, mesh)
+    for i in 0usize..r.vertices {
+        v := mesh.vertices[i]
+        for x in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, mesh.uvs[i].x, mesh.uvs[i].y] { number(f64(x)) }
+        println()
+    }
+    for i in 0usize..r.indices { number(f64(mesh.indices[i])) }
+    println()
+
+    house := [p(0.0f64, 0.0f64), p(12.0f64, 0.0f64), p(12.0f64, 8.5f64), p(0.0f64, 8.5f64)]
+    show("house", house, 102.0f64, false)
+    // points in the middle of two walls
+    ell := [p(0.0f64, 0.0f64), p(0.0f64, 5.0f64), p(0.0f64, 10.0f64), p(4.0f64, 10.0f64), p(4.0f64, 4.0f64), p(9.0f64, 4.0f64), p(9.0f64, 0.0f64), p(3.0f64, 0.0f64)]
+    show("L with straight corners", ell, 60.0f64, true)
+    court := [p(0.0f64, 0.0f64), p(20.0f64, 0.0f64), p(20.0f64, 15.0f64), p(14.0f64, 15.0f64), p(14.0f64, 6.0f64), p(6.0f64, 6.0f64), p(6.0f64, 15.0f64), p(0.0f64, 15.0f64)]
+    show("U with a court", court, 228.0f64, false)
+    church := [p(0.0f64, 4.0f64), p(10.0f64, 4.0f64), p(10.0f64, 0.0f64), p(15.0f64, 0.0f64), p(15.0f64, 4.0f64), p(20.0f64, 4.0f64), p(23.0f64, 7.0f64), p(20.0f64, 10.0f64), p(15.0f64, 10.0f64), p(15.0f64, 14.0f64), p(10.0f64, 14.0f64), p(10.0f64, 10.0f64), p(0.0f64, 10.0f64)]
+    show("church with an apse", church, 169.0f64, false)
+    bay := [p(0.25f64, 0.0f64), p(0.25f64, 9.75f64), p(7.0f64, 9.75f64), p(7.0f64, 7.0f64), p(8.5f64, 5.5f64), p(8.5f64, 3.5f64), p(7.0f64, 2.0f64), p(7.0f64, 0.0f64), p(4.0f64, 0.0f64), p(3.0f64, 1.0f64), p(2.0f64, 0.0f64)]
+    show("terrace with a bay", bay, 70.0625f64, true)
+    return 0i32
+}

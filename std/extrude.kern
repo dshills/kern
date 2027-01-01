@@ -1,0 +1,264 @@
+// std/extrude: closed meshes for buildings, from simple footprints, convex
+// or concave. Imported with `import "std/extrude"`; every declaration is
+// exported (spec/types.md §1).
+//
+// Everything here is safe Kern in the caller's slices: nothing allocates,
+// and nothing needs a host. Vertices, texture coordinates and indices have
+// the types std/scene writes.
+//
+//     solid := extrude.Prism { origin: corner, base: 0.0f64, height: 12.5f64 }
+//     match extrude.extrude_into(outline, solid, work, scratch, vertices, uvs, indices) {
+//         Ok(m) => w.indexed_uv(shape, vertices[0usize:m.vertices], indices[0usize:m.indices], uvs[0usize:m.vertices])?
+//         Err(e) => report(e)
+//     }
+//
+// The footprint is a ring of linalg.Vec2 in plan, x to the east and y to the
+// north, in either winding and without holes. The mesh has y up, as
+// std/scene does: plan point (x, y) at height h is at (x, h, -y), after
+// subtracting the origin.
+//
+// A point equal to the one before it is skipped, and so is a closing copy of
+// points[0]. The m points left are the corners, points along a straight wall
+// included. Corners are numbered counter-clockwise seen from above, from
+// points[0], whatever the input's winding. In the result:
+//
+//   - vertices[0:m] are the roof, [m:2 * m] the floor, and four from
+//     2 * m + 4 * i are the wall from corner i to the next: bottom left,
+//     bottom right, top right, top left, seen from outside.
+//   - indices hold the roof, then the floor, 3 * (m - 2) each, then 6 for
+//     each wall. Triangles are counter-clockwise seen from outside.
+//   - Faces share no vertices, so every edge is hard, and normals are those
+//     of the faces. Vertices that meet have equal positions, so the mesh is
+//     closed without cracks.
+//   - Texture coordinates are lengths in the footprint's unit. On walls u
+//     runs along the outline from corner 0, and v up from the base. On the
+//     roof they are the plan's (x, y), on the floor (x, -y). No face is
+//     mirrored.
+//
+// Coordinates are rounded to f32 before anything is decided about them, so
+// it is the mesh itself that is known to be sound, not a more precise
+// outline that rounding could fold over.
+module extrude
+
+import "std/linalg"
+import "std/scene"
+import "std/triangulate"
+
+// Error is why a footprint was not extruded.
+union Error {
+    // The points could give more vertices than a u32 can name.
+    TooManyPoints
+    // A slice is shorter than this: its *_len for the footprint.
+    WorkTooSmall(usize)
+    ScratchTooSmall(usize)
+    VerticesTooSmall(usize)
+    UvsTooSmall(usize)
+    IndicesTooSmall(usize)
+    // The origin has a NaN or an infinity.
+    Origin
+    // The height is not positive, or the base or the top is not a finite
+    // f32, or both round to the same one, or they are more than max_length
+    // apart.
+    Height
+    // points[i] has a NaN or an infinity.
+    NonFinite(usize)
+    // points[i] less the origin does not fit in f32.
+    OutOfRange(usize)
+    // points[i] and the corner after or before it are different, but round
+    // to the same f32 position. An origin near the footprint prevents it.
+    Collapsed(usize)
+    // The ring has this many corners; a footprint needs 3.
+    TooFewPoints(usize)
+    // The outline is longer than max_length.
+    TooLong
+    // All corners are on one line, once rounded.
+    Collinear
+    // Two edges cross, touch or overlap away from a shared corner, once
+    // rounded. They are named by the points they start at.
+    SelfContact(triangulate.EdgePair)
+}
+
+// Prism says where the footprint goes. origin is a plan position that
+// becomes x = 0, z = 0. It is subtracted in f64, so map coordinates keep
+// their digits if it is near the footprint. The floor is at y = base and the
+// roof at y = base + height.
+struct Prism { origin: linalg.Vec2; base: f64; height: f64 }
+
+// Extrusion describes what extrude_into wrote: vertices[0:vertices], as many
+// uvs, and indices[0:indices]. corners is m above, and clockwise the winding
+// of the input, seen from above.
+struct Extrusion { corners: usize; vertices: usize; indices: usize; clockwise: bool }
+
+// max_length is 2^127, about 1.7e38. Shorter lengths fit in f32 as texture
+// coordinates.
+const max_length: f64 = 170141183460469231731687303715884105728.0f64
+
+// The room extrude_into asks for, for n points.
+func work_len(n: usize) -> usize { return n }
+func scratch_len(n: usize) -> usize { return triangulate.scratch_len(n) }
+func vertices_len(n: usize) -> usize { return 6usize * n }
+func indices_len(n: usize) -> usize { return 2usize * triangulate.indices_len(n) + 6usize * n }
+
+// extrude_into writes the mesh of a footprint to the front of vertices, uvs
+// and indices. uvs needs as many elements as vertices. Longer slices are
+// fine, and what any of them held does not matter. On an error vertices, uvs
+// and indices are unchanged; work and scratch may be left with anything.
+func extrude_into(points: view[]linalg.Vec2, solid: Prism, work: edit[]linalg.Vec2, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Extrusion, Error] {
+    n := len(points)
+    if n > 4294967295usize / 6usize { return Err(TooManyPoints) }
+    if len(work) < work_len(n) { return Err(WorkTooSmall(work_len(n))) }
+    if len(scratch) < scratch_len(n) { return Err(ScratchTooSmall(scratch_len(n))) }
+    if len(vertices) < vertices_len(n) { return Err(VerticesTooSmall(vertices_len(n))) }
+    if len(uvs) < vertices_len(n) { return Err(UvsTooSmall(vertices_len(n))) }
+    if len(indices) < indices_len(n) { return Err(IndicesTooSmall(indices_len(n))) }
+
+    if !solid.origin.is_finite() { return Err(Origin) }
+    bottom := f32(solid.base)
+    top := f32(solid.base + solid.height)
+    if !(solid.height > 0.0f64) || !scene.finite(bottom) || !scene.finite(top) { return Err(Height) }
+    rise := f64(top) - f64(bottom)
+    if !(rise > 0.0f64 && rise <= max_length) { return Err(Height) }
+
+    m := corners_into(points, solid.origin, work)?
+    if m < 3usize { return Err(TooFewPoints(m)) }
+    if perimeter(work[0usize:m]) > max_length { return Err(TooLong) }
+
+    // The roof. Nothing else is written until this has succeeded.
+    var cap: usize = 0usize
+    var clockwise: bool = false
+    match triangulate.triangulate_into(work[0usize:m], scratch, indices) {
+        Ok(r) => {
+            cap = r.count
+            clockwise = r.clockwise
+        }
+        Err(e) => {
+            match e {
+                Collinear => return Err(Collinear)
+                SelfContact(edges) => return Err(SelfContact(triangulate.EdgePair {
+                    first: corner_source(points, edges.first),
+                    second: corner_source(points, edges.second),
+                }))
+                // the corners are distinct f32 numbers, and the room is known
+                _ => trap_kind(unreachable)
+            }
+        }
+    }
+    if clockwise {
+        // corner 0 stays and the others change places
+        for i in 1usize..(m + 1usize) / 2usize { swap_at(work, i, m - i) }
+        for i in 0usize..cap {
+            if indices[i] != 0u32 { indices[i] = u32(m) - indices[i] }
+        }
+    }
+
+    // The floor is the roof seen from the other side.
+    for i in 0usize..cap / 3usize {
+        indices[cap + 3usize * i] = u32(m) + indices[3usize * i]
+        indices[cap + 3usize * i + 1usize] = u32(m) + indices[3usize * i + 2usize]
+        indices[cap + 3usize * i + 2usize] = u32(m) + indices[3usize * i + 1usize]
+    }
+    for i in 0usize..m {
+        p := work[i]
+        vertices[i] = scene.Vertex { position: place(p, top), normal: scene.xyz(0.0f32, 1.0f32, 0.0f32) }
+        uvs[i] = scene.vec2(f32(p.x), f32(p.y))
+        vertices[m + i] = scene.Vertex { position: place(p, bottom), normal: scene.xyz(0.0f32, -1.0f32, 0.0f32) }
+        uvs[m + i] = scene.vec2(f32(p.x), opposite(p.y))
+    }
+
+    var along: f64 = 0.0f64
+    for i in 0usize..m {
+        a := work[i]
+        b := work[following(i, m)]
+        edge := b.subtract(a)
+        size := sqrt(edge.length_sq())
+        // the outside is to the right of the edge, at (edge.y, -edge.x) in plan
+        normal := scene.xyz(f32(edge.y / size), 0.0f32, f32(edge.x / size))
+        left := f32(along)
+        along = along + size
+        right := f32(along)
+        v := 2usize * m + 4usize * i
+        vertices[v] = scene.Vertex { position: place(a, bottom), normal: normal }
+        vertices[v + 1usize] = scene.Vertex { position: place(b, bottom), normal: normal }
+        vertices[v + 2usize] = scene.Vertex { position: place(b, top), normal: normal }
+        vertices[v + 3usize] = scene.Vertex { position: place(a, top), normal: normal }
+        uvs[v] = scene.vec2(left, 0.0f32)
+        uvs[v + 1usize] = scene.vec2(right, 0.0f32)
+        uvs[v + 2usize] = scene.vec2(right, f32(rise))
+        uvs[v + 3usize] = scene.vec2(left, f32(rise))
+        quad := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        for k in 0usize..6usize { indices[2usize * cap + 6usize * i + k] = u32(v) + quad[k] }
+    }
+    return Ok(Extrusion { corners: m, vertices: 6usize * m, indices: 2usize * cap + 6usize * m, clockwise: clockwise })
+}
+
+func same(a: linalg.Vec2, b: linalg.Vec2) -> bool { return a.x == b.x && a.y == b.y }
+
+func following(i: usize, m: usize) -> usize {
+    if i + 1usize == m { return 0usize }
+    return i + 1usize
+}
+
+// opposite is -y without a negative zero.
+func opposite(y: f64) -> f32 { return f32(0.0f64 - y) }
+
+// place is the position of a corner, already rounded, at height y.
+func place(p: linalg.Vec2, y: f32) -> scene.Vec3 { return scene.xyz(f32(p.x), y, opposite(p.y)) }
+
+// rounded is p less the origin in f32 precision, perhaps infinite.
+func rounded(p: linalg.Vec2, origin: linalg.Vec2) -> linalg.Vec2 {
+    d := p.subtract(origin)
+    return linalg.vec2(f64(f32(d.x)), f64(f32(d.y)))
+}
+
+// corners_into writes the rounded corners to the front of corners and
+// returns how many there are. Repeats are found before rounding, as
+// corner_source does, and no two neighbours may become equal by it.
+func corners_into(points: view[]linalg.Vec2, origin: linalg.Vec2, corners: edit[]linalg.Vec2) -> Result[usize, Error] {
+    n := len(points)
+    for i in 0usize..n {
+        if !points[i].is_finite() { return Err(NonFinite(i)) }
+        if !rounded(points[i], origin).is_finite() { return Err(OutOfRange(i)) }
+    }
+    if n == 0usize { return Ok(0usize) }
+    corners[0usize] = rounded(points[0usize], origin)
+    var last: usize = 0usize
+    var m: usize = 1usize
+    for i in 1usize..n {
+        if !same(points[i], points[last]) {
+            p := rounded(points[i], origin)
+            if same(p, corners[m - 1usize]) { return Err(Collapsed(i)) }
+            corners[m] = p
+            last = i
+            m = m + 1usize
+        }
+    }
+    // the closing run, unless it only rounds to points[0]
+    if m > 1usize && same(corners[m - 1usize], corners[0usize]) {
+        if !same(points[last], points[0usize]) { return Err(Collapsed(last)) }
+        m = m - 1usize
+    }
+    return Ok(m)
+}
+
+// corner_source is the first of the points that gave corner k.
+func corner_source(points: view[]linalg.Vec2, k: usize) -> usize {
+    var last: usize = 0usize
+    var found: usize = 0usize
+    for i in 1usize..len(points) {
+        if found == k { break }
+        if !same(points[i], points[last]) {
+            last = i
+            found = found + 1usize
+        }
+    }
+    return last
+}
+
+// perimeter is the length of the closed outline. Squares of f32 numbers
+// neither overflow nor vanish in f64.
+func perimeter(corners: view[]linalg.Vec2) -> f64 {
+    m := len(corners)
+    var total: f64 = 0.0f64
+    for i in 0usize..m { total = total + sqrt(corners[following(i, m)].subtract(corners[i]).length_sq()) }
+    return total
+}

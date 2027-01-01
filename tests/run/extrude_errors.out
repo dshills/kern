@@ -1,0 +1,39 @@
+exact room: ok 4
+short work: WorkTooSmall 4
+short scratch: ScratchTooSmall 12
+short vertices: VerticesTooSmall 24
+short uvs: UvsTooSmall 24
+short indices: IndicesTooSmall 36
+nan origin: Origin
+infinite origin: Origin
+no height: Height
+negative height: Height
+nan height: Height
+infinite height: Height
+nan base: Height
+base past f32: Height
+top past f32: Height
+height lost to rounding: Height
+height kept by rounding: ok 4
+tallest: ok 4
+too tall: Height
+no points: TooFewPoints 0
+one place: TooFewPoints 1
+two places: TooFewPoints 2
+nan: NonFinite 2
+infinity: NonFinite 1
+past f32: OutOfRange 2
+far past f32: OutOfRange 2
+longest outline: ok 4
+too long: TooLong
+flat: Collinear
+bow tie: SelfContact 0 4
+spike: SelfContact 0 3
+corner visited twice: SelfContact 1 4
+map coordinates: Collapsed 4
+near origin: ok 5
+nearly closed: Collapsed 3
+closed: ok 3
+dent: ok 5
+dent rounded to the wall: SelfContact 0 2
+smallest: ok 3

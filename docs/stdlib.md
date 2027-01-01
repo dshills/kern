@@ -813,6 +813,7 @@ write into a caller-owned buffer instead.
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals and tangents](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
 | `std/triangulate` | Hosted & freestanding | [Triangulation](triangulate.md) for simple concave polygons in either winding, retaining collinear boundary vertices. |
+| `std/extrude` | Hosted & freestanding | [Closed building meshes](extrude.md) from concave footprints with hard edges and continuous wall UVs. |
 | `std/frustum` | Hosted & freestanding | [View frustum culling](frustum.md) for points, spheres and boxes in WebGL and WebGPU clip space. |
 | `std/texture` | Hosted & freestanding | [RGBA8 mipmaps](texture.md) with linear-light filtering and alpha handling in caller-owned buffers. |
 | `std/atlas` | Hosted & freestanding | [Texture atlas packing](atlas.md) with gutters, optional rotation, multiple pages and pixel-center UVs. |
