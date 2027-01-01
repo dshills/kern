@@ -36,4 +36,17 @@ func test_parity_rejects_stale_bounds_and_shifted_ranges() {
     expect(!parity(original, original, first, shifted))
 }
 
-func test_flight() { measure(16usize, 4usize, 8usize, 1usize) }
+func test_cutoff() {
+    expect(!prefer_full(128usize, 95usize, 95usize))
+    expect(prefer_full(128usize, 0usize, 96usize))
+    expect(prefer_full(128usize, 96usize, 4usize))
+}
+
+func test_flight() {
+    local := [4usize]
+    broad := [14usize]
+    mixed := [4usize, 14usize, 2usize, 4usize]
+    expect(measure(16usize, local, 1usize, 8usize, 1usize) == 0usize)
+    expect(measure(16usize, broad, 1usize, 8usize, 1usize) == 8usize)
+    expect(measure(16usize, mixed, 1usize, 8usize, 1usize) == 4usize)
+}

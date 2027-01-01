@@ -161,7 +161,21 @@ func field(n: usize) {
     print_str(",")
 }
 
-func measure(n: usize, side: usize, count: usize, rounds: usize) {
+// Terrain-specific heuristic. Both restoring and lifting change bounds.
+func prefer_full(n: usize, previous: usize, side: usize) -> bool {
+    cutoff := n - n / 4usize
+    return previous >= cutoff || side >= cutoff
+}
+
+func apply_subset(vertices: view[]scene.Vertex, mapping: view[]u32, groups: edit[]meshlet.Cluster,
+                  batch: edit[]meshlet.Cluster, ids: view[]usize) {
+    for j in 0usize..len(ids) { batch[j] = groups[ids[j]] }
+    update(vertices, mapping, batch[0usize:len(ids)])
+    for j in 0usize..len(ids) { groups[ids[j]] = batch[j] }
+}
+
+// Repeat the schedule, holding each patch size for dwell frames.
+func measure(n: usize, sides: view[]usize, dwell: usize, count: usize, rounds: usize) -> usize {
     base := terrain(n)
     vertices := terrain(n)
     indices := cells(n, 4usize)
@@ -180,6 +194,8 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
     full.resize(k, zero())
     var subset: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
     subset.resize(k, zero())
+    var adaptive: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    adaptive.resize(k, zero())
     var batch: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
     batch.resize(k, zero())
     var mapping: Vec[u32] = Vec[u32].new()
@@ -193,13 +209,13 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
     var ids: Vec[usize] = Vec[usize].new()
     ids.resize(k, zero())
     var edits: Vec[usize] = Vec[usize].new()
-    edits.resize(2usize*side*side, zero())
+    edits.resize(2usize*n*n, zero())
     var expected: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
     expected.resize(k, zero())
     var actual: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
     actual.resize(k, zero())
     for j in 0usize..used.vertices { mapping.as_edit()[j] = remap.as_view()[j] }
-    area := side * side
+    full_frames := 0usize
     for round in 0usize..rounds {
         setup := now_ns()
         invert(reference.as_view()[0usize:k], mapping.as_view(), offsets.as_edit(), owners.as_edit())
@@ -208,22 +224,28 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
         for j in 0usize..k {
             full.as_edit()[j] = reference.as_view()[j]
             subset.as_edit()[j] = reference.as_view()[j]
+            adaptive.as_edit()[j] = reference.as_view()[j]
         }
         build_ns := 0u64
         full_ns := 0u64
         find_ns := 0u64
         subset_ns := 0u64
+        adaptive_ns := 0u64
+        full_frames = 0usize
+        previous := 0usize
         touched := 0usize
         runs := 0usize
         for frame in 0usize..count {
+            side := sides[(frame / dwell) % len(sides)]
+            area := side * side
+            writes := area + previous * previous
             if frame > 0usize {
-                patch(vertices.as_edit(), base.as_view(), n, side, frame - 1usize, count, 0.0f32, edits.as_edit()[area:2usize * area])
+                patch(vertices.as_edit(), base.as_view(), n, previous, frame - 1usize, count, 0.0f32, edits.as_edit()[area:writes])
             }
             patch(vertices.as_edit(), base.as_view(), n, side, frame, count, 9.0f32 + f32(frame % 7usize), edits.as_edit()[0usize:area])
-            writes := 2usize * area
-            if frame == 0usize { writes = area }
-            for step in 0usize..3usize {
-                method := (frame + round + step) % 3usize
+            // Balance position and immediate predecessor over four rotations.
+            for step in [0usize, 1usize, 3usize, 2usize] {
+                method := (frame + round + step) % 4usize
                 start := now_ns()
                 if method == 0usize {
                     c := rebuild(vertices.as_view(), indices.as_view(), reference.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
@@ -232,17 +254,25 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
                 } else if method == 1usize {
                     update(vertices.as_view(), mapping.as_view(), full.as_edit())
                     full_ns = full_ns + (now_ns() - start)
+                } else if method == 3usize && prefer_full(n, previous, side) {
+                    update(vertices.as_view(), mapping.as_view(), adaptive.as_edit())
+                    adaptive_ns = adaptive_ns + (now_ns() - start)
+                    full_frames = full_frames + 1usize
                 } else {
                     marked := discover(edits.as_view()[0usize:writes], offsets.as_view(), owners.as_view(), seen.as_edit(), ids.as_edit())
                     middle := now_ns()
-                    for j in 0usize..marked { batch.as_edit()[j] = subset.as_view()[ids.as_view()[j]] }
-                    update(vertices.as_view(), mapping.as_view(), batch.as_edit()[0usize:marked])
-                    for j in 0usize..marked { subset.as_edit()[ids.as_view()[j]] = batch.as_view()[j] }
-                    subset_ns = subset_ns + (now_ns() - middle)
-                    find_ns = find_ns + (middle - start)
-                    touched = touched + marked
+                    if method == 2usize {
+                        apply_subset(vertices.as_view(), mapping.as_view(), subset.as_edit(), batch.as_edit(), ids.as_view()[0usize:marked])
+                        subset_ns = subset_ns + (now_ns() - middle)
+                        find_ns = find_ns + (middle - start)
+                        touched = touched + marked
+                    } else {
+                        apply_subset(vertices.as_view(), mapping.as_view(), adaptive.as_edit(), batch.as_edit(), ids.as_view()[0usize:marked])
+                        adaptive_ns = adaptive_ns + (now_ns() - start)
+                    }
                 }
             }
+            previous = side
             f := frames.as_view()[frame]
             nr := ranges(reference.as_view()[0usize:k], indices.len(), f, expected.as_edit())
             runs = runs + nr
@@ -250,9 +280,12 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
             if !parity(reference.as_view()[0usize:k], full.as_view(), expected.as_view()[0usize:nr], actual.as_view()[0usize:nf]) { trap_kind(explicit) }
             ns := ranges(subset.as_view(), indices.len(), f, actual.as_edit())
             if !parity(reference.as_view()[0usize:k], subset.as_view(), expected.as_view()[0usize:nr], actual.as_view()[0usize:ns]) { trap_kind(explicit) }
+            na := ranges(adaptive.as_view(), indices.len(), f, actual.as_edit())
+            if !parity(reference.as_view()[0usize:k], adaptive.as_view(), expected.as_view()[0usize:nr], actual.as_view()[0usize:na]) { trap_kind(explicit) }
         }
         if round > 0usize {
-            field(side)
+            if len(sides) == 1usize { field(sides[0usize]) } else { field(0usize) }
+            field(dwell)
             field(round)
             field(k)
             field(touched)
@@ -261,16 +294,25 @@ func measure(n: usize, side: usize, count: usize, rounds: usize) {
             field(usize(build_ns))
             field(usize(full_ns))
             field(usize(find_ns))
-            print_u64(subset_ns)
+            field(usize(subset_ns))
+            field(full_frames)
+            print_u64(adaptive_ns)
             println()
         }
         rebuild(base.as_view(), indices.as_view(), reference.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
     }
+    return full_frames
 }
 
 func main() -> i32 {
-    print_str("side,round,clusters,touched,ranges,invert_ns,rebuild_ns,full_ns,find_ns,subset_ns")
+    print_str("side,dwell,round,clusters,touched,ranges,invert_ns,rebuild_ns,full_ns,find_ns,subset_ns,adaptive_full_frames,adaptive_ns")
     println()
-    for side in [4usize, 16usize, 64usize, 112usize] { measure(128usize, side, 180usize, 10usize) }
+    for side in [4usize, 16usize, 64usize, 112usize] {
+        fixed := [side]
+        measure(128usize, fixed, 1usize, 180usize, 10usize)
+    }
+    mixed := [4usize, 16usize, 64usize, 112usize]
+    measure(128usize, mixed, 15usize, 180usize, 10usize)
+    measure(128usize, mixed, 1usize, 180usize, 10usize)
     return 0
 }
