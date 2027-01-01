@@ -6716,3 +6716,30 @@ Linux tests. Two further paired rounds on 13 structural edit cases
 matched, including a failed test and an invalid program. Clean checks
 cover the first measured apply and revert of each case. Local seed
 and input hash checks passed.
+
+## 2027-01-01 · Guarded loops in small callers
+
+Reconciled the older incremental review with the existing integration
+of 9849a81e and 3bb9614e. Tested the other branch's 0b3c7f99 separately
+against 47c097db, retaining the newer literal-call limits. Kept the
+proposed borrowed-parameter attributes in bacd9ba3 out of this trial.
+They need independent alias and Interior verification.
+
+Two warmups and 24 alternating hash_table pairs, 5,000,000 operations
+and checksum 2076684288481931776 throughout. Linux median 243.79 →
+239.27 ms (22 wins), then 243.79 → 239.97 (31 of 32 in reverse order).
+M4 314.66 → 325.10 (10 wins), then 308.80 → 304.49 (22 of 32).
+Identical executables on each host for buffer_pool, btree, vector,
+krg, kq, ksort and kdb. Two kawk queries on the 100,000-line log
+matched system awk across 30 pairs. Linux sum 4.251 → 4.282 and
+filter 2.339 → 2.333. M4 sum 9.093 → 9.169 and filter 6.097 → 6.197.
+
+Eight release builds of the compiler gave Linux 2196 → 2209 ms
+(4 wins) and M4 2174 → 2417 (3). Restricting the heuristic to void
+callees left hash_table LLVM unchanged from the trial and restored
+kawk to baseline. Nine new noinline targets remained in the compiler.
+Ten pairs with that restriction gave Linux 2182 → 2177 (4 wins)
+and M4 1869 → 1938 (4). Concurrent work makes the Mac timings noisy.
+Hold both variants in scratch. A Linux runtime gain looks real, but
+the general rule treats any bypassable call as cold. It needs stronger
+evidence about the frequency of the slow path.
