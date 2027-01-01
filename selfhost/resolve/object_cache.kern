@@ -711,6 +711,14 @@ func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], 
         if runtime_cache_enabled() {
             status := runtime_objects(cfg, release, 0usize, c_input.as_view(), support)?
             if status != 0i32 { return Ok(status) }
+            // A warning during preprocessing can leave raw C in the link.
+            // Keep the Darwin debug selector override confined to Kern IR
+            // just as in the direct backend and split-object paths.
+            if !release && cfg.target.equals("aarch64-apple-macosx") && !native_objects(support, false) {
+                code := compile_module(cfg, release, none, input, objects)?
+                if code != 0i32 { return Ok(code) }
+                linker = clang_command(cfg, release, "")
+            }
         }
     } else if runtime_cache_enabled() {
         // Preprocessing and LLVM work use separate scratch files. The scope

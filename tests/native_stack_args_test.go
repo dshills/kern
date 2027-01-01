@@ -32,7 +32,9 @@ func main() -> i32 {
 	for name, bin := range map[string]string{"go": kernBinary(t), "selfhost": frontBinary(t)} {
 		t.Run(name, func(t *testing.T) {
 			exe := filepath.Join(t.TempDir(), "demo")
-			if out, err := exec.Command(bin, "build", "-o", exe, source).CombinedOutput(); err != nil {
+			build := exec.Command(bin, "build", "-o", exe, source)
+			build.Env = append(os.Environ(), "KERN_ROOT="+selfhostRoot(t))
+			if out, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("build: %v, output %q", err, out)
 			}
 			cmd := exec.Command(exe)
