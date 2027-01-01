@@ -5678,3 +5678,45 @@ Self-hosted debug and release agreed with 562 recorded cases on Mac
 and 535 on Linux (27 Mac-only skips). Go seed corpus passed too, including
 I/O errors, closed pipes and a new regression spanning multiple fills,
 an empty record, field mutation and END after an unterminated final line.
+
+## 2027-01-01 · Emit constructors only for operations that use them
+
+Four detailed Linux kawk release traces on 53b53bca found a slowest
+unit at 256–263 ms against a median unit of 191–197 ms. Units 0 and 3
+dominated. Unit 3 defined 64 tagged constructors and called eight.
+The planner treated even a load of a union as construction. Track
+Variant, VecPop, Optional and BoxBuild, retaining nested errors and
+imported uses. Keep all variants of each constructed type together.
+
+Linux kawk LLVM input fell from 4,303,489 to 4,111,645 bytes, with
+949 → 415 constructor definitions. The executable matched. Fresh
+release builds with a warm runtime, two warmups and 12 alternating
+pairs per app, medians in ms. CPU includes child processes and is
+summed across cores. Both drivers compiled the same sources.
+
+| Host and app | Wall | Faster pairs | CPU |
+|---|---:|---:|---:|
+| Linux kawk | 298.98 → 298.35 | 6 | 3167 → 3148 |
+| Linux krg | 217.96 → 220.79 | 5 | 1382 → 1380 |
+| Linux generated | 293.45 → 290.40 | 8 | 3449 → 3466 |
+| M4 Pro kawk | 249.37 → 238.75 | 8 | 2146 → 2133 |
+| M4 Pro krg | 177.58 → 180.45 | 7 | 1281 → 1284 |
+| M4 Pro generated | 330.03 → 325.33 | 6 | 3117 → 3136 |
+
+In an earlier block Mac load varied sharply, kawk measured 337 → 352
+and krg 380 → 505. The first harness stopped after kawk because it
+looked for krg under examples. Corrected it to tools/krg and ran the
+remaining apps, then repeated all three with CPU accounting. Linux
+kawk in the first block was 296.15 → 296.00. Six compiler rebuild pairs
+after two warmups gave 2140 → 2128 Linux and 1575 → 1533 Mac, four
+wins on each. Keep for less redundant LLVM input. No reliable wall
+time win. The slowest parallel jobs remain the priority.
+
+In each block both compilers produced identical hashes per application
+and host. Verified the kawk demo, krg search fixture, generated checksum
+and rebuilt compiler check. With the new unit mask regression, stages
+2 and 3 matched on both hosts and all 225 tests passed in debug and
+release on each. Parallel codegen, constant slice, vector loop and large
+parallel check passed on both. Parallel retests passed on macOS and
+skipped by design on Linux. Go seed check and bootstrap hash passed.
+No M1 Pro rerun.

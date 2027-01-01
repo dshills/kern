@@ -127,9 +127,10 @@ impl Partition {
                 continue
             }
             if self.count == 1usize { continue }
-            // Constructor calls return the step type. Fallible box initialization
-            // also constructs the nested error before wrapping it in Result.
-            if s.ty >= Aggregate && s.ty - Aggregate < layouts.len() {
+            // Only these operations emit variant_call. Loads, parameters
+            // and calls returning a union need its type but no constructor.
+            // Fallible box initialization also builds a nested error.
+            if s.op == Variant || s.op == VecPop || s.op == Optional || s.op == BoxBuild {
                 with bits := self.constructors.at(s.ty - Aggregate) { bits = bits | mask }
                 if s.op == BoxBuild && s.z == BoxTryInit {
                     err := layouts.get(s.ty - Aggregate).Fields.as_view()[1usize]

@@ -242,6 +242,31 @@ func test_unit_declarations() {
     expect(part.hosts.as_view()[NowNs] == 4usize)
 }
 
+// Merely loading a union does not need a constructor. Both the owner
+// and the importer need constructors generated implicitly by the emitter.
+func test_unit_constructors() {
+    p := New()
+    p.Files.push(Source("main.kern", ""))
+    at := zero[Span]()
+    for op in [Load, Variant, Optional, VecPop, BoxBuild] {
+        choice := NewLayout(Tagged, "choice", 2usize, false)
+        choice.Fields.push(U64)
+        choice.Fields.push(Aggregate + 5usize)
+        fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        mode := 0usize
+        if op == BoxBuild { mode = BoxTryInit }
+        fn.code.push(Op(op, Aggregate + p.Layouts.len(), 0usize, 0usize, mode, at))
+        p.Layouts.push(choice)
+        p.Funcs.push(fn)
+    }
+    p.Layouts.push(NewLayout(Tagged, "error", 2usize, false))
+    part := partition(5usize)
+    part.copies.resize(5usize, 1usize)
+    sites := p.plan_declarations(part, false)
+    masks := [0usize, 3usize, 5usize, 9usize, 17usize, 17usize]
+    for i in 0usize..len(masks) { expect(part.constructors.as_view()[i] == masks[i]) }
+}
+
 // Unit zero takes a library function's address. Only the indirect caller
 // in unit one needs both the adapter and the underlying library body.
 func test_unit_callback_declarations() {
