@@ -1,0 +1,453 @@
+// std/triangulate: triangles for a simple polygon, convex or concave, such
+// as a building footprint. Imported with `import "std/triangulate"`; every
+// declaration is exported (spec/types.md §1).
+//
+// Everything here is safe Kern in the caller's slices: nothing allocates,
+// and nothing needs a host.
+//
+//     var scratch: [18]u32 = zero()            // scratch_len(6)
+//     var indices: [12]u32 = zero()            // indices_len(6)
+//     match triangulate.triangulate_into(outline, scratch, indices) {
+//         Ok(r) => draw(outline, indices[0usize:r.count])
+//         Err(e) => report(e)
+//     }
+//
+// The polygon is a ring of linalg.Vec2, in either winding, without holes.
+// Edge i runs from points[i] to the next point that differs from it, and
+// the last edge returns to the start. In the result:
+//
+//   - Triangles are counter-clockwise with y up, whatever the input's
+//     winding. None has zero area.
+//   - A point equal to the one before it is skipped, and so is a closing
+//     copy of points[0]. Indices name the first point of such a run, or 0
+//     for a run that reaches points[0].
+//   - Every other point is a corner of some triangle, one in the middle of
+//     a straight wall included, so meshes that share the wall leave no
+//     cracks. m distinct points give exactly m - 2 triangles.
+//   - The same points always give the same indices.
+//
+// Any other contact of the ring with itself is an error: crossing edges, a
+// corner on another edge, a position visited twice, an edge that doubles
+// back. Each decision uses the exact sign of a determinant, with no
+// tolerance, so a polygon is never accepted and then triangulated wrongly.
+//
+// The time is O(n * n) in the number of points, for the contact test and
+// for the clipping.
+module triangulate
+
+import "std/linalg"
+
+// Error is why a polygon was not triangulated.
+union Error {
+    // The ring has this many distinct points, counting a run of equal
+    // points once; a polygon needs 3.
+    TooFewPoints(usize)
+    // The points cannot all be named by a u32.
+    TooManyPoints
+    // scratch is shorter than this, its scratch_len.
+    ScratchTooSmall(usize)
+    // indices is shorter than this, its indices_len.
+    OutputTooSmall(usize)
+    // points[i] has a NaN or an infinity.
+    NonFinite(usize)
+    // points[i] has a coordinate other than 0 whose magnitude is not
+    // between min_magnitude and max_magnitude.
+    OutOfRange(usize)
+    // All points lie on one line.
+    Collinear
+    // Two edges cross, touch or overlap away from a shared corner.
+    SelfContact(EdgePair)
+}
+
+// EdgePair names two edges by the points they start at, with first < second.
+struct EdgePair { first: usize; second: usize }
+
+// Triangulation describes what triangulate_into wrote. indices[0:count]
+// holds the triangles, three indices each. clockwise is the input's winding
+// with y up; the triangles are counter-clockwise either way.
+struct Triangulation { count: usize; clockwise: bool }
+
+const two_64: f64 = 18446744073709551616.0f64
+const two_128: f64 = two_64 * two_64
+
+// max_magnitude is 2^448, about 7e134, and min_magnitude is 2^-448, about
+// 1e-135. Between them no step of the exact arithmetic can overflow or
+// lose digits to underflow.
+const max_magnitude: f64 = two_128 * two_128 * two_128 * two_64
+const min_magnitude: f64 = 1.0f64 / max_magnitude
+
+// scratch_len is how many elements of scratch n points need.
+func scratch_len(n: usize) -> usize { return 3usize * n }
+
+// indices_len is the most indices n points can give, and the room that
+// triangulate_into asks for.
+func indices_len(n: usize) -> usize {
+    if n < 3usize { return 0usize }
+    return 3usize * (n - 2usize)
+}
+
+// signed_area is the area of the ring, positive when it is
+// counter-clockwise with y up and negative when it is clockwise. It is
+// rounded, and tests nothing: a ring that crosses itself gives the sum of
+// its loops. Fewer than three points give 0.
+func signed_area(points: view[]linalg.Vec2) -> f64 {
+    if len(points) < 3usize { return 0.0f64 }
+    // from the first point, so that a footprint far from the origin keeps
+    // its digits
+    origin := points[0usize]
+    var twice: f64 = 0.0f64
+    var before: linalg.Vec2 = linalg.vec2(0.0f64, 0.0f64)
+    for i in 1usize..len(points) {
+        p := points[i].subtract(origin)
+        twice = twice + before.perp_dot(p)
+        before = p
+    }
+    return 0.5f64 * twice
+}
+
+// triangulate_into writes the triangles of a polygon to the front of
+// indices. scratch needs scratch_len(len(points)) elements and indices
+// needs indices_len(len(points)); longer slices are fine, and what they held
+// does not matter. On an error indices is unchanged. scratch may be left
+// with anything.
+func triangulate_into(points: view[]linalg.Vec2, scratch: edit[]u32, indices: edit[]u32) -> Result[Triangulation, Error] {
+    n := len(points)
+    if n > 4294967295usize { return Err(TooManyPoints) }
+    if len(scratch) < scratch_len(n) { return Err(ScratchTooSmall(scratch_len(n))) }
+    if len(indices) < indices_len(n) { return Err(OutputTooSmall(indices_len(n))) }
+    for i in 0usize..n {
+        p := points[i]
+        if !p.is_finite() { return Err(NonFinite(i)) }
+        if !in_range(p.x) || !in_range(p.y) { return Err(OutOfRange(i)) }
+    }
+
+    m := link(points, scratch)
+    if m < 3usize { return Err(TooFewPoints(m)) }
+    if collinear(points, scratch) { return Err(Collinear) }
+    match contact(points, scratch) {
+        Some(edges) => return Err(SelfContact(edges))
+        None => { }
+    }
+
+    clockwise := is_clockwise(points, scratch)
+    if clockwise {
+        // from here on the ring is counter-clockwise
+        for i in 0usize..n { swap_at(scratch, i, n + i) }
+    }
+    return Ok(Triangulation { count: clip(points, scratch, indices, m), clockwise: clockwise })
+}
+
+// in_range reports whether the exact arithmetic can take the finite x.
+func in_range(x: f64) -> bool {
+    var size: f64 = x
+    if x < 0.0f64 { size = -x }
+    return size == 0.0f64 || (size >= min_magnitude && size <= max_magnitude)
+}
+
+// ---- The ring ----
+//
+// For n points, scratch[i] is the point after i, scratch[n + i] the point
+// before it and scratch[2 * n + i] its corner kind. Skipped points are in
+// no link. Point 0 is always in the ring until clipping starts.
+
+func after(ring: view[]u32, i: usize) -> usize { return usize(ring[i]) }
+func before(ring: view[]u32, n: usize, i: usize) -> usize { return usize(ring[n + i]) }
+
+func join(ring: edit[]u32, n: usize, i: usize, j: usize) {
+    ring[i] = u32(j)
+    ring[n + j] = u32(i)
+}
+
+func same(a: linalg.Vec2, b: linalg.Vec2) -> bool { return a.x == b.x && a.y == b.y }
+
+// link joins each point to the next one that differs from it, and returns
+// how many points the ring has.
+func link(points: view[]linalg.Vec2, ring: edit[]u32) -> usize {
+    n := len(points)
+    if n == 0usize { return 0usize }
+    var last: usize = 0usize
+    var m: usize = 1usize
+    for i in 1usize..n {
+        if !same(points[i], points[last]) {
+            join(ring, n, last, i)
+            last = i
+            m = m + 1usize
+        }
+    }
+    // the closing run; points[last] and the point before it differ, so at
+    // most one point goes
+    if m > 1usize && same(points[last], points[0usize]) {
+        last = before(ring, n, last)
+        m = m - 1usize
+    }
+    join(ring, n, last, 0usize)
+    return m
+}
+
+// collinear reports whether one line holds the whole ring.
+func collinear(points: view[]linalg.Vec2, ring: view[]u32) -> bool {
+    a := points[0usize]
+    second := after(ring, 0usize)
+    b := points[second]
+    var i: usize = after(ring, second)
+    while i != 0usize {
+        if orient(a, b, points[i]) != 0.0f64 { return false }
+        i = after(ring, i)
+    }
+    return true
+}
+
+// is_clockwise is the winding of a ring without contacts. The corner at its
+// leftmost point, the lowest of them, cannot be reflex, and could be
+// straight only if the ring doubled back there.
+func is_clockwise(points: view[]linalg.Vec2, ring: view[]u32) -> bool {
+    n := len(points)
+    var least: usize = 0usize
+    var i: usize = after(ring, 0usize)
+    while i != 0usize {
+        if precedes(points[i], points[least]) { least = i }
+        i = after(ring, i)
+    }
+    return orient(points[before(ring, n, least)], points[least], points[after(ring, least)]) < 0.0f64
+}
+
+// precedes orders points by x and then by y.
+func precedes(a: linalg.Vec2, b: linalg.Vec2) -> bool { return a.x < b.x || (a.x == b.x && a.y < b.y) }
+
+// ---- Contacts ----
+
+// contact finds two edges that share more than the corner between them.
+func contact(points: view[]linalg.Vec2, ring: view[]u32) -> Option[EdgePair] {
+    n := len(points)
+    var i: usize = 0usize
+    while true {
+        j := after(ring, i)
+        a := points[i]
+        b := points[j]
+        // The edge after this one may leave b straight back towards a. Some
+        // other pair meets then too, but this one names the spike.
+        if doubles_back(a, b, points[after(ring, j)]) { return Some(pair(i, j)) }
+        // Indices grow along the ring, so each pair comes up once. The
+        // edge into point 0 is a neighbour of the edge out of it.
+        if j == 0usize { return None }
+        var k: usize = after(ring, j)
+        while k != 0usize {
+            l := after(ring, k)
+            if l != i && meet(a, b, points[k], points[l]) { return Some(pair(i, k)) }
+            k = l
+        }
+        i = j
+    }
+    return None
+}
+
+func pair(i: usize, j: usize) -> EdgePair {
+    if i < j { return EdgePair { first: i, second: j } }
+    return EdgePair { first: j, second: i }
+}
+
+// doubles_back reports whether edge b to c overlaps edge a to b. On one
+// line, b is otherwise between a and c.
+func doubles_back(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2) -> bool {
+    return precedes(a, b) != precedes(b, c) && orient(a, b, c) == 0.0f64
+}
+
+// meet reports whether the closed segments a to b and c to d have a point
+// in common. Neither segment is a single point.
+func meet(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2, d: linalg.Vec2) -> bool {
+    if apart(a.x, b.x, c.x, d.x) || apart(a.y, b.y, c.y, d.y) { return false }
+    // With the boxes overlapping, this also decides for four points on one
+    // line, where every orientation is 0.
+    return !same_side(orient(a, b, c), orient(a, b, d)) && !same_side(orient(c, d, a), orient(c, d, b))
+}
+
+// apart reports whether the interval between a and b and the one between c
+// and d have no number in common.
+func apart(a: f64, b: f64, c: f64, d: f64) -> bool {
+    if a < b { return (c < a && d < a) || (c > b && d > b) }
+    return (c < b && d < b) || (c > a && d > a)
+}
+
+func same_side(s: f64, t: f64) -> bool { return (s > 0.0f64 && t > 0.0f64) || (s < 0.0f64 && t < 0.0f64) }
+
+// ---- Ear clipping ----
+//
+// An ear is a convex corner whose triangle, edges included, holds no other
+// point of the ring. Cutting it off leaves a simple ring with one point
+// less. A simple ring of more than three points always has two ears, with
+// straight corners allowed, so clipping cannot get stuck or leave points on
+// one line.
+
+const REFLEX: u32 = 0u32  // reflex or straight
+const CONVEX: u32 = 1u32  // convex, and not an ear
+const EAR: u32 = 2u32
+
+// clip cuts the ring of m points into triangles and returns the number of
+// indices written.
+func clip(points: view[]linalg.Vec2, ring: edit[]u32, indices: edit[]u32, m: usize) -> usize {
+    n := len(points)
+    // every corner's turn first, since the search for ears reads them
+    var i: usize = 0usize
+    for step in 0usize..m {
+        ring[2usize * n + i] = turn(points, ring, i)
+        i = after(ring, i)
+    }
+    for step in 0usize..m {
+        classify(points, ring, i)
+        i = after(ring, i)
+    }
+
+    var written: usize = 0usize
+    var left: usize = m
+    while left > 3usize {
+        var tried: usize = 0usize
+        while ring[2usize * n + i] != EAR {
+            tried = tried + 1usize
+            if tried == left { trap_kind(unreachable) }
+            i = after(ring, i)
+        }
+        a := before(ring, n, i)
+        c := after(ring, i)
+        written = emit(indices, written, a, i, c)
+        join(ring, n, a, c)
+        left = left - 1usize
+        // Only the two neighbours can change. Any other triangle that held
+        // the cut point also holds a reflex or straight corner.
+        ring[2usize * n + a] = turn(points, ring, a)
+        ring[2usize * n + c] = turn(points, ring, c)
+        classify(points, ring, a)
+        classify(points, ring, c)
+        // going past c spreads the cuts instead of making a fan
+        i = after(ring, c)
+    }
+    return emit(indices, written, before(ring, n, i), i, after(ring, i))
+}
+
+func emit(indices: edit[]u32, at: usize, a: usize, b: usize, c: usize) -> usize {
+    indices[at] = u32(a)
+    indices[at + 1usize] = u32(b)
+    indices[at + 2usize] = u32(c)
+    return at + 3usize
+}
+
+// turn is CONVEX or REFLEX for the corner at point i.
+func turn(points: view[]linalg.Vec2, ring: view[]u32, i: usize) -> u32 {
+    if orient(points[before(ring, len(points), i)], points[i], points[after(ring, i)]) > 0.0f64 { return CONVEX }
+    return REFLEX
+}
+
+// classify tells ears from other convex corners. The turns must be known.
+func classify(points: view[]linalg.Vec2, ring: edit[]u32, i: usize) {
+    n := len(points)
+    if ring[2usize * n + i] == REFLEX { return }
+    first := before(ring, n, i)
+    last := after(ring, i)
+    a := points[first]
+    b := points[i]
+    c := points[last]
+    var kind: u32 = EAR
+    var k: usize = after(ring, last)
+    while k != first {
+        // If any points are in the triangle, the one farthest from the line
+        // a to c is a reflex or straight corner.
+        if ring[2usize * n + k] == REFLEX && holds(a, b, c, points[k]) {
+            kind = CONVEX
+            break
+        }
+        k = after(ring, k)
+    }
+    ring[2usize * n + i] = kind
+}
+
+// holds reports whether p is in the counter-clockwise triangle a, b, c or
+// on its edges.
+func holds(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2, p: linalg.Vec2) -> bool {
+    if (p.x < a.x && p.x < b.x && p.x < c.x) || (p.x > a.x && p.x > b.x && p.x > c.x) { return false }
+    if (p.y < a.y && p.y < b.y && p.y < c.y) || (p.y > a.y && p.y > b.y && p.y > c.y) { return false }
+    return orient(a, b, p) >= 0.0f64 && orient(b, c, p) >= 0.0f64 && orient(c, a, p) >= 0.0f64
+}
+
+// ---- Exact orientation ----
+//
+// After J. R. Shewchuk, "Adaptive Precision Floating-Point Arithmetic and
+// Fast Robust Geometric Predicates" (1997): a rounded determinant with an
+// error bound, and exact arithmetic for the few that the bound leaves open.
+// It relies on f64 operations being rounded one at a time.
+
+// orient_bound is (3 + 16e) * e for e = 2^-53. The rounded determinant is
+// off by at most this much relative to the sum of its two products.
+const orient_bound: f64 = 0.00000000000000033306690738754716f64
+
+// orient is positive when a, b, c turn left (counter-clockwise with y up),
+// negative when they turn right, and 0 when they are on one line. The sign
+// is exact for coordinates that pass in_range; the size means nothing.
+func orient(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2) -> f64 {
+    left := (a.x - c.x) * (b.y - c.y)
+    right := (a.y - c.y) * (b.x - c.x)
+    // A difference is 0 only for equal numbers, and in range no product of
+    // two others rounds to 0. Walls along the axes end here.
+    if left == 0.0f64 && right == 0.0f64 { return 0.0f64 }
+    det := left - right
+    var size: f64 = left
+    if left < 0.0f64 { size = -left }
+    if right < 0.0f64 { size = size - right } else { size = size + right }
+    bound := orient_bound * size
+    if det > bound || -det > bound { return det }
+    return orient_exact(a, b, c)
+}
+
+// orient_exact adds the six products of the expanded determinant, each as
+// two numbers, without rounding.
+func orient_exact(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2) -> f64 {
+    factors := [a.x, b.y, -a.y, b.x, b.x, c.y, -b.y, c.x, c.x, a.y, -c.y, a.x]
+    // The numbers in sum do not overlap and grow in size, apart from zeros,
+    // so the last one that is not 0 has the sign of the total.
+    var sum: [12]f64 = zero()
+    var used: usize = 0usize
+    for i in 0usize..6usize {
+        p := two_product(factors[2usize * i], factors[2usize * i + 1usize])
+        for term in [p.low, p.high] {
+            var carry: f64 = term
+            for k in 0usize..used {
+                s := two_sum(carry, sum[k])
+                sum[k] = s.low
+                carry = s.high
+            }
+            sum[used] = carry
+            used = used + 1usize
+        }
+    }
+    var sign: f64 = 0.0f64
+    for x in sum {
+        if x != 0.0f64 { sign = x }
+    }
+    return sign
+}
+
+// Exact is the number high + low, where high is that sum rounded.
+struct Exact { high: f64; low: f64 }
+
+// two_sum is a + b.
+func two_sum(a: f64, b: f64) -> Exact {
+    high := a + b
+    b_part := high - a
+    a_part := high - b_part
+    return Exact { high: high, low: (a - a_part) + (b - b_part) }
+}
+
+// two_product is a * b.
+func two_product(a: f64, b: f64) -> Exact {
+    high := a * b
+    x := halves(a)
+    y := halves(b)
+    rest := ((high - x.high * y.high) - x.low * y.high) - x.high * y.low
+    return Exact { high: high, low: x.low * y.low - rest }
+}
+
+// halves splits a into two numbers of at most 26 bits, whose products are
+// exact.
+func halves(a: f64) -> Exact {
+    scaled := 134217729.0f64 * a
+    high := scaled - (scaled - a)
+    return Exact { high: high, low: a - high }
+}

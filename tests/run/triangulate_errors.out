@@ -1,0 +1,34 @@
+no points: TooFewPoints 0
+one point: TooFewPoints 1
+one place: TooFewPoints 1
+two places: TooFewPoints 2
+flat: Collinear
+there and back: Collinear
+short scratch: ScratchTooSmall 12
+short output: OutputTooSmall 6
+exact room: ok 6
+short before bad: ScratchTooSmall 9
+nan: NonFinite 2
+infinity: NonFinite 1
+lowest index first: NonFinite 1
+bow tie: SelfContact 0 2
+crossing far apart: SelfContact 0 2
+corner on a wall: SelfContact 0 2
+wall through a corner: SelfContact 1 4
+position visited twice: SelfContact 0 3
+walls overlap: SelfContact 0 2
+spike: SelfContact 1 2
+spike at the start: SelfContact 1 4
+spike to the start: SelfContact 0 3
+bridge to a hole: SelfContact 0 3
+dent short of the wall: ok 9
+dent touching the wall: SelfContact 1 4
+dent through the wall: SelfContact 1 4
+right
+on
+left
+largest: ok 6
+too large: OutOfRange 2
+smallest: ok 3
+too small: OutOfRange 1
+both at once: ok 3

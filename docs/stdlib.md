@@ -812,6 +812,7 @@ write into a caller-owned buffer instead.
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals and tangents](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
+| `std/triangulate` | Hosted & freestanding | [Triangulation](triangulate.md) for simple concave polygons in either winding, retaining collinear boundary vertices. |
 | `std/frustum` | Hosted & freestanding | [View frustum culling](frustum.md) for points, spheres and boxes in WebGL and WebGPU clip space. |
 | `std/texture` | Hosted & freestanding | [RGBA8 mipmaps](texture.md) with linear-light filtering and alpha handling in caller-owned buffers. |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |

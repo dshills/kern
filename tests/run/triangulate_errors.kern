@@ -1,0 +1,146 @@
+//! phase: 6
+//! expect: output triangulate_errors
+// std/triangulate: every error and the order they are tested in, exact
+// decisions one rounding step away from a contact, and both ends of the
+// coordinate range. No error may change the output.
+module t
+import "std/linalg"
+import "std/triangulate"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+func number(x: usize) { print_str(" "); print_u64(u64(x)) }
+
+func report(e: triangulate.Error) {
+    match e {
+        TooFewPoints(n) => { print_str("TooFewPoints"); number(n) }
+        TooManyPoints => print_str("TooManyPoints")
+        ScratchTooSmall(n) => { print_str("ScratchTooSmall"); number(n) }
+        OutputTooSmall(n) => { print_str("OutputTooSmall"); number(n) }
+        NonFinite(i) => { print_str("NonFinite"); number(i) }
+        OutOfRange(i) => { print_str("OutOfRange"); number(i) }
+        Collinear => print_str("Collinear")
+        SelfContact(edges) => { print_str("SelfContact"); number(edges.first); number(edges.second) }
+    }
+}
+
+func try_with(label: view[]u8, points: view[]linalg.Vec2, scratch_len: usize, out_len: usize) {
+    var scratch: [48]u32 = zero()
+    var indices: [48]u32 = zero()
+    for i in 0usize..48usize { indices[i] = 77u32 }
+    print_str(label)
+    print_str(": ")
+    match triangulate.triangulate_into(points, scratch[0usize:scratch_len], indices[0usize:out_len]) {
+        Ok(r) => { print_str("ok"); number(r.count) }
+        Err(e) => {
+            report(e)
+            for x in indices { expect(x == 77u32) }
+        }
+    }
+    println()
+}
+
+func try_it(label: view[]u8, points: view[]linalg.Vec2) { try_with(label, points, 48usize, 48usize) }
+
+func main() -> i32 {
+    a := p(0.0f64, 0.0f64)
+    b := p(4.0f64, 0.0f64)
+    c := p(4.0f64, 4.0f64)
+    d := p(0.0f64, 4.0f64)
+    nan := infinity - infinity
+
+    s1 := [a]
+    try_it("no points", s1[0usize:0usize])
+    s2 := [a]
+    try_it("one point", s2)
+    s3 := [a, a, a, a]
+    try_it("one place", s3)
+    s4 := [a, b, b, a]
+    try_it("two places", s4)
+    s5 := [a, p(1.0f64, 1.0f64), p(3.0f64, 3.0f64), c]
+    try_it("flat", s5)
+    s6 := [a, b, a, b]
+    try_it("there and back", s6)
+
+    s7 := [a, b, c, d]
+    try_with("short scratch", s7, 11usize, 6usize)
+    s8 := [a, b, c, d]
+    try_with("short output", s8, 12usize, 5usize)
+    s9 := [a, b, c, d]
+    try_with("exact room", s9, 12usize, 6usize)
+    s10 := [p(nan, 0.0f64), b, c]
+    try_with("short before bad", s10, 0usize, 0usize)
+
+    s11 := [a, b, p(4.0f64, nan), d]
+    try_it("nan", s11)
+    s12 := [a, p(-infinity, 0.0f64), c, d]
+    try_it("infinity", s12)
+    s13 := [a, p(1.0f64, infinity), p(nan, nan)]
+    try_it("lowest index first", s13)
+
+    s14 := [a, c, b, d]
+    try_it("bow tie", s14)
+    s15 := [a, b, c, p(2.0f64, -1.0f64), p(1.0f64, 3.0f64)]
+    try_it("crossing far apart", s15)
+    s16 := [a, b, c, p(2.0f64, 0.0f64), d]
+    try_it("corner on a wall", s16)
+    s17 := [a, b, p(2.0f64, 2.0f64), c, p(2.0f64, 4.0f64), p(2.0f64, 1.0f64), d]
+    try_it("wall through a corner", s17)
+    s18 := [a, p(2.0f64, 2.0f64), b, c, p(2.0f64, 2.0f64), d]
+    try_it("position visited twice", s18)
+    s19 := [a, b, p(3.0f64, 2.0f64), p(3.0f64, 0.0f64), p(1.0f64, 0.0f64), d]
+    try_it("walls overlap", s19)
+    s20 := [a, b, c, p(4.0f64, 2.0f64), d]
+    try_it("spike", s20)
+    s21 := [p(6.0f64, 0.0f64), b, c, d, a]
+    try_it("spike at the start", s21)
+    s22 := [b, c, d, a, p(6.0f64, 0.0f64)]
+    try_it("spike to the start", s22)
+    s23 := [a, b, c, d, a, p(1.0f64, 1.0f64), p(1.0f64, 2.0f64), p(2.0f64, 1.0f64), p(1.0f64, 1.0f64)]
+    try_it("bridge to a hole", s23)
+
+    // The tip of a dent one unit in the last place from the wall v to u, on
+    // either side, and on it. The rounded determinants are all 0.
+    step := 0.00000000000000011102230246251565f64
+    half := 0.5f64
+    u := p(-12.0f64, -12.0f64)
+    v := p(24.0f64, 24.0f64)
+    below := p(half + step, half)
+    on := p(half, half)
+    above := p(half, half + step)
+    expect(below.x != half)
+    left := p(4.0f64, -12.0f64)
+    right := p(8.0f64, -12.0f64)
+    dent_below := [u, left, below, right, v]
+    try_it("dent short of the wall", dent_below)
+    dent_on := [u, left, on, right, v]
+    try_it("dent touching the wall", dent_on)
+    dent_above := [u, left, above, right, v]
+    try_it("dent through the wall", dent_above)
+    for q in [below, on, above] {
+        turn := triangulate.orient(u, v, q)
+        wu := u.subtract(q)
+        wv := v.subtract(q)
+        expect(wu.perp_dot(wv) == 0.0f64)
+        if turn > 0.0f64 { print_str("left") } else if turn < 0.0f64 { print_str("right") } else { print_str("on") }
+        println()
+    }
+
+    // both ends of the range
+    most := triangulate.max_magnitude
+    least := triangulate.min_magnitude
+    expect(most > 1.0f64 && least > 0.0f64 && most * least == 1.0f64)
+    s26 := [p(-most, -most), p(most, -most), p(most, most), p(-most, most)]
+    try_it("largest", s26)
+    s27 := [p(-most, -most), p(most, -most), p(most, 1.5f64 * most), p(-most, most)]
+    try_it("too large", s27)
+    s28 := [a, p(least, 0.0f64), p(least, -least)]
+    try_it("smallest", s28)
+    s29 := [a, p(0.0f64, -0.5f64 * least), p(least, least)]
+    try_it("too small", s29)
+    s30 := [a, p(most, least), p(-least, most)]
+    try_it("both at once", s30)
+    return 0i32
+}

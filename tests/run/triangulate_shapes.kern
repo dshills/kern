@@ -1,0 +1,123 @@
+//! phase: 6
+//! expect: output triangulate_shapes
+// std/triangulate: building footprints in both windings. Every result is
+// printed and checked: index count, counter-clockwise triangles, total
+// area, every point used, and the same points the other way round.
+module t
+import "std/linalg"
+import "std/str"
+import "std/triangulate"
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+func number(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func area(a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2) -> f64 {
+    return 0.5f64 * b.subtract(a).perp_dot(c.subtract(a))
+}
+
+// verify checks a result for points of which `distinct` differ from the one
+// before. The shapes have small integer coordinates, so areas are exact.
+func verify(points: view[]linalg.Vec2, indices: view[]u32, r: triangulate.Triangulation, distinct: usize) {
+    expect(r.count == 3usize * (distinct - 2usize))
+    var total: f64 = 0.0f64
+    var used: [32]bool = zero()
+    var at: usize = 0usize
+    while at < r.count {
+        a := usize(indices[at])
+        b := usize(indices[at + 1usize])
+        c := usize(indices[at + 2usize])
+        size := area(points[a], points[b], points[c])
+        expect(size > 0.0f64)
+        total = total + size
+        used[a] = true
+        used[b] = true
+        used[c] = true
+        at = at + 3usize
+    }
+    signed := triangulate.signed_area(points)
+    if r.clockwise { expect(total == -signed) } else { expect(total == signed) }
+    var count: usize = 0usize
+    for u in used {
+        if u { count = count + 1usize }
+    }
+    expect(count == distinct)
+}
+
+func show(label: view[]u8, points: view[]linalg.Vec2, distinct: usize) {
+    n := len(points)
+    var scratch: [96]u32 = zero()
+    var indices: [90]u32 = zero()
+    for i in 0usize..90usize { indices[i] = 77u32 }
+    print_str(label)
+    print_str(": area ")
+    number(triangulate.signed_area(points))
+    match triangulate.triangulate_into(points, scratch[0usize:triangulate.scratch_len(n)], indices[0usize:triangulate.indices_len(n)]) {
+        Ok(r) => {
+            if r.clockwise { print_str(" clockwise") } else { print_str(" counter-clockwise") }
+            for i in 0usize..r.count {
+                if i % 3usize == 0usize { print_str(" |") }
+                print_str(" ")
+                print_u64(u64(indices[i]))
+            }
+            println()
+            verify(points, indices, r, distinct)
+            for i in r.count..90usize { expect(indices[i] == 77u32) }
+        }
+        Err(e) => { print_str(" ERROR"); println(); expect(false) }
+    }
+
+    // the other winding
+    var turned: [32]linalg.Vec2 = zero()
+    for i in 0usize..n { turned[i] = points[n - 1usize - i] }
+    first := triangulate.signed_area(points) < 0.0f64
+    match triangulate.triangulate_into(turned[0usize:n], scratch, indices) {
+        Ok(r) => {
+            expect(r.clockwise != first)
+            verify(turned[0usize:n], indices, r, distinct)
+        }
+        Err(e) => expect(false)
+    }
+}
+
+func main() -> i32 {
+    s1 := [p(0.0f64, 0.0f64), p(4.0f64, 0.0f64), p(0.0f64, 3.0f64)]
+    show("triangle", s1, 3usize)
+    s2 := [p(0.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 2.0f64), p(0.0f64, 2.0f64)]
+    show("square", s2, 4usize)
+    s3 := [p(0.0f64, 0.0f64), p(0.0f64, 2.0f64), p(2.0f64, 2.0f64), p(2.0f64, 0.0f64)]
+    show("square, clockwise", s3, 4usize)
+    // the reflex corner comes first
+    s4 := [p(1.0f64, 1.0f64), p(0.0f64, 4.0f64), p(0.0f64, 0.0f64), p(4.0f64, 0.0f64)]
+    show("arrow", s4, 4usize)
+    s5 := [p(0.0f64, 0.0f64), p(6.0f64, 0.0f64), p(6.0f64, 2.0f64), p(2.0f64, 2.0f64), p(2.0f64, 5.0f64), p(0.0f64, 5.0f64)]
+    show("L", s5, 6usize)
+    s6 := [p(0.0f64, 0.0f64), p(6.0f64, 0.0f64), p(6.0f64, 5.0f64), p(4.0f64, 5.0f64), p(4.0f64, 2.0f64), p(2.0f64, 2.0f64), p(2.0f64, 5.0f64), p(0.0f64, 5.0f64)]
+    show("U", s6, 8usize)
+    s7 := [p(1.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 1.0f64), p(3.0f64, 1.0f64), p(3.0f64, 2.0f64), p(2.0f64, 2.0f64), p(2.0f64, 3.0f64), p(1.0f64, 3.0f64), p(1.0f64, 2.0f64), p(0.0f64, 2.0f64), p(0.0f64, 1.0f64), p(1.0f64, 1.0f64)]
+    show("plus", s7, 12usize)
+    s8 := [p(0.0f64, 0.0f64), p(9.0f64, 0.0f64), p(8.0f64, 9.0f64), p(7.0f64, 1.0f64), p(6.0f64, 9.0f64), p(5.0f64, 1.0f64), p(4.0f64, 9.0f64), p(3.0f64, 1.0f64), p(2.0f64, 9.0f64), p(1.0f64, 1.0f64)]
+    show("comb", s8, 10usize)
+    s9 := [p(0.0f64, 0.0f64), p(9.0f64, 0.0f64), p(9.0f64, 9.0f64), p(2.0f64, 9.0f64), p(2.0f64, 4.0f64), p(5.0f64, 4.0f64), p(5.0f64, 6.0f64), p(4.0f64, 6.0f64), p(4.0f64, 5.0f64), p(3.0f64, 5.0f64), p(3.0f64, 8.0f64), p(8.0f64, 8.0f64), p(8.0f64, 1.0f64), p(1.0f64, 1.0f64), p(1.0f64, 9.0f64), p(0.0f64, 9.0f64)]
+    show("spiral", s9, 16usize)
+
+    // straight corners stay, including ones that the obvious ear would cover
+    s10 := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(2.0f64, 0.0f64), p(3.0f64, 0.0f64), p(0.0f64, 3.0f64)]
+    show("triangle with a split side", s10, 5usize)
+    s11 := [p(1.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 1.0f64), p(2.0f64, 2.0f64), p(1.0f64, 2.0f64), p(0.0f64, 2.0f64), p(0.0f64, 1.0f64), p(0.0f64, 0.0f64)]
+    show("square with split walls", s11, 8usize)
+    // reflex corners exactly on the diagonals between other corners
+    s12 := [p(0.0f64, 0.0f64), p(4.0f64, 4.0f64), p(8.0f64, 0.0f64), p(8.0f64, 8.0f64), p(4.0f64, 4.5f64), p(0.0f64, 8.0f64)]
+    show("corners in line", s12, 6usize)
+
+    // repeated neighbours and a closing point are skipped
+    s13 := [p(0.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 2.0f64), p(0.0f64, 2.0f64), p(0.0f64, 0.0f64)]
+    show("closed square", s13, 4usize)
+    s14 := [p(0.0f64, 0.0f64), p(-0.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 2.0f64), p(2.0f64, 2.0f64), p(2.0f64, 2.0f64), p(0.0f64, 2.0f64), p(0.0f64, 0.0f64), p(0.0f64, -0.0f64)]
+    show("runs", s14, 4usize)
+    return 0i32
+}
