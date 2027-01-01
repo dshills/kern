@@ -2325,3 +2325,47 @@ Linux and M4 passed 191 tests in each mode without live debug allocations,
 the applicable aggregate, parallel, backend, trap, backtrace and object
 cache integration tests, and identical successive release rebuilds.
 Linux keeps its existing command. No M1 Pro measurement for this change.
+
+### Repeated aggregate array elements
+
+Compared with c8cd02a8. LLVM 18 on Linux scalarized repeated record
+initializers into hundreds of stores in large generic callers. A dump of
+f.52 in scale-one unit 1 showed 1,161 stores going into dead-store
+elimination. Only 16 stores disappeared. Lowering LLVM's per-block
+definition limit from 5,000 to 64 reduced parallel compilation of saved
+objects from 263.08 to 245.38 ms over five pairs, but changed the krg
+binary too. Left LLVM's optimization limits alone.
+
+Kern now recognizes a fixed array initialized by consecutive loads from
+one local. It requires at least four elements, non-owning aggregates of
+16–128 bytes, and an array already being constructed in memory. It
+writes the first two values and copies the initialized prefix, doubling
+until only a possibly shorter tail remains. A copy never overlaps its
+source. The first experiment started with one value. That cost 0.54 ms
+on Linux in the 2,000-iteration check. Starting with two beat four for
+Linux compilation (311.97 vs 317.28 ms) and execution (129.32 vs 130.22
+ms) in the follow-up. The initial M4 run with one value overlapped
+heavy background testing and was discarded.
+
+With the final change, f.52 entered DSE with 579 stores. Seven serial
+Clang traces of that unit gave median DSE time 14.95 → 4.45 ms and
+backend time 111.58 → 97.31 ms. End-to-end clean release medians in ms
+with warm runtime support, 12 alternating pairs after one warmup, the
+same scale-one and varying-seed checksums as above.
+
+| Host | Build | Wins | Execution | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86-64 | 328.26 → 310.35 | 9 | 130.47 → 129.34 | 12 |
+| M4 Pro | 388.14 → 362.82 | 12 | 137.58 → 138.03 | 7 |
+
+The M4 still had concurrent background tests. Treat the absolute times
+as loaded measurements. There is no clear M4 execution win.
+
+All eight application binaries matched on each host. Two initial Linux
+krg pairs looked slower (238.89 → 255.27 ms), but 12 more gave 248.44
+→ 240.76 ms with eight wins. No general application speedup claimed.
+Both hosts passed 191 compiler tests in both modes, zero live debug
+allocations, identical successive release rebuilds and focused integration
+checks including the new odd-tail and mixed-source cases in debug,
+release and interpreter modes. M4 passed the Go bootstrap and formatter
+corpus. The M1 Pro was not measured for this change.

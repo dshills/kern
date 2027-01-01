@@ -160,6 +160,26 @@ impl Function {
         return held
     }
 
+    // Repeated loads from the same local give an array of identical
+    // values. Require consecutive instructions so no mutation can occur
+    // between loads. Keep large, indirect and owning elements on the
+    // usual path.
+    func repeated_bytes(view self, s: Step, layouts: view[Vec[Layout]]) -> usize {
+        if s.y < 4usize { return 0usize }
+        first := self.Args.as_view()[s.x]
+        item := self.code.as_view()[first]
+        if item.op != Load || item.ty < Aggregate || self.Slots.as_view()[item.x].Borrowed ||
+            Owns(layouts, item.ty) { return 0usize }
+        size := representation(layouts, item.ty).Size
+        if size < 16usize || size > BulkBytes { return 0usize }
+        for j in 1usize..s.y {
+            arg := self.Args.as_view()[s.x + j]
+            next := self.code.as_view()[arg]
+            if arg != first + j || next.op != Load || next.x != item.x { return 0usize }
+        }
+        return size
+    }
+
     func bulk_into(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], held: view[]bool) {
         s := self.code.as_view()[i]
         size := representation(layouts, s.ty).Size
@@ -181,9 +201,12 @@ impl Function {
         }
         if s.op == Construct {
             array := layouts.get(s.ty - Aggregate).Kind == Fixed
-            for j in 0usize..s.y {
+            repeat := 0usize
+            if array { repeat = self.repeated_bytes(s, layouts) }
+            j := 0usize
+            while j < s.y {
                 arg := self.Args.as_view()[s.x + j]
-                if representation(layouts, self.code.as_view()[arg].ty).Size == 0usize { continue }
+                if representation(layouts, self.code.as_view()[arg].ty).Size == 0usize { j = j + 1usize; continue }
                 field := str.String.from("%into")
                 field.push_u64(u64(i))
                 field.push(46u8)
@@ -197,7 +220,22 @@ impl Function {
                 if array { o.push_str("0, i32 ") }
                 o.push_u64(u64(j))
                 o.push(10u8)
-                self.bulk_into(o, arg, field.as_view(), layouts, held)
+                if repeat == 0usize || j < 2usize {
+                    self.bulk_into(o, arg, field.as_view(), layouts, held)
+                    j = j + 1usize
+                } else {
+                    // Give the first two stores independent inputs, then
+                    // double the initialized prefix with disjoint copies.
+                    count := j
+                    if count > s.y - j { count = s.y - j }
+                    o.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr ")
+                    o.push_str(field.as_view())
+                    o.push_str(", ptr ")
+                    o.push_str(dst)
+                    ref(o, ", i64 ", repeat * count)
+                    o.push_str(", i1 false)\n")
+                    j = j + count
+                }
             }
             return
         }
