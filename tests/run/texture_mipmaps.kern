@@ -1,0 +1,340 @@
+//! phase: 6
+//! expect: output texture_mipmaps
+// std/texture: sRGB EOTF/OETF round-trip and clamping, all four filtering modes,
+// alpha-correct straight-alpha filtering vs independent linear data channels,
+// odd-dimension polyphase filtering, symmetry/transpose/constant invariants,
+// and generate_chain vs generate_chain_in_place parity.
+module t
+
+import "std/color"
+import "std/math"
+import "std/texture"
+
+func show_rgba(c: color.Rgba8) {
+    print_str("rgba(")
+    print_u64(u64(c.r))
+    print_str(",")
+    print_u64(u64(c.g))
+    print_str(",")
+    print_u64(u64(c.b))
+    print_str(",")
+    print_u64(u64(c.a))
+    print_str(")")
+}
+
+func show_pixel(label: view[]u8, buf: view[]u8, w: usize, h: usize, x: usize, y: usize) {
+    print_str(label)
+    print_str(" ")
+    match texture.pixel(buf, w, h, x, y) {
+        Some(c) => show_rgba(c)
+        None => print_str("none")
+    }
+    println()
+}
+
+func bytes_eq(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func check_srgb_tables() {
+    var mono_ok: bool = true
+    var rt_ok: bool = true
+    var rgba_rt_ok: bool = true
+    var prev: f64 = -1.0f64
+    for i in 0usize..256usize {
+        v := truncate[u8](i)
+        lin := texture.srgb_u8_to_linear(v)
+        if !(lin > prev) { mono_ok = false }
+        prev = lin
+        if texture.linear_to_srgb_u8(lin) != v { rt_ok = false }
+        c := color.rgba(v, truncate[u8](255usize - i), v, v)
+        if texture.linear_to_rgba(texture.rgba_to_linear(c)) != c { rgba_rt_ok = false }
+    }
+    if texture.srgb_u8_to_linear(0u8) != 0.0f64 { mono_ok = false }
+    if texture.srgb_u8_to_linear(255u8) != 1.0f64 { mono_ok = false }
+
+    // Clamping and non-finite inputs never trap.
+    nan := 0.0f64 / 0.0f64
+    pinf := 1.0f64 / 0.0f64
+    ninf := -1.0f64 / 0.0f64
+    clamp_ok := true
+    if texture.linear_to_srgb_u8(nan) != 0u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(ninf) != 0u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(-0.25f64) != 0u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(-0.0f64) != 0u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(0.0f64) != 0u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(1.0f64) != 255u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(1.5f64) != 255u8 { clamp_ok = false }
+    if texture.linear_to_srgb_u8(pinf) != 255u8 { clamp_ok = false }
+    c_nan := texture.linear_to_rgba(texture.LinearRgba { r: nan, g: ninf, b: pinf, a: nan })
+    if c_nan != color.rgba(0u8, 0u8, 255u8, 0u8) { clamp_ok = false }
+    c_hi := texture.linear_to_rgba(texture.LinearRgba { r: 2.0f64, g: -1.0f64, b: 0.5f64, a: 2.0f64 })
+    if c_hi != color.rgba(255u8, 0u8, 188u8, 255u8) { clamp_ok = false }
+
+    print_str("srgb_tables mono=")
+    print_bool(mono_ok)
+    print_str(" rt=")
+    print_bool(rt_ok)
+    print_str(" rgba_rt=")
+    print_bool(rgba_rt_ok)
+    print_str(" clamp=")
+    print_bool(clamp_ok)
+    println()
+}
+
+func run_downsample_1x1(label: view[]u8, w: usize, h: usize, src: view[]u8, mode: texture.Mode) {
+    var dst: [4]u8 = zero()
+    match texture.downsample(w, h, src, mode, dst) {
+        Ok(n) => {
+            expect(n == 4usize)
+            show_pixel(label, dst, 1usize, 1usize, 0usize, 0usize)
+        }
+        Err(e) => {
+            print_str(label)
+            print_str(" err\n")
+        }
+    }
+}
+
+func check_modes() {
+    // 2x2 black-and-white opaque checkerboard: linear light = 0.5 -> sRGB 188, linear = 128.
+    var checker: [16]u8 = zero()
+    expect(texture.set_pixel(checker, 2usize, 2usize, 0usize, 0usize, color.rgb(0u8, 0u8, 0u8)))
+    expect(texture.set_pixel(checker, 2usize, 2usize, 1usize, 0usize, color.rgb(255u8, 255u8, 255u8)))
+    expect(texture.set_pixel(checker, 2usize, 2usize, 0usize, 1usize, color.rgb(255u8, 255u8, 255u8)))
+    expect(texture.set_pixel(checker, 2usize, 2usize, 1usize, 1usize, color.rgb(0u8, 0u8, 0u8)))
+
+    run_downsample_1x1("checker_srgb_straight", 2usize, 2usize, checker, texture.Mode.SrgbStraight)
+    run_downsample_1x1("checker_srgb_premul", 2usize, 2usize, checker, texture.Mode.SrgbPremultiplied)
+    run_downsample_1x1("checker_linear_straight", 2usize, 2usize, checker, texture.Mode.LinearStraight)
+    run_downsample_1x1("checker_linear_data", 2usize, 2usize, checker, texture.Mode.LinearData)
+
+    // 2x1 alpha edge: opaque red next to transparent black (anti-halo test).
+    var edge: [8]u8 = zero()
+    expect(texture.set_pixel(edge, 2usize, 1usize, 0usize, 0usize, color.rgba(255u8, 0u8, 0u8, 255u8)))
+    expect(texture.set_pixel(edge, 2usize, 1usize, 1usize, 0usize, color.rgba(0u8, 0u8, 0u8, 0u8)))
+
+    run_downsample_1x1("edge_srgb_straight", 2usize, 1usize, edge, texture.Mode.SrgbStraight)
+    run_downsample_1x1("edge_srgb_premul", 2usize, 1usize, edge, texture.Mode.SrgbPremultiplied)
+    run_downsample_1x1("edge_linear_straight", 2usize, 1usize, edge, texture.Mode.LinearStraight)
+    run_downsample_1x1("edge_linear_data", 2usize, 1usize, edge, texture.Mode.LinearData)
+
+    // 2x1 all-transparent pixels with non-zero RGB payload.
+    var trans: [8]u8 = zero()
+    expect(texture.set_pixel(trans, 2usize, 1usize, 0usize, 0usize, color.rgba(200u8, 100u8, 50u8, 0u8)))
+    expect(texture.set_pixel(trans, 2usize, 1usize, 1usize, 0usize, color.rgba(10u8, 20u8, 30u8, 0u8)))
+
+    run_downsample_1x1("trans_srgb_straight", 2usize, 1usize, trans, texture.Mode.SrgbStraight)
+    run_downsample_1x1("trans_srgb_premul", 2usize, 1usize, trans, texture.Mode.SrgbPremultiplied)
+    run_downsample_1x1("trans_linear_straight", 2usize, 1usize, trans, texture.Mode.LinearStraight)
+    run_downsample_1x1("trans_linear_data", 2usize, 1usize, trans, texture.Mode.LinearData)
+
+    // 2x1 weighted straight-alpha blend: red a=200 + green a=50.
+    var weighted: [8]u8 = zero()
+    expect(texture.set_pixel(weighted, 2usize, 1usize, 0usize, 0usize, color.rgba(255u8, 0u8, 0u8, 200u8)))
+    expect(texture.set_pixel(weighted, 2usize, 1usize, 1usize, 0usize, color.rgba(0u8, 255u8, 0u8, 50u8)))
+
+    run_downsample_1x1("weighted_srgb_straight", 2usize, 1usize, weighted, texture.Mode.SrgbStraight)
+    run_downsample_1x1("weighted_linear_straight", 2usize, 1usize, weighted, texture.Mode.LinearStraight)
+    run_downsample_1x1("weighted_linear_data", 2usize, 1usize, weighted, texture.Mode.LinearData)
+}
+
+func check_odd_and_chains() {
+    // 3x1 RGB primaries: all three pixels must contribute equally (1/3 each).
+    var rgb3: [12]u8 = zero()
+    expect(texture.set_pixel(rgb3, 3usize, 1usize, 0usize, 0usize, color.rgb(255u8, 0u8, 0u8)))
+    expect(texture.set_pixel(rgb3, 3usize, 1usize, 1usize, 0usize, color.rgb(0u8, 255u8, 0u8)))
+    expect(texture.set_pixel(rgb3, 3usize, 1usize, 2usize, 0usize, color.rgb(0u8, 0u8, 255u8)))
+
+    run_downsample_1x1("odd3x1_srgb_straight", 3usize, 1usize, rgb3, texture.Mode.SrgbStraight)
+    run_downsample_1x1("odd3x1_linear_data", 3usize, 1usize, rgb3, texture.Mode.LinearData)
+
+    // 3x3 with single white pixel at bottom-right corner (2, 2): weight 1/9.
+    var corner3x3: [36]u8 = zero()
+    for y in 0usize..3usize {
+        for x in 0usize..3usize {
+            expect(texture.set_pixel(corner3x3, 3usize, 3usize, x, y, color.rgb(0u8, 0u8, 0u8)))
+        }
+    }
+    expect(texture.set_pixel(corner3x3, 3usize, 3usize, 2usize, 2usize, color.rgb(255u8, 255u8, 255u8)))
+    run_downsample_1x1("corner3x3_srgb_straight", 3usize, 3usize, corner3x3, texture.Mode.SrgbStraight)
+    run_downsample_1x1("corner3x3_linear_data", 3usize, 3usize, corner3x3, texture.Mode.LinearData)
+
+    // 5x3 full chain (levels: 5x3=60B, 2x1=8B, 1x1=4B -> total 72B).
+    var base5x3: [60]u8 = zero()
+    for y in 0usize..3usize {
+        for x in 0usize..5usize {
+            r := truncate[u8]((x * 51usize + y * 23usize) % 256usize)
+            g := truncate[u8]((y * 97usize + x * 19usize) % 256usize)
+            b := truncate[u8]((255usize - x * 40usize) % 256usize)
+            a := truncate[u8](85usize * (y + 1usize))
+            expect(texture.set_pixel(base5x3, 5usize, 3usize, x, y, color.rgba(r, g, b, a)))
+        }
+    }
+
+    var chain_a: [72]u8 = zero()
+    var chain_b: [72]u8 = zero()
+    for i in 0usize..60usize { chain_b[i] = base5x3[i] }
+
+    var wrote_a: usize = 0usize
+    var wrote_b: usize = 0usize
+    match texture.generate_chain(5usize, 3usize, base5x3, texture.Mode.SrgbStraight, chain_a) {
+        Ok(n) => wrote_a = n
+        Err(e) => expect(false)
+    }
+    match texture.generate_chain_in_place(5usize, 3usize, texture.Mode.SrgbStraight, chain_b) {
+        Ok(n) => wrote_b = n
+        Err(e) => expect(false)
+    }
+
+    var levels: [8]texture.Level = zero()
+    var lvl_count: usize = 0usize
+    match texture.chain_levels(5usize, 3usize, levels) {
+        Ok(n) => lvl_count = n
+        Err(e) => expect(false)
+    }
+
+    print_str("chain5x3 wrote=")
+    print_u64(u64(wrote_a))
+    print_str(" inplace_eq=")
+    print_bool(wrote_a == wrote_b && bytes_eq(chain_a, chain_b))
+    print_str(" levels=")
+    print_u64(u64(lvl_count))
+    println()
+
+    for lv in 1usize..lvl_count {
+        desc := levels[lv]
+        print_str("chain5x3_lv")
+        print_u64(u64(lv))
+        print_str(" ")
+        print_u64(u64(desc.width))
+        print_str("x")
+        print_u64(u64(desc.height))
+        for y in 0usize..desc.height {
+            for x in 0usize..desc.width {
+                print_str(" ")
+                match texture.level_pixel(chain_a, desc, x, y) {
+                    Some(c) => show_rgba(c)
+                    None => print_str("none")
+                }
+            }
+        }
+        println()
+    }
+
+    // Symmetry: horizontal flip, vertical flip, and transpose on 5x3 -> 2x1.
+    var hflip_in: [60]u8 = zero()
+    var vflip_in: [60]u8 = zero()
+    var trans_in: [60]u8 = zero()
+    for y in 0usize..3usize {
+        for x in 0usize..5usize {
+            match texture.pixel(base5x3, 5usize, 3usize, x, y) {
+                Some(c) => {
+                    expect(texture.set_pixel(hflip_in, 5usize, 3usize, 4usize - x, y, c))
+                    expect(texture.set_pixel(vflip_in, 5usize, 3usize, x, 2usize - y, c))
+                    expect(texture.set_pixel(trans_in, 3usize, 5usize, y, x, c))
+                }
+                None => expect(false)
+            }
+        }
+    }
+    var orig_out: [8]u8 = zero()
+    var hflip_out: [8]u8 = zero()
+    var vflip_out: [8]u8 = zero()
+    var trans_out: [8]u8 = zero()
+    match texture.downsample(5usize, 3usize, base5x3, texture.Mode.SrgbStraight, orig_out) {
+        Ok(n) => expect(n == 8usize)
+        Err(e) => expect(false)
+    }
+    match texture.downsample(5usize, 3usize, hflip_in, texture.Mode.SrgbStraight, hflip_out) {
+        Ok(n) => expect(n == 8usize)
+        Err(e) => expect(false)
+    }
+    match texture.downsample(5usize, 3usize, vflip_in, texture.Mode.SrgbStraight, vflip_out) {
+        Ok(n) => expect(n == 8usize)
+        Err(e) => expect(false)
+    }
+    match texture.downsample(3usize, 5usize, trans_in, texture.Mode.SrgbStraight, trans_out) {
+        Ok(n) => expect(n == 8usize)
+        Err(e) => expect(false)
+    }
+    sym_ok := true
+    for x in 0usize..2usize {
+        a := texture.pixel(orig_out, 2usize, 1usize, x, 0usize)
+        bh := texture.pixel(hflip_out, 2usize, 1usize, 1usize - x, 0usize)
+        bv := texture.pixel(vflip_out, 2usize, 1usize, x, 0usize)
+        bt := texture.pixel(trans_out, 1usize, 2usize, 0usize, x)
+        if a != bh || a != bv || a != bt { sym_ok = false }
+    }
+    print_str("symmetry5x3 ok=")
+    print_bool(sym_ok)
+    println()
+
+    // Solid color preservation on 7x5 chain across all 4 modes.
+    // 7x5(140) + 3x2(24) + 1x1(4) = 168 bytes.
+    solid := color.rgba(123u8, 45u8, 210u8, 180u8)
+    var base7x5: [140]u8 = zero()
+    for y in 0usize..5usize {
+        for x in 0usize..7usize {
+            expect(texture.set_pixel(base7x5, 7usize, 5usize, x, y, solid))
+        }
+    }
+    modes := [
+        texture.Mode.SrgbStraight,
+        texture.Mode.SrgbPremultiplied,
+        texture.Mode.LinearStraight,
+        texture.Mode.LinearData
+    ]
+    var solid_ok: bool = true
+    var solid_chain: [168]u8 = zero()
+    var solid_levels: [4]texture.Level = zero()
+    match texture.chain_levels(7usize, 5usize, solid_levels) {
+        Ok(cnt) => {
+            expect(cnt == 3usize)
+            for m in modes {
+                match texture.generate_chain(7usize, 5usize, base7x5, m, solid_chain) {
+                    Ok(n) => {
+                        if n != 168usize { solid_ok = false }
+                        for lv in 0usize..cnt {
+                            d := solid_levels[lv]
+                            for y in 0usize..d.height {
+                                for x in 0usize..d.width {
+                                    match texture.level_pixel(solid_chain, d, x, y) {
+                                        Some(c) => { if c != solid { solid_ok = false } }
+                                        None => solid_ok = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => solid_ok = false
+                }
+            }
+        }
+        Err(e) => solid_ok = false
+    }
+    print_str("solid7x5 ok=")
+    print_bool(solid_ok)
+    println()
+
+    // 1x1 chain preserves level 0 verbatim; downsample(1x1) filters straight alpha.
+    var one: [4]u8 = [200u8, 100u8, 50u8, 0u8]
+    var one_chain: [4]u8 = zero()
+    match texture.generate_chain(1usize, 1usize, one, texture.Mode.SrgbStraight, one_chain) {
+        Ok(n) => expect(n == 4usize)
+        Err(e) => expect(false)
+    }
+    show_pixel("chain1x1_lv0", one_chain, 1usize, 1usize, 0usize, 0usize)
+    run_downsample_1x1("down1x1_srgb_straight", 1usize, 1usize, one, texture.Mode.SrgbStraight)
+    run_downsample_1x1("down1x1_linear_data", 1usize, 1usize, one, texture.Mode.LinearData)
+}
+
+func main() {
+    check_srgb_tables()
+    check_modes()
+    check_odd_and_chains()
+}

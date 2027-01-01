@@ -1,0 +1,333 @@
+//! phase: 6
+//! expect: output frustum_classify
+// std/frustum: robust conservative point, sphere, and AABB classification
+// against single planes and 6-plane frustums across WebGL and WebGPU depth
+// conventions, boundary tangency, conservative corner cases, extreme scales,
+// degenerate/flat volumes, and invalid operands.
+module t
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/spatial"
+import "std/str"
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func box(lo: geometry.Vec3, hi: geometry.Vec3) -> spatial.Aabb {
+    return spatial.Aabb { min: lo, max: hi }
+}
+
+func rel_code(r: frustum.Relation) -> u32 {
+    match r {
+        Outside => return 0u32
+        Intersects => return 1u32
+        Inside => return 2u32
+    }
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => return 0.0f64
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func must_mat4(r: Result[linalg.Mat4, linalg.Error]) -> linalg.Mat4 {
+    match r {
+        Ok(m) => return m
+        Err(e) => trap()
+    }
+}
+
+func must_frustum(r: Result[frustum.Frustum, frustum.Error]) -> frustum.Frustum {
+    match r {
+        Ok(f) => return f
+        Err(e) => trap()
+    }
+}
+
+func test_sphere_primitives() {
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+
+    match frustum.Sphere.new(v3(1.0f64, 2.0f64, 3.0f64), 2.5f64) {
+        Ok(s) => {
+            expect(s.valid())
+            expect(s.contains(v3(1.0f64, 2.0f64, 3.0f64)))
+            expect(s.contains(v3(3.5f64, 2.0f64, 3.0f64)))
+            expect(!s.contains(v3(3.51f64, 2.0f64, 3.0f64)))
+            expect(!s.contains(v3(nan, 2.0f64, 3.0f64)))
+            match s.to_aabb() {
+                Ok(bb) => {
+                    expect(bb.min.x == -1.5f64 && bb.max.x == 3.5f64)
+                    expect(bb.min.y == -0.5f64 && bb.max.y == 4.5f64)
+                    expect(bb.min.z == 0.5f64 && bb.max.z == 5.5f64)
+                }
+                Err(e) => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+
+    // Zero-radius sphere is valid (a single point).
+    match frustum.Sphere.new(v3(1.0f64, -2.0f64, 3.0f64), 0.0f64) {
+        Ok(s) => {
+            expect(s.valid())
+            expect(s.contains(v3(1.0f64, -2.0f64, 3.0f64)))
+            expect(!s.contains(v3(1.000001f64, -2.0f64, 3.0f64)))
+        }
+        Err(e) => expect(false)
+    }
+
+    // Invalid spheres: negative radius, NaN, Inf.
+    match frustum.Sphere.new(v3(0.0f64, 0.0f64, 0.0f64), -0.001f64) {
+        Ok(s) => expect(false)
+        Err(e) => {
+            match e {
+                Degenerate => {}
+                _ => expect(false)
+            }
+        }
+    }
+    match frustum.Sphere.new(v3(0.0f64, 0.0f64, 0.0f64), inf) {
+        Ok(s) => expect(false)
+        Err(e) => {
+            match e {
+                NonFinite => {}
+                _ => expect(false)
+            }
+        }
+    }
+    expect(!frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), -1.0f64).valid())
+    expect(!frustum.sphere(v3(nan, 0.0f64, 0.0f64), 1.0f64).valid())
+
+    // Sphere.from_aabb encloses all 8 corners, including 1-ULP wide boxes and huge boxes.
+    eps := parsed("2.220446049250313e-16")
+    ulp_box := box(v3(1.0f64, 1.0f64, 1.0f64), v3(1.0f64 + eps, 1.0f64 + eps, 1.0f64 + eps))
+    match frustum.Sphere.from_aabb(ulp_box) {
+        Ok(s) => {
+            expect(s.contains(ulp_box.min))
+            expect(s.contains(ulp_box.max))
+        }
+        Err(e) => expect(false)
+    }
+    big := parsed("1e307")
+    huge_box := box(v3(-big, -big, -big), v3(big, big, big))
+    match frustum.Sphere.from_aabb(huge_box) {
+        Ok(s) => {
+            expect(s.valid())
+            expect(s.center.x == 0.0f64 && s.center.y == 0.0f64 && s.center.z == 0.0f64)
+            expect(s.radius > big)
+        }
+        Err(e) => expect(false)
+    }
+
+    report("sphere_primitives", true)
+}
+
+func test_boundary_and_tangency() {
+    // Canonical WebGL cube [-1, 1]^3 and WebGPU box [-1, 1]^2 x [0, 1].
+    f_gl := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+    f_gpu := must_frustum(frustum.Frustum.from_matrix_webgpu(linalg.Mat4.identity()))
+
+    // Sphere classifications on all 6 faces: strictly inside, internally tangent,
+    // straddling, externally tangent (must be Intersects, not Outside!), strictly outside.
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), 0.5f64))) == 2u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), 1.0f64))) == 2u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.5f64, 0.0f64, 0.0f64), 0.5f64))) == 2u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.5f64, 0.0f64, 0.0f64), 0.6f64))) == 1u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(1.5f64, 0.0f64, 0.0f64), 0.5f64))) == 1u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(1.5001f64, 0.0f64, 0.0f64), 0.5f64))) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(-1.5f64, 0.0f64, 0.0f64), 0.5f64))) == 1u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(-1.5001f64, 0.0f64, 0.0f64), 0.5f64))) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 1.5001f64, 0.0f64), 0.5f64))) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, -1.5001f64, 0.0f64), 0.5f64))) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 1.5001f64), 0.5f64))) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, -1.5001f64), 0.5f64))) == 0u32)
+
+    // WebGPU near plane is z = 0, so sphere centered at z = -0.5, r = 0.5 touches z = 0 (Intersects),
+    // while z = -0.5001, r = 0.5 is Outside (still Inside for WebGL!).
+    s_near_touch := frustum.sphere(v3(0.0f64, 0.0f64, -0.5f64), 0.5f64)
+    s_near_out := frustum.sphere(v3(0.0f64, 0.0f64, -0.5001f64), 0.5f64)
+    expect(rel_code(f_gpu.classify_sphere(s_near_touch)) == 1u32)
+    expect(rel_code(f_gpu.classify_sphere(s_near_out)) == 0u32)
+    expect(rel_code(f_gl.classify_sphere(s_near_out)) == 1u32)
+
+    // Zero-radius sphere matches classify_point.
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(1.0f64, -1.0f64, 1.0f64), 0.0f64))) == 2u32)
+    expect(rel_code(f_gl.classify_sphere(frustum.sphere(v3(1.0001f64, 0.0f64, 0.0f64), 0.0f64))) == 0u32)
+
+    // AABB classifications: inside, touching inside, straddling, touching outside, strictly outside.
+    expect(rel_code(f_gl.classify_aabb(box(v3(-0.5f64, -0.5f64, -0.5f64), v3(0.5f64, 0.5f64, 0.5f64)))) == 2u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(-1.0f64, -1.0f64, -1.0f64), v3(1.0f64, 1.0f64, 1.0f64)))) == 2u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(0.5f64, -0.5f64, -0.5f64), v3(1.5f64, 0.5f64, 0.5f64)))) == 1u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(1.0f64, -0.5f64, -0.5f64), v3(2.0f64, 0.5f64, 0.5f64)))) == 1u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(1.0001f64, -0.5f64, -0.5f64), v3(2.0f64, 0.5f64, 0.5f64)))) == 0u32)
+
+    // Flat box, segment, and point AABB.
+    expect(rel_code(f_gl.classify_aabb(box(v3(0.0f64, 0.0f64, 0.0f64), v3(0.0f64, 0.0f64, 0.0f64)))) == 2u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(1.0f64, 1.0f64, 1.0f64), v3(1.0f64, 1.0f64, 1.0f64)))) == 2u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(1.0001f64, 0.0f64, 0.0f64), v3(1.0001f64, 0.0f64, 0.0f64)))) == 0u32)
+    expect(rel_code(f_gl.classify_aabb(box(v3(-2.0f64, 0.0f64, 0.0f64), v3(2.0f64, 0.0f64, 0.0f64)))) == 1u32)
+
+    // Enclosing box larger than the entire frustum -> Intersects.
+    expect(rel_code(f_gl.classify_aabb(box(v3(-10.0f64, -10.0f64, -10.0f64), v3(10.0f64, 10.0f64, 10.0f64)))) == 1u32)
+
+    report("boundary_and_tangency", true)
+}
+
+func test_conservative_corners_and_extremes() {
+    // Classic 6-plane conservative corner false-positive case:
+    // Sphere centered at (1.5, 1.5, 0.0) with radius 0.6 against [-1, 1]^3.
+    // Distance from corner (1, 1, 0) is sqrt(0.5^2 + 0.5^2) = 0.7071 > 0.6,
+    // so the sphere does NOT intersect the cube, yet its signed distance to
+    // both right (x <= 1) and top (y <= 1) is -0.5 >= -0.6!
+    // Conservative 6-plane culling MUST classify it as Intersects (never miss a visible one).
+    f_gl := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+    corner_s := frustum.sphere(v3(1.5f64, 1.5f64, 0.0f64), 0.6f64)
+    expect(rel_code(f_gl.classify_sphere(corner_s)) == 1u32)
+    expect(f_gl.intersects_sphere(corner_s))
+
+    // Classic conservative AABB case near a perspective frustum's near-right corner:
+    // Camera at origin looking down -Z, fov = 90 deg, aspect = 1, near = 1, far = 10.
+    // Near-right corner is (1, y, -1); right plane is -x - z >= 0 (x <= -z).
+    // Box [1.2, 2.0] x [-0.5, 0.5] x [-2.5, -1.0] has corner (1.2, 0, -2.5) inside right plane
+    // (1.2 <= 2.5) and z <= -1, so it actually DOES intersect;
+    // Box [1.2, 2.0] x [-0.5, 0.5] x [-1.1, 0.5]: at z = -1.1, right edge is x = 1.1 < 1.2,
+    // so the box misses the frustum, yet:
+    //   - near plane (z <= -1): min z = -1.1 <= -1 (not separated)
+    //   - right plane (x <= -z): P-vertex is (1.2, *, -1.1) -> -1.2 + 1.1 = -0.1 < 0 -> separated!
+    // Now pick a box that straddles the right plane outside the near plane:
+    // Box [0.5, 1.5] x [-0.5, 0.5] x [-0.9, 0.0]: near plane separates (P-vertex z = -0.9 > -1).
+    // Now pick a huge box behind the near-right edge:
+    // Box [1.05, 5.0] x [-0.5, 0.5] x [-1.1, -0.5]:
+    //   - near plane (z <= -1): P-vertex z = -1.1 <= -1 (passes)
+    //   - right plane (x <= -z): P-vertex (1.05, *, -1.1) -> -1.05 + 1.1 = +0.05 > 0 (passes!)
+    //   - In fact (1.05, 0, -1.1) IS inside the frustum!
+    // What about a rotated frustum (45 deg yaw) where an AABB sits in the corner wedge
+    // outside two tilted planes?
+    p_zo := must_mat4(linalg.Mat4.perspective_zo(0.5f64 * math.pi, 1.0f64, 1.0f64, 10.0f64))
+    v_rot := must_mat4(linalg.Mat4.look_at(v3(0.0f64, 0.0f64, 0.0f64), v3(1.0f64, 0.0f64, -1.0f64), v3(0.0f64, 1.0f64, 0.0f64)))
+    f_rot := must_frustum(frustum.Frustum.from_matrix_webgpu(p_zo.mul(v_rot)))
+    // Point strictly inside rotated frustum along look axis at distance 5.
+    mid := v3(5.0f64 / sqrt(2.0f64), 0.0f64, -5.0f64 / sqrt(2.0f64))
+    expect(f_rot.contains_point(mid))
+    expect(rel_code(f_rot.classify_aabb(box(mid.subtract(v3(0.2f64, 0.2f64, 0.2f64)), mid.add(v3(0.2f64, 0.2f64, 0.2f64))))) == 2u32)
+
+    // Extreme-coordinate AABB and sphere (must not overflow intermediate sums).
+    huge := parsed("1.5e308")
+    expect(rel_code(f_rot.classify_aabb(box(v3(-huge, -huge, -huge), v3(huge, huge, huge)))) == 1u32)
+    expect(rel_code(f_rot.classify_aabb(box(v3(-huge, -huge, 1.4f64 * parsed("1e308")), v3(-1.4f64 * parsed("1e308"), -1.4f64 * parsed("1e308"), huge)))) == 0u32)
+    expect(rel_code(f_rot.classify_sphere(frustum.sphere(v3(-huge, -huge, huge), parsed("1e307")))) == 0u32)
+    expect(rel_code(f_rot.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), huge))) == 1u32)
+
+    report("conservative_corners_and_extremes", true)
+}
+
+func test_invalid_operands_never_visible() {
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+    f_gl := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+
+    // Invalid points.
+    expect(!f_gl.contains_point(v3(nan, 0.0f64, 0.0f64)))
+    expect(!f_gl.contains_point(v3(0.0f64, inf, 0.0f64)))
+    expect(f_gl.classify_point(v3(0.0f64, 0.0f64, -inf)).is_outside())
+
+    // Invalid spheres.
+    expect(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), -0.1f64)).is_outside())
+    expect(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), nan)).is_outside())
+    expect(f_gl.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), inf)).is_outside())
+    expect(f_gl.classify_sphere(frustum.sphere(v3(nan, 0.0f64, 0.0f64), 1.0f64)).is_outside())
+    expect(!f_gl.intersects_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), -1.0f64)))
+
+    // Invalid AABBs (swapped corners, NaN, Inf).
+    expect(f_gl.classify_aabb(box(v3(0.5f64, -0.5f64, -0.5f64), v3(-0.5f64, 0.5f64, 0.5f64))).is_outside())
+    expect(f_gl.classify_aabb(box(v3(-0.5f64, nan, -0.5f64), v3(0.5f64, 0.5f64, 0.5f64))).is_outside())
+    expect(f_gl.classify_aabb(box(v3(-0.5f64, -0.5f64, -inf), v3(0.5f64, 0.5f64, 0.5f64))).is_outside())
+    expect(!f_gl.intersects_aabb(box(v3(1.0f64, 1.0f64, 1.0f64), v3(-1.0f64, -1.0f64, -1.0f64))))
+
+    // Invalid manually-constructed Frustum (zeroed or non-unit plane).
+    var f_zero: frustum.Frustum = zero()
+    expect(!f_zero.valid())
+    expect(!f_zero.contains_point(v3(0.0f64, 0.0f64, 0.0f64)))
+    expect(f_zero.classify_sphere(frustum.sphere(v3(0.0f64, 0.0f64, 0.0f64), 1.0f64)).is_outside())
+    expect(f_zero.classify_aabb(box(v3(-0.5f64, -0.5f64, -0.5f64), v3(0.5f64, 0.5f64, 0.5f64))).is_outside())
+
+    var f_bad_norm: frustum.Frustum = f_gl
+    f_bad_norm.planes[0usize].normal = v3(2.0f64, 0.0f64, 0.0f64)
+    expect(!f_bad_norm.valid())
+    expect(f_bad_norm.classify_aabb(box(v3(-0.5f64, -0.5f64, -0.5f64), v3(0.5f64, 0.5f64, 0.5f64))).is_outside())
+
+    report("invalid_operands_never_visible", true)
+}
+
+func test_webgl_webgpu_classification_sweep() {
+    view_mat := must_mat4(linalg.Mat4.look_at(v3(-3.0f64, 4.0f64, 7.0f64), v3(1.0f64, -0.5f64, -2.0f64), v3(0.0f64, 1.0f64, 0.0f64)))
+    p_no := must_mat4(linalg.Mat4.perspective_no(0.4f64 * math.pi, 1.3333333333333333f64, 0.5f64, 40.0f64))
+    p_zo := must_mat4(linalg.Mat4.perspective_zo(0.4f64 * math.pi, 1.3333333333333333f64, 0.5f64, 40.0f64))
+    f_gl := must_frustum(frustum.Frustum.from_matrix_webgl(p_no.mul(view_mat)))
+    f_gpu := must_frustum(frustum.Frustum.from_matrix_webgpu(p_zo.mul(view_mat)))
+
+    var inside_boxes: u32 = 0u32
+    var inter_boxes: u32 = 0u32
+    var out_boxes: u32 = 0u32
+    for ix in 0u32..5u32 {
+        for iy in 0u32..5u32 {
+            for iz in 0u32..5u32 {
+                cx := f64(ix) * 4.0f64 - 8.0f64
+                cy := f64(iy) * 4.0f64 - 8.0f64
+                cz := f64(iz) * 4.0f64 - 12.0f64
+                c := v3(cx, cy, cz)
+                b := box(c.subtract(v3(0.75f64, 0.75f64, 0.75f64)), c.add(v3(0.75f64, 0.75f64, 0.75f64)))
+                s := frustum.sphere(c, 0.75f64)
+
+                // WebGL and WebGPU frustums must agree everywhere.
+                expect(f_gl.contains_point(c) == f_gpu.contains_point(c))
+                rb_gl := f_gl.classify_aabb(b)
+                rb_gpu := f_gpu.classify_aabb(b)
+                expect(rel_code(rb_gl) == rel_code(rb_gpu))
+                rs_gl := f_gl.classify_sphere(s)
+                rs_gpu := f_gpu.classify_sphere(s)
+                expect(rel_code(rs_gl) == rel_code(rs_gpu))
+
+                // Soundness: if the center point is inside, neither sphere nor box can be Outside!
+                if f_gpu.contains_point(c) {
+                    expect(rb_gpu.is_visible())
+                    expect(rs_gpu.is_visible())
+                }
+                // Soundness: if box is Inside, all 8 corners must be inside!
+                if rb_gpu.is_inside() {
+                    inside_boxes = inside_boxes + 1u32
+                    expect(f_gpu.contains_point(b.min))
+                    expect(f_gpu.contains_point(b.max))
+                    expect(f_gpu.contains_point(v3(b.min.x, b.max.y, b.min.z)))
+                    expect(f_gpu.contains_point(v3(b.max.x, b.min.y, b.max.z)))
+                } else if rb_gpu.is_intersecting() {
+                    inter_boxes = inter_boxes + 1u32
+                } else {
+                    out_boxes = out_boxes + 1u32
+                }
+            }
+        }
+    }
+    expect(inside_boxes > 0u32 && inter_boxes > 0u32 && out_boxes > 0u32)
+    report("webgl_webgpu_classification_sweep", true)
+}
+
+func main() -> i32 {
+    test_sphere_primitives()
+    test_boundary_and_tangency()
+    test_conservative_corners_and_extremes()
+    test_invalid_operands_never_visible()
+    test_webgl_webgpu_classification_sweep()
+    return 0i32
+}

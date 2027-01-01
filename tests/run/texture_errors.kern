@@ -1,0 +1,349 @@
+//! phase: 6
+//! expect: output texture_errors
+//! test-hooks: true
+// std/texture: sizing, layout descriptors, error variants and validation order,
+// no-partial-output on error, untouched trailing sentinels on success, usize
+// overflow boundaries, pixel/level_pixel bounds checks, and zero allocation.
+module t
+
+import "std/color"
+import "std/texture"
+
+func fill(buf: edit[]u8, v: u8) {
+    for i in 0usize..len(buf) { buf[i] = v }
+}
+
+func all_eq(buf: view[]u8, v: u8) -> bool {
+    for i in 0usize..len(buf) {
+        if buf[i] != v { return false }
+    }
+    return true
+}
+
+func print_err(e: texture.Error) {
+    match e {
+        InvalidDimensions => print_str("invalid_dimensions")
+        Overflow => print_str("overflow")
+        InvalidSrcLen => print_str("invalid_src_len")
+        InvalidLevel => print_str("invalid_level")
+        ShortBuffer(need) => {
+            print_str("short_buffer(")
+            print_u64(u64(need))
+            print_str(")")
+        }
+    }
+}
+
+func print_res(r: Result[usize, texture.Error]) {
+    match r {
+        Ok(n) => {
+            print_str("ok(")
+            print_u64(u64(n))
+            print_str(")")
+        }
+        Err(e) => {
+            print_str("err ")
+            print_err(e)
+        }
+    }
+}
+
+func is_invalid_dims[T: Copy](r: Result[T, texture.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                InvalidDimensions => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_overflow[T: Copy](r: Result[T, texture.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                Overflow => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_invalid_src[T: Copy](r: Result[T, texture.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                InvalidSrcLen => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_invalid_level[T: Copy](r: Result[T, texture.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                InvalidLevel => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_short[T: Copy](r: Result[T, texture.Error], want: usize) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                ShortBuffer(need) => return need == want
+                _ => return false
+            }
+        }
+    }
+}
+
+func check_layout() {
+    var ok: bool = true
+    if texture.next_dim(0usize) != 0usize { ok = false }
+    if texture.next_dim(1usize) != 1usize { ok = false }
+    if texture.next_dim(2usize) != 1usize { ok = false }
+    if texture.next_dim(3usize) != 1usize { ok = false }
+    if texture.next_dim(4usize) != 2usize { ok = false }
+    if texture.next_dim(5usize) != 2usize { ok = false }
+    if texture.next_dim(7usize) != 3usize { ok = false }
+    if texture.next_dim(8usize) != 4usize { ok = false }
+
+    // 1x1 -> 1 level, 4 bytes
+    match texture.level_count(1usize, 1usize) { Ok(n) => { if n != 1usize { ok = false } }; Err(e) => ok = false }
+    match texture.chain_byte_len(1usize, 1usize) { Ok(n) => { if n != 4usize { ok = false } }; Err(e) => ok = false }
+    // 5x3 -> 3 levels: 60 + 8 + 4 = 72 bytes
+    match texture.level_count(5usize, 3usize) { Ok(n) => { if n != 3usize { ok = false } }; Err(e) => ok = false }
+    match texture.chain_byte_len(5usize, 3usize) { Ok(n) => { if n != 72usize { ok = false } }; Err(e) => ok = false }
+    // 1x8 -> 4 levels: 32 + 16 + 8 + 4 = 60 bytes
+    match texture.level_count(1usize, 8usize) { Ok(n) => { if n != 4usize { ok = false } }; Err(e) => ok = false }
+    match texture.chain_byte_len(1usize, 8usize) { Ok(n) => { if n != 60usize { ok = false } }; Err(e) => ok = false }
+
+    // Verify level_desc agrees with chain_levels for 5x3.
+    var lvls: [4]texture.Level = zero()
+    lvls[3usize] = texture.Level { width: 99usize, height: 99usize, offset: 99usize, byte_len: 99usize }
+    match texture.chain_levels(5usize, 3usize, lvls) {
+        Ok(cnt) => {
+            if cnt != 3usize { ok = false }
+            for i in 0usize..cnt {
+                match texture.level_desc(5usize, 3usize, i) {
+                    Ok(d) => {
+                        if d.width != lvls[i].width || d.height != lvls[i].height || d.offset != lvls[i].offset || d.byte_len != lvls[i].byte_len {
+                            ok = false
+                        }
+                    }
+                    Err(e) => ok = false
+                }
+            }
+            if !is_invalid_level(texture.level_desc(5usize, 3usize, 3usize)) { ok = false }
+            // Trailing Level entry untouched.
+            if lvls[3usize].width != 99usize { ok = false }
+        }
+        Err(e) => ok = false
+    }
+
+    // Short Level buffer leaves entries untouched.
+    var short_lvls: [2]texture.Level = [
+        texture.Level { width: 7usize, height: 7usize, offset: 7usize, byte_len: 7usize },
+        texture.Level { width: 8usize, height: 8usize, offset: 8usize, byte_len: 8usize }
+    ]
+    if !is_short(texture.chain_levels(5usize, 3usize, short_lvls), 3usize) { ok = false }
+    if short_lvls[0usize].width != 7usize || short_lvls[1usize].width != 8usize { ok = false }
+
+    print_str("layout ok=")
+    print_bool(ok)
+    println()
+}
+
+func check_errors_and_sentinels() {
+    var ok: bool = true
+    var src_wide: [20]u8 = zero()
+    for i in 0usize..20usize { src_wide[i] = truncate[u8](i * 17usize) }
+    var dst: [32]u8 = zero()
+
+    // InvalidDimensions on 0x0, 0x2, 2x0 across all functions; dst untouched.
+    for pair in [[0usize, 0usize], [0usize, 2usize], [2usize, 0usize]] {
+        w := pair[0usize]
+        h := pair[1usize]
+        if !is_invalid_dims(texture.rgba_byte_len(w, h)) { ok = false }
+        if !is_invalid_dims(texture.level_count(w, h)) { ok = false }
+        if !is_invalid_dims(texture.chain_byte_len(w, h)) { ok = false }
+        if !is_invalid_dims(texture.level_desc(w, h, 0usize)) { ok = false }
+        fill(dst, 165u8)
+        if !is_invalid_dims(texture.downsample(w, h, src_wide[0usize:0usize], texture.Mode.SrgbStraight, dst[0usize:0usize])) { ok = false }
+        if !all_eq(dst, 165u8) { ok = false }
+        if !is_invalid_dims(texture.generate_chain(w, h, src_wide[0usize:0usize], texture.Mode.SrgbStraight, dst[0usize:0usize])) { ok = false }
+        if !all_eq(dst, 165u8) { ok = false }
+        if !is_invalid_dims(texture.generate_chain_in_place(w, h, texture.Mode.SrgbStraight, dst[0usize:0usize])) { ok = false }
+        if !all_eq(dst, 165u8) { ok = false }
+    }
+
+    // InvalidSrcLen beats ShortBuffer and leaves dst untouched.
+    for bad_len in [0usize, 15usize, 17usize] {
+        fill(dst, 170u8)
+        if !is_invalid_src(texture.downsample(2usize, 2usize, src_wide[0usize:bad_len], texture.Mode.LinearData, dst[0usize:1usize])) { ok = false }
+        if !all_eq(dst, 170u8) { ok = false }
+        if !is_invalid_src(texture.generate_chain(2usize, 2usize, src_wide[0usize:bad_len], texture.Mode.LinearData, dst[0usize:1usize])) { ok = false }
+        if !all_eq(dst, 170u8) { ok = false }
+    }
+
+    // ShortBuffer reports exact need and leaves dst untouched.
+    with src := src_wide[0usize:16usize] {
+        for cap in [0usize, 1usize, 3usize] {
+            fill(dst, 187u8)
+            if !is_short(texture.downsample(2usize, 2usize, src, texture.Mode.SrgbStraight, dst[0usize:cap]), 4usize) { ok = false }
+            if !all_eq(dst, 187u8) { ok = false }
+        }
+        for cap in [0usize, 15usize, 16usize, 19usize] {
+            fill(dst, 204u8)
+            if !is_short(texture.generate_chain(2usize, 2usize, src, texture.Mode.SrgbStraight, dst[0usize:cap]), 20usize) { ok = false }
+            if !all_eq(dst, 204u8) { ok = false }
+            if !is_short(texture.generate_chain_in_place(2usize, 2usize, texture.Mode.SrgbStraight, dst[0usize:cap]), 20usize) { ok = false }
+            if !all_eq(dst, 204u8) { ok = false }
+        }
+
+        // Succeeding calls leave trailing sentinel bytes untouched.
+        fill(dst, 221u8)
+        match texture.downsample(2usize, 2usize, src, texture.Mode.LinearData, dst) {
+            Ok(n) => { if n != 4usize || !all_eq(dst[4usize:32usize], 221u8) { ok = false } }
+            Err(e) => ok = false
+        }
+        fill(dst, 238u8)
+        match texture.generate_chain(2usize, 2usize, src, texture.Mode.LinearData, dst) {
+            Ok(n) => { if n != 20usize || !all_eq(dst[20usize:32usize], 238u8) { ok = false } }
+            Err(e) => ok = false
+        }
+        fill(dst, 238u8)
+        for i in 0usize..16usize { dst[i] = src[i] }
+        match texture.generate_chain_in_place(2usize, 2usize, texture.Mode.LinearData, dst) {
+            Ok(n) => {
+                if n != 20usize || !all_eq(dst[20usize:32usize], 238u8) { ok = false }
+                // Level 0 untouched by in-place generation.
+                for i in 0usize..16usize {
+                    if dst[i] != src[i] { ok = false }
+                }
+            }
+            Err(e) => ok = false
+        }
+    }
+
+    print_str("errors_sentinels ok=")
+    print_bool(ok)
+    println()
+}
+
+func check_overflows() {
+    var ok: bool = true
+    umax := wrapping_sub(0usize, 1usize)
+    quarter := umax / 4usize
+    var empty: [0]u8 = zero()
+    var dst: [16]u8 = zero()
+    var lvls: [64]texture.Level = zero()
+
+    // Base pixel count overflow (w * h overflows usize).
+    if !is_overflow(texture.rgba_byte_len(umax, 2usize)) { ok = false }
+    if !is_overflow(texture.chain_byte_len(umax, 2usize)) { ok = false }
+
+    // Base byte length overflow (w * h fits, * 4 overflows).
+    if !is_overflow(texture.rgba_byte_len(quarter + 1usize, 1usize)) { ok = false }
+    if !is_overflow(texture.chain_byte_len(quarter + 1usize, 1usize)) { ok = false }
+    fill(dst, 195u8)
+    if !is_overflow(texture.downsample(quarter + 1usize, 1usize, empty, texture.Mode.LinearData, dst)) { ok = false }
+    if !all_eq(dst, 195u8) { ok = false }
+
+    // Base level fits in rgba_byte_len, but chain sum overflows usize!
+    // For w = quarter, h = 1: level 0 = quarter * 4 <= umax, level 1 = (quarter/2) * 4 -> sum > umax!
+    match texture.rgba_byte_len(quarter, 1usize) {
+        Ok(n) => { if n != quarter * 4usize { ok = false } }
+        Err(e) => ok = false
+    }
+    if !is_overflow(texture.chain_byte_len(quarter, 1usize)) { ok = false }
+    match texture.level_desc(quarter, 1usize, 0usize) {
+        Ok(d) => { if d.offset != 0usize || d.byte_len != quarter * 4usize { ok = false } }
+        Err(e) => ok = false
+    }
+    if !is_overflow(texture.level_desc(quarter, 1usize, 1usize)) { ok = false }
+    if !is_overflow(texture.chain_levels(quarter, 1usize, lvls)) { ok = false }
+    fill(dst, 153u8)
+    if !is_overflow(texture.generate_chain(quarter, 1usize, empty, texture.Mode.LinearData, dst)) { ok = false }
+    if !all_eq(dst, 153u8) { ok = false }
+    if !is_overflow(texture.generate_chain_in_place(quarter, 1usize, texture.Mode.LinearData, dst)) { ok = false }
+    if !all_eq(dst, 153u8) { ok = false }
+
+    // level_count works even at usize::MAX.
+    match texture.level_count(umax, 1usize) {
+        Ok(n) => { if n < 32usize || n > texture.max_levels { ok = false } }
+        Err(e) => ok = false
+    }
+
+    print_str("overflows ok=")
+    print_bool(ok)
+    println()
+}
+
+func check_pixel_bounds() {
+    var ok: bool = true
+    var buf: [16]u8 = zero()
+    fill(buf, 99u8)
+    // Out-of-bounds or mismatched length returns None / false without mutating.
+    match texture.pixel(buf[0usize:15usize], 2usize, 2usize, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.pixel(buf, 0usize, 2usize, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.pixel(buf, 2usize, 2usize, 2usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.pixel(buf, 2usize, 2usize, 0usize, 2usize) { Some(c) => ok = false; None => {} }
+    if texture.set_pixel(buf[0usize:15usize], 2usize, 2usize, 0usize, 0usize, color.rgb(1u8, 2u8, 3u8)) { ok = false }
+    if texture.set_pixel(buf, 2usize, 2usize, 2usize, 0usize, color.rgb(1u8, 2u8, 3u8)) { ok = false }
+    if !all_eq(buf, 99u8) { ok = false }
+
+    // Fabricated invalid Level structs never trap level_pixel.
+    umax := wrapping_sub(0usize, 1usize)
+    bad1 := texture.Level { width: 2usize, height: 2usize, offset: umax, byte_len: 16usize }
+    bad2 := texture.Level { width: 2usize, height: 2usize, offset: 0usize, byte_len: 12usize }
+    bad3 := texture.Level { width: 2usize, height: 2usize, offset: 4usize, byte_len: 16usize }
+    bad4 := texture.Level { width: 0usize, height: 1usize, offset: 0usize, byte_len: 0usize }
+    match texture.level_pixel(buf, bad1, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.level_pixel(buf, bad2, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.level_pixel(buf, bad3, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+    match texture.level_pixel(buf, bad4, 0usize, 0usize) { Some(c) => ok = false; None => {} }
+
+    print_str("pixel_bounds ok=")
+    print_bool(ok)
+    println()
+}
+
+func pending() -> Result[bool, AllocErr] {
+    v := Vec[u8].try_with_capacity(64usize)?
+    return Ok(v.len() == 0usize)
+}
+
+func main() {
+    testing.fail_next_alloc()
+
+    var dummy_src: [4]u8 = zero()
+    var dummy_dst: [3]u8 = zero()
+    print_str("sample_dims "); print_res(texture.chain_byte_len(0usize, 4usize)); println()
+    print_str("sample_src "); print_res(texture.downsample(1usize, 1usize, dummy_src[0usize:3usize], texture.Mode.SrgbStraight, dummy_dst)); println()
+    print_str("sample_short "); print_res(texture.downsample(1usize, 1usize, dummy_src, texture.Mode.SrgbStraight, dummy_dst)); println()
+    print_str("sample_overflow "); print_res(texture.rgba_byte_len(wrapping_sub(0usize, 1usize), 2usize)); println()
+
+    check_layout()
+    check_errors_and_sentinels()
+    check_overflows()
+    check_pixel_bounds()
+
+    print_str("allocation ")
+    match pending() {
+        Ok(b) => print_str("unexpected_alloc")
+        Err(e) => print_str("none")
+    }
+    println()
+}

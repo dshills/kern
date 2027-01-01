@@ -1,0 +1,28 @@
+srgb_tables mono=true rt=true rgba_rt=true clamp=true
+checker_srgb_straight rgba(188,188,188,255)
+checker_srgb_premul rgba(188,188,188,255)
+checker_linear_straight rgba(128,128,128,255)
+checker_linear_data rgba(128,128,128,255)
+edge_srgb_straight rgba(255,0,0,128)
+edge_srgb_premul rgba(188,0,0,128)
+edge_linear_straight rgba(255,0,0,128)
+edge_linear_data rgba(128,0,0,128)
+trans_srgb_straight rgba(0,0,0,0)
+trans_srgb_premul rgba(147,73,41,0)
+trans_linear_straight rgba(0,0,0,0)
+trans_linear_data rgba(105,60,40,0)
+weighted_srgb_straight rgba(231,124,0,125)
+weighted_linear_straight rgba(204,51,0,125)
+weighted_linear_data rgba(128,128,0,125)
+odd3x1_srgb_straight rgba(156,156,156,255)
+odd3x1_linear_data rgba(85,85,85,255)
+corner3x3_srgb_straight rgba(94,94,94,255)
+corner3x3_linear_data rgba(28,28,28,255)
+chain5x3 wrote=72 inplace_eq=true levels=3
+chain5x3_lv1 2x1 rgba(84,165,226,170) rgba(200,169,131,170)
+chain5x3_lv2 1x1 rgba(156,167,186,170)
+symmetry5x3 ok=true
+solid7x5 ok=true
+chain1x1_lv0 rgba(200,100,50,0)
+down1x1_srgb_straight rgba(0,0,0,0)
+down1x1_linear_data rgba(200,100,50,0)

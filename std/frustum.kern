@@ -1,0 +1,781 @@
+// std/frustum: pure-Kern, allocation-free f64 view frustum extraction and
+// conservative bounding-volume classification over std/linalg, std/geometry,
+// and std/spatial.
+// Imported with `import "std/frustum"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic with no `unsafe` blocks, no heap
+// allocations, no traps, and no hosted runtime entries. It runs identically
+// in the interpreter, native builds, freestanding environments, and Wasm
+// (`wasm32` and `wasm64`).
+//
+// Conventions (shared with `std/linalg`, `std/geometry`, and `std/spatial`):
+//   - Column-major clip matrices acting on column vectors (`c = M * p4`),
+//     where `p4 = (x, y, z, 1)` and visible points satisfy `c.w > 0`.
+//   - Both standard NDC depth conventions are supported explicitly via
+//     `DepthRange` (and convenience constructors `from_matrix_webgl` /
+//     `from_matrix_webgpu`):
+//       * `DepthRange.NegOneToOne`: `x, y, z in [-1, 1]` (OpenGL / WebGL /
+//         Three.js, matching `linalg.Mat4.perspective_no` and
+//         `orthographic_no`).
+//       * `DepthRange.ZeroToOne`: `x, y in [-1, 1]`, `z in [0, 1]` (WebGPU /
+//         Vulkan / Metal, matching `linalg.Mat4.perspective_zo` and
+//         `orthographic_zo`).
+//   - Planes store an inward-pointing unit normal `n` and scalar offset `d`
+//     defining the closed half-space `{ p | dot(n, p) + d >= 0 }`.
+//   - Frustums, spheres, and `spatial.Aabb` boxes are treated as closed sets:
+//     a volume touching a boundary plane from outside is classified as
+//     `Relation.Intersects`, never `Relation.Outside`, and a volume touching
+//     from inside (every point inside or on the boundary) is `Relation.Inside`.
+//   - 6-plane classification of spheres and AABBs is conservative: it never
+//     reports `Relation.Outside` for any volume overlapping the frustum
+//     (zero false negatives). Volumes outside the frustum near an edge or
+//     corner that no single frustum plane separates are conservatively
+//     classified as `Relation.Intersects`. Callers that want tighter culling
+//     against large AABBs can pre-check against `frustum.bounds()`.
+module frustum
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/spatial"
+
+// Plane indices inside `Frustum.planes` (Gribb-Hartmann order).
+const plane_left: usize = 0usize
+const plane_right: usize = 1usize
+const plane_bottom: usize = 2usize
+const plane_top: usize = 3usize
+const plane_near: usize = 4usize
+const plane_far: usize = 5usize
+
+// Corner indices returned by `Frustum.corners()` (counter-clockwise on the
+// near face, then counter-clockwise on the far face).
+const corner_near_bottom_left: usize = 0usize
+const corner_near_bottom_right: usize = 1usize
+const corner_near_top_right: usize = 2usize
+const corner_near_top_left: usize = 3usize
+const corner_far_bottom_left: usize = 4usize
+const corner_far_bottom_right: usize = 5usize
+const corner_far_top_right: usize = 6usize
+const corner_far_top_left: usize = 7usize
+
+// direct_minimum matches std/geometry and std/linalg's squared-length
+// threshold below which norms rescale by the largest component.
+const direct_minimum: f64 = 0.000000000000000000000000000001f64
+
+// unit_sq_tol is the tolerance on `|normal|^2 - 1` accepted by `Plane.valid()`.
+const unit_sq_tol: f64 = 0.000001f64
+
+// parallel_sq_tol is the squared-difference threshold below which two unit
+// normals are considered identical or exactly anti-parallel when validating
+// extracted frustum plane pairs.
+const parallel_sq_tol: f64 = 0.000000000000000000000001f64
+
+// Error reports why a fallible frustum or primitive operation failed.
+union Error {
+    Degenerate  // zero normal, singular/collapsed/empty clip matrix, negative sphere radius, or invalid AABB/frustum
+    NonFinite   // NaN or +/-Infinity in an input or computed result
+}
+
+// DepthRange selects the normalized device coordinate (NDC) depth convention
+// of a column-major clip matrix.
+union DepthRange {
+    NegOneToOne  // NDC z in [-1, 1]: OpenGL, WebGL, Three.js
+    ZeroToOne    // NDC z in [0, 1]: WebGPU, Vulkan, Metal
+}
+
+// Relation classifies a bounding volume against a plane or frustum.
+union Relation {
+    Outside     // provably strictly outside (separated by at least one plane)
+    Intersects  // crosses the boundary or cannot be proven strictly inside or outside
+    Inside      // provably completely inside (or touching from inside) all planes
+}
+
+impl Relation {
+    // is_outside reports whether `self` is `Relation.Outside`.
+    func is_outside(view self) -> bool {
+        match self {
+            Outside => return true
+            _ => return false
+        }
+    }
+
+    // is_intersecting reports whether `self` is `Relation.Intersects`.
+    func is_intersecting(view self) -> bool {
+        match self {
+            Intersects => return true
+            _ => return false
+        }
+    }
+
+    // is_inside reports whether `self` is `Relation.Inside`.
+    func is_inside(view self) -> bool {
+        match self {
+            Inside => return true
+            _ => return false
+        }
+    }
+
+    // is_visible reports whether the volume may overlap the frustum
+    // (`Inside` or `Intersects`).
+    func is_visible(view self) -> bool {
+        match self {
+            Outside => return false
+            _ => return true
+        }
+    }
+}
+
+// ---- Sphere ----
+
+// Sphere is a closed ball `{ p | |p - center| <= radius }` in 3D.
+// A zero radius is valid (a single point). Negative or non-finite values make
+// `valid()` return `false`.
+struct Sphere {
+    center: geometry.Vec3
+    radius: f64
+}
+
+// sphere constructs `Sphere { center, radius }` without validation.
+func sphere(center: geometry.Vec3, radius: f64) -> Sphere {
+    return Sphere { center: center, radius: radius }
+}
+
+impl Sphere {
+    // new constructs a validated `Sphere`, rejecting non-finite fields with
+    // `NonFinite` and negative radii with `Degenerate`.
+    func new(center: geometry.Vec3, radius: f64) -> Result[Sphere, Error] {
+        if !linalg.vec3_is_finite(center) || !math.is_finite(radius) {
+            return Err(Error.NonFinite)
+        }
+        if radius < 0.0f64 { return Err(Error.Degenerate) }
+        return Ok(Sphere { center: center, radius: radius })
+    }
+
+    // from_aabb returns a minimal closed bounding sphere enclosing `box`.
+    // Uses overflow-safe center and half-extent arithmetic and accounts for
+    // rounding of the center so all 8 corners of `box` lie within `radius`.
+    func from_aabb(box: spatial.Aabb) -> Result[Sphere, Error] {
+        if !linalg.vec3_is_finite(box.min) || !linalg.vec3_is_finite(box.max) {
+            return Err(Error.NonFinite)
+        }
+        if !box.valid() { return Err(Error.Degenerate) }
+        cx := 0.5f64 * box.min.x + 0.5f64 * box.max.x
+        cy := 0.5f64 * box.min.y + 0.5f64 * box.max.y
+        cz := 0.5f64 * box.min.z + 0.5f64 * box.max.z
+        center := geometry.vec3(cx, cy, cz)
+
+        hx := axis_half_extent(box.min.x, box.max.x, cx)
+        hy := axis_half_extent(box.min.y, box.max.y, cy)
+        hz := axis_half_extent(box.min.z, box.max.z, cz)
+        radius := geometry.vec3(hx, hy, hz).length()
+        if !math.is_finite(radius) { return Err(Error.NonFinite) }
+        return Ok(Sphere { center: center, radius: radius })
+    }
+
+    // valid reports whether `center` and `radius` are finite and `radius >= 0`.
+    func valid(view self) -> bool {
+        return linalg.vec3_is_finite(self.center) && math.is_finite(self.radius) && self.radius >= 0.0f64
+    }
+
+    // contains reports whether finite point `p` lies inside or on the surface
+    // of a valid sphere.
+    func contains(view self, p: geometry.Vec3) -> bool {
+        if !self.valid() || !linalg.vec3_is_finite(p) { return false }
+        diff := p.subtract(self.center)
+        if !linalg.vec3_is_finite(diff) { return false }
+        return diff.length() <= self.radius
+    }
+
+    // to_aabb returns the tight axis-aligned bounding box enclosing `self`.
+    func to_aabb(view self) -> Result[spatial.Aabb, Error] {
+        if !linalg.vec3_is_finite(self.center) || !math.is_finite(self.radius) {
+            return Err(Error.NonFinite)
+        }
+        if self.radius < 0.0f64 { return Err(Error.Degenerate) }
+        lo := geometry.vec3(
+            self.center.x - self.radius,
+            self.center.y - self.radius,
+            self.center.z - self.radius
+        )
+        hi := geometry.vec3(
+            self.center.x + self.radius,
+            self.center.y + self.radius,
+            self.center.z + self.radius
+        )
+        if !linalg.vec3_is_finite(lo) || !linalg.vec3_is_finite(hi) {
+            return Err(Error.NonFinite)
+        }
+        return Ok(spatial.Aabb { min: lo, max: hi })
+    }
+}
+
+// axis_half_extent computes max(hi - mid, mid - lo) without spurious overflow
+// for finite lo <= hi and mid = 0.5 * lo + 0.5 * hi.
+func axis_half_extent(lo: f64, hi: f64, mid: f64) -> f64 {
+    d_hi := hi - mid
+    d_lo := mid - lo
+    if math.is_finite(d_hi) && math.is_finite(d_lo) {
+        if d_hi > d_lo { return d_hi }
+        return d_lo
+    }
+    return 0.5f64 * hi - 0.5f64 * lo
+}
+
+// ---- Plane ----
+
+// Plane is an oriented half-space `{ p | dot(normal, p) + distance >= 0 }`
+// with unit-length inward `normal`.
+struct Plane {
+    normal: geometry.Vec3
+    distance: f64
+}
+
+impl Plane {
+    // from_coefficients normalizes raw plane coefficients `a*x + b*y + c*z + d >= 0`
+    // by `|(a, b, c)|` using overflow- and underflow-safe scaling. Rejects
+    // non-finite inputs or overflowing normalized distance with `NonFinite`,
+    // and zero normals with `Degenerate`.
+    func from_coefficients(a: f64, b: f64, c: f64, d: f64) -> Result[Plane, Error] {
+        if !math.is_finite(a) || !math.is_finite(b) || !math.is_finite(c) || !math.is_finite(d) {
+            return Err(Error.NonFinite)
+        }
+        n := geometry.vec3(a, b, c)
+        m := n.largest()
+        if m == 0.0f64 { return Err(Error.Degenerate) }
+        sq := n.dot(n)
+        if sq >= direct_minimum && math.is_finite(sq) {
+            length := sqrt(sq)
+            unit_n := n.over(length)
+            dist := d / length
+            if !linalg.vec3_is_finite(unit_n) || !math.is_finite(dist) {
+                return Err(Error.NonFinite)
+            }
+            return Ok(Plane { normal: unit_n, distance: dist })
+        }
+        u := n.over(m)
+        s := sqrt(u.dot(u))
+        unit_n := u.over(s)
+        dist := (d / m) / s
+        if !linalg.vec3_is_finite(unit_n) || !math.is_finite(dist) {
+            return Err(Error.NonFinite)
+        }
+        return Ok(Plane { normal: unit_n, distance: dist })
+    }
+
+    // from_vec4 normalizes homogeneous plane coefficients `(v.x, v.y, v.z, v.w)`.
+    func from_vec4(v: linalg.Vec4) -> Result[Plane, Error] {
+        return Plane.from_coefficients(v.x, v.y, v.z, v.w)
+    }
+
+    // from_point_normal builds a normalized plane passing through `point`
+    // with inward direction `normal`.
+    func from_point_normal(point: geometry.Vec3, normal: geometry.Vec3) -> Result[Plane, Error] {
+        if !linalg.vec3_is_finite(point) || !linalg.vec3_is_finite(normal) {
+            return Err(Error.NonFinite)
+        }
+        var u: geometry.Vec3 = zero()
+        match normal.normalized() {
+            Some(v) => u = v
+            None => return Err(Error.Degenerate)
+        }
+        t0 := u.x * point.x
+        t1 := u.y * point.y
+        t2 := u.z * point.z
+        var d: f64 = -((t0 + t1) + t2)
+        if !math.is_finite(d) {
+            d = -((0.25f64 * t0 + 0.25f64 * t1) + 0.25f64 * t2) * 4.0f64
+            if !math.is_finite(d) { return Err(Error.NonFinite) }
+        }
+        return Ok(Plane { normal: u, distance: d })
+    }
+
+    // is_finite reports whether `normal` and `distance` are all finite.
+    func is_finite(view self) -> bool {
+        return linalg.vec3_is_finite(self.normal) && math.is_finite(self.distance)
+    }
+
+    // valid reports whether `self` is finite and `normal` has unit length
+    // within `unit_sq_tol`.
+    func valid(view self) -> bool {
+        if !self.is_finite() { return false }
+        sq := self.normal.dot(self.normal)
+        if !math.is_finite(sq) { return false }
+        return math.abs(sq - 1.0f64) <= unit_sq_tol
+    }
+
+    // to_vec4 returns `(normal.x, normal.y, normal.z, distance)`.
+    func to_vec4(view self) -> linalg.Vec4 {
+        return linalg.vec4(self.normal.x, self.normal.y, self.normal.z, self.distance)
+    }
+
+    // flipped returns the opposite half-space `(-normal, -distance)`.
+    func flipped(view self) -> Plane {
+        return Plane { normal: linalg.vec3_negate(self.normal), distance: -self.distance }
+    }
+
+    // offset shifts the plane outward along `-normal` by `margin`, expanding
+    // the half-space when `margin > 0` and shrinking it when `margin < 0`.
+    func offset(view self, margin: f64) -> Result[Plane, Error] {
+        if !self.is_finite() || !math.is_finite(margin) { return Err(Error.NonFinite) }
+        if !self.valid() { return Err(Error.Degenerate) }
+        d := self.distance + margin
+        if !math.is_finite(d) { return Err(Error.NonFinite) }
+        return Ok(Plane { normal: self.normal, distance: d })
+    }
+
+    // transform transforms the half-space by an invertible affine
+    // `geometry.Transform` `t` so that `p` is inside `self` iff `t.point(p)`
+    // is inside the returned plane (including under reflections).
+    func transform(view self, t: geometry.Transform) -> Result[Plane, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        if !self.valid() { return Err(Error.Degenerate) }
+        m := linalg.Mat4.from_transform(t)
+        var inv_t: linalg.Mat4 = linalg.Mat4.zero()
+        match m.inverse() {
+            Ok(inv) => inv_t = inv.transpose()
+            Err(e) => {
+                match e {
+                    NonFinite => return Err(Error.NonFinite)
+                    _ => return Err(Error.Degenerate)
+                }
+            }
+        }
+        return Plane.from_vec4(inv_t.mul_vec(self.to_vec4()))
+    }
+
+    // signed_distance returns `dot(normal, p) + distance` with overflow-safe
+    // rescaling so finite operands near `MaxFloat64` never suffer spurious
+    // intermediate overflow or wrong signs. For a valid unit plane this is
+    // the signed Euclidean distance to the plane (positive on the inside).
+    func signed_distance(view self, p: geometry.Vec3) -> f64 {
+        t0 := self.normal.x * p.x
+        t1 := self.normal.y * p.y
+        t2 := self.normal.z * p.z
+        t3 := self.distance
+        sum := (t0 + t1) + (t2 + t3)
+        if math.is_finite(sum) { return sum }
+        if !self.is_finite() || !linalg.vec3_is_finite(p) { return sum }
+        if math.is_finite(t0) && math.is_finite(t1) && math.is_finite(t2) && math.is_finite(t3) {
+            scaled := (0.25f64 * t0 + 0.25f64 * t1) + (0.25f64 * t2 + 0.25f64 * t3)
+            return scaled * 4.0f64
+        }
+        ps := p.scale(0.25f64)
+        ns := self.normal.scale(0.25f64)
+        scaled := (ns.x * ps.x + ns.y * ps.y) + (ns.z * ps.z + 0.0625f64 * t3)
+        return scaled * 16.0f64
+    }
+
+    // classify_point classifies a point against this closed half-space.
+    // Returns `Outside` for an invalid plane or non-finite point.
+    func classify_point(view self, p: geometry.Vec3) -> Relation {
+        if !self.valid() || !linalg.vec3_is_finite(p) { return Relation.Outside }
+        if self.signed_distance(p) < 0.0f64 { return Relation.Outside }
+        return Relation.Inside
+    }
+
+    // classify_sphere classifies a closed sphere against this closed half-space.
+    // Returns `Outside` for an invalid plane or invalid sphere.
+    func classify_sphere(view self, s: Sphere) -> Relation {
+        if !self.valid() || !s.valid() { return Relation.Outside }
+        dist := self.signed_distance(s.center)
+        if dist < -s.radius { return Relation.Outside }
+        if dist < s.radius { return Relation.Intersects }
+        return Relation.Inside
+    }
+
+    // classify_aabb classifies a closed `spatial.Aabb` against this closed
+    // half-space using extremal positive/negative vertices (P-vertex / N-vertex).
+    // Returns `Outside` for an invalid plane or invalid box.
+    func classify_aabb(view self, box: spatial.Aabb) -> Relation {
+        if !self.valid() || !box.valid() { return Relation.Outside }
+        n := self.normal
+        var px: f64 = box.min.x
+        var nx: f64 = box.max.x
+        if n.x >= 0.0f64 {
+            px = box.max.x
+            nx = box.min.x
+        }
+        var py: f64 = box.min.y
+        var ny: f64 = box.max.y
+        if n.y >= 0.0f64 {
+            py = box.max.y
+            ny = box.min.y
+        }
+        var pz: f64 = box.min.z
+        var nz: f64 = box.max.z
+        if n.z >= 0.0f64 {
+            pz = box.max.z
+            nz = box.min.z
+        }
+        if self.signed_distance(geometry.vec3(px, py, pz)) < 0.0f64 {
+            return Relation.Outside
+        }
+        if self.signed_distance(geometry.vec3(nx, ny, nz)) < 0.0f64 {
+            return Relation.Intersects
+        }
+        return Relation.Inside
+    }
+}
+
+// ---- Frustum ----
+
+// Frustum is a six-plane convex view volume stored in Gribb-Hartmann order:
+// `[left, right, bottom, top, near, far]`, each with an inward-pointing unit
+// normal.
+struct Frustum {
+    planes: [6]Plane
+}
+
+// mat4_max_abs returns the largest entry magnitude in `m`.
+func mat4_max_abs(m: linalg.Mat4) -> f64 {
+    var best: f64 = 0.0f64
+    for v in m.m {
+        av := math.abs(v)
+        if av > best { best = av }
+    }
+    return best
+}
+
+// mat4_div returns `m / scale` entry-wise for positive finite `scale`.
+func mat4_div(m: linalg.Mat4, scale: f64) -> linalg.Mat4 {
+    var res: [16]f64 = zero()
+    for i in 0usize..16usize {
+        res[i] = m.m[i] / scale
+    }
+    return linalg.Mat4 { m: res }
+}
+
+// mat4_row_unchecked reads row `r` (`0..4`) of column-major `m`.
+func mat4_row_unchecked(m: linalg.Mat4, r: usize) -> linalg.Vec4 {
+    return linalg.vec4(m.m[r], m.m[4usize + r], m.m[8usize + r], m.m[12usize + r])
+}
+
+// validate_opposite_pair rejects degenerate pairs of opposite frustum planes:
+// identical unit normals (collapsed axis) or anti-parallel normals with a
+// strictly empty slab (`a.distance + b.distance < 0`).
+func validate_opposite_pair(a: Plane, b: Plane) -> Result[(), Error] {
+    diff := a.normal.subtract(b.normal)
+    if diff.dot(diff) <= parallel_sq_tol {
+        return Err(Error.Degenerate)
+    }
+    sum_n := a.normal.add(b.normal)
+    if sum_n.dot(sum_n) <= parallel_sq_tol {
+        sum := a.distance + b.distance
+        if !math.is_finite(sum) {
+            if 0.5f64 * a.distance + 0.5f64 * b.distance < 0.0f64 {
+                return Err(Error.Degenerate)
+            }
+        } else if sum < 0.0f64 {
+            return Err(Error.Degenerate)
+        }
+    }
+    return Ok(())
+}
+
+// intersect_three_planes solves the 3x3 linear system for the unique point
+// lying on all three planes `p0`, `p1`, and `p2`.
+func intersect_three_planes(p0: Plane, p1: Plane, p2: Plane) -> Result[geometry.Vec3, Error] {
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+        return Err(Error.NonFinite)
+    }
+    if !p0.valid() || !p1.valid() || !p2.valid() {
+        return Err(Error.Degenerate)
+    }
+    a := linalg.Mat3.from_rows(p0.normal, p1.normal, p2.normal)
+    b := geometry.vec3(-p0.distance, -p1.distance, -p2.distance)
+    match a.solve(b) {
+        Ok(pt) => {
+            if !linalg.vec3_is_finite(pt) { return Err(Error.NonFinite) }
+            return Ok(pt)
+        }
+        Err(e) => {
+            match e {
+                NonFinite => return Err(Error.NonFinite)
+                _ => return Err(Error.Degenerate)
+            }
+        }
+    }
+}
+
+impl Frustum {
+    // from_matrix extracts the 6 normalized inward-pointing frustum planes
+    // from a column-major clip matrix `clip` (such as `P`, `P * V`, or
+    // `P * V * M`) using the Gribb-Hartmann method in the given NDC `depth`
+    // convention (`DepthRange.NegOneToOne` for WebGL/OpenGL,
+    // `DepthRange.ZeroToOne` for WebGPU/Vulkan/Metal).
+    //
+    // Assumes positive clip `w` inside the frustum (standard for
+    // `linalg.Mat4.perspective_*` and `orthographic_*`, including off-center,
+    // oblique, reversed-Z, and Y-flipped projections). Rejects non-finite
+    // matrices with `NonFinite` and zero, singular, collapsed, or inverted
+    // (`w < 0`) matrices with `Degenerate`.
+    func from_matrix(clip: linalg.Mat4, depth: DepthRange) -> Result[Frustum, Error] {
+        if !clip.is_finite() { return Err(Error.NonFinite) }
+        max_abs := mat4_max_abs(clip)
+        if max_abs == 0.0f64 { return Err(Error.Degenerate) }
+
+        // Rescale extreme matrices before forming row sums and determinant so
+        // 1e200 * P or 1e-200 * P neither overflows nor underflows.
+        var m: linalg.Mat4 = clip
+        p32 := 4294967296.0f64
+        hi_scale := p32 * p32 // 2^64 (~1.84e19)
+        lo_scale := 1.0f64 / hi_scale // 2^-64 (~5.42e-20)
+        if max_abs > hi_scale || max_abs < lo_scale {
+            m = mat4_div(clip, max_abs)
+            if !m.is_finite() { return Err(Error.NonFinite) }
+        }
+
+        d := m.det()
+        if !math.is_finite(d) { return Err(Error.NonFinite) }
+        if d == 0.0f64 { return Err(Error.Degenerate) }
+
+        r0 := mat4_row_unchecked(m, 0usize)
+        r1 := mat4_row_unchecked(m, 1usize)
+        r2 := mat4_row_unchecked(m, 2usize)
+        r3 := mat4_row_unchecked(m, 3usize)
+
+        p_left := Plane.from_vec4(r3.add(r0))?
+        p_right := Plane.from_vec4(r3.subtract(r0))?
+        p_bottom := Plane.from_vec4(r3.add(r1))?
+        p_top := Plane.from_vec4(r3.subtract(r1))?
+        var p_near: Plane = zero()
+        match depth {
+            NegOneToOne => p_near = Plane.from_vec4(r3.add(r2))?
+            ZeroToOne => p_near = Plane.from_vec4(r2)?
+        }
+        p_far := Plane.from_vec4(r3.subtract(r2))?
+
+        validate_opposite_pair(p_left, p_right)?
+        validate_opposite_pair(p_bottom, p_top)?
+        validate_opposite_pair(p_near, p_far)?
+
+        return Ok(Frustum {
+            planes: [p_left, p_right, p_bottom, p_top, p_near, p_far]
+        })
+    }
+
+    // from_matrix_webgl extracts a frustum using WebGL / OpenGL NDC depth
+    // `z in [-1, 1]` (`DepthRange.NegOneToOne`).
+    func from_matrix_webgl(clip: linalg.Mat4) -> Result[Frustum, Error] {
+        return Frustum.from_matrix(clip, DepthRange.NegOneToOne)
+    }
+
+    // from_matrix_webgpu extracts a frustum using WebGPU / Vulkan / Metal NDC
+    // depth `z in [0, 1]` (`DepthRange.ZeroToOne`).
+    func from_matrix_webgpu(clip: linalg.Mat4) -> Result[Frustum, Error] {
+        return Frustum.from_matrix(clip, DepthRange.ZeroToOne)
+    }
+
+    // from_planes normalizes and validates 6 inward-pointing planes in
+    // `[left, right, bottom, top, near, far]` order.
+    func from_planes(planes: [6]Plane) -> Result[Frustum, Error] {
+        var norm: [6]Plane = zero()
+        for i in 0usize..6usize {
+            p := planes[i]
+            norm[i] = Plane.from_coefficients(p.normal.x, p.normal.y, p.normal.z, p.distance)?
+        }
+        validate_opposite_pair(norm[plane_left], norm[plane_right])?
+        validate_opposite_pair(norm[plane_bottom], norm[plane_top])?
+        validate_opposite_pair(norm[plane_near], norm[plane_far])?
+        return Ok(Frustum { planes: norm })
+    }
+
+    // valid reports whether all 6 planes are finite and unit-length.
+    func valid(view self) -> bool {
+        for i in 0usize..6usize {
+            if !self.planes[i].valid() { return false }
+        }
+        return true
+    }
+
+    func left(view self) -> Plane { return self.planes[plane_left] }
+    func right(view self) -> Plane { return self.planes[plane_right] }
+    func bottom(view self) -> Plane { return self.planes[plane_bottom] }
+    func top(view self) -> Plane { return self.planes[plane_top] }
+    func near(view self) -> Plane { return self.planes[plane_near] }
+    func far(view self) -> Plane { return self.planes[plane_far] }
+
+    // plane returns `Some(planes[index])` when `index < 6`, or `None`.
+    func plane(view self, index: usize) -> Option[Plane] {
+        if index >= 6usize { return None }
+        return Some(self.planes[index])
+    }
+
+    // expanded shifts all 6 planes outward by `margin` (positive expands the
+    // frustum, negative shrinks it).
+    func expanded(view self, margin: f64) -> Result[Frustum, Error] {
+        if !math.is_finite(margin) { return Err(Error.NonFinite) }
+        var res: [6]Plane = zero()
+        for i in 0usize..6usize {
+            res[i] = self.planes[i].offset(margin)?
+        }
+        validate_opposite_pair(res[plane_left], res[plane_right])?
+        validate_opposite_pair(res[plane_bottom], res[plane_top])?
+        validate_opposite_pair(res[plane_near], res[plane_far])?
+        return Ok(Frustum { planes: res })
+    }
+
+    // transform transforms all 6 planes by an invertible affine
+    // `geometry.Transform` `t` so that `p` is inside `self` iff `t.point(p)`
+    // is inside the returned frustum (including under reflections).
+    func transform(view self, t: geometry.Transform) -> Result[Frustum, Error] {
+        for i in 0usize..6usize {
+            if !self.planes[i].is_finite() { return Err(Error.NonFinite) }
+            if !self.planes[i].valid() { return Err(Error.Degenerate) }
+        }
+        m := linalg.Mat4.from_transform(t)
+        var inv_t: linalg.Mat4 = linalg.Mat4.zero()
+        match m.inverse() {
+            Ok(inv) => inv_t = inv.transpose()
+            Err(e) => {
+                match e {
+                    NonFinite => return Err(Error.NonFinite)
+                    _ => return Err(Error.Degenerate)
+                }
+            }
+        }
+        var res: [6]Plane = zero()
+        for i in 0usize..6usize {
+            res[i] = Plane.from_vec4(inv_t.mul_vec(self.planes[i].to_vec4()))?
+        }
+        validate_opposite_pair(res[plane_left], res[plane_right])?
+        validate_opposite_pair(res[plane_bottom], res[plane_top])?
+        validate_opposite_pair(res[plane_near], res[plane_far])?
+        return Ok(Frustum { planes: res })
+    }
+
+    // corners computes the 8 frustum vertices by intersecting the 8 triples
+    // of adjacent planes (near-bottom-left, near-bottom-right, near-top-right,
+    // near-top-left, far-bottom-left, far-bottom-right, far-top-right,
+    // far-top-left).
+    func corners(view self) -> Result[[8]geometry.Vec3, Error] {
+        p_l := self.planes[plane_left]
+        p_r := self.planes[plane_right]
+        p_b := self.planes[plane_bottom]
+        p_t := self.planes[plane_top]
+        p_n := self.planes[plane_near]
+        p_f := self.planes[plane_far]
+
+        c0 := intersect_three_planes(p_n, p_b, p_l)?
+        c1 := intersect_three_planes(p_n, p_b, p_r)?
+        c2 := intersect_three_planes(p_n, p_t, p_r)?
+        c3 := intersect_three_planes(p_n, p_t, p_l)?
+        c4 := intersect_three_planes(p_f, p_b, p_l)?
+        c5 := intersect_three_planes(p_f, p_b, p_r)?
+        c6 := intersect_three_planes(p_f, p_t, p_r)?
+        c7 := intersect_three_planes(p_f, p_t, p_l)?
+        return Ok([c0, c1, c2, c3, c4, c5, c6, c7])
+    }
+
+    // bounds returns the tight world-space `spatial.Aabb` enclosing all 8
+    // frustum corners.
+    func bounds(view self) -> Result[spatial.Aabb, Error] {
+        cs := self.corners()?
+        var lo: geometry.Vec3 = cs[0usize]
+        var hi: geometry.Vec3 = cs[0usize]
+        for i in 1usize..8usize {
+            c := cs[i]
+            if c.x < lo.x { lo.x = c.x }
+            if c.y < lo.y { lo.y = c.y }
+            if c.z < lo.z { lo.z = c.z }
+            if c.x > hi.x { hi.x = c.x }
+            if c.y > hi.y { hi.y = c.y }
+            if c.z > hi.z { hi.z = c.z }
+        }
+        return Ok(spatial.Aabb { min: lo, max: hi })
+    }
+
+    // contains_point reports whether finite point `p` lies inside or on the
+    // boundary of all 6 planes. Returns `false` for an invalid frustum or
+    // non-finite point.
+    func contains_point(view self, p: geometry.Vec3) -> bool {
+        if !self.valid() || !linalg.vec3_is_finite(p) { return false }
+        for i in 0usize..6usize {
+            if self.planes[i].signed_distance(p) < 0.0f64 { return false }
+        }
+        return true
+    }
+
+    // classify_point returns `Inside` if `contains_point(p)` is true,
+    // otherwise `Outside`.
+    func classify_point(view self, p: geometry.Vec3) -> Relation {
+        if self.contains_point(p) { return Relation.Inside }
+        return Relation.Outside
+    }
+
+    // classify_sphere performs conservative 6-plane classification of a closed
+    // sphere against `self`:
+    //   - `Outside`: strictly outside at least one plane (`dist < -radius`),
+    //     or invalid frustum / invalid sphere.
+    //   - `Inside`: completely inside or tangent from inside on all 6 planes
+    //     (`dist >= radius`).
+    //   - `Intersects`: straddles the boundary or cannot be separated by any
+    //     single plane (zero false negatives).
+    func classify_sphere(view self, s: Sphere) -> Relation {
+        if !self.valid() || !s.valid() { return Relation.Outside }
+        var all_inside: bool = true
+        for i in 0usize..6usize {
+            dist := self.planes[i].signed_distance(s.center)
+            if dist < -s.radius { return Relation.Outside }
+            if dist < s.radius { all_inside = false }
+        }
+        if all_inside { return Relation.Inside }
+        return Relation.Intersects
+    }
+
+    // intersects_sphere reports whether `s` is not provably outside `self`
+    // (`Inside` or `Intersects`).
+    func intersects_sphere(view self, s: Sphere) -> bool {
+        return self.classify_sphere(s).is_visible()
+    }
+
+    // classify_aabb performs conservative 6-plane classification of a closed
+    // `spatial.Aabb` against `self` using extremal positive/negative vertices
+    // (P-vertex / N-vertex):
+    //   - `Outside`: P-vertex is strictly outside at least one plane, or
+    //     invalid frustum / invalid box.
+    //   - `Inside`: N-vertex is inside or on the boundary of all 6 planes.
+    //   - `Intersects`: straddles at least one plane or cannot be separated
+    //     by any single plane (zero false negatives).
+    func classify_aabb(view self, box: spatial.Aabb) -> Relation {
+        if !self.valid() || !box.valid() { return Relation.Outside }
+        var all_inside: bool = true
+        for i in 0usize..6usize {
+            p := self.planes[i]
+            n := p.normal
+            var px: f64 = box.min.x
+            var nx: f64 = box.max.x
+            if n.x >= 0.0f64 {
+                px = box.max.x
+                nx = box.min.x
+            }
+            var py: f64 = box.min.y
+            var ny: f64 = box.max.y
+            if n.y >= 0.0f64 {
+                py = box.max.y
+                ny = box.min.y
+            }
+            var pz: f64 = box.min.z
+            var nz: f64 = box.max.z
+            if n.z >= 0.0f64 {
+                pz = box.max.z
+                nz = box.min.z
+            }
+            if p.signed_distance(geometry.vec3(px, py, pz)) < 0.0f64 {
+                return Relation.Outside
+            }
+            if all_inside && p.signed_distance(geometry.vec3(nx, ny, nz)) < 0.0f64 {
+                all_inside = false
+            }
+        }
+        if all_inside { return Relation.Inside }
+        return Relation.Intersects
+    }
+
+    // intersects_aabb reports whether `box` is not provably outside `self`
+    // (`Inside` or `Intersects`).
+    func intersects_aabb(view self, box: spatial.Aabb) -> bool {
+        return self.classify_aabb(box).is_visible()
+    }
+}

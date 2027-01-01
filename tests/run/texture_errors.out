@@ -1,0 +1,9 @@
+sample_dims err invalid_dimensions
+sample_src err invalid_src_len
+sample_short err short_buffer(4)
+sample_overflow err overflow
+layout ok=true
+errors_sentinels ok=true
+overflows ok=true
+pixel_bounds ok=true
+allocation none

@@ -1,0 +1,749 @@
+// std/texture: pure-Kern, allocation-free RGBA8 mipmap generation in
+// caller-owned storage with sRGB linear-light filtering, alpha-correct
+// premultiplied filtering, exact area-weighted odd-dimension downsampling,
+// and a distinct linear data mode.
+// Imported with `import "std/texture"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic with no `unsafe` blocks, no heap
+// allocations, no traps, and no hosted runtime entries. It runs identically
+// in the interpreter, native builds, freestanding targets, and WebAssembly
+// (`wasm32` and `wasm64`).
+//
+// Layout and conventions (shared with `std/color` and `std/png`):
+//   - Pixels are tightly packed RGBA8 (`[r, g, b, a]`, 4 bytes per pixel) in
+//     row-major order from top-left to bottom-right, matching `color.to_bytes`,
+//     `color.from_bytes`, and `png.Format.Rgba`.
+//   - Mipmap chains store level 0 at byte offset 0 followed immediately by
+//     levels `1..level_count - 1`. Level `k + 1` has dimensions
+//     `(next_dim(w_k), next_dim(h_k))` where `next_dim(d) = max(1, d / 2)`,
+//     ending at `1 x 1`.
+//   - Filtering modes (`Mode`):
+//       * `SrgbStraight`: RGB channels are IEC 61966-2-1 sRGB; A is linear
+//         straight alpha. RGB is decoded to linear light, premultiplied by A,
+//         filtered, unpremultiplied by the filtered alpha, and re-encoded to
+//         sRGB. When the weighted alpha sum is zero, output is transparent
+//         black `(0, 0, 0, 0)`.
+//       * `SrgbPremultiplied`: RGB channels are sRGB-encoded linear-premultiplied
+//         color and A is linear alpha. RGB is decoded to linear light, all four
+//         channels are filtered directly, and RGB is re-encoded to sRGB.
+//       * `LinearStraight`: RGB and A are linear; RGB is premultiplied by A,
+//         filtered, and unpremultiplied (transparent black when weighted alpha
+//         sum is zero).
+//       * `LinearData`: all four channels are independent linear scalar values
+//         (for roughness/metallic/AO, height, normal, mask, or lookup data).
+//         No sRGB transfer function and no alpha weighting are applied.
+//   - Spatial filter (exact separable polyphase box filter):
+//       * Dimension 1: 1 tap with weight 1.
+//       * Even dimension `2 * d'`: 2 taps at `2x, 2x + 1` with equal weights
+//         `1, 1` (sum 2).
+//       * Odd dimension `2 * d' + 1` (`d' >= 1`): 3 taps at `2x, 2x + 1, 2x + 2`
+//         with exact area-coverage weights `d' - x, d', x + 1` (sum `2 * d' + 1`).
+//         Every source texel contributes equally, conserving energy and
+//         preserving left-right, top-bottom, and transpose symmetry.
+//   - Every failing call returns `Err(...)` before modifying any byte of the
+//     caller's destination buffer; trailing bytes past the returned count are
+//     left untouched.
+module texture
+
+import "std/color"
+import "std/math"
+
+// bytes_per_pixel is the byte stride of one RGBA8 pixel (`[r, g, b, a]`).
+const bytes_per_pixel: usize = 4usize
+
+// max_levels is the maximum number of mipmap levels possible for any 64-bit
+// `usize` texture dimension (`1 + floor(log2(u64::MAX)) == 64`). Callers may
+// stack-allocate `[64]texture.Level` (or `[texture.max_levels]texture.Level`)
+// to hold any valid mip chain's descriptors without heap allocation.
+const max_levels: usize = 64usize
+
+// Mode selects the color-space transfer function and alpha handling used
+// during mipmap downsampling.
+union Mode {
+    SrgbStraight       // sRGB RGB + linear straight alpha (premultiply in linear light, filter, unpremultiply)
+    SrgbPremultiplied  // sRGB linear-premultiplied RGB + linear alpha (decode sRGB, filter all 4 channels, encode sRGB)
+    LinearStraight     // linear RGB + linear straight alpha (premultiply, filter, unpremultiply)
+    LinearData         // 4 independent linear data channels (no sRGB transfer, no alpha weighting)
+}
+
+// Error reports why sizing, querying, or generating a mipmap failed.
+// No failing call modifies the caller's destination buffer.
+union Error {
+    InvalidDimensions   // width == 0 or height == 0
+    Overflow            // pixel count, byte count, or chain offset overflows usize
+    InvalidSrcLen       // len(src) != width * height * 4
+    InvalidLevel        // level >= level_count(width, height)
+    ShortBuffer(usize)  // destination slice is shorter than the required count (bytes or Level entries)
+}
+
+// Level describes one mipmap level inside a contiguous RGBA8 mipmap chain.
+struct Level {
+    width: usize
+    height: usize
+    offset: usize
+    byte_len: usize
+}
+
+// LinearRgba holds a pixel in normalized linear-light RGBA (`0.0..=1.0` per
+// channel for standard 8-bit inputs).
+struct LinearRgba {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+// Exact IEC 61966-2-1 sRGB EOTF for all 256 8-bit input codes `0..=255`:
+//   s = i / 255
+//   if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055)^2.4 }
+const srgb_to_linear_table: [256]f64 = [
+    0.0f64, 0.0003035269835488375f64, 0.000607053967097675f64, 0.0009105809506465125f64,
+    0.00121410793419535f64, 0.0015176349177441874f64, 0.001821161901293025f64, 0.0021246888848418626f64,
+    0.0024282158683907f64, 0.0027317428519395373f64, 0.003035269835488375f64, 0.003346535763899161f64,
+    0.003676507324047436f64, 0.004024717018496307f64, 0.004391442037410293f64, 0.004776953480693729f64,
+    0.005181516702338386f64, 0.005605391624202723f64, 0.006048833022857054f64, 0.006512090792594475f64,
+    0.006995410187265387f64, 0.007499032043226175f64, 0.008023192985384994f64, 0.008568125618069307f64,
+    0.009134058702220787f64, 0.00972121732023785f64, 0.010329823029626936f64, 0.010960094006488246f64,
+    0.011612245179743885f64, 0.012286488356915872f64, 0.012983032342173012f64, 0.013702083047289686f64,
+    0.014443843596092545f64, 0.01520851442291271f64, 0.01599629336550963f64, 0.016807375752887384f64,
+    0.017641954488384078f64, 0.018500220128379697f64, 0.019382360956935723f64, 0.0202885630566524f64,
+    0.021219010376003555f64, 0.02217388479338738f64, 0.02315336617811041f64, 0.024157632448504756f64,
+    0.02518685962736163f64, 0.026241221894849898f64, 0.027320891639074894f64, 0.028426039504420793f64,
+    0.0295568344378088f64, 0.030713443732993635f64, 0.03189603307301153f64, 0.033104766570885055f64,
+    0.03433980680868217f64, 0.03560131487502034f64, 0.03688945040110004f64, 0.0382043715953465f64,
+    0.03954623527673284f64, 0.04091519690685319f64, 0.042311410620809675f64, 0.043735029256973465f64,
+    0.04518620438567554f64, 0.046665086336880095f64, 0.04817182422688942f64, 0.04970656598412723f64,
+    0.05126945837404324f64, 0.052860647023180246f64, 0.05448027644244237f64, 0.05612849004960009f64,
+    0.05780543019106723f64, 0.0595112381629812f64, 0.06124605423161761f64, 0.06301001765316767f64,
+    0.06480326669290577f64, 0.06662593864377289f64, 0.06847816984440017f64, 0.07036009569659588f64,
+    0.07227185068231748f64, 0.07421356838014963f64, 0.07618538148130785f64, 0.07818742180518633f64,
+    0.08021982031446832f64, 0.0822827071298148f64, 0.08437621154414882f64, 0.08650046203654976f64,
+    0.08865558628577294f64, 0.09084171118340768f64, 0.09305896284668745f64, 0.0953074666309647f64,
+    0.09758734714186246f64, 0.09989872824711389f64, 0.10224173308810132f64, 0.10461648409110419f64,
+    0.10702310297826761f64, 0.10946171077829933f64, 0.1119324278369056f64, 0.11443537382697373f64,
+    0.11697066775851084f64, 0.11953842798834562f64, 0.12213877222960187f64, 0.12477181756095049f64,
+    0.12743768043564743f64, 0.1301364766903643f64, 0.13286832155381798f64, 0.13563332965520566f64,
+    0.13843161503245183f64, 0.14126329114027164f64, 0.14412847085805777f64, 0.14702726649759498f64,
+    0.14995978981060856f64, 0.15292615199615017f64, 0.1559264637078274f64, 0.1589608350608804f64,
+    0.162029375639111f64, 0.1651321945016676f64, 0.16826940018969075f64, 0.1714411007328226f64,
+    0.17464740365558504f64, 0.17788841598362912f64, 0.18116424424986022f64, 0.184474994500441f64,
+    0.18782077230067787f64, 0.19120168274079138f64, 0.1946178304415758f64, 0.19806931955994886f64,
+    0.20155625379439707f64, 0.20507873639031693f64, 0.20863687014525575f64, 0.21223075741405523f64,
+    0.21586050011389926f64, 0.2195261997292692f64, 0.2232279573168085f64, 0.22696587351009836f64,
+    0.23074004852434915f64, 0.23455058216100522f64, 0.238397573812271f64, 0.24228112246555486f64,
+    0.24620132670783548f64, 0.25015828472995344f64, 0.25415209433082675f64, 0.2581828529215958f64,
+    0.26225065752969623f64, 0.26635560480286247f64, 0.2704977910130658f64, 0.27467731206038465f64,
+    0.2788942634768104f64, 0.2831487404299921f64, 0.2874408377269175f64, 0.29177064981753587f64,
+    0.2961382707983211f64, 0.3005437944157765f64, 0.3049873140698863f64, 0.30946892281750854f64,
+    0.31398871337571754f64, 0.31854677812509186f64, 0.32314320911295075f64, 0.3277780980565422f64,
+    0.33245153634617935f64, 0.33716361504833037f64, 0.3419144249086609f64, 0.3467040563550296f64,
+    0.35153259950043936f64, 0.3564001441459435f64, 0.3613067797835095f64, 0.3662525955988395f64,
+    0.3712376804741491f64, 0.3762621229909065f64, 0.38132601143253014f64, 0.386429433787049f64,
+    0.39157247774972326f64, 0.39675523072562685f64, 0.4019777798321958f64, 0.4072402119017367f64,
+    0.41254261348390375f64, 0.4178850708481375f64, 0.4232676699860717f64, 0.4286904966139066f64,
+    0.43415363617474895f64, 0.4396571738409188f64, 0.44520119451622786f64, 0.45078578283822346f64,
+    0.45641102318040466f64, 0.4620769996544071f64, 0.467783796112159f64, 0.47353149614800955f64,
+    0.4793201831008268f64, 0.4851499400560704f64, 0.4910208498478356f64, 0.4969329950608704f64,
+    0.5028864580325687f64, 0.5088813208549338f64, 0.5149176653765214f64, 0.5209955732043543f64,
+    0.5271151257058131f64, 0.5332764040105052f64, 0.5394794890121072f64, 0.5457244613701866f64,
+    0.5520114015120001f64, 0.5583403896342679f64, 0.5647115057049292f64, 0.5711248294648731f64,
+    0.5775804404296506f64, 0.5840784178911641f64, 0.5906188409193369f64, 0.5972017883637634f64,
+    0.6038273388553378f64, 0.6104955708078648f64, 0.6172065624196511f64, 0.6239603916750761f64,
+    0.6307571363461468f64, 0.6375968739940326f64, 0.6444796819705821f64, 0.6514056374198242f64,
+    0.6583748172794485f64, 0.665387298282272f64, 0.6724431569576875f64, 0.6795424696330938f64,
+    0.6866853124353135f64, 0.6938717612919899f64, 0.7011018919329731f64, 0.7083757798916868f64,
+    0.7156935005064807f64, 0.7230551289219693f64, 0.7304607400903537f64, 0.7379104087727308f64,
+    0.7454042095403874f64, 0.7529422167760779f64, 0.7605245046752924f64, 0.768151147247507f64,
+    0.7758222183174236f64, 0.7835377915261935f64, 0.7912979403326302f64, 0.799102738014409f64,
+    0.8069522576692516f64, 0.8148465722161012f64, 0.8227857543962835f64, 0.8307698767746546f64,
+    0.83879901174074f64, 0.846873231509858f64, 0.8549926081242338f64, 0.8631572134541023f64,
+    0.8713671191987972f64, 0.8796223968878317f64, 0.8879231178819663f64, 0.8962693533742664f64,
+    0.9046611743911496f64, 0.9130986517934192f64, 0.9215818562772946f64, 0.9301108583754237f64,
+    0.938685728457888f64, 0.9473065367331999f64, 0.9559733532492861f64, 0.9646862478944651f64,
+    0.9734452903984125f64, 0.9822505503331171f64, 0.9911020971138298f64, 1.0f64
+]
+
+// Exact IEC 61966-2-1 sRGB quantization decision thresholds:
+//   linear_to_srgb_thresholds[k] = EOTF((k + 0.5) / 255)  for k in 0..255.
+// Because the sRGB OETF and EOTF are strictly increasing inverses across all
+// 255 half-step boundaries, round_half_up(255 * OETF(l)) >= k + 1 iff
+// l >= linear_to_srgb_thresholds[k].
+const linear_to_srgb_thresholds: [255]f64 = [
+    0.00015176349177441876f64, 0.00045529047532325625f64, 0.0007588174588720937f64, 0.0010623444424209313f64,
+    0.0013658714259697686f64, 0.0016693984095186062f64, 0.0019729253930674436f64, 0.002276452376616281f64,
+    0.0025799793601651187f64, 0.0028835063437139563f64, 0.003188300904430532f64, 0.00350925934958123f64,
+    0.0038483149330964263f64, 0.004205748030104947f64, 0.00458183274052838f64, 0.004976837250274023f64,
+    0.005391024159806381f64, 0.005824650784040898f64, 0.006277969426914108f64, 0.006751227633498623f64,
+    0.007244668422128921f64, 0.00775853049866786f64, 0.00829304845476233f64, 0.008848452951698497f64,
+    0.00942497089126609f64, 0.010022825574869039f64, 0.010642236851973576f64, 0.011283421258858298f64,
+    0.01194659214852213f64, 0.012631959812511863f64, 0.013339731595349034f64, 0.01407011200216447f64,
+    0.014823302800086416f64, 0.015599503113873273f64, 0.016398909516233677f64, 0.017221716113234104f64,
+    0.018068114625156378f64, 0.018938294463134074f64, 0.019832442801866853f64, 0.02075074464868551f64,
+    0.021693382909216234f64, 0.022660538449872064f64, 0.023652390157379497f64, 0.024669114995532006f64,
+    0.025710888059345766f64, 0.026777882626779784f64, 0.02787027020816926f64, 0.028988220593509972f64,
+    0.030131901897720907f64, 0.03130148060400286f64, 0.032497121605402225f64, 0.033718988244681086f64,
+    0.03496724235258795f64, 0.03624204428461639f64, 0.03754355295633311f64, 0.03887192587735158f64,
+    0.040227319184021844f64, 0.04160988767090289f64, 0.04301978482107941f64, 0.04445716283538092f64,
+    0.04592217266055746f64, 0.04741496401646282f64, 0.04893568542229298f64, 0.05048448422192488f64,
+    0.0520615066083972f64, 0.053666897647573375f64, 0.05530080130102386f64, 0.05696336044816294f64,
+    0.05865471690767354f64, 0.06037501145825081f64, 0.062124383858694746f64, 0.06390297286737924f64,
+    0.0657109162611246f64, 0.06754835085349804f64, 0.06941541251256611f64, 0.07131223617812144f64,
+    0.07323895587840543f64, 0.07519570474634667f64, 0.07718261503533434f64, 0.07919981813454503f64,
+    0.08124744458384041f64, 0.08332562408825164f64, 0.08543448553206703f64, 0.08757415699253683f64,
+    0.08974476575321062f64, 0.09194643831691977f64, 0.09417930041841839f64, 0.09644347703669504f64,
+    0.09873909240696693f64, 0.1010662700323678f64, 0.10342513269534023f64, 0.1058158024687427f64,
+    0.10823840072668099f64, 0.11069304815507364f64, 0.11317986476196008f64, 0.1156989698875601f64,
+    0.11825048221409341f64, 0.12083451977536606f64, 0.12345119996613248f64, 0.12610063955123937f64,
+    0.1287829546745594f64, 0.13149826086772048f64, 0.1342466730586372f64, 0.13702830557985107f64,
+    0.13984327217668513f64, 0.14269168601521828f64, 0.1455736596900856f64, 0.1484893052321087f64,
+    0.15143873411576272f64, 0.1544220572664832f64, 0.1574393850678189f64, 0.1604908273684337f64,
+    0.16357649348896341f64, 0.1666964922287304f64, 0.16985093187232053f64, 0.17303992019602688f64,
+    0.1762635644741625f64, 0.17952197148524762f64, 0.18281524751807332f64, 0.18614349837764563f64,
+    0.1895068293910138f64, 0.19290534541298454f64, 0.19633915083172693f64, 0.1998083495742689f64,
+    0.2033130451118907f64, 0.206853340465415f64, 0.21042933821039977f64, 0.21404114048223255f64,
+    0.21768884898113222f64, 0.2213725649770588f64, 0.2250923893145328f64, 0.22884842241736916f64,
+    0.23264076429332461f64, 0.23646951453866302f64, 0.24033477234264017f64, 0.2442366364919083f64,
+    0.24817520537484558f64, 0.2521505769858089f64, 0.2561628489293138f64, 0.26021211842414343f64,
+    0.2642984823073866f64, 0.2684220370384083f64, 0.27258287870275355f64, 0.27678110301598524f64,
+    0.2810168053274597f64, 0.28529008062403893f64, 0.28960102353374223f64, 0.2939497283293396f64,
+    0.2983362889318845f64, 0.30276079891419333f64, 0.3072233515042663f64, 0.31172403958865513f64,
+    0.3162629557157785f64, 0.3208401920991837f64, 0.32545584062075916f64, 0.33010999283389664f64,
+    0.33480273996660304f64, 0.33953417292456833f64, 0.34430438229418264f64, 0.3491134583455109f64,
+    0.35396149103522073f64, 0.35884857000946707f64, 0.3637747846067349f64, 0.3687402238606382f64,
+    0.3737449765026789f64, 0.3787891309649659f64, 0.3838727753828926f64, 0.3889959975977785f64,
+    0.3941588851594697f64, 0.3993615253289054f64, 0.4046040050806454f64, 0.4098864111053629f64,
+    0.41520882981230195f64, 0.4205713473317016f64, 0.425974049517184f64, 0.4314170219481122f64,
+    0.43690034993191296f64, 0.4424241185063697f64, 0.44798841244188325f64, 0.4535933162437017f64,
+    0.45923891415412094f64, 0.4649252901546552f64, 0.4706525279681792f64, 0.4764207110610409f64,
+    0.4822299226451468f64, 0.4880802456800205f64, 0.49397176287483296f64, 0.49990455669040795f64,
+    0.5058787093411998f64, 0.5118943027972472f64, 0.5179514187861014f64, 0.5240501387947288f64,
+    0.530190544071392f64, 0.5363727156275037f64, 0.5425967342394598f64, 0.5488626804504493f64,
+    0.5551706345722394f64, 0.5615206766869424f64, 0.5679128866487574f64, 0.5743473440856917f64,
+    0.5808241284012621f64, 0.5873433187761736f64, 0.5939049941699807f64, 0.6005092333227251f64,
+    0.6071561147565558f64, 0.6138457167773311f64, 0.620578117476199f64, 0.627353394731159f64,
+    0.6341716262086091f64, 0.6410328893648692f64, 0.647937261447692f64, 0.6548848194977529f64,
+    0.6618756403501225f64, 0.6689098006357259f64, 0.6759873767827809f64, 0.6831084450182222f64,
+    0.6902730813691093f64, 0.6974813616640164f64, 0.7047333615344107f64, 0.7120291564160104f64,
+    0.7193688215501313f64, 0.7267524319850172f64, 0.7341800625771542f64, 0.7416517879925734f64,
+    0.749167682708136f64, 0.7567278210128072f64, 0.7643322770089146f64, 0.7719811246133931f64,
+    0.7796744375590167f64, 0.7874122893956174f64, 0.7951947534912903f64, 0.8030219030335869f64,
+    0.8108938110306934f64, 0.8188105503125999f64, 0.8267721935322541f64, 0.834778813166706f64,
+    0.8428304815182371f64, 0.8509272707154808f64, 0.8590692527145302f64, 0.8672564993000342f64,
+    0.8754890820862818f64, 0.8837670725182769f64, 0.892090541872801f64, 0.9004595612594655f64,
+    0.9088742016217518f64, 0.9173345337380439f64, 0.9258406282226491f64, 0.9343925555268067f64,
+    0.9429903859396902f64, 0.9516341895893968f64, 0.9603240364439274f64, 0.969059996312159f64,
+    0.9778421388448044f64, 0.986670533535366f64, 0.9955452497210776f64
+]
+
+// ---- sRGB <-> linear-light scalar and pixel conversion ----
+
+// srgb_u8_to_linear converts an 8-bit sRGB channel value (`0..=255`) to
+// normalized linear light (`0.0..=1.0`) using the exact IEC 61966-2-1 EOTF.
+func srgb_u8_to_linear(v: u8) -> f64 {
+    return srgb_to_linear_table[usize(v)]
+}
+
+// linear_to_srgb_u8 encodes a normalized linear-light channel value (`0.0..=1.0`)
+// to an 8-bit sRGB code (`0..=255`) using the exact IEC 61966-2-1 OETF with
+// round-half-up quantization. Non-positive and NaN inputs map to `0`; inputs
+// `>= 1.0` (including `+inf`) map to `255`.
+func linear_to_srgb_u8(v: f64) -> u8 {
+    if math.is_nan(v) || v <= 0.0f64 { return 0u8 }
+    if v >= 1.0f64 { return 255u8 }
+    var lo: usize = 0usize
+    var hi: usize = 255usize
+    while lo < hi {
+        mid := lo + (hi - lo) / 2usize
+        if v >= linear_to_srgb_thresholds[mid] {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    return truncate[u8](lo)
+}
+
+// round_u8 clamps a value on the `0.0..=255.0` scale and rounds ties away
+// from zero to `u8`. Non-positive and NaN inputs map to `0`; inputs `>= 255.0`
+// map to `255`.
+func round_u8(x: f64) -> u8 {
+    if math.is_nan(x) || x <= 0.0f64 { return 0u8 }
+    if x >= 255.0f64 { return 255u8 }
+    return truncate[u8](u64(math.round(x)))
+}
+
+// rgba_to_linear converts an sRGB `color.Rgba8` pixel (sRGB RGB, linear alpha)
+// into normalized linear-light `LinearRgba`.
+func rgba_to_linear(c: color.Rgba8) -> LinearRgba {
+    return LinearRgba {
+        r: srgb_u8_to_linear(c.r),
+        g: srgb_u8_to_linear(c.g),
+        b: srgb_u8_to_linear(c.b),
+        a: f64(c.a) / 255.0f64
+    }
+}
+
+// linear_to_rgba encodes a normalized linear-light `LinearRgba` pixel back to
+// an sRGB `color.Rgba8` pixel (sRGB RGB, linear alpha). Exact round-trip inverse
+// of `rgba_to_linear` for every `color.Rgba8` value.
+func linear_to_rgba(c: LinearRgba) -> color.Rgba8 {
+    return color.rgba(
+        linear_to_srgb_u8(c.r),
+        linear_to_srgb_u8(c.g),
+        linear_to_srgb_u8(c.b),
+        round_u8(c.a * 255.0f64)
+    )
+}
+
+// ---- Sizing and mipmap chain layout ----
+
+// next_dim returns the next mipmap level's dimension along one axis:
+// `0` for `0`, `1` for `1`, and `dim / 2` for `dim >= 2`.
+func next_dim(dim: usize) -> usize {
+    if dim <= 1usize { return dim }
+    return dim >> 1u32
+}
+
+// rgba_byte_len returns the exact byte length (`width * height * 4`) of an
+// RGBA8 image using checked `usize` arithmetic.
+func rgba_byte_len(width: usize, height: usize) -> Result[usize, Error] {
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var pixels: usize = 0usize
+    match checked_mul(width, height) {
+        Some(p) => pixels = p
+        None => return Err(Error.Overflow)
+    }
+    match checked_mul(pixels, bytes_per_pixel) {
+        Some(n) => return Ok(n)
+        None => return Err(Error.Overflow)
+    }
+}
+
+// level_count returns the number of mipmap levels from `(width, height)` down
+// to `1 x 1` (`1 + floor(log2(max(width, height)))`).
+func level_count(width: usize, height: usize) -> Result[usize, Error] {
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var m: usize = width
+    if height > m { m = height }
+    var levels: usize = 1usize
+    while m > 1usize {
+        m = m >> 1u32
+        levels = levels + 1usize
+    }
+    return Ok(levels)
+}
+
+// chain_byte_len returns the exact total byte length of the full contiguous
+// RGBA8 mipmap chain for `(width, height)` (levels `0..level_count - 1`),
+// using checked `usize` arithmetic.
+func chain_byte_len(width: usize, height: usize) -> Result[usize, Error] {
+    if width == 0usize || height == 0usize { return Err(Error.InvalidDimensions) }
+    var w: usize = width
+    var h: usize = height
+    var total: usize = 0usize
+    while true {
+        step := rgba_byte_len(w, h)?
+        match checked_add(total, step) {
+            Some(next_total) => total = next_total
+            None => return Err(Error.Overflow)
+        }
+        if w == 1usize && h == 1usize { return Ok(total) }
+        w = next_dim(w)
+        h = next_dim(h)
+    }
+    return Ok(total)
+}
+
+// level_desc returns the layout descriptor (`width`, `height`, `offset`,
+// `byte_len`) for mip level `level` (`0` is the base image) inside a
+// contiguous mipmap chain for `(width, height)`.
+//
+// Validation order: `InvalidDimensions`, `InvalidLevel`, `Overflow`.
+func level_desc(width: usize, height: usize, level: usize) -> Result[Level, Error] {
+    count := level_count(width, height)?
+    if level >= count { return Err(Error.InvalidLevel) }
+    var w: usize = width
+    var h: usize = height
+    var off: usize = 0usize
+    var idx: usize = 0usize
+    while true {
+        step := rgba_byte_len(w, h)?
+        var next_off: usize = 0usize
+        match checked_add(off, step) {
+            Some(end) => next_off = end
+            None => return Err(Error.Overflow)
+        }
+        if idx == level {
+            return Ok(Level { width: w, height: h, offset: off, byte_len: step })
+        }
+        off = next_off
+        w = next_dim(w)
+        h = next_dim(h)
+        idx = idx + 1usize
+    }
+    return Err(Error.InvalidLevel)
+}
+
+// chain_levels writes descriptors for all levels `0..level_count - 1` into
+// `dst` and returns `Ok(count)`. Failing calls leave `dst` completely
+// unchanged; trailing entries in `dst[count:len(dst)]` are left untouched.
+//
+// Validation order: `InvalidDimensions`, `Overflow`, `ShortBuffer(count)`.
+func chain_levels(width: usize, height: usize, dst: edit[]Level) -> Result[usize, Error] {
+    total := chain_byte_len(width, height)?
+    count := level_count(width, height)?
+    if len(dst) < count { return Err(Error.ShortBuffer(count)) }
+    var w: usize = width
+    var h: usize = height
+    var off: usize = 0usize
+    for i in 0usize..count {
+        step := w * h * bytes_per_pixel
+        dst[i] = Level { width: w, height: h, offset: off, byte_len: step }
+        off = off + step
+        w = next_dim(w)
+        h = next_dim(h)
+    }
+    if off != total { return Err(Error.Overflow) }
+    return Ok(count)
+}
+
+// ---- Pixel accessors using std/color.Rgba8 ----
+
+// pixel returns the `color.Rgba8` at `(x, y)` in a tightly packed RGBA8 buffer
+// of dimensions `(width, height)`, or `None` when dimensions are invalid,
+// `len(rgba)` does not match `width * height * 4`, or `(x, y)` is out of bounds.
+func pixel(rgba: view[]u8, width: usize, height: usize, x: usize, y: usize) -> Option[color.Rgba8] {
+    match rgba_byte_len(width, height) {
+        Ok(need) => { if len(rgba) != need { return None } }
+        Err(e) => return None
+    }
+    if x >= width || y >= height { return None }
+    off := (y * width + x) * bytes_per_pixel
+    return Some(color.from_bytes([
+        rgba[off],
+        rgba[off + 1usize],
+        rgba[off + 2usize],
+        rgba[off + 3usize]
+    ]))
+}
+
+// set_pixel writes `c` at `(x, y)` in a tightly packed RGBA8 buffer of
+// dimensions `(width, height)`. Returns `false` without mutating `rgba` when
+// dimensions are invalid, `len(rgba)` does not match `width * height * 4`, or
+// `(x, y)` is out of bounds.
+func set_pixel(rgba: edit[]u8, width: usize, height: usize, x: usize, y: usize, c: color.Rgba8) -> bool {
+    match rgba_byte_len(width, height) {
+        Ok(need) => { if len(rgba) != need { return false } }
+        Err(e) => return false
+    }
+    if x >= width || y >= height { return false }
+    off := (y * width + x) * bytes_per_pixel
+    bs := color.to_bytes(c)
+    rgba[off] = bs[0usize]
+    rgba[off + 1usize] = bs[1usize]
+    rgba[off + 2usize] = bs[2usize]
+    rgba[off + 3usize] = bs[3usize]
+    return true
+}
+
+// level_pixel returns the `color.Rgba8` at `(x, y)` inside `level` of a
+// contiguous mipmap chain buffer, or `None` when `level` is invalid, out of
+// bounds of `chain`, or `(x, y)` is out of bounds of `level`.
+func level_pixel(chain: view[]u8, level: Level, x: usize, y: usize) -> Option[color.Rgba8] {
+    match rgba_byte_len(level.width, level.height) {
+        Ok(need) => { if level.byte_len != need { return None } }
+        Err(e) => return None
+    }
+    var end: usize = 0usize
+    match checked_add(level.offset, level.byte_len) {
+        Some(e) => end = e
+        None => return None
+    }
+    if end > len(chain) { return None }
+    return pixel(chain[level.offset:end], level.width, level.height, x, y)
+}
+
+// ---- Core separable polyphase filter ----
+
+func filter_pixel(
+    buf: view[]u8,
+    src_off: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dx: usize,
+    dy: usize,
+    mode: Mode
+) -> color.Rgba8 {
+    var xs: [3]usize = zero()
+    var xw: [3]f64 = zero()
+    var x_count: usize = 1usize
+    var x_sum: f64 = 1.0f64
+    if src_w == 1usize {
+        xs[0usize] = 0usize
+        xw[0usize] = 1.0f64
+    } else if (src_w & 1usize) == 0usize {
+        x_count = 2usize
+        x_sum = 2.0f64
+        base_x := dx * 2usize
+        xs[0usize] = base_x
+        xs[1usize] = base_x + 1usize
+        xw[0usize] = 1.0f64
+        xw[1usize] = 1.0f64
+    } else {
+        x_count = 3usize
+        x_sum = f64(src_w)
+        base_x := dx * 2usize
+        xs[0usize] = base_x
+        xs[1usize] = base_x + 1usize
+        xs[2usize] = base_x + 2usize
+        xw[0usize] = f64(dst_w - dx)
+        xw[1usize] = f64(dst_w)
+        xw[2usize] = f64(dx + 1usize)
+    }
+
+    var ys: [3]usize = zero()
+    var yw: [3]f64 = zero()
+    var y_count: usize = 1usize
+    var y_sum: f64 = 1.0f64
+    if src_h == 1usize {
+        ys[0usize] = 0usize
+        yw[0usize] = 1.0f64
+    } else if (src_h & 1usize) == 0usize {
+        y_count = 2usize
+        y_sum = 2.0f64
+        base_y := dy * 2usize
+        ys[0usize] = base_y
+        ys[1usize] = base_y + 1usize
+        yw[0usize] = 1.0f64
+        yw[1usize] = 1.0f64
+    } else {
+        y_count = 3usize
+        y_sum = f64(src_h)
+        base_y := dy * 2usize
+        ys[0usize] = base_y
+        ys[1usize] = base_y + 1usize
+        ys[2usize] = base_y + 2usize
+        yw[0usize] = f64(dst_h - dy)
+        yw[1usize] = f64(dst_h)
+        yw[2usize] = f64(dy + 1usize)
+    }
+
+    var sum_r: f64 = 0.0f64
+    var sum_g: f64 = 0.0f64
+    var sum_b: f64 = 0.0f64
+    var sum_a: f64 = 0.0f64
+    row_bytes := src_w * bytes_per_pixel
+
+    for ty in 0usize..y_count {
+        row_off := src_off + ys[ty] * row_bytes
+        wy := yw[ty]
+        for tx in 0usize..x_count {
+            px_off := row_off + xs[tx] * bytes_per_pixel
+            px := color.from_bytes([
+                buf[px_off],
+                buf[px_off + 1usize],
+                buf[px_off + 2usize],
+                buf[px_off + 3usize]
+            ])
+            w := xw[tx] * wy
+            match mode {
+                SrgbStraight => {
+                    wa := w * f64(px.a)
+                    sum_r = sum_r + wa * srgb_u8_to_linear(px.r)
+                    sum_g = sum_g + wa * srgb_u8_to_linear(px.g)
+                    sum_b = sum_b + wa * srgb_u8_to_linear(px.b)
+                    sum_a = sum_a + wa
+                }
+                SrgbPremultiplied => {
+                    sum_r = sum_r + w * srgb_u8_to_linear(px.r)
+                    sum_g = sum_g + w * srgb_u8_to_linear(px.g)
+                    sum_b = sum_b + w * srgb_u8_to_linear(px.b)
+                    sum_a = sum_a + w * f64(px.a)
+                }
+                LinearStraight => {
+                    wa := w * f64(px.a)
+                    sum_r = sum_r + wa * f64(px.r)
+                    sum_g = sum_g + wa * f64(px.g)
+                    sum_b = sum_b + wa * f64(px.b)
+                    sum_a = sum_a + wa
+                }
+                LinearData => {
+                    sum_r = sum_r + w * f64(px.r)
+                    sum_g = sum_g + w * f64(px.g)
+                    sum_b = sum_b + w * f64(px.b)
+                    sum_a = sum_a + w * f64(px.a)
+                }
+            }
+        }
+    }
+
+    total_w := x_sum * y_sum
+    match mode {
+        SrgbStraight => {
+            if sum_a == 0.0f64 {
+                return color.rgba(0u8, 0u8, 0u8, 0u8)
+            }
+            return color.rgba(
+                linear_to_srgb_u8(sum_r / sum_a),
+                linear_to_srgb_u8(sum_g / sum_a),
+                linear_to_srgb_u8(sum_b / sum_a),
+                round_u8(sum_a / total_w)
+            )
+        }
+        SrgbPremultiplied => {
+            return color.rgba(
+                linear_to_srgb_u8(sum_r / total_w),
+                linear_to_srgb_u8(sum_g / total_w),
+                linear_to_srgb_u8(sum_b / total_w),
+                round_u8(sum_a / total_w)
+            )
+        }
+        LinearStraight => {
+            if sum_a == 0.0f64 {
+                return color.rgba(0u8, 0u8, 0u8, 0u8)
+            }
+            return color.rgba(
+                round_u8(sum_r / sum_a),
+                round_u8(sum_g / sum_a),
+                round_u8(sum_b / sum_a),
+                round_u8(sum_a / total_w)
+            )
+        }
+        LinearData => {
+            return color.rgba(
+                round_u8(sum_r / total_w),
+                round_u8(sum_g / total_w),
+                round_u8(sum_b / total_w),
+                round_u8(sum_a / total_w)
+            )
+        }
+    }
+}
+
+func write_rgba_at(dst: edit[]u8, off: usize, c: color.Rgba8) {
+    bs := color.to_bytes(c)
+    dst[off] = bs[0usize]
+    dst[off + 1usize] = bs[1usize]
+    dst[off + 2usize] = bs[2usize]
+    dst[off + 3usize] = bs[3usize]
+}
+
+// ---- Mipmap generation in caller-owned storage ----
+
+// downsample filters one RGBA8 mip level of dimensions `(src_width, src_height)`
+// into the next level `(next_dim(src_width), next_dim(src_height))` at the
+// front of `dst`, returning `Ok(dst_bytes)`.
+//
+// Validation runs before any byte of `dst` is modified:
+//   1. `Err(Error.InvalidDimensions)` if `src_width == 0` or `src_height == 0`.
+//   2. `Err(Error.Overflow)` if `src_width * src_height * 4` overflows `usize`.
+//   3. `Err(Error.InvalidSrcLen)` if `len(src_rgba) != src_width * src_height * 4`.
+//   4. `Err(Error.ShortBuffer(dst_bytes))` if `len(dst) < dst_bytes`.
+//
+// Trailing bytes in `dst[dst_bytes:len(dst)]` are left untouched.
+func downsample(
+    src_width: usize,
+    src_height: usize,
+    src_rgba: view[]u8,
+    mode: Mode,
+    dst: edit[]u8
+) -> Result[usize, Error] {
+    src_need := rgba_byte_len(src_width, src_height)?
+    if len(src_rgba) != src_need { return Err(Error.InvalidSrcLen) }
+    dst_w := next_dim(src_width)
+    dst_h := next_dim(src_height)
+    dst_need := rgba_byte_len(dst_w, dst_h)?
+    if len(dst) < dst_need { return Err(Error.ShortBuffer(dst_need)) }
+
+    var dst_off: usize = 0usize
+    for dy in 0usize..dst_h {
+        for dx in 0usize..dst_w {
+            c := filter_pixel(src_rgba, 0usize, src_width, src_height, dst_w, dst_h, dx, dy, mode)
+            write_rgba_at(dst, dst_off, c)
+            dst_off = dst_off + bytes_per_pixel
+        }
+    }
+    return Ok(dst_need)
+}
+
+// generate_chain_in_place populates levels `1..level_count - 1` of a
+// contiguous RGBA8 mipmap chain inside `storage`, assuming level 0 (`width x
+// height`, `width * height * 4` bytes) is already stored at the front of
+// `storage`, and returns `Ok(total_bytes)`. Level 0 is read-only and never
+// modified.
+//
+// Validation runs before any byte of `storage` is modified:
+//   1. `Err(Error.InvalidDimensions)` if `width == 0` or `height == 0`.
+//   2. `Err(Error.Overflow)` if the chain byte length overflows `usize`.
+//   3. `Err(Error.ShortBuffer(total_bytes))` if `len(storage) < total_bytes`.
+//
+// Trailing bytes in `storage[total_bytes:len(storage)]` are left untouched.
+func generate_chain_in_place(
+    width: usize,
+    height: usize,
+    mode: Mode,
+    storage: edit[]u8
+) -> Result[usize, Error] {
+    total_need := chain_byte_len(width, height)?
+    if len(storage) < total_need { return Err(Error.ShortBuffer(total_need)) }
+
+    var src_w: usize = width
+    var src_h: usize = height
+    var src_off: usize = 0usize
+    var src_bytes: usize = width * height * bytes_per_pixel
+
+    while src_w > 1usize || src_h > 1usize {
+        dst_w := next_dim(src_w)
+        dst_h := next_dim(src_h)
+        dst_off := src_off + src_bytes
+        dst_bytes := dst_w * dst_h * bytes_per_pixel
+
+        var write_off: usize = dst_off
+        for dy in 0usize..dst_h {
+            for dx in 0usize..dst_w {
+                c := filter_pixel(storage, src_off, src_w, src_h, dst_w, dst_h, dx, dy, mode)
+                write_rgba_at(storage, write_off, c)
+                write_off = write_off + bytes_per_pixel
+            }
+        }
+
+        src_w = dst_w
+        src_h = dst_h
+        src_off = dst_off
+        src_bytes = dst_bytes
+    }
+
+    return Ok(total_need)
+}
+
+// generate_chain copies `base_rgba` into level 0 at the front of `dst` and
+// generates all subsequent mipmap levels `1..level_count - 1` contiguously in
+// `dst`, returning `Ok(total_bytes)`.
+//
+// Validation runs before any byte of `dst` is modified:
+//   1. `Err(Error.InvalidDimensions)` if `width == 0` or `height == 0`.
+//   2. `Err(Error.Overflow)` if the chain byte length overflows `usize`.
+//   3. `Err(Error.InvalidSrcLen)` if `len(base_rgba) != width * height * 4`.
+//   4. `Err(Error.ShortBuffer(total_bytes))` if `len(dst) < total_bytes`.
+//
+// Trailing bytes in `dst[total_bytes:len(dst)]` are left untouched.
+func generate_chain(
+    width: usize,
+    height: usize,
+    base_rgba: view[]u8,
+    mode: Mode,
+    dst: edit[]u8
+) -> Result[usize, Error] {
+    base_need := rgba_byte_len(width, height)?
+    total_need := chain_byte_len(width, height)?
+    if len(base_rgba) != base_need { return Err(Error.InvalidSrcLen) }
+    if len(dst) < total_need { return Err(Error.ShortBuffer(total_need)) }
+
+    for i in 0usize..base_need {
+        dst[i] = base_rgba[i]
+    }
+    return generate_chain_in_place(width, height, mode, dst)
+}

@@ -1,0 +1,452 @@
+//! phase: 6
+//! expect: output frustum_extract
+// std/frustum: plane normalization, Gribb-Hartmann extraction in WebGL (-1..1)
+// and WebGPU (0..1) depth conventions, perspective/orthographic/off-center/
+// reversed-Z/Y-flipped/MVP/extreme-scale matrices, corners, bounds, transforms,
+// expansion, and checked error handling.
+module t
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/spatial"
+import "std/str"
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func near(a: f64, b: f64, tol: f64) -> bool {
+    d := a - b
+    return d <= tol && -d <= tol
+}
+
+func near3(a: geometry.Vec3, b: geometry.Vec3, tol: f64) -> bool {
+    return near(a.x, b.x, tol) && near(a.y, b.y, tol) && near(a.z, b.z, tol)
+}
+
+func near_plane(a: frustum.Plane, b: frustum.Plane, tol: f64) -> bool {
+    return near3(a.normal, b.normal, tol) && near(a.distance, b.distance, tol)
+}
+
+func near_frustum(a: frustum.Frustum, b: frustum.Frustum, tol: f64) -> bool {
+    for i in 0usize..6usize {
+        if !near_plane(a.planes[i], b.planes[i], tol) { return false }
+    }
+    return true
+}
+
+func err_code(e: frustum.Error) -> u32 {
+    match e {
+        Degenerate => return 1u32
+        NonFinite => return 2u32
+    }
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => return 0.0f64
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func must_mat4(r: Result[linalg.Mat4, linalg.Error]) -> linalg.Mat4 {
+    match r {
+        Ok(m) => return m
+        Err(e) => trap()
+    }
+}
+
+func must_frustum(r: Result[frustum.Frustum, frustum.Error]) -> frustum.Frustum {
+    match r {
+        Ok(f) => return f
+        Err(e) => trap()
+    }
+}
+
+func must_plane(r: Result[frustum.Plane, frustum.Error]) -> frustum.Plane {
+    match r {
+        Ok(p) => return p
+        Err(e) => trap()
+    }
+}
+
+func test_planes_and_extremes() {
+    tol := 0.000000000001f64
+    p := must_plane(frustum.Plane.from_coefficients(3.0f64, 4.0f64, 0.0f64, 10.0f64))
+    expect(p.valid())
+    expect(near3(p.normal, v3(0.6f64, 0.8f64, 0.0f64), tol))
+    expect(near(p.distance, 2.0f64, tol))
+    expect(near(p.signed_distance(v3(0.0f64, 0.0f64, 0.0f64)), 2.0f64, tol))
+    expect(near(p.signed_distance(v3(-3.0f64, -4.0f64, 99.0f64)), -3.0f64, tol))
+
+    // Flipped plane negates signed distance.
+    pf := p.flipped()
+    expect(pf.valid())
+    expect(near(pf.signed_distance(v3(1.0f64, 2.0f64, 3.0f64)), -p.signed_distance(v3(1.0f64, 2.0f64, 3.0f64)), tol))
+
+    // from_point_normal and offset.
+    pn := must_plane(frustum.Plane.from_point_normal(v3(2.0f64, 0.0f64, 0.0f64), v3(5.0f64, 0.0f64, 0.0f64)))
+    expect(near3(pn.normal, v3(1.0f64, 0.0f64, 0.0f64), tol))
+    expect(near(pn.distance, -2.0f64, tol))
+    expect(near(pn.signed_distance(v3(2.0f64, 7.0f64, -3.0f64)), 0.0f64, tol))
+    po := must_plane(pn.offset(0.5f64))
+    expect(near(po.signed_distance(v3(1.5f64, 0.0f64, 0.0f64)), 0.0f64, tol))
+
+    // Extreme scaling in Plane.from_coefficients (1e200, 1e-200, 1.5e308, subnormal).
+    big := parsed("1e200")
+    tiny := parsed("1e-200")
+    huge := parsed("1.5e308")
+    least := parsed("5e-324")
+    p_big := must_plane(frustum.Plane.from_coefficients(3.0f64 * big, 4.0f64 * big, 0.0f64, 10.0f64 * big))
+    expect(near_plane(p_big, p, tol))
+    p_tiny := must_plane(frustum.Plane.from_coefficients(3.0f64 * tiny, 4.0f64 * tiny, 0.0f64, 10.0f64 * tiny))
+    expect(near_plane(p_tiny, p, tol))
+    p_huge := must_plane(frustum.Plane.from_coefficients(huge, huge, huge, huge))
+    inv_s3 := 1.0f64 / sqrt(3.0f64)
+    expect(near3(p_huge.normal, v3(inv_s3, inv_s3, inv_s3), tol))
+    expect(near(p_huge.distance, inv_s3, tol))
+    p_sub := must_plane(frustum.Plane.from_coefficients(least, 0.0f64, 0.0f64, -least))
+    expect(near3(p_sub.normal, v3(1.0f64, 0.0f64, 0.0f64), tol))
+    expect(near(p_sub.distance, -1.0f64, tol))
+
+    // Overflow-safe signed_distance: intermediate sum > MaxFloat64 cancels cleanly.
+    p_diag := must_plane(frustum.Plane.from_coefficients(inv_s3, inv_s3, inv_s3, -1.7f64 * parsed("1e308")))
+    q_cancel := v3(1.6f64 * parsed("1e308"), 1.6f64 * parsed("1e308"), -1.7f64 * parsed("1e308"))
+    sd_cancel := p_diag.signed_distance(q_cancel)
+    expect(math.is_finite(sd_cancel))
+    expect(sd_cancel < 0.0f64)
+
+    // Plane transform under non-uniform scale + translation + reflection.
+    tf := geometry.Transform.translation(v3(3.0f64, -2.0f64, 5.0f64)).compose(geometry.Transform.scale(v3(-2.0f64, 4.0f64, 0.5f64)))
+    pt := must_plane(p.transform(tf))
+    expect(pt.valid())
+    sample_in := v3(10.0f64, 10.0f64, 0.0f64)
+    sample_on := v3(-2.0f64 / 0.6f64, 0.0f64, 0.0f64)
+    sample_out := v3(-10.0f64, -10.0f64, 0.0f64)
+    expect(pt.signed_distance(tf.point(sample_in)) > 0.0f64)
+    expect(near(pt.signed_distance(tf.point(sample_on)), 0.0f64, tol))
+    expect(pt.signed_distance(tf.point(sample_out)) < 0.0f64)
+
+    report("planes_and_extremes", true)
+}
+
+func test_webgl_vs_webgpu_extraction() {
+    tol := 0.00000000001f64
+
+    // Canonical identity matrices differ ONLY on the near plane (z = -1 vs z = 0).
+    f_id_gl := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+    f_id_gpu := must_frustum(frustum.Frustum.from_matrix_webgpu(linalg.Mat4.identity()))
+    expect(near_plane(f_id_gl.near(), frustum.Plane { normal: v3(0.0f64, 0.0f64, 1.0f64), distance: 1.0f64 }, tol))
+    expect(near_plane(f_id_gpu.near(), frustum.Plane { normal: v3(0.0f64, 0.0f64, 1.0f64), distance: 0.0f64 }, tol))
+    expect(near_plane(f_id_gl.far(), frustum.Plane { normal: v3(0.0f64, 0.0f64, -1.0f64), distance: 1.0f64 }, tol))
+    expect(near_plane(f_id_gpu.far(), frustum.Plane { normal: v3(0.0f64, 0.0f64, -1.0f64), distance: 1.0f64 }, tol))
+    expect(f_id_gl.contains_point(v3(0.0f64, 0.0f64, -0.5f64)))
+    expect(!f_id_gpu.contains_point(v3(0.0f64, 0.0f64, -0.5f64)))
+    expect(f_id_gpu.contains_point(v3(0.0f64, 0.0f64, 0.5f64)))
+
+    // Perspective: WebGL (_no) and WebGPU (_zo) extract identical world-space planes.
+    view_mat := must_mat4(linalg.Mat4.look_at(v3(4.0f64, 3.0f64, 10.0f64), v3(-1.0f64, 0.5f64, -2.0f64), v3(0.0f64, 1.0f64, 0.0f64)))
+    fov := 0.35f64 * math.pi
+    aspect := 16.0f64 / 9.0f64
+    near_d := 0.25f64
+    far_d := 250.0f64
+    p_no := must_mat4(linalg.Mat4.perspective_no(fov, aspect, near_d, far_d))
+    p_zo := must_mat4(linalg.Mat4.perspective_zo(fov, aspect, near_d, far_d))
+
+    vp_no := p_no.mul(view_mat)
+    vp_zo := p_zo.mul(view_mat)
+    f_no := must_frustum(frustum.Frustum.from_matrix_webgl(vp_no))
+    f_zo := must_frustum(frustum.Frustum.from_matrix_webgpu(vp_zo))
+    // Side and near planes match to ~1e-11; the far plane has O(far/near * eps * far)
+    // conditioning from `r3 - r2` cancellation (~1e-10 for far/near = 1000, far = 250).
+    for i in 0usize..5usize {
+        expect(near_plane(f_no.planes[i], f_zo.planes[i], tol))
+    }
+    expect(near_plane(f_no.far(), f_zo.far(), 0.000000001f64))
+
+    // Corners from 3-plane solves match inverse-projected NDC corners.
+    var cs: [8]geometry.Vec3 = zero()
+    match f_zo.corners() {
+        Ok(v) => cs = v
+        Err(e) => trap()
+    }
+    inv_vp_zo := must_mat4(vp_zo.inverse())
+    ndc_corners := [
+        v3(-1.0f64, -1.0f64, 0.0f64),
+        v3(1.0f64, -1.0f64, 0.0f64),
+        v3(1.0f64, 1.0f64, 0.0f64),
+        v3(-1.0f64, 1.0f64, 0.0f64),
+        v3(-1.0f64, -1.0f64, 1.0f64),
+        v3(1.0f64, -1.0f64, 1.0f64),
+        v3(1.0f64, 1.0f64, 1.0f64),
+        v3(-1.0f64, 1.0f64, 1.0f64)
+    ]
+    for i in 0usize..8usize {
+        match inv_vp_zo.project_point(ndc_corners[i]) {
+            Ok(want) => expect(near3(cs[i], want, 0.00000001f64))
+            Err(e) => trap()
+        }
+    }
+
+    // Orthographic: WebGL (_no) and WebGPU (_zo) extract identical planes.
+    o_no := must_mat4(linalg.Mat4.orthographic_no(-12.0f64, 8.0f64, -5.0f64, 9.0f64, 1.0f64, 80.0f64))
+    o_zo := must_mat4(linalg.Mat4.orthographic_zo(-12.0f64, 8.0f64, -5.0f64, 9.0f64, 1.0f64, 80.0f64))
+    fo_no := must_frustum(frustum.Frustum.from_matrix_webgl(o_no.mul(view_mat)))
+    fo_zo := must_frustum(frustum.Frustum.from_matrix_webgpu(o_zo.mul(view_mat)))
+    expect(near_frustum(fo_no, fo_zo, tol))
+
+    // Swapped orthographic bounds still enclose the exact same box.
+    o_swap := must_mat4(linalg.Mat4.orthographic_zo(8.0f64, -12.0f64, 9.0f64, -5.0f64, 80.0f64, 1.0f64))
+    fo_swap := must_frustum(frustum.Frustum.from_matrix_webgpu(o_swap))
+    fo_base := must_frustum(frustum.Frustum.from_matrix_webgpu(o_zo))
+    expect(fo_swap.contains_point(v3(-11.999f64, -4.999f64, -1.001f64)))
+    expect(fo_swap.contains_point(v3(7.999f64, 8.999f64, -79.999f64)))
+    expect(!fo_swap.contains_point(v3(8.001f64, 0.0f64, -10.0f64)))
+    expect(fo_base.contains_point(v3(-11.999f64, -4.999f64, -1.001f64)))
+    // Power-of-two swapped bounds are exact on the boundary itself.
+    o_pow2 := must_mat4(linalg.Mat4.orthographic_zo(4.0f64, -12.0f64, 10.0f64, -6.0f64, 17.0f64, 1.0f64))
+    fo_pow2 := must_frustum(frustum.Frustum.from_matrix_webgpu(o_pow2))
+    expect(fo_pow2.contains_point(v3(-12.0f64, -6.0f64, -1.0f64)))
+    expect(fo_pow2.contains_point(v3(4.0f64, 10.0f64, -17.0f64)))
+
+    // Extreme positive scaling of clip matrix leaves extracted planes unchanged.
+    big := parsed("1e200")
+    tiny := parsed("1e-200")
+    f_big := must_frustum(frustum.Frustum.from_matrix_webgpu(vp_zo.scale(big)))
+    f_tiny := must_frustum(frustum.Frustum.from_matrix_webgpu(vp_zo.scale(tiny)))
+    for i in 0usize..5usize {
+        expect(near_plane(f_zo.planes[i], f_big.planes[i], tol))
+        expect(near_plane(f_zo.planes[i], f_tiny.planes[i], tol))
+    }
+    expect(near_plane(f_zo.far(), f_big.far(), 0.000000001f64))
+    expect(near_plane(f_zo.far(), f_tiny.far(), 0.000000001f64))
+
+    report("webgl_vs_webgpu_extraction", true)
+}
+
+func test_special_projections_and_transforms() {
+    tol := 0.00000000001f64
+    fov := 0.5f64 * math.pi
+    aspect := 1.5f64
+    near_d := 1.0f64
+    far_d := 50.0f64
+
+    // Reversed-Z finite WebGPU projection (-near -> 1, -far -> 0).
+    p_fwd := must_mat4(linalg.Mat4.perspective_zo(fov, aspect, near_d, far_d))
+    f_fwd := must_frustum(frustum.Frustum.from_matrix_webgpu(p_fwd))
+    rev_m22 := near_d / (far_d - near_d)
+    rev_m23 := (far_d * near_d) / (far_d - near_d)
+    p_rev := linalg.Mat4 { m: [
+        p_fwd.m[0usize], 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, p_fwd.m[5usize], 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, rev_m22, -1.0f64,
+        0.0f64, 0.0f64, rev_m23, 0.0f64
+    ] }
+    f_rev := must_frustum(frustum.Frustum.from_matrix_webgpu(p_rev))
+    // Near and far slots swap, side planes match identically.
+    expect(near_plane(f_rev.left(), f_fwd.left(), tol))
+    expect(near_plane(f_rev.right(), f_fwd.right(), tol))
+    expect(near_plane(f_rev.bottom(), f_fwd.bottom(), tol))
+    expect(near_plane(f_rev.top(), f_fwd.top(), tol))
+    expect(near_plane(f_rev.near(), f_fwd.far(), tol))
+    expect(near_plane(f_rev.far(), f_fwd.near(), tol))
+
+    // Y-flipped WebGPU/Vulkan projection (m[5] = -f).
+    var p_yflip: linalg.Mat4 = p_fwd
+    p_yflip.m[5usize] = -p_yflip.m[5usize]
+    f_yflip := must_frustum(frustum.Frustum.from_matrix_webgpu(p_yflip))
+    expect(near_plane(f_yflip.bottom(), f_fwd.top(), tol))
+    expect(near_plane(f_yflip.top(), f_fwd.bottom(), tol))
+    expect(near_plane(f_yflip.near(), f_fwd.near(), tol))
+    expect(near_plane(f_yflip.far(), f_fwd.far(), tol))
+
+    // Off-center asymmetric WebGPU perspective: l=-1, r=3, b=-2, t=1, n=2, f=20.
+    l := -1.0f64
+    r := 3.0f64
+    b := -2.0f64
+    top := 1.0f64
+    n := 2.0f64
+    far := 20.0f64
+    p_off := linalg.Mat4.from_rows(
+        linalg.vec4(2.0f64 * n / (r - l), 0.0f64, (r + l) / (r - l), 0.0f64),
+        linalg.vec4(0.0f64, 2.0f64 * n / (top - b), (top + b) / (top - b), 0.0f64),
+        linalg.vec4(0.0f64, 0.0f64, -far / (far - n), -(far * n) / (far - n)),
+        linalg.vec4(0.0f64, 0.0f64, -1.0f64, 0.0f64)
+    )
+    f_off := must_frustum(frustum.Frustum.from_matrix_webgpu(p_off))
+    var off_cs: [8]geometry.Vec3 = zero()
+    match f_off.corners() {
+        Ok(c) => off_cs = c
+        Err(e) => trap()
+    }
+    expect(near3(off_cs[frustum.corner_near_bottom_left], v3(-1.0f64, -2.0f64, -2.0f64), tol))
+    expect(near3(off_cs[frustum.corner_near_top_right], v3(3.0f64, 1.0f64, -2.0f64), tol))
+    expect(near3(off_cs[frustum.corner_far_bottom_left], v3(-10.0f64, -20.0f64, -20.0f64), tol))
+    expect(near3(off_cs[frustum.corner_far_top_right], v3(30.0f64, 10.0f64, -20.0f64), tol))
+
+    // MVP object-space extraction matches Frustum.transform(inv(model)).
+    var q: linalg.Quat = linalg.Quat.identity()
+    match linalg.Quat.from_axis_angle(v3(1.0f64, -2.0f64, 0.5f64), 0.7f64) {
+        Ok(v) => q = v
+        Err(e) => trap()
+    }
+    var model_tf: geometry.Transform = geometry.Transform.identity()
+    match linalg.transform_from_trs(linalg.Trs {
+        translation: v3(5.0f64, -3.0f64, -12.0f64),
+        rotation: q,
+        scale: v3(-1.5f64, 2.0f64, 0.75f64)
+    }) {
+        Ok(v) => model_tf = v
+        Err(e) => trap()
+    }
+    var inv_model_tf: geometry.Transform = geometry.Transform.identity()
+    match linalg.transform_inverse(model_tf) {
+        Ok(v) => inv_model_tf = v
+        Err(e) => trap()
+    }
+    model_mat := linalg.Mat4.from_transform(model_tf)
+    f_mvp := must_frustum(frustum.Frustum.from_matrix_webgpu(p_fwd.mul(model_mat)))
+    f_xform := must_frustum(f_fwd.transform(inv_model_tf))
+    expect(near_frustum(f_mvp, f_xform, 0.000000001f64))
+
+    // Frustum.bounds and Frustum.expanded.
+    f_cube := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+    match f_cube.bounds() {
+        Ok(bb) => {
+            expect(near3(bb.min, v3(-1.0f64, -1.0f64, -1.0f64), tol))
+            expect(near3(bb.max, v3(1.0f64, 1.0f64, 1.0f64), tol))
+        }
+        Err(e) => trap()
+    }
+    f_exp := must_frustum(f_cube.expanded(0.5f64))
+    match f_exp.bounds() {
+        Ok(bb) => {
+            expect(near3(bb.min, v3(-1.5f64, -1.5f64, -1.5f64), tol))
+            expect(near3(bb.max, v3(1.5f64, 1.5f64, 1.5f64), tol))
+        }
+        Err(e) => trap()
+    }
+
+    report("special_projections_and_transforms", true)
+}
+
+func test_extraction_errors() {
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+
+    // Non-finite matrix -> NonFinite.
+    var m_nan: linalg.Mat4 = linalg.Mat4.identity()
+    m_nan.m[7usize] = nan
+    match frustum.Frustum.from_matrix_webgpu(m_nan) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32)
+    }
+    var m_inf: linalg.Mat4 = linalg.Mat4.identity()
+    m_inf.m[12usize] = inf
+    match frustum.Frustum.from_matrix_webgl(m_inf) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32)
+    }
+
+    // Zero matrix -> Degenerate.
+    match frustum.Frustum.from_matrix_webgpu(linalg.Mat4.zero()) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+
+    // Singular matrix (collapsed X, duplicate rows) -> Degenerate.
+    match frustum.Frustum.from_matrix_webgl(linalg.Mat4.diagonal(0.0f64, 1.0f64, 1.0f64, 1.0f64)) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+    dup_rows := linalg.Mat4.from_rows(
+        linalg.vec4(1.0f64, 0.0f64, 0.0f64, 0.0f64),
+        linalg.vec4(1.0f64, 0.0f64, 0.0f64, 0.0f64),
+        linalg.vec4(0.0f64, 0.0f64, 1.0f64, 0.0f64),
+        linalg.vec4(0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    )
+    match frustum.Frustum.from_matrix_webgl(dup_rows) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+
+    // Infinite-far perspective matrix (far row has zero normal) -> Degenerate.
+    inf_far := linalg.Mat4.from_rows(
+        linalg.vec4(1.0f64, 0.0f64, 0.0f64, 0.0f64),
+        linalg.vec4(0.0f64, 1.0f64, 0.0f64, 0.0f64),
+        linalg.vec4(0.0f64, 0.0f64, -1.0f64, -0.5f64),
+        linalg.vec4(0.0f64, 0.0f64, -1.0f64, 0.0f64)
+    )
+    match frustum.Frustum.from_matrix_webgpu(inf_far) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+
+    // Negated clip matrix (w < 0 everywhere) -> empty slab -> Degenerate.
+    match frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity().scale(-1.0f64)) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+    p_zo := must_mat4(linalg.Mat4.perspective_zo(1.0f64, 1.0f64, 1.0f64, 10.0f64))
+    match frustum.Frustum.from_matrix_webgpu(p_zo.scale(-1.0f64)) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+
+    // Plane.from_coefficients errors: zero normal, non-finite, overflowing distance.
+    match frustum.Plane.from_coefficients(0.0f64, 0.0f64, 0.0f64, 1.0f64) {
+        Ok(p) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+    match frustum.Plane.from_coefficients(1.0f64, nan, 0.0f64, 0.0f64) {
+        Ok(p) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32)
+    }
+    match frustum.Plane.from_coefficients(parsed("1e-300"), 0.0f64, 0.0f64, parsed("1e100")) {
+        Ok(p) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32)
+    }
+
+    // Over-shrunk frustum expansion -> Degenerate; NaN margin -> NonFinite.
+    f_cube := must_frustum(frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()))
+    match f_cube.expanded(-1.5f64) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+    match f_cube.expanded(nan) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32)
+    }
+
+    // Plane accessor out of range -> None.
+    match f_cube.plane(5usize) {
+        Some(p) => expect(p.valid())
+        None => expect(false)
+    }
+    match f_cube.plane(6usize) {
+        Some(p) => expect(false)
+        None => {}
+    }
+
+    // Singular transform on frustum -> Degenerate.
+    match f_cube.transform(geometry.Transform.scale(v3(1.0f64, 0.0f64, 1.0f64))) {
+        Ok(f) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32)
+    }
+
+    report("extraction_errors", true)
+}
+
+func main() -> i32 {
+    test_planes_and_extremes()
+    test_webgl_vs_webgpu_extraction()
+    test_special_projections_and_transforms()
+    test_extraction_errors()
+    return 0i32
+}

@@ -1,0 +1,5 @@
+sphere_primitives true
+boundary_and_tangency true
+conservative_corners_and_extremes true
+invalid_operands_never_visible true
+webgl_webgpu_classification_sweep true

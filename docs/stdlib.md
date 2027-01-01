@@ -812,6 +812,8 @@ write into a caller-owned buffer instead.
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals and tangents](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
+| `std/frustum` | Hosted & freestanding | [View frustum culling](frustum.md) for points, spheres and boxes in WebGL and WebGPU clip space. |
+| `std/texture` | Hosted & freestanding | [RGBA8 mipmaps](texture.md) with linear-light filtering and alpha handling in caller-owned buffers. |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
 | `std/graph` | Hosted & freestanding | `closure_into` computes dependency closures and `distances_into` computes unweighted shortest paths in caller-owned storage. Both work in Wasm. `Sorter` (dependency order and cycle reporting), `Distances`, `transpose` (edge reversal) and `DisjointSets` (incremental connectivity) require the system allocator. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |

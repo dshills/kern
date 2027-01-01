@@ -1,0 +1,194 @@
+# Textures and Mipmaps (`std/texture`)
+
+`std/texture` generates RGBA8 mipmap chains in caller-owned storage. It is pure
+Kern with no `unsafe` blocks, no heap allocations, no traps, and no hosted
+runtime entries, so it runs identically in the interpreter, native builds,
+freestanding targets, and WebAssembly (`wasm32` and `wasm64`). It reuses
+`std/color.Rgba8` for pixel representation and `std/math` for IEEE-754 scalar
+classification and rounding.
+
+```kern
+module demo
+import "std/color"
+import "std/texture"
+
+func build_checker_mips() -> Result[color.Rgba8, texture.Error] {
+    // 2x2 black-and-white checkerboard in caller-owned RGBA8 storage.
+    var base: [16]u8 = zero()
+    expect(texture.set_pixel(base, 2usize, 2usize, 0usize, 0usize, color.rgb(0u8, 0u8, 0u8)))
+    expect(texture.set_pixel(base, 2usize, 2usize, 1usize, 0usize, color.rgb(255u8, 255u8, 255u8)))
+    expect(texture.set_pixel(base, 2usize, 2usize, 0usize, 1usize, color.rgb(255u8, 255u8, 255u8)))
+    expect(texture.set_pixel(base, 2usize, 2usize, 1usize, 1usize, color.rgb(0u8, 0u8, 0u8)))
+
+    // 2x2 (16 bytes) + 1x1 (4 bytes) = 20 bytes total.
+    var chain: [20]u8 = zero()
+    written := texture.generate_chain(2usize, 2usize, base, texture.Mode.SrgbStraight, chain)?
+    expect(written == 20usize)
+
+    mip1 := texture.level_desc(2usize, 2usize, 1usize)?
+    match texture.level_pixel(chain, mip1, 0usize, 0usize) {
+        // Linear-light 50% gray encodes to sRGB 188, not naive 128.
+        Some(c) => return Ok(c)
+        None => return Err(texture.Error.InvalidLevel)
+    }
+}
+```
+
+## Public API
+
+| declaration | description |
+|---|---|
+| `texture.bytes_per_pixel` | `4usize` (`[r, g, b, a]` byte stride per pixel). |
+| `texture.max_levels` | `64usize` (maximum mip levels for any 64-bit `usize` dimension). |
+| `texture.Mode` | `SrgbStraight`, `SrgbPremultiplied`, `LinearStraight`, `LinearData`. |
+| `texture.Error` | `InvalidDimensions`, `Overflow`, `InvalidSrcLen`, `InvalidLevel`, `ShortBuffer(usize)`. |
+| `texture.Level { width, height, offset, byte_len }` | Dimensions, byte offset, and byte length of one level in a contiguous chain. |
+| `texture.LinearRgba { r, g, b, a }` | Normalized linear-light `f64` RGBA pixel (`0.0..=1.0` for standard 8-bit inputs). |
+| `texture.next_dim(dim: usize) -> usize` | Next level extent along one axis: `0` for `0`, `1` for `1`, `dim / 2` for `dim >= 2`. |
+| `texture.rgba_byte_len(width, height) -> Result[usize, Error]` | Exact `width * height * 4` byte length with checked `usize` arithmetic. |
+| `texture.level_count(width, height) -> Result[usize, Error]` | Full chain length `1 + floor(log2(max(width, height)))`. |
+| `texture.chain_byte_len(width, height) -> Result[usize, Error]` | Exact sum of all level byte lengths in a contiguous chain. |
+| `texture.level_desc(width, height, level) -> Result[Level, Error]` | Descriptor for mip level `level` (`0` is the base level). |
+| `texture.chain_levels(width, height, dst: edit[]Level) -> Result[usize, Error]` | Fills descriptors for all levels `0..count` into `dst`. |
+| `texture.srgb_u8_to_linear(v: u8) -> f64` | Exact IEC 61966-2-1 EOTF for an 8-bit sRGB channel. |
+| `texture.linear_to_srgb_u8(v: f64) -> u8` | Exact IEC 61966-2-1 OETF with round-half-up quantization to `u8`. |
+| `texture.rgba_to_linear(c: color.Rgba8) -> LinearRgba` | Converts sRGB RGB and linear alpha to normalized linear-light `f64`. |
+| `texture.linear_to_rgba(c: LinearRgba) -> color.Rgba8` | Converts linear-light RGB and alpha back to `color.Rgba8`. |
+| `texture.pixel(rgba, width, height, x, y) -> Option[color.Rgba8]` | Reads pixel `(x, y)` from a tightly packed RGBA8 buffer. |
+| `texture.set_pixel(rgba, width, height, x, y, c) -> bool` | Writes `c` at `(x, y)` in a tightly packed RGBA8 buffer. |
+| `texture.level_pixel(chain, level, x, y) -> Option[color.Rgba8]` | Reads pixel `(x, y)` from `level` inside a mipmap chain buffer. |
+| `texture.downsample(src_w, src_h, src_rgba, mode, dst) -> Result[usize, Error]` | Filters one level into `(next_dim(src_w), next_dim(src_h))` at the front of `dst`. |
+| `texture.generate_chain(w, h, base_rgba, mode, dst) -> Result[usize, Error]` | Copies level 0 from `base_rgba` into `dst` and generates levels `1..count - 1`. |
+| `texture.generate_chain_in_place(w, h, mode, storage) -> Result[usize, Error]` | Reads level 0 already at the front of `storage` and generates levels `1..count - 1` after it. |
+
+## Pixel and Chain Layout
+
+Pixels are tightly packed RGBA8 bytes (`[r, g, b, a]`, matching
+`std/color.to_bytes`, `std/color.from_bytes`, and `std/png.Format.Rgba`),
+ordered by rows from the top and columns from the left with no row padding.
+
+A contiguous mipmap chain stores level `0` at byte offset `0`, followed
+immediately by levels `1..level_count - 1`. Each level `k + 1` has dimensions
+`(next_dim(w_k), next_dim(h_k))`, halving with floor division and clamping at
+`1`, until `1 x 1` is reached (matching WebGPU, Vulkan, OpenGL, and Direct3D).
+For example, a `5 x 3` base texture produces three levels:
+
+| level | dimensions | offset | byte length |
+|---|---|---:|---:|
+| 0 | `5 x 3` | 0 | 60 |
+| 1 | `2 x 1` | 60 | 8 |
+| 2 | `1 x 1` | 68 | 4 |
+
+`generate_chain` copies level `0` verbatim from `base_rgba` before filtering
+levels `1..count - 1`. `generate_chain_in_place` reads level `0` directly from
+`storage[0 : width * height * 4]` without copying or modifying it, avoiding an
+extra full-resolution copy when the caller has already written the base image
+into the chain buffer.
+
+```kern
+module inplace_demo
+import "std/texture"
+
+func build_linear_data_in_place() -> Result[usize, texture.Error] {
+    // 4x2 ORM/data texture: level 0 (32 B) + level 1 (8 B) + level 2 (4 B) = 44 B.
+    var storage: [44]u8 = zero()
+    for i in 0usize..32usize {
+        storage[i] = 128u8
+    }
+    return texture.generate_chain_in_place(4usize, 2usize, texture.Mode.LinearData, storage)
+}
+```
+
+## Color Space and Alpha Modes (`Mode`)
+
+Choosing the right `Mode` is essential for physically correct rendering:
+
+- **`Mode.SrgbStraight`** (albedo, base color, diffuse, UI sprites, PNG RGBA):
+  RGB channels are decoded from sRGB to linear light via the exact IEC 61966-2-1
+  EOTF (`srgb_u8_to_linear`). Each texel's linear RGB is premultiplied by its
+  linear alpha `a` before spatial weighting, then divided by the weighted alpha
+  sum (`sum_wa`) and re-encoded to sRGB (`linear_to_srgb_u8`). Fully
+  transparent texels (`a == 0`) contribute zero weight to RGB, eliminating dark
+  or colored halos around alpha edges. When `sum_wa == 0.0` (all contributing
+  texels have `a == 0`), the output is canonical transparent black
+  `(0, 0, 0, 0)`. When `sum_wa > 0.0`, the unpremultiplied linear RGB is
+  retained even if the quantized output alpha rounds to `0`.
+- **`Mode.SrgbPremultiplied`** (premultiplied-alpha sRGB color textures):
+  RGB channels are already premultiplied in linear light before sRGB encoding.
+  RGB is decoded via the sRGB EOTF, all four channels are averaged directly with
+  the spatial weights, and RGB is re-encoded via the sRGB OETF. RGB is not
+  clamped to alpha, so additive/emissive premultiplied texels (`rgb > a`) are
+  preserved.
+- **`Mode.LinearStraight`** (linear-space color with straight alpha):
+  Applies the same premultiply–filter–unpremultiply alpha weighting as
+  `SrgbStraight`, without the sRGB transfer function. Transparent zero output
+  yields `(0, 0, 0, 0)`.
+- **`Mode.LinearData`** (metallic/roughness/AO, height, masks, normal maps,
+  generic 4-channel numeric data):
+  All four channels are filtered independently as linear scalar quantities in
+  `0..=255`, with no sRGB transfer function and no alpha weighting. A zero value
+  in channel 3 (`a == 0`) never attenuates or zeroes channels 0–2 (`r, g, b`).
+  Note that normal maps filtered in `LinearData` are linearly averaged per
+  component; callers that require unit-length normals per mip level should
+  renormalize afterward.
+
+### Exact 8-bit sRGB Transfer Functions
+
+`srgb_u8_to_linear` uses a 256-entry `f64` lookup table of the IEC 61966-2-1
+EOTF:
+
+```text
+s = v / 255
+if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055)^2.4 }
+```
+
+`linear_to_srgb_u8` uses binary search over the 255 exact half-step decision
+thresholds `EOTF((k + 0.5) / 255)` for `k in 0..255`. Because the IEC 61966-2-1
+OETF and EOTF are strictly increasing inverses across all 255 quantization
+boundaries, this produces exact round-half-up 8-bit sRGB encoding with zero
+polynomial approximation error and exact round-trip identity
+`linear_to_srgb_u8(srgb_u8_to_linear(v)) == v` for every `v in 0..=255`.
+
+## Odd Dimensions (Polyphase Box Filter)
+
+Along each axis independently, downsampling `src_dim` to `dst_dim = next_dim(src_dim)`
+uses the exact continuous area-coverage box filter:
+
+- **`src_dim == 1` (`dst_dim == 1`):** 1 tap at `0` with weight `1`.
+- **Even `src_dim == 2 * dst_dim`:** 2 taps at `2x, 2x + 1` with equal weights
+  `1, 1` (sum `2`).
+- **Odd `src_dim == 2 * dst_dim + 1` (`dst_dim >= 1`):** 3 taps at
+  `2x, 2x + 1, 2x + 2` with exact integer weights `(dst_dim - x, dst_dim, x + 1)`
+  (sum `src_dim`).
+
+In 2D, the kernel is the tensor product of the horizontal and vertical taps (at
+most `3 x 3 = 9` taps per output pixel), computed directly in registers with no
+scratch buffer. This guarantees:
+
+- Every source texel contributes equal total weight (`dst_dim / src_dim` per
+  axis), so edge columns and rows are never dropped on odd dimensions (for
+  example, `3 x 3 -> 1 x 1` averages all 9 texels equally).
+- Exact left–right flip, top–bottom flip, and transpose symmetry.
+- Exact preservation of uniform solid-color textures across every mip level.
+
+## Guarantees and Errors (`texture.Error`)
+
+Every sizing and generation function uses checked `usize` arithmetic and
+validates all preconditions before writing a single byte to any `edit` slice.
+Failing calls leave the destination slice completely unchanged, and succeeding
+calls never modify trailing elements past the returned count.
+
+| variant | meaning |
+|---|---|
+| `InvalidDimensions` | `width == 0` or `height == 0`. |
+| `Overflow` | `width * height`, `* 4`, or a cumulative mip chain offset/length overflows `usize`. |
+| `InvalidSrcLen` | `len(src_rgba) != width * height * 4`. |
+| `InvalidLevel` | `level >= level_count(width, height)`. |
+| `ShortBuffer(need)` | Destination slice is shorter than `need` (bytes for pixel buffers, entries for `chain_levels`). |
+
+For `downsample`, validation order is: `InvalidDimensions`, `Overflow`,
+`InvalidSrcLen`, `ShortBuffer`. For `generate_chain`: `InvalidDimensions`,
+`Overflow`, `InvalidSrcLen`, `ShortBuffer`. For `generate_chain_in_place`:
+`InvalidDimensions`, `Overflow`, `ShortBuffer`. For `level_desc`:
+`InvalidDimensions`, `InvalidLevel`, `Overflow`. For `chain_levels`:
+`InvalidDimensions`, `Overflow`, `ShortBuffer`.

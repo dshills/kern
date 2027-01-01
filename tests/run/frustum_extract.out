@@ -1,0 +1,4 @@
+planes_and_extremes true
+webgl_vs_webgpu_extraction true
+special_projections_and_transforms true
+extraction_errors true
