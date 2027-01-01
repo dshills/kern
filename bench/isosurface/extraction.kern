@@ -1,0 +1,574 @@
+// Times isosurface.sample, measure and extract, and mesh.normals on what they
+// make, for a sphere and a drilled bracket on three grids. extraction.py
+// builds and runs it; README.md explains the measurement.
+//
+//     extraction ROUNDS SMALL_CALLS MEDIUM_CALLS LARGE_CALLS CLOCK
+//
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times are the
+// thread's processor time in nanoseconds, for all the calls of a sample in a
+// row. It prints one record a line:
+//
+//     mesh MODEL SIZE CELLS SAMPLES ACTIVE VERTICES TRIANGLES EULER SNAPPED SKIPPED
+//     accuracy MODEL SIZE VOLUME DISTANCE NORMAL MEAN_NORMAL SMOOTH
+//     time STEP MODEL SIZE ROUND NS
+//     done
+//
+// CELLS is the number along each axis, and ACTIVE how many of them all the
+// surface passes through. SNAPPED counts vertices at a sample, and SKIPPED
+// triangles too thin for a normal. In units of 1e-12, the accuracy line has
+// the volume inside the mesh, the largest field value at a vertex, and the
+// largest and mean distance between a vertex normal and the field's own
+// direction. The last two are over the SMOOTH vertices, away from edges of
+// the model. A wrong answer prints an error line and exits 1.
+module extraction
+import "std/geometry"
+import "std/io"
+import "std/isosurface"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/sdf"
+import "std/sort"
+import "std/spatial"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+func tiny(x: f64) { field(u64(x * 1000000000000.0f64)) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- the models ----
+
+const ball: usize = 0usize
+const bracket: usize = 1usize
+const models: usize = 2usize
+
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+// A unit sphere. Its center is off the grid's, so no two octants cut alike.
+func ball_at(p: geometry.Vec3) -> f64 { return sdf.sphere(p, at(0.013f64, -0.027f64, 0.041f64), 1.0f64) }
+
+// A rounded plate with a boss blended onto it and a ring hung below, then a
+// bore down the middle and four bolt holes. Nine shapes, and six ways
+// through: the bore, the bolt holes and the ring.
+func bracket_at(p: geometry.Vec3) -> f64 {
+    plate := sdf.rounded_box(p, spatial.Aabb { min: at(-1.1f64, -0.8f64, -0.25f64), max: at(1.1f64, 0.8f64, 0.25f64) }, 0.08f64)
+    boss := sdf.capsule(p, at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, 0.55f64), 0.42f64)
+    ring := sdf.torus(p, at(0.0f64, 0.0f64, -0.35f64), at(0.0f64, 1.0f64, 0.0f64), 0.5f64, 0.12f64)
+    bore := sdf.capsule(p, at(0.0f64, 0.0f64, -0.4f64), at(0.0f64, 0.0f64, 2.0f64), 0.2f64)
+    holes := sdf.unite(sdf.unite(bolt(p, -0.78f64, -0.48f64), bolt(p, 0.78f64, -0.48f64)), sdf.unite(bolt(p, -0.78f64, 0.48f64), bolt(p, 0.78f64, 0.48f64)))
+    return sdf.subtract(sdf.unite(sdf.smooth_unite(plate, boss, 0.2f64), ring), sdf.unite(bore, holes))
+}
+
+func bolt(p: geometry.Vec3, x: f64, y: f64) -> f64 { return sdf.capsule(p, at(x, y, -1.0f64), at(x, y, 1.0f64), 0.14f64) }
+
+func value(model: usize, p: geometry.Vec3) -> f64 {
+    if model == ball { return ball_at(p) }
+    return bracket_at(p)
+}
+
+// euler is 2 - 2 * genus.
+func euler(model: usize) -> i64 {
+    if model == ball { return 2i64 }
+    return -10i64
+}
+
+func print_model(model: usize) {
+    if model == ball { print_str(" sphere") } else { print_str(" bracket") }
+}
+
+// ---- the grids ----
+
+const sizes: usize = 3usize
+
+func cells(size: usize) -> usize { return 32usize << u32(size) }
+
+func print_size(size: usize) {
+    if size == 0usize { print_str(" small") }
+    if size == 1usize { print_str(" medium") }
+    if size == 2usize { print_str(" large") }
+}
+
+// grid_for covers the same cube at every size, with room around both models.
+func grid_for(size: usize) -> isosurface.Grid {
+    n := cells(size)
+    h := 2.5437f64 / f64(n)
+    return isosurface.Grid { origin: at(-1.2713f64, -1.2681f64, -1.2739f64), spacing: at(h, h, h), nx: n + 1usize, ny: n + 1usize, nz: n + 1usize }
+}
+
+// ---- the steps ----
+
+const sampling: usize = 0usize
+const measuring: usize = 1usize
+const extracting: usize = 2usize
+const shading: usize = 3usize
+const steps: usize = 4usize
+
+func print_step(step: usize) {
+    if step == sampling { print_str("sample") }
+    if step == measuring { print_str("measure") }
+    if step == extracting { print_str("extract") }
+    if step == shading { print_str("normals") }
+}
+
+// Room is the storage of all four steps. vertices and indices are exactly as
+// long as the mesh. shaded has the same positions, and only its normals change.
+struct Room nocopy {
+    samples: Vec[f64]
+    work: Vec[u32]
+    size: isosurface.Size
+    vertices: Vec[scene.Vertex]
+    indices: Vec[u32]
+    shaded: Vec[scene.Vertex]
+    sums: Vec[mesh.Sum]
+}
+
+// Case is one model on one grid, with the checked answers in want.
+struct Case nocopy { model: usize; size: usize; grid: isosurface.Grid; want: Room; room: Room; skipped: usize }
+
+func nothing() -> isosurface.Size { return isosurface.Size { vertices: 0usize, indices: 0usize, open: 0usize } }
+
+func blank_vertex() -> scene.Vertex { return scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32)) }
+
+func blank_sum() -> mesh.Sum { return mesh.Sum { direction: at(0.0f64, 0.0f64, 0.0f64), weight: 0.0f64 } }
+
+func room_for(grid: isosurface.Grid) -> Room {
+    var r: Room = Room { samples: Vec[f64].new(), work: Vec[u32].new(), size: nothing(), vertices: Vec[scene.Vertex].new(), indices: Vec[u32].new(), shaded: Vec[scene.Vertex].new(), sums: Vec[mesh.Sum].new() }
+    for i in 0usize..grid.nx * grid.ny * grid.nz { r.samples.push(sdf.nowhere) }
+    for i in 0usize..isosurface.work_per_sample * grid.nx * grid.ny { r.work.push(0u32) }
+    return r
+}
+
+func make_mesh_room(r: edit[Room], size: isosurface.Size) {
+    for i in 0usize..size.vertices {
+        r.vertices.push(blank_vertex())
+        r.shaded.push(blank_vertex())
+        r.sums.push(blank_sum())
+    }
+    for i in 0usize..size.indices { r.indices.push(4294967295u32) }
+}
+
+func done(r: Result[(), isosurface.Error]) -> bool {
+    match r {
+        Ok(x) => return true
+        Err(e) => return false
+    }
+}
+
+func run_sample(model: usize, grid: isosurface.Grid, samples: edit[]f64) -> bool {
+    // a closure each, so that the sphere does not pay for choosing a model
+    if model == ball { return done(isosurface.sample(grid, |p| ball_at(p), samples)) }
+    return done(isosurface.sample(grid, |p| bracket_at(p), samples))
+}
+
+func run_measure(grid: isosurface.Grid, samples: view[]f64, work: edit[]u32) -> isosurface.Size {
+    match isosurface.measure(grid, samples, work) {
+        Ok(size) => return size
+        Err(e) => return nothing()
+    }
+}
+
+func run_extract(grid: isosurface.Grid, samples: view[]f64, vertices: edit[]scene.Vertex, indices: edit[]u32, work: edit[]u32) -> isosurface.Size {
+    match isosurface.extract(grid, samples, vertices, indices, work) {
+        Ok(size) => return size
+        Err(e) => return nothing()
+    }
+}
+
+func run_normals(indices: view[]u32, skipped: usize, r: edit[Room]) -> bool {
+    match mesh.normals(r.shaded.as_edit(), indices, r.sums.as_edit()) {
+        Ok(report) => return report.skipped == skipped && report.fallbacks + report.mixed == 0usize
+        Err(e) => return false
+    }
+}
+
+// run does one step on inputs that are already right.
+func run(step: usize, model: usize, grid: isosurface.Grid, want: view[Room], skipped: usize, r: edit[Room]) -> bool {
+    if step == sampling { return run_sample(model, grid, r.samples.as_edit()) }
+    if step == measuring { r.size = run_measure(grid, want.samples.as_view(), r.work.as_edit()) }
+    if step == extracting { r.size = run_extract(grid, want.samples.as_view(), r.vertices.as_edit(), r.indices.as_edit(), r.work.as_edit()) }
+    if step == shading { return run_normals(want.indices.as_view(), skipped, r) }
+    return r.size == want.size
+}
+
+// erase removes the answer of a step, so that the next one is known to be new.
+func erase(step: usize, r: edit[Room]) {
+    if step == sampling { for i in 0usize..r.samples.len() { r.samples.as_edit()[i] = sdf.nowhere } }
+    if step == measuring || step == extracting { r.size = nothing() }
+    if step == extracting {
+        for i in 0usize..r.vertices.len() { r.vertices.as_edit()[i] = blank_vertex() }
+        for i in 0usize..r.indices.len() { r.indices.as_edit()[i] = 4294967295u32 }
+    }
+    if step == shading { for i in 0usize..r.shaded.len() { r.shaded.as_edit()[i].normal = scene.uniform(0.0f32) } }
+}
+
+// trace is one number of the answer.
+func trace(step: usize, r: view[Room], i: usize) -> f64 {
+    if step == sampling { return r.samples.as_view()[i % r.samples.len()] }
+    if step == measuring { return f64(r.size.vertices) }
+    if step == extracting { return f64(r.indices.as_view()[i % r.indices.len()]) }
+    return f64(r.shaded.as_view()[i % r.shaded.len()].normal.x)
+}
+
+func same(step: usize, a: view[Room], b: view[Room]) -> bool {
+    if step == sampling { for i in 0usize..b.samples.len() { if a.samples.as_view()[i] != b.samples.as_view()[i] { return false } } }
+    if step == measuring || step == extracting { if a.size != b.size { return false } }
+    if step == extracting {
+        for i in 0usize..b.vertices.len() { if a.vertices.as_view()[i] != b.vertices.as_view()[i] { return false } }
+        for i in 0usize..b.indices.len() { if a.indices.as_view()[i] != b.indices.as_view()[i] { return false } }
+    }
+    if step == shading { for i in 0usize..b.shaded.len() { if a.shaded.as_view()[i] != b.shaded.as_view()[i] { return false } } }
+    return true
+}
+
+// ---- checks ----
+
+func solid(x: f64) -> bool { return x <= 0.0f64 }
+
+// Probe points whose side is known from the drawing, not from std/sdf.
+func probes_hold(model: usize) -> bool {
+    if model == ball {
+        return solid(ball_at(at(0.0f64, 0.0f64, 0.0f64))) && solid(ball_at(at(0.57f64, 0.57f64, 0.57f64))) && !solid(ball_at(at(0.6f64, 0.6f64, 0.6f64))) && !solid(ball_at(at(1.02f64, 0.0f64, 0.0f64)))
+    }
+    for x in [-0.78f64, 0.78f64] {
+        for y in [-0.48f64, 0.48f64] {
+            // in the bolt hole, then in the plate beside it
+            if solid(bracket_at(at(x, y, 0.0f64))) || !solid(bracket_at(at(x, y * 0.5f64, 0.0f64))) { return false }
+        }
+    }
+    for z in [-0.5f64, 0.0f64, 0.5f64, 1.1f64] { if solid(bracket_at(at(0.0f64, 0.0f64, z))) { return false } }
+    // the boss, the bottom of the ring, and the gap inside the ring
+    return solid(bracket_at(at(0.3f64, 0.0f64, 0.6f64))) && solid(bracket_at(at(0.0f64, 0.0f64, -0.85f64))) && !solid(bracket_at(at(0.25f64, 0.0f64, -0.5f64)))
+}
+
+// Lattice is what the samples alone say about the mesh.
+struct Lattice { vertices: usize; snapped: usize; active: usize; inside: usize }
+
+// lattice counts the edges of the tetrahedra whose ends are on different
+// sides. Each has a vertex, except that all those within 2^-16 of a sample
+// share one there. It visits samples and not tetrahedra, unlike the library.
+func lattice(grid: isosurface.Grid, samples: view[]f64) -> Lattice {
+    r := Lattice { vertices: 0usize, snapped: 0usize, active: 0usize, inside: 0usize }
+    near := 1.0f64 / 65536.0f64
+    var snapped: Vec[bool] = Vec[bool].new()
+    for i in 0usize..len(samples) { snapped.push(false) }
+    for k in 0usize..grid.nz {
+        for j in 0usize..grid.ny {
+            for i in 0usize..grid.nx {
+                here := i + grid.nx * (j + grid.ny * k)
+                a := samples[here]
+                if solid(a) { r.inside = r.inside + 1usize }
+                crossed := false
+                whole := true
+                for d in 1usize..8usize {
+                    x := i + d % 2usize
+                    y := j + d / 2usize % 2usize
+                    z := k + d / 4usize
+                    if x == grid.nx || y == grid.ny || z == grid.nz { whole = false; continue }
+                    there := x + grid.nx * (y + grid.ny * z)
+                    b := samples[there]
+                    if solid(a) == solid(b) { continue }
+                    crossed = true
+                    t := a / (a - b)
+                    if t <= near {
+                        snapped.as_edit()[here] = true
+                    } else {
+                        if 1.0f64 - t <= near { snapped.as_edit()[there] = true } else { r.vertices = r.vertices + 1usize }
+                    }
+                }
+                // some corner of the cell differs from its lowest
+                if crossed && whole { r.active = r.active + 1usize }
+            }
+        }
+    }
+    for s in snapped.as_view() { if s { r.snapped = r.snapped + 1usize } }
+    r.vertices = r.vertices + r.snapped
+    return r
+}
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+// closed says that every edge has two triangles, which run along it in
+// opposite directions, and returns the number of edges, or 0.
+func closed(indices: view[]u32) -> usize {
+    var sides: Vec[u64] = Vec[u64].new()
+    for t in 0usize..len(indices) / 3usize {
+        for s in 0usize..3usize {
+            a := u64(indices[3usize * t + s])
+            b := u64(indices[3usize * t + (s + 1usize) % 3usize])
+            if a == b { return 0usize }
+            // both ends in order, then the direction
+            if a < b { sides.push((a << 32u32 | b) << 1u32) } else { sides.push((b << 32u32 | a) << 1u32 | 1u64) }
+        }
+    }
+    sort.by(sides.as_edit(), less)
+    if sides.len() % 2usize != 0usize { return 0usize }
+    for e in 0usize..sides.len() / 2usize {
+        up := sides.as_view()[2usize * e]
+        if up % 2u64 != 0u64 || sides.as_view()[2usize * e + 1usize] != up + 1u64 { return 0usize }
+        if e > 0usize && sides.as_view()[2usize * e - 1usize] >= up { return 0usize }
+    }
+    return sides.len() / 2usize
+}
+
+func root(parents: edit[]u32, v: u32) -> u32 {
+    r := v
+    while parents[usize(r)] != r {
+        parents[usize(r)] = parents[usize(parents[usize(r)])]
+        r = parents[usize(r)]
+    }
+    return r
+}
+
+// pieces counts the connected parts. A vertex without a triangle is one.
+func pieces(indices: view[]u32, vertices: usize) -> usize {
+    var parents: Vec[u32] = Vec[u32].new()
+    for v in 0usize..vertices { parents.push(u32(v)) }
+    n := vertices
+    for i in 0usize..len(indices) {
+        if i % 3usize == 2usize { continue }
+        a := root(parents.as_edit(), indices[i])
+        b := root(parents.as_edit(), indices[i + 1usize])
+        if a != b {
+            parents.as_edit()[usize(a)] = b
+            n = n - 1usize
+        }
+    }
+    return n
+}
+
+// Extent is a closed mesh's volume, positive when its triangles face out.
+struct Extent { volume: f64; area: f64 }
+
+func extent(vertices: view[]scene.Vertex, indices: view[]u32) -> Extent {
+    r := Extent { volume: 0.0f64, area: 0.0f64 }
+    for t in 0usize..len(indices) / 3usize {
+        a := mesh.wide(vertices[usize(indices[3usize * t])].position)
+        b := mesh.wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        c := mesh.wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        r.volume = r.volume + a.dot(b.cross(c)) / 6.0f64
+        r.area = r.area + b.subtract(a).cross(c.subtract(a)).length() / 2.0f64
+    }
+    return r
+}
+
+// outward is the direction in which the field grows.
+func outward(model: usize, p: geometry.Vec3) -> geometry.Vec3 {
+    h := 0.00001f64
+    g := at(value(model, at(p.x + h, p.y, p.z)) - value(model, at(p.x - h, p.y, p.z)), value(model, at(p.x, p.y + h, p.z)) - value(model, at(p.x, p.y - h, p.z)), value(model, at(p.x, p.y, p.z + h)) - value(model, at(p.x, p.y, p.z - h)))
+    match g.normalized() {
+        Some(n) => return n
+        None => return at(0.0f64, 0.0f64, 0.0f64)
+    }
+}
+
+// smooth_near says that the field keeps its direction, to within 30 degrees
+// or so, one cell away along each axis. Elsewhere the surface has an edge,
+// which a mesh cuts off and gives a direction between those of its faces.
+func smooth_near(model: usize, p: geometry.Vec3, h: f64) -> bool {
+    here := outward(model, p)
+    for q in [at(h, 0.0f64, 0.0f64), at(0.0f64, h, 0.0f64), at(0.0f64, 0.0f64, h)] {
+        if outward(model, p.add(q)).subtract(here).length() > 0.5f64 || outward(model, p.subtract(q)).subtract(here).length() > 0.5f64 { return false }
+    }
+    return true
+}
+
+// check fills c.want with the reference answers and tests them.
+func check(c: edit[Case]) -> bool {
+    grid := c.grid
+    if !probes_hold(c.model) { return fail("the model is not the one drawn") }
+    if !run_sample(c.model, grid, c.want.samples.as_edit()) { return fail("sample failed") }
+    for i in 0usize..c.want.samples.len() {
+        p := grid.point(i % grid.nx, i / grid.nx % grid.ny, i / grid.nx / grid.ny)
+        if c.want.samples.as_view()[i] != value(c.model, p) { return fail("a sample is not the field's value there") }
+    }
+
+    c.want.size = run_measure(grid, c.want.samples.as_view(), c.want.work.as_edit())
+    size := c.want.size
+    found := lattice(grid, c.want.samples.as_view())
+    triangles := size.indices / 3usize
+    if size.vertices == 0usize || size.vertices != found.vertices { return fail("measure counts other vertices than the samples give") }
+    if size.open != 0usize { return fail("the model touches the grid's outside") }
+    make_mesh_room(c.want, size)
+    make_mesh_room(c.room, size)
+    if run_extract(grid, c.want.samples.as_view(), c.want.vertices.as_edit(), c.want.indices.as_edit(), c.want.work.as_edit()) != size { return fail("extract and measure disagree") }
+
+    for v in c.want.indices.as_view() { if usize(v) >= size.vertices { return fail("an index is out of range") } }
+    links := closed(c.want.indices.as_view())
+    if links == 0usize || 2usize * links != size.indices { return fail("the mesh is not a closed, consistently wound surface") }
+    if i64(size.vertices) - i64(links) + i64(triangles) != euler(c.model) { return fail("the mesh has another genus") }
+    if pieces(c.want.indices.as_view(), size.vertices) != 1usize { return fail("the mesh is not in one piece") }
+
+    for i in 0usize..size.vertices {
+        v := c.want.vertices.as_view()[i]
+        if v.normal != scene.uniform(0.0f32) { return fail("extract wrote a normal") }
+        c.want.shaded.as_edit()[i] = v
+        c.room.shaded.as_edit()[i] = v
+    }
+    match mesh.normals(c.want.shaded.as_edit(), c.want.indices.as_view(), c.want.sums.as_edit()) {
+        Ok(report) => {
+            if report.fallbacks + report.mixed != 0usize { return fail("a vertex has no normal of its own") }
+            c.skipped = report.skipped
+        }
+        Err(e) => return fail("normals failed")
+    }
+
+    // The field changes no faster than distance, so halfway along the longest
+    // edge, a cell's diagonal, is the worst that interpolation can do. On the
+    // sphere its curvature gives a closer bound, L * L / 8r, with r the
+    // least distance from the center to an edge in use.
+    diagonal := grid.spacing.length()
+    allowed := diagonal * 0.5f64
+    if c.model == ball { allowed = diagonal * diagonal / (8.0f64 * (1.0f64 - diagonal)) + 0.000001f64 }
+    far := 0.0f64
+    turned := 0.0f64
+    total := 0.0f64
+    smooth := 0usize
+    for i in 0usize..size.vertices {
+        v := c.want.shaded.as_view()[i]
+        p := mesh.wide(v.position)
+        if v.position != c.want.vertices.as_view()[i].position { return fail("normals moved a vertex") }
+        if !scene.unit(v.normal) { return fail("a normal is not a unit vector") }
+        far = mesh.larger(far, math.abs(value(c.model, p)))
+        if smooth_near(c.model, p, grid.spacing.x) {
+            off := mesh.wide(v.normal).subtract(outward(c.model, p)).length()
+            // two unit vectors more than sqrt(2) apart are over 90 degrees apart
+            if !(off < 1.4142f64) { return fail("a normal points into the solid") }
+            turned = mesh.larger(turned, off)
+            total = total + off
+            smooth = smooth + 1usize
+        }
+    }
+    if !(far <= allowed) { return fail("a vertex is too far from the surface") }
+    inside := extent(c.want.vertices.as_view(), c.want.indices.as_view())
+    counted := f64(found.inside) * grid.spacing.x * grid.spacing.y * grid.spacing.z
+    // Each sample stands for a cell around it, whose sides miss a flat face
+    // by half a cell at most.
+    if !(inside.volume > 0.0f64 && math.abs(inside.volume - counted) <= inside.area * grid.spacing.x * 0.5f64) { return fail("the mesh holds another volume than the solid samples") }
+
+    print_str("mesh")
+    print_model(c.model)
+    print_size(c.size)
+    for n in [cells(c.size), c.want.samples.len(), found.active, size.vertices, triangles] { field(u64(n)) }
+    print_str(" ")
+    print_i64(euler(c.model))
+    field(u64(found.snapped))
+    field(u64(c.skipped))
+    println()
+    print_str("accuracy")
+    print_model(c.model)
+    print_size(c.size)
+    for x in [inside.volume, far, turned, total / f64(smooth)] { tiny(x) }
+    field(u64(smooth))
+    println()
+    return true
+}
+
+// ---- timing ----
+
+// turn is the place of step i in a round. Each round starts one further on,
+// and every second one goes backwards.
+func turn(round: usize, i: usize, n: usize) -> usize {
+    if round % 2usize == 0usize { return (round + i) % n }
+    return (round + n - i) % n
+}
+
+func time_step(step: usize, c: edit[Case], round: usize, calls: usize, clock: Clock) -> bool {
+    // one call outside the clock, for the caches and the pages
+    if !run(step, c.model, c.grid, c.want, c.skipped, c.room) { return fail("a step failed before its sample") }
+    erase(step, c.room)
+    // what each call wrote at a place of its own, so that none can be dropped
+    sum := 0.0f64
+    good := true
+    begun := clock.now()
+    for call in 0usize..calls {
+        if !run(step, c.model, c.grid, c.want, c.skipped, c.room) { good = false }
+        sum = sum + trace(step, c.room, call)
+    }
+    spent := clock.now() - begun
+    wanted := 0.0f64
+    for call in 0usize..calls { wanted = wanted + trace(step, c.want, call) }
+    if !good || sum != wanted || !same(step, c.room, c.want) { return fail("a timed step differs") }
+    print_str("time ")
+    print_step(step)
+    print_model(c.model)
+    print_size(c.size)
+    field(u64(round))
+    field(spent)
+    println()
+    return true
+}
+
+func measure(rounds: usize, calls: [3]usize, clock: Clock) -> bool {
+    var cases: Vec[Case] = Vec[Case].new()
+    for model in 0usize..models {
+        for size in 0usize..sizes {
+            grid := grid_for(size)
+            cases.push(Case { model: model, size: size, grid: grid, want: room_for(grid), room: room_for(grid), skipped: 0usize })
+            if !check(cases.as_edit()[model * sizes + size]) { return false }
+        }
+    }
+    places := steps * cases.len()
+    for round in 0usize..rounds {
+        for i in 0usize..places {
+            k := turn(round, i, places)
+            c := k / steps
+            if !time_step(k % steps, cases.as_edit()[c], round, calls[c % sizes], clock) { return false }
+        }
+    }
+    print_str("done")
+    println()
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 6usize {
+        fail("usage: extraction ROUNDS SMALL_CALLS MEDIUM_CALLS LARGE_CALLS CLOCK")
+        return 1i32
+    }
+    rounds := number(args, 1usize)
+    calls := [number(args, 2usize), number(args, 3usize), number(args, 4usize)]
+    if rounds == 0usize || calls[0usize] == 0usize || calls[1usize] == 0usize || calls[2usize] == 0usize {
+        fail("ROUNDS and all CALLS must be 1 or more")
+        return 1i32
+    }
+    if !measure(rounds, calls, Clock.new(i32(number(args, 5usize)))) { return 1i32 }
+    return 0i32
+}
