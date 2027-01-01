@@ -2211,3 +2211,64 @@ Both machines passed 188 compiler tests in debug and release, with no
 live allocations reported in debug. Successive release rebuilds matched
 on each host. The Go integration tests for parser parity, spans,
 diagnostic recovery and LSP completion passed on both.
+
+### Large constructor results in split release builds
+
+Clang time traces on separate scale-one units showed a different
+generic caller dominating function optimization in almost every unit.
+These callers initialize large records repeatedly. A constructor that
+looks tiny in Kern IR can turn into dozens of stores when inlined.
+
+Tested several policies against d6470455 on Linux x86-64 and M4 Pro.
+The scale-one generated program came from bench/dev/realworld_gen.py.
+The execution check wrapped its existing computation in 2,000 iterations
+with varying seeds at fixed depth and summed the results with wrapping
+addition. Expected checksums were 12749891652333117353 (original) and
+2668303414855674891 (repeated). Timings include process startup.
+
+* Forcing all calls returning more than 128 bytes out of line in large
+  callers saved 44 ms Linux and 35 ms M4 over eight build pairs. Rejected
+  it because execution rose from 130.11 to 137.85 ms and 124.87 to
+  129.74 ms respectively, losing every pair.
+* Passing a local as the return buffer recovered most of that loss.
+  Only a constructor that reads value parameters and builds a result
+  qualifies. The call has a single use in the immediately following
+  local store. Borrowed parameters, projected writes and side effects
+  keep their private temporary. A debug packet example returned 42 in
+  both builds and no longer allocated or copied an extra 4,104 bytes
+  of stack storage in the emitted LLVM.
+* Dropping all imports of large results outside loops still cost about
+  1–2% at runtime. Requiring a second site in the unit for results over
+  128 bytes saved 31 ms on Linux but just 4 ms on M4 in 12 pairs.
+  Restricting it to the 129–256 byte range alone saved under 4 ms on
+  both hosts and cost 1.53 ms of execution on Linux.
+
+Kept direct local construction and the second-site rule only for calls
+returning more than 256 bytes in callers with at least 512 IR steps.
+Loop sites remain eligible immediately. LLVM retains its normal choice
+for calls to bodies in the same unit.
+
+First 12 alternating pairs after warmup gave Linux 344.04 → 326.48 ms
+and M4 430.49 → 410.20 ms for a clean release with warm runtime support.
+Execution went 129.86 → 130.07 and 127.69 → 130.07 ms. A local formatter
+test overlapped part of the first Mac measurements, so repeated both
+machines separately from the test suite. Twenty alternating pairs after
+one warmup, median wall time in ms, wins out of 20 for the candidate.
+
+| Machine | Build before → after | Wins | Execution before → after | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro | 405.12 → 391.01 | 17 | 124.96 → 125.57 | 6 |
+| Linux x86-64 | 342.67 → 328.68 | 18 | 129.85 → 130.12 | 5 |
+
+This trades about 0.2–0.5% execution time on the repeated workload
+for 3.5–4.1% less build time. The generated workload is still above
+250 ms. Release executables for kload, ksort, kzip, kq, klisp, kawk,
+krg and Forge matched the baseline byte for byte on each machine.
+The application smoke runs matched too. Two timing pairs per application
+were used for verification only and do not establish a general speedup.
+
+Both hosts passed 190 tests in each mode with zero live allocations
+reported in debug, aggregate inlining, parallel code generation, applicable
+backend, backtrace, trap and object cache checks. Successive release
+compiler rebuilds matched on each host. The M4 also passed the formatter
+corpus and bootstrap from Go.

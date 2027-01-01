@@ -137,6 +137,7 @@ impl Function {
     func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], held: view[]bool, bulk: bool, rel: RelSite) {
         narrow := options.Narrow
         op := s.op
+        if s.op == Store && self.builds_local(s.y, held, funcs) { return }
         if self.bulk_step(o, i, s, layouts, held) { return }
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
@@ -345,7 +346,9 @@ impl Function {
                 o.push(40u8)
                 if bulk {
                     ref(o, "ptr noalias sret(%t", s.ty)
-                    ref(o, ") %bulk", i)
+                    if self.builds_local(i, held, funcs) {
+                        ref(o, ") %s", self.code.as_view()[i + 1usize].x)
+                    } else { ref(o, ") %bulk", i) }
                     if s.z != 0usize || sites.direct.as_view()[s.x] { o.push_str(", ") }
                 }
             }
@@ -540,7 +543,7 @@ impl Function {
         copies := Vec[BulkSlot].new()
         for j in 0usize..self.code.len() {
             op := self.code.as_view()[j].op
-            if op == Call && funcs.get(self.code.as_view()[j].x).bulk_result {
+            if op == Call && funcs.get(self.code.as_view()[j].x).bulk_result && !self.builds_local(j, held.as_view(), funcs) {
                 ref(o, "  %bulk", j)
                 ref(o, " = alloca %t", self.code.as_view()[j].ty)
                 o.push(10u8)

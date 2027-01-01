@@ -456,3 +456,32 @@ func test_clean_unit_count() {
     expect(clean_unit_count(48001usize, 16usize, false, "x86_64-unknown-linux-gnu") == 9usize)
     expect(clean_unit_count(120000usize, 16usize, false, "x86_64-unknown-linux-gnu") == 16usize)
 }
+
+// A short large-result constructor needs two sites in a large caller.
+// A back edge still justifies importing it at a single site.
+func test_unit_bulk_import() {
+    p := bulk_program(false, false)
+    opts := optimized_code()
+    at := zero[Span]()
+    plan := Vec[Expansion].new()
+    share := [8usize, 8usize, 8usize]
+    var seen: [3]usize = zero()
+    var copies: [3]usize = zero()
+    fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    entry := fn.label()
+    first := fn.label()
+    fn.start(entry, at)
+    for i in 0usize..512usize { fn.literal(U64, u64(i), false, at) }
+    ty := Aggregate + 1usize
+    fn.emit(Op(Call, ty, 1usize, 0usize, 0usize, at))
+    fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
+    expect(copies[1usize] == 0usize && seen[1usize] == 1usize)
+    fn.plan_imports(1usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
+    expect(copies[1usize] == 1usize)
+    fn.effect(Jump, first, 0usize, 0usize, at)
+    fn.start(first, at)
+    fn.emit(Op(Call, ty, 1usize, 0usize, 0usize, at))
+    fn.effect(Jump, first, 0usize, 0usize, at)
+    fn.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
+    expect(copies[1usize] == 3usize && seen[1usize] == 1usize)
+}

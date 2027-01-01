@@ -94,6 +94,8 @@ func test_bulk_lowering() {
     p := bulk_program(false, false)
     text := bulk_text(p, optimized_code())
     expect(p.Funcs.get(1usize).bulk_result && p.Funcs.get(2usize).bulk_input(0usize))
+    expect(bulk_has(text, "call void @f.1(ptr noalias sret(%t13) %s0)"))
+    expect(!bulk_has(text, "%bulk1 = alloca"))
     expect(bulk_has(text, "getelementptr inbounds %t13, ptr %ret, i32 0, i32 0"))
     expect(bulk_has(text, "call void @llvm.memset.p0.i64("))
     expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %copy"))
@@ -187,4 +189,18 @@ func test_bulk_copy_slots() {
         }
     }
     expect(count == 1usize)
+}
+
+// Calls with observable effects retain private return storage.
+func test_bulk_builder_effects() {
+    p := bulk_program(false, false)
+    with maker := p.Funcs.at(1usize) {
+        last := maker.code.len() - 1usize
+        ret := maker.code.as_view()[last]
+        with s := maker.code.at(last) { s = Op(Newline, Void, 0usize, 0usize, 0usize, ret.at) }
+        maker.emit(ret)
+    }
+    text := bulk_text(p, optimized_code())
+    expect(!p.Funcs.get(1usize).bulk_builder)
+    expect(bulk_has(text, "call void @f.1(ptr noalias sret(%t13) %bulk1)"))
 }

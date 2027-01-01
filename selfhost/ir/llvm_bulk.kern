@@ -52,6 +52,7 @@ impl Program {
                 direct := i != self.Entry && !other.as_view()[i] && !fn.Imported && fn.CName.len() == 0usize &&
                     fn.ClosureType == Void && !fn.TestWrapper
                 fn.bulk_result = direct && large && !fn.ReturnsAddress
+                fn.bulk_builder = fn.bulk_result && fn.pure_builder()
                 if !direct { inputs.clear() }
                 fn.bulk_inputs = inputs
             }
@@ -66,6 +67,30 @@ func leaves_memory(op: usize) -> bool {
 }
 
 impl Function {
+    // Only value parameters and construction steps. The callee cannot
+    // observe the destination through a borrow, pointer or callback.
+    func pure_builder(view self) -> bool {
+        for j in 0usize..self.params {
+            if self.Slots.as_view()[j].Borrowed || self.Slots.as_view()[j].Output { return false }
+        }
+        for s in self.code.as_view() {
+            if s.op != Label && s.op != Load && s.op != Literal && s.op != Construct &&
+                s.op != Return && s.op != Zero { return false }
+        }
+        return true
+    }
+
+    // The held bit proves there is exactly one use. Only forward into
+    // an immediately following local store, never a projected write.
+    func builds_local(view self, i: usize, held: view[]bool, funcs: view[Vec[Function]]) -> bool {
+        if len(held) == 0usize || !held[i] || i + 1usize >= self.code.len() { return false }
+        call := self.code.as_view()[i]
+        dst := self.code.as_view()[i + 1usize]
+        if call.op != Call || dst.op != Store || dst.y != i || dst.x < self.params { return false }
+        slot := self.Slots.as_view()[dst.x]
+        return !slot.Borrowed && !slot.Output && funcs.get(call.x).bulk_builder
+    }
+
     func bulk_input(view self, j: usize) -> bool { return j < self.bulk_inputs.len() && self.bulk_inputs.as_view()[j] }
 
     func bulk_argument(view self, s: Step, id: usize, funcs: view[Vec[Function]]) -> bool {

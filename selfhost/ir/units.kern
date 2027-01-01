@@ -328,7 +328,12 @@ impl Function {
             head = self.loop_head(s, head)
             if !direct_call(s.op) || share[s.x] == 0usize || (copies[s.x] & mask) != 0usize { continue }
             if self.retain_call(i, s, limits, layouts, id, plan) { continue }
-            if i < head && share[s.x] > SingleSiteSteps && (seen[s.x] & mask) == 0usize {
+            // A short constructor can still expand into many stores.
+            // In large callers require a second site before importing it,
+            // unless this call is in a loop.
+            wide := self.code.len() >= 512usize && s.op == Call && s.ty >= Aggregate &&
+                representation(layouts, s.ty).Size > 2usize * BulkBytes
+            if i < head && (share[s.x] > SingleSiteSteps || wide) && (seen[s.x] & mask) == 0usize {
                 seen[s.x] = seen[s.x] | mask
                 continue
             }

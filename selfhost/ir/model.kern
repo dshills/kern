@@ -238,7 +238,7 @@ func Internal(s: Step) -> Step {
 
 struct Function nocopy {
     caller_site: bool
-    keeps_bulk: bool; bulk_result: bool; bulk_inputs: Vec[bool]
+    keeps_bulk: bool; bulk_result: bool; bulk_builder: bool; bulk_inputs: Vec[bool]
     edge_base: usize
     name: str.String
     CName: str.String
@@ -282,7 +282,7 @@ func Source(path: view[]u8, src: view[]u8) -> File {
 }
 
 func NewFunction(name: own str.String, file: usize, result: usize, params: usize) -> Function {
-    return Function { caller_site: false, keeps_bulk: false, bulk_result: false, bulk_inputs: Vec[bool].new(), name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Declaration: zero[Span](), TestWrapper: false, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
+    return Function { caller_site: false, keeps_bulk: false, bulk_result: false, bulk_builder: false, bulk_inputs: Vec[bool].new(), name: name, CName: str.String.new(), SourceEffects: 0usize, outputs_lowered: false, Imported: false, Omitted: false, Root: false, File: file, Declaration: zero[Span](), TestWrapper: false, Result: result, ReturnsAddress: false, ClosureType: Void, params: params,
         edge_base: 0usize, Live: Vec[bool].new(), Slots: Vec[Slot].new(), code: Vec[Step].new(), labels: Vec[usize].new(),
         Args: Vec[usize].new(), Strings: Vec[str.String].new() }
 }
