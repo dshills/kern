@@ -5,11 +5,11 @@ makes a mesh: `sweep_into`, `sweep_scaled_into` and `sweep_scaled_xy_into`. It
 asks what a taper costs, and what the scaled functions cost when every scale
 is 1 and the mesh is the same.
 
-**Use the simplest one that fits.** A uniform taper takes 1.6 to 2.2 times as
-long as no taper. A scale for each axis takes 5 to 7 times as long, even where
-all scales are 1. In absolute terms that is 51 µs for an arch and 0.16 ms for
-a loop of 144 stations. It is little for a mesh that is made once, and a lot
-for many that are made again in each frame.
+**Use the simplest sweep that fits.** On these shapes, a uniform taper
+takes 1.55 to 2.25 times as long as no taper. Independent scales take
+2.37 to 3.38 times as long. The rib takes 23.6 µs with two-axis taper,
+and the 144-station deck takes 65.7 µs. These are mesh generation costs.
+Spline Flight builds its meshes once at setup.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 
@@ -74,10 +74,10 @@ closed form and a search for cracks, are in
 
 ## Results
 
-An Apple M4 Pro, macOS arm64, Homebrew Clang 23.1.8, at `3289901a` plus this
-directory. The machine was busy, with a one-minute load of about 11.5 on 14 cores,
-so expect somewhat better times on a quiet one. A second run gave the
-same median ratios within 3%. The samples are in [m4-pro.json](m4-pro.json).
+Measured on an Apple M4 Pro running macOS arm64 with Homebrew Clang 23.1.8
+at `9e0d07f7`. The one-minute load ranged from 20.4 to 21.6 on 14 cores.
+Use the paired ratios when comparing methods on this busy machine.
+See [the raw samples](m4-pro.json).
 
 ### Memory
 
@@ -97,24 +97,24 @@ allocates nothing; all of this is the caller's.
 
 | Shape | Sweep | Median | Fastest | Time / plain |
 | --- | --- | ---: | ---: | ---: |
-| rib | `sweep_into` | 7.53 µs | 7.37 µs | 1 |
-| rib | `sweep_scaled_into`, scales of 1 | 8.77 µs | 8.65 µs | 1.17x (1.16 to 1.18) |
-| rib | `sweep_scaled_xy_into`, scales of 1 | 51.6 µs | 50.5 µs | 6.83x (6.79 to 6.87) |
-| rib | `sweep_scaled_into`, taper | 16.3 µs | 16 µs | 2.17x (2.16 to 2.18) |
-| rib | `sweep_scaled_xy_into`, same taper | 51.5 µs | 50.5 µs | 6.83x (6.80 to 6.90) |
-| rib | `sweep_scaled_xy_into`, taper per axis | 51.4 µs | 50.5 µs | 6.83x (6.79 to 6.88) |
-| deck | `sweep_into` | 31.9 µs | 28.5 µs | 1 |
-| deck | `sweep_scaled_into`, scales of 1 | 35.5 µs | 31.6 µs | 1.11x (1.09 to 1.15) |
-| deck | `sweep_scaled_xy_into`, scales of 1 | 159 µs | 148 µs | 5.04x (4.88 to 5.18) |
-| deck | `sweep_scaled_into`, taper | 51.4 µs | 46.5 µs | 1.62x (1.56 to 1.67) |
-| deck | `sweep_scaled_xy_into`, same taper | 160 µs | 148 µs | 5.08x (4.88 to 5.18) |
-| deck | `sweep_scaled_xy_into`, taper per axis | 162 µs | 148 µs | 5.08x (4.92 to 5.17) |
-| rail | `sweep_into` | 19.9 µs | 19 µs | 1 |
-| rail | `sweep_scaled_into`, scales of 1 | 22 µs | 21.3 µs | 1.12x (1.10 to 1.13) |
-| rail | `sweep_scaled_xy_into`, scales of 1 | 101 µs | 98.6 µs | 5.11x (5.02 to 5.19) |
-| rail | `sweep_scaled_into`, taper | 32.3 µs | 31.2 µs | 1.63x (1.60 to 1.66) |
-| rail | `sweep_scaled_xy_into`, same taper | 102 µs | 98.9 µs | 5.14x (5.03 to 5.23) |
-| rail | `sweep_scaled_xy_into`, taper per axis | 101 µs | 98.9 µs | 5.16x (5.06 to 5.22) |
+| rib | `sweep_into` | 6.97 µs | 6.73 µs | 1 |
+| rib | `sweep_scaled_into`, scales of 1 | 8.12 µs | 7.85 µs | 1.17x (1.16 to 1.17) |
+| rib | `sweep_scaled_xy_into`, scales of 1 | 23.6 µs | 22.6 µs | 3.38x (3.36 to 3.41) |
+| rib | `sweep_scaled_into`, taper | 15.7 µs | 15.2 µs | 2.25x (2.24 to 2.27) |
+| rib | `sweep_scaled_xy_into`, same taper | 23.6 µs | 22.7 µs | 3.38x (3.35 to 3.40) |
+| rib | `sweep_scaled_xy_into`, taper per axis | 23.6 µs | 22.7 µs | 3.38x (3.36 to 3.40) |
+| deck | `sweep_into` | 27.7 µs | 27.5 µs | 1 |
+| deck | `sweep_scaled_into`, scales of 1 | 30.9 µs | 30.7 µs | 1.11x (1.11 to 1.12) |
+| deck | `sweep_scaled_xy_into`, scales of 1 | 65.5 µs | 65.1 µs | 2.36x (2.35 to 2.37) |
+| deck | `sweep_scaled_into`, taper | 42.9 µs | 42.7 µs | 1.55x (1.54 to 1.55) |
+| deck | `sweep_scaled_xy_into`, same taper | 65.6 µs | 65.3 µs | 2.37x (2.36 to 2.38) |
+| deck | `sweep_scaled_xy_into`, taper per axis | 65.7 µs | 65.4 µs | 2.37x (2.36 to 2.38) |
+| rail | `sweep_into` | 18.7 µs | 18.6 µs | 1 |
+| rail | `sweep_scaled_into`, scales of 1 | 21.1 µs | 21 µs | 1.13x (1.13 to 1.13) |
+| rail | `sweep_scaled_xy_into`, scales of 1 | 45.3 µs | 44.9 µs | 2.42x (2.41 to 2.43) |
+| rail | `sweep_scaled_into`, taper | 28.9 µs | 28.8 µs | 1.55x (1.54 to 1.55) |
+| rail | `sweep_scaled_xy_into`, same taper | 45.4 µs | 45 µs | 2.42x (2.41 to 2.44) |
+| rail | `sweep_scaled_xy_into`, taper per axis | 45.5 µs | 45.1 µs | 2.43x (2.42 to 2.44) |
 
 `sweep_scaled_into` takes a short way at stations whose neighbors have the same
 scale, so that scales of 1 cost it 11 to 17%. `sweep_scaled_xy_into` has no such
@@ -122,26 +122,26 @@ way: it takes the same time whatever the scales. For the same uniform taper:
 
 | Shape | Same taper: per axis / uniform |
 | --- | ---: |
-| rib | 3.15x (3.14 to 3.17) |
-| deck | 3.15x (3.05 to 3.21) |
-| rail | 3.13x (3.11 to 3.18) |
+| rib | 1.50x (1.49 to 1.51) |
+| deck | 1.53x (1.53 to 1.53) |
+| rail | 1.57x (1.56 to 1.57) |
 
-A profile of the running program puts most of that time in the normals, in
-`stretched_normal` and in the arctangent of `turn_between`, which measures the
-turn of the frames on both sides of every vertex. That turn is the same for all
-corners of a station, so there may be room to save. This was not tried.
+The two-axis sweep measures how each frame turns relative to its neighbors.
+It now shares the two angles across groups of up to eight profile edges.
+This avoids repeating the arctangents at every vertex. Even a constant
+scale still needs those angles when the caller supplies upright frames.
 
 ### Time for the path
 
 | Path | Step | Median | Fastest |
 | --- | --- | ---: | ---: |
-| rib | frames | 3.33 µs | 3.28 µs |
-| deck | table | 43.8 µs | 39.5 µs |
-| deck | samples | 167 µs | 151 µs |
-| deck | frames | 16.2 µs | 15.1 µs |
-| rail | table | 40.9 µs | 39.3 µs |
-| rail | samples | 156 µs | 151 µs |
-| rail | frames | 15.4 µs | 15.1 µs |
+| rib | frames | 3.3 µs | 3.18 µs |
+| deck | table | 40.6 µs | 39.3 µs |
+| deck | samples | 158 µs | 153 µs |
+| deck | frames | 14.6 µs | 14.5 µs |
+| rail | table | 40.4 µs | 39.3 µs |
+| rail | samples | 157 µs | 153 µs |
+| rail | frames | 14.6 µs | 14.5 µs |
 
 `table` is the arc length table of the spline, `samples` the 144 even stations
 and `frames` the frames from those. The rib's points are given, and only its
