@@ -30,6 +30,20 @@ drop 13
 channel of tokens ends
 drop 11
 drop 12
+drop 20
+drop 21
+wrapped channel ends
+drop 22
+drop 23
+drop 24
+unit channel ok
+drop empty
+drop empty
+drop empty
+drop empty
+empty channel ends
+drop empty
+drop empty
 try_with ran
 guarded 6
 try_with refused while held

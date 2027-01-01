@@ -11,6 +11,10 @@ struct Tok nocopy { id: u64 }
 impl Tok {
     destructor(edit self) { num("drop ", self.id) }
 }
+struct EmptyTok nocopy {}
+impl EmptyTok {
+    destructor(edit self) { say("drop empty") }
+}
 
 func rwlock() {
     l := sync.RwLock[u64].new(7u64)
@@ -110,6 +114,59 @@ func channel() {
     say("channel of tokens ends")
 }
 
+func channel_wrapped_drop() {
+    // a wrapped channel still destroys queued values oldest first
+    ch := sync.Channel[Tok].new(3usize)
+    match ch.send(Tok { id: 20u64 }) { Ok(u) => { }; Err(t) => trap() }
+    match ch.send(Tok { id: 21u64 }) { Ok(u) => { }; Err(t) => trap() }
+    match ch.recv() { Some(t) => { if t.id != 20u64 { trap() } }; None => trap() }
+    match ch.recv() { Some(t) => { if t.id != 21u64 { trap() } }; None => trap() }
+    // head is now 2; the next three sends fill slots 2, 0, 1
+    match ch.send(Tok { id: 22u64 }) { Ok(u) => { }; Err(t) => trap() }
+    match ch.send(Tok { id: 23u64 }) { Ok(u) => { }; Err(t) => trap() }
+    match ch.try_send(Tok { id: 24u64 }) { Ok(u) => { }; Err(t) => trap() }
+    if ch.len() != 3usize { trap() }
+    say("wrapped channel ends")
+}
+
+func channel_zero_sized() {
+    // unit payloads round-trip across wraparound and close-drain
+    z := sync.Channel[()].new(2usize)
+    if z.capacity() != 2usize || z.len() != 0usize { trap() }
+    match z.try_recv() { Some(u) => trap(); None => { } }
+    match z.recv_ns(0u64) { Some(u) => trap(); None => { } }
+    match z.send(()) { Ok(u) => { }; Err(u) => trap() }
+    match z.try_send(()) { Ok(u) => { }; Err(u) => trap() }
+    match z.try_send(()) { Ok(u) => trap(); Err(u) => { } }
+    if z.len() != 2usize { trap() }
+    match z.recv() { Some(u) => { }; None => trap() }
+    match z.send(()) { Ok(u) => { }; Err(u) => trap() }
+    match z.try_recv() { Some(u) => { }; None => trap() }
+    match z.recv_ns(0u64) { Some(u) => { }; None => trap() }
+    if z.len() != 0usize { trap() }
+    match z.send(()) { Ok(u) => { }; Err(u) => trap() }
+    z.close()
+    match z.send(()) { Ok(u) => trap(); Err(u) => { } }
+    match z.try_send(()) { Ok(u) => trap(); Err(u) => { } }
+    match z.recv() { Some(u) => { }; None => trap() }
+    match z.recv() { Some(u) => trap(); None => { } }
+    say("unit channel ok")
+
+    // zero-sized nocopy payloads also round-trip and drop queued items
+    et := sync.Channel[EmptyTok].new(2usize)
+    match et.send(EmptyTok {}) { Ok(u) => { }; Err(t) => trap() }
+    match et.try_send(EmptyTok {}) { Ok(u) => { }; Err(t) => trap() }
+    match et.try_send(EmptyTok {}) { Ok(u) => trap(); Err(t) => { } }
+    match et.recv() { Some(t) => { }; None => trap() }
+    match et.send(EmptyTok {}) { Ok(u) => { }; Err(t) => trap() }
+    match et.try_recv() { Some(t) => { }; None => trap() }
+    match et.recv_ns(0u64) { Some(t) => { }; None => trap() }
+    match et.send(EmptyTok {}) { Ok(u) => { }; Err(t) => trap() }
+    match et.try_send(EmptyTok {}) { Ok(u) => { }; Err(t) => trap() }
+    if et.len() != 2usize { trap() }
+    say("empty channel ends")
+}
+
 func prelude() {
     sm := Shared[Mutex[u64]].new(Mutex[u64].new(5u64))
     other := sm.clone()
@@ -141,6 +198,8 @@ func main() -> i32 {
     once()
     waitgroup()
     channel()
+    channel_wrapped_drop()
+    channel_zero_sized()
     prelude()
     return 0i32
 }
