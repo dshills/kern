@@ -63,7 +63,7 @@ fi
 "$KERN" test tests/web-graphics/writer/main.kern
 # Run the ribbon writer on the host without the demo's wasm32 manifest.
 mkdir "$tmp/technical"
-cp "$web"/technical/*.kern "$tmp/technical/"
+cp "$web"/technical/*.kern tests/web-graphics/technical/lines_test.kern "$tmp/technical/"
 (cd "$tmp/technical" && "$KERN" test *.kern)
 for opt in debug release; do
     dir="$tmp/$opt"

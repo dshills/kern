@@ -1,7 +1,7 @@
 // The final batch of a layer may be partial: an exact fit, overflow, clearing.
-// kern test takes no wasm32 project, so run this from the repository root on
-// a copy without the manifest:
-//   d=$(mktemp -d) && cp examples/web-graphics/technical/*.kern "$d" && (cd "$d" && kern test --human *.kern)
+// scripts/test-web-graphics.sh runs this with the full technical demo.
+// Keep it outside the example so tests using just solid.kern and parts.kern
+// do not automatically discover tests requiring the ribbon layer.
 module technical
 
 import "std/scene"
