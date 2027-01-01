@@ -1,0 +1,169 @@
+// std/sdf: signed distance fields for solid modeling in three dimensions.
+// Imported with `import "std/sdf"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic on geometry.Vec3: nothing
+// allocates, nothing traps, and nothing needs a host. A model is an
+// ordinary function from a point to a distance, written by calling the
+// shapes and combining their results.
+//
+// Conventions, the same for every function:
+//   - Distances are negative inside a solid, zero on its surface and
+//     positive outside, in the units of the coordinates.
+//   - The sample point p comes first, then the shape.
+//   - Solids are closed, and may have no volume: a sphere of radius 0 is a
+//     point, and a flat box is a rectangle. Such a field is never negative.
+//   - An invalid shape is empty: it has a negative radius, a component that
+//     is not finite, swapped box corners or no axis. Its distance is
+//     `empty`, positive infinity, from everywhere. The operators agree:
+//     uniting with or subtracting nothing changes nothing, and
+//     intersecting with nothing leaves nothing.
+//   - A point that is not finite has no distance: every shape gives NaN,
+//     and the operators pass a NaN operand on.
+//   - From a finite point a shape never gives NaN. Its result is infinity
+//     if the distance, or a sum on the way to it, exceeds the f64 range.
+//
+// Every shape is an exact distance, but for the inside of a torus that
+// overlaps itself. A model built from these shapes and operators never
+// overstates the distance to its surface, beyond rounding, so a ray may
+// advance by the result. Each operator says where it can report less.
+module sdf
+import "std/geometry"
+import "std/math"
+import "std/spatial"
+
+// empty is the distance to a solid with no points.
+const empty: f64 = 1.0f64 / 0.0f64
+
+// nowhere is the distance from a point that is not finite: a NaN.
+const nowhere: f64 = 0.0f64 / 0.0f64
+
+// extent reports whether x can be a radius: finite, and zero or more.
+func extent(x: f64) -> bool { return geometry.finite(x) && x >= 0.0f64 }
+
+// sphere is the distance to the ball of this radius about center.
+func sphere(p: geometry.Vec3, center: geometry.Vec3, radius: f64) -> f64 {
+    if !spatial.finite3(p) { return nowhere }
+    if !spatial.finite3(center) || !extent(radius) { return empty }
+    distance := p.subtract(center).length()
+    if geometry.finite(distance) { return distance - radius }
+    // Opposite coordinates can overflow before the radius cancels part
+    // of the distance. Scale only on overflow to preserve subnormals.
+    k := 0.125f64
+    return (p.scale(k).subtract(center.scale(k)).length() - radius * k) / k
+}
+
+// aabb is the distance to an axis-aligned box. It is exactly zero on the
+// faces as stored, because no center or half size is rounded on the way.
+func aabb(p: geometry.Vec3, box: spatial.Aabb) -> f64 {
+    return rounded_box(p, box, 0.0f64)
+}
+
+// rounded_box is the distance to an axis-aligned box whose edges and
+// corners are rounded off with this radius. The rounding cuts into the
+// box: its faces stay where they are. A radius past half the shortest
+// side is reduced to that half, so a cube becomes a ball at most.
+func rounded_box(p: geometry.Vec3, box: spatial.Aabb, radius: f64) -> f64 {
+    if !spatial.finite3(p) { return nowhere }
+    if !box.valid() || !extent(radius) { return empty }
+    // halving first keeps the side of a huge box finite
+    half := box.max.scale(0.5f64).subtract(box.min.scale(0.5f64))
+    r := math.min(radius, math.min(half.x, math.min(half.y, half.z)))
+    // how far p is past the faces of the box shrunk by r, on each axis
+    x := outside(p.x, box.min.x, box.max.x) + r
+    y := outside(p.y, box.min.y, box.max.y) + r
+    z := outside(p.z, box.min.z, box.max.z) + r
+    deepest := math.max(x, math.max(y, z))
+    if deepest <= 0.0f64 { return deepest - r }
+    return geometry.vec3(math.max(x, 0.0f64), math.max(y, 0.0f64), math.max(z, 0.0f64)).length() - r
+}
+
+// outside is the signed distance from x to the interval low..=high.
+func outside(x: f64, low: f64, high: f64) -> f64 { return math.max(low - x, x - high) }
+
+// capsule is the distance to the points within radius of the segment from
+// a to b: a cylinder with a hemisphere on each end. When a == b it is a
+// sphere.
+func capsule(p: geometry.Vec3, a: geometry.Vec3, b: geometry.Vec3, radius: f64) -> f64 {
+    if !spatial.finite3(p) { return nowhere }
+    if !spatial.finite3(a) || !spatial.finite3(b) || !extent(radius) { return empty }
+    k := reduction(math.max(p.largest(), math.max(a.largest(), b.largest())))
+    from_a := p.scale(k).subtract(a.scale(k))
+    along := b.scale(k).subtract(a.scale(k))
+    return (to_segment(from_a, along) - radius * k) / k
+}
+
+// to_segment is the distance from p to the segment from the origin to end.
+func to_segment(p: geometry.Vec3, end: geometry.Vec3) -> f64 {
+    // the largest component of u is 1, so its square cannot vanish
+    size := end.largest()
+    if size == 0.0f64 { return p.length() }
+    u := end.over(size)
+    square := u.dot(u)
+    along := p.dot(u)
+    if along <= 0.0f64 { return p.length() }
+    if along >= square * size { return p.subtract(end).length() }
+    return p.subtract(u.scale(along / square)).length()
+}
+
+// torus is the distance to the points within minor of a circle: the one of
+// radius major about center, in the plane perpendicular to axis. The axis
+// needs no particular length, and its sign does not matter.
+//
+// A major radius of 0 makes a sphere. With minor > major the tube overlaps
+// itself and closes the hole; the inside then reports less than the true
+// depth, and the outside is still exact.
+func torus(p: geometry.Vec3, center: geometry.Vec3, axis: geometry.Vec3, major: f64, minor: f64) -> f64 {
+    if !spatial.finite3(p) { return nowhere }
+    if !spatial.finite3(center) || !extent(major) || !extent(minor) { return empty }
+    match axis.normalized() {
+        Some(n) => {
+            k := reduction(math.max(math.max(p.largest(), center.largest()), major))
+            d := p.scale(k).subtract(center.scale(k))
+            // in the half plane through p and the axis, the tube is a disc
+            across := d.cross(n).length() - major * k
+            return (geometry.vec3(across, d.dot(n), 0.0f64).length() - minor * k) / k
+        }
+        None => return empty
+    }
+}
+
+// reduction is the factor that makes coordinates up to this magnitude safe
+// to subtract and project: 1, or 1/8 near the end of the f64 range, where
+// a sum could overflow and then not cancel. Both factors are exact.
+func reduction(largest: f64) -> f64 {
+    if geometry.finite(largest * 8.0f64) { return 1.0f64 }
+    return 0.125f64
+}
+
+// unite is the distance to the points in either solid (`union` is a
+// keyword). From exact operands it is exact outside; inside, where they
+// overlap, it may report less than the true depth. Solids that only touch
+// keep a zero where they meet, so overlap parts that should be one.
+func unite(a: f64, b: f64) -> f64 { return math.min(a, b) }
+
+// intersect is the distance to the points in both solids. From exact
+// operands it is exact inside; outside it may report less than the true
+// distance, and solids that do not touch still give finite distances.
+func intersect(a: f64, b: f64) -> f64 { return math.max(a, b) }
+
+// subtract is the distance to a with b cut away: the operands are in the
+// order of a - b. From exact operands it is exact inside; outside it may
+// report less than the true distance.
+func subtract(a: f64, b: f64) -> f64 { return math.max(a, 0.0f64 - b) }
+
+// smooth_unite is unite with the crease between the solids filled in by a
+// fillet. Where a and b differ by width or more it is unite(a, b) exactly;
+// closer than that it is lower, by width / 4 at most, where a == b.
+//
+// The operands may swap, but three solids blend differently in different
+// orders. A width that is not finite and positive blends nothing.
+func smooth_unite(a: f64, b: f64, width: f64) -> f64 {
+    sharp := math.min(a, b)
+    if !(geometry.finite(width) && width > 0.0f64) { return sharp }
+    gap := math.abs(a - b)
+    // also leaves here when an operand is infinite or NaN
+    if !(gap < width) { return sharp }
+    t := 1.0f64 - gap / width
+    return sharp - t * t * (width * 0.25f64)
+}

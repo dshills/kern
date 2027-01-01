@@ -1,0 +1,13 @@
+unite -1
+intersect 2
+subtract outside b -1
+subtract inside b 3
+subtract swapped 2
+nothing changes nothing
+blend at the crease 0.5
+blend halfway out 0.875
+blend at its end 1
+blend inside -1.5
+blend is bounded
+gap 0.25
+bridged -0.25

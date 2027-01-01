@@ -831,6 +831,7 @@ write into a caller-owned buffer instead.
 | `std/path` | Hosted & freestanding | Lexical POSIX path splitting, joining and normalization, without file access. `join` fits results up to 23 bytes inline. `normalize` needs no allocation for inputs up to 23 bytes. Both have `try_` forms. |
 | `std/search` | Hosted & freestanding | `lower_bound`, `upper_bound`, `equal_range` and `binary_search` on sorted views of Copy values, without allocation |
 | `std/sort` | Hosted & freestanding | `sort.by`, an unstable in-place sort of Copy values with O(n log n) worst-case time and constant extra space |
+| `std/sdf` | Hosted & freestanding | [Signed distance fields](sdf.md) for spheres, boxes, rounded boxes, capsules and tori with union, intersection, subtraction and smooth blending. |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
 | `std/bvh` | Hosted & freestanding | [Nearest-triangle picking](bvh.md) with a bounding volume hierarchy and optional front or back face filtering. Use `build_into` and `nearest_in` for caller-owned storage. |
 | `std/window` | Hosted & freestanding | Moving mean (`i32`) and root mean square (`i16`) over up to 4,194,304 samples in caller-owned storage. Both maintain exact sums in constant time per update. |

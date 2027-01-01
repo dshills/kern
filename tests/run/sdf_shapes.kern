@@ -1,0 +1,251 @@
+//! phase: 6
+//! expect: output sdf_shapes
+// std/sdf shapes: known distances inside, on and outside each one,
+// degenerate shapes that are still valid, empty results for invalid ones,
+// NaN for points that are not finite, both ends of the f64 range, and a
+// sweep that compares each shape with an independent definition.
+module t
+import "std/geometry"
+import "std/math"
+import "std/sdf"
+import "std/spatial"
+import "std/str"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func show(label: view[]u8, x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(label)
+    print_str(" ")
+    print_str(s.as_view())
+    println()
+}
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) <= 0.000000000001f64 }
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => return 0.0f64
+    }
+}
+
+func cube(half: f64) -> spatial.Aabb {
+    return spatial.Aabb { min: v(-half, -half, -half), max: v(half, half, half) }
+}
+
+func known() {
+    c := v(1.0f64, 2.0f64, 3.0f64)
+    show("sphere center", sdf.sphere(c, c, 2.0f64))
+    show("sphere surface", sdf.sphere(v(1.0f64, 2.0f64, 5.0f64), c, 2.0f64))
+    show("sphere outside", sdf.sphere(v(4.0f64, 6.0f64, 3.0f64), c, 2.0f64))
+
+    box := spatial.Aabb { min: v(0.0f64, 0.0f64, 0.0f64), max: v(4.0f64, 6.0f64, 8.0f64) }
+    show("box center", sdf.aabb(v(2.0f64, 3.0f64, 4.0f64), box))
+    show("box nearest face", sdf.aabb(v(2.0f64, 5.5f64, 4.0f64), box))
+    show("box on face", sdf.aabb(v(4.0f64, 3.0f64, 4.0f64), box))
+    show("box on corner", sdf.aabb(box.max, box))
+    show("box past face", sdf.aabb(v(2.0f64, -3.0f64, 4.0f64), box))
+    show("box past edge", sdf.aabb(v(7.0f64, 10.0f64, 4.0f64), box))
+    show("box past corner", sdf.aabb(v(-1.0f64, -2.0f64, 10.0f64), box))
+
+    show("rounded center", sdf.rounded_box(v(2.0f64, 3.0f64, 4.0f64), box, 1.0f64))
+    show("rounded on face", sdf.rounded_box(v(4.0f64, 3.0f64, 4.0f64), box, 1.0f64))
+    // the edge is rounded about x = 3, y = 5: this is (3, 4) from there
+    show("rounded past edge", sdf.rounded_box(v(6.0f64, 9.0f64, 4.0f64), box, 1.0f64))
+    expect(near(sdf.rounded_box(v(3.6f64, 5.8f64, 4.0f64), box, 1.0f64), 0.0f64))
+
+    a := v(0.0f64, 0.0f64, 0.0f64)
+    b := v(0.0f64, 10.0f64, 0.0f64)
+    show("capsule axis", sdf.capsule(v(0.0f64, 5.0f64, 0.0f64), a, b, 2.0f64))
+    show("capsule side", sdf.capsule(v(3.0f64, 5.0f64, 4.0f64), a, b, 2.0f64))
+    show("capsule below a", sdf.capsule(v(3.0f64, -4.0f64, 0.0f64), a, b, 2.0f64))
+    show("capsule above b", sdf.capsule(v(0.0f64, 14.0f64, 3.0f64), a, b, 2.0f64))
+
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    show("torus center", sdf.torus(a, a, up, 4.0f64, 1.0f64))
+    show("torus in tube", sdf.torus(v(0.0f64, 0.0f64, 4.0f64), a, up, 4.0f64, 1.0f64))
+    show("torus on rim", sdf.torus(v(5.0f64, 0.0f64, 0.0f64), a, up, 4.0f64, 1.0f64))
+    show("torus above", sdf.torus(v(7.0f64, 4.0f64, 0.0f64), a, up, 4.0f64, 1.0f64))
+    show("torus other axis", sdf.torus(v(0.0f64, 4.0f64, 0.0f64), a, v(-9.0f64, 0.0f64, 0.0f64), 4.0f64, 1.0f64))
+}
+
+func degenerate() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    p := v(3.0f64, 4.0f64, 0.0f64)
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    show("point", sdf.sphere(p, o, 0.0f64))
+    show("point on itself", sdf.sphere(o, o, 0.0f64))
+    show("box as point", sdf.aabb(p, cube(0.0f64)))
+    flat := spatial.Aabb { min: v(-5.0f64, 0.0f64, -5.0f64), max: v(5.0f64, 0.0f64, 5.0f64) }
+    show("flat box", sdf.aabb(p, flat))
+    show("on flat box", sdf.aabb(v(1.0f64, 0.0f64, 1.0f64), flat))
+    show("flat box stays flat", sdf.rounded_box(p, flat, 2.0f64))
+    show("cube rounded to ball", sdf.rounded_box(p, cube(1.0f64), 50.0f64))
+    show("capsule as sphere", sdf.capsule(p, o, o, 1.0f64))
+    show("segment", sdf.capsule(p, o, up, 0.0f64))
+    show("torus as sphere", sdf.torus(p, o, up, 0.0f64, 1.0f64))
+    show("torus as circle", sdf.torus(p, o, up, 3.0f64, 0.0f64))
+    // the hole is closed, and 1 is less than the true depth, sqrt(5)
+    show("torus overlapping", sdf.torus(o, o, up, 2.0f64, 3.0f64))
+}
+
+func invalid() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    inf := sdf.empty
+    nan := inf - inf
+    swapped := spatial.Aabb { min: v(0.0f64, 1.0f64, 0.0f64), max: v(1.0f64, 0.0f64, 1.0f64) }
+    for bad in [-1.0f64, inf, -inf, nan] {
+        expect(sdf.sphere(o, o, bad) == inf)
+        expect(sdf.rounded_box(o, cube(1.0f64), bad) == inf)
+        expect(sdf.capsule(o, o, up, bad) == inf)
+        expect(sdf.torus(o, o, up, bad, 1.0f64) == inf)
+        expect(sdf.torus(o, o, up, 1.0f64, bad) == inf)
+    }
+    for bad in [inf, -inf, nan] {
+        q := v(0.0f64, bad, 0.0f64)
+        expect(sdf.sphere(o, q, 1.0f64) == inf)
+        expect(sdf.aabb(o, spatial.Aabb { min: q, max: up }) == inf)
+        expect(sdf.aabb(o, spatial.Aabb { min: o, max: q }) == inf)
+        expect(sdf.capsule(o, q, o, 1.0f64) == inf)
+        expect(sdf.capsule(o, o, q, 1.0f64) == inf)
+        expect(sdf.torus(o, q, up, 1.0f64, 1.0f64) == inf)
+        expect(sdf.torus(o, o, q, 1.0f64, 1.0f64) == inf)
+        // a point without a distance has none, whatever the shape
+        expect(math.is_nan(sdf.sphere(q, o, 1.0f64)))
+        expect(math.is_nan(sdf.sphere(q, o, -1.0f64)))
+        expect(math.is_nan(sdf.aabb(q, cube(1.0f64))))
+        expect(math.is_nan(sdf.rounded_box(q, cube(1.0f64), 0.5f64)))
+        expect(math.is_nan(sdf.capsule(q, o, up, 1.0f64)))
+        expect(math.is_nan(sdf.torus(q, o, up, 1.0f64, 1.0f64)))
+    }
+    expect(sdf.aabb(o, swapped) == inf)
+    expect(sdf.rounded_box(o, swapped, 0.0f64) == inf)
+    expect(sdf.torus(o, o, o, 1.0f64, 1.0f64) == inf)
+    print_str("invalid shapes are empty")
+    println()
+}
+
+// close compares by ratio, for numbers of any magnitude.
+func close(a: f64, b: f64) -> bool { return math.abs(a / b - 1.0f64) <= 0.000000000001f64 }
+
+func extremes() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    up := v(0.0f64, 1.0f64, 0.0f64)
+    greatest := parsed("1.7976931348623157e308")
+    big := parsed("1e308")
+    tiny := parsed("1e-300")
+    least := parsed("5e-324")
+
+    // the squares overflow or underflow, the distances do not
+    expect(close(sdf.sphere(v(0.6f64 * big, 0.8f64 * big, 0.0f64), o, 0.5f64 * big), 0.5f64 * big))
+    expect(close(sdf.sphere(v(3.0f64 * tiny, 4.0f64 * tiny, 0.0f64), o, tiny), 4.0f64 * tiny))
+    // no infinity from the size of the widest box there is
+    expect(sdf.aabb(o, cube(greatest)) == -greatest)
+    expect(sdf.rounded_box(o, cube(greatest), 1.0f64) == -greatest)
+    // the difference of these overflows: far outside, not NaN
+    expect(sdf.sphere(v(big, 0.0f64, 0.0f64), v(-big, 0.0f64, 0.0f64), 1.0f64) == sdf.empty)
+
+    // The center distance overflows, but the surface distance fits.
+    expect(close(sdf.sphere(v(big, 0.0f64, 0.0f64), v(-big, 0.0f64, 0.0f64), big), big))
+
+    // a segment longer than the range, seen from beside its middle and ends
+    left := v(-big, 0.0f64, 0.0f64)
+    right := v(big, 0.0f64, 0.0f64)
+    expect(close(sdf.capsule(v(0.0f64, big, 0.0f64), left, right, 0.25f64 * big), 0.75f64 * big))
+    expect(sdf.capsule(left, left, right, big) == -big)
+    expect(sdf.capsule(right, left, right, big) == -big)
+    corner := v(greatest, greatest, greatest)
+    opposite := v(-greatest, -greatest, -greatest)
+    expect(sdf.capsule(corner, opposite, corner, 1.0f64) == -1.0f64)
+    // a segment shorter than any square
+    expect(sdf.capsule(up, o, v(0.0f64, least, 0.0f64), 0.25f64) == 0.75f64)
+    expect(sdf.capsule(v(0.0f64, 2.0f64 * least, 0.0f64), o, v(0.0f64, least, 0.0f64), 0.0f64) == least)
+
+    expect(close(sdf.torus(v(big, 0.0f64, 0.0f64), left, up, big, 0.5f64 * big), 0.5f64 * big))
+    expect(sdf.torus(v(1.0f64, 0.0f64, 0.0f64), o, v(0.0f64, least, 0.0f64), 1.0f64, 0.5f64) == -0.5f64)
+    expect(sdf.torus(v(1.0f64, 0.0f64, 0.0f64), o, v(0.0f64, greatest, 0.0f64), 1.0f64, 0.5f64) == -0.5f64)
+
+    // no finite point or valid shape gives NaN, at any mix of magnitudes
+    ends := [-greatest, -1.0f64, 0.0f64, least, greatest]
+    for x in ends {
+        for y in ends {
+            for z in ends {
+                for r in [0.0f64, 1.0f64, greatest] {
+                    p := v(x, y, z)
+                    q := v(z, x, y)
+                    expect(!math.is_nan(sdf.sphere(p, q, r)))
+                    expect(!math.is_nan(sdf.capsule(p, q, v(y, z, x), r)))
+                    expect(!math.is_nan(sdf.capsule(q, p, v(-x, -y, -z), r)))
+                    expect(!math.is_nan(sdf.torus(p, q, v(1.0f64, x, 1.0f64), r, 1.0f64)))
+                    expect(!math.is_nan(sdf.torus(p, q, v(0.0f64, 1.0f64, 1.0f64), r, r)))
+                    expect(!math.is_nan(sdf.rounded_box(p, cube(r), r)))
+                }
+            }
+        }
+    }
+    print_str("extremes hold")
+    println()
+}
+
+// half_box is the distance to a box about the origin from its half sides,
+// in the usual folded form.
+func half_box(p: geometry.Vec3, half: geometry.Vec3, r: f64) -> f64 {
+    x := math.abs(p.x) - half.x + r
+    y := math.abs(p.y) - half.y + r
+    z := math.abs(p.z) - half.z + r
+    beyond := v(math.max(x, 0.0f64), math.max(y, 0.0f64), math.max(z, 0.0f64)).length()
+    return beyond + math.min(math.max(x, math.max(y, z)), 0.0f64) - r
+}
+
+// sweep visits a grid that no shape is aligned with.
+func sweep() {
+    a := v(-1.1f64, 0.3f64, 0.7f64)
+    b := v(1.3f64, 1.9f64, -0.4f64)
+    half := v(1.2f64, 0.7f64, 1.6f64)
+    box := spatial.Aabb { min: half.scale(-1.0f64), max: half }
+    axis := v(0.0f64, 0.0f64, 1.0f64)
+    var previous: f64 = 0.0f64
+    for i in 0usize..11usize {
+        for j in 0usize..11usize {
+            for k in 0usize..11usize {
+                p := v(f64(i) * 0.53f64 - 2.6f64, f64(j) * 0.47f64 - 2.3f64, f64(k) * 0.59f64 - 2.9f64)
+                expect(near(sdf.aabb(p, box), half_box(p, half, 0.0f64)))
+                expect(near(sdf.rounded_box(p, box, 0.4f64), half_box(p, half, 0.4f64)))
+
+                // the field of a capsule is the least of the spheres along it
+                capsule := sdf.capsule(p, a, b, 0.5f64)
+                var least: f64 = sdf.empty
+                for s in 0usize..65usize {
+                    at := a.add(b.subtract(a).scale(f64(s) / 64.0f64))
+                    least = math.min(least, sdf.sphere(p, at, 0.5f64))
+                }
+                expect(capsule <= least + 0.000000000001f64 && least - capsule < 0.025f64)
+                expect(near(capsule, sdf.capsule(p, b, a, 0.5f64)))
+
+                ring := sdf.torus(p, v(0.0f64, 0.0f64, 0.0f64), axis, 1.5f64, 0.4f64)
+                across := sqrt(p.x * p.x + p.y * p.y) - 1.5f64
+                expect(near(ring, sqrt(across * across + p.z * p.z) - 0.4f64))
+                // turning the axis and the point together changes nothing
+                turned := v(0.6f64 * p.x + 0.8f64 * p.z, p.y, 0.6f64 * p.z - 0.8f64 * p.x)
+                expect(near(ring, sdf.torus(turned, v(0.0f64, 0.0f64, 0.0f64), v(0.8f64, 0.0f64, 0.6f64), 1.5f64, 0.4f64)))
+
+                // no field changes faster than the distance moved
+                if k > 0usize { expect(math.abs(ring - previous) <= 0.59f64 + 0.000000000001f64) }
+                previous = ring
+            }
+        }
+    }
+    print_str("sweep agrees")
+    println()
+}
+
+func main() {
+    known()
+    degenerate()
+    invalid()
+    extremes()
+    sweep()
+}

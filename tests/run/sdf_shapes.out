@@ -1,0 +1,37 @@
+sphere center -2
+sphere surface 0
+sphere outside 3
+box center -2
+box nearest face -0.5
+box on face 0
+box on corner 0
+box past face 3
+box past edge 5
+box past corner 3
+rounded center -2
+rounded on face 0
+rounded past edge 4
+capsule axis -2
+capsule side 3
+capsule below a 3
+capsule above b 3
+torus center 3
+torus in tube -1
+torus on rim 0
+torus above 4
+torus other axis -1
+point 5
+point on itself 0
+box as point 5
+flat box 4
+on flat box 0
+flat box stays flat 4
+cube rounded to ball 4
+capsule as sphere 4
+segment 4.242640687119285
+torus as sphere 4
+torus as circle 4
+torus overlapping -1
+invalid shapes are empty
+extremes hold
+sweep agrees

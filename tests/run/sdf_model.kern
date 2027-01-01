@@ -1,0 +1,139 @@
+//! phase: 6
+//! expect: output sdf_model
+// The worked example of docs/sdf.md: a mug from five shapes, drawn as
+// two slices, and hit by rays.
+module t
+import "std/geometry"
+import "std/math"
+import "std/sdf"
+import "std/spatial"
+import "std/str"
+
+// mug is 3 wide, 4 tall and 3 deep. It stands on y = 0, with its handle
+// towards positive x.
+func mug(p: geometry.Vec3) -> f64 {
+    body := sdf.rounded_box(p, spatial.Aabb {
+        min: geometry.vec3(-1.5f64, 0.0f64, -1.5f64),
+        max: geometry.vec3(1.5f64, 4.0f64, 1.5f64),
+    }, 0.5f64)
+    handle := sdf.torus(p, geometry.vec3(1.5f64, 2.0f64, 0.0f64), geometry.vec3(0.0f64, 0.0f64, 1.0f64), 1.0f64, 0.25f64)
+    // taller than the body, so that it cuts through the rim
+    cavity := sdf.rounded_box(p, spatial.Aabb {
+        min: geometry.vec3(-1.2f64, 0.3f64, -1.2f64),
+        max: geometry.vec3(1.2f64, 5.0f64, 1.2f64),
+    }, 0.3f64)
+    return sdf.subtract(sdf.smooth_unite(body, handle, 0.3f64), cavity)
+}
+
+// spoon leans in the mug without touching it.
+func spoon(p: geometry.Vec3) -> f64 {
+    stem := sdf.capsule(p, geometry.vec3(0.2f64, 1.0f64, 0.0f64), geometry.vec3(-1.0f64, 5.0f64, 0.0f64), 0.12f64)
+    bowl := sdf.sphere(p, geometry.vec3(0.3f64, 0.8f64, 0.0f64), 0.35f64)
+    return sdf.smooth_unite(stem, bowl, 0.2f64)
+}
+
+func scene(p: geometry.Vec3) -> f64 { return sdf.unite(mug(p), spoon(p)) }
+
+// march advances along a unit direction by the distance to the scene until
+// it arrives, and gives the distance travelled.
+func march(origin: geometry.Vec3, direction: geometry.Vec3) -> Option[f64] {
+    var t: f64 = 0.0f64
+    for i in 0usize..128usize {
+        d := scene(origin.add(direction.scale(t)))
+        if d < 0.000001f64 { return Some(t) }
+        t = t + d
+        if t > 100.0f64 { return None }
+    }
+    return None
+}
+
+// normal is the direction in which the distance grows, by central
+// differences.
+func normal(p: geometry.Vec3) -> Option[geometry.Vec3] {
+    h := 0.0001f64
+    x := scene(geometry.vec3(p.x + h, p.y, p.z)) - scene(geometry.vec3(p.x - h, p.y, p.z))
+    y := scene(geometry.vec3(p.x, p.y + h, p.z)) - scene(geometry.vec3(p.x, p.y - h, p.z))
+    z := scene(geometry.vec3(p.x, p.y, p.z + h)) - scene(geometry.vec3(p.x, p.y, p.z - h))
+    return geometry.vec3(x, y, z).normalized()
+}
+
+func mark(d: f64) {
+    if d <= 0.0f64 { print_str("#") } else { print_str(".") }
+}
+
+func front() {
+    print_str("front, z = 0")
+    println()
+    for row in 0usize..22usize {
+        for column in 0usize..40usize {
+            p := geometry.vec3(f64(column) * 0.125f64 - 1.9375f64, 5.125f64 - f64(row) * 0.25f64, 0.0f64)
+            mark(scene(p))
+        }
+        println()
+    }
+}
+
+func top() {
+    print_str("top, y = 2.9")
+    println()
+    for row in 0usize..14usize {
+        for column in 0usize..40usize {
+            p := geometry.vec3(f64(column) * 0.125f64 - 1.9375f64, 2.9f64, f64(row) * 0.25f64 - 1.625f64)
+            mark(scene(p))
+        }
+        println()
+    }
+}
+
+// steady checks over the whole scene that no step changes the distance by
+// more than its length, which is what lets march trust it.
+func steady() {
+    step := geometry.vec3(0.18f64, 0.24f64, -0.4f64)
+    for i in 0usize..13usize {
+        for j in 0usize..13usize {
+            for k in 0usize..13usize {
+                p := geometry.vec3(f64(i) * 0.43f64 - 2.1f64, f64(j) * 0.47f64 - 0.4f64, f64(k) * 0.31f64 - 1.9f64)
+                for q in [p.add(step), p.subtract(step), p.add(geometry.vec3(0.5f64, 0.0f64, 0.0f64)), p.add(geometry.vec3(0.0f64, 0.0f64, 0.5f64))] {
+                    expect(math.abs(scene(q) - scene(p)) <= 0.5f64 + 0.000000000001f64)
+                }
+            }
+        }
+    }
+}
+
+// thousandths rounds away the last digits, which the step size leaves.
+func thousandths(x: f64) -> f64 { return math.round(x * 1000.0f64) / 1000.0f64 }
+
+func cast(label: view[]u8, origin: geometry.Vec3, direction: geometry.Vec3) {
+    s := str.String.new()
+    s.push_str(label)
+    match march(origin, direction) {
+        Some(t) => {
+            s.push_str(" hits at ")
+            s.push_f64(thousandths(t))
+            match normal(origin.add(direction.scale(t))) {
+                Some(n) => {
+                    s.push_str(", facing ")
+                    s.push_f64(math.abs(thousandths(n.dot(direction))))
+                }
+                None => s.push_str(", no normal")
+            }
+        }
+        None => s.push_str(" misses")
+    }
+    print_str(s.as_view())
+    println()
+}
+
+func main() {
+    front()
+    top()
+    steady()
+    right := geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+    down := geometry.vec3(0.0f64, -1.0f64, 0.0f64)
+    back := geometry.vec3(0.0f64, 0.0f64, -1.0f64)
+    cast("side", geometry.vec3(-5.0f64, 2.0f64, 0.0f64), right)
+    cast("into the mug", geometry.vec3(0.8f64, 9.0f64, 0.8f64), down)
+    cast("through the handle", geometry.vec3(2.0f64, 2.0f64, 5.0f64), back)
+    cast("over the rim", geometry.vec3(-5.0f64, 4.5f64, 1.0f64), right)
+}

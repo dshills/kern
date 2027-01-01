@@ -1,0 +1,93 @@
+//! phase: 6
+//! expect: output sdf_operators
+// std/sdf operators: values, the order of subtract, empty and NaN
+// operands, and the shape of the smooth blend: its depth, where it ends,
+// its symmetry and its slope.
+module t
+import "std/geometry"
+import "std/math"
+import "std/sdf"
+import "std/str"
+
+func show(label: view[]u8, x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(label)
+    print_str(" ")
+    print_str(s.as_view())
+    println()
+}
+
+func sharp() {
+    show("unite", sdf.unite(-1.0f64, 2.0f64))
+    show("intersect", sdf.intersect(-1.0f64, 2.0f64))
+    show("subtract outside b", sdf.subtract(-1.0f64, 2.0f64))
+    show("subtract inside b", sdf.subtract(-1.0f64, -3.0f64))
+    show("subtract swapped", sdf.subtract(2.0f64, -1.0f64))
+    // the cut surface is zero, not negative zero
+    on := sdf.subtract(-1.0f64, 0.0f64)
+    expect(on == 0.0f64 && !math.negative_zero(on))
+}
+
+func nothing() {
+    none := sdf.empty
+    for d in [-2.0f64, 0.0f64, 2.0f64, none] {
+        expect(sdf.unite(d, none) == d && sdf.unite(none, d) == d)
+        expect(sdf.smooth_unite(d, none, 1.0f64) == d && sdf.smooth_unite(none, d, 1.0f64) == d)
+        expect(sdf.subtract(d, none) == d)
+        expect(sdf.subtract(none, d) == none)
+        expect(sdf.intersect(d, none) == none && sdf.intersect(none, d) == none)
+    }
+    nan := none - none
+    for d in [-2.0f64, 2.0f64, none] {
+        expect(math.is_nan(sdf.unite(d, nan)) && math.is_nan(sdf.unite(nan, d)))
+        expect(math.is_nan(sdf.intersect(d, nan)) && math.is_nan(sdf.intersect(nan, d)))
+        expect(math.is_nan(sdf.subtract(d, nan)) && math.is_nan(sdf.subtract(nan, d)))
+        expect(math.is_nan(sdf.smooth_unite(d, nan, 1.0f64)) && math.is_nan(sdf.smooth_unite(nan, d, 1.0f64)))
+    }
+    // a width that cannot blend leaves the sharp union
+    for width in [0.0f64, -1.0f64, none, -none, nan] {
+        expect(sdf.smooth_unite(1.0f64, 1.25f64, width) == 1.0f64)
+    }
+    print_str("nothing changes nothing")
+    println()
+}
+
+func smooth() {
+    show("blend at the crease", sdf.smooth_unite(1.0f64, 1.0f64, 2.0f64))
+    show("blend halfway out", sdf.smooth_unite(1.0f64, 2.0f64, 2.0f64))
+    show("blend at its end", sdf.smooth_unite(1.0f64, 3.0f64, 2.0f64))
+    show("blend inside", sdf.smooth_unite(-1.0f64, -1.0f64, 2.0f64))
+    width := 0.7f64
+    step := 1.0f64 / 64.0f64
+    var previous: f64 = sdf.smooth_unite(-2.0f64, 0.0f64, width)
+    for i in 1usize..257usize {
+        a := f64(i) * step - 2.0f64
+        d := sdf.smooth_unite(a, 0.0f64, width)
+        least := sdf.unite(a, 0.0f64)
+        expect(d <= least && d >= least - width * 0.25f64)
+        if math.abs(a) >= width { expect(d == least) }
+        expect(d == sdf.smooth_unite(0.0f64, a, width))
+        // rises with its operand, and never faster
+        expect(d >= previous && d - previous <= step + 0.000000000001f64)
+        previous = d
+    }
+    print_str("blend is bounded")
+    println()
+}
+
+// bridge blends two balls that do not touch.
+func bridge() {
+    middle := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    a := sdf.sphere(middle, geometry.vec3(-1.25f64, 0.0f64, 0.0f64), 1.0f64)
+    b := sdf.sphere(middle, geometry.vec3(1.25f64, 0.0f64, 0.0f64), 1.0f64)
+    show("gap", sdf.unite(a, b))
+    show("bridged", sdf.smooth_unite(a, b, 2.0f64))
+}
+
+func main() {
+    sharp()
+    nothing()
+    smooth()
+    bridge()
+}
