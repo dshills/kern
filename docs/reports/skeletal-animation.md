@@ -1,6 +1,6 @@
 # Skeletal animation verification
 
-[Specification](../../specs/skeletal-animation/SPEC.md) · [Plan](../../specs/skeletal-animation/PLAN.md) · [Asset preparation](../guides/skeletal-animation.md)
+[Run the checks](../../tests/skeletal-animation/README.md) · [Specification](../../specs/skeletal-animation/SPEC.md) · [Plan](../../specs/skeletal-animation/PLAN.md) · [Asset preparation](../guides/skeletal-animation.md)
 
 ## P0 · Reference math
 
