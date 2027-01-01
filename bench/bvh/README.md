@@ -10,7 +10,9 @@ views from the wasm32 demo. It also rotates the city and its camera rays
 together to measure how alignment with the tree's boxes affects picking.
 The [wasm32 benchmark](wasm/README.md) builds the same city inside WebAssembly
 and checks the tree and both front-only and two-sided picks byte for byte
-against native Kern.
+against native Kern. The [worker benchmark](worker/README.md) measures how
+building the tree off the main thread affects responsiveness, time to first
+pick and query latency in Node.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 
