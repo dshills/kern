@@ -2058,3 +2058,44 @@ to 207.30 ms for krg (only four wins) and 200.43 to 199.17 ms for Forge
 (nine wins). Help output and status matched. The trial did not reduce
 the targeted work, so it stopped before runtime qualification. Inspect
 aggregate construction and cleanup costs next.
+
+### Scalar freezes for small tagged payloads on Apple silicon
+
+The option constructors in krg.main exposed a repeated aggregate freeze
+that survived LLVM optimization even on constant strings. Keep the tag
+constant and freeze each integer payload word loaded from storage.
+This still covers padding inside active fields. Apply only to optimized
+Apple arm64 code with two through four payload words.
+
+Compared the self-hosted compiler through 1d71b4a with the same compiler
+and the new emission path, using the same release seed. Warm runtime,
+no project object cache, one warmup pair then 16 alternating pairs of
+build --opt=release on each project. Medians in ms.
+
+| Host | Application | Before | Trial | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| M4 Pro | krg | 205.29 | 196.94 | 16 |
+| M4 Pro | Forge | 194.21 | 187.37 | 15 |
+| Linux x86-64 | krg | 240.68 | 241.36 | 6 |
+| Linux x86-64 | Forge | 238.31 | 236.10 | 14 |
+
+In 32 alternating pairs on each of the twelve bench/apps/krg.py cases,
+all status and output comparisons matched. Used generated logs and a
+copy of std, selfhost, tools and tests for directory cases. M4 dense
+search moved 34.94 → 34.68 ms, sparse 9.73 → 9.82, parallel regex
+14.07 → 14.37. On Linux ignore-case slipped 5.72 → 6.01 ms after
+5.52 → 5.80 in the first run. Rejected the Linux change. Final guarded
+compiler reproduced both measured Mac binaries and both original Linux
+binaries byte for byte. No M1 Pro timing for this change yet.
+
+Earlier trials with 12 build pairs each included extracting words from
+a whole aggregate load (Linux krg 240 → 246 ms), and returning constants
+for empty cases alone (little change). Scalar loads including single
+words slowed M4 dense search in all 16 pairs, 34.94 → 35.77 ms.
+Restricting the range recovered that loss.
+
+Both hosts passed krg checks, all nine Forge checks, targeted layout,
+ownership and variant tests and 186 compiler tests in each mode. Debug
+reports showed no live allocations. Successive release rebuilds matched
+byte for byte on each machine. Cross-target IR tests verify the final
+word of a padded four-word payload and the platform guard.

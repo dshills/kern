@@ -48,12 +48,50 @@ impl Layout {
                 ref(o, ", ptr %field", j)
                 o.push(10u8)
             }
-            // Integer payload words may straddle padding in a field.
-            ref(o, "  %bits = load %t", ty)
-            ref(o, ", ptr %storage\n  %v = freeze %t", ty)
-            ref(o, " %bits\n  ret %t", ty)
-            o.push_str(" %v\n}\n")
+            // LLVM can fold a frozen scalar constant but often retains
+            // an aggregate freeze after inlining. Keep single words
+            // compact and bound expansion for larger payloads.
+            words := self.ABI.Size / self.ABI.Alignment - 1usize
+            // The same split slowed search workloads on Linux x86-64.
+            if options.Optimized && options.Arm64 && options.MachO && words >= 2usize && words <= 4usize {
+                self.small_variant(o, ty, which, words)
+            } else {
+                ref(o, "  %bits = load %t", ty)
+                ref(o, ", ptr %storage\n  %v = freeze %t", ty)
+                ref(o, " %bits\n  ret %t", ty)
+                o.push_str(" %v")
+            }
+            o.push_str("\n}\n")
         }
+    }
+
+    // Payload words can straddle field padding. Freeze every loaded
+    // word before composing the result. The tag is already a constant.
+    func small_variant(view self, o: edit[str.String], ty: usize, which: usize, words: usize) {
+        ref(o, "  %part0 = insertvalue %t", ty)
+        o.push_str(" zeroinitializer, ")
+        self.tag_type(o)
+        ref(o, " ", which)
+        o.push_str(", 0\n")
+        for k in 0usize..words {
+            ref(o, "  %addr", k)
+            ref(o, " = getelementptr i8, ptr %storage, i64 ", (k + 1usize) * self.ABI.Alignment)
+            ref(o, "\n  %raw", k)
+            ref(o, " = load i", self.ABI.Alignment * 8usize)
+            ref(o, ", ptr %addr", k)
+            ref(o, "\n  %word", k)
+            ref(o, " = freeze i", self.ABI.Alignment * 8usize)
+            ref(o, " %raw", k)
+            ref(o, "\n  %part", k + 1usize)
+            ref(o, " = insertvalue %t", ty)
+            ref(o, " %part", k)
+            ref(o, ", i", self.ABI.Alignment * 8usize)
+            ref(o, " %word", k)
+            ref(o, ", 1, ", k)
+            o.push(10u8)
+        }
+        ref(o, "  ret %t", ty)
+        ref(o, " %part", words)
     }
 
     func drop_tagged(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], unaligned: bool) {

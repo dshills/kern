@@ -83,3 +83,43 @@ func TestSelfhostLayoutWideTag(t *testing.T) {
 		t.Fatalf("unexpected tag or payload placement: %s", data)
 	}
 }
+
+// The first payload word includes padding. The last byte is in the
+// fourth word. Both must survive construction, forwarding and matching.
+func TestSelfhostVariantWords(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", `module demo
+struct Padded { small: u8; big: u64 }
+union Packet { Empty; Data(Padded, u64, u8); Short(u8) }
+func packet(i: u64) -> Packet {
+    if i == 0u64 { return Empty }
+    if i == 1u64 { return Short(9u8) }
+    return Data(Padded { small: 7u8, big: i }, 30u64, 5u8)
+}
+func show(p: view[Packet]) {
+    match p {
+        Empty => print_str("empty")
+        Short(n) => print_u64(u64(n))
+        Data(a, b, c) => print_u64(u64(a.small) + a.big + b + u64(c))
+    }
+    println()
+}
+func main() {
+    for i in 0u64..3u64 {
+        p := packet(i)
+        show(p)
+    }
+}
+`)
+	for _, opt := range []string{"--opt=debug", "--opt=release"} {
+		if got := string(sourceCommand(t, dir, nil, 0, "run", opt, "main.kern")); got != "empty\n9\n44\n" {
+			t.Fatalf("%s: %q", opt, got)
+		}
+	}
+	for target, want := range map[string]bool{"aarch64-apple-macosx": true, "x86_64-unknown-linux-gnu": false} {
+		llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "--target="+target, "main.kern"))
+		if got := strings.Contains(llvm, "freeze i64 %raw3"); got != want {
+			t.Errorf("%s: scalar freeze of final padded word = %v, want %v", target, got, want)
+		}
+	}
+}
