@@ -2919,3 +2919,23 @@ new path. Their four-test medians varied from 4.225 → 3.196 to
 checks passed. Linux x86-64 bootstrap and targeted regressions passed,
 with no Linux JIT execution. No fresh M1 Pro measurement.
 Mac stages 2 and 3 matched and 191 compiler tests passed with zero live allocations.
+
+### M1 Pro follow-up on diagnostic flags in Clang debug jobs
+
+The laptop run used Apple Clang 21.0.0 (clang-2100.5.3.3). Its printed
+backend job omitted `-fno-color-diagnostics` even with piped stderr.
+Unlike the M4 Pro Homebrew Clang 23.1.8 run, this toolchain did not
+exercise the changed match. Clean debug medians in ms from the first
+ten pairs per application, as reported by the M1 Pro worker.
+
+| Application | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| krg | 104.04 | 102.53 | 7/10 |
+| Forge | 94.16 | 93.76 | 7/10 |
+| kawk | 111.06 | 111.69 | 4/10 |
+
+A second ten-pair run also gave mixed results. The raw Mach-O files
+differed even on repeat builds by the same compiler. Excluding only
+UUIDs and code signatures left identical bytes on all three workloads.
+The backend job test passed under the interpreter and in native debug
+and release. No consistent speedup on this configuration.
