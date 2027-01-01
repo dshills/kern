@@ -240,51 +240,86 @@ func same(src: view[]u8, a: usize, b: usize, w: view[]u8) -> bool {
     return true
 }
 
-// keyword is the kind of the word src[a:b]: a keyword's, or IDENT.
-func keyword(src: view[]u8, a: usize, b: usize) -> u32 {
-    if same(src, a, b, "module") { return KW_MODULE }
-    if same(src, a, b, "import") { return KW_IMPORT }
-    if same(src, a, b, "struct") { return KW_STRUCT }
-    if same(src, a, b, "union") { return KW_UNION }
-    if same(src, a, b, "interface") { return KW_INTERFACE }
-    if same(src, a, b, "impl") { return KW_IMPL }
-    if same(src, a, b, "for") { return KW_FOR }
-    if same(src, a, b, "func") { return KW_FUNC }
-    if same(src, a, b, "extern") { return KW_EXTERN }
-    if same(src, a, b, "const") { return KW_CONST }
-    if same(src, a, b, "destructor") { return KW_DESTRUCTOR }
-    if same(src, a, b, "contract") { return KW_CONTRACT }
-    if same(src, a, b, "invariant") { return KW_INVARIANT }
-    if same(src, a, b, "requires") { return KW_REQUIRES }
-    if same(src, a, b, "ensures") { return KW_ENSURES }
-    if same(src, a, b, "view") { return KW_VIEW }
-    if same(src, a, b, "edit") { return KW_EDIT }
-    if same(src, a, b, "own") { return KW_OWN }
-    if same(src, a, b, "out") { return KW_OUT }
-    if same(src, a, b, "self") { return KW_SELF }
-    if same(src, a, b, "var") { return KW_VAR }
-    if same(src, a, b, "with") { return KW_WITH }
-    if same(src, a, b, "match") { return KW_MATCH }
-    if same(src, a, b, "while") { return KW_WHILE }
-    if same(src, a, b, "if") { return KW_IF }
-    if same(src, a, b, "else") { return KW_ELSE }
-    if same(src, a, b, "return") { return KW_RETURN }
-    if same(src, a, b, "break") { return KW_BREAK }
-    if same(src, a, b, "continue") { return KW_CONTINUE }
-    if same(src, a, b, "unsafe") { return KW_UNSAFE }
-    if same(src, a, b, "assert") { return KW_ASSERT }
-    if same(src, a, b, "in") { return KW_IN }
-    if same(src, a, b, "move") { return KW_MOVE }
-    if same(src, a, b, "copy") { return KW_COPY }
-    if same(src, a, b, "take") { return KW_TAKE }
-    if same(src, a, b, "replace") { return KW_REPLACE }
-    if same(src, a, b, "drop") { return KW_DROP }
-    if same(src, a, b, "truncate") { return KW_TRUNCATE }
-    if same(src, a, b, "true") { return KW_TRUE }
-    if same(src, a, b, "false") { return KW_FALSE }
-    if same(src, a, b, "nocopy") { return KW_NOCOPY }
-    if same(src, a, b, "thread_local") { return KW_THREAD_LOCAL }
-    if same(src, a, b, "_") { return UNDERSCORE }
+// Most words are identifiers. Compare only keywords of the same byte
+// length, then check the full spelling including case.
+func keyword(word: view[]u8) -> u32 {
+    size := len(word)
+    if size == 1usize {
+        if str.equal(word, "_") { return UNDERSCORE }
+        return IDENT
+    }
+    if size == 2usize {
+        if str.equal(word, "if") { return KW_IF }
+        if str.equal(word, "in") { return KW_IN }
+        return IDENT
+    }
+    if size == 3usize {
+        if str.equal(word, "for") { return KW_FOR }
+        if str.equal(word, "own") { return KW_OWN }
+        if str.equal(word, "out") { return KW_OUT }
+        if str.equal(word, "var") { return KW_VAR }
+        return IDENT
+    }
+    if size == 4usize {
+        if str.equal(word, "impl") { return KW_IMPL }
+        if str.equal(word, "func") { return KW_FUNC }
+        if str.equal(word, "view") { return KW_VIEW }
+        if str.equal(word, "edit") { return KW_EDIT }
+        if str.equal(word, "self") { return KW_SELF }
+        if str.equal(word, "with") { return KW_WITH }
+        if str.equal(word, "else") { return KW_ELSE }
+        if str.equal(word, "move") { return KW_MOVE }
+        if str.equal(word, "copy") { return KW_COPY }
+        if str.equal(word, "take") { return KW_TAKE }
+        if str.equal(word, "drop") { return KW_DROP }
+        if str.equal(word, "true") { return KW_TRUE }
+        return IDENT
+    }
+    if size == 5usize {
+        if str.equal(word, "union") { return KW_UNION }
+        if str.equal(word, "const") { return KW_CONST }
+        if str.equal(word, "match") { return KW_MATCH }
+        if str.equal(word, "while") { return KW_WHILE }
+        if str.equal(word, "break") { return KW_BREAK }
+        if str.equal(word, "false") { return KW_FALSE }
+        return IDENT
+    }
+    if size == 6usize {
+        if str.equal(word, "module") { return KW_MODULE }
+        if str.equal(word, "import") { return KW_IMPORT }
+        if str.equal(word, "struct") { return KW_STRUCT }
+        if str.equal(word, "extern") { return KW_EXTERN }
+        if str.equal(word, "return") { return KW_RETURN }
+        if str.equal(word, "unsafe") { return KW_UNSAFE }
+        if str.equal(word, "assert") { return KW_ASSERT }
+        if str.equal(word, "nocopy") { return KW_NOCOPY }
+        return IDENT
+    }
+    if size == 7usize {
+        if str.equal(word, "ensures") { return KW_ENSURES }
+        if str.equal(word, "replace") { return KW_REPLACE }
+        return IDENT
+    }
+    if size == 8usize {
+        if str.equal(word, "contract") { return KW_CONTRACT }
+        if str.equal(word, "requires") { return KW_REQUIRES }
+        if str.equal(word, "continue") { return KW_CONTINUE }
+        if str.equal(word, "truncate") { return KW_TRUNCATE }
+        return IDENT
+    }
+    if size == 9usize {
+        if str.equal(word, "interface") { return KW_INTERFACE }
+        if str.equal(word, "invariant") { return KW_INVARIANT }
+        return IDENT
+    }
+    if size == 10usize {
+        if str.equal(word, "destructor") { return KW_DESTRUCTOR }
+        return IDENT
+    }
+    if size == 12usize {
+        if str.equal(word, "thread_local") { return KW_THREAD_LOCAL }
+        return IDENT
+    }
     return IDENT
 }
 
@@ -510,7 +545,7 @@ func Lex(src: view[]u8, toks: edit[Vec[Tok]], errs: edit[Vec[LexErr]]) {
         } else if c == 95u8 || is_letter(c) || c >= 128u8 {
             end := word_end(src, pos)
             if end > pos {
-                emit(toks, keyword(src, pos, end), pos, end)
+                emit(toks, keyword(src[pos:end]), pos, end)
                 pos = end
             } else {
                 // Invalid UTF-8 consumes one byte. A valid symbol consumes

@@ -2164,3 +2164,50 @@ M4 krg LLVM input shrank from 2,088,500 to 1,785,411 bytes across nine
 units. The executable matched, but builds moved 198.55 → 197.28 ms
 with five wins in ten pairs. Linux krg also won five of ten. Forge
 changed by less than a millisecond on both hosts.
+
+### Keyword lookup during checking and clean builds
+
+On dfbb72cf, temporary timestamps inside the compiler showed that the
+scale-one debug build spent 56.8 ms on M4 and 61.8 ms on Linux compiling
+objects. From the end of those jobs through linking took another 32.4
+and 19.5 ms respectively. Release object compilation took 359.7 and
+288.7 ms. Medians of eight runs after two warmups, with checksum checks.
+The temporary probes were removed before comparing candidates.
+
+Charging unit zero extra for its source line tables did not help.
+Linux krg debug builds went from 82.89 to 88.04 ms. Emitting a shorter
+address calculation for proven fixed array indices also gave mixed
+results. Dropped both. Reserving token and parser node vectors saved
+about half a millisecond on the generated check but had little effect
+on the two tools, so left allocation policy alone.
+
+The self-hosted lexer used to walk up to 43 spellings per word. Now it
+selects by byte length and compares the whole word with str.equal.
+Completion uses the same lookup. The regression test round-trips all
+42 keyword spellings, checks suffixed identifiers, case and underscore.
+
+Wall time in ms for separate check --human processes, one warmup and
+16 alternating pairs per workload. Each pair compared status and output.
+The baseline and candidate checked the same sources.
+
+| Workload | M4 before → after | Linux x86-64 before → after |
+| --- | ---: | ---: |
+| Scale one | 24.54 → 21.56 | 24.16 → 23.18 |
+| krg | 12.01 → 10.91 | 10.89 → 10.14 |
+| Forge | 11.02 → 10.14 | 9.40 → 8.72 |
+| Compiler | 90.44 → 80.38 | 110.10 → 101.38 |
+
+Clean debug builds with warm runtime support were less consistent.
+In 12 alternating pairs, scale one went 118.66 → 121.84 ms on M4
+(four wins) and 119.64 → 117.94 on Linux (eight). M4 krg and Forge
+went 90.53 → 89.17 and 86.69 → 86.50 ms. Linux went 82.13 → 82.04
+and 59.20 → 58.25 ms. All three executables matched byte for byte
+on each machine. The debug compiler rebuild had just four pairs,
+362.42 → 329.62 ms on M4 (two wins) and 505.56 → 496.50 on Linux
+(three). The evidence supports faster checking. Object generation
+remains the largest obstacle to the clean build targets.
+
+Both machines passed 188 compiler tests in debug and release, with no
+live allocations reported in debug. Successive release rebuilds matched
+on each host. The Go integration tests for parser parity, spans,
+diagnostic recovery and LSP completion passed on both.

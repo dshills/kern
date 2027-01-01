@@ -1,0 +1,17 @@
+module syntax
+
+func test_keyword_spellings() {
+    word := Vec[u8].new()
+    for k in KW_MODULE..UNDERSCORE {
+        word.clear()
+        keyword_text(k, word)
+        expect(keyword(word.as_view()) == k)
+        word.push(95u8)
+        expect(keyword(word.as_view()) == IDENT)
+    }
+    expect(keyword("_") == UNDERSCORE)
+    expect(keyword("__") == IDENT)
+    expect(keyword("Module") == IDENT)
+    expect(keyword("funcs") == IDENT)
+    expect(keyword("thread_localx") == IDENT)
+}
