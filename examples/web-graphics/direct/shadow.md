@@ -19,6 +19,7 @@ directional lights stay unshadowed. Pass an options object in place of `true` to
 | `light` | first directional light | Scene ID of the light that casts shadows. An unknown ID throws. |
 | `size` | 2048 | Width and height of the map in texels, from 64 to 8192. A size above the device limit throws from `draw`, which ends that renderer. |
 | `bias` | 0.5 | Extra distance in texels between a surface and what can shade it. |
+| `softness` | 0 | Width of the blur along each edge in world units. 0 selects the default filter. See [soft edges](#soft-edges). |
 | `bounds` | whole scene | `{center, radius}` of the sphere that the map covers, in world units. |
 
 Without a directional light or a mesh, the frame simply has no shadow.
@@ -38,7 +39,7 @@ bounds snap to texels too, as long as the radius stays the same.
 
 ## Edges and bias
 
-The filter compares the receiver with 5 by 5 texels, weighted toward the
+The default filter compares the receiver with 5 by 5 texels, weighted toward the
 center. Blur is thus constant in texels: a smaller map gives softer and less
 exact shadows. Penumbras do not widen with distance from the caster.
 
@@ -54,11 +55,44 @@ The map sees triangles and not smooth normals. On a coarse round mesh, the
 facets next to the day and night boundary can show as a jagged shadow. Use
 more triangles, or raise `bias`.
 
+## Soft edges
+
+Set `softness` for the wide edges of a studio lamp:
+
+```js
+{shading: 'pbr', shadow: {size: 1024, softness: .35, bounds: {center: [0,1,0], radius: 13}}}
+```
+
+The number is the width of the whole penumbra, measured across the light in world
+units. On a surface that the light meets at a slant, it is longer. The width stays
+the same when you change `size` or when the map grows with the scene, within these
+limits: the blur is at least 6 texels wide, like the default filter, and at most
+14. A texel is `2 * radius / (size - 16)` wide, so the largest useful softness is
+`28 * radius / (size - 16)`. That is 0.18 for the radius above at a size of 2048,
+and 0.36 at 1024. Wider values have no further effect. Choose a smaller map to go
+beyond, which also makes depth passes cheaper but loses small details.
+
+The blur is a smooth ramp without noise or steps. It differs from a real lamp and
+from the default filter as follows:
+
+- The width is the same everywhere. Penumbras do not get sharper toward the
+  point where an object stands on the floor.
+- A shadow is lighter where its caster is close to the receiver, which means
+  closer than about three times the softness along the light. Thin objects that
+  lie on a surface can lose their shadow. In return, the lit sides of a crease do
+  not shade each other, and facets of finely curved meshes show less.
+- Shadow edges stay in place, while the default bias moves them by a few texels
+  on slanted surfaces.
+- A flat surface shades itself a little when the light is less than 6 degrees
+  above it.
+- At the border of `bounds` shadows fade out over 7 texels, just outside of the
+  covered sphere, and do not end abruptly.
+
 ## Cost
 
 The renderer keeps the map and draws the selected casters into it only when it
-would change. An orbiting camera, a new material, `bias`, or a new light color or
-intensity costs no depth draws. The whole map is drawn again after a change of:
+would change. An orbiting camera, a new material, `bias`, `softness`, or a new light
+color or intensity costs no depth draws. The whole map is drawn again after a change of:
 
 - the geometry, transform or instance matrices of a caster, or the set of casters
 - the light's direction, or which light casts
@@ -66,6 +100,19 @@ intensity costs no depth draws. The whole map is drawn again after a change of:
 
 So one moving caster still draws every caster twice. Registry arrays count as
 changed when they are replaced. Do not edit them in place.
+
+The default filter reads the map 9 times for each shaded sample of a pixel. The
+soft one reads it 21 to 49 times, and never more, however large `softness` is. In
+the Porcelain gallery with PBR shading at 1440 by 900, in Chrome 159 on a busy
+Apple M4 Pro, a frame took this many milliseconds. Phones are untested.
+
+| Shadows | WebGPU | WebGL 2 |
+|---|---|---|
+| none | 0.36 | 0.61 |
+| default, 2048 | 0.44 | 0.80 |
+| `softness: .1`, 2048 (7.8 texels wide) | 0.93 | 1.89 |
+| `softness: .18`, 2048 (14 texels wide) | 1.14 | 2.40 |
+| `softness: .35`, 1024 (13.6 texels wide) | 1.13 | 2.32 |
 
 The map takes 4 bytes per texel, which is 16 MiB at the default size. The first
 frame with a shadow compiles shaders. The renderer frees the map on the first
@@ -75,10 +122,13 @@ A new renderer, such as after a lost context, starts without a map.
 ## Checks
 
 The Chrome test compares lit and shadowed pixels with a CPU ray caster on both
-backends. It moves objects, the light and the camera, looks for acne in 32
+backends. It moves objects, the light and the camera, looks for acne in 38
 light directions and counts GPU resources. It also counts depth draws in an orbit
 and after each kind of edit, and compares every picture with a new renderer's.
-`--measure` prints frame times.
+For soft edges it also compares penumbras with a CPU reference that
+averages rays, and checks a crease, a fluted mesh and the border of the map. Name
+one or more of `pictures`, `reuse`, `acne` and `soft` to run only those parts. They
+can run side by side. `--measure` prints frame times and needs a quiet computer.
 
 ```sh
 node --test tests/web-graphics/direct-shadow.test.mjs

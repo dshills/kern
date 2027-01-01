@@ -82,7 +82,8 @@ control: scale the light intensities in the scene.
 
 Pass `{shadow:true}` to `directFrame` to cast [directional shadows](shadow.md)
 in either shading mode. Use `{shading:'pbr', shadow:{casters:[30,31]}}`
-to limit casting to two nodes while keeping other geometry visible.
+to limit casting to two nodes while keeping other geometry visible. Add
+`softness` for [wider, softer edges](shadow.md#soft-edges).
 
 Model assets, normal maps on drawn materials and HDR environments are
 unsupported. The [Orbital diagnostic](../orbital/diagnostic/README.md) uses

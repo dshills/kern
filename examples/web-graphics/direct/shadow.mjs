@@ -16,6 +16,10 @@ const REACH = 3;
 // Texels around the covered sphere: the filter, the largest bias on a plane,
 // which is 3*sqrt(2), and half a texel of snapping all fit.
 const MARGIN = 8;
+// The soft filter: comparisons along each axis, which are also the texels that
+// it reaches at most, then the slope of its bias in every direction, and the
+// least sine of the sun's elevation that its bias follows. See glslSoft.
+const TAPS = 7, CONE = 4, GRAZE = '.2';
 const STEPS = 8; // Automatic map scales per doubling
 
 // Boxes are [center, half extent]. Geometry records and instance matrices are
@@ -71,12 +75,14 @@ export function sceneBox(draws) {
   return any ? box(range) : undefined;
 }
 
-// Options are true or {light, size, bias, bounds:{center,radius}}. Without a
-// sun or anything to draw there is no shadow, and the result is undefined.
+// Options are true or {casters, light, size, bias, softness,
+// bounds:{center,radius}}. Without a sun or anything to draw there is no shadow,
+// and the result is undefined.
 export function directionalShadow(objects, draws, options) {
-  const {light, size = 2048, bias = .5, bounds} = options === true ? {} : options;
+  const {light, size = 2048, bias = .5, softness = 0, bounds} = options === true ? {} : options;
   if (!Number.isInteger(size) || size < 64 || size > 8192) throw Error('A shadow map size is an integer from 64 to 8192');
   if (!(bias >= 0 && Number.isFinite(bias))) throw Error('Invalid shadow bias');
+  if (!(softness >= 0 && Number.isFinite(softness))) throw Error('Invalid shadow softness');
   if (bounds && !(bounds.radius > 0 && Number.isFinite(bounds.radius) &&
     bounds.center?.length === 3 && [...bounds.center].every(Number.isFinite))) throw Error('Invalid shadow bounds');
   const suns = [...objects.values()].filter(r => r.op === 8); // In the order of collectLights
@@ -106,13 +112,16 @@ export function directionalShadow(objects, draws, options) {
   if (![...matrix,...depth].every(v => Number.isFinite(Math.fround(v))) || !(Math.fround(1/half) > 0)) {
     throw Error('Shadow projection exceeds f32 range');
   }
-  return {sun,size,bias,matrix,depth,casters};
+  // The softness is the width of a penumbra in the world. Shaders take half of
+  // it in texels, and no less than the default filter reaches.
+  return {sun,size,bias,matrix,depth,casters,
+    ...softness && {softness:Math.min(Math.max(softness/(2*texel),REACH),TAPS)}};
 }
 
 // Everything that the depth pass reads. A map with the same content needs no new
 // depth pass. Arrays in the scene are immutable and compare by identity. Numbers
-// are copied. The camera, materials, the bias and the light's color are absent,
-// because only the color pass reads them.
+// are copied. The camera, materials, the bias, the softness and the light's color
+// are absent, because only the color pass reads them.
 export function mapContent({draws, shadow:{matrix, depth, casters}}) {
   const cast = casters ? draws.filter(({node}) => casters.has(node.id)) : draws;
   const arrays = [], numbers = new Float64Array(18+18*cast.length);
@@ -143,14 +152,7 @@ export const sameContent = (a, b) => !!a && equal(a.numbers,b.numbers) && equal(
 // Filter: nine bilinear comparisons weigh 5 by 5 texels as 1 3 4 3 1 along
 // each axis when the receiver is at a texel center. In between, the weights
 // change smoothly. (Ignacio Castano, Shadow Mapping Summary.)
-export const glslShadow = `
-in vec3 inLight;
-uniform highp sampler2DShadow shadowMap;
-uniform vec4 shadow; // depth offset and scale, map size, bias
-uniform int shadowSun;
-float visibility;
-vec3 lit(int i) { return i == shadowSun ? sun[i]*visibility : sun[i]; }
-float seen() {
+const glslHard = `float seen() {
   vec3 n = cross(dFdx(inLight),dFdy(inLight));
   n /= max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
   n /= max(length(n),.5);
@@ -168,14 +170,59 @@ float seen() {
   return sum/144.;
 }
 `;
-export const wgslShadow = `
-struct Shadow { toLight: mat4x4f, settings: vec4f, sun: f32 } // depth offset and scale, map size, bias
-@group(1) @binding(0) var<uniform> shadow: Shadow;
-@group(2) @binding(0) var shadowMap: texture_depth_2d;
-@group(2) @binding(1) var shadowSampler: sampler_comparison;
-var<private> visibility: f32;
-fn lit(i: i32) -> vec3f { return frame.sun[i].xyz*select(1,visibility,i == i32(shadow.sun)); }
-fn seen(inLight: vec3f) -> f32 {
+// The soft filter. Its tent weighs each texel by its distance from the receiver
+// and reaches softness texels along each axis. One bilinear comparison covers
+// two texels, so TAPS by TAPS of them cover every texel of the largest tent
+// exactly, without noise or gaps.
+//
+// Bias: each comparison has its own depth. It follows the receiver's plane
+// toward the sun, plus a clearance for the bilinear texels, which are at most
+// one away along each axis. Nothing moves along the normal, because that would
+// move the edge of the shadow. On top, the depth rises by CONE texels per texel
+// in every direction. Without this, the lit sides of a crease shade each other,
+// and the facets of a finely curved mesh show. The plane of a facet almost along
+// the light would reach over the next fold, so GRAZE limits its slope. A flat
+// floor therefore shades itself a little if the sun is less than 6 degrees high.
+//
+// The blur fades out over the last TAPS texels of the map. There it would need
+// texels from outside. These all lie in the margin around the covered sphere.
+const glslSoft = `vec2 tent(float near) { // the weight of two texels, and where to read both
+  float a = max(1.-abs(near)/softness,0.), b = max(1.-abs(near+1.)/softness,0.);
+  return vec2(a+b,near+b/max(a+b,1e-6));
+}
+float seen() {
+  vec3 n = cross(dFdx(inLight),dFdy(inLight));
+  n /= max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
+  n /= max(length(n),.5);
+  float texel = 2./shadow.z;
+  float border = (1.-max(abs(inLight.x),abs(inLight.y)))/texel;
+  if (border <= 0.) return 1.;
+  vec3 plane = vec3(-n.xy,abs(n.x)+abs(n.y)+shadow.w)/max(n.z,${GRAZE}); // slope and clearance
+  vec2 at = (.5+.5*inLight.xy)*shadow.z, first = floor(at-.5)-${TAPS-1}.+.5-at;
+  float sum = 0., total = 0.;
+  for (int j = 0; j < ${TAPS}; j++) {
+    vec2 y = tent(first.y+float(2*j));
+    if (y.x <= 0.) continue;
+    for (int i = 0; i < ${TAPS}; i++) {
+      vec2 x = tent(first.x+float(2*i));
+      vec2 d = vec2(x.y,y.y);
+      float z = inLight.z+texel*(plane.z+max(dot(plane.xy,d),0.)+${CONE}.*length(d));
+      sum += x.x*y.x*textureLod(shadowMap,vec3((at+d)/shadow.z,min(shadow.x-shadow.y*z,1.)),0.);
+      total += x.x*y.x;
+    }
+  }
+  return mix(1.,sum/total,min(border/${TAPS}.,1.));
+}
+`;
+export const glslShadow = soft => `
+in vec3 inLight;
+uniform highp sampler2DShadow shadowMap;
+uniform vec4 shadow; // depth offset and scale, map size, bias
+uniform int shadowSun;
+${soft ? 'uniform float softness; // reach of the filter in texels\n' : ''}float visibility;
+vec3 lit(int i) { return i == shadowSun ? sun[i]*visibility : sun[i]; }
+${soft ? glslSoft : glslHard}`;
+const wgslHard = `fn seen(inLight: vec3f) -> f32 {
   // Pixel rows run downward here, and upward in GLSL.
   var n = cross(dpdy(inLight),dpdx(inLight));
   n /= max(largest(n),1e-30);
@@ -195,3 +242,40 @@ fn seen(inLight: vec3f) -> f32 {
   return sum/144;
 }
 `;
+const wgslSoft = `fn tent(near: f32) -> vec2f { // the weight of two texels, and where to read both
+  let a = max(1-abs(near)/shadow.softness,0); let b = max(1-abs(near+1)/shadow.softness,0);
+  return vec2f(a+b,near+b/max(a+b,1e-6));
+}
+fn seen(inLight: vec3f) -> f32 {
+  var n = cross(dpdy(inLight),dpdx(inLight));
+  n /= max(largest(n),1e-30);
+  n /= max(length(n),.5);
+  let size = shadow.settings.z; let texel = 2/size;
+  let border = (1-max(abs(inLight.x),abs(inLight.y)))/texel;
+  if (border <= 0) { return 1; }
+  // Map rows run downward, so y changes its sign.
+  let plane = vec3f(-n.x,n.y,abs(n.x)+abs(n.y)+shadow.settings.w)/max(n.z,${GRAZE}); // slope and clearance
+  let at = (.5+vec2f(.5,-.5)*inLight.xy)*size; let first = floor(at-.5)-${TAPS-1}+.5-at;
+  var sum = 0f; var total = 0f;
+  for (var j = 0; j < ${TAPS}; j++) {
+    let y = tent(first.y+f32(2*j));
+    if (y.x <= 0) { continue; }
+    for (var i = 0; i < ${TAPS}; i++) {
+      let x = tent(first.x+f32(2*i));
+      let d = vec2f(x.y,y.y);
+      let z = inLight.z+texel*(plane.z+max(dot(plane.xy,d),0)+${CONE}*length(d));
+      sum += x.x*y.x*textureSampleCompareLevel(shadowMap,shadowSampler,(at+d)/size,min(shadow.settings.x-shadow.settings.y*z,1));
+      total += x.x*y.x;
+    }
+  }
+  return mix(1,sum/total,min(border/${TAPS},1));
+}
+`;
+export const wgslShadow = soft => `
+struct Shadow { toLight: mat4x4f, settings: vec4f, sun: f32${soft ? ', softness: f32' : ''} } // depth offset and scale, map size, bias
+@group(1) @binding(0) var<uniform> shadow: Shadow;
+@group(2) @binding(0) var shadowMap: texture_depth_2d;
+@group(2) @binding(1) var shadowSampler: sampler_comparison;
+var<private> visibility: f32;
+fn lit(i: i32) -> vec3f { return frame.sun[i].xyz*select(1,visibility,i == i32(shadow.sun)); }
+${soft ? wgslSoft : wgslHard}`;

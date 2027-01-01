@@ -3,8 +3,10 @@
 // which are in full shadow. Both must have the exact shaded color.
 //
 //   npm --prefix examples/web-graphics ci
-//   node tests/web-graphics/direct-shadow.browser.mjs [--measure]
+//   node tests/web-graphics/direct-shadow.browser.mjs [pictures] [reuse] [acne] [soft]
+//   node tests/web-graphics/direct-shadow.browser.mjs --measure
 //
+// Names select parts, which can run side by side. The default is all of them.
 // --measure reports frame times instead. CAPTURES names a directory for the
 // pictures. CHROME_BIN chooses a browser. Without a WebGPU adapter only
 // WebGL 2 runs, unless REQUIRE_WEBGPU is set.
@@ -169,6 +171,18 @@ function ball(id, rows, columns) {
   }
   return record(2,id,words((rows+1)*(columns+1),indices.length),floats(...vertices),words(...indices));
 }
+// A sheet with flutes along y. Its rows of points are staggered, so that no two
+// neighboring facets have the same normal. The shading normals are smooth.
+function flutes(id, rows, columns, height, waves) {
+  const vertices = [], indices = [], k = 2*Math.PI*waves;
+  for (let i = 0; i <= rows; i++) for (let j = 0; j <= columns; j++) {
+    const x = Math.min(1,Math.max(0,(j+.5*(i%2))/columns));
+    vertices.push(2*x-1,2*i/rows-1,height*Math.cos(k*x),...unit([height*k/2*Math.sin(k*x),0,1]));
+    const a = i*(columns+1)+j, b = a+columns+1;
+    if (i < rows && j < columns) indices.push(...i%2 ? [a,a+1,b+1,a,b+1,b] : [a,a+1,b,a+1,b+1,b]);
+  }
+  return record(2,id,words((rows+1)*(columns+1),indices.length),floats(...vertices),words(...indices));
+}
 const material = (id, rgb, roughness, metalness) => record(3,id,floats(...rgb,roughness,metalness));
 const mesh = (id, geometry, material) => record(4,id,words(0,geometry,material));
 const transform = (id, move, scale, rotation = [0,0,0,1]) => record(6,id,floats(...move,...rotation,...scale));
@@ -220,11 +234,13 @@ function hit({a,u,v,n}, from, ray) {
   return p < 0 || q < 0 || p+q > 1 ? Infinity : t;
 }
 // For each pixel 1 if lit, 0 if shadowed, -1 if the map may blur it or if there
-// is nothing. The rays spread over more than the filter and the bias reach.
+// is nothing. The rays spread over more than the filter and the bias reach. The
+// soft filter may also miss casters that are close to the receiver.
 function shadows(frame, {eye, target, fov}, ids) {
   const {matrix:m,size,sun} = frame.shadow, all = solids(frame), toSun = frame.toSun.slice(3*sun,3*sun+3);
   const x = unit([m[0],m[4],m[8]]), y = unit([m[1],m[5],m[9]]), half = 1/Math.hypot(m[0],m[4],m[8]); // in the world
-  const spread = 8*2/size; // in light space
+  const {softness} = frame.shadow, spread = (softness ? 7.5 : 8)*2/size; // in light space
+  const close = softness ? (4*Math.SQRT2*softness+10)*2/size*half : 0; // along the sun, in the world
   const back = unit(sub(eye,target)), right = unit(cross([0,1,0],back)), up = cross(back,right), t = Math.tan(fov/2);
   const out = new Int8Array(WIDTH*HEIGHT).fill(-1);
   // Only triangles over the spread of a pixel's rays can block any of them.
@@ -253,11 +269,13 @@ function shadows(frame, {eye, target, fov}, ids) {
     const over = all.filter(s => s !== own && [0,1].every(k => q[k] > s.low[k] && q[k] < s.high[k]));
     let blocked = 0, rays = 0;
     for (let i = -GRID; i <= GRID && over.length; i++) for (let j = -GRID; j <= GRID; j++) {
-      if (blocked && blocked < rays) break; // Blurred already
+      if (blocked !== 0 && blocked !== rays) break; // Blurred already
       rays++;
       const aside = [0,1,2].map(k => spread*half*(i*x[k]+j*y[k])/GRID), rise = -dot(n,aside)/facing;
       const from = [0,1,2].map(k => p[k]+aside[k]+rise*toSun[k]+1e-6*n[k]);
-      if (over.some(s => hit(s,from,toSun) < Infinity)) blocked++;
+      const top = Math.max(0,...over.map(s => hit(s,from,toSun)).filter(d => d < Infinity));
+      if (top > close) blocked++;
+      else if (top) blocked = NaN; // Neither 0 nor all
     }
     out[at] = inMap > 1-16/size ? -1 : blocked === 0 ? 1 : blocked === rays ? 0 : -1;
   }
@@ -327,6 +345,8 @@ async function checkPictures(mode, host) {
   assert.ok(decode(await draw({shadow:{...shadow,casters:[]}})).equals(decode(plain)));
   const physical = {shading:'pbr',shadow};
   await take('pbr',still,physical);
+  await take('soft',still,{shading:'pbr',shadow:{...shadow,softness:9}},500);
+  assert.deepEqual(taken.soft.frame.shadow.matrix,taken.pbr.frame.shadow.matrix);
   // The other light, which the first one in the scene is by default.
   await take('first light',still,{shadow:{size:SIZE}},500);
   // A small map on the middle. The tower stands partly outside of it.
@@ -350,10 +370,11 @@ async function checkPictures(mode, host) {
   assert.ok(decode(await draw()).equals(decode(plain)),'A shadow leaked into a default frame');
   assert.equal(await textures(),size,'A frame without a shadow keeps its map');
 
-  // Resizing and steady frames hold one map.
+  // Resizing and steady frames hold one map, with either filter.
+  await draw({shadow:{...shadow,softness:.1}});
   const held = [];
-  for (const size of [SIZE,SIZE,512,2048,SIZE]) {
-    await draw({shadow:{light:52,size}});
+  for (const size of [SIZE,SIZE,512,2048,SIZE]) for (const softness of [0,.1]) {
+    await draw({shadow:{light:52,size,softness}});
     held.push(await live());
   }
   assert.equal(new Set(held).size,1,held.join('\n'));
@@ -391,6 +412,10 @@ async function checkReuse(mode, host) {
   // What only the color pass reads.
   await expect('shading',0,{shading:'pbr',shadow});
   await expect('bias',0,{shadow:{...shadow,bias:12}});
+  await expect('softness',0,{shadow:{...shadow,softness:.06}});
+  await expect('more softness',0,{shadow:{...shadow,softness:.12}});
+  await expect('soft physical shading',0,{shading:'pbr',shadow:{...shadow,softness:.12}});
+  await expect('the default filter again',0);
   await commit(material(20,[.3,.6,.4],.6,0),sun(52,[1,.5,.5],2,[.5,-1,-.45]));
   await expect('colors',0);
 
@@ -464,15 +489,155 @@ async function checkAcne(mode, host) {
   const camera = view([1,3,7],[0,0,0]);
   await commit(frame(faces(10,2,cube),material(20,[.8,.8,.8],.5,0),mesh(30,10,20),
     transform(30,[0,0,0],[2.5,.1,2.5],[Math.sin(.15),0,0,Math.cos(.15)]),record(7,50,floats(1,1,1,.3)),camera.record));
-  const found = [];
-  for (const size of [256,2048]) for (const elevation of [3,8,20,45,70,90]) for (const turn of elevation === 90 ? [0] : [.3,1.9,4]) {
+  const found = [], low = [];
+  for (const size of [256,2048]) for (const elevation of [3,8,12,20,45,70,90]) for (const turn of elevation === 90 ? [0] : [.3,1.9,4]) {
     const a = elevation*Math.PI/180, down = [Math.cos(a)*Math.cos(turn),-Math.sin(a),Math.cos(a)*Math.sin(turn)];
     await commit(frame(sun(51,[1,1,1],2.5,down)));
-    const plain = decode(await host.evaluate(h => h.draw())), shaded = decode(await host.evaluate((h,size) => h.draw({shadow:{size}}),size));
-    found.push(worst(shaded,plain,[...Array(WIDTH*HEIGHT).keys()]));
+    const plain = decode(await host.evaluate(h => h.draw())), every = [...Array(WIDTH*HEIGHT).keys()];
+    for (const softness of [0,1e-9,99]) {
+      const shaded = decode(await host.evaluate((h,shadow) => h.draw({shadow}),{size,softness}));
+      // The soft filter gives up when the sun is less than 6 degrees above the
+      // floor, which leans by .3.
+      const height = -down[1]*Math.cos(.3)-down[2]*Math.sin(.3);
+      (softness && height < Math.sin(6*Math.PI/180) ? low : found).push(worst(shaded,plain,every));
+    }
   }
-  console.log('  '+mode+' acne on a floor in '+found.length+' lights: worst '+Math.max(...found)+' of 255');
+  console.log('  '+mode+' acne on a floor in '+(found.length+low.length)+' tests with 3 filters: worst '+Math.max(...found)+' of 255, and '+Math.max(...low)+' for soft shadows when the sun is less than 6 degrees above it');
   assert.ok(Math.max(...found) <= 1,found.join());
+}
+
+// The soft filter on flat receivers. Without ambient light, the part of the sun
+// that reaches a pixel is the quotient of two linear colors.
+const linear = x => x <= 10.31475 ? x/3294.6 : ((x/255+.055)/1.055)**2.4;
+async function checkSoft(mode, host) {
+  const commit = (...records) => host.evaluate((h,b) => h.commit(b),frame(...records).toString('base64'));
+  const draw = async (name, options) => {
+    const result = await host.evaluate((h,o) => h.draw(o),options);
+    if (name) capture(name+'-'+mode,result);
+    return result;
+  };
+  let plain;
+  const sunlight = result => {
+    const pixels = decode(result);
+    return Float64Array.from({length:WIDTH*HEIGHT},(_,at) => linear(pixels[4*at+1])/linear(plain[4*at+1]));
+  };
+  const setup = async (camera, ...records) => {
+    await host.evaluate(h => h.reset());
+    await commit(faces(10,2,cube),material(20,[.8,.8,.8],.5,0),record(7,50,floats(1,1,1,0)),camera.record,...records);
+    plain = decode(await draw());
+  };
+  const tilt = a => [Math.sin(a/2),0,0,Math.cos(a/2)], size = 512;
+
+  // A slab above a floor. The reference sends many rays toward the sun from the
+  // receiver's plane and weighs them by a tent. It knows no map, texels or bias.
+  const high = [[-.3,1.2,.2],[.5,.08,.4]];
+  for (const [name,angle,down,[place,half] = high] of [['level',0,[.5,-1,-.45]],['tilted',.5,[.3,-1,-.5]],
+    ['low sun',0,[1,-.35,-.2],[[-1,.5,.2],[.5,.08,.4]]],['contact',0,[.5,-1,-.45],[[-.3,.55,.2],[.4,.45,.3]]]]) {
+    const camera = view([0,4.5,2.2],[0,0,0],.75);
+    await setup(camera,mesh(30,10,20),transform(30,[0,0,0],[2,.1,2],tilt(angle)),
+      mesh(31,10,20),transform(31,place,half,[0,Math.sin(.2),0,Math.cos(.2)]),sun(51,[1,1,1],1,down));
+    for (const softness of [.09,.15]) {
+      const shadow = {size,softness}, result = await draw(name+' '+softness,{shadow}), seen = sunlight(result);
+      const {matrix:m,softness:reach} = result.frame.shadow, [floor,slab] = result.frame.draws.map(d => solids({draws:[d]}));
+      const toSun = result.frame.toSun.slice(0,3), {ids} = picture(result.frame,camera,WIDTH,HEIGHT);
+      const x = unit([m[0],m[4],m[8]]), y = unit([m[1],m[5],m[9]]), texel = 2/size/Math.hypot(m[0],m[4],m[8]);
+      assert.ok(Math.abs(2*reach*texel-softness) < 1e-6,'The penumbra has another width');
+      const back = unit(sub(camera.eye,camera.target)), right = unit(cross([0,1,0],back)), up = cross(back,right), t = Math.tan(camera.fov/2);
+      let count = 0, sum = 0, most = 0, levels = new Set();
+      for (const at of inner(ids)) {
+        if (name !== 'contact' && at%3) continue;
+        const sx = (2*(at%WIDTH+.5)/WIDTH-1)*t*WIDTH/HEIGHT, sy = (1-2*(Math.floor(at/WIDTH)+.5)/HEIGHT)*t;
+        const ray = [0,1,2].map(i => sx*right[i]+sy*up[i]-back[i]);
+        const near = (list, from, ray) => list.reduce((best,s) => { const d = hit(s,from,ray); return d < best.d ? {d,s} : best; },{d:Infinity});
+        const ground = near(floor,camera.eye,ray);
+        if (!(ground.d < near(slab,camera.eye,ray).d)) continue;
+        const n = unit(ground.s.n), facing = dot(n,toSun), p = ray.map((v,i) => camera.eye[i]+ground.d*v);
+        if (facing < .2) continue;
+        // Away from the slab's blur, 1 or 0 is known already from the corners.
+        const GRID = 16;
+        const clear = (a,b) => { // to the slab, if anything
+          const aside = [0,1,2].map(k => texel*reach*(a*x[k]+b*y[k])), rise = -dot(n,aside)/facing;
+          return near(slab,[0,1,2].map(k => p[k]+aside[k]+rise*toSun[k]),toSun).d;
+        };
+        const rim = [-1,0,1].flatMap(a => [-1,0,1].map(b => clear(a,b) === Infinity));
+        if (rim.every(v => v === rim[0])) continue;
+        // Rays from inside a caster on the floor only mean something in its
+        // shadow. Next to a low edge, the bias may lighten it.
+        if (name === 'contact' && (rim[4] || clear(0,0) < 3*softness)) continue;
+        let weight = 0, light = 0;
+        for (let i = .5-GRID; i < GRID; i++) for (let j = .5-GRID; j < GRID; j++) {
+          const w = (1-Math.abs(i)/GRID)*(1-Math.abs(j)/GRID);
+          weight += w;
+          light += w*(clear(i/GRID,j/GRID) === Infinity);
+        }
+        const error = Math.abs(seen[at]-light/weight);
+        count++; sum += error; most = Math.max(most,error); levels.add(Math.round(seen[at]*50));
+      }
+      console.log('  '+mode+' '+name+', softness '+softness+' ('+reach.toFixed(2)+' texels): '+count+' penumbra pixels, mean error '+
+        (100*sum/count).toFixed(2)+'%, worst '+(100*most).toFixed(1)+'% of the sunlight, '+levels.size+' of 51 levels');
+      assert.ok(count > (name === 'contact' ? 100 : 200) && levels.size > (name === 'contact' ? 20 : 45),name+' has no smooth penumbra');
+      // The map knows edges to half a texel, which the tent turns into this
+      // much. The reference adds a step of its rays. Edges along the texels are
+      // off by the same amount everywhere, as under the low sun.
+      assert.ok(sum/count < .025 && most < (.5+reach/16)/reach,name+' is not the tent filter');
+    }
+  }
+
+  // Two lit sides of a crease must not shade each other.
+  await setup(view([0,2.5,5],[0,.4,0],.5),mesh(30,10,20),transform(30,[0,-1,0],[2,1,2]),
+    mesh(31,10,20),transform(31,[0,.5,-1.5],[2,.5,1]),sun(51,[1,1,1],1,[0,-1,-1]));
+  const crease = [];
+  for (const softness of [0,.05,99]) {
+    const seen = sunlight(await draw('crease '+softness,{shadow:{size,softness}}));
+    // The middle columns keep clear of the outer edges.
+    let least = 1, count = 0;
+    for (let y = 1; y < HEIGHT-1; y++) for (let x = 120; x < 200; x++) if (plain[4*(y*WIDTH+x)+1] > 100) { count++; least = Math.min(least,seen[y*WIDTH+x]); }
+    assert.ok(count > 10000,'The crease is not lit');
+    crease.push(least);
+  }
+  console.log('  '+mode+' crease keeps '+crease.map(x => (100*x).toFixed(1)+'%').join(', ')+' of its sunlight with the default filter, little and full softness');
+  assert.ok(Math.min(...crease.slice(1)) > .97,'The sides of a crease shade each other');
+
+  // Flutes that shade each other. Their light is the same all along them, unless
+  // the facets show.
+  await setup(view([0,0,12],[0,0,0],.15),flutes(11,67,64,.07,7),mesh(30,11,20),transform(30,[0,0,0],[1,1,1]),
+    sun(51,[1,1,1],1,[1,-.55,-.55]));
+  const ragged = [];
+  for (const softness of [0,.06,.12]) {
+    const pixels = decode(await draw('flutes '+softness,{shadow:{size:256,softness}}));
+    let sum = 0, count = 0;
+    for (let x = 80; x < 240; x++) {
+      const column = Array.from({length:120},(_,y) => linear(pixels[4*((y+60)*WIDTH+x)+1])/(.8/Math.PI)); // White light on this material
+      const mean = column.reduce((a,b) => a+b)/column.length;
+      sum += column.reduce((a,b) => a+(b-mean)**2,0);
+      count += column.length;
+    }
+    ragged.push(100*Math.sqrt(sum/count));
+  }
+  console.log('  '+mode+' flutes vary by '+ragged.map(v => v.toFixed(2)+'%').join(', ')+' of the sunlight along them with the default filter and softness .06 and .12');
+  assert.ok(Math.max(...ragged.slice(1)) < .75*ragged[0],'The facets of the flutes show');
+
+  // A shadow along a row of pixels that crosses the border of the map. It is
+  // full inside the bounds and gone outside the map. In between it fades.
+  const radius = 1, above = view([0,5,.001],[0,0,0],.6);
+  await setup(above,mesh(30,10,20),transform(30,[0,-.1,0],[3,.1,3]),
+    mesh(31,10,20),transform(31,[1,2,1.8],[.9,.05,.6]),sun(51,[1,1,1],1,[0,-1,-1]));
+  const unit5 = 10*Math.tan(.3)/HEIGHT; // The size of a pixel on the floor
+  for (const size of [64,256]) {
+    const result = await draw('border '+size,{shadow:{size,softness:99,bounds:{center:[0,0,0],radius}}});
+    const seen = sunlight(result), m = result.frame.shadow.matrix, row = [];
+    for (let px = 0; px < WIDTH; px++) for (let py = 0; py < HEIGHT; py++) {
+      const at = py*WIDTH+px, x = (px+.5-WIDTH/2)*unit5, z = (py+.5-HEIGHT/2)*unit5, q = apply(m,[x,0,z]);
+      const inside = (1-Math.max(Math.abs(q[0]),Math.abs(q[1])))*size/2; // texels from the border
+      if (inside < -2 && py < HEIGHT/2) assert.equal(seen[at],1,'A shadow outside of the map');
+      if (py === Math.round(HEIGHT/2-.2/unit5) && x > .6) row.push({x,inside,light:seen[at]});
+    }
+    const steps = row.slice(1).map(({light},i) => light-row[i].light), fade = row.filter(r => r.inside > 0 && r.inside < 7);
+    console.log('  '+mode+' border of a map of '+size+': fades over '+fade.length+' pixels in steps of at most '+(100*Math.max(...steps)).toFixed(1)+'%');
+    assert.ok(row.filter(r => r.x < radius).every(r => r.light < .01),'The shadow inside the bounds is not full');
+    assert.ok(Math.min(...steps) > -.01,'The fade is not monotonic');
+    assert.ok(Math.max(...steps) < 1.6/fade.length,'The border is hard');
+  }
 }
 
 async function measure(mode, host) {
@@ -485,6 +650,7 @@ async function measure(mode, host) {
     if (extra.length) await host.evaluate((h,b) => h.commit(b),frame(...extra).toString('base64'));
     const choices = {off:{},1024:{shadow:{light:52,size:1024}},2048:{shadow:{light:52}},4096:{shadow:{light:52,size:4096}},
       'pbr off':{shading:'pbr'},'pbr toned':{shading:'pbr',toneMapping:'neutral'},'pbr 2048':{shading:'pbr',shadow:{light:52}},
+      'pbr 2048 softest':{shading:'pbr',shadow:{light:52,softness:99}},
       // Moving bounds force a depth pass in every frame.
       '2048 redrawn':[0,.5].map(y => ({shadow:{light:52,bounds:{center:[0,y,0],radius:6}}}))};
     const times = await host.evaluate((h,[o,n]) => h.time(o,n,31),[Object.values(choices),extra.length ? 20 : 80]);
@@ -495,6 +661,9 @@ async function measure(mode, host) {
 
 async function check(browser, args) {
   const {build} = createRequire(new URL('package.json',base))('esbuild'), measuring = args.includes('--measure');
+  const parts = ['pictures','reuse','acne','soft'], named = args.filter(a => a !== '--measure');
+  for (const name of named) assert.ok(parts.includes(name),'Unknown part '+name+'. Choose from '+parts.join(', '));
+  const wants = name => !named.length || named.includes(name), both = body => Promise.all(['webgl2','webgpu'].map(mode => run(mode,body)));
   const bundle = await build({stdin:{contents:entry,resolveDir:fileURLToPath(base)},
     bundle:true,write:false,metafile:true,target:'es2022',format:'iife',globalName:'fixture'});
   assert.ok(!Object.keys(bundle.metafile.inputs).some(path => path.includes('node_modules')));
@@ -521,16 +690,20 @@ async function check(browser, args) {
       for (const mode of ['webgl2','webgpu']) await run(mode,measure,1280,720);
       return;
     }
-    const gl = await run('webgl2',checkPictures), gpu = await run('webgpu',checkPictures);
-    if (process.env.REQUIRE_WEBGPU) assert.ok(gpu,'This browser has no WebGPU adapter');
-    if (!gpu) console.log('No WebGPU adapter. Only WebGL 2 is checked.');
-    for (const name in gpu) {
-      const most = worst(decode(gpu[name]),decode(gl[name]),inner(references.get(name).lit.ids));
-      console.log('  '+name+' on WebGPU and WebGL 2, penumbras included: worst '+most+' of 255');
-      assert.ok(most <= 3,name+' differs between backends by '+most);
+    const available = await run('webgpu',() => true);
+    if (process.env.REQUIRE_WEBGPU) assert.ok(available,'This browser has no WebGPU adapter');
+    if (!available) console.log('No WebGPU adapter. Only WebGL 2 is checked.');
+    if (wants('pictures')) {
+      const gl = await run('webgl2',checkPictures), gpu = await run('webgpu',checkPictures);
+      for (const name in gpu) {
+        const most = worst(decode(gpu[name]),decode(gl[name]),inner(references.get(name).lit.ids));
+        console.log('  '+name+' on WebGPU and WebGL 2, penumbras included: worst '+most+' of 255');
+        assert.ok(most <= 3,name+' differs between backends by '+most);
+      }
     }
-    for (const mode of ['webgl2','webgpu']) await run(mode,checkReuse);
-    await Promise.all(['webgl2','webgpu'].map(mode => run(mode,checkAcne)));
+    if (wants('reuse')) await both(checkReuse);
+    if (wants('acne')) await both(checkAcne);
+    if (wants('soft')) await both(checkSoft);
     assert.deepEqual(errors,[]);
   } finally {
     rmSync(dir,{recursive:true,force:true});

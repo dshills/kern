@@ -26,6 +26,7 @@ import {TONES, glslTone} from './tone.mjs';
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
+// Shadow is false, 'hard' or 'soft'.
 const vertexSource = (pbr, shadow) => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
@@ -55,7 +56,7 @@ in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${shadow ? glslShadow : ''}${pbr ? pbrLight(shadow) : ''}${tone ? glslTone : ''}void main() {
+${shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow) : ''}${tone ? glslTone : ''}void main() {
 ${shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
   vec3 c = ${limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ambient;
   for (int i = 0; i < ${MAX_SUNS}; i++) light += ${shadow ? 'lit(i)' : 'sun[i]'}*max(dot(n,toSun[i]),0.);
@@ -193,7 +194,7 @@ export async function createRenderer(canvas) {
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
     return select([shading,shadow,tone].join(),() => [vertexSource(pbr,shadow),fragmentSource(pbr,shadow,tone)],
-      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? ['toLight','shadow','shadowSun'] : []]);
+      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? ['toLight','shadow','shadowSun'] : [],...shadow === 'soft' ? ['softness'] : []]);
   }
   function build() {
     while (gl.getError()); // An earlier renderer may have left some.
@@ -371,7 +372,7 @@ export async function createRenderer(canvas) {
     tick++;
     if (shadow) drawMap(frame);
     else if (map) dropMap();
-    const uniforms = use(shading,!!shadow,toneMapping), pbr = shading === 'pbr';
+    const uniforms = use(shading,shadow ? shadow.softness ? 'soft' : 'hard' : false,toneMapping), pbr = shading === 'pbr';
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.clearColor(...background,1);
@@ -384,6 +385,7 @@ export async function createRenderer(canvas) {
     if (shadow) { // The sampler reads texture unit 0, like every new sampler.
       setShadow(uniforms,shadow);
       gl.uniform1i(uniforms.shadowSun,shadow.sun);
+      if (shadow.softness) gl.uniform1f(uniforms.softness,shadow.softness);
     }
     for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
       syncNode(node,syncGeometry(geometry));

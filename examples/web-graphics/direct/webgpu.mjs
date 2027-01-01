@@ -28,6 +28,7 @@ const STRIDES = [6,8,12]; // f32 components per vertex in scene opcodes 2, 13 an
 const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 36, SHADOW_FLOATS = 24;
 
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},vec3f(1))`;
+// Shadow is false, 'hard' or 'soft'.
 const code = (pbr, shadow, tone) => `
 struct Frame {
   viewProjection: mat4x4f,
@@ -52,7 +53,7 @@ fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
   let p = node.world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
   return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${shadow ? ',(shadow.toLight*p).xyz' : ''});
 }
-${shadow ? wgslShadow : ''}${pbr ? pbrLight(shadow) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+${shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
 ${shadow ? '  visibility = seen(in.inLight);\n' : ''}  let n = normalize(in.normal);
 ${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = frame.ambient;
   for (var i = 0; i < ${MAX_SUNS}; i++) { light += ${shadow ? 'lit(i)' : 'frame.sun[i].xyz'}*max(dot(n,frame.toSun[i].xyz),0); }
@@ -177,9 +178,10 @@ export async function createRenderer(canvas) {
     function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none'}) {
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
-      const tone = toneMapping !== 'none', key = [shading,!!shadow,tone].join();
+      const tone = toneMapping !== 'none', filter = shadow ? shadow.softness ? 'soft' : 'hard' : false;
+      const key = [shading,filter,tone].join();
       if (!shaded.has(key)) {
-        const module = device.createShaderModule({code:code(shading === 'pbr',!!shadow,tone)});
+        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone)});
         const layout = shadow ? caster.colorLayout : pipelineLayout;
         shaded.set(key,new Map(STRIDES.map(stride => [stride,device.createRenderPipeline(pipeline(module,stride,layout))])));
       }
@@ -216,7 +218,7 @@ export async function createRenderer(canvas) {
         map = undefined;
       }
       if (!shadow) return;
-      const {size, bias, sun, matrix, depth} = shadow, limit = device.limits.maxTextureDimension2D;
+      const {size, bias, sun, matrix, depth, softness = 0} = shadow, limit = device.limits.maxTextureDimension2D;
       if (size > limit) throw Error('WebGPU cannot draw a shadow map of size '+size+'. The limit is '+limit);
       if (!map) {
         const texture = device.createTexture({size:[size,size],format:MAP,
@@ -226,7 +228,7 @@ export async function createRenderer(canvas) {
           {binding:0,resource:view},{binding:1,resource:caster.sampler}]})};
       }
       caster.values.set(matrix);
-      caster.values.set([...depth,size,bias,sun],16);
+      caster.values.set([...depth,size,bias,sun,softness],16);
       device.queue.writeBuffer(caster.buffer,0,caster.values);
     }
     const single = sync(new Map(),0,GPUBufferUsage.VERTEX,new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));

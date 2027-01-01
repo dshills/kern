@@ -121,6 +121,7 @@ test('map content follows what the depth pass reads, and nothing else', () => {
   step(record(9,8,floats(3,7,-2,1,0,0,.4,.5,90)));
   stays('camera');
   stays('bias and viewport',draw({bias:3},200));
+  stays('softness',draw({softness:.1}));
   stays('all nodes by ID',draw({casters:[6,5,4]}));
   step(record(3,3,floats(.1,.2,.3,.4,.5)));
   stays('material');
@@ -150,10 +151,29 @@ test('map content follows what the depth pass reads, and nothing else', () => {
   changes('edited in place',frame);
 });
 
+test('softness is a width in the world, within what the filter can reach', () => {
+  const {step,draw} = scene(), bounds = {center:[0,0,0],radius:2};
+  const plain = draw({bounds}).shadow, texel = size => 2*2*size/(size-16)/size;
+  assert.ok(!('softness' in plain));
+  assert.deepEqual(draw({bounds,softness:0}).shadow,plain);
+  // Everything else is the same, so turning it on keeps the map.
+  const {softness,...rest} = draw({bounds,softness:10*texel(2048)}).shadow;
+  assert.deepEqual(rest,plain);
+  assert.ok(Math.abs(softness-5) < 1e-9);
+  const reach = (softness, size = 2048) => draw({bounds,size,softness}).shadow.softness;
+  assert.ok(Math.abs(reach(13*texel(2048),1024)*texel(1024)-6.5*texel(2048)) < 1e-9);
+  assert.deepEqual([1e-9,1e-300,99,1e300].map(s => reach(s)),[3,3,7,7]);
+  // It does not depend on where the map is or on the backend.
+  step(sun(20,0,-.6,-.8));
+  assert.ok(Math.abs(reach(10*texel(2048))-5) < 1e-9);
+  assert.deepEqual(draw({softness:.1},64,'webgl2').shadow,draw({softness:.1}).shadow);
+});
+
 test('rejects bad options and scales that f32 cannot hold', () => {
   const {step,draw} = scene();
   for (const size of [0,63,100.5,8193,NaN,'512']) assert.throws(() => draw({size}),/map size/);
   for (const bias of [-1,NaN,Infinity]) assert.throws(() => draw({bias}),/bias/);
+  for (const softness of [-1,NaN,Infinity,'1e999']) assert.throws(() => draw({softness}),/softness/);
   for (const bounds of [{},{radius:1},{center:[0,0,0],radius:0},{center:[0,0],radius:1},{center:[0,NaN,0],radius:1}]) {
     assert.throws(() => draw({bounds}),/bounds/);
   }
