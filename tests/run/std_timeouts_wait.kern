@@ -35,7 +35,9 @@ func sh(script: view[]u8) -> process.Command {
     return c
 }
 func run() -> Result[(), io.IoErr] {
-    a := sh("sleep 5")
+    // Kill the sleeper itself. A shell can leave a grandchild holding stdout.
+    a := process.Command.new("sleep")
+    a.arg("5")
     c := a.spawn()?
     t0 := time.now()
     r := c.wait_timeout(time.millis(200u64))
