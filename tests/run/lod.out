@@ -1,0 +1,27 @@
+sizes: 0 0 0 1 1 2 2 2 3 3 3 4 4 4 5 6 6 6 7 7 7
+off axis: 3 4 4 5 5
+same all round true
+orthographic ignores place true
+toward the camera: 2 3 5 6 7 7 9 9 9 1 1
+cut is infinite true
+behind is nothing true
+cut is infinite true
+behind is nothing true
+orthographic, near behind the camera: 1 9
+caps: 2 5 4 13 3 5
+camera: camera camera camera camera camera camera camera camera camera camera camera camera
+sphere: sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere
+levels: levels levels levels levels
+tolerance: tolerance tolerance tolerance tolerance tolerance tolerance tolerance tolerance
+any unit of length true
+grazing true
+tiny true
+slack in tenths 0 from 0 dolly: level 0 changes 20 sound true
+slack in tenths 2 from 0 dolly: level 0 changes 15 sound true
+slack in tenths 5 from 0 dolly: level 0 changes 15 sound true
+slack in tenths 0 pan: level 3 changes 11 sound true
+slack in tenths 2 pan: level 4 changes 2 sound true
+slack in tenths 0 near plane: level 4 changes 99 sound true
+slack in tenths 2 near plane: level 8 changes 0 sound true
+slack in tenths 0 near plane: level 8 changes 100 sound true
+slack in tenths 2 near plane: level 8 changes 0 sound true

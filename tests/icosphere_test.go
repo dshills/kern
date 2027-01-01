@@ -50,7 +50,7 @@ func TestIcosphereSelfhostFixture(t *testing.T) {
 }
 
 // icosphereLibrary folds the indices, positions and normals of a sphere into
-// a checksum.
+// a checksum, and compares spheres with ones that std/refine divided.
 const icosphereLibrary = `module lib
 import "std/icosphere"
 import "std/refine"
@@ -93,6 +93,52 @@ extern "C" func icosphere_digest(level: u32, radius: u32) -> u32 {
     }
 }
 
+// exact tells -0 from 0. There are no NaNs here.
+func exact(a: scene.Vec3, b: scene.Vec3) -> bool {
+    return a == b && 1.0f32 / a.x == 1.0f32 / b.x && 1.0f32 / a.y == 1.0f32 / b.y && 1.0f32 / a.z == 1.0f32 / b.z
+}
+
+// by_refine divides once and moves the midpoints out to the unit sphere.
+func by_refine(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]refine.Side) -> bool {
+    match refine.subdivide(vertices, indices, results, refined, work) {
+        Ok(r) => {
+            for i in len(vertices)..r.size.vertices { results[i].position = results[i].normal }
+            return r.fallbacks == 0usize
+        }
+        Err(e) => return false
+    }
+}
+
+// Each level must be, bit for bit, the one before divided by std/refine.
+// Checked from level 0 up, that fixes the whole mesh.
+func refines(level: u32, radius: f32) -> Result[bool, icosphere.Error] {
+    var vertices: [2562]scene.Vertex = zero()
+    var indices: [15360]u32 = zero()
+    var wanted: [2562]scene.Vertex = zero()
+    var wanted_indices: [15360]u32 = zero()
+    var coarse: [642]scene.Vertex = zero()
+    var coarse_indices: [3840]u32 = zero()
+    var work: [3840]refine.Side = zero()
+    before := icosphere.build(level - 1u32, 1.0f32, coarse, coarse_indices, wanted, wanted_indices, work)?
+    if !by_refine(coarse[0usize:before.vertices], coarse_indices[0usize:before.indices], wanted, wanted_indices, work) { return Ok(false) }
+    size := icosphere.build(level, radius, vertices, indices, coarse, coarse_indices, work)?
+    for i in 0usize..size.vertices {
+        n := wanted[i].normal
+        if !exact(vertices[i].normal, n) { return Ok(false) }
+        if !exact(vertices[i].position, scene.xyz(n.x * radius, n.y * radius, n.z * radius)) { return Ok(false) }
+    }
+    for i in 0usize..size.indices { if indices[i] != wanted_indices[i] { return Ok(false) } }
+    return Ok(true)
+}
+
+extern "C" func icosphere_refines(level: u32, radius: u32) -> u32 {
+    match refines(level, f32(radius) / 1024.0f32) {
+        Ok(same) => if same { return 1u32 }
+        Err(e) => return 2u32
+    }
+    return 0u32
+}
+
 // The last indices must be counted without overflow where usize is 32 bits.
 extern "C" func icosphere_indices(level: u32) -> u32 {
     match icosphere.measure(level) {
@@ -110,19 +156,22 @@ import {openLibrary} from "../examples/wasm64/host.mjs";
 const [path, arch] = process.argv.slice(1);
 const lib = openLibrary(
   new WebAssembly.Module(readFileSync(path)),
-  {icosphere_digest: ["u32", "u32"], icosphere_indices: ["u32"]},
+  {icosphere_digest: ["u32", "u32"], icosphere_refines: ["u32", "u32"], icosphere_indices: ["u32"]},
   arch,
-  {icosphere_digest: "u32", icosphere_indices: "u32"},
+  {icosphere_digest: "u32", icosphere_refines: "u32", icosphere_indices: "u32"},
 );
 for (const [level, radius, want] of %s) {
   assert.equal(lib.call("icosphere_digest", level, radius), want, "level " + level + " radius " + radius);
+}
+for (const level of [1, 2, 3, 4]) for (const radius of [1, 777, 1024, 4294967295]) {
+  assert.equal(lib.call("icosphere_refines", level, radius), 1, "level " + level + " radius " + radius + " by std/refine");
 }
 assert.equal(lib.call("icosphere_indices", 13), 4026531840);
 assert.equal(lib.call("icosphere_indices", 14), 0);
 `
 
 // TestIcosphereWasm requires the same spheres and errors from wasm as from a
-// native build.
+// native build, and from both the spheres that std/refine makes.
 func TestIcosphereWasm(t *testing.T) {
 	if !native.Available() {
 		t.Skip("clang not available")
@@ -141,7 +190,12 @@ func TestIcosphereWasm(t *testing.T) {
 	for _, c := range calls {
 		fmt.Fprintf(&program, "    print_u64(u64(icosphere_digest(%du32, %du32)))\n    println()\n", c.level, c.radius)
 	}
-	program.WriteString("    return 0i32\n}\n")
+	program.WriteString(`    for level in 1u32..5u32 {
+        for radius in [1u32, 777u32, 1024u32, 4294967295u32] { if icosphere_refines(level, radius) != 1u32 { trap() } }
+    }
+    return 0i32
+}
+`)
 	lines := strings.Fields(runEdgesProgram(t, program.String(), ""))
 	if len(lines) != len(calls) {
 		t.Fatalf("%d digests, want %d", len(lines), len(calls))

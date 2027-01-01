@@ -5,7 +5,9 @@ icosahedron. Unlike a sphere of latitudes and longitudes it has no poles:
 its triangles have similar sizes everywhere, and its vertices are shared.
 
 Vertices and indices have the types that
-[`std/scene`](../std/scene.kern) writes, and `std/refine` does the dividing.
+[`std/scene`](../std/scene.kern) writes. The sphere builder matches
+[`std/refine`](refine.md) vertex numbering and winding. Each vertex touches
+at most six edges, so the builder can group edges by endpoint in linear time.
 The module works in slices you supply. It allocates nothing, contains no
 `unsafe` code and runs in the interpreter, native programs, freestanding
 images and WebAssembly.
@@ -74,6 +76,8 @@ level 2 on, each level leaves about a quarter of both.
 Level `n` has `10 * 4^n + 2` vertices and `60 * 4^n` indices. `max_level` is
 13, the last whose indices a `u32` can count.
 
+For automatic selection based on projected outline error, see [`std/lod`](lod.md).
+
 ## Storage
 
 | Slice | Length |
@@ -84,13 +88,15 @@ Level `n` has `10 * 4^n + 2` vertices and `60 * 4^n` indices. `max_level` is
 | `coarse_indices` | `size.coarse_indices` |
 | `work` | `size.coarse_indices` |
 
-The last three are scratch. `coarse` and `coarse_indices` hold the level
-before, so their lengths are in the row above in the table of levels. Level 0
+The last three slices retain the size requirements of the previous level.
+The builder subdivides in place, using `coarse_indices` for edge offsets
+and `work` for edges. It still checks the length of `coarse` for API
+compatibility but no longer reads or writes it. Level 0
 needs none, and the slices may be empty. Longer slices are fine, and nothing
 past these lengths is written.
 
 What the slices contain before a call does not matter. What the scratch
-contains after it has no meaning. The time is O(n log n) in the number of
+contains after it has no meaning. The time is O(n) in the number of
 indices.
 
 ## The mesh

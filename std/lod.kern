@@ -1,0 +1,161 @@
+// std/lod: which level of std/icosphere to draw, from the error it would
+// have on the screen. Imported with `import "std/lod"`; every declaration is
+// exported (spec/types.md §1).
+//
+// Everything here is safe f64 arithmetic: nothing allocates and nothing needs
+// a host.
+//
+//     camera := lod.perspective(focal, near)
+//     limits := lod.Limits { tolerance: 0.5f64, least: 1u32, most: 6u32 }
+//     level := lod.choose(camera, center, radius, limits)?
+//     level = lod.update(camera, center, radius, limits, level, 0.2f64)?
+//
+//   - The error is the distance in pixels between the outline of the mesh and
+//     that of the true sphere. `error` gives an upper bound for any rotation
+//     of the mesh, exact for the worst one up to the constant in `depth`.
+//   - Centers are in view space, as linalg.Mat4.look_at makes it: the camera
+//     is at the origin and looks along -z.
+//   - The sphere may be scaled, but by the same factor in all directions.
+//   - A sphere that the near plane cuts has no useful bound. It gets the
+//     finest level allowed.
+//   - Nothing here looks at the sides of the view or at the far plane. Cull
+//     with std/frustum first.
+//
+// docs/lod.md describes the module and derives the bound.
+module lod
+
+import "std/geometry"
+import "std/icosphere"
+import "std/math"
+
+// Error is why no level was chosen. They are checked in this order.
+union Error {
+    Camera  // scale or near is not finite, scale is not above 0, or a perspective near is not
+    Sphere  // the center is not finite, or the radius is not finite and above 0
+    Levels  // a level is above icosphere.max_level, or least is above most
+    Tolerance  // the tolerance is not finite and above 0, or slack is not in 0..1
+}
+
+// Camera is what of a camera matters here. `perspective` and `orthographic`
+// make one, and the functions that use it check it.
+struct Camera {
+    perspective: bool
+    scale: f64  // pixels to a unit of length: at distance 1, or everywhere if orthographic
+    near: f64  // the distance to the near plane
+}
+
+// perspective is a camera whose focal length is focal pixels: half the height
+// of the image over the tangent of half the vertical field of view.
+func perspective(focal: f64, near: f64) -> Camera {
+    return Camera { perspective: true, scale: focal, near: near }
+}
+
+// orthographic is a camera that draws a unit of length as scale pixels. Its
+// near plane may be at the camera or behind it.
+func orthographic(scale: f64, near: f64) -> Camera {
+    return Camera { perspective: false, scale: scale, near: near }
+}
+
+// Limits is how good a sphere must be, and the levels there are to draw.
+struct Limits {
+    tolerance: f64  // the largest error allowed, in pixels
+    least: u32  // the coarsest level
+    most: u32  // the finest level, used even if its error is above tolerance
+}
+
+// depth bounds how far inside the sphere a level's triangles go, as a part of
+// the radius. 0.3 / 4^level is from bench/icosphere. The other term, 2^-23,
+// is for the rounding of f32 vertices, and matters from about level 8.
+func depth(level: u32) -> f64 {
+    part := 0.3f64
+    for i in 0u32..level { part = part * 0.25f64 }
+    return part + 0.00000011920928955078125f64
+}
+
+const infinity: f64 = 1.0f64 / 0.0f64
+
+func check(camera: Camera, center: geometry.Vec3, radius: f64) -> Result[(), Error] {
+    if !math.is_finite(camera.scale) || camera.scale <= 0.0f64 || !math.is_finite(camera.near) { return Err(Error.Camera) }
+    if camera.perspective && camera.near <= 0.0f64 { return Err(Error.Camera) }
+    if !math.is_finite(center.x) || !math.is_finite(center.y) || !math.is_finite(center.z) { return Err(Error.Sphere) }
+    if !math.is_finite(radius) || radius <= 0.0f64 { return Err(Error.Sphere) }
+    return Ok(())
+}
+
+// bound is `error` for checked input. The near plane counts as thicker by
+// margin on both sides.
+func bound(camera: Camera, center: geometry.Vec3, radius: f64, level: u32, margin: f64) -> f64 {
+    distance := -center.z
+    if distance + radius <= camera.near - margin { return 0.0f64 }
+    if distance - radius <= camera.near + margin { return infinity }
+    e := depth(level)
+    if !camera.perspective { return camera.scale * radius * e }
+
+    // The mesh is between the sphere and one of radius k * r, so its outline
+    // is between theirs. Their images differ most at the edge farthest from
+    // the view's axis: by tan(c + a) - tan(c + b), where c is the angle from
+    // the axis to the center, and a and b are the angular radii. This is that
+    // difference without functions of angles, and with no subtraction that
+    // could lose precision. Lengths are in units of the largest, so that
+    // their products stay in range.
+    unit := math.max(distance, math.max(math.abs(center.x), math.abs(center.y)))
+    x := center.x / unit
+    y := center.y / unit
+    z := distance / unit
+    r := radius / unit
+    k := 1.0f64 - e
+    side := sqrt(x * x + y * y)
+    front := (distance - radius) / unit * (z + r)  // z² - r²
+    front_inner := front + r * r * e * (2.0f64 - e)
+    tangent := sqrt(side * side + front)  // from the eye to the outline
+    tangent_inner := sqrt(side * side + front_inner)
+    stretch := (z * tangent + side * r) / front
+    stretch_inner := (z * tangent_inner + side * r * k) / front_inner
+    pixels := camera.scale * r * e * (2.0f64 - e) * stretch * stretch_inner / (tangent_inner + k * tangent)
+    // out of range, at a grazing angle that no image shows
+    if math.is_nan(pixels) { return infinity }
+    return pixels
+}
+
+// error returns an upper bound of the error of a level, in pixels. It is 0
+// for a sphere behind the near plane, which is not drawn, and infinite for
+// one that the plane cuts or touches.
+func error(camera: Camera, center: geometry.Vec3, radius: f64, level: u32) -> Result[f64, Error] {
+    check(camera, center, radius)?
+    if level > icosphere.max_level { return Err(Error.Levels) }
+    return Ok(bound(camera, center, radius, level, 0.0f64))
+}
+
+// first returns the coarsest level within tolerance, or limits.most.
+func first(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits, tolerance: f64, margin: f64) -> u32 {
+    level := limits.least
+    while level < limits.most && bound(camera, center, radius, level, margin) > tolerance { level = level + 1u32 }
+    return level
+}
+
+// choose returns the coarsest level whose error is within the tolerance. If
+// there is none up to limits.most, it returns that.
+func choose(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits) -> Result[u32, Error] {
+    return update(camera, center, radius, limits, limits.most, 0.0f64)
+}
+
+// update is `choose` for a sphere that was drawn at level previous. It
+// refines as soon as choose does, so the error is the same or less. It goes
+// back only when the error of the coarser level is below the tolerance by the
+// part slack, such as 0.2, so that a sphere at a limit does not flicker. A
+// slack of 0 makes it choose.
+//
+// The near plane has the same slack, as a part of the radius. previous may be
+// any number, and the result is always within the limits.
+func update(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits, previous: u32, slack: f64) -> Result[u32, Error] {
+    check(camera, center, radius)?
+    if limits.most > icosphere.max_level || limits.least > limits.most { return Err(Error.Levels) }
+    if !math.is_finite(limits.tolerance) || limits.tolerance <= 0.0f64 { return Err(Error.Tolerance) }
+    if !(slack >= 0.0f64 && slack < 1.0f64) { return Err(Error.Tolerance) }
+
+    coarsest := first(camera, center, radius, limits, limits.tolerance, 0.0f64)
+    if previous <= coarsest { return Ok(coarsest) }
+    held := first(camera, center, radius, limits, limits.tolerance * (1.0f64 - slack), slack * radius)
+    if previous < held { return Ok(previous) }
+    return Ok(held)
+}

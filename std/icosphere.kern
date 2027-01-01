@@ -4,7 +4,7 @@
 //
 // Everything here is safe code over slices the caller supplies: nothing
 // allocates and nothing needs a host. Vertices and indices have the types
-// std/scene writes, and std/refine does the dividing.
+// std/scene writes, and the mesh is the one std/refine would make.
 //
 //     size := icosphere.measure(level)?
 //     icosphere.build(level, radius, vertices, indices, coarse, coarse_indices, work)?
@@ -23,10 +23,11 @@
 //   - All inputs are checked before anything is written. After an Err, every
 //     slice is as it was.
 //
-// The time is O(n log n) in the number of indices. docs/icosphere.md
+// The time is linear in the number of indices. docs/icosphere.md
 // describes the module.
 module icosphere
 
+import "std/mesh"
 import "std/refine"
 import "std/scene"
 
@@ -49,8 +50,8 @@ const min_radius: f32 = 0.000000000000000000000000000000000000011754943508222875
 struct Size {
     vertices: usize  // 10 * 4^level + 2
     indices: usize  // 60 * 4^level, three for each triangle
-    coarse_vertices: usize  // scratch: the vertices of the level before, or 0
-    coarse_indices: usize  // scratch: its indices, and also the Sides of work
+    coarse_vertices: usize  // the vertices of the level before, or 0
+    coarse_indices: usize  // its indices, and also the Sides of work
 }
 
 // measure returns the exact size of every slice build needs.
@@ -92,16 +93,88 @@ func icosahedron(vertices: edit[]scene.Vertex, indices: edit[]u32) {
     for i in 0usize..60usize { indices[i] = faces[i] }
 }
 
-// divide makes one level from the one before, on the unit sphere. refine
-// gives a midpoint the direction of the sum of its ends' normals. On the
-// sphere that is where the midpoint belongs. The caller has checked the
-// sizes, and these meshes are always valid, so refine has nothing to report.
-func divide(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]refine.Side) {
-    match refine.subdivide(vertices, indices, results, refined, work) {
-        Ok(r) => {
-            for i in len(vertices)..r.size.vertices { results[i].position = results[i].normal }
+// midpoint is the number of the vertex halfway between a and b, which share
+// an edge. See divide for first and work.
+func midpoint(a: u32, b: u32, count: usize, first: view[]u32, work: view[]refine.Side) -> u32 {
+    low := a
+    high := b
+    if b < a {
+        low = b
+        high = a
+    }
+    k := usize(first[usize(low)])
+    while work[k].b != high { k = k + 1usize }
+    return u32(count + k)
+}
+
+// divide makes one level from the one before, in place: count vertices and
+// size indices become count + size / 2 and 4 * size. It sets normals only;
+// build derives every position from them at the end.
+//
+// The mesh is the one refine.subdivide makes, with the same numbering and the
+// same rounding. refine has to sort the sides of any mesh. Here it is known
+// that each edge has two sides, which run in opposite directions, and that no
+// vertex has more than six. So the sides that run to the higher vertex are
+// the edges, each once. They are counted into place by their lower vertex,
+// and then only the few that share one are out of order.
+func divide(count: usize, size: usize, vertices: edit[]scene.Vertex, indices: edit[]u32, first: edit[]u32, work: edit[]refine.Side) {
+    // first[v] becomes the place in work of the first edge whose lower end is
+    // v: count them, add up where each vertex's edges end, and fill downwards.
+    for v in 0usize..count { first[v] = 0u32 }
+    for t in 0usize..size / 3usize {
+        a := indices[3usize * t]
+        b := indices[3usize * t + 1usize]
+        c := indices[3usize * t + 2usize]
+        if a < b { first[usize(a)] = first[usize(a)] + 1u32 }
+        if b < c { first[usize(b)] = first[usize(b)] + 1u32 }
+        if c < a { first[usize(c)] = first[usize(c)] + 1u32 }
+    }
+    end := 0u32
+    for v in 0usize..count {
+        end = end + first[v]
+        first[v] = end
+    }
+    for t in 0usize..size / 3usize {
+        corners := [indices[3usize * t], indices[3usize * t + 1usize], indices[3usize * t + 2usize], indices[3usize * t]]
+        for s in 0usize..3usize {
+            from := corners[s]
+            to := corners[s + 1usize]
+            if from < to {
+                place := first[usize(from)] - 1u32
+                first[usize(from)] = place
+                work[usize(place)] = refine.Side { a: from, b: to, corner: 0u32 }
+            }
         }
-        Err(e) => trap()
+    }
+    edges := size / 2usize
+    for i in 1usize..edges {
+        side := work[i]
+        j := i
+        while j > 0usize && refine.before(side, work[j - 1usize]) {
+            work[j] = work[j - 1usize]
+            j = j - 1usize
+        }
+        work[j] = side
+    }
+
+    // A midpoint belongs in the direction of the sum of its ends. They are at
+    // most 64 degrees apart, so the sum is never near zero.
+    for k in 0usize..edges {
+        sum := mesh.unit_normal(vertices[usize(work[k].a)]).add(mesh.unit_normal(vertices[usize(work[k].b)]))
+        vertices[count + k].normal = mesh.narrow(sum.over(sum.length()))
+    }
+    // Triangle t becomes 4t to 4t + 3. Going down, no triangle is overwritten
+    // before it is read.
+    for left in 0usize..size / 3usize {
+        t := size / 3usize - 1usize - left
+        a := indices[3usize * t]
+        b := indices[3usize * t + 1usize]
+        c := indices[3usize * t + 2usize]
+        ab := midpoint(a, b, count, first, work)
+        bc := midpoint(b, c, count, first, work)
+        ca := midpoint(c, a, count, first, work)
+        corners := [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]
+        for j in 0usize..12usize { indices[12usize * t + j] = corners[j] }
     }
 }
 
@@ -113,24 +186,20 @@ func divide(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]sce
 // and coarse_indices and work both hold coarse_indices. Longer slices are
 // fine, and what they hold past that is not touched. Level 0 uses none of
 // the three. What the three contain before a call does not matter, and after
-// it has no meaning.
+// it has no meaning. coarse is checked like the others, but not used.
 func build(level: u32, radius: f32, vertices: edit[]scene.Vertex, indices: edit[]u32, coarse: edit[]scene.Vertex, coarse_indices: edit[]u32, work: edit[]refine.Side) -> Result[Size, Error] {
     size := measure(level)?
     if !scene.finite(radius) || radius < min_radius { return Err(Error.Radius) }
     if len(vertices) < size.vertices || len(indices) < size.indices { return Err(Error.Capacity) }
     if len(coarse) < size.coarse_vertices || len(coarse_indices) < size.coarse_indices || len(work) < size.coarse_indices { return Err(Error.Capacity) }
 
-    // Levels take turns in the two pairs of slices, so that the last is in
-    // the results and the one before it, the largest other, in the scratch.
-    if level % 2u32 == 0u32 { icosahedron(vertices, indices) } else { icosahedron(coarse, coarse_indices) }
+    // Every level starts with the vertices of the one before, so all of them
+    // are made where the last belongs.
+    icosahedron(vertices, indices)
     from := Size { vertices: 12usize, indices: 60usize, coarse_vertices: 0usize, coarse_indices: 0usize }
-    for left in 0u32..level {
-        if (level - left) % 2u32 == 0u32 {
-            divide(vertices[0usize:from.vertices], indices[0usize:from.indices], coarse, coarse_indices, work)
-        } else {
-            divide(coarse[0usize:from.vertices], coarse_indices[0usize:from.indices], vertices, indices, work)
-        }
-        from = measure(left + 1u32)?
+    for done in 0u32..level {
+        divide(from.vertices, from.indices, vertices, indices, coarse_indices, work)
+        from = measure(done + 1u32)?
     }
     for i in 0usize..size.vertices {
         n := vertices[i].normal
