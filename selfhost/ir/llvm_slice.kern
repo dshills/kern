@@ -11,7 +11,7 @@ func sequence_data(o: edit[str.String], fixed: bool, x: usize, i: usize) {
 }
 
 impl Function {
-    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool, rel: RelSite) {
+    func sequence_op(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], proven: bool, narrow: bool, split_index: bool, rel: RelSite) {
         if s.op == Bytes {
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)
@@ -106,6 +106,28 @@ impl Function {
                 trap_call_rel(o, self.trap_file(s), s.at, 0usize, rel)
                 ref(o, "ok", i)
                 o.push_str(":\n")
+            }
+            // Keep the checked sum for traps. Separate address terms let
+            // LLVM fold unrolled offsets into loads even for masked bases.
+            // Neither GEP promises inbounds or changes element alignment.
+            if s.op == IndexPtr && split_index && !narrow {
+                index := self.code.as_view()[s.y]
+                if index.op == Add && index.ty == U64 {
+                    ref(o, "  %indexbase", i)
+                    o.push_str(" = getelementptr ")
+                    type_name(o, s.ty, true)
+                    o.push_str(", ptr ")
+                    sequence_data(o, layout.Kind == Fixed, s.x, i)
+                    ref(o, ", i64 %v", index.x)
+                    o.push(10u8)
+                    result_name(o, i)
+                    o.push_str("getelementptr ")
+                    type_name(o, s.ty, true)
+                    ref(o, ", ptr %indexbase", i)
+                    ref(o, ", i64 %v", index.y)
+                    o.push(10u8)
+                    return
+                }
             }
             if s.op == IndexPtr { result_name(o, i) } else {
                 ref(o, "  %start", i)

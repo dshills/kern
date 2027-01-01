@@ -182,6 +182,8 @@ func test_bounds_fixed_storage() {
     empty := fn.emit(Op(Slice, slice, addr, end, end, at))
     wide := fn.emit(Op(LoadLE, U64, full, one, 0usize, at))
     wrap := fn.emit(Op(LoadLE, U64, full, big, 0usize, at))
+    sum := fn.emit(Op(Add, U64, end, one, 0usize, at))
+    beyond := fn.emit(Op(IndexPtr, Byte, full, sum, 0usize, at))
     past := fn.emit(Op(IndexPtr, Byte, addr, end, 0usize, at))
     reversed := fn.emit(Op(Slice, slice, addr, end, one, at))
     partial := fn.emit(Op(Slice, slice, addr, one, end, at))
@@ -197,11 +199,24 @@ func test_bounds_fixed_storage() {
     expect(!checks.as_view()[reversed].Proven)
     expect(!checks.as_view()[short].Proven)
 
+    // Splitting the address must leave the bounds check on the sum.
+    expect(!checks.as_view()[beyond].Proven)
+    for split in [false, true] {
+        text := str.String.new()
+        fn.sequence_op(text, 0usize, beyond, fn.code.as_view()[beyond], p.Layouts,
+            false, false, split, zero[RelSite]())
+        guard_text := str.String.from("icmp ult i64 %v")
+        ref(guard_text, "", sum)
+        guard_text.push_str(", %len")
+        expect(bulk_has(text, guard_text.as_view()))
+        expect(bulk_has(text, "ptr %indexbase") == split)
+    }
+
     // Only open ranges and failed proofs require the source length.
     for pos in [full, valid, empty, wide, past, partial] {
         text := str.String.new()
         fn.sequence_op(text, 0usize, pos, fn.code.as_view()[pos], p.Layouts,
-            checks.as_view()[pos].Proven, false, zero[RelSite]())
+            checks.as_view()[pos].Proven, false, true, zero[RelSite]())
         with bytes := text.as_view() {
             expect((llvm_position(bytes, "%len") < len(bytes)) == (pos == full || pos == wide || pos == past))
             expect((llvm_position(bytes, "%data") < len(bytes)) == (pos == valid || pos == wide))

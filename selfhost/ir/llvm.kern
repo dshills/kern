@@ -193,7 +193,7 @@ impl Function {
             return
         }
         if (op >= Slice && op <= PrintBytes) || op == IndexPtr || (op >= LoadLE && op <= StoreBE) {
-            self.sequence_op(o, id, i, s, layouts, proven, narrow, rel)
+            self.sequence_op(o, id, i, s, layouts, proven, narrow, options.Optimized && !options.Wasm && !options.Freestanding, rel)
             return
         }
         if op == Decimal || op == FloatNeg || op == ToFloat || op == FromFloat || op == Sqrt || ((op == Divide || op == Rem) && Floating(s.ty)) {

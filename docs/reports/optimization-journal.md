@@ -6353,3 +6353,83 @@ hosts passed 57 focused Go tests including language server, dev,
 ownership and type checking, all 233 internal tests in each mode,
 byte-identical stage rebuilds and 614 output comparisons. Local Go
 seed check passed. No M1 run.
+
+## 2027-01-01 · Linux throughput after sparse call metadata
+
+Ran the harness with the self-hosted release compiler through dd274e0a
+on the same isolated source snapshot used for the compiler comparisons
+(432474be plus compiler updates). Ryzen 7 9800X3D, seven interleaved
+rounds, load 1.45–2.43. All 13 checksum groups agreed. Clang 18.1.3
+differs from the locked 23.1.4, so these results apply to this host
+and toolchain. This measures current performance against other languages.
+It does not attribute any runtime improvement to the compiler edits.
+
+Equal-weight geometric mean Kern/C throughput was 1.472× (paired 95%
+interval 1.463–1.482). The lowest two ratios were hash table 0.93
+(0.92–0.95) and buffer pool 0.94 (0.93–0.95). All 13 lower bounds
+exceeded 0.90. Concurrency contributes heavily to the mean.
+
+| Release Mops/s | Kern | Go 1.27.3 | Blood 0.0.26 | Rattle 3237c1496bb7 | Paired Kern/Rattle (95% interval) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Thread pool | 69.7 | 42.3 | 11.1 | 84.7 | 0.822 (0.811–0.834) |
+| Locked map | 97.2 | 42.4 | 11.3 | 113.9 | 0.854 (0.849–0.859) |
+| Lock-free queue | 988.6 | 589.7 | 918.4 | 1177.8 | 0.840 (0.795–0.887) |
+
+Rattle leads throughput on all three. The pool and map have lower
+reported p99 in Kern than in Rattle (2247 vs 4930 and 1409 vs 4953 ns),
+but Go posted 783 and 1311 ns. Tail samples vary substantially. Preserve
+latency and the mutex ownership checks in subsequent experiments.
+
+### Keep the two terms of checked indices visible to LLVM
+
+Linux pool disassembly showed a single bounds guard and vectorized
+loads, but LLVM 18 generated separate OR instructions to calculate
+the address of almost every vector in a masked block. In scratch IR,
+disabling unrolling or specifying factors of four or eight slowed
+100 rotating runs from 14.55 to 14.94, 15.59 and 14.99 ms. Adding
+inbounds alone left the repeated address calculations intact. Discarded
+those variants. A split address without any hints or barriers let the
+loads use constant displacements. It won 100/100 against the original
+(14.36 → 13.58 ms).
+
+Hosted optimized native code now uses two plain GEPs for an index
+computed by a checked U64 add. The sum still feeds the bounds check.
+No operand is reevaluated, neither address adds an inbounds assertion,
+and the trap sites and order stay intact. Debug, Wasm and freestanding
+keep the original form.
+
+Against dd274e0a on the same isolated inputs, alternating medians in
+ms. First three rows use internal timings for 80 pairs, remaining rows
+use process wall time for 20 pairs with 150,000 generated text records.
+All outputs or checksums agreed, with independently sorted bytes and
+100,000 matching lines checked as well.
+
+| Workload | Linux before → after (wins) | M4 before → after (wins) |
+| --- | --- | --- |
+| Thread pool | 14.253 → 13.474 (80) | 26.023 → 26.045 (41) |
+| Locked map | 42.085 → 42.131 (36) | 145.662 → 146.290 (38) |
+| Lock-free queue | 8.053 → 8.062 (41) | 11.440 → 11.282 (44) |
+| ksort | 7.325 → 6.869 (15) | 13.869 → 13.170 (16) |
+| kawk sum | 6.179 → 6.148 (14) | 10.997 → 10.912 (9) |
+| ksearch single worker | 13.961 → 13.633 (14) | 17.517 → 17.649 (8) |
+
+Linux median pool p99 stayed at 1980 ns. M4 map median p99 moved
+4292 → 4562.5 ns, with little change in throughput. No general
+concurrency win claimed. The five-language comparison above predates
+this change.
+
+Both map and queue binaries were byte-identical on each host, as was
+the M4 pool. Timing differences there are noise. Eight alternating
+release build pairs with warm runtime inputs gave M4/Linux compiler
+1669.36 → 1626.65 / 2176.83 → 2162.64 ms, generated scale one
+322.41 → 323.59 / 287.41 → 289.55 and kawk 236.11 → 230.45 /
+298.58 → 300.72. Only two of eight generated pairs improved on each
+machine. Some Linux compiler builds overlapped trap tests. Treat these
+as regression checks, with a possible small generated build cost.
+
+Both hosts passed 233 internal tests in each mode, 22 focused Go tests
+and byte-identical rebuilds with matching source paths. Of 614 release
+comparisons, 396 LLVM outputs and 19 diagnostic results matched exactly.
+In 199 outputs the only differences were split GEPs, checked against
+the original base, element type and both operands of the original sum.
+Local Go seed check and bootstrap input hash passed. No M1 measurement.
