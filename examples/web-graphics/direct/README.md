@@ -1,7 +1,8 @@
 # Direct scene rendering
 
 This experimental path draws the committed registry of a Kern scene without
-Three.js. The [standard host](../README.md) remains the default.
+Three.js. Try the [offline Flange Assembly](demo/README.md) to pick parts
+and switch renderers. The [standard host](../README.md) remains the default.
 
 Given bytes from a wasm32 module such as the [box](../box/main.kern),
 the following code draws the first frame. The canvas width and height are
