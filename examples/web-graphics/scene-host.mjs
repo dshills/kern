@@ -14,13 +14,13 @@ export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
   profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
-  measure = null, createExtension, readControls, configureRenderer,
+  measure = null, controlExport, createExtension, readControls, configureRenderer,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
   let session, limit, renderer, controls, events, backend, epoch = 0;
   let disposed = false, stopped = false, recovering = false, pending, last, size, resized = true;
-  let pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
+  let control, pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
   const commands = [];
   let summary, homeEye, stepMs = 0, memoryBytes = 0, clampedSeconds = 0;
   const observer = new ResizeObserver(invalidate);
@@ -133,11 +133,12 @@ export function mountScene(element, bytes, {
       const staged = session.step({
         width:size.width,height:size.height,delta,
         controls:profile === 'ORB1' && summary ? readControls?.() : undefined,
-        pointer,pick:next ? undefined : pick,command:next,resize:resized,
+        control,pointer,pick:next ? undefined : pick,command:next,resize:resized,
         eye:camera.position.toArray(),target:(controls?.target ?? view.target).toArray(),
       }, timing);
       const cameraChanged = view.apply(staged.records);
       staged.commit();
+      control = undefined;
       if (cameraChanged) {
         homeEye = camera.position.toArray();
         if (controls) {
@@ -163,7 +164,7 @@ export function mountScene(element, bytes, {
     }
     if (typeof TESTING !== 'undefined' && TESTING && timing) measure({...timing,cpu:submit-begin,submit:performance.now()-submit,now,bytes:lastBytes});
     if (summary && !restore) onSummary(summary);
-    if (!paused || commands.length || pick) request();
+    if (!paused || commands.length || pick || control !== undefined) request();
   }
   function frame(now) {
     pending = undefined;
@@ -284,7 +285,7 @@ export function mountScene(element, bytes, {
         throw Object.assign(Error('Model '+model.id+': '+e.message),{code:'ASSET',id:model.id});
       }
     }
-    session = openScene(bytes,{target,assets:assets.keys(),profile,seed,createExtension});
+    session = openScene(bytes,{target,assets:assets.keys(),profile,seed,controlExport,createExtension});
     memoryBytes = session.memoryBytes;
     observer.observe(element);
     document.addEventListener('visibilitychange', () => {
@@ -298,6 +299,7 @@ export function mountScene(element, bytes, {
   return {
     dispose,
     command,
+    setControl(value) { if (controlExport && !stopped) { control = value; request(); } },
     focus,
     home() { focus(homeEye,view.target.toArray()); },
     reset() { controls?.reset(); invalidate(); },

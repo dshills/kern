@@ -23,7 +23,7 @@ function checkPick(pick, registry) {
 
 // One allocation, then one call per step. Keep the last committed CPU scene
 // available on failure. A rejected step may already have advanced Wasm state.
-export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42, createExtension} = {}) {
+export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42, controlExport, createExtension} = {}) {
   const met = profile === 'MET1';
   const orb = profile === 'ORB1';
   const versionExpected = orb ? 3 : met ? 2 : 1;
@@ -34,11 +34,18 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
     if (profile !== undefined && !met && !orb) throw Error('Unknown scene profile');
     const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes);
     const exports = WebAssembly.Module.exports(module);
-    if (exports.length !== 5 || exports.some(({name, kind}) =>
-        name === 'memory' ? kind !== 'memory' : kind !== 'function' || !Object.hasOwn(args, name))) {
+    // An opted-in scene may accept one u32 control through a separate setter.
+    if (controlExport !== undefined && (profile !== undefined || typeof controlExport !== 'string' ||
+        !controlExport || controlExport === 'memory' || Object.hasOwn(args, controlExport))) {
+      throw Error('Invalid scene control export');
+    }
+    const signatures = controlExport ? {...args, [controlExport]: ['usize', 'u32']} : args;
+    const returns = controlExport ? {...results, [controlExport]: 'i32'} : results;
+    if (exports.length !== (controlExport ? 6 : 5) || exports.some(({name, kind}) =>
+        name === 'memory' ? kind !== 'memory' : kind !== 'function' || !Object.hasOwn(signatures, name))) {
       throw Error('Expected scene protocol v' + versionExpected + ' exports');
     }
-    library = openLibrary(module, args, target, results);
+    library = openLibrary(module, signatures, target, returns);
     code = 'TRAP';
     const version = library.call('scene_version');
     if (version !== versionExpected) {
@@ -89,9 +96,16 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
       encodeInput(bytes.subarray(inputSize-80), values);
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now()-timing.input;
       checkPick(values.pick, registry);
+      if (values.control !== undefined && (!controlExport || !Number.isInteger(values.control) ||
+          values.control < 0 || values.control > 0xffffffff)) throw Error('Invalid scene control');
       code = 'TRAP';
       const start = met ? performance.now() : 0;
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.generation = performance.now();
+      if (controlExport && values.control !== undefined &&
+          library.call(controlExport, state, values.control) !== 0) {
+        code = 'FRAME';
+        throw Error('Rejected scene control');
+      }
       const length = library.call('scene_step', state, input, output, capacity);
       const elapsed = met ? performance.now() - start : 0;
       if (typeof TESTING !== 'undefined' && TESTING && timing) {

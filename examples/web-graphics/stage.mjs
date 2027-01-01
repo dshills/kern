@@ -5,7 +5,9 @@ const params = new URLSearchParams(location.search);
 const samples = [];
 function measure(sample) { if (samples.length<1200) samples.push(sample); }
 if (TESTING && params.has('benchmark')) measure.fixedDelta = 1/60;
+const cutaway = typeof CUTAWAY !== "undefined" && CUTAWAY;
 const host = mountScene($('stage'), decode(SCENE_BYTES), {
+  controlExport:cutaway ? 'flange_cutaway' : undefined,
   models:SCENE_MODELS, target:SCENE_TARGET, mode:params.get('renderer') || 'auto', paused,
   onStatus({backend,target,reason}) {
     $('status').textContent = '● '+backend.toUpperCase()+'  /  '+target;
@@ -29,5 +31,21 @@ function pause(value) {
 pause(paused);
 $('play').onclick=()=>pause(!paused);
 $('reset').onclick=()=>host.reset();
+if (cutaway) {
+  const panel = document.createElement('div');
+  panel.style.cssText = 'pointer-events:auto;margin-top:16px;max-width:265px;accent-color:#98efd1';
+  panel.innerHTML = `<label style="display:block;padding:6px 0"><input type="checkbox" autocomplete="off"> Cutaway</label>
+    <label>Cut angle <span aria-hidden="true">0°</span>
+    <input type="range" min="0" max="359" value="0" disabled autocomplete="off"
+      style="display:block;width:100%;height:32px;margin:0" aria-valuetext="0 degrees"></label>`;
+  const [toggle, angle] = panel.querySelectorAll('input');
+  panel.oninput = () => {
+    angle.disabled = !toggle.checked;
+    panel.querySelector('span').textContent = angle.value+'°';
+    angle.setAttribute('aria-valuetext', angle.value+(angle.value==='1'?' degree':' degrees'));
+    host.setControl(toggle.checked ? angle.valueAsNumber : 360);
+  };
+  document.querySelector('article').append(panel);
+}
 window.addEventListener('pagehide',e=>{ if (!e.persisted) host.dispose(); });
 if (TESTING) Object.assign(window,{host,samples});

@@ -18,7 +18,16 @@ extern "C" func scene_output_bytes() -> u32
 extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32
 ```
 
-The first three are pure queries. Require version 1, state size at most
+An application may explicitly opt into one additional named control setter
+on both sides of the v1 interface. The host must then require that exact
+export with signature `(state: RawPtr[u8], value: u32) -> i32`. A control
+update uses the same state allocation as the following `scene_step` and
+runs immediately before it. Zero means success. A nonzero return rejects
+the frame. The host may coalesce pending updates to the latest value,
+including zero. The 80-byte input layout and pick semantics stay unchanged.
+Without this opt-in, hosts still reject additional exports.
+
+The first three scene functions are pure queries. Require version 1, state size at most
 16 MiB and output size in [16, 16777216]. Allocate once in newly grown
 memory, with distinct 16-byte-aligned ranges for zero-initialized state
 (reserve at least 16 bytes), 80 input bytes and the requested output.

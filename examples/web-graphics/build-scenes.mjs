@@ -9,7 +9,7 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
-  title:{type:'string'}, guide:{type:'string'},
+  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
@@ -39,7 +39,7 @@ async function pack(name,title,guide) {
   if (!args.module) execFileSync(kern,['build','--target='+target,'--opt=release','-o',path],{cwd,stdio:'inherit'});
   const wasm = readFileSync(path);
   // Check the ABI, storage and initial asset references before publishing.
-  const session = openScene(wasm,{target,assets:assets.map(a=>a.id)});
+  const session = openScene(wasm,{target,controlExport:args.cutaway ? 'flange_cutaway' : undefined,assets:assets.map(a=>a.id)});
   session.step({width:1200,height:780}).commit();
   session.dispose();
   const inventory = {target,bytes:wasm.length,sha256:createHash('sha256').update(wasm).digest('hex'),
@@ -49,7 +49,7 @@ async function pack(name,title,guide) {
     const result = await build({
       absWorkingDir:here,entryPoints:['stage.mjs'],bundle:true,write:false,
       minify:true,target:'es2022',format:'iife',
-      define:{SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
+      define:{CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
         SCENE_MODELS:JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
     });
     const page = template.replace('<button id="play"',name==='box'?'<button hidden id="play"':'<button id="play"')

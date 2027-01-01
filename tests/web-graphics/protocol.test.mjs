@@ -264,21 +264,37 @@ test('64 MiB aggregate limit across frames, and reclamation on removal', () => {
 // Small wasm32 protocol probes for paths a well-formed Kern adapter won't
 // exercise. All section sizes and literal operands fit a single LEB byte.
 function probe({version = 1, size = 0, capacity = 32, maxPages = 2,
-    name = 'scene_step', ptrType = 127, code = [0x41, 16]} = {}) {
+    control = false, name = 'scene_step', ptrType = 127, code = [0x41, 16]} = {}) {
   const block = data => [data.length, ...data];
   const text = name => block([...Buffer.from(name)]);
   const section = (id, ...data) => [id, ...block(data)];
   const fn = bytes => block([0, ...bytes, 0x0b]);
   const names = ['scene_version','scene_state_bytes','scene_output_bytes',name];
+  if (control) names.push('set_value');
   return Uint8Array.of(
     0,97,115,109,1,0,0,0,
     ...section(0, ...text('kern.abi'), 2),
-    ...section(1, 2, 96,0,1,127, 96,4,ptrType,ptrType,ptrType,127,1,127),
-    ...section(3, 4,0,0,0,1),
+    ...section(1, 3, 96,0,1,127, 96,4,ptrType,ptrType,ptrType,127,1,127, 96,2,127,127,1,127),
+    ...section(3, names.length,0,0,0,1, ...control ? [2] : []),
     ...section(5, 1,1,1,maxPages),
-    ...section(7, 5, ...text('memory'),2,0, ...names.flatMap((name,i) => [...text(name),0,i])),
-    ...section(10, 4, ...[version,size,capacity].flatMap(n => fn([0x41,n])), ...fn(code)));
+    ...section(7, names.length + 1, ...text('memory'),2,0, ...names.flatMap((name,i) => [...text(name),0,i])),
+    ...section(10, names.length, ...[version,size,capacity].flatMap(n => fn([0x41,n])), ...fn(code),
+      ...control ? fn([0x20,1]) : [])); // Setter returns the supplied value.
 }
+
+test('v1 control setter requires explicit opt-in and validates u32 before calling Wasm', () => {
+  const bytes = probe({control:true, code:[0x00]}); // scene_step traps if reached
+  const options = {controlExport:'set_value'};
+  assert.throws(() => openScene(bytes), {code:'MODULE'});
+  assert.throws(() => openScene(probe(), options), {code:'MODULE'});
+  assert.throws(() => openScene(bytes, {controlExport:'other'}), {code:'MODULE'});
+  const run = control => openScene(bytes, options).step({width:1, height:1, control});
+  for (const invalid of [-1, 0.5, NaN, 2**32, null]) {
+    assert.throws(() => run(invalid), {code:'FRAME', message:'Invalid scene control'});
+  }
+  assert.throws(() => run(0xffffffff), {code:'FRAME', message:'Rejected scene control'});
+  assert.throws(() => run(0), {code:'TRAP'});
+});
 
 test('session checks exact interface, version, storage and growth before stepping', () => {
   for (const args of [{name:'other'}, {ptrType:126}, {version:2}]) {
