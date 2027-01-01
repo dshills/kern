@@ -171,6 +171,9 @@ func sweepXYCases() []sweepXYCase {
 	}
 	section := [][2]float64{{-0.34, -0.14}, {-0.44, 0.14}, {-0.38, 0.42}, {-0.16, 0.62}, {0.16, 0.62}, {0.38, 0.42}, {0.44, 0.14}, {0.34, -0.14}}
 	add(sweepXYCase{sweepCase: sweepCase{name: "arch", points: arch, tangents: ahead, profile: section, ring: true, caps: true}, upright: true, at: rib, limit: 0.0005}, taper)
+	// More sides than std/sweep makes at a time, on frames that turn by another
+	// angle at each station while the path says that they do not turn.
+	add(sweepXYCase{sweepCase: sweepCase{name: "round arch", points: arch, tangents: ahead, profile: sweepRing(12, 0.5), ring: true, caps: true, crease: 1}, upright: true, round: true, at: rib, limit: 0.0005}, taper)
 	return cases
 }
 
