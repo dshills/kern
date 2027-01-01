@@ -10,6 +10,12 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ### Changed
 
+- The internal methods of `std/sync` are now private to that module.
+  Calling `Channel.put`, `Channel.pop`, `RwLock.read_unlock`,
+  `RwLock.write_unlock` or another lock or wait helper from a program is
+  `NAME_PRIVATE`. Safe code could use them to read an empty channel slot or
+  release a lock that another thread held. Use `send`, `recv` and their
+  `try_` forms, and `with` on `read` or `write`.
 - String keys with common prefixes now spread more evenly across hash
   tables. String map and set iteration order can change, including in
   serialized output such as compacted kvstore logs. Sort keys first when

@@ -68,6 +68,7 @@ impl Typing {
             i := self.advance_member(cursor)
             kind := self.members.get(i).kind
             if kind == syntax.N_FUNC && self.members.get(i).receiver != static_call {
+                if self.private_method(mid, owner, self.members.get(i).name.as_view()) { continue }
                 method := 2usize
                 if static_call { method = 3usize }
                 items.typed(self.members.get(i).name.as_view(), method, self, self.members.get(i).ty)

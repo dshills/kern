@@ -1,0 +1,7 @@
+//! expect: reject NAME_PRIVATE
+//! twin: sync_private_method_ok
+// A Channel's queue helpers rely on the lock their caller holds, so they
+// are private to std/sync (spec/types.md §1).
+module m
+import "std/sync"
+func take_one(ch: view[sync.Channel[u64]]) -> u64 { return ch.pop() }   // NAME_PRIVATE

@@ -1,0 +1,11 @@
+//! phase: 1
+//! expect: accept
+// The accepting twin: the public operations, and accesses whose release is
+// generated in this module although read_unlock and write_unlock are private.
+module m
+import "std/sync"
+func take_one(ch: view[sync.Channel[u64]]) -> Option[u64] { return ch.try_recv() }
+func bump(lock: view[sync.RwLock[u64]]) -> u64 {
+    with w := lock.write() { w = w + 1u64 }
+    with r := lock.read() { return r }
+}

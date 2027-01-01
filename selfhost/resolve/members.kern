@@ -136,6 +136,24 @@ impl Typing {
         return self.members.len()
     }
 
+    // std/sync's types use these methods among themselves: each relies on
+    // a lock the caller holds or on one step of a wait protocol. Generated
+    // releases select their member directly and do not ask. The reference
+    // compiler holds the same list (MethodPrivate in resolve/exprs.go).
+    func private_method(view self, mid: usize, key: usize, name: view[]u8) -> bool {
+        if key >= self.symbols.len() { return false }
+        owner := self.symbols.as_view()[key]
+        if !owner.sync_struct || owner.mid == mid { return false }
+        if self.labels.get(key).equals("RwLock") {
+            return str.equal(name, "read_unlock") || str.equal(name, "write_unlock") ||
+                str.equal(name, "changed") || str.equal(name, "sleep")
+        }
+        if !self.labels.get(key).equals("Channel") { return false }
+        return str.equal(name, "acquire") || str.equal(name, "unlock") || str.equal(name, "gave") || str.equal(name, "took") ||
+            str.equal(name, "await_item") || str.equal(name, "await_item_ns") || str.equal(name, "await_space") ||
+            str.equal(name, "put") || str.equal(name, "pop") || str.equal(name, "room") || str.equal(name, "some")
+    }
+
     func member(edit self, f: view[Unit], site: usize, owner: usize, name: view[]u8, kind: u32, errors: edit[Diagnostics]) -> usize {
         actual := self.value(owner)
         i := self.member_index(self.owner_key(actual), name, kind)

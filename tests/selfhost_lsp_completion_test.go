@@ -173,6 +173,45 @@ func main() -> i32 {
 	c.stopNavigation()
 }
 
+// The helpers std/sync keeps to itself (spec/types.md §1) are not offered.
+func TestSelfhostLSPCompletionSyncInternals(t *testing.T) {
+	const src = `module app
+import "std/sync"
+func f(ch: view[sync.Channel[u64]], lock: view[sync.RwLock[u64]]) {
+    ch.close()
+    with r := lock.read() { print_u64(r) }
+}
+`
+	dir := t.TempDir()
+	uri := lsp.URIOf(filepath.Join(dir, "app.kern"))
+	c := openNavigation(t, dir, uri, src)
+	for _, tc := range []struct {
+		text, end string
+		want, not []string
+	}{
+		{"ch.close", "close", []string{"send", "recv", "close"}, []string{"put", "pop", "acquire", "unlock", "room"}},
+		{"lock.read", "read", []string{"read", "write"}, []string{"read_unlock", "write_unlock", "changed", "sleep"}},
+	} {
+		var list lsp.CompletionList
+		c.navigate("completion", navToken(t, uri, src, tc.text, tc.end), false, &list)
+		var got []string
+		for _, item := range list.Items {
+			got = append(got, item.Label)
+		}
+		for _, name := range tc.want {
+			if !slices.Contains(got, name) {
+				t.Errorf("%s: missing %s in %q", tc.text, name, got)
+			}
+		}
+		for _, name := range tc.not {
+			if slices.Contains(got, name) {
+				t.Errorf("%s: %s should not be offered", tc.text, name)
+			}
+		}
+	}
+	c.stopNavigation()
+}
+
 func TestSelfhostLSPCompletionRechecksImports(t *testing.T) {
 	const lib = `module lib
 struct Pair { Left: u64 }

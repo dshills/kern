@@ -255,7 +255,7 @@ func (s *Server) memberItems(prog *resolve.Program, mod *resolve.Module, file *a
 		}
 	}
 	for name, fd := range td.Methods {
-		if hasSelf(fd) {
+		if hasSelf(fd) && !resolve.MethodPrivate(td, name, mod) {
 			add(name, ciMethod, fd.Type.String())
 		}
 	}

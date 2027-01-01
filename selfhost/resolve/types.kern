@@ -68,6 +68,7 @@ struct SymbolType {
     packed_record: bool
     foreign: bool
     map_in: bool
+    sync_struct: bool
     send_if: usize
     share_if: usize
     interior: bool
@@ -203,6 +204,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
             info.foreign = d.kind == syntax.N_FUNC && f.ast.child(n, 6usize) != 0usize && f.ast.child(n, 5usize) == 0usize
             info.prelude = f.standard && f.mid == 0usize
             if d.kind == syntax.N_PARAM { info.convention = usize(f.ast.number(n)) }
+            info.sync_struct = f.standard && d.kind == syntax.N_STRUCT && str.equal(f.ast.module_name(), "sync")
             info.map_in = f.standard && d.kind == syntax.N_STRUCT && str.equal(f.ast.module_name(), "map") && str.equal(f.ast.spelling(n), "MapIn")
             if implicit_self {
                 c.labels.push(str.String.from("Self"))

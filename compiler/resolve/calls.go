@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -257,7 +258,8 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 				return c.callValue(sc, x, info, valueOf(ft))
 			}
 			c.errorf("NAME_UNRESOLVED", fn.Pos, "%s has no method %s", td.Name, fn.Name)
-			if s := nearest(fn.Name, keys(td.Methods)); s != "" {
+			names := slices.DeleteFunc(keys(td.Methods), func(name string) bool { return MethodPrivate(td, name, c.m) })
+			if s := nearest(fn.Name, names); s != "" {
 				// the field expression spans the receiver too; the name is its tail
 				c.fix(diag.Replace(c.file, diag.Span{Start: fn.End - len(fn.Name), End: fn.End}, s))
 			}
@@ -266,6 +268,9 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		if len(m.Params) == 0 || !m.Params[0].Self {
 			c.errorf("TYPE_MISMATCH", fn.Pos, "%s.%s is not a method", td.Name, fn.Name)
 			return &Bad{}
+		}
+		if MethodPrivate(td, fn.Name, c.m) {
+			c.errorf("NAME_PRIVATE", fn.Pos, "method %s is private to module %s", fn.Name, td.Module)
 		}
 		info.Method = true
 		recvArgs := map[string]Type{"Self": vt}

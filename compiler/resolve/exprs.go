@@ -1059,6 +1059,31 @@ func fieldPrivate(n *Named, name, from string) bool {
 	return !isExported(name)
 }
 
+// syncInternals lists the methods of std/sync that its types use among
+// themselves (spec/types.md §1). Each relies on a lock the caller holds or
+// on one step of a wait protocol, neither of which a caller outside the
+// module can establish. TestSyncMethodVisibility requires every method of
+// these types to be classified; selfhost/resolve/members.kern holds the
+// same list.
+var syncInternals = map[string]map[string]bool{
+	"RwLock": {"read_unlock": true, "write_unlock": true, "changed": true, "sleep": true},
+	"Channel": {
+		"acquire": true, "unlock": true, "gave": true, "took": true,
+		"await_item": true, "await_item_ns": true, "await_space": true,
+		"put": true, "pop": true, "room": true, "some": true,
+	},
+}
+
+// MethodPrivate reports whether method name of td cannot be named from
+// module from. The compiler's own calls (a release accessor's release, a
+// destructor) are not lookups by name and do not ask.
+func MethodPrivate(td *TypeDecl, name string, from *Module) bool {
+	if !td.Std || td.Module != "sync" || from != nil && from.Std && from.Name == td.Module {
+		return false
+	}
+	return syncInternals[td.Name][name]
+}
+
 // tagField is a handle's identity tag, present in debug builds only.
 const tagField = "phantom_tag"
 

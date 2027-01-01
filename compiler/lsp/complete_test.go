@@ -101,6 +101,29 @@ func TestCompletion(t *testing.T) {
 	}
 }
 
+// The helpers std/sync keeps to itself (spec/types.md §1) are not offered.
+func TestCompletionSyncInternals(t *testing.T) {
+	const src = `module main
+import "std/sync"
+func f(ch: view[sync.Channel[u64]], lock: view[sync.RwLock[u64]]) {
+    ch.close()
+    with r := lock.read() { print_u64(r) }
+}
+`
+	dir := writeTree(t, map[string]string{"main.kern": src})
+	uri := URIOf(filepath.Join(dir, "main.kern"))
+	c := start(t, Options{})
+	c.initialize(nil, true)
+	c.open(uri, src)
+	hasItems(t, "ch.", c.completeItems(uri, pos(src, "ch.close", 0, 3)),
+		[]string{"send", "recv", "close"}, []string{"put", "pop", "acquire", "unlock", "room"})
+	hasItems(t, "lock.", c.completeItems(uri, pos(src, "lock.read", 0, 5)),
+		[]string{"read", "write"}, []string{"read_unlock", "write_unlock", "changed", "sleep"})
+	if s := c.stop(); s != 0 {
+		t.Errorf("status %d", s)
+	}
+}
+
 // completeItems is complete with each label's detail.
 func (c *client) completeItems(uri string, p Position) map[string]string {
 	c.t.Helper()

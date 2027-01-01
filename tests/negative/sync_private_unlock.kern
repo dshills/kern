@@ -1,0 +1,7 @@
+//! expect: reject NAME_PRIVATE
+//! twin: sync_private_method_ok
+// Ending another holder's write would let two edits of one value coexist,
+// so a lock's release is private to std/sync (spec/types.md §1).
+module m
+import "std/sync"
+func steal(lock: view[sync.RwLock[u64]]) { lock.write_unlock() }   // NAME_PRIVATE

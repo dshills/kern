@@ -156,6 +156,9 @@ impl Typing {
                     f.error(at, "TYPE_MISMATCH", "wrong receiver for method", errors)
                     return zero[Selection]()
                 }
+                // Report the access, then type the call so its arguments
+                // and result do not produce follow-on errors.
+                if self.private_method(f.mid, key, name) { f.error(n, "NAME_PRIVATE", name, errors) }
                 result := self.select_member(f, site, recv, method, errors)
                 if kind == syntax.N_FUNC || static_call {
                     with call := self.call_modes.at(self.offset + site) {

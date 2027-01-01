@@ -192,6 +192,30 @@ func use() -> RETURN { p := Pair[i64, bool] { a: 1i64, b: true }; return p.first
 		}
 		check(t, "import \"std/time\"\nfunc f() { n := now_ns(); x := time.nanos(n); v := Vec[u64].new() }", "")
 	})
+	t.Run("sync internal methods", func(t *testing.T) {
+		for _, body := range []string{
+			"func f(c: view[sync.Channel[u64]]) { c.put(1u64) }",
+			"func f(c: view[sync.Channel[u64]]) -> u64 { return c.pop() }",
+			"func f[T](c: view[sync.Channel[T]]) -> T { return c.pop() }",
+			"func f(c: view[sync.Channel[u64]]) { c.unlock() }",
+			"func f(c: view[sync.Channel[u64]]) { c.acquire() }",
+			"func f(c: view[sync.Channel[u64]]) { c.gave() }",
+			"func f(c: view[sync.Channel[u64]]) { c.took() }",
+			"func f(c: view[sync.Channel[u64]]) { c.await_item(1u32) }",
+			"func f(c: view[sync.Channel[u64]]) { c.await_item_ns(1u32, 1u64) }",
+			"func f(c: view[sync.Channel[u64]]) { c.await_space(1u32) }",
+			"func f(c: view[sync.Channel[u64]]) { c.room() }",
+			"func f(c: view[sync.Channel[u64]]) { c.some() }",
+			"func f(l: view[sync.RwLock[u64]]) { l.read_unlock() }",
+			"func f(l: view[sync.RwLock[u64]]) { l.changed() }",
+			"func f(l: view[sync.RwLock[u64]]) { l.sleep(1u32) }",
+			"func f(l: view[sync.RwLock[u64]]) { unsafe { l.write_unlock() } }",
+		} {
+			check(t, "import \"std/sync\"\n"+body, "NAME_PRIVATE")
+		}
+		check(t, "import \"std/sync\"\nfunc f(c: view[sync.Channel[u64]]) { c.putt(1u64) }", "NAME_UNRESOLVED")
+		check(t, "struct Channel { n: u64 }\nimpl Channel { func pop(view self) -> u64 { return self.n } }\nfunc f(c: view[Channel]) -> u64 { return c.pop() }", "")
+	})
 	t.Run("control transfers", func(t *testing.T) {
 		for _, tc := range []struct{ name, body, code string }{
 			{"break", "func f() { break }", "TYPE_MISMATCH"},
