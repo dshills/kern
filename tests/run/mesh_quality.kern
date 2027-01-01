@@ -1,0 +1,333 @@
+//! phase: 6
+//! expect: output mesh_quality
+// std/mesh quality: exact cutoffs, both ends of the f32 range, winding,
+// normals that agree for the wrong reason, and rejected inputs.
+module t
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+// The neighbours of a positive normal f64. step times x is 0.6 to 1.2 of the
+// gap between neighbours there, which rounds to one of them.
+const step: f64 = 0.00000000000000013322676295501878f64
+func above(x: f64) -> f64 { return x + x * step }
+func below(x: f64) -> f64 { return x - x * step }
+
+// The ends of the positive f32 range.
+const least: f32 = 0.0000000000000000000000000000000000000000000014012984643f32
+const greatest: f32 = 340282346638528859811704183484516925440.0f32
+
+func face() -> [3]u32 { return [0u32, 1u32, 2u32] }
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) <= 0.000000000000001f64 }
+
+func at(x: f32, y: f32, z: f32, normal: scene.Vec3) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), normal) }
+
+func up() -> scene.Vec3 { return scene.xyz(0.0f32, 0.0f32, 1.0f32) }
+
+func anything() -> mesh.Limits { return mesh.Limits { height: 0.0f64, smallest: 0.0f64, largest: math.pi, lean: math.pi } }
+
+// measured stops the test if the triangle has no shape.
+func measured(v: [3]scene.Vertex) -> mesh.Shape {
+    match mesh.shape(v[0usize], v[1usize], v[2usize]) {
+        Some(s) => return s
+        None => trap()
+    }
+}
+
+func has_shape(v: [3]scene.Vertex) -> bool {
+    match mesh.shape(v[0usize], v[1usize], v[2usize]) {
+        Some(s) => return true
+        None => return false
+    }
+}
+
+func lean(v: [3]scene.Vertex) -> f64 {
+    match measured(v).lean {
+        Some(x) => return x
+        None => return -1.0f64
+    }
+}
+
+func show(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, limits: mesh.Limits) {
+    print_str(label)
+    match mesh.quality(vertices, indices, limits) {
+        Ok(q) => {
+            put(" triangles ", q.triangles)
+            put(" degenerate ", q.degenerate)
+            put(" slivers ", q.slivers)
+            put(" sharp ", q.sharp)
+            put(" blunt ", q.blunt)
+            put(" leaning ", q.leaning)
+            put(" unchecked ", q.unchecked)
+        }
+        Err(e) => {
+            match e {
+                Limits => print_str(" limits")
+                Mesh(m) => {
+                    match m {
+                        Length => print_str(" length")
+                        Index => print_str(" index")
+                        NonFinite => print_str(" non-finite")
+                        Normal => print_str(" normal")
+                        Capacity => print_str(" capacity")
+                    }
+                }
+            }
+        }
+    }
+    println()
+}
+
+// one is the fault counts of a single triangle as the digits of a number:
+// slivers, sharp, blunt, leaning.
+func one(v: [3]scene.Vertex, limits: mesh.Limits) -> usize {
+    indices := face()
+    match mesh.quality(v, indices, limits) {
+        Ok(q) => return 1000usize * q.slivers + 100usize * q.sharp + 10usize * q.blunt + q.leaning
+        Err(e) => return 9999usize
+    }
+}
+
+// flag is the same number from shape and faults.
+func flag(v: [3]scene.Vertex, limits: mesh.Limits) -> usize {
+    f := mesh.faults(measured(v), limits)
+    n := 0usize
+    if f.sliver { n = n + 1000usize }
+    if f.sharp { n = n + 100usize }
+    if f.blunt { n = n + 10usize }
+    if f.leaning { n = n + 1usize }
+    return n
+}
+
+func flags(label: view[]u8, v: [3]scene.Vertex, limits: mesh.Limits, want: usize) { check(label, one(v, limits) == want && flag(v, limits) == want) }
+
+// right has legs along x and y, both s long.
+func right(s: f32) -> [3]scene.Vertex { return [at(0.0f32, 0.0f32, 0.0f32, up()), at(s, 0.0f32, 0.0f32, up()), at(0.0f32, s, 0.0f32, up())] }
+
+// over has an edge from 0 to s along x, and a third corner at height h.
+func over(s: f32, x: f32, h: f32) -> [3]scene.Vertex { return [at(0.0f32, 0.0f32, 0.0f32, up()), at(s, 0.0f32, 0.0f32, up()), at(x, h, 0.0f32, up())] }
+
+func cutoffs() {
+    // Powers of two, so the height is exactly 1/64 of the longest edge.
+    thin := over(1.0f32, 0.5f32, 0.015625f32)
+    limits := anything()
+    limits.height = 0.015625f64
+    check("height is exact", measured(thin).height == limits.height)
+    flags("height at its limit passes", thin, limits, 0usize)
+    limits.height = above(0.015625f64)
+    flags("height just below it does not", thin, limits, 1000usize)
+    flags("nor the next f32 down", over(1.0f32, 0.5f32, 0.01562499906867742538f32), mesh.Limits { height: 0.015625f64, smallest: 0.0f64, largest: math.pi, lean: math.pi }, 1000usize)
+
+    // Angles are rounded, so take the limits from the measured values.
+    s := measured(right(1.0f32))
+    check("45 and 90 degrees", near(s.smallest, math.pi / 4.0f64) && near(s.largest, math.pi / 2.0f64) && near(s.height, 0.5f64))
+    limits = anything()
+    limits.smallest = s.smallest
+    limits.largest = s.largest
+    flags("angles at their limits pass", right(1.0f32), limits, 0usize)
+    limits.smallest = above(s.smallest)
+    flags("smallest just below", right(1.0f32), limits, 100usize)
+    limits.smallest = s.smallest
+    limits.largest = below(s.largest)
+    flags("largest just above", right(1.0f32), limits, 10usize)
+
+    // One normal level with the face, and exactly a quarter turn from it.
+    level := right(1.0f32)
+    level[2usize].normal = scene.xyz(1.0f32, 0.0f32, 0.0f32)
+    check("a quarter turn is exact", lean(level) == math.pi / 2.0f64)
+    limits = anything()
+    limits.lean = math.pi / 2.0f64
+    flags("lean at its limit passes", level, limits, 0usize)
+    limits.lean = below(math.pi / 2.0f64)
+    flags("lean just above", level, limits, 1usize)
+    limits.lean = math.pi / 2.0f64
+    level[2usize].normal = scene.xyz(1.0f32, 0.0f32, -0.0000001f32)
+    flags("a hair past level", level, limits, 1usize)
+    flat := right(1.0f32)
+    limits.lean = 0.0f64
+    flags("no lean passes a limit of 0", flat, limits, 0usize)
+
+    // mesh.flat is 2^-20, fixed, and a limit of 0 does not lower it.
+    edge := 0.00000095367431640625f32
+    check("2^-20 is degenerate", !has_shape(over(1.0f32, 0.5f32, edge)))
+    check("the next f32 is not", has_shape(over(1.0f32, 0.5f32, edge * 1.00000011920928955078125f32)))
+}
+
+func kinds() {
+    limits := mesh.Limits { height: 0.01f64, smallest: 0.02f64, largest: 3.0f64, lean: 1.0f64 }
+    // A needle has one short edge, and a cap one angle near a half turn.
+    flags("needle", [at(0.0f32, 0.0f32, 0.0f32, up()), at(1.0f32, 0.0f32, 0.0f32, up()), at(1.0f32, 0.005f32, 0.0f32, up())], limits, 1100usize)
+    flags("cap", over(1.0f32, 0.5f32, 0.005f32), limits, 1110usize)
+    flags("height alone", over(1.0f32, 0.5f32, 0.015f32), mesh.Limits { height: 0.02f64, smallest: 0.02f64, largest: 3.1f64, lean: 1.0f64 }, 1000usize)
+    equal := over(1.0f32, 0.5f32, 0.8660254037844386f32)
+    s := measured(equal)
+    check("equilateral", math.abs(s.smallest - math.pi / 3.0f64) < 0.0000001f64 && math.abs(s.largest - math.pi / 3.0f64) < 0.0000001f64)
+    flags("equilateral passes", equal, limits, 0usize)
+}
+
+func same_shape(a: mesh.Shape, b: mesh.Shape) -> bool { return a.height == b.height && a.smallest == b.smallest && a.largest == b.largest }
+
+func scales() {
+    // Scaling by a power of two that keeps every digit changes nothing.
+    want := measured(right(1.0f32))
+    s := least
+    same := true
+    for i in 0usize..276usize {
+        v := right(s)
+        if !same_shape(measured(v), want) || lean(v) != 0.0f64 { same = false }
+        s = s * 2.0f32
+    }
+    check("2^-149 to 2^126", same)
+    huge := greatest
+    span := [at(-huge, -huge, -huge, up()), at(huge, -huge, -huge, up()), at(-huge, huge, -huge, up())]
+    wide := measured(span)
+    check("across the whole range", near(wide.height, want.height) && near(wide.smallest, want.smallest) && near(wide.largest, want.largest) && lean(span) == 0.0f64)
+    // Too small for its square to be an f32, and still a sliver by shape only.
+    limits := anything()
+    limits.height = 0.015625f64
+    small := over(least * 64.0f32, least * 32.0f32, least)
+    flags("64 by 1 subnormals", small, limits, 0usize)
+    limits.height = above(0.015625f64)
+    flags("and just below", small, limits, 1000usize)
+    check("a huge edge and a tiny one", !has_shape([at(0.0f32, 0.0f32, 0.0f32, up()), at(huge, 0.0f32, 0.0f32, up()), at(0.0f32, 1.0f32, 0.0f32, up())]))
+}
+
+func winding() {
+    v := right(1.0f32)
+    back := [v[0usize], v[2usize], v[1usize]]
+    check("agrees", lean(v) == 0.0f64)
+    check("reversed winding is a half turn", lean(back) == math.pi)
+    check("the shape does not change", near(measured(back).height, 0.5f64) && near(measured(back).smallest, measured(v).smallest))
+    // Reverse the normals too and they agree again, though the triangle now
+    // faces the other way. Lean says nothing about which side is outside.
+    for i in 0usize..3usize { back[i].normal = scene.xyz(0.0f32, 0.0f32, -1.0f32) }
+    check("both reversed agree", lean(back) == 0.0f64)
+
+    // Normals made from the winding follow it, right or wrong.
+    made := [v[0usize], v[2usize], v[1usize]]
+    for i in 0usize..3usize { made[i].normal = scene.uniform(0.0f32) }
+    indices := face()
+    var work: [3]mesh.Sum = zero()
+    match mesh.normals(made, indices, work) {
+        Ok(r) => { }
+        Err(e) => trap()
+    }
+    check("normals made from it agree", lean(made) == 0.0f64 && made[0usize].normal.z == -1.0f32)
+
+    // The worst corner counts, and its place does not matter.
+    spread := true
+    for i in 0usize..3usize {
+        tilted := right(1.0f32)
+        tilted[i].normal = scene.xyz(0.6f32, 0.0f32, 0.8f32)
+        x := lean(tilted)
+        if x < 0.6435f64 || x > 0.6436f64 { spread = false }
+    }
+    check("any one corner", spread)
+}
+
+func supplied() {
+    inf := 1.0f32 / 0.0f32
+    bad := [scene.uniform(0.0f32), scene.uniform(1.0f32), scene.uniform(inf - inf), scene.xyz(inf, 0.0f32, 0.0f32)]
+    limits := anything()
+    limits.lean = 0.0f64
+    rejected := true
+    indices := face()
+    for n in bad {
+        for i in 0usize..3usize {
+            v := right(1.0f32)
+            v[i].normal = n
+            if lean(v) != -1.0f64 || flag(v, limits) != 0usize { rejected = false }
+            match mesh.quality(v, indices, limits) {
+                Ok(q) => { if q.unchecked != 1usize || q.leaning != 0usize || q.lean != 0.0f64 || q.height != measured(v).height { rejected = false } }
+                Err(e) => rejected = false
+            }
+        }
+    }
+    check("normals that are not unit vectors", rejected)
+}
+
+func report() {
+    flat := up()
+    down := scene.xyz(0.0f32, 0.0f32, -1.0f32)
+    vertices := [at(0.0f32, 0.0f32, 0.0f32, flat), at(1.0f32, 0.0f32, 0.0f32, flat), at(0.0f32, 1.0f32, 0.0f32, flat), at(0.5f32, 0.0f32, 0.0f32, flat), at(0.5f32, 0.001f32, 0.0f32, flat), at(0.0f32, 1.0f32, 0.0f32, down), at(0.0f32, 1.0f32, 0.0f32, scene.uniform(0.0f32))]
+    indices := [0u32, 1u32, 2u32, 0u32, 1u32, 3u32, 0u32, 1u32, 1u32, 0u32, 1u32, 4u32, 0u32, 1u32, 5u32, 0u32, 1u32, 6u32, 1u32, 0u32, 4u32]
+    limits := mesh.Limits { height: 0.01f64, smallest: 0.0174f64, largest: 3.0f64, lean: math.pi / 2.0f64 }
+    show("mixed", vertices, indices, limits)
+    show("no limits", vertices, indices, anything())
+    match mesh.quality(vertices, indices, limits) {
+        Ok(q) => {
+            cap := measured([vertices[0usize], vertices[1usize], vertices[4usize]])
+            check("worst values", q.height == cap.height && q.smallest == cap.smallest && q.largest == cap.largest && q.lean == math.pi)
+        }
+        Err(e) => trap()
+    }
+    var none: [0]u32 = zero()
+    show("empty", vertices, none, limits)
+    line := [0u32, 1u32, 3u32]
+    match mesh.quality(vertices, line, limits) {
+        Ok(q) => check("nothing to keep", q.degenerate == 1usize && q.height == 1.0f64 && q.smallest == math.pi && q.largest == 0.0f64 && q.lean == 0.0f64)
+        Err(e) => trap()
+    }
+}
+
+func only(field: usize, x: f64) -> mesh.Limits {
+    limits := anything()
+    if field == 0usize { limits.height = x }
+    if field == 1usize { limits.smallest = x }
+    if field == 2usize { limits.largest = x }
+    if field == 3usize { limits.lean = x }
+    return limits
+}
+
+func rejects(field: usize, x: f64) -> bool {
+    v := right(1.0f32)
+    indices := face()
+    match mesh.quality(v, indices, only(field, x)) {
+        Ok(q) => return false
+        Err(e) => {
+            match e {
+                Limits => return true
+                Mesh(m) => return false
+            }
+        }
+    }
+}
+
+func invalid() {
+    all := true
+    for field in 0usize..4usize {
+        most := math.pi
+        if field == 0usize { most = 1.0f64 }
+        if rejects(field, 0.0f64) || rejects(field, most) { all = false }
+        for x in [-0.001f64, above(most), 1.0f64 / 0.0f64, 0.0f64 / 0.0f64] { if !rejects(field, x) { all = false } }
+    }
+    check("limits out of range", all)
+    v := right(1.0f32)
+    indices := face()
+    show("two indices", v, indices[0usize:2usize], anything())
+    indices[2usize] = 3u32
+    show("index 3 of 3", v, indices, anything())
+    indices[2usize] = 2u32
+    inf := 1.0f32 / 0.0f32
+    for x in [inf, -inf, inf - inf] {
+        broken := right(1.0f32)
+        broken[1usize].position.y = x
+        show("broken position", broken, indices, anything())
+    }
+}
+
+func main() -> i32 {
+    cutoffs()
+    kinds()
+    scales()
+    winding()
+    supplied()
+    report()
+    invalid()
+    return 0i32
+}

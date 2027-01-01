@@ -1,0 +1,43 @@
+height is exact true
+height at its limit passes true
+height just below it does not true
+nor the next f32 down true
+45 and 90 degrees true
+angles at their limits pass true
+smallest just below true
+largest just above true
+a quarter turn is exact true
+lean at its limit passes true
+lean just above true
+a hair past level true
+no lean passes a limit of 0 true
+2^-20 is degenerate true
+the next f32 is not true
+needle true
+cap true
+height alone true
+equilateral true
+equilateral passes true
+2^-149 to 2^126 true
+across the whole range true
+64 by 1 subnormals true
+and just below true
+a huge edge and a tiny one true
+agrees true
+reversed winding is a half turn true
+the shape does not change true
+both reversed agree true
+normals made from it agree true
+any one corner true
+normals that are not unit vectors true
+mixed triangles 7 degenerate 2 slivers 2 sharp 2 blunt 2 leaning 2 unchecked 1
+no limits triangles 7 degenerate 2 slivers 0 sharp 0 blunt 0 leaning 0 unchecked 1
+worst values true
+empty triangles 0 degenerate 0 slivers 0 sharp 0 blunt 0 leaning 0 unchecked 0
+nothing to keep true
+limits out of range true
+two indices length
+index 3 of 3 index
+broken position non-finite
+broken position non-finite
+broken position non-finite

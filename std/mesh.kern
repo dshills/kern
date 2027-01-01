@@ -1,4 +1,5 @@
-// std/mesh: smooth normals and tangents for indexed triangles.
+// std/mesh: smooth normals, tangents and quality checks for indexed
+// triangles.
 // Imported with `import "std/mesh"`; every declaration is exported
 // (spec/types.md §1).
 //
@@ -20,6 +21,7 @@ module mesh
 
 import "std/geometry"
 import "std/linalg"
+import "std/math"
 import "std/scene"
 import "std/sort"
 
@@ -437,4 +439,159 @@ func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view
 func bitangent(normal: scene.Vec3, tangent: scene.Tangent) -> scene.Vec3 {
     b := scene.cross(normal, scene.xyz(tangent.x, tangent.y, tangent.z))
     return scene.xyz(tangent.w * b.x, tangent.w * b.y, tangent.w * b.z)
+}
+
+// ---- quality ----
+
+// Shape measures one triangle. Every field is a ratio or an angle in
+// radians, so the size of the triangle does not matter.
+struct Shape {
+    height: f64  // the height above the longest edge, over its length; 0.866 when equilateral
+    smallest: f64  // the smallest angle
+    largest: f64  // the largest angle
+    lean: Option[f64]  // the largest angle from the face normal to a corner's; None if one is not a unit vector
+}
+
+// Limits says what quality accepts. A value equal to its limit passes.
+// Limits of 0, 0, pi and pi accept everything.
+struct Limits {
+    height: f64  // least height over longest edge, from 0 to 1
+    smallest: f64  // least smallest angle, from 0 to pi
+    largest: f64  // greatest largest angle, from 0 to pi
+    lean: f64  // greatest lean, from 0 to pi
+}
+
+// Faults says which limits a Shape breaks. They are independent.
+struct Faults {
+    sliver: bool  // height is below its limit
+    sharp: bool  // smallest is below its limit
+    blunt: bool  // largest is above its limit
+    leaning: bool  // lean is above its limit
+}
+
+// Quality counts the triangles of a mesh by fault, and keeps the worst
+// values. One triangle can count under several faults, but a degenerate one
+// counts only as that. If none has a value to keep, that value is the best
+// there is: 1 for height, pi for smallest, and 0 for largest and lean.
+struct Quality {
+    triangles: usize  // all of them
+    degenerate: usize  // those without a direction, which normals skips
+    slivers: usize
+    sharp: usize
+    blunt: usize
+    leaning: usize
+    unchecked: usize  // those with a corner normal that is not a unit vector, so no lean
+    height: f64  // the least
+    smallest: f64  // the least
+    largest: f64  // the greatest
+    lean: f64  // the greatest
+}
+
+// QualityError reports limits out of range, or what Error says of the mesh.
+union QualityError {
+    Limits
+    Mesh(Error)
+}
+
+// angle_between is accurate near 0 and pi, where an arccosine is not. The
+// vectors need not be of the same length.
+func angle_between(a: geometry.Vec3, b: geometry.Vec3) -> f64 { return linalg.atan2_f64(a.cross(b).length(), a.dot(b)) }
+
+// lean_of is None when a corner's normal is not a unit vector, by scene.unit.
+func lean_of(face: geometry.Vec3, normals: [3]scene.Vec3) -> Option[f64] {
+    worst := 0.0f64
+    for n in normals {
+        if !scene.unit(n) { return None }
+        worst = larger(worst, angle_between(face, wide(n)))
+    }
+    return Some(worst)
+}
+
+// shape is None for a triangle that has no direction, as for triangle. The
+// positions must be finite, but the normals can be anything.
+//
+// lean compares the supplied normals with the winding. It cannot tell which
+// of them is wrong, or which side of the triangle is outside.
+func shape(a: scene.Vertex, b: scene.Vertex, c: scene.Vertex) -> Option[Shape] {
+    match triangle(a.position, b.position, c.position) {
+        Some(t) => {
+            smallest := t.angles[0usize]
+            largest := smallest
+            for angle in t.angles {
+                if angle < smallest { smallest = angle }
+                largest = larger(largest, angle)
+            }
+            // Both edges are already scaled by the longest side.
+            height := t.ab.cross(t.ac).length()
+            return Some(Shape { height: height, smallest: smallest, largest: largest, lean: lean_of(t.normal, [a.normal, b.normal, c.normal]) })
+        }
+        None => return None
+    }
+}
+
+// faults compares a shape with limits. A shape without a lean is not leaning.
+func faults(s: Shape, limits: Limits) -> Faults {
+    leaning := false
+    match s.lean {
+        Some(lean) => leaning = lean > limits.lean
+        None => { }
+    }
+    return Faults { sliver: s.height < limits.height, sharp: s.smallest < limits.smallest, blunt: s.largest > limits.largest, leaning: leaning }
+}
+
+// within is false for a NaN.
+func within(x: f64, most: f64) -> bool { return x >= 0.0f64 && x <= most }
+
+func check_quality(vertices: view[]scene.Vertex, indices: view[]u32) -> Result[(), Error] {
+    check_positions(vertices)?
+    return check_indices(indices, len(vertices))
+}
+
+// quality measures every triangle with shape and counts what faults finds.
+// It changes nothing and needs no storage. To learn which triangles are at
+// fault, call those two for each of them.
+//
+// Normals that are not unit vectors are counted, not rejected, so a mesh can
+// be checked before it has any.
+func quality(vertices: view[]scene.Vertex, indices: view[]u32, limits: Limits) -> Result[Quality, QualityError] {
+    if !within(limits.height, 1.0f64) || !within(limits.smallest, math.pi) || !within(limits.largest, math.pi) || !within(limits.lean, math.pi) {
+        return Err(QualityError.Limits)
+    }
+    match check_quality(vertices, indices) {
+        Ok(ok) => { }
+        Err(e) => return Err(QualityError.Mesh(e))
+    }
+    q := Quality {
+        triangles: len(indices) / 3usize,
+        degenerate: 0usize,
+        slivers: 0usize,
+        sharp: 0usize,
+        blunt: 0usize,
+        leaning: 0usize,
+        unchecked: 0usize,
+        height: 1.0f64,
+        smallest: math.pi,
+        largest: 0.0f64,
+        lean: 0.0f64,
+    }
+    for t in 0usize..q.triangles {
+        match shape(vertices[usize(indices[3usize * t])], vertices[usize(indices[3usize * t + 1usize])], vertices[usize(indices[3usize * t + 2usize])]) {
+            Some(s) => {
+                if s.height < q.height { q.height = s.height }
+                if s.smallest < q.smallest { q.smallest = s.smallest }
+                q.largest = larger(q.largest, s.largest)
+                match s.lean {
+                    Some(lean) => q.lean = larger(q.lean, lean)
+                    None => q.unchecked = q.unchecked + 1usize
+                }
+                f := faults(s, limits)
+                if f.sliver { q.slivers = q.slivers + 1usize }
+                if f.sharp { q.sharp = q.sharp + 1usize }
+                if f.blunt { q.blunt = q.blunt + 1usize }
+                if f.leaning { q.leaning = q.leaning + 1usize }
+            }
+            None => q.degenerate = q.degenerate + 1usize
+        }
+    }
+    return Ok(q)
 }

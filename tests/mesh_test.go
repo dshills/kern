@@ -47,7 +47,7 @@ func TestMeshSelfhostFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mesh_normals", "mesh_tangents", "mesh_triangle_normal"} {
+	for _, name := range []string{"mesh_normals", "mesh_tangents", "mesh_triangle_normal", "mesh_quality"} {
 		want, err := os.ReadFile(filepath.Join("run", name+".out"))
 		if err != nil {
 			t.Fatal(err)
@@ -125,6 +125,22 @@ extern "C" func mesh_counts(size: f32) -> u32 {
     }
 }
 
+// Both windings of the same triangle plus a repeated corner.
+extern "C" func mesh_quality(size: f32) -> f64 {
+    n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+    vertices := [scene.vertex(scene.uniform(0.0f32), n), scene.vertex(scene.xyz(size, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(0.0f32, size, 0.0f32), n)]
+    indices := [0u32, 1u32, 2u32, 0u32, 2u32, 1u32, 0u32, 0u32, 1u32]
+    limits := mesh.Limits { height: 0.4f64, smallest: 0.8f64, largest: 1.6f64, lean: 1.57f64 }
+    match mesh.quality(vertices, indices, limits) {
+        Ok(q) => {
+            expect(q.triangles == 3usize && q.degenerate == 1usize && q.unchecked == 0usize)
+            expect(q.slivers == 0usize && q.sharp == 2usize && q.blunt == 0usize && q.leaning == 1usize)
+            return q.height
+        }
+        Err(e) => return -1.0f64
+    }
+}
+
 // Components 0 to 2 are the normal, 3 to 6 the tangent and 7 to 9 the bitangent.
 extern "C" func mesh_component(size: f32, vertex: u32, component: u32) -> f32 {
     var s: State = zero()
@@ -148,9 +164,9 @@ import {openLibrary} from "../examples/wasm64/host.mjs";
 const [path, arch] = process.argv.slice(1);
 const lib = openLibrary(
   new WebAssembly.Module(readFileSync(path)),
-  {mesh_counts: ["f32"], mesh_component: ["f32", "u32", "u32"]},
+  {mesh_quality: ["f32"], mesh_counts: ["f32"], mesh_component: ["f32", "u32", "u32"]},
   arch,
-  {mesh_counts: "u32", mesh_component: "f32"},
+  {mesh_quality: "f64", mesh_counts: "u32", mesh_component: "f32"},
 );
 const h = Math.SQRT1_2;
 // u falls from 1 to 0 towards the fold, then rises again. Vertices 2 and 3
@@ -162,6 +178,7 @@ const want = {
   6: [0, 0, 1, -1, 0, 0, -1, 0, 1, 0],
 };
 for (const size of [1, 2 ** -149, 2 ** 127]) {
+  assert.ok(Math.abs(lib.call("mesh_quality", size) - 0.5) < 1e-14);
   assert.equal(lib.call("mesh_counts", size), 620, "counts at " + size);
   for (const [vertex, components] of Object.entries(want)) {
     components.forEach((x, i) => {
@@ -173,6 +190,7 @@ for (const size of [1, 2 ** -149, 2 ** 127]) {
   }
 }
 for (const size of [NaN, Infinity]) {
+  assert.equal(lib.call("mesh_quality", size), -1);
   assert.equal(lib.call("mesh_counts", size), 0, "rejects " + size);
 }
 `
