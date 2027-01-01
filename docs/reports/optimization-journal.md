@@ -5473,3 +5473,42 @@ Both hosts reproduced the candidate compiler byte for byte, passed all
 Go tests and the Wasm widths and library tests. Bootstrap hash unchanged.
 No M1 run. Keep the simpler IR for its smaller footprint. The next
 release experiment should address work that survives LLVM simplification.
+
+## 2027-01-01 · Render owner-only bodies directly
+
+The import planner counts eligible calls even in a function's home unit.
+Keep that information for nested imports and linkage. A home unit with no
+other readers can emit directly, avoiding a mutex, an intermediate string
+and a copy. Allocate the slot index only when a second reader exists.
+
+Instrumented the planning step separately to count shared buffers. On
+Linux and M4 Pro, krg went from 113 to 50, kload 46 to 21 and stream-log
+50 to 27. Linux kawk went 233 → 162, generated 66 → 66 and the compiler
+923 → 628. On M4 these were 234 → 161, 66 → 54 and 923 → 615.
+Across those six programs the 63 Linux and 57 M4 split release modules
+were identical byte for byte to the previous emitter. Linked executables
+also matched on each machine.
+
+Clean release medians in ms against 8ee1d813. Ten alternating pairs after
+warmup, warm runtime support. Checked krg search results, kawk demo,
+scale-one checksum and kload input on every build.
+
+| Program | Linux (wins) | M4 Pro (wins) |
+| --- | ---: | ---: |
+| krg | 230.46 → 220.25 (7) | 180.60 → 179.48 (6) |
+| kawk | 307.26 → 308.23 (4) | 251.49 → 248.54 (6) |
+| Generated | 297.72 → 301.99 (4) | 328.64 → 325.71 (5) |
+| kload | 169.16 → 169.99 (4) | 158.11 → 157.90 (8) |
+
+Separate instrumented builds timed only parallel_units over 14 pairs.
+In table order Linux medians were 2.43 → 2.52, 3.50 → 3.42, 3.81 → 3.81
+and 4.03 → 3.93 ms. M4 medians were 2.21 → 2.20, 3.37 → 3.39,
+3.54 → 3.60 and 4.04 → 4.02 ms. These changes cannot explain the
+larger shifts in the end-to-end measurements. Keep the allocation savings
+without claiming faster builds. LLVM optimization and machine code
+generation still dominate the release workloads above 250 ms.
+
+Both machines reproduced the compiler byte for byte and passed 223
+internal tests in each mode, including owner-only and mixed import
+masks. Debug reports showed zero live allocations. All 29 focused Go
+tests passed per host. Stage0 input hash verified. No M1 Pro run.

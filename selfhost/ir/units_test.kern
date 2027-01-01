@@ -487,6 +487,23 @@ func test_unit_bulk_import() {
     expect(copies[1usize] == 3usize && seen[1usize] == 1usize)
 }
 
+func test_owner_only_imports() {
+    part := partition(3usize)
+    part.small = true
+    part.targets.resize(3usize, 0usize)
+    for owner in [2usize, 0usize, 1usize] { part.owners.push(owner) }
+    for mask in [4usize, 1usize, 0usize] { part.copies.push(mask) }
+    part.share_bodies()
+    expect(part.bodies.len() == 0usize && part.slots.len() == 0usize)
+    expect(part.body_slot(0usize) == 0usize && !part.private_body(2usize, 0usize))
+
+    part.copies.as_edit()[1usize] = 5usize
+    part.copies.as_edit()[2usize] = 1usize
+    part.share_bodies()
+    expect(part.bodies.len() == 2usize && part.body_slot(0usize) == 0usize)
+    expect(part.body_slot(1usize) == 1usize && part.body_slot(2usize) == 2usize)
+}
+
 // Two units import the leaf and a third owns it. Rendering it once must
 // not change any unit, whichever writer gets there first.
 func test_shared_import_bodies() {

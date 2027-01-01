@@ -94,9 +94,13 @@ impl Partition {
     // Only for bodies approved by share_body and without an unrolled loop.
     // Neither kind writes constants or metadata outside its definition.
     func share_bodies(edit self) {
-        self.slots.resize(self.copies.len(), 0usize)
         for id in 0usize..self.copies.len() {
-            if self.copies.as_view()[id] == 0usize { continue }
+            mask := self.copies.as_view()[id]
+            if mask == 0usize { continue }
+            // The owner's own calls count for helper imports and linkage,
+            // but only other units need a shared rendering of this body.
+            if self.owners.len() != 0usize && mask == (1usize << u32(self.owners.as_view()[id])) { continue }
+            if self.slots.len() == 0usize { self.slots.resize(self.copies.len(), 0usize) }
             self.bodies.push(Mutex[str.String].new(str.String.new()))
             slot := self.bodies.len()
             self.slots.as_edit()[id] = slot
