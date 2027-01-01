@@ -326,8 +326,10 @@ KERN_DEV_JIT_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=jit --affe
 ```
 
 After a test reply the session can keep up to eight idle processes,
-bounded by the job count. They load no project code until the next
-validated test request. Each runs at most one test or property case.
+bounded by the job count. When four or more helpers need to start,
+Kern can read the next command and check the project while they start.
+They load no project code until the next validated test request.
+Each runs at most one test or property case.
 If a helper fails before dispatch, the session disables prewarming and
 starts the test normally. After dispatch it never retries. Closing the
 session reaps idle helpers. Restart the session if you replace the runner.

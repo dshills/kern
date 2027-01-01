@@ -2624,3 +2624,60 @@ selection went 5.401 → 5.330 (9/20), and repairs 16.365 → 16.781.
 Rerun-only krg improved 5.411 → 4.998 (14/20), while 64 ordinary tests
 regressed 13.975 → 14.813 (4/20). The first small workload overlapped
 the end of local testing. Results do not justify the extra processes.
+
+### Overlap ordinary JIT helper refill with the next command
+
+Kern used to flush a reply and finish starting fresh runners before
+reading the next command. On Apple silicon with prewarming enabled, hand
+a refill of four or more missing processes to one background thread.
+It owns the same bounded pool and splits the work as before. Join it
+before checking the runner identity and dispatching, or at session exit.
+No extra idle processes or project code in the refill. An intervening
+invalid request or check leaves the pending pool available.
+
+Two experiments informed the change. Rechecking cold-first scheduling
+confirmed the earlier rejection. The 64-test rerun went 13.362 → 14.260
+ms, winning only 1/20. Moving even tiny refills off the caller helped
+krg-all, but the initial affected krg rerun went 5.331 → 7.226 and the
+reverse run went 5.628 → 5.178. Keep small refills synchronous.
+
+M4 Pro, 7effe48b vs the final release compiler, same JIT runner and LLVM
+worker, bench/dev/jit_standby.py, seven rounds in four alternating blocks
+after two warmups. Continuous requests, matching normalized replies,
+median wall ms. Both versions prewarm.
+
+| Workload | Phase | Before | After | Wins |
+| --- | --- | ---: | ---: | ---: |
+| krg affected | Fail | 16.503 | 16.240 | 19/28 |
+| krg affected | Repair | 15.982 | 16.035 | 13/28 |
+| krg affected | Rerun | 4.966 | 4.642 | 20/28 |
+| krg full | Repair | 17.622 | 17.234 | 19/28 |
+| krg full | Rerun | 5.085 | 4.551 | 26/28 |
+| 64 tests | Edit | 18.765 | 18.416 | 16/28 |
+| 64 tests | Rerun | 14.675 | 14.528 | 13/28 |
+| Four tests | Edit | 4.476 | 4.308 | 21/28 |
+| Four tests | Rerun | 2.534 | 2.441 | 18/28 |
+
+The best evidence is for full krg reruns. In a separate reversed-order
+comparison using the isolated compiler build, 5.181 → 4.525 (31/36).
+Affected reruns were noisier, 6.522 → 6.323 (21/36). Both are still
+above 3 ms. For 64 reruns the final comparison was essentially flat.
+
+With a 25 ms pause there is little work to overlap. Four-test edits
+slowed 4.698 → 5.026 and 4.986 → 5.401 across both argument orders.
+Four-test reruns slowed 1.872 → 2.074 and 1.918 → 1.985. Full krg
+reruns were mixed (4.557 → 4.621 and 5.012 → 4.833), as were affected
+reruns (4.687 → 4.699 and 5.197 → 5.557). Keep the change for bursty
+clients using the optional prewarm mode. Do not generalize the speedup
+to interactive sessions with time between commands.
+
+Debug and release Mac drivers each passed the focused JIT sessions,
+property order and handoff, standby budget and loss tests twice. An
+invalid test request, a check and a repair now exercise the pool across
+early returns. The debug session checks zero live allocations on EOF.
+Linux passed the development, check cache and sibling discovery suite
+and successive release compilers matched. Only the M4 ran JIT sessions.
+The Mac rebuild matched LLVM across all three stages and produced
+identical stage 2 and 3 binaries. All 191 compiler tests passed with
+zero live allocations. The installed compiler passed the JIT suite,
+dev checks, test series and native prewarm tests.

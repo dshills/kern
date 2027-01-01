@@ -218,6 +218,41 @@ impl TrialSpares {
     }
 }
 
+func refill_trials(spares: own TrialSpares) -> TrialSpares {
+    spares.prepare_trials()
+    return spares
+}
+
+impl DevSession {
+    // A burst of requests can overlap a large refill with the next
+    // project read. Small refills cost less than starting another thread.
+    func start_refill(edit self) {
+        if self.spares.demand < self.spares.waiting.len() + 4usize {
+            self.spares.prepare_trials()
+            return
+        }
+        // Transfer all children together. Only the limit is needed for
+        // staging until we join before dispatch. On spawn failure the
+        // moved pool is dropped and the next request runs on demand.
+        limit := self.spares.limit
+        match thread.spawn(refill_trials, replace(self.spares, empty_spares())) {
+            Ok(h) => self.refill = Some(h)
+            Err(e) => {}
+        }
+        self.spares.limit = limit
+    }
+
+    func finish_refill(edit self) {
+        match take(self.refill) {
+            Some(h) => self.spares = h.join()
+            None => {}
+        }
+    }
+
+    // EOF, errors and non-test commands can leave a refill outstanding.
+    destructor(edit self) { self.finish_refill() }
+}
+
 func start_spares(path: view[]u8, count: usize) -> Vec[CompilerChild] {
     children := Vec[CompilerChild].new()
     fill_spares(children, path, count)

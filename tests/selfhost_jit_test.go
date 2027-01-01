@@ -475,10 +475,22 @@ exec "$REAL_JIT_RUNNER" "$@"
 	for i := range 7 {
 		fmt.Fprintf(&src, "func test_%d() { n = n + 1u64; expect(n == 1u64) }\n", i)
 	}
-	dir, _, dev := jitTests(t, "module app\nfunc main() {}\n", src.String(), "--jobs=5", "--engine=jit")
+	const app = "module app\nfunc main() {}\n"
+	dir, write, dev := jitTests(t, app, src.String(), "--jobs=5", "--engine=jit")
 	// An odd limit splits the refill unevenly. Exactly two of seven
 	// tests must still start on demand after each refill.
 	for round, want := range []int{7, 9, 11} {
+		if round == 2 {
+			// A failed request must leave the outstanding refill intact.
+			write("app.kern", "module app\nfunc main(\n")
+			if r := dev("test"); r.OK || len(r.Diagnostics) == 0 {
+				t.Fatalf("invalid source accepted: %+v", r)
+			}
+			write("app.kern", app)
+			if r := dev("check"); !r.OK {
+				t.Fatal(r.Diagnostics)
+			}
+		}
 		r := dev("test")
 		if !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != 7 {
 			t.Fatalf("round %d: %+v", round, r)

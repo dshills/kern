@@ -216,6 +216,7 @@ impl DevSession {
         if !cfg.replay { self.retries.prepare(c.root.as_view(), tests) }
         if supervisor.len() == 0usize { supervisor.push_str(binary) }
         rows := Vec[Vec[Observation]].new()
+        self.finish_refill()
         if self.spares.waiting.len() != 0usize { self.spares.validate_runner() }
         match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares) {
             Ok(done) => rows = done

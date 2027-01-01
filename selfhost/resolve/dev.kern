@@ -11,6 +11,7 @@ struct DevSession nocopy {
     failed: Vec[TestSpec]; failure_root: str.String; retries: RetryInputs
     seq: u64; opt: usize; valid: bool; last: Vec[Option[Unit]]
     config: str.String; runtime: str.String; current: bool
+    refill: Option[Thread[TrialSpares]]
     spares: TrialSpares
     baseline: TestBaseline; objects: DevObjects
     images: Vec[DevImage]; newest: usize
@@ -30,7 +31,7 @@ func new_dev(opt: usize) -> DevSession {
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
-        spares: empty_spares(),
+        refill: None, spares: empty_spares(),
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
         watch: str.String.new(), pending: str.String.new(), check_cache: None }
 }
@@ -76,7 +77,7 @@ func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
             io.flush_stdout()?
             if code == 3i32 { return Ok(code) }
             // Only speculate after the client has received the current result.
-            if session.spares.demand != 0usize { session.spares.prepare_trials() }
+            if session.spares.demand != 0usize { session.start_refill() }
         }
         return Ok(0i32)
     }
