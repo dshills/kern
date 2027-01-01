@@ -1,0 +1,483 @@
+// std/bigint: signed integers of any size. Imported with
+// `import "std/bigint"`; every declaration is exported (spec/types.md §1).
+//
+//     match bigint.parse("-170141183460469231731687303715884105728") {
+//         Ok(a) => {
+//             b := bigint.BigInt.from_i64(3i64)
+//             sum := a.add(b)
+//             text := bigint.format(sum)    // a str.String
+//             print_str(text.as_view())
+//         }
+//         Err(e) => reject(e)
+//     }
+//
+// The arithmetic borrows its operands and returns new values. There is no
+// unsafe block here and no runtime entry beyond the allocator. Running out
+// of memory traps oom, as Vec does. Division by zero is a value to handle, not
+// a trap.
+//
+// A BigInt is a sign and a magnitude of 32-bit limbs, least significant
+// first. Two rules hold for every value the module returns, so that equal
+// numbers always have equal parts:
+//   - the last limb is not zero, and zero has no limbs, and
+//   - zero is not negative.
+// The fields are private to the module, so a program cannot break them.
+//
+// A limb is half of the widest integer, so a product of two limbs plus two
+// more fits in a u64: (2^32-1)^2 + 2*(2^32-1) = 2^64-1.
+//
+// Functions whose names begin with mag_ work on bare magnitudes for the
+// methods below. They are not part of the documented interface.
+module bigint
+
+import "std/str"
+
+// BigInt is a signed integer limited only by memory.
+struct BigInt nocopy { negative: bool; mag: Vec[u32] }
+
+// ParseError is why parse refused a text.
+union ParseError {
+    NoDigits  // the text is empty or only a sign
+    InvalidByte(usize)  // the byte at this offset is not a digit
+}
+
+// Division is the answer of div_rem. A match on it moves both parts out.
+union Division {
+    Parts(BigInt, BigInt)  // the quotient and the remainder
+    DivideByZero
+}
+
+// DivError is why div or rem has no answer.
+union DivError { DivideByZero }
+
+// Nine decimal digits are the most that always fit in a limb.
+const chunk_digits: usize = 9usize
+const chunk_base: u32 = 1000000000u32
+
+const limb_base: u64 = 4294967296u64
+const limb_mask: u64 = 4294967295u64
+
+// parse reads a decimal integer: an optional + or - and then one or more
+// ASCII digits, with nothing before, between or after them. These are the
+// texts str.parse_i64 reads, without its limit on size. Leading zeros are
+// allowed and -0 is zero. The whole text is checked before any arithmetic.
+func parse(text: view[]u8) -> Result[BigInt, ParseError] {
+    n := len(text)
+    start := 0usize
+    negative := false
+    if n > 0usize {
+        if text[0usize] == 45u8 {
+            negative = true
+            start = 1usize
+        } else if text[0usize] == 43u8 {
+            start = 1usize
+        }
+    }
+    if start == n { return Err(ParseError.NoDigits) }
+    for i in start..n {
+        b := text[i]
+        if b < 48u8 || b > 57u8 { return Err(ParseError.InvalidByte(i)) }
+    }
+    while start < n && text[start] == 48u8 { start = start + 1usize }
+
+    // The first chunk takes the odd digits, so the rest are all full.
+    mag := Vec[u32].with_capacity((n - start) / chunk_digits + 1usize)
+    chunk := 0u32
+    left := (n - start) % chunk_digits
+    if left == 0usize { left = chunk_digits }
+    for i in start..n {
+        chunk = chunk * 10u32 + u32(text[i] - 48u8)
+        left = left - 1usize
+        if left == 0usize {
+            mag_mul_add(mag, chunk_base, chunk)
+            chunk = 0u32
+            left = chunk_digits
+        }
+    }
+    return Ok(from_mag(negative, mag))
+}
+
+// format returns value in canonical decimal: a - when it is negative, then
+// the digits without leading zeros, and 0 for zero. parse reads it back as
+// the same number.
+func format(value: view[BigInt]) -> str.String {
+    text := str.String.new()
+    if value.is_zero() {
+        text.push(48u8)
+        return text
+    }
+    if value.negative { text.push(45u8) }
+    rest := value.mag.clone()
+    chunks := Vec[u32].with_capacity(rest.len() + rest.len() / 8usize + 1usize)
+    while rest.len() > 0usize {
+        chunks.push(mag_div_small(rest.as_edit(), chunk_base))
+        mag_trim(rest)
+    }
+    i := chunks.len() - 1usize
+    text.push_u64(u64(chunks.as_view()[i]))
+    while i > 0usize {
+        i = i - 1usize
+        text.push_padded(u64(chunks.as_view()[i]), chunk_digits, 48u8)
+    }
+    return text
+}
+
+impl BigInt {
+    // new returns zero, which holds no heap memory.
+    func new() -> BigInt {
+        return BigInt { negative: false, mag: Vec[u32].new() }
+    }
+
+    func from_u64(v: u64) -> BigInt {
+        mag := Vec[u32].new()
+        if v != 0u64 {
+            mag.push(truncate[u32](v))
+            if v >= limb_base { mag.push(truncate[u32](v >> 32u32)) }
+        }
+        return BigInt { negative: false, mag: mag }
+    }
+
+    // from_i64 takes every i64. The minimum has no positive i64, so its
+    // magnitude is taken in u64.
+    func from_i64(v: i64) -> BigInt {
+        if v >= 0i64 { return BigInt.from_u64(u64(v)) }
+        r := BigInt.from_u64(wrapping_neg(truncate[u64](v)))
+        r.negative = true
+        return r
+    }
+
+    // to_u64 is None when the value is negative or above the largest u64.
+    func to_u64(view self) -> Option[u64] {
+        if self.negative { return None }
+        return mag_to_u64(self.mag.as_view())
+    }
+
+    // to_i64 is None when the value is outside the range of i64. Both ends
+    // of the range convert.
+    func to_i64(view self) -> Option[i64] {
+        match mag_to_u64(self.mag.as_view()) {
+            Some(m) => {
+                if self.negative {
+                    if m > 9223372036854775808u64 { return None }
+                    return Some(truncate[i64](wrapping_neg(m)))
+                }
+                if m > 9223372036854775807u64 { return None }
+                return Some(i64(m))
+            }
+            None => return None
+        }
+    }
+
+    func clone(view self) -> BigInt {
+        return BigInt { negative: self.negative, mag: self.mag.clone() }
+    }
+
+    func is_zero(view self) -> bool { return self.mag.len() == 0usize }
+
+    // is_negative is false for zero.
+    func is_negative(view self) -> bool { return self.negative }
+
+    // compare returns -1, 0 or 1 as self is less than, equal to or greater
+    // than other, like bytes.compare.
+    func compare(view self, other: view[BigInt]) -> i32 {
+        if self.negative != other.negative {
+            if self.negative { return -1i32 }
+            return 1i32
+        }
+        if self.negative { return mag_compare(other.mag.as_view(), self.mag.as_view()) }
+        return mag_compare(self.mag.as_view(), other.mag.as_view())
+    }
+
+    func equals(view self, other: view[BigInt]) -> bool {
+        return self.compare(other) == 0i32
+    }
+
+    // neg returns -self. The negation of zero is zero.
+    func neg(view self) -> BigInt {
+        return from_mag(!self.negative, self.mag.clone())
+    }
+
+    func abs(view self) -> BigInt {
+        return from_mag(false, self.mag.clone())
+    }
+
+    func add(view self, other: view[BigInt]) -> BigInt {
+        return add_signed(self, other, other.negative)
+    }
+
+    func sub(view self, other: view[BigInt]) -> BigInt {
+        return add_signed(self, other, !other.negative)
+    }
+
+    // mul takes time proportional to the product of the operands' lengths.
+    func mul(view self, other: view[BigInt]) -> BigInt {
+        return from_mag(self.negative != other.negative, mag_mul(self.mag.as_view(), other.mag.as_view()))
+    }
+
+    // div_rem returns Parts(q, r) with self = q * divisor + r. The quotient
+    // is rounded toward zero, as / rounds an i64, so r is smaller than
+    // divisor in magnitude and is zero or has the sign of self.
+    func div_rem(view self, divisor: view[BigInt]) -> Division {
+        if divisor.is_zero() { return Division.DivideByZero }
+        // Dividing smaller magnitudes needs no work at all.
+        if mag_compare(self.mag.as_view(), divisor.mag.as_view()) < 0i32 {
+            return Division.Parts(BigInt.new(), self.clone())
+        }
+        negative := self.negative != divisor.negative
+        rem := Vec[u32].new()
+        if divisor.mag.len() == 1usize {
+            quot := self.mag.clone()
+            rem.push(mag_div_small(quot.as_edit(), divisor.mag.as_view()[0usize]))
+            return Division.Parts(from_mag(negative, quot), from_mag(self.negative, rem))
+        }
+        quot := mag_div_long(self.mag.as_view(), divisor.mag.as_view(), rem)
+        return Division.Parts(from_mag(negative, quot), from_mag(self.negative, rem))
+    }
+
+    // div and rem return one part of div_rem, for use with ?. Call div_rem
+    // when both are wanted, as each of these does all of its work.
+    func div(view self, divisor: view[BigInt]) -> Result[BigInt, DivError] {
+        match self.div_rem(divisor) {
+            Parts(q, r) => return Ok(q)
+            DivideByZero => return Err(DivError.DivideByZero)
+        }
+    }
+
+    func rem(view self, divisor: view[BigInt]) -> Result[BigInt, DivError] {
+        match self.div_rem(divisor) {
+            Parts(q, r) => return Ok(r)
+            DivideByZero => return Err(DivError.DivideByZero)
+        }
+    }
+}
+
+// from_mag makes a value from a sign and a magnitude that may have high
+// zero limbs or be a negative zero.
+func from_mag(negative: bool, mag: own Vec[u32]) -> BigInt {
+    mag_trim(mag)
+    sign := negative && mag.len() > 0usize
+    return BigInt { negative: sign, mag: mag }
+}
+
+// add_signed adds b to a as if b's sign were b_negative, which gives both
+// add and sub without copying b.
+func add_signed(a: view[BigInt], b: view[BigInt], b_negative: bool) -> BigInt {
+    if a.negative == b_negative {
+        return from_mag(a.negative, mag_add(a.mag.as_view(), b.mag.as_view()))
+    }
+    if mag_compare(a.mag.as_view(), b.mag.as_view()) >= 0i32 {
+        return from_mag(a.negative, mag_sub(a.mag.as_view(), b.mag.as_view()))
+    }
+    return from_mag(b_negative, mag_sub(b.mag.as_view(), a.mag.as_view()))
+}
+
+// mag_trim drops the zero limbs at the high end.
+func mag_trim(mag: edit[Vec[u32]]) {
+    while mag.len() > 0usize && mag.as_view()[mag.len() - 1usize] == 0u32 {
+        mag.pop()
+    }
+}
+
+func mag_to_u64(a: view[]u32) -> Option[u64] {
+    if len(a) > 2usize { return None }
+    v := 0u64
+    if len(a) > 0usize { v = u64(a[0usize]) }
+    if len(a) > 1usize { v = v | (u64(a[1usize]) << 32u32) }
+    return Some(v)
+}
+
+// mag_compare expects both magnitudes trimmed, so the longer is the larger.
+func mag_compare(a: view[]u32, b: view[]u32) -> i32 {
+    if len(a) != len(b) {
+        if len(a) < len(b) { return -1i32 }
+        return 1i32
+    }
+    i := len(a)
+    while i > 0usize {
+        i = i - 1usize
+        if a[i] != b[i] {
+            if a[i] < b[i] { return -1i32 }
+            return 1i32
+        }
+    }
+    return 0i32
+}
+
+func mag_add(a: view[]u32, b: view[]u32) -> Vec[u32] {
+    if len(a) < len(b) { return mag_add(b, a) }
+    r := Vec[u32].with_capacity(len(a) + 1usize)
+    carry := 0u64
+    for i in 0usize..len(a) {
+        t := u64(a[i]) + carry
+        if i < len(b) { t = t + u64(b[i]) }
+        r.push(truncate[u32](t))
+        carry = t >> 32u32
+    }
+    if carry != 0u64 { r.push(truncate[u32](carry)) }
+    return r
+}
+
+// mag_sub is a - b, for a no smaller than b.
+func mag_sub(a: view[]u32, b: view[]u32) -> Vec[u32] {
+    r := Vec[u32].with_capacity(len(a))
+    borrow := 0u64
+    for i in 0usize..len(a) {
+        t := u64(a[i]) + limb_base - borrow
+        if i < len(b) { t = t - u64(b[i]) }
+        r.push(truncate[u32](t))
+        borrow = 1u64 - (t >> 32u32)
+    }
+    return r
+}
+
+// mag_mul is the schoolbook product, one row for each limb of a.
+func mag_mul(a: view[]u32, b: view[]u32) -> Vec[u32] {
+    r := Vec[u32].new()
+    if len(a) == 0usize || len(b) == 0usize { return r }
+    r.resize(len(a) + len(b), 0u32)
+    for i in 0usize..len(a) {
+        mag_add_mul(r.as_edit()[i:i + len(b) + 1usize], b, a[i])
+    }
+    return r
+}
+
+// mag_add_mul adds b * by to row, which has one limb more than b. That
+// limb is still zero, so the last carry is stored there.
+func mag_add_mul(row: edit[]u32, b: view[]u32, by: u32) {
+    carry := 0u64
+    for i in 0usize..len(b) {
+        t := u64(by) * u64(b[i]) + u64(row[i]) + carry
+        row[i] = truncate[u32](t)
+        carry = t >> 32u32
+    }
+    row[len(b)] = truncate[u32](carry)
+}
+
+// mag_mul_add replaces mag with mag * by + plus.
+func mag_mul_add(mag: edit[Vec[u32]], by: u32, plus: u32) {
+    carry := u64(plus)
+    with limbs := mag.as_edit() {
+        for i in 0usize..len(limbs) {
+            t := u64(limbs[i]) * u64(by) + carry
+            limbs[i] = truncate[u32](t)
+            carry = t >> 32u32
+        }
+    }
+    if carry != 0u64 { mag.push(truncate[u32](carry)) }
+}
+
+// mag_div_small replaces a with a / by and returns the remainder.
+func mag_div_small(a: edit[]u32, by: u32) -> u32 {
+    rem := 0u64
+    i := len(a)
+    while i > 0usize {
+        i = i - 1usize
+        t := (rem << 32u32) | u64(a[i])
+        a[i] = truncate[u32](t / u64(by))
+        rem = t % u64(by)
+    }
+    return truncate[u32](rem)
+}
+
+// mag_shl appends a << s to dst, with one more limb than a; s is below 32.
+func mag_shl(dst: edit[Vec[u32]], a: view[]u32, s: u32) {
+    carry := 0u64
+    for i in 0usize..len(a) {
+        t := (u64(a[i]) << s) | carry
+        dst.push(truncate[u32](t))
+        carry = t >> 32u32
+    }
+    dst.push(truncate[u32](carry))
+}
+
+// mag_div_long returns a / b and appends the remainder to rem, which comes
+// in empty. It is Knuth's Algorithm D (TAOCP volume 2, 4.3.1), and needs b
+// to have at least two limbs and a to have at least as many as b.
+func mag_div_long(a: view[]u32, b: view[]u32, rem: edit[Vec[u32]]) -> Vec[u32] {
+    n := len(b)
+    // Shift both so that the divisor's high bit is set. An estimate from
+    // the two high limbs is then at most two too large.
+    s := count_leading_zeros(b[n - 1usize])
+    divisor := Vec[u32].with_capacity(n + 1usize)
+    mag_shl(divisor, b, s)
+    rem.reserve(len(a) + 1usize)
+    mag_shl(rem, a, s)
+
+    quot := Vec[u32].new()
+    quot.resize(len(a) - n + 1usize, 0u32)
+    j := quot.len()
+    while j > 0usize {
+        j = j - 1usize
+        q := mag_div_step(rem.as_edit()[j:j + n + 1usize], divisor.as_view()[0usize:n])
+        quot.as_edit()[j] = q
+    }
+    // The remainder is the low n limbs, and the rest are now zero.
+    mag_shr(rem.as_edit()[0usize:n], s)
+    return quot
+}
+
+// mag_div_step finds one limb of a quotient. It returns u / v, which fits
+// in a limb, and leaves the remainder in u. v has its high bit set, and u
+// has one limb more than v.
+func mag_div_step(u: edit[]u32, v: view[]u32) -> u32 {
+    n := len(v)
+    top := u64(v[n - 1usize])
+    next := u64(v[n - 2usize])
+    high := (u64(u[n]) << 32u32) | u64(u[n - 1usize])
+    q := high / top
+    r := high % top
+    // The product is formed only for a q below limb_base, and r is below it
+    // too, so neither side overflows.
+    while q >= limb_base || q * next > ((r << 32u32) | u64(u[n - 2usize])) {
+        q = q - 1u64
+        r = r + top
+        if r >= limb_base { break }
+    }
+    if mag_sub_mul(u, v, q) {
+        // The estimate was still one too large, which is rare.
+        q = q - 1u64
+        mag_add_back(u, v)
+    }
+    return truncate[u32](q)
+}
+
+// mag_shr shifts a right by s bits in place; s is below 32.
+func mag_shr(a: edit[]u32, s: u32) {
+    high := 0u64
+    i := len(a)
+    while i > 0usize {
+        i = i - 1usize
+        t := (high << 32u32) | u64(a[i])
+        a[i] = truncate[u32](t >> s)
+        high = t & limb_mask
+    }
+}
+
+// mag_sub_mul replaces u, which has one limb more than v, with u - q * v
+// and reports whether that went below zero and wrapped.
+func mag_sub_mul(u: edit[]u32, v: view[]u32, q: u64) -> bool {
+    carry := 0u64
+    borrow := 0u64
+    for i in 0usize..len(v) {
+        p := q * u64(v[i]) + carry
+        carry = p >> 32u32
+        t := u64(u[i]) + limb_base - (p & limb_mask) - borrow
+        u[i] = truncate[u32](t)
+        borrow = 1u64 - (t >> 32u32)
+    }
+    t := u64(u[len(v)]) + limb_base - carry - borrow
+    u[len(v)] = truncate[u32](t)
+    return t < limb_base
+}
+
+// mag_add_back undoes one subtraction of v too many. The carry out of the
+// high limb cancels the wrap that mag_sub_mul reported.
+func mag_add_back(u: edit[]u32, v: view[]u32) {
+    carry := 0u64
+    for i in 0usize..len(v) {
+        t := u64(u[i]) + u64(v[i]) + carry
+        u[i] = truncate[u32](t)
+        carry = t >> 32u32
+    }
+    u[len(v)] = truncate[u32](u64(u[len(v)]) + carry)
+}

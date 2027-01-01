@@ -1,0 +1,183 @@
+//! phase: 6
+//! expect: output bigint_basics
+// std/bigint: which texts parse accepts and what it says of the others,
+// canonical text, both ends of i64 and u64 and the values just past them,
+// negative zero from every operation that could make one, carries and
+// borrows across limbs, the signs of a quotient and remainder, division by
+// zero, and the long division steps whose estimate has to be corrected.
+// The same operand on both sides and operands that are left unchanged are
+// here too. tests/bigint_test.go compares many more with Go's math/big.
+module t
+import "std/bigint"
+
+func say(label: view[]u8, v: view[bigint.BigInt]) {
+    print_str(label)
+    text := bigint.format(v)
+    print_str(text.as_view())
+    println()
+}
+
+func num(s: view[]u8) -> bigint.BigInt {
+    match bigint.parse(s) {
+        Ok(v) => return v
+        Err(e) => {
+            print_str("num cannot read ")
+            print_str(s)
+            println()
+            return bigint.BigInt.new()
+        }
+    }
+}
+
+func read(s: view[]u8) {
+    print_str("[")
+    print_str(s)
+    print_str("] ")
+    match bigint.parse(s) {
+        Ok(v) => {
+            say("", v)
+            if v.is_zero() && v.is_negative() { print_str("negative zero\n") }
+        }
+        Err(e) => match e {
+            NoDigits => print_str("no digits\n")
+            InvalidByte(at) => { print_str("invalid at "); print_u64(u64(at)); println() }
+        }
+    }
+}
+
+func narrow(s: view[]u8) {
+    v := num(s)
+    print_str(s)
+    print_str(" i64 ")
+    match v.to_i64() {
+        Some(x) => {
+            print_i64(x)
+            back := bigint.BigInt.from_i64(x)
+            if !back.equals(v) { print_str(" differs") }
+        }
+        None => print_str("none")
+    }
+    print_str(" u64 ")
+    match v.to_u64() {
+        Some(x) => {
+            print_u64(x)
+            back := bigint.BigInt.from_u64(x)
+            if !back.equals(v) { print_str(" differs") }
+        }
+        None => print_str("none")
+    }
+    println()
+}
+
+func divide(a: view[]u8, b: view[]u8) {
+    x := num(a)
+    y := num(b)
+    print_str(a)
+    print_str(" / ")
+    print_str(b)
+    match x.div_rem(y) {
+        Parts(q, r) => {
+            say(" = ", q)
+            say("  rem ", r)
+            if q.is_zero() && q.is_negative() { print_str("negative zero quotient\n") }
+            if r.is_zero() && r.is_negative() { print_str("negative zero remainder\n") }
+            product := q.mul(y)
+            again := product.add(r)
+            if !again.equals(x) { print_str("does not multiply back\n") }
+        }
+        DivideByZero => print_str(" divides by zero\n")
+    }
+}
+
+// Two divisions chained with ?, each of which can refuse.
+func quotient_mod(a: view[bigint.BigInt], b: view[bigint.BigInt], m: view[bigint.BigInt]) -> Result[bigint.BigInt, bigint.DivError] {
+    q := a.div(b)?
+    return q.rem(m)
+}
+
+func chained(a: view[]u8, b: view[]u8, m: view[]u8) {
+    x := num(a)
+    y := num(b)
+    z := num(m)
+    match quotient_mod(x, y, z) {
+        Ok(v) => say("chained ", v)
+        Err(e) => match e {
+            DivideByZero => print_str("chained divide by zero\n")
+        }
+    }
+}
+
+func main() -> i32 {
+    read("0"); read("-0"); read("+0"); read("-000"); read("7"); read("+7"); read("-7")
+    read("000000000000000000000012"); read("999999999"); read("1000000000"); read("-1000000000000000000")
+    read("4294967295"); read("4294967296"); read("18446744073709551616")
+    read("100000000000000000000000000000000000000000000000001")
+    read(""); read("+"); read("-"); read("--1"); read("+-1"); read(" 1"); read("1 "); read("1_000")
+    read("1,000"); read("1.0"); read("1e3"); read("0x10"); read("12345678901234567890x")
+
+    narrow("0"); narrow("-1"); narrow("4294967296")
+    narrow("9223372036854775807"); narrow("9223372036854775808")
+    narrow("-9223372036854775808"); narrow("-9223372036854775809")
+    narrow("18446744073709551615"); narrow("18446744073709551616"); narrow("-18446744073709551616")
+
+    zero := bigint.BigInt.new()
+    one := bigint.BigInt.from_i64(1i64)
+    minus := bigint.BigInt.from_i64(-1i64)
+    big := num("340282366920938463463374607431768211455") // 2^128 - 1
+    say("new ", zero)
+    least := bigint.BigInt.from_i64(-9223372036854775808i64).neg()
+    say("least ", least)
+    up := big.add(one)
+    say("carry ", up)
+    down := up.sub(one)
+    say("borrow ", down)
+    gone := big.sub(big)
+    say("self sub ", gone)
+    square := big.mul(big)
+    say("self mul ", square)
+    opposite := big.neg()
+    sum := big.add(opposite)
+    say("opposites ", sum)
+    mixed := opposite.add(one)
+    say("mixed ", mixed)
+    size := opposite.abs()
+    print_bool(size.equals(big)); println()
+
+    // none of these may be a negative zero
+    negated := zero.neg()
+    product := zero.mul(minus)
+    cancelled := minus.add(one)
+    magnitude := zero.abs()
+    print_bool(negated.is_negative() || product.is_negative() || cancelled.is_negative() || gone.is_negative() || magnitude.is_negative())
+    print_bool(negated.equals(zero) && product.equals(zero) && cancelled.equals(zero))
+    println()
+
+    print_i64(i64(minus.compare(one))); print_str(" ")
+    print_i64(i64(one.compare(minus))); print_str(" ")
+    print_i64(i64(big.compare(up))); print_str(" ")
+    print_i64(i64(opposite.compare(minus))); print_str(" ")
+    print_i64(i64(opposite.compare(opposite))); print_str(" ")
+    print_i64(i64(zero.compare(minus))); println()
+
+    divide("7", "2"); divide("-7", "2"); divide("7", "-2"); divide("-7", "-2")
+    divide("-6", "3"); divide("-1", "5"); divide("0", "-5"); divide("5", "0"); divide("0", "0")
+    divide("-9223372036854775808", "-1")
+    divide("-340282366920938463463374607431768211456", "18446744073709551616")
+    divide("18446744073709551615", "18446744073709551616")
+    divide("18446744073709551616", "18446744073709551616")
+    // The first takes a quotient limb one too large and adds the divisor
+    // back; the second's first estimate does not fit in a limb.
+    divide("39614081257132168796771975171", "9903520314283042199192993793")
+    divide("170141183420855150474555134919112130560", "39614081257132168796771975167")
+
+    chained("1000000000000000000000000", "-7", "1000007")
+    chained("1", "0", "3")
+    chained("1", "3", "0")
+
+    // a copy is independent, and no operand above has changed
+    twin := big.clone()
+    big = twin.add(one)
+    say("twin ", twin)
+    say("big ", big)
+    return 0i32
+}
