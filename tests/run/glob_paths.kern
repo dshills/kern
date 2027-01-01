@@ -181,6 +181,36 @@ func exhaustive() {
     println()
 }
 
+// A pattern for one literal byte must reject every other byte, including
+// the path separator and the byte with only the high bit flipped.
+func only_byte(pattern: view[]u8, want: u8) {
+    for j in 0usize..256usize {
+        path := [truncate[u8](j)]
+        match glob.matches(pattern, path) {
+            Ok(hit) => expect(hit == (path[0usize] == want))
+            Err(e) => trap()
+        }
+    }
+}
+
+func raw_bytes() {
+    for i in 0usize..256usize {
+        b := truncate[u8](i)
+        if b == 47u8 { continue } // slash always separates components
+        quoted := [91u8, 92u8, b, 93u8]
+        only_byte(quoted[1usize:3usize], b)
+        only_byte(quoted, b)
+        if b != 42u8 && b != 63u8 && b != 91u8 && b != 92u8 {
+            only_byte(quoted[2usize:3usize], b)
+        }
+        // A leading ! or ^ negates the class and a backslash escapes ].
+        if b != 33u8 && b != 94u8 && b != 92u8 {
+            member := [91u8, b, 93u8]
+            only_byte(member, b)
+        }
+    }
+}
+
 func main() {
     say("literals")
     show("", "")
@@ -341,6 +371,7 @@ func main() {
     bad("[a\\")
     bad("[a\\/]")
     bad("[a\\]")
+    bad("[z-a")
     bad("[z-a]")
     bad("[abz-a]")
     bad("[a-\\Z]")
@@ -366,4 +397,5 @@ func main() {
     }
     say("exhaustive")
     exhaustive()
+    raw_bytes()
 }

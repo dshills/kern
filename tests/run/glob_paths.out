@@ -156,6 +156,7 @@ malformed
 <[a\> trailing escape 2, trailing escape 2
 <[a\/]> trailing escape 2, trailing escape 2
 <[a\]> unclosed class 0, unclosed class 0
+<[z-a> reversed range 1, reversed range 1
 <[z-a]> reversed range 1, reversed range 1
 <[abz-a]> reversed range 3, reversed range 3
 <[a-\Z]> reversed range 1, reversed range 1

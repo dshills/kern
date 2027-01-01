@@ -652,7 +652,9 @@ bytes. `[a-z]` matches one byte in a range. `[!a-z]` and `[^a-z]` negate it.
 A backslash quotes the following byte within a component. Braces such
 as `{a,b}` are literal, and named classes such as `[[:alpha:]]` are errors.
 Use `glob.check` to validate a pattern independently. Both calls
-report malformed patterns with a byte offset.
+report the first error encountered while scanning left to right. For
+example, `[z-a` reports a reversed range at byte 1. The scan detects
+the reversed range before it reaches the missing closing bracket.
 
 ## Color (`std/color`)
 
