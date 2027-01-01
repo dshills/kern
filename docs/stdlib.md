@@ -817,6 +817,8 @@ write into a caller-owned buffer instead.
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals, tangents and quality checks](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
+| `std/meshlet` | Hosted & freestanding | [Cluster indexed triangles](meshlet.md), update bounds after deformation and collect visible index ranges. |
+| `std/curvature` | Hosted & freestanding | [Discrete Gaussian curvature](curvature.md) from vertex angle deficits and mixed Voronoi areas. |
 | `std/mass` | Hosted & freestanding | [Surface area, signed volume and centroid](mass.md) of closed, consistently wound triangle meshes. |
 | `std/edges` | Hosted & freestanding | [Mesh edges and silhouettes](edges.md) with optional vertex welding and reusable adjacency for moving cameras. |
 | `std/section` | Hosted & freestanding | [Plane sections](section.md) of indexed meshes, with directed segments and caller-selected tolerance. |

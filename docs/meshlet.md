@@ -7,6 +7,10 @@ Vertex identity is the source index, so coincident vertices with different
 normals or UVs remain distinct. For tighter boxes, supply triangles already
 ordered by spatial locality.
 
+This quad uses one cluster per triangle to show two animation updates.
+Moving vertex 2 affects both triangles. Moving vertex 3 affects only the
+second. Both frames reuse the original indices and partition.
+
 ```kern
 module example
 import "std/frustum"
@@ -20,7 +24,7 @@ func main() -> i32 {
     vertices[2usize].position = scene.xyz(1.0f32, 1.0f32, 0.0f32)
     vertices[3usize].position = scene.xyz(0.0f32, 1.0f32, 0.0f32)
     indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
-    limits := meshlet.Limits { vertices: 4usize, triangles: 2usize }
+    limits := meshlet.Limits { vertices: 4usize, triangles: 1usize }
     var clusters: [2]meshlet.Cluster = zero()
     var remap: [6]u32 = zero()
     var local: [6]u8 = zero()
@@ -28,12 +32,22 @@ func main() -> i32 {
     match meshlet.build(vertices, indices, limits, clusters, remap, local, work) {
         Err(e) => return 1i32
         Ok(n) => {
-            if n.clusters != 1usize || n.vertices != 4usize { return 2i32 }
+            if n.clusters != 2usize || n.vertices != 6usize { return 2i32 }
+            // Frame 1. Refit both owners of the shared corner.
             vertices[2usize].position.z = 0.5f32
             match meshlet.refit(vertices, remap[0usize:n.vertices], clusters[0usize:n.clusters]) {
                 Err(e) => return 7i32
                 Ok(done) => {
                     if clusters[0usize].bounds.max.z != 0.5f64 { return 8i32 }
+                    if clusters[1usize].bounds.max.z != 0.5f64 { return 9i32 }
+                }
+            }
+            // Frame 2. Slice the descriptors, keeping the remap based at zero.
+            vertices[3usize].position.z = -0.5f32
+            match meshlet.refit(vertices, remap[0usize:n.vertices], clusters[1usize:2usize]) {
+                Err(e) => return 10i32
+                Ok(done) => {
+                    if clusters[1usize].bounds.min.z != -0.5f64 { return 11i32 }
                 }
             }
             var ranges: [1]meshlet.IndexRange = zero()
@@ -48,11 +62,12 @@ func main() -> i32 {
                     }
                 }
             }
-            c := clusters[0usize]
-            for j in 0usize..(3usize * c.triangle_count) {
-                i := c.index_offset + j
-                source := remap[c.vertex_offset + usize(local[i])]
-                if source != indices[i] { return 3i32 }
+            for c in clusters[0usize:n.clusters] {
+                for j in 0usize..(3usize * c.triangle_count) {
+                    i := c.index_offset + j
+                    source := remap[c.vertex_offset + usize(local[i])]
+                    if source != indices[i] { return 3i32 }
+                }
             }
         }
     }
@@ -101,17 +116,37 @@ cluster, with no allocation or host calls.
 
 ## Updating bounds after animation
 
-After changing positions, call `meshlet.refit(vertices, remap, clusters)`
-before culling. It recomputes tight boxes from scratch, so they can shrink
-as well as grow. Only `bounds` changes. Rebuild if triangle connectivity or
-source numbering changes.
+When only positions change, keep the source vertex numbering and index
+stream unchanged. Write the new positions, then call `meshlet.refit` before
+culling. It recomputes tight boxes from scratch, so they can shrink as well
+as grow. Only `bounds` changes. Rebuild if you reorder triangles, change
+connectivity or renumber vertices.
 
-Pass the initialized prefixes from `build`. To update a subset of clusters,
-keep the remap based at entry zero and include every cluster that shares a
-moved vertex. Each span is checked independently. Unreferenced vertices and
-remap entries, old bounds and triangle fields are ignored. The caller is
-responsible for matching the remap to the partition.
+For a full refit, pass the initialized prefixes from `build`. For a subset,
+include every cluster that references a moved vertex, including vertices
+restored to their original positions. Keep the full source vertex array and
+the same remap prefix in both cases. The quad's remap is `[0, 1, 2, 0, 2, 3]`.
+The second descriptor still has `vertex_offset = 3` when sliced alone.
+Passing only the last three remap entries makes that span invalid. A shifted
+or mismatched remap can also pass validation and silently select wrong
+vertices.
 
+A contiguous slice updates the original descriptors in place. For scattered
+clusters, gather copies into a temporary array and retain their original
+cluster IDs. Refit only the populated prefix, then copy each updated box
+back to its owner on success. Cull with the full partition in its original
+order. Skipping the copy leaves stale boxes. Passing a partial batch to
+`visible_ranges` with the full index count returns `InvalidPartition`.
+
+The [moving terrain benchmark](../bench/meshlet/refit/README.md) measures
+the cost of finding affected clusters as well as gathering, refitting and
+copying them back. On that terrain, subset updates won for a 64×64 patch.
+At 112×112, finding the clusters erased the savings. If you already know
+an edit is broad, you can skip discovery and refit everything. Measure the
+crossover on your own mesh and edit pattern.
+
+Each span is checked independently. Unreferenced vertices and remap
+entries, old bounds and triangle fields are ignored.
 The result is `Result[(), meshlet.RefitError]`. An empty cluster slice
 succeeds. Any error leaves all clusters unchanged.
 
