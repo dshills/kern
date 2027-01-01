@@ -2981,3 +2981,48 @@ The focused ownership and type suites passed on both. On the Mac, 26
 worker programs built in debug and release and passed three executions
 per build. Stages 2 and 3 matched byte for byte and 191 compiler tests
 passed with zero live allocations. M1 Pro verification remains open.
+
+### Private loop counter increments
+
+Lowering advances its private index only on the true edge of a strict
+comparison against an end of the same integer type. Even when the end is
+the largest representable value, the successor fits. Mark that Add during
+lowering so LLVM can emit a single signed or unsigned no-wrap increment.
+Leave ordinary additions checked and keep the semantic Add for loop and
+bounds analysis. Custom cursors still call their own advance method.
+
+On the local M4 Pro this removed 312 overflow trap sites from scale one,
+37 from krg and 1,180 from the compiler's unsplit release LLVM. Linux
+debug text shrank from 897,580 to 876,684 bytes on scale one and from
+483,616 to 481,176 on krg. Over 12 alternating pairs after warmup,
+400 chained iterations in debug took 76.90 → 75.81 ms on Linux (11 wins)
+and 187.07 → 182.39 ms locally (9 wins, concurrent test load). Both
+reported checksum 16542970744914649908.
+
+The release result was mixed. Linux clean scale-one builds went from
+322.45 to 316.23 ms in 12 pairs, then 317.61 to 319.04 ms with the
+starting order reversed in 24 pairs (12 wins). The reversed krg series
+went from 242.40 to 243.11 ms. Local builds were noisy with concurrent
+work, including a slowdown on kawk. The Linux debug build medians were
+120.04 → 117.76 ms on scale one and 80.33 → 81.62 ms on krg.
+Keep the change for smaller IR and debug code. The clean release target
+remains open.
+
+Across 12 alternating release execution pairs, Linux medians in ms
+were 129.49 → 129.68 for 2,000 chained iterations, 29.66 → 29.68 for
+ksort on 600,000 lines and 50.93 → 51.49 for krg on 600,000 lines.
+Local medians were 131.59 → 130.65, 56.93 → 54.31 and 128.18 → 126.30.
+Outputs matched in every pair. Used file-backed stdin and an explicit
+64 MiB sort budget after discovering that no arguments run the ksort demo.
+The first pipe-based krg trial had high variance. The ksort and kzip
+correctness suites passed on both hosts.
+
+Checked all 65,536 pairs of bounds for each of i8 and u8 against an
+independent sum formula on both hosts in debug and release. Regression
+tests also cover assigning to the visible index, continue, empty ranges
+and preserving overflow checks on source additions.
+
+The local native IR suite passed. Both hosts rebuilt to identical stage
+2 and 3 binaries on each host, with 191 compiler tests passing and no
+live allocations. The local bootstrap needed a second generation using
+the updated compiler because the original seed emitted the older LLVM.

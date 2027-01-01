@@ -281,6 +281,16 @@ impl Function {
             o.push(10u8)
             return
         }
+        // The private index is strictly below an end of the same type.
+        // Keep Add in semantic IR for bounds proofs and loop recognition.
+        if op == Add && s.z == BoundedSuccessor {
+            result_name(o, i)
+            if unsigned(s.ty) { o.push_str("add nuw ") } else { o.push_str("add nsw ") }
+            value(o, s.ty, s.x)
+            ref(o, ", %v", s.y)
+            o.push(10u8)
+            return
+        }
         // An unsigned sum wraps exactly when it is smaller than its left
         // operand. Keep the scalar recurrence visible to LLVM's loop passes.
         // Plain add must not carry nuw: the wrapped value drives the trap.

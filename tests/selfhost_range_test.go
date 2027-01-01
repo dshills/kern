@@ -9,6 +9,23 @@ import (
 	"github.com/dshills/kern/compiler/source"
 )
 
+func TestSelfhostRangeSuccessorLimits(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", `module app
+func main() {
+    for i in 253u8..255u8 { print_u64(u64(i)); i = 255u8; continue }
+    for i in 125i8..127i8 { print_i64(i64(i)); i = 127i8 }
+    for i in 255u8..255u8 { print_str("unexpected") }
+    for i in 127i8..-128i8 { print_str("unexpected") }
+}
+`)
+	for _, mode := range []string{"--opt=debug", "--opt=release", "--engine=interp"} {
+		if got := string(sourceCommand(t, dir, nil, 0, "run", mode, "main.kern")); got != "253254125126" {
+			t.Fatalf("%s: wrong loop bounds or private counter: %q", mode, got)
+		}
+	}
+}
+
 // A range copies its bounds, so a bound may be a projection such as v.get(i).
 // Storage read by a bound stays free for the loop body to edit.
 func TestSelfhostRangeProjectedBounds(t *testing.T) {

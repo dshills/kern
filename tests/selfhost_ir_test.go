@@ -254,6 +254,24 @@ func main() {}`)
 			}
 		}
 	})
+	t.Run("bounded loop successors", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "main.kern"), `module demo
+func main() {
+    for i in 253u8..255u8 { print_u64(u64(i + 1u8)) }
+    for i in 125i8..127i8 { print_i64(i64(i + 1i8)) }
+}
+`)
+		for _, mode := range [][]string{{"main.kern"}, {"--release", "main.kern"}} {
+			llvm := emit(t, dir, "emit-llvm", "", mode...)
+			// Only the compiler's private increments are proven. Both
+			// explicit additions still need their source overflow traps.
+			if strings.Count(llvm, " = add nuw i8 ") != 1 || strings.Count(llvm, " = add nsw i8 ") != 1 ||
+				strings.Count(llvm, "call void @kern_trap(i32 1,") != 2 {
+				t.Fatalf("unexpected successor or overflow checks in %v", mode)
+			}
+		}
+	})
 	t.Run("assembly template", func(t *testing.T) {
 		dir := t.TempDir()
 		write(t, filepath.Join(dir, "main.kern"), `module demo

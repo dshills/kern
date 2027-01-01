@@ -202,6 +202,11 @@ const Trap: usize = 259usize
 
 struct Span { Start: usize; End: usize }
 struct Slot { decl: usize; ty: usize; Borrowed: bool; Output: bool }
+
+// Add.z is zero for checked source arithmetic. Only the private
+// successor of a strictly bounded for-loop index carries this proof.
+const BoundedSuccessor: usize = 1usize
+
 // Call uses x for the function index and y..y+z for its operand list.
 // Branch uses x for the condition and y/z for the true/false labels.
 struct Step {

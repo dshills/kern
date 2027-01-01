@@ -182,7 +182,7 @@ impl Typing {
             // The source-level loop has no checked arithmetic operation.
             if ctx.source_effects {
                 next = fn.emit(ir.Op(ir.Wrapping, index_type, index, one, ir.Add, at))
-            } else { next = fn.emit(ir.Op(ir.Add, index_type, index, one, 0usize, at)) }
+            } else { next = fn.emit(ir.Op(ir.Add, index_type, index, one, ir.BoundedSuccessor, at)) }
         }
         fn.effect(ir.Store, counter, next, 0usize, at)
         aliases := ctx.aliases.len()
