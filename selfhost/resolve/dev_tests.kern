@@ -89,11 +89,16 @@ impl DevSession {
                 c.errors.add("", 0usize, 0usize, "BUILD_LINK", "engine jit could not read the runtime sources")
                 return Ok(())
             }
-            if testing && cfg.affected {
-                c.mode = str.String.from("full_compile")
-                if cacheable { self.baseline.compare(c, key.as_view()) }
-            }
             c.cached = same && cacheable && self.current && self.runtime.equals(key.as_view())
+            if testing && cfg.affected {
+                // Only this early cache hit proves byte-identical sources,
+                // manifest and runtime. A later object hit cannot prove it.
+                self.baseline.attached = c.cached && self.baseline.attached
+                c.mode = str.String.from("full_compile")
+                if self.baseline.attached {
+                    c.mode = str.String.from("unchanged")
+                } else if cacheable { self.baseline.compare(c, key.as_view()) }
+            }
             // The last run may have linked these objects in memory only.
             if application && !self.interpret && !self.jit && self.objects.binary.len() == 0usize { c.cached = false }
             if !c.cached {
@@ -243,6 +248,12 @@ impl DevSession {
             self.retries = remember_inputs(c.root.as_view(), tests)
         }
         if cfg.affected && c.errors.len() == 0usize {
+            // Corpus and failures always come from this request.
+            if self.baseline.attached {
+                c.next.context = replace(self.baseline.context, str.String.new())
+                c.next.bodies = take(self.baseline.bodies)
+            }
+            c.next.attached = c.next.context.len() != 0usize
             self.baseline = replace(c.next, new_baseline())
         }
         return Ok(())

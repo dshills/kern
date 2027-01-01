@@ -6,11 +6,13 @@ import "std/json"
 import "std/str"
 
 struct TestBaseline nocopy {
+    // Set only after a complete report for the current test image.
+    attached: bool
     context: str.String; bodies: Vec[str.String]; corpus: str.String; failed: Vec[str.String]
 }
 
 func new_baseline() -> TestBaseline {
-    return TestBaseline { context: str.String.new(), bodies: Vec[str.String].new(),
+    return TestBaseline { attached: false, context: str.String.new(), bodies: Vec[str.String].new(),
         corpus: str.String.new(), failed: Vec[str.String].new() }
 }
 

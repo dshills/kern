@@ -219,8 +219,16 @@ func test_last() {}
 	if err := os.Remove(filepath.Join(dir, captured.Result.Captured[0])); err != nil {
 		t.Fatal(err)
 	}
-	write("p_test.kern", src)
+	// Keep source and executable fixed while the saved corpus changes.
 	expectSelection(t, dev("test"), "corpus_changed", 3, 0, 0)
+	r = dev("test")
+	expectSelection(t, r, "unchanged", 3, 0, 0)
+	if r.Result.Regressions != 0 || r.Result.Cases != 4 {
+		t.Fatal(r.Result)
+	}
+	// The last successful selection must still own its source snapshot.
+	write("p_test.kern", src)
+	expectSelection(t, dev("test"), "affected", 1, 0, 2, "prop")
 }
 
 func TestSelfhostDevAffectedForeign(t *testing.T) {
@@ -294,4 +302,32 @@ func test_include_value() { expect(value() == 1u64) }
 	expectSelection(t, single("test"), "full_compile", 0, 1, 0)
 	write("app.kern", src)
 	expectSelection(t, single("test"), "single_test", 1, 0, 0)
+}
+
+func TestSelfhostDevAffectedRerunFailures(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	src := `module app
+import "std/io"
+func test_marker() { expect(io.exists("marker")) }
+func test_edit() { expect(true) }
+func test_unrelated() {}
+`
+	write("a_test.kern", src)
+	write("marker", "present")
+	dev := nativeDev(t, dir, "--stdio", "--affected", "--explain", "a_test.kern")
+	expectSelection(t, dev("test"), "full_compile", 3, 0, 0)
+	if err := os.Remove(filepath.Join(dir, "marker")); err != nil {
+		t.Fatal(err)
+	}
+	expectSelection(t, dev("test"), "unchanged", 2, 1, 0)
+	write("marker", "back")
+	write("a_test.kern", strings.Replace(src, "true", "1u64 == 1u64", 1))
+	r := dev("test")
+	expectSelection(t, r, "affected", 2, 0, 1, "marker", "edit")
+	if r.Result.Selection.Reasons["app.test_marker"].Reason != "previous_failure" {
+		t.Fatal(r.Result.Selection)
+	}
+	expectSelection(t, dev("test"), "unchanged", 3, 0, 0)
+	write("a_test.kern", src)
+	expectSelection(t, dev("test"), "affected", 1, 0, 2, "edit")
 }

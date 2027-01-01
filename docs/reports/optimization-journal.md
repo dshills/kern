@@ -2779,3 +2779,37 @@ self-hosted IR. Retaining the source effect for dynamic counts restored
 agreement. The 304-project effects corpus passed in debug and release
 on Mac and Linux. Mac gate and reach tests passed, stages 2 and 3 matched,
 and 191 compiler tests passed. No speedup attributed to this change.
+
+### Reuse the source snapshot on unchanged affected test runs
+
+First tried resolving 163 common libSystem symbols in idle JIT helpers
+on the M4 Pro. This scratch build still looked up misses normally.
+Four-test bursts improved from 3.207 to 2.674 ms but full krg reruns
+slowed from 4.841 to 18.057 ms and 64 tests from 16.462 to 34.560 ms
+(40 pairs each). With a 50 ms pause and reversed order, krg still took
+6.577 instead of 4.370 ms. Discarded the prototype.
+
+The independent selection baseline in dev --affected copied source gaps,
+bodies and the runtime key again after the executable had already passed
+byte validation. Retain those fields only for a completed suite attached
+to that exact image. Later object reuse is insufficient evidence. Read
+the regression corpus and collect failures anew on every run.
+
+Native dev --stdio --affected, one filtered lexer test in the compiler.
+Run bench/dev/jit_standby.py with --engine native --workloads selfhost
+--rounds 8 and both --baseline-compiler and --compiler. Four alternating
+blocks with two warmups each, normalized responses and one pass required.
+
+| Machine | Before ms | After ms | Faster pairs |
+| --- | ---: | ---: | ---: |
+| M4 Pro | 11.542 | 10.022 | 29/32 |
+| Linux x86-64 | 2.875 | 2.264 | 32/32 |
+
+An independent run alternating requests between two resident sessions
+won 40/40 pairs on both hosts (11.068 to 10.201 and 2.841 to 2.257 ms).
+On krg, 48 failure/repair/rerun cycles gave Linux native reruns 1.514 to
+1.466 ms and Mac JIT 5.030 to 4.805 ms. The Mac unchanged-only repeat
+was flat (4.178 to 4.194 ms, 56/96 wins). No claim of faster edits.
+Mac and Linux passed affected selection and runtime input tests, including
+fresh failures with unchanged source and deleting a saved regression.
+No new M1 measurements.

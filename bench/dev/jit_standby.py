@@ -5,7 +5,8 @@ Alternate session order across four blocks. Sleep outside each request timer.
 Supply --baseline-compiler or --baseline-runner to compare two prewarmed
 builds. Use --engine native with --baseline-compiler for a paired native
 comparison without standby runners. Use --rerun-only to isolate a continuous
-stream of unchanged tests. When comparing test_runner.c changes, supply
+stream of unchanged tests. The selfhost workload reruns a single lexer test
+with --affected over the compiler's entire source tree. When comparing test_runner.c changes, supply
 --baseline-root for the old compiler support tree. Both sides always run
 the benchmark sources from this checkout. Use --engine native --native-prewarm
 to compare native property startup with and without speculative launches.
@@ -30,7 +31,9 @@ PROPERTY_COUNTS = {"properties": (1, 100), "property_lab": (5, 400), "props-4x25
 
 
 def session(args, name, compiler, runner, enabled, root):
-    if name in EXAMPLES:
+    if name == "selfhost":
+        phases, flags = [], ["--affected", "--run=^front.test_bad_lexeme$"]
+    elif name in EXAMPLES:
         phases, flags = [], []
     else:
         phases, flags, prepare = WORKLOADS[name]
@@ -43,7 +46,9 @@ def session(args, name, compiler, runner, enabled, root):
     samples = {"rerun": []} if args.rerun_only else {phase: [] for phase in phases + ["rerun"]}
     replies = []
     with tempfile.TemporaryDirectory() as tmp:
-        if name in EXAMPLES:
+        if name == "selfhost":
+            shutil.copytree(ROOT / "selfhost", tmp, dirs_exist_ok=True)
+        elif name in EXAMPLES:
             shutil.copytree(ROOT / "examples" / name, tmp, dirs_exist_ok=True)
         else:
             edit = prepare(Path(tmp))
@@ -59,8 +64,10 @@ def session(args, name, compiler, runner, enabled, root):
                         if args.gap_ms:
                             time.sleep(args.gap_ms / 1000)
                         # The first request in an unedited project builds its image.
-                        first = (args.rerun_only or name in EXAMPLES) and i == 0
+                        first = (args.rerun_only or not phases) and i == 0
                         ns, reply = request(proc, args.engine, "edit" if first else phase)
+                        if name == "selfhost" and reply["result"]["tests"]["pass"] != 1:
+                            raise RuntimeError(f"expected one compiler test: {reply}")
                         if name in PROPERTY_COUNTS:
                             result = reply["result"]
                             counts = (result["tests"]["pass"], result["property_cases"])
@@ -112,7 +119,7 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-compiler", type=Path, help="reference compiler (prewarmed in JIT mode)")
     parser.add_argument("--baseline-runner", type=Path, help="reference runner with prewarming enabled")
     parser.add_argument("--rerun-only", action="store_true", help="build once and repeat unchanged test requests")
-    parser.add_argument("--workloads", nargs="+", choices=[*WORKLOADS, *EXAMPLES], default=["tests-4", "krg", "tests-64"])
+    parser.add_argument("--workloads", nargs="+", choices=[*WORKLOADS, *EXAMPLES, "selfhost"], default=["tests-4", "krg", "tests-64"])
     parser.add_argument("--rounds", type=int, default=6, help="measured rounds per block")
     parser.add_argument("--gap-ms", type=int, default=0)
     args = parser.parse_args()
