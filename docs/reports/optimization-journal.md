@@ -7029,3 +7029,49 @@ pairs. Both sides included the same in-progress destructor checks. This
 measures the Go development path and does not establish a speedup for
 the self-hosted driver. Tests cover edits switching an imported generic
 callback between a pure function and one writing borrowed storage.
+
+## 2027-01-01 · Destructor checks and interface invalidation
+
+A destructor can name a thread-local borrowed by a worker even when the
+call site mentions neither. Count drops on normal and early exits, in
+temporary cleanup and failed spawns, and when initializing or forwarding
+output storage. Definite assignment still intersects paths. Cleanup keeps
+up to 64 maximal field sets and then conservatively combines alternatives.
+The generic bound approximation can include unused interface methods.
+Abandoned results at scope joins need a separate check.
+
+Linux Ryzen, 12 alternating pairs of ten fresh native checks after two
+warmups. Compared with the first implementation of drop recording, the
+version with a guard for relevant destructor and bound-method accesses
+and more precise output tracking reduced kcache from 12.61 to 8.73 ms
+(12/12). The httpd control went from 6.19 to 6.20 ms (5/12). These
+are process times against an intermediate build, not an improvement
+over the version that omitted these checks. The initial guarded build
+measured 8.77 ms on kcache. Linux internal suite passed 235/235.
+
+In the Go seed, compacting the access records and moving release details
+out of line saved memory in the scratch build but moved kcache edits
+from 10.64 to 10.72 ms, only one win in six blocks. Left it out.
+Interface format 2 includes capability declarations, interface parameters
+and stable constraint names. Printing declaration pointers had forced
+spurious rechecks while missing fields could hide use-after-move errors.
+
+Linux realworld smoke, one warmup and five rounds with the intermediate
+ownership build. krg release 225.11 ms, failing edit 9.34 ms, repair
+9.21 ms. Generated debug/release 98.87/274.98 ms versus Go 211.00/410.78.
+The generated release workload still exceeds 250 ms.
+
+## 2027-01-01 · ARM64 import limits and scope order experiments
+
+Limiting nested inlining in imported copies reduced build CPU in all
+12 pairs for each of two synthetic workloads on a busy M4 Pro. Wall
+time favored the change in 11/12 stress builds but only 4/12 chained
+builds. The chained program used 0.77% more CPU at run time by median
+paired change. kawk produced identical binaries, six build wins in 12,
+and matched system awk on 100,000 records. High load makes the wall
+results inconclusive. No change to the default, no M1 Pro rerun.
+
+Rejected a runtime change to join every worker before destroying any
+abandoned result. It prevents one ordering race but a valid program that
+closes a channel in the first result's destructor timed out waiting for
+the second worker. Keep the specified per-join destruction order.

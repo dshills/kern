@@ -17,11 +17,17 @@ struct Slot {
     borrowed: bool
     output: bool
     invalid: bool
+    possible: bool // an output value can need cleanup on some incoming path
+    staged: bool
+    site: usize // where a temporary was made
 }
 struct Flow nocopy {
     active: Vec[Holding]
     loans: Vec[ScopedLoan]
     slots: Vec[Slot]
+    // Allocated only when partial outputs meet. Each root holds the
+    // active paths, each field the paths on which it is initialized.
+    paths: Vec[u64]
     dead: bool
     callback: bool
     returns_access: bool
@@ -29,7 +35,7 @@ struct Flow nocopy {
 struct LoopExit nocopy { stop: bool; path: Flow }
 
 func new_flow(access: bool) -> Flow {
-    return Flow { loans: Vec[ScopedLoan].new(), active: Vec[Holding].new(), slots: Vec[Slot].new(), dead: false, callback: false, returns_access: access }
+    return Flow { paths: Vec[u64].new(), loans: Vec[ScopedLoan].new(), active: Vec[Holding].new(), slots: Vec[Slot].new(), dead: false, callback: false, returns_access: access }
 }
 
 impl Unit {
@@ -47,6 +53,7 @@ impl Flow {
     func fork(view self) -> Flow {
         child := new_flow(self.returns_access)
         child.slots.extend(self.slots.as_view())
+        child.paths.extend(self.paths.as_view())
         child.active.extend(self.active.as_view())
         child.loans.extend(self.loans.as_view())
         child.dead = self.dead
@@ -56,7 +63,7 @@ impl Flow {
 
     func bind(edit self, id: usize, state: usize, borrowed: bool, output: bool) {
         if id == 0usize { return }
-        self.slots.push(Slot { id: id, field: 0usize, state: state, borrowed: borrowed, output: output, invalid: false })
+        self.slots.push(Slot { id: id, field: 0usize, state: state, borrowed: borrowed, output: output, invalid: false, possible: false, staged: false, site: 0usize })
     }
 
     func invalidate(edit self, at: usize) {
@@ -89,10 +96,11 @@ impl Flow {
     }
 
     func set_whole(edit self, at: usize, state: usize) {
+        if at < self.paths.len() { self.paths.as_edit()[at] = 0u64 }
         i := at
         while i < self.slots.len() {
             if i != at && self.slots.as_view()[i].field == 0usize { break }
-            with s := self.slots.at(i) { s.state = state }
+            with s := self.slots.at(i) { s.state = state; s.possible = false }
             i = i + 1usize
         }
     }
@@ -108,18 +116,95 @@ impl Flow {
         return false
     }
 
+    // A zero root mask denotes a single path. After overflow this
+    // one path conservatively includes every possibly initialized field.
+    func output_mask(view self, at: usize) -> u64 {
+        if at < self.paths.len() { return self.paths.as_view()[at] }
+        return 0u64
+    }
+
+    func field_mask(view self, i: usize, paths: u64) -> u64 {
+        if paths != 0u64 { return self.paths.as_view()[i] }
+        part := self.slots.as_view()[i]
+        if part.state == LIVE || part.possible { return 1u64 }
+        return 0u64
+    }
+
+    // A superset covers every possible field drop of a subset and can
+    // become whole with the same future writes. Keep only maximal paths.
+    func merge_paths(edit self, at: usize, end: usize, other: view[Flow]) -> bool {
+        if end == at + 1usize { return false }
+        if self.slots.as_view()[at].state == LIVE || other.slots.as_view()[at].state == LIVE ||
+            self.slots.as_view()[at].possible || other.slots.as_view()[at].possible { return false }
+        if self.paths.len() < end { self.paths.resize(end, 0u64) }
+        active := self.output_mask(at)
+        if active == 0u64 {
+            active = 1u64
+            for i in (at + 1usize)..end {
+                row := self.field_mask(i, 0u64)
+                self.paths.as_edit()[i] = row
+            }
+        }
+        incoming := other.output_mask(at)
+        left := incoming
+        if left == 0u64 { left = 1u64 }
+        changed := false
+        while left != 0u64 {
+            bit := left & wrapping_sub(0u64, left)
+            left = left ^ bit
+            supersets := active
+            subsets := active
+            for i in (at + 1usize)..end {
+                row := self.paths.as_view()[i]
+                if (other.field_mask(i, incoming) & bit) != 0u64 {
+                    supersets = supersets & row
+                } else {
+                    subsets = subsets & (active ^ row)
+                }
+            }
+            if supersets != 0u64 { continue }
+            changed = true
+            active = active ^ subsets
+            // Lowest free bit. If all 64 are still needed, fall back
+            // to the union recorded by merge_output below.
+            unused := active ^ 18446744073709551615u64
+            free := unused & wrapping_sub(0u64, unused)
+            if free == 0u64 {
+                self.paths.as_edit()[at] = 0u64
+                return true
+            }
+            for i in (at + 1usize)..end {
+                row := self.paths.as_view()[i] & active
+                if (other.field_mask(i, incoming) & bit) != 0u64 { row = row | free }
+                self.paths.as_edit()[i] = row
+            }
+            active = active | free
+        }
+        self.paths.as_edit()[at] = active
+        return changed
+    }
+
     func set_field(edit self, at: usize, field: usize) {
         i := at + 1usize
         ready := true
+        possible := true
+        paths := self.output_mask(at)
+        complete := paths
         while i < self.slots.len() {
             with s := self.slots.at(i) {
                 if s.field == 0usize { break }
-                if s.field == field { s.state = LIVE }
+                if s.field == field {
+                    s.state = LIVE
+                    if paths != 0u64 { self.paths.as_edit()[i] = paths }
+                }
+                if paths != 0u64 { complete = complete & self.paths.as_view()[i] }
                 if s.state != LIVE { ready = false }
+                if s.state != LIVE && !s.possible { possible = false }
             }
             i = i + 1usize
         }
         with root := self.slots.at(at) {
+            root.possible = !ready && (root.possible || complete != 0u64 || (paths == 0u64 && possible))
             if ready {
                 root.state = LIVE
                 root.invalid = false
@@ -130,18 +215,24 @@ impl Flow {
     // Intersect the fields and derive the root from that intersection.
     // Two partial writes can leave no field initialized on both paths.
     func merge_output(edit self, at: usize, other: view[Flow]) -> usize {
+        end := at + 1usize
+        while end < self.slots.len() && self.slots.as_view()[end].field != 0usize { end = end + 1usize }
+        changed := self.merge_paths(at, end, other)
         state := UNINIT
         if self.slots.as_view()[at].state == LIVE && other.slots.as_view()[at].state == LIVE { state = LIVE }
         i := at + 1usize
-        while i < self.slots.len() && self.slots.as_view()[i].field != 0usize {
+        while i < end {
             with s := self.slots.at(i) {
                 if s.state != LIVE || other.slots.as_view()[i].state != LIVE {
+                    s.possible = s.state == LIVE || s.possible || other.slots.as_view()[i].state == LIVE || other.slots.as_view()[i].possible
                     s.state = UNINIT
                 } else if state != LIVE { state = PARTIAL }
             }
             i = i + 1usize
         }
         with root := self.slots.at(at) {
+            root.possible = state != LIVE && (root.state == LIVE || root.possible ||
+                other.slots.as_view()[at].state == LIVE || other.slots.as_view()[at].possible)
             root.state = state
             root.invalid = root.invalid || other.slots.as_view()[at].invalid
         }
@@ -155,7 +246,11 @@ impl Flow {
         // An error stops the walk before later statements (including
         // returns) run. That incomplete path cannot contribute to a join.
         if other.dead || errors.len() != 0usize { return }
-        if self.dead { self.loans.clear() }
+        if self.dead {
+            self.loans.clear()
+            self.paths.clear()
+            self.paths.extend(other.paths.as_view())
+        }
         self.merge_loans(other)
         i := 0usize
         while i < self.slots.len() {
@@ -169,6 +264,7 @@ impl Flow {
                 a := s.state
                 if self.dead {
                     s.state = b
+                    s.possible = prior.possible
                     s.invalid = prior.invalid
                 } else if s.invalid || prior.invalid {
                     s.invalid = true
@@ -190,6 +286,25 @@ impl Flow {
             i = i + 1usize
         }
         self.dead = false
+    }
+
+    // A later iteration can find what an earlier one left in an out place.
+    func carry_outputs(edit self, other: view[Flow]) -> bool {
+        grew := false
+        if other.dead { return false }
+        for i in 0usize..self.slots.len() {
+            s := self.slots.as_view()[i]
+            if s.output && s.field == 0usize {
+                end := i + 1usize
+                while end < self.slots.len() && self.slots.as_view()[end].field != 0usize { end = end + 1usize }
+                if self.merge_paths(i, end, other) { grew = true }
+            }
+            prior := other.slots.as_view()[i]
+            if s.state == LIVE || s.possible || (!prior.possible && (prior.state != LIVE || !(s.output))) { continue }
+            with slot := self.slots.at(i) { slot.possible = true }
+            grew = true
+        }
+        return grew
     }
 
     func back_edge(edit self, f: view[Unit], symbols: view[]SymbolType, site: usize, path: view[Flow], errors: view[Diagnostics], issues: edit[Diagnostics]) {

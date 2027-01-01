@@ -40,9 +40,15 @@ impl Typing {
         } else {
             self.flow_params(f, f.ast.child(n, 2usize), st, errors)
         }
+        self.walk_body(ctx_scope)
+        self.cleanups.clear()
+        self.cleanup_floor = 0usize
+        self.cleanups.push(zero[Cleanup]())
         jumps := Vec[LoopExit].new()
         self.flow_statement(f, body, st, jumps, errors)
         if !st.dead && errors.len() == 0usize { st.normal_exit(f, self.symbols.as_view(), body, errors) }
+        self.settle(f, st, 0usize, false, errors)
+        self.effects.walking.clear()
         self.context = 0usize
         self.return_type = UNIT
         findings.append_all(self.ownership_issues)
@@ -54,18 +60,19 @@ impl Typing {
         k := f.ast.kind(n)
         a := f.ast.child(n, 0usize)
         b := f.ast.child(n, 1usize)
+        first := st.slots.len()
         if k == syntax.N_BLOCK || k == syntax.N_LIST || k == syntax.N_UNSAFE {
-            mark := st.slots.len()
             i := 0usize
             while i < f.ast.child_count(n) && !st.dead && errors.len() == 0usize {
                 self.flow_statement(f, f.ast.child(n, i), st, jumps, errors)
                 i = i + 1usize
             }
-            st.slots.resize(mark, zero[Slot]())
+            self.settle(f, st, first, false, errors)
         } else if k == syntax.N_SHORT || k == syntax.N_VAR {
             init := a
             if k == syntax.N_VAR { init = b }
             self.flow_expr(f, init, VALUE, st, errors)
+            self.settle(f, st, first, false, errors)
             state := LIVE
             if init == 0usize { state = UNINIT }
             st.bind(self.id(n), state, false, false)
@@ -73,10 +80,16 @@ impl Typing {
             // Replacing a whole variable can restore a value just moved
             // by the right hand side. Evaluate the target at store time.
             self.flow_expr(f, b, VALUE, st, errors)
+            self.stage(f, b, st)
+            replaced := self.follows_drops() && self.replaces_value(f, a, st, errors)
             self.flow_expr(f, a, STORE, st, errors)
+            if replaced { self.destroy_target(f, a, st, errors) }
+            st.unstage(first)
+            self.settle(f, st, first, false, errors)
         } else if k == syntax.N_EXPR {
             self.flow_expr(f, a, DISCARD, st, errors)
             if self.terminates(f, a) { st.dead = true }
+            self.settle(f, st, first, false, errors)
         } else if k == syntax.N_RETURN {
             mode := VALUE
             if st.returns_access {
@@ -89,13 +102,19 @@ impl Typing {
             // Only the core Result constructor guarantees failure. A
             // function or method named Err could return a successful value.
             call := ungroup(f, a)
-            failure := f.ast.kind(call) == syntax.N_CALL && self.call_modes.read(self.offset + call).variant &&
-                self.result_call(call) && str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "Err")
+            result := call != 0usize && self.result_call(call)
+            variant := result && f.ast.kind(call) == syntax.N_CALL && self.call_modes.read(self.offset + call).variant
+            failure := variant && str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "Err")
+            // A returned Result whose tag is known only at run time can
+            // require both the success check and the failure cleanup.
+            may_fail := (result && !variant) || failure
             if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }
+            self.unwind(f, st, self.cleanup_floor, false, may_fail, errors)
             st.dead = true
         } else if k == syntax.N_IF {
             self.flow_expr(f, a, VALUE, st, errors)
+            self.settle(f, st, first, false, errors)
             yes := st.fork()
             self.flow_statement(f, b, yes, jumps, errors)
             self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
@@ -103,6 +122,7 @@ impl Typing {
         } else if k == syntax.N_FOR || k == syntax.N_WHILE {
             self.flow_loop(f, n, st, errors)
         } else if k == syntax.N_BREAK || k == syntax.N_CONTINUE {
+            self.unwind_loop(f, st, errors)
             jumps.push(LoopExit { stop: k == syntax.N_BREAK, path: st.fork() })
             st.dead = true
         } else if k == syntax.N_MATCH {
@@ -122,10 +142,12 @@ impl Typing {
                 i = i + 1usize
             }
             edge := jumps.len()
+            scope := self.id(f.ast.child(a, 0usize))
+            self.cleanups.push(Cleanup { subject: b, scope: scope, inner: st.active.len(), held: held, slots: st.slots.len(), base: first, loop: false })
             self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
+            ended := self.cleanups.pop()
             // Every exit from this scope joins its workers, including
             // a break or continue targeting an enclosing loop.
-            scope := self.id(f.ast.child(a, 0usize))
             st.finish_scope(scope)
             while edge < jumps.len() {
                 with jump := jumps.at(edge) { jump.path.finish_scope(scope) }
@@ -134,6 +156,7 @@ impl Typing {
             st.slots.resize(mark, zero[Slot]())
             st.active.resize(held, zero[Holding]())
             self.release_effects(f, b, st, errors)
+            self.settle(f, st, first, false, errors)
         } else if k == syntax.N_PROVIDE {
             held := st.active.len()
             i := 0usize
@@ -151,8 +174,11 @@ impl Typing {
                 }
                 i = i + 1usize
             }
+            self.cleanups.push(Cleanup { subject: 0usize, scope: 0usize, inner: st.active.len(), held: held, slots: st.slots.len(), base: first, loop: false })
             self.flow_statement(f, b, st, jumps, errors)
+            ended := self.cleanups.pop()
             st.active.resize(held, zero[Holding]())
+            self.settle(f, st, first, false, errors)
         }
     }
 
@@ -193,6 +219,7 @@ impl Typing {
 
     func flow_loop(edit self, f: view[Unit], n: usize, st: edit[Flow], errors: edit[Diagnostics]) {
         prior_issues := self.ownership_issues.len()
+        base := st.slots.len()
         iter := f.ast.child(n, 0usize)
         cond := 0usize
         if f.ast.kind(n) == syntax.N_WHILE { cond = iter }
@@ -203,9 +230,11 @@ impl Typing {
         sharing := iterable && !self.loop_edit(first) && !self.loop_edit(second)
         nested := sharing && self.nested_traversal(f, iter, st)
         if !nested { self.flow_expr(f, iter, READ, st, errors) }
+        if cond != 0usize { self.settle(f, st, base, false, errors) }
         jumps := Vec[LoopExit].new()
-        self.loop_paths(f, n, st, first, second, nested, sharing, jumps, errors)
+        self.loop_paths(f, n, st, base, first, second, nested, sharing, jumps, errors)
         before := st.loans.len()
+        grew := false
         // Compare every continuing path with the state just after the
         // first condition. A break goes directly to the zero-trip join.
         i := 0usize
@@ -216,17 +245,19 @@ impl Typing {
                     edge.path.active.resize(st.active.len(), zero[Holding]())
                     edge.path.slots.resize(st.slots.len(), zero[Slot]())
                     self.flow_expr(f, cond, READ, edge.path, errors)
+                    self.settle(f, edge.path, st.slots.len(), false, errors)
                     st.back_edge(f, self.symbols.as_view(), n, edge.path, errors, self.ownership_issues)
                     st.merge_loans(edge.path)
+                    if self.follows_drops() && st.carry_outputs(edge.path) { grew = true }
                 }
             }
             i = i + 1usize
         }
         // A worker from an earlier iteration can still be running. One
         // replay suffices: the first walk already visited every spawn site.
-        if st.loans.len() > before && errors.len() == 0usize && self.ownership_issues.len() == prior_issues {
+        if (st.loans.len() > before || grew) && errors.len() == 0usize && self.ownership_issues.len() == prior_issues {
             replay := Vec[LoopExit].new()
-            self.loop_paths(f, n, st, first, second, nested, sharing, replay, errors)
+            self.loop_paths(f, n, st, base, first, second, nested, sharing, replay, errors)
             // Breaks on later iterations inherit earlier workers too.
             jumps = replay
         }
@@ -235,12 +266,15 @@ impl Typing {
             if edge.stop { st.merge(f, self.symbols.as_view(), n, edge.path, errors, self.ownership_issues) }
         }
         if cond == 0usize { self.release_effects(f, iter, st, errors) }
+        self.settle(f, st, base, false, errors)
     }
 
-    func loop_paths(edit self, f: view[Unit], n: usize, st: view[Flow], first: usize, second: usize, nested: bool, sharing: bool, jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
+    func loop_paths(edit self, f: view[Unit], n: usize, st: view[Flow], base: usize, first: usize, second: usize, nested: bool, sharing: bool, jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
         iter := f.ast.child(n, 0usize)
         body := st.fork()
+        subject := 0usize
         if f.ast.kind(n) == syntax.N_FOR {
+            subject = iter
             body.bind(first, LIVE, self.borrowed_element(first), false)
             body.bind(second, LIVE, self.borrowed_element(second), false)
             if !nested && f.ast.kind(iter) != syntax.N_RANGE {
@@ -250,7 +284,9 @@ impl Typing {
             }
             self.node_effects(f, n, iter, body, st.active.len(), errors)
         }
+        self.cleanups.push(Cleanup { subject: subject, scope: 0usize, inner: body.active.len(), held: st.active.len(), slots: st.slots.len(), base: base, loop: true })
         self.flow_statement(f, f.ast.child(n, 1usize), body, jumps, errors)
+        ended := self.cleanups.pop()
         jumps.push(LoopExit { stop: false, path: body })
     }
 
@@ -258,6 +294,7 @@ impl Typing {
         subject := f.ast.child(n, 0usize)
         arms := f.ast.child(n, 1usize)
         move_subject := f.ast.flagged(n, syntax.F_VIEW)
+        first := st.slots.len()
         mode := MATCH_CALL
         if move_subject { mode = CONSUME }
         self.flow_expr(f, subject, mode, st, errors)
@@ -295,6 +332,11 @@ impl Typing {
                 self.set_outputs(f, outputs, branch, state)
             }
             names := f.ast.child(arm, 1usize)
+            // A wildcard drops an owned subject before its first statement.
+            if f.ast.flagged(arm, syntax.F_VIEW) && self.owned_subject(f, subject, move_subject) {
+                self.destroy(f, self.value(self.fact(subject)), arm, branch, errors)
+            }
+            start := branch.slots.len()
             j := 0usize
             freeze := false
             noncopy := false
@@ -323,12 +365,22 @@ impl Typing {
                     with held := branch.active.at(mark) { held.binding = first_edit }
                 }
             }
+            self.cleanups.push(Cleanup { subject: subject, scope: 0usize, inner: branch.active.len(), held: st.active.len(), slots: start, base: first, loop: false })
             self.flow_statement(f, f.ast.child(arm, 2usize), branch, jumps, errors)
+            ended := self.cleanups.pop()
+            self.settle(f, branch, start, false, errors)
             joined.merge(f, self.symbols.as_view(), n, branch, errors, self.ownership_issues)
             i = i + 1usize
         }
         st.dead = true
         st.merge(f, self.symbols.as_view(), n, joined, errors, self.ownership_issues)
         self.release_effects(f, subject, st, errors)
+        self.settle(f, st, first, false, errors)
+    }
+
+    // Matching a fresh or moved value hands its payload to the bindings.
+    func owned_subject(view self, f: view[Unit], subject: usize, moved: bool) -> bool {
+        n := ungroup(f, subject)
+        return moved || (!self.is_place(f, n) && !self.access_result(self.fact(n)))
     }
 }

@@ -36,6 +36,11 @@ struct GlobalEffects nocopy {
     present: bool
     ready: bool
     dead: bool // walking statements that cannot run
+    destroys: bool // a destructor can reach an access
+    recording: bool // the ownership walk adds calls to summaries
+    grown: bool
+    walking: Vec[usize] // one-based bodies, outermost first
+    destructors: Vec[Destructor]
     nodes: Vec[usize] // graph node to one-based body
     scopes: Vec[usize] // declaration ID to graph node
     bodies: Vec[BodyEffects]
@@ -49,7 +54,8 @@ func new_body_effects() -> BodyEffects {
 }
 
 func new_global_effects() -> GlobalEffects {
-    return GlobalEffects { present: false, ready: false, dead: false, nodes: Vec[usize].new(), scopes: Vec[usize].new(),
+    return GlobalEffects { present: false, ready: false, dead: false, destroys: false, recording: false, grown: false,
+        walking: Vec[usize].new(), destructors: Vec[Destructor].new(), nodes: Vec[usize].new(), scopes: Vec[usize].new(),
         bodies: Vec[BodyEffects].new(), accesses: Vec[GlobalAccess].new(), pointers: Vec[PointerCall].new() }
 }
 
@@ -249,6 +255,7 @@ impl Typing {
     // at every level to matter.
     func instance_targets(view self, scope: usize, vars: usize, arguments: usize, inside: bool, dst: edit[Vec[usize]]) -> usize {
         add_once(dst, scope)
+        self.argument_drops(scope, vars, arguments, inside, dst)
         tail := arguments
         v := vars
         while v != 0usize && tail != 0usize {
@@ -268,6 +275,7 @@ impl Typing {
         actuals := self.shape(owner).a
         if actuals == 0usize { actuals = tail }
         self.list_targets(self.members.get(at).pattern, actuals, scope, inside, 8usize, dst)
+        self.argument_drops(scope, self.members.get(at).pattern, actuals, inside, dst)
     }
 
     func member_targets(view self, owner: usize, name: view[]u8, inside: bool, dst: edit[Vec[usize]]) {
@@ -492,7 +500,11 @@ impl Typing {
             k := f.ast.kind(n)
             if k == syntax.N_IMPL {
                 self.declare_effects(f, f.ast.child(n, 3usize))
-                if f.ast.child(n, 4usize) != 0usize { self.declare_body(f.ast.child(n, 4usize)) }
+                dtor := f.ast.child(n, 4usize)
+                if dtor != 0usize {
+                    self.declare_body(dtor)
+                    self.effects.destructors.push(Destructor { key: self.owner_key(self.fact(dtor)), node: self.offset + dtor })
+                }
             } else if k == syntax.N_CONST || k == syntax.N_FUNC {
                 self.declare_body(n)
                 slot := self.effects.bodies.len()
@@ -557,7 +569,9 @@ impl Typing {
             self.offset = self.offsets.as_view()[i]
             with f := g.files.get(i) { self.collect_effects(f, f.ast.declarations()) }
         }
+        count := self.effects.bodies.len()
         self.link_effects()
+        self.record_drops(g, count)
     }
 
     // Generic code can store or call a pointer whose type still contains
@@ -606,6 +620,8 @@ impl Typing {
             for j in 0usize..fx.bodies.get(i).calls.len() {
                 call := fx.bodies.get(i).calls.as_view()[j]
                 if call >= VALUES_OF { ready := fx.pointer_body(call - VALUES_OF) }
+                // Callers add the drops of the types they choose.
+                if self.open_type(call) { continue }
                 fx.add_caller(fx.target(call), i + 1usize)
             }
             for j in 0usize..fx.bodies.get(i).flows.len() {
@@ -619,9 +635,14 @@ impl Typing {
                 v := fx.bodies.get(i).values.as_view()[j]
                 for k in 0usize..fx.pointers.len() {
                     p := fx.pointers.as_view()[k]
-                    if self.value_matches(p.ty, v.ty) { fx.add_caller(fx.target(v.target), p.body) }
+                    if self.shape(p.ty).tag == FUNCTION && self.value_matches(p.ty, v.ty) { fx.add_caller(fx.target(v.target), p.body) }
                 }
             }
+        }
+        // Inside generic code a value of an open type can run any of them.
+        for p in 0usize..fx.pointers.len() {
+            if self.shape(fx.pointers.as_view()[p].ty).tag != PARAM { continue }
+            for d in 0usize..fx.destructors.len() { fx.add_caller(fx.target(fx.destructors.as_view()[d].node), fx.pointers.as_view()[p].body) }
         }
         fx.spread()
         self.effects = fx
@@ -631,6 +652,8 @@ impl Typing {
     // the same accesses and the same calls as the one it replaces. New
     // closure literals always differ, since each has its own body.
     func same_effects(edit self, f: view[Unit], n: usize, scope: usize) -> bool {
+        // The edit can also change what the body destroys.
+        if self.effects.destroys { return false }
         at := scope
         if at == 0usize { at = self.effects.scopes.as_view()[self.id(n)] }
         slot := self.effects.target(at)
@@ -662,7 +685,7 @@ impl Typing {
         return zero[Overlap]()
     }
 
-    func check_effects(view self, f: view[Unit], calls: view[]usize, site: usize, st: view[Flow], mark: usize, errors: edit[Diagnostics]) {
+    func check_effects(view self, f: view[Unit], calls: view[]usize, site: usize, st: view[Flow], mark: usize, drops: bool, errors: edit[Diagnostics]) {
         if errors.len() != 0usize { return }
         for call in calls {
             slot := self.effects.target(call)
@@ -672,28 +695,33 @@ impl Typing {
                 root := self.effects.accesses.get(use).root
                 write := self.effects.accesses.get(use).write
                 if st.loans.len() != 0usize && self.worker_conflict(f, st, root, EFFECT_PATH + use, write) {
-                    f.error(site, "ACC_CONFLICT", "call accesses a thread-local borrowed by a scoped worker", errors)
+                    message := str.String.from("call accesses a thread-local borrowed by a scoped worker")
+                    if drops { message = str.String.from("destructor accesses a thread-local borrowed by a scoped worker") }
+                    f.error(site, "ACC_CONFLICT", message.as_view(), errors)
                     return
                 }
                 overlap := self.effect_overlap(f, st, use, mark)
                 if overlap.found {
-                    self.conflict(f, site, overlap, "call accesses a thread-local that is already borrowed", errors)
+                    message := str.String.from("call accesses a thread-local that is already borrowed")
+                    if drops { message = str.String.from("destructor accesses a thread-local that is already borrowed") }
+                    self.conflict(f, site, overlap, message.as_view(), errors)
                     return
                 }
             }
         }
     }
 
-    func node_effects(view self, f: view[Unit], n: usize, site: usize, st: view[Flow], mark: usize, errors: edit[Diagnostics]) {
-        if !self.effects.ready { return }
+    func node_effects(edit self, f: view[Unit], n: usize, site: usize, st: view[Flow], mark: usize, errors: edit[Diagnostics]) {
+        if !self.effects.ready && !self.effects.recording { return }
         calls := Vec[usize].new()
-        self.node_calls(f, n, true, calls)
-        self.check_effects(f, calls.as_view(), site, st, mark, errors)
+        self.node_calls(f, n, !self.effects.recording, calls)
+        if self.effects.recording { self.record_calls(calls.as_view()); return }
+        self.check_effects(f, calls.as_view(), site, st, mark, false, errors)
     }
 
     // A capability can lend a thread-local to the callee for the call.
-    func call_effects(view self, f: view[Unit], n: usize, st: edit[Flow], mark: usize, errors: edit[Diagnostics]) {
-        if !self.effects.ready { return }
+    func call_effects(edit self, f: view[Unit], n: usize, st: edit[Flow], mark: usize, errors: edit[Diagnostics]) {
+        if !self.effects.ready && !self.effects.recording { return }
         call := self.call_modes.read(self.offset + n)
         for j in 0usize..call.provider_count {
             use := self.cap_uses.as_view()[call.provider_start + j]
@@ -721,7 +749,7 @@ impl Typing {
             }
             n = ungroup(f, self.projection_source(f, n))
         }
-        self.check_effects(f, calls.as_view(), subject, st, st.active.len(), errors)
+        self.check_effects(f, calls.as_view(), subject, st, st.active.len(), false, errors)
     }
 
     // A callback borrows everything its calls can reach, like a name
@@ -729,13 +757,15 @@ impl Typing {
     func effect_captures(view self, f: view[Unit], literal: usize, n: usize, live: edit[Vec[Borrow]]) {
         calls := Vec[usize].new()
         self.node_calls(f, n, true, calls)
-        for call in calls.as_view() {
-            slot := self.effects.target(call)
-            if slot == 0usize { continue }
-            for use in self.effects.bodies.get(slot - 1usize).uses.as_view() {
-                with a := self.effects.accesses.get(use) {
-                    live.push(Borrow { id: a.root, site: literal, expr: EFFECT_PATH + use, mutable: a.write, captured: true })
-                }
+        for call in calls.as_view() { self.target_captures(call, literal, live) }
+    }
+
+    func target_captures(view self, call: usize, literal: usize, live: edit[Vec[Borrow]]) {
+        slot := self.effects.target(call)
+        if slot == 0usize { return }
+        for use in self.effects.bodies.get(slot - 1usize).uses.as_view() {
+            with a := self.effects.accesses.get(use) {
+                live.push(Borrow { id: a.root, site: literal, expr: EFFECT_PATH + use, mutable: a.write, captured: true })
             }
         }
     }

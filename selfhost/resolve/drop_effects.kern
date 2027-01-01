@@ -1,0 +1,350 @@
+// Destroying an owned value runs code that no expression names. Follow
+// the values a body still owns wherever control leaves their scope, so
+// a destructor's access to a thread-local is compared with the borrows
+// live at that point, and charged to the functions that reach it.
+module resolve
+import "syntax"
+
+struct Destructor { key: usize; node: usize }
+
+// What a statement undoes when control leaves its body. Its locals go
+// first, then a scope joins its workers and a bound access is released.
+// The subject's own temporaries are destroyed last.
+struct Cleanup {
+    subject: usize
+    scope: usize
+    inner: usize // borrows held in the body
+    held: usize // borrows held outside it
+    slots: usize // owners declared outside the body
+    base: usize // owners that existed before the subject
+    loop: bool
+}
+
+impl Typing {
+    func destructor_of(view self, key: usize) -> usize {
+        for d in self.effects.destructors.as_view() { if d.key == key { return d.node } }
+        return 0usize
+    }
+
+    func open_type(view self, call: usize) -> bool {
+        return call >= VALUES_OF && self.shape(call - VALUES_OF).tag == PARAM
+    }
+
+    // Every destructor one value can run. Visit fields with the owner's
+    // own parameters, then the arguments those fields store. A destructor
+    // can also own arguments through raw storage, as a container does.
+    func destroyed(view self, ty: usize, inside: bool, seen: edit[Vec[usize]], dst: edit[Vec[usize]]) {
+        if ty <= UNIT { return }
+        t := self.shape(ty)
+        if t.tag == ARRAY {
+            if t.key != 0usize { self.destroyed(t.a, inside, seen, dst) }
+            return
+        }
+        if t.tag == PARAM { add_once(dst, VALUES_OF + ty); return }
+        if t.tag != NAMED { return }
+        for prev in seen.as_view() { if prev == ty { return } }
+        seen.push(ty)
+        dtor := self.destructor_of(t.key)
+        if dtor != 0usize {
+            add_once(dst, dtor)
+            self.list_targets(self.shape(self.facts.as_view()[dtor]).a, t.a, 0usize, inside, 8usize, dst)
+        }
+        parts := Vec[usize].new()
+        cursor := self.first_member(t.key)
+        while cursor != 0usize {
+            m := self.advance_member(cursor)
+            kind := self.members.get(m).kind
+            if kind == syntax.N_FIELD { self.destroyed(self.members.get(m).ty, inside, seen, parts) }
+            if kind != syntax.N_VARIANT { continue }
+            payload := self.shape(self.members.get(m).ty).a
+            while payload != 0usize {
+                self.destroyed(self.shape(payload).a, inside, seen, parts)
+                payload = self.shape(payload).b
+            }
+        }
+        v := self.symbols.as_view()[t.key].params
+        a := t.a
+        while v != 0usize && a != 0usize {
+            used := dtor != 0usize
+            for p in parts.as_view() { if p == VALUES_OF + self.shape(v).a { used = true } }
+            if used { self.destroyed(self.shape(a).a, inside, seen, dst) }
+            v = self.shape(v).b
+            a = self.shape(a).b
+        }
+        for p in parts.as_view() { if !self.open_type(p) { add_once(dst, p) } }
+    }
+
+    // Generic code destroys whatever its caller chose for a parameter.
+    // Charge the caller only if the callee does destroy such a value.
+    func argument_drops(view self, scope: usize, variables: usize, actuals: usize, inside: bool, dst: edit[Vec[usize]]) {
+        if !self.effects.destroys { return }
+        slot := self.effects.target(scope)
+        if slot == 0usize { return }
+        v := variables
+        a := actuals
+        while v != 0usize && a != 0usize {
+            for i in 0usize..self.effects.bodies.get(slot - 1usize).calls.len() {
+                if self.effects.bodies.get(slot - 1usize).calls.as_view()[i] != VALUES_OF + self.shape(v).a { continue }
+                seen := Vec[usize].new()
+                self.destroyed(self.shape(a).a, inside, seen, dst)
+                break
+            }
+            v = self.shape(v).b
+            a = self.shape(a).b
+        }
+    }
+
+    // Without a destructor that can name a thread-local, no drop matters.
+    func destructors_matter(view self) -> bool {
+        if self.effects.accesses.len() == 0usize || self.effects.destructors.len() == 0usize { return false }
+        for i in 0usize..self.effects.destructors.len() {
+            d := self.effects.destructors.as_view()[i]
+            slot := self.effects.target(d.node)
+            if slot != 0usize && self.effects.bodies.get(slot - 1usize).uses.len() != 0usize { return true }
+        }
+        // Before the first drop edge, a destructor can also reach a
+        // thread-local through a method selected by a bound. Include
+        // nested bounds and every owner, as bound_targets matches by name.
+        for i in 0usize..self.members.len() {
+            if self.members.get(i).kind != syntax.N_FUNC { continue }
+            slot := self.effects.target(self.members.get(i).scope)
+            if slot == 0usize || self.effects.bodies.get(slot - 1usize).uses.len() == 0usize { continue }
+            for j in 0usize..self.bounds.len() {
+                b := self.bounds.as_view()[j]
+                if b.iface == 0usize { continue }
+                if self.member_index(b.iface, self.members.get(i).name.as_view(), syntax.N_FUNC) != self.members.len() { return true }
+            }
+        }
+        return false
+    }
+
+    // Only the ownership walk knows which values a body has given away.
+    // Run it once to record drops before running it to compare borrows.
+    // A generic callee's drops appear at its callers one round later.
+    func record_drops(edit self, g: view[Graph], count: usize) {
+        if !self.destructors_matter() { return }
+        self.effects.destroys = true
+        self.effects.recording = true
+        self.effects.grown = true
+        while self.effects.grown {
+            self.effects.grown = false
+            for i in 0usize..g.files.len() {
+                ignored := new_diagnostics()
+                self.offset = self.offsets.as_view()[i]
+                with f := g.files.get(i) { self.check_ownership(f, f.ast.declarations(), true, ignored) }
+            }
+        }
+        self.effects.recording = false
+        self.effects.pointers.clear()
+        while self.effects.bodies.len() > count { extra := self.effects.bodies.pop() }
+        for i in 0usize..count {
+            with body := self.effects.bodies.at(i) { body.callers.clear(); body.uses.clear() }
+        }
+        self.link_effects()
+    }
+
+    // A closure's drops also belong to the function that contains it.
+    func record_calls(edit self, calls: view[]usize) {
+        for i in 0usize..self.effects.walking.len() {
+            slot := self.effects.walking.as_view()[i]
+            with body := self.effects.bodies.at(slot - 1usize) {
+                before := body.calls.len()
+                for call in calls { add_once(body.calls, call) }
+                if body.calls.len() == before { continue }
+            }
+            self.effects.grown = true
+        }
+    }
+
+    func walk_body(edit self, node: usize) {
+        if !self.effects.recording { return }
+        slot := self.effects.target(node)
+        if slot != 0usize { self.effects.walking.push(slot) }
+    }
+
+    func follows_drops(view self) -> bool {
+        return self.effects.destroys && (self.effects.ready || self.effects.recording)
+    }
+
+    func destroy(edit self, f: view[Unit], ty: usize, site: usize, st: view[Flow], errors: edit[Diagnostics]) {
+        if !self.follows_drops() || errors.len() != 0usize || st.dead || !self.move_only(ty) { return }
+        calls := Vec[usize].new()
+        seen := Vec[usize].new()
+        self.destroyed(ty, !self.effects.recording, seen, calls)
+        if self.effects.recording { self.record_calls(calls.as_view()); return }
+        self.check_effects(f, calls.as_view(), site, st, st.active.len(), true, errors)
+    }
+
+    // An operand already moved into a call or literal is destroyed if a
+    // later operand returns early. Afterwards its new owner is.
+    func stage(edit self, f: view[Unit], n: usize, st: edit[Flow]) {
+        if self.follows_drops() && self.move_only(self.value(self.fact(n))) { st.temporary(self.value(self.fact(n)), n, true) }
+    }
+
+    func keep_temporary(edit self, f: view[Unit], n: usize, st: edit[Flow]) {
+        k := f.ast.kind(n)
+        if k != syntax.N_CALL && k != syntax.N_STRUCTLIT && k != syntax.N_ARRAYLIT && k != syntax.N_TRY && k != syntax.N_MOVE &&
+            k != syntax.N_TAKE && k != syntax.N_REPLACE && k != syntax.N_COPY { return }
+        if self.follows_drops() && self.move_only(self.fact(n)) { st.temporary(self.fact(n), n, false) }
+    }
+
+    // Each use of an owning constant builds it again. A projection or a
+    // view leaves that value behind.
+    func keep_constant(edit self, f: view[Unit], base: usize, whole: bool, mode: usize, st: edit[Flow]) {
+        sym := self.symbol(base)
+        if sym.kind != syntax.N_CONST || (whole && mode != READ && mode != DISCARD) { return }
+        if self.follows_drops() && self.move_only(sym.ty) { st.temporary(sym.ty, base, false) }
+    }
+
+    // End a region of owners, last declared first. An out parameter is
+    // the caller's, except where a failure returns without handing it over.
+    func settle(edit self, f: view[Unit], st: edit[Flow], mark: usize, failed: bool, errors: edit[Diagnostics]) {
+        i := st.slots.len()
+        while i > mark && self.follows_drops() && !st.dead && errors.len() == 0usize {
+            i = i - 1usize
+            s := st.slots.as_view()[i]
+            if s.field != 0usize || s.borrowed || s.invalid { continue }
+            if s.output {
+                if failed { self.destroy_output(f, i, self.symbols.as_view()[s.id].node, st, errors) }
+                continue
+            }
+            if s.state != LIVE { continue }
+            if s.id >= EFFECT_PATH { self.destroy(f, s.id - EFFECT_PATH, s.site, st, errors) } else {
+                sym := self.symbols.as_view()[s.id]
+                self.destroy(f, self.value(sym.ty), sym.node, st, errors)
+            }
+        }
+        if st.slots.len() > mark { st.slots.resize(mark, zero[Slot]()) }
+    }
+
+    // Run the cleanups an early exit passes through, on a copy of its
+    // path. Leaving a loop or starting its next iteration also ends the
+    // owners of the body, but not the loop's own subject.
+    func unwind(edit self, f: view[Unit], st: view[Flow], depth: usize, loop: bool, failed: bool, errors: edit[Diagnostics]) {
+        if st.dead || errors.len() != 0usize || !(self.effects.ready || self.effects.recording) { return }
+        path := st.fork()
+        i := self.cleanups.len()
+        while i > depth && errors.len() == 0usize {
+            i = i - 1usize
+            c := self.cleanups.as_view()[i]
+            path.active.resize(c.inner, zero[Holding]())
+            self.settle(f, path, c.slots, failed, errors)
+            path.finish_scope(c.scope)
+            path.active.resize(c.held, zero[Holding]())
+            if c.subject != 0usize { self.release_effects(f, c.subject, path, errors) }
+            self.settle(f, path, c.base, failed, errors)
+        }
+        if loop && depth != 0usize {
+            c := self.cleanups.as_view()[depth - 1usize]
+            path.active.resize(c.inner, zero[Holding]())
+            self.settle(f, path, c.slots, failed, errors)
+        }
+    }
+
+    func unwind_loop(edit self, f: view[Unit], st: view[Flow], errors: edit[Diagnostics]) {
+        depth := self.cleanups.len()
+        while depth > self.cleanup_floor && !self.cleanups.as_view()[depth - 1usize].loop { depth = depth - 1usize }
+        self.unwind(f, st, depth, true, false, errors)
+    }
+
+    // Whether a store finds a value to replace. A destructor then runs
+    // with an edit of the place, before the new value arrives. An out
+    // place may hold only some fields, so destroy those here.
+    func replaces_value(edit self, f: view[Unit], target: usize, st: view[Flow], errors: edit[Diagnostics]) -> bool {
+        x := ungroup(f, target)
+        base := x
+        if f.ast.kind(x) == syntax.N_FIELDX && !self.qualified_place(f, x) { base = ungroup(f, f.ast.child(x, 0usize)) }
+        if f.ast.kind(base) != syntax.N_IDENT { return true }
+        at := st.find(self.id(base))
+        if at == st.slots.len() || st.slots.as_view()[at].state == LIVE { return true }
+        if !st.slots.as_view()[at].output { return false }
+        if base == x { self.destroy_output(f, at, target, st, errors); return false }
+        if st.slots.as_view()[at].possible { return true }
+        field := self.member_index(self.shape(self.symbol(base).ty).key, f.ast.spelling(x), syntax.N_FIELD) + 1usize
+        for i in (at + 1usize)..st.slots.len() {
+            s := st.slots.as_view()[i]
+            if s.field == 0usize { break }
+            if s.field == field { return s.state == LIVE || s.possible }
+        }
+        return false
+    }
+
+    func destroy_target(edit self, f: view[Unit], target: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if !self.follows_drops() || errors.len() != 0usize { return }
+        held := st.active.len()
+        root := self.local_root(f, target)
+        if self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
+            st.active.push(Holding { root: root, path: target, write: true, reserved: false, loop_view: false, shared: false, closure: false, binding: 0usize })
+        }
+        self.destroy(f, self.value(self.fact(target)), target, st, errors)
+        st.active.resize(held, zero[Holding]())
+    }
+
+    // Lowering retires old output parts after evaluating every argument,
+    // just before forwarding the address. Even a failed call leaves none.
+    func retire_outputs(edit self, f: view[Unit], args: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        for i in 0usize..f.ast.child_count(args) {
+            arg := f.ast.child(args, i)
+            if !f.ast.flagged(arg, syntax.F_VIEW) { continue }
+            x := f.ast.child(arg, 0usize)
+            at := st.find(self.id(x))
+            if at == st.slots.len() { continue }
+            root := st.slots.as_view()[at]
+            if !root.output || root.invalid || root.state == LIVE { continue }
+            self.destroy_output(f, at, arg, st, errors)
+            st.set_whole(at, UNINIT)
+        }
+    }
+
+    // Partial output storage owns just the fields some path has set. A
+    // complete object also runs its own destructor.
+    func destroy_output(edit self, f: view[Unit], at: usize, site: usize, st: view[Flow], errors: edit[Diagnostics]) {
+        root := st.slots.as_view()[at]
+        ty := self.symbols.as_view()[root.id].ty
+        if root.state == LIVE || root.possible { self.destroy(f, ty, site, st, errors); return }
+        for j in (at + 1usize)..st.slots.len() {
+            part := st.slots.as_view()[j]
+            if part.field == 0usize { break }
+            if part.state != LIVE && !part.possible { continue }
+            member := self.select_member(f, site, ty, part.field - 1usize, errors)
+            self.destroy(f, member.ty, site, st, errors)
+        }
+    }
+
+    // A failed spawn destroys the owned arguments on this thread. No
+    // worker then holds the borrows passed to the same call.
+    func destroy_spawn(edit self, f: view[Unit], n: usize, args: usize, loans: usize, st: view[Flow], errors: edit[Diagnostics]) {
+        if !self.follows_drops() || errors.len() != 0usize { return }
+        path := st.fork()
+        path.loans.resize(loans, zero[ScopedLoan]())
+        p := self.shape(self.fact(f.ast.child(n, 0usize))).a
+        for i in 0usize..f.ast.child_count(args) {
+            x := f.ast.child(f.ast.child(args, i), 0usize)
+            mode := self.shape(p).key
+            p = self.shape(p).b
+            if mode != 1usize && mode != 2usize && mode != 4usize { self.destroy(f, self.value(self.fact(x)), n, path, errors) }
+        }
+    }
+
+    // A callback runs its own drops, and a closure it writes runs more.
+    func drop_captures(view self, literal: usize, live: edit[Vec[Borrow]]) {
+        if !self.effects.ready || !self.effects.destroys { return }
+        slot := self.effects.target(self.offset + literal)
+        if slot == 0usize { return }
+        for i in 0usize..self.effects.bodies.get(slot - 1usize).calls.len() {
+            self.target_captures(self.effects.bodies.get(slot - 1usize).calls.as_view()[i], literal, live)
+        }
+    }
+}
+
+impl Flow {
+    func temporary(edit self, ty: usize, site: usize, staged: bool) {
+        self.slots.push(Slot { id: EFFECT_PATH + ty, field: 0usize, state: LIVE, borrowed: false, output: false, invalid: false, possible: false, staged: staged, site: site })
+    }
+
+    func unstage(edit self, mark: usize) {
+        for i in mark..self.slots.len() {
+            with s := self.slots.at(i) { if s.staged { s.state = MOVED } }
+        }
+    }
+}

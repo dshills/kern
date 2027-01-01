@@ -36,7 +36,7 @@ impl Typing {
                     while cursor != 0usize {
                         j := self.advance_member(cursor)
                         if self.members.get(j).kind == syntax.N_FIELD {
-                            st.slots.push(Slot { id: id, field: j + 1usize, state: UNINIT, borrowed: false, output: true, invalid: false })
+                            st.slots.push(Slot { id: id, field: j + 1usize, state: UNINIT, borrowed: false, output: true, invalid: false, possible: false, staged: false, site: 0usize })
                         }
                     }
                 }
@@ -97,6 +97,7 @@ impl Typing {
             // does not look like a second access to the entire global.
             self.node_effects(f, base, n, st, st.active.len(), errors)
             if errors.len() != 0usize { return }
+            self.keep_constant(f, base, first == 0usize, mode, st)
             root := self.constant_root(id)
             if root != 0usize && self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
                 if first != 0usize { self.flow_projection(f, n, base, mode, st, errors) }
@@ -252,6 +253,7 @@ impl Typing {
         // enclosing scope's borrows, including those of surrounding calls.
         live := Vec[Borrow].new()
         self.captures(f, n, n, 0usize, live, errors)
+        self.drop_captures(n, live)
         if st.loans.len() != 0usize { self.worker_captures(f, st, n, live.as_view(), errors) }
         if errors.len() != 0usize { return }
         inner := st.fork()
@@ -287,12 +289,22 @@ impl Typing {
             i = i + 1usize
         }
         body_errors := new_diagnostics()
+        depth := self.cleanups.len()
+        floor := self.cleanup_floor
+        self.cleanup_floor = depth
+        self.cleanups.push(Cleanup { subject: 0usize, scope: 0usize, inner: inner.active.len(), held: inner.active.len(), slots: inner.slots.len(), base: inner.slots.len(), loop: false })
+        walking := self.effects.walking.len()
+        self.walk_body(self.offset + n)
         self.flow_params(f, f.ast.child(n, 0usize), inner, body_errors)
         jumps := Vec[LoopExit].new()
         previous := self.return_type
         self.return_type = self.shape(self.fact(n)).b
         self.flow_expr(f, f.ast.child(n, 1usize), VALUE, inner, body_errors)
         self.flow_statement(f, f.ast.child(n, 2usize), inner, jumps, body_errors)
+        self.settle(f, inner, st.slots.len(), false, body_errors)
+        self.effects.walking.resize(walking, 0usize)
+        self.cleanups.resize(depth, zero[Cleanup]())
+        self.cleanup_floor = floor
         self.return_type = previous
         errors.append_all(body_errors)
         // A callback may return from one arm and fall through another.
@@ -317,11 +329,14 @@ impl Typing {
         mark := st.active.len()
         call := self.call_modes.read(self.offset + n)
         recv := call.receiver
+        first := st.slots.len()
+        loans := st.loans.len()
         if recv != 0u8 {
             use := READ
             if recv == 3u8 { use = VALUE }
             base := f.ast.child(applied_name(f, callee), 0usize)
             self.flow_expr(f, base, use, st, errors)
+            if recv == 3u8 { self.stage(f, base, st) }
             if recv == 1u8 || recv == 2u8 { self.hold(f, st, base, base, usize(recv), mark, errors) }
         } else {
             self.flow_expr(f, callee, READ, st, errors)
@@ -351,6 +366,7 @@ impl Typing {
                     self.flow_closure(f, x, mark, true, st, errors)
                 } else {
                     self.flow_expr(f, x, VALUE, st, errors)
+                    self.stage(f, x, st)
                 }
             }
             i = i + 1usize
@@ -369,8 +385,13 @@ impl Typing {
             }
         }
         // Every argument is borrowed now, and so is the receiver.
+        if outputs && self.follows_drops() { self.retire_outputs(f, args, st, errors) }
         self.call_effects(f, n, st, mark, errors)
+        if call.spawn { self.destroy_spawn(f, n, args, loans, st, errors) }
         st.active.resize(mark, zero[Holding]())
+        st.unstage(first)
+        // A failure leaves before any output is initialized.
+        if mode == TRY_CALL { self.unwind(f, st, self.cleanup_floor, false, true, errors) }
         if outputs {
             if !self.result_call(n) || mode == TRY_CALL {
                 self.set_outputs(f, args, st, LIVE)
@@ -387,12 +408,14 @@ impl Typing {
     func flow_expr(edit self, f: view[Unit], n: usize, mode: usize, st: edit[Flow], errors: edit[Diagnostics]) {
         if n == 0usize || errors.len() != 0usize { return }
         k := f.ast.kind(n)
+        first := st.slots.len()
         a := f.ast.child(n, 0usize)
         b := f.ast.child(n, 1usize)
         if k == syntax.N_IDENT || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX {
             self.flow_place(f, n, mode, st, errors)
         } else if k == syntax.N_MOVE || k == syntax.N_DROP {
             self.flow_place(f, n, CONSUME, st, errors)
+            if k == syntax.N_DROP { self.destroy(f, self.value(self.symbol(n).ty), n, st, errors) }
         } else if k == syntax.N_PAREN {
             self.flow_expr(f, a, mode, st, errors)
         } else if k == syntax.N_CALL {
@@ -404,18 +427,27 @@ impl Typing {
             }
         } else if k == syntax.N_TRY {
             self.flow_expr(f, a, TRY_CALL, st, errors)
+            if f.ast.kind(ungroup(f, a)) != syntax.N_CALL { self.unwind(f, st, self.cleanup_floor, false, true, errors) }
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }
         } else if k == syntax.N_COPY || k == syntax.N_TAKE || k == syntax.N_REPLACE {
-            if k == syntax.N_REPLACE { self.flow_expr(f, b, VALUE, st, errors) }
+            // The replacement is evaluated first. A failing index can
+            // unwind before the place takes ownership of that value.
+            mark := st.slots.len()
+            if k == syntax.N_REPLACE {
+                self.flow_expr(f, b, VALUE, st, errors)
+                self.stage(f, b, st)
+            }
             if k != syntax.N_COPY {
                 overlap := self.overlaps_live(f, st, self.local_root(f, a), a, true, st.active.len())
                 if overlap.found { self.conflict(f, n, overlap, "cannot write a borrowed place", errors) }
             }
             self.flow_expr(f, a, READ, st, errors)
+            if k == syntax.N_REPLACE { st.unstage(mark) }
         } else if k == syntax.N_BINARY && (str.equal(f.ast.spelling(n), "&&") || str.equal(f.ast.spelling(n), "||")) {
             self.flow_expr(f, a, VALUE, st, errors)
             right := st.fork()
             self.flow_expr(f, b, VALUE, right, errors)
+            self.settle(f, right, st.slots.len(), false, errors)
             st.merge(f, self.symbols.as_view(), n, right, errors, self.ownership_issues)
         } else if k == syntax.N_CLOSURE {
             self.flow_closure(f, n, st.active.len(), false, st, errors)
@@ -424,14 +456,25 @@ impl Typing {
             while i < f.ast.child_count(b) {
                 field := f.ast.child(b, i)
                 self.flow_expr(f, f.ast.child(field, 0usize), VALUE, st, errors)
+                self.stage(f, f.ast.child(field, 0usize), st)
                 i = i + 1usize
             }
+            st.unstage(first)
         } else {
             i := 0usize
             while i < f.ast.child_count(n) {
                 self.flow_expr(f, f.ast.child(n, i), VALUE, st, errors)
+                if k == syntax.N_BINARY { self.keep_temporary(f, f.ast.child(n, i), st) } else { self.stage(f, f.ast.child(n, i), st) }
                 i = i + 1usize
             }
+            st.unstage(first)
         }
+        // A value leaves nothing borrowed, so its temporaries end here.
+        // A projection keeps the owner it came from until its own end.
+        if k == syntax.N_CALL || ((k == syntax.N_FIELDX || k == syntax.N_INDEX) && mode == VALUE) {
+            if !self.follows_drops() || (k == syntax.N_CALL && self.access_result(self.fact(n))) { return }
+            self.settle(f, st, first, false, errors)
+        }
+        if mode == READ || mode == DISCARD { self.keep_temporary(f, n, st) }
     }
 }
