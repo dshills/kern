@@ -5,6 +5,7 @@ module resolve
 // always collected again, including their current syntax node IDs.
 struct NameSpan { mid: usize; standard: bool; decl: usize; bind: usize }
 struct DevNames nocopy {
+    flow_checked: bool
     files: Vec[NameSpan]
     edges: Vec[Edge]
     decls: Vec[Decl]
@@ -12,7 +13,7 @@ struct DevNames nocopy {
 }
 
 func new_dev_names() -> DevNames {
-    return DevNames { files: Vec[NameSpan].new(), edges: Vec[Edge].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new() }
+    return DevNames { flow_checked: false, files: Vec[NameSpan].new(), edges: Vec[Edge].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new() }
 }
 
 impl DevNames {
@@ -74,6 +75,10 @@ impl DevSession {
         spans := Vec[NameSpan].new()
         if errors.len() == 0usize {
             reuse := self.names.compatible(g, idx.decls.len())
+            // The exact header comparison includes all contracts,
+            // parameter modes, marker impls and global initializers.
+            // Only a successful previous semantic pass certifies flow.
+            idx.reuse_flow = reuse && self.names.flow_checked
             if reuse {
                 idx.decls.reserve(self.names.decls.len())
                 idx.bindings.reserve(self.names.bindings.len())
@@ -91,6 +96,7 @@ impl DevSession {
                 idx.file = idx.file + 1usize
             }
         }
+        self.names.flow_checked = false
         self.names.files = move spans
         self.names.edges.clear()
         self.names.edges.extend(g.edges.as_view())

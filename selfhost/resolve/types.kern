@@ -398,6 +398,16 @@ func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bo
     i = 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
+        // Flow reads this body's typed tree and declaration contracts,
+        // never another function's implementation. The dev resolver
+        // proves the contracts unchanged. Only a moved tree (empty prior
+        // slot) has the same body. Keep the full diagnostic pass on error.
+        if idx.reuse_flow && typed {
+            match g.prior.get(i) {
+                None => { i = i + 1usize; continue }
+                Some(old) => {}
+            }
+        }
         c.check_ownership(f, f.ast.declarations(), typed, errors)
         i = i + 1usize
     }

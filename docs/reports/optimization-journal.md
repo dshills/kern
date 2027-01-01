@@ -6272,3 +6272,43 @@ was clearer. Same worker setup and clean checks as above, applied edits.
 
 No change in hits or test counts. No M1 rerun. The general 10 ms
 target remains open, as does the 250 ms scale-one release target.
+
+### Carry forward ownership results for unchanged dev trees
+
+After c0780a26, 44 warm Linux self-live requests still sampled
+Typing.flow_call 147 times, flow_statement 88 and flow_expr 76.
+Ownership flow reads local bodies and external declaration contracts.
+Reuse a successful pass only for trees moved intact by the loader when
+the manifest, module layout, imports and all bytes outside function
+and destructor bodies still match. Recheck changed files, including
+generic functions, and continue to type and lower the entire program.
+A type error keeps the full parameter diagnostic pass. Failed checks
+and switching to the separate check-only path clear the certificate.
+
+Twelve alternating pairs after warmup with structural_edits.py --clean,
+LLVM workers, Mac JIT and Linux LLD. Applied edit medians in ms against
+c0780a26, using the same isolated sources on each side.
+
+| Edit | M4 Pro | Linux 9800X3D |
+| --- | ---: | ---: |
+| Compiler selected test | 83.88 → 72.38 | 95.32 → 82.61 |
+| Compiler other body | 83.84 → 71.07 | 95.53 → 82.64 |
+| krg body | 11.32 → 10.40 | 12.03 → 11.36 |
+| krg helper extraction | 13.25 → 13.12 | 13.58 → 13.76 |
+| stream-log limit | 10.68 → 10.12 | 10.18 → 9.69 |
+| kload addition | 9.19 → 8.71 | 9.46 → 8.97 |
+
+Both compiler edits and the krg body won all 12 pairs on both hosts.
+Helper extraction invalidates declarations and showed no consistent
+win. The Mac prototype measured 77.55 → 66.06 on the compiler selected
+edit. The final run with explicit validity and manifest guards took
+longer on both sides. Selection and object hits agreed throughout.
+
+A scratch compiler repeated the omitted ownership passes, trapping on
+any finding. All 20 structural edit and revert scenarios passed on both
+hosts. A permanent two-file test compares exact warm and fresh errors
+when a changed body reads uninitialized storage and when a parameter
+switches from view to own, invalidating an unchanged caller. Both hosts
+passed 39 focused Go tests, 232 internal tests each in debug and release,
+successive stage byte comparison and 614 LLVM or diagnostic comparisons.
+Go seed check passed locally. No M1 run in this batch.

@@ -111,6 +111,7 @@ impl DevSession {
             if testing { discover_tests(c.graph, false, tests, cfg.filter, c.errors) }
         } else if !same || testing || application {
             idx := self.dev_index(c.graph, c.errors)
+            if !self.config.equals(c.manifest_data.as_view()) { idx.reuse_flow = false }
             if c.errors.len() == 0usize {
                 emit := CHECK_ONLY
                 if testing || application { emit = cfg.emit }
@@ -140,6 +141,7 @@ impl DevSession {
                     with used := c.graph.numbering.lock() { self.numbering = replace(used, ir.NewNumbering()) }
                 }
             }
+            self.names.flow_checked = c.errors.len() == 0usize
             self.names.decls = take(idx.decls)
             self.names.bindings = take(idx.bindings)
         }

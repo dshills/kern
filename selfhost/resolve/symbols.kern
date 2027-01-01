@@ -14,6 +14,7 @@ struct Names nocopy {
     standard: bool
 }
 struct Index nocopy {
+    reuse_flow: bool
     modules: Vec[Names]
     decls: Vec[Decl]
     bindings: Vec[Binding]
@@ -119,7 +120,7 @@ func order(k: u32) -> u32 {
 // Keep the semantic result separate from the CLI. The graph owns source
 // bytes and nodes. The index refers to them only by file and node ID.
 func collect_names(g: view[Graph], errors: edit[Diagnostics]) -> Index {
-    idx := Index { modules: Vec[Names].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new(), locals: Vec[usize].new(), file: 0usize }
+    idx := Index { reuse_flow: false, modules: Vec[Names].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new(), locals: Vec[usize].new(), file: 0usize }
     idx.collect(g, errors)
     return idx
 }
