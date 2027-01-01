@@ -3,6 +3,7 @@ package tests
 import (
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -29,7 +30,11 @@ func testWasmStdTarget(t *testing.T, arch, library, host string) {
 		if !engine {
 			continue
 		}
-		if out, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", host, module, arch).CombinedOutput(); err != nil {
+		// Generated hosts can exceed Linux's per-argument size limit.
+		// Remove the stdin marker to preserve the argv layout of node -e.
+		cmd := exec.CommandContext(t.Context(), node, "--input-type=module", "-", module, arch)
+		cmd.Stdin = strings.NewReader("process.argv.splice(1, 1);\n" + host)
+		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", opt, err, out)
 		}
 	}
