@@ -1,0 +1,96 @@
+// Tests of city.kern: kern test, in this directory.
+module city
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/spatial"
+
+// A small city and a short lap that the interpreter can do too.
+const small: usize = 8usize
+const lap: usize = 12usize
+
+func same(a: geometry.Vec3, b: geometry.Vec3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z }
+
+func test_city_repeats_and_is_valid() {
+    a := build_city(small)
+    b := build_city(small)
+    expect(a.len() == b.len())
+    expect(a.len() >= small * small * 20usize)
+    for i in 0usize..a.len() {
+        box := a.as_view()[i]
+        other := b.as_view()[i]
+        expect(box.valid())
+        expect(same(box.min, other.min) && same(box.max, other.max))
+    }
+}
+
+func test_morton_order_visits_each_cell_once() {
+    var seen: [64]bool = zero()
+    for code in 0usize..64usize {
+        at := even_bits(code >> 1u32) * small + even_bits(code)
+        expect(at < 64usize && !seen[at])
+        seen[at] = true
+    }
+}
+
+func test_camera_moves_and_is_valid() {
+    path := camera_path(lap, 128.0f64)
+    expect(path.len() == lap)
+    for i in 0usize..lap {
+        f := path.as_view()[i]
+        g := path.as_view()[(i + 1usize) % lap]
+        expect(f.valid())
+        expect(!same(f.near().normal, g.near().normal))
+    }
+}
+
+// laps builds the hierarchy of boxes and verifies a whole lap.
+func laps(path: view[]frustum.Frustum, boxes: view[]spatial.Aabb, nodes: edit[]cull.Node) -> Option[Totals] {
+    match cull.build_into(boxes, nodes) {
+        Ok(used) => expect(used >= 1usize && used <= len(boxes))
+        Err(e) => return None
+    }
+    return verify(path, boxes, nodes)
+}
+
+// Exact ids on every frame, for sizes around the leaf size of 8 too.
+func test_ids_match_scalar() {
+    boxes := build_city(small)
+    path := camera_path(lap, 128.0f64)
+    var nodes: Vec[cull.Node] = node_slots(boxes.len())
+    sizes := [1usize, 7usize, 8usize, 9usize, 16usize, 17usize, 65usize, 257usize, boxes.len()]
+    for n in sizes {
+        match laps(path.as_view(), boxes.as_view()[0usize:n], nodes.as_edit()) {
+            Some(total) => {
+                expect(total.groups > 0usize)
+                if n == boxes.len() {
+                    // the lap sees some of the city, never all of it
+                    expect(total.visible > 0usize && total.visible < n * lap)
+                    expect(total.objects < n * lap)
+                }
+            }
+            None => expect(false)
+        }
+    }
+}
+
+// verify must notice a wrong hierarchy, or the benchmark proves nothing.
+func test_verify_rejects_a_wrong_hierarchy() {
+    boxes := build_city(small)
+    path := camera_path(lap, 128.0f64)
+    var nodes: Vec[cull.Node] = node_slots(boxes.len())
+    var moved: Vec[spatial.Aabb] = Vec[spatial.Aabb].new()
+    for box in boxes.as_view() {
+        far := geometry.vec3(100000.0f64, 0.0f64, 0.0f64)
+        moved.push(spatial.Aabb { min: box.min.add(far), max: box.max.add(far) })
+    }
+    match cull.build_into(moved.as_view(), nodes.as_edit()) {
+        Ok(used) => expect(used > 0usize)
+        Err(e) => expect(false)
+    }
+    match verify(path.as_view(), boxes.as_view(), nodes.as_view()) {
+        Some(total) => expect(false)
+        None => { }
+    }
+}

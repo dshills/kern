@@ -1,0 +1,258 @@
+// bench/frustum: a camera moving through an instanced city. Every frame
+// finds the visible boxes twice, by testing each one and with std/cull, and
+// the ids must match exactly.
+module city
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/rand"
+import "std/sort"
+import "std/spatial"
+
+const seed: u64 = 20270101u64
+const grid: usize = 64usize  // cells per side, a power of two
+const frames: usize = 96usize
+const rounds: usize = 15usize
+const cell: f64 = 32.0f64  // metres
+
+func within(r: edit[rand.Rng], low: f64, high: f64) -> f64 {
+    return low + (high - low) * f64(r.below(1048576u64)) / 1048576.0f64
+}
+
+func block(x: f64, y: f64, z: f64, hx: f64, height: f64, hz: f64) -> spatial.Aabb {
+    return spatial.Aabb { min: geometry.vec3(x - hx, y, z - hz), max: geometry.vec3(x + hx, y + height, z + hz) }
+}
+
+// even_bits packs bits 0, 2, 4, ... of a Morton code.
+func even_bits(code: usize) -> usize {
+    rest := code
+    bit := 1usize
+    result := 0usize
+    while rest != 0usize {
+        if (rest & 1usize) != 0usize { result = result | bit }
+        rest = rest >> 2u32
+        bit = bit << 1u32
+    }
+    return result
+}
+
+// build_city centres side * side cells on the origin, in Morton order, so
+// boxes close in the slice are close in space. Towers are tallest downtown.
+func build_city(side: usize) -> Vec[spatial.Aabb] {
+    var boxes: Vec[spatial.Aabb] = Vec[spatial.Aabb].new()
+    var r: rand.Rng = rand.Rng.seeded(seed)
+    half := 0.5f64 * f64(side) * cell
+    for code in 0usize..(side * side) {
+        x := f64(even_bits(code)) * cell - half
+        z := f64(even_bits(code >> 1u32)) * cell - half
+        cx := x + 0.5f64 * cell
+        cz := z + 0.5f64 * cell
+        downtown := 1.0f64 - sqrt(cx * cx + cz * cz) / (1.5f64 * half)
+        if r.below(10u64) != 0u64 {  // one cell in ten is a park
+            bx := cx + within(r, -3.0f64, 3.0f64)
+            bz := cz + within(r, -3.0f64, 3.0f64)
+            hx := within(r, 5.0f64, 10.0f64)
+            hz := within(r, 5.0f64, 10.0f64)
+            height := within(r, 8.0f64, 20.0f64) + 180.0f64 * downtown * downtown
+            boxes.push(block(bx, 0.0f64, bz, hx, height, hz))
+            for i in 0usize..4usize {  // plant on the roof
+                px := bx + within(r, -0.7f64, 0.7f64) * hx
+                pz := bz + within(r, -0.7f64, 0.7f64) * hz
+                boxes.push(block(px, height, pz, 1.2f64, within(r, 1.0f64, 4.0f64), 1.2f64))
+            }
+        }
+        for i in 0usize..20usize {  // trees, lamps and cars
+            px := x + within(r, 0.0f64, cell)
+            pz := z + within(r, 0.0f64, cell)
+            half_width := within(r, 0.3f64, 2.5f64)
+            boxes.push(block(px, 0.0f64, pz, half_width, within(r, 1.5f64, 11.0f64), half_width))
+        }
+    }
+    return boxes
+}
+
+// camera_path is one lap of an ellipse, looking ahead and slightly down,
+// that climbs from street level to above most roofs and back.
+func camera_path(count: usize, half: f64) -> Vec[frustum.Frustum] {
+    var path: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    match linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 16.0f64 / 9.0f64, 0.5f64, 650.0f64) {
+        Ok(p) => {
+            for i in 0usize..count {
+                t := linalg.sin_cos(6.283185307179586f64 * f64(i) / f64(count))
+                eye := geometry.vec3(0.6f64 * half * t.cos, 45.0f64 - 40.0f64 * t.cos, 0.45f64 * half * t.sin)
+                ahead := geometry.vec3(-60.0f64 * t.sin, -8.0f64, 45.0f64 * t.cos)
+                match linalg.Mat4.look_at(eye, eye.add(ahead), geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+                    Ok(m) => {
+                        match frustum.Frustum.from_matrix_webgpu(p.mul(m)) {
+                            Ok(f) => path.push(f)
+                            Err(e) => trap_kind(explicit)
+                        }
+                    }
+                    Err(e) => trap_kind(explicit)
+                }
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    return path
+}
+
+func filled[T: Copy](n: usize, value: T) -> Vec[T] {
+    var xs: Vec[T] = Vec[T].with_capacity(n)
+    for i in 0usize..n { xs.push(value) }
+    return xs
+}
+
+// node_slots is room for the hierarchy of n boxes: one node each is enough.
+func node_slots(n: usize) -> Vec[cull.Node] {
+    var blank: cull.Node = zero()
+    return filled(n, blank)
+}
+
+// scalar_into tests every box. ids needs room for all of them.
+func scalar_into(f: view[frustum.Frustum], boxes: view[]spatial.Aabb, ids: edit[]usize) -> usize {
+    count := 0usize
+    for i in 0usize..len(boxes) {
+        if f.intersects_aabb(boxes[i]) {
+            ids[count] = i
+            count = count + 1usize
+        }
+    }
+    return count
+}
+
+struct Totals { visible: usize; groups: usize; objects: usize }
+
+// verify compares the ids of every frame, and sums the counters of std/cull.
+// It is None at the first difference.
+func verify(path: view[]frustum.Frustum, boxes: view[]spatial.Aabb, nodes: view[]cull.Node) -> Option[Totals] {
+    var total: Totals = zero()
+    var expected: Vec[usize] = filled(len(boxes), 0usize)
+    for f in path {
+        // no id is this large, so an entry left unwritten is a difference
+        var ids: Vec[usize] = filled(len(boxes), len(boxes))
+        count := scalar_into(f, boxes, expected.as_edit())
+        match cull.visible_into(f, boxes, nodes, ids.as_edit()) {
+            Ok(s) => {
+                if s.count != count { return None }
+                for i in 0usize..count {
+                    if ids.as_view()[i] != expected.as_view()[i] { return None }
+                }
+                total.visible = total.visible + s.count
+                total.groups = total.groups + s.groups
+                total.objects = total.objects + s.objects
+            }
+            Err(e) => return None
+        }
+    }
+    return Some(total)
+}
+
+// The two passes return the visible total, which main checks.
+func scalar_pass(path: view[]frustum.Frustum, boxes: view[]spatial.Aabb, ids: edit[]usize) -> usize {
+    total := 0usize
+    for f in path { total = total + scalar_into(f, boxes, ids) }
+    return total
+}
+
+func cull_pass(path: view[]frustum.Frustum, boxes: view[]spatial.Aabb, nodes: view[]cull.Node, ids: edit[]usize) -> usize {
+    total := 0usize
+    for f in path {
+        match cull.visible_into(f, boxes, nodes, ids) {
+            Ok(s) => total = total + s.count
+            Err(e) => trap_kind(explicit)
+        }
+    }
+    return total
+}
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+func row(name: view[]u8, value: u64) {
+    print_str(name)
+    print_str(",")
+    print_u64(value)
+    println()
+}
+
+// spread prints the median and the fastest of the samples, over `per`.
+func spread(median: view[]u8, fastest: view[]u8, samples: edit[]u64, per: u64) {
+    sort.by(samples, less)
+    row(median, samples[len(samples) / 2usize] / per)
+    row(fastest, samples[0usize] / per)
+}
+
+func main() -> i32 {
+    boxes := build_city(grid)
+    path := camera_path(frames, 0.5f64 * f64(grid) * cell)
+    n := boxes.len()
+    var nodes: Vec[cull.Node] = node_slots(n)
+    var ids: Vec[usize] = filled(n, 0usize)
+    var builds: Vec[u64] = Vec[u64].new()
+    var scalars: Vec[u64] = Vec[u64].new()
+    var culls: Vec[u64] = Vec[u64].new()
+    var ratios: Vec[u64] = Vec[u64].new()
+
+    used := 0usize
+    for i in 0usize..(rounds + 1usize) {
+        start := now_ns()
+        built := cull.build_into(boxes.as_view(), nodes.as_edit())
+        elapsed := now_ns() - start
+        match built {
+            Ok(count) => used = count
+            Err(e) => {
+                print_str("error: cull.build_into failed\n")
+                return 1
+            }
+        }
+        if i != 0usize { builds.push(elapsed) }  // the first is a warmup
+    }
+
+    match verify(path.as_view(), boxes.as_view(), nodes.as_view()) {
+        Some(total) => {
+            for i in 0usize..(rounds + 1usize) {
+                var scalar_ns: u64 = 0u64
+                var cull_ns: u64 = 0u64
+                for turn in 0usize..2usize {  // who goes first alternates
+                    scalar := ((i + turn) & 1usize) == 0usize
+                    found := 0usize
+                    start := now_ns()
+                    if scalar {
+                        found = scalar_pass(path.as_view(), boxes.as_view(), ids.as_edit())
+                    } else {
+                        found = cull_pass(path.as_view(), boxes.as_view(), nodes.as_view(), ids.as_edit())
+                    }
+                    elapsed := now_ns() - start
+                    if found != total.visible {
+                        print_str("error: a timed pass found a different number of boxes\n")
+                        return 1
+                    }
+                    if scalar { scalar_ns = elapsed } else { cull_ns = elapsed }
+                }
+                if i != 0usize {
+                    scalars.push(scalar_ns)
+                    culls.push(cull_ns)
+                    ratios.push(scalar_ns * 100u64 / cull_ns)
+                }
+            }
+            per := u64(frames)
+            row("boxes", u64(n))
+            row("nodes", u64(used))
+            row("frames", per)
+            row("visible_per_frame", u64(total.visible) / per)
+            row("scalar_box_tests_per_frame", u64(n))
+            row("cull_groups_per_frame", u64(total.groups) / per)
+            row("cull_objects_per_frame", u64(total.objects) / per)
+            spread("build_ns_median", "build_ns_fastest", builds.as_edit(), 1u64)
+            spread("scalar_ns_per_frame_median", "scalar_ns_per_frame_fastest", scalars.as_edit(), per)
+            spread("cull_ns_per_frame_median", "cull_ns_per_frame_fastest", culls.as_edit(), per)
+            spread("speedup_percent_median", "speedup_percent_lowest", ratios.as_edit(), 1u64)
+        }
+        None => {
+            print_str("error: std/cull and the scalar scan disagree\n")
+            return 1
+        }
+    }
+    return 0
+}
