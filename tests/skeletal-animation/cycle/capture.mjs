@@ -29,10 +29,19 @@ try {
   assert.equal(await page.evaluate(mode => cycle.open(mode),mode),mode);
   console.log('Chrome',browser.version(),mode,'wasm sha256',createHash('sha256').update(wasm).digest('hex'));
   for (const phase of ['stride','stop','restart']) {
-    const {images,z} = await page.evaluate(phase => cycle.capture(phase),phase);
+    const {images,z,tracks} = await page.evaluate(phase => cycle.capture(phase),phase);
     assert.ok(z.at(-1) < z[0],phase+' missing travel');
     if (phase==='stop') assert.equal(z[12],z[15]);
     if (phase==='restart') assert.equal(z[0],z[3]);
+    assert.equal(Object.keys(tracks).length,10);
+    for (const [name,samples] of Object.entries(tracks)) {
+      const sole = samples.map(s => s.sole), angle = samples.map(s => s.angle);
+      // R7 allows 5 mm of penetration. Every link must turn in every phase.
+      assert.ok(Math.min(...sole)>-5,`${phase} ${name} sole ${Math.min(...sole)} mm`);
+      assert.ok(Math.max(...sole)>20,`${phase} ${name} hoof never lifts`);
+      assert.ok(Math.max(...angle)-Math.min(...angle)>10,`${phase} ${name} link does not turn`);
+      console.log(`${phase} ${name}: link ${Math.min(...angle).toFixed(1)} to ${Math.max(...angle).toFixed(1)} degrees, sole ${Math.min(...sole).toFixed(2)} to ${Math.max(...sole).toFixed(1)} mm`);
+    }
     for (const [view,png] of Object.entries(images)) {
       const path = join(out,`${mode}-${phase}-${view}.png`);
       writeFileSync(path,Buffer.from(png.split(',')[1],'base64'));
