@@ -1,0 +1,213 @@
+// A handle stored in a field or a container has no spawn of its own here.
+// Dropping it destroys a result at once only if the scope that ran it has
+// ended. The text of one function shows which scopes its handles can come
+// from, on every path and iteration.
+module resolve
+import "syntax"
+
+// A spawn on a named scope, or on one the text does not show (zero).
+struct HandleSource { ty: usize; scope: usize }
+
+struct HandleText nocopy {
+    node: usize // the function being walked
+    read: bool
+    sources: Vec[HandleSource]
+    edited: Vec[usize] // scopes used as more than a view or a spawn's receiver
+    // While a local is destroyed: the results its handles can only leave to
+    // an open scope, and those that may be destroyed at once.
+    open: Vec[usize]
+    ended: Vec[usize]
+}
+
+func new_handle_text(node: usize) -> HandleText {
+    return HandleText { node: node, read: false, sources: Vec[HandleSource].new(), edited: Vec[usize].new(),
+        open: Vec[usize].new(), ended: Vec[usize].new() }
+}
+
+impl Typing {
+    // The result type of every handle a value of this type can hold.
+    func handles_in(view self, ty: usize, dst: edit[Vec[usize]]) {
+        if ty <= UNIT { return }
+        t := self.shape(ty)
+        if t.tag == VIEW || t.tag == EDIT || t.tag == ARRAY || t.tag == SLICE || t.tag == PTR { self.handles_in(t.a, dst); return }
+        if t.tag == FUNCTION { self.handles_in(t.b, dst) }
+        if t.tag == TUPLE || t.tag == FUNCTION || t.tag == NAMED {
+            link := t.a
+            while link != 0usize {
+                self.handles_in(self.shape(link).a, dst)
+                link = self.shape(link).b
+            }
+        }
+        if t.tag != NAMED { return }
+        seen := Vec[usize].new()
+        parts := Vec[usize].new()
+        self.destroyed(ty, false, seen, parts)
+        for part in parts.as_view() { if part >= JOINS_OF { add_once(dst, part - JOINS_OF) } }
+    }
+
+    func add_source(edit self, ty: usize, scope: usize) {
+        s := HandleSource { ty: ty, scope: scope }
+        for prev in self.handles.sources.as_view() { if prev == s { return } }
+        self.handles.sources.push(s)
+    }
+
+    // A value from elsewhere can bring handles of scopes that have ended.
+    func unknown_handles(edit self, ty: usize) {
+        found := Vec[usize].new()
+        self.handles_in(ty, found)
+        for r in found.as_view() { self.add_source(r, 0usize) }
+    }
+
+    func library_node(view self, node: usize) -> bool {
+        if node >= self.effects.nodes.len() { return false }
+        i := self.effects.library.len()
+        while i > 0usize {
+            i = i - 1usize
+            if self.offsets.as_view()[i] <= node { return self.effects.library.as_view()[i] }
+        }
+        return false
+    }
+
+    // Library code only moves the handles it is given.
+    func library_call(view self, f: view[Unit], n: usize) -> bool {
+        call := self.call_modes.read(self.offset + n)
+        if call.provider_count != 0usize { return false }
+        if call.method != 0usize { return self.library_node(self.members.get(call.method - 1usize).scope) }
+        if call.owner != 0usize && self.shape(call.owner).tag == PARAM { return false }
+        sym := self.symbol(self.call_name(f, f.ast.child(n, 0usize)))
+        return sym.kind == syntax.N_FUNC && sym.standard
+    }
+
+    func read_params(edit self, f: view[Unit], list: usize) {
+        for i in 0usize..f.ast.child_count(list) { self.unknown_handles(self.symbol(f.ast.child(list, i)).ty) }
+    }
+
+    func read_handles(edit self, f: view[Unit], n: usize) {
+        if n == 0usize { return }
+        k := f.ast.kind(n)
+        if k == syntax.N_CALL { self.read_call(f, n); return }
+        if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || self.qualified_place(f, n) {
+            sym := self.symbol(n)
+            if sym.kind == syntax.N_GLOBAL || sym.kind == syntax.N_CONST { self.unknown_handles(sym.ty) }
+            if self.names_scope(self.value(sym.ty)) { add_once(self.handles.edited, self.id(n)) }
+        } else if k == syntax.N_CLOSURE {
+            self.read_params(f, f.ast.child(n, 0usize))
+        } else if k == syntax.N_FOR && f.ast.kind(f.ast.child(n, 0usize)) != syntax.N_RANGE {
+            // A cursor is called by the loop, not by any expression.
+            seq := self.value(self.fact(f.ast.child(n, 0usize)))
+            if self.shape(seq).tag == NAMED {
+                m := self.member_index(self.owner_key(seq), "cursor_first", syntax.N_FUNC)
+                if m == self.members.len() || !self.library_node(self.members.get(m).scope) { self.unknown_handles(seq) }
+            }
+        }
+        for i in 0usize..f.ast.child_count(n) { self.read_handles(f, f.ast.child(n, i)) }
+    }
+
+    func names_scope(view self, ty: usize) -> bool {
+        t := self.shape(ty)
+        return t.tag == NAMED && t.key == self.core.scope
+    }
+
+    func read_call(edit self, f: view[Unit], n: usize) {
+        call := self.call_modes.read(self.offset + n)
+        callee := f.ast.child(n, 0usize)
+        args := f.ast.child(n, 1usize)
+        base := 0usize
+        if f.ast.kind(applied_name(f, callee)) == syntax.N_FIELDX { base = f.ast.child(applied_name(f, callee), 0usize) }
+        if call.spawn {
+            if call.scoped {
+                result := self.shape(self.shape(self.shape(self.shape(self.fact(n)).a).a).a).a
+                scope := 0usize
+                if f.ast.kind(ungroup(f, base)) == syntax.N_IDENT { scope = self.id(ungroup(f, base)) } else { self.read_handles(f, base) }
+                self.add_source(result, scope)
+                self.unknown_handles(result)
+            } else { self.unknown_handles(self.fact(n)) }
+            // Another thread can exchange handles through what it shares.
+            for i in 0usize..f.ast.child_count(args) {
+                x := f.ast.child(f.ast.child(args, i), 0usize)
+                self.unknown_handles(self.fact(x))
+                self.read_handles(f, x)
+            }
+            return
+        }
+        library := call.variant || self.library_call(f, n)
+        if !library { self.unknown_handles(self.fact(n)) }
+        if call.receiver != 0u8 {
+            self.read_operand(f, base, usize(call.receiver), library)
+        } else { self.read_handles(f, callee) }
+        p := self.shape(self.fact(callee)).a
+        for i in 0usize..f.ast.child_count(args) {
+            self.read_operand(f, f.ast.child(f.ast.child(args, i), 0usize), self.shape(p).key, library)
+            p = self.shape(p).b
+        }
+    }
+
+    func read_operand(edit self, f: view[Unit], x: usize, mode: usize, library: bool) {
+        ty := self.value(self.fact(x))
+        t := self.shape(ty)
+        // A callee can only consume or inspect a handle passed like this.
+        plain := t.tag == NAMED && t.key == self.core.join && mode != 2usize && mode != 4usize
+        if t.tag == FUNCTION || (!library && !plain) { self.unknown_handles(ty) }
+        if mode == 1usize && self.names_scope(ty) && f.ast.kind(ungroup(f, x)) == syntax.N_IDENT { return }
+        self.read_handles(f, x)
+    }
+
+    // Whether every handle with this origin belongs to a scope that is open
+    // now, when the local in this slot is destroyed. A loop binds the same
+    // name to another scope each time. A handle of an earlier one can only
+    // arrive through an owner from outside the block.
+    func source_open(view self, s: HandleSource, slot: usize, st: view[Flow]) -> bool {
+        if s.scope == 0usize { return false }
+        for id in self.handles.edited.as_view() { if id == s.scope { return false } }
+        at := st.find(s.scope)
+        if at >= slot || st.slots.as_view()[at].state != LIVE { return false }
+        sym := self.symbols.as_view()[s.scope]
+        if !self.names_scope(self.value(sym.ty)) { return false }
+        if sym.kind == syntax.N_PARAM {
+            if sym.convention != 1usize { return false }
+        } else if sym.kind != syntax.N_NAME || sym.source == 0usize || self.access_result(self.fact(sym.source)) { return false }
+        for i in 0usize..at {
+            outer := st.slots.as_view()[i]
+            if outer.field != 0usize { continue }
+            ty := 0usize
+            if outer.id >= EFFECT_PATH { ty = outer.id - EFFECT_PATH } else { ty = self.symbols.as_view()[outer.id].ty }
+            found := Vec[usize].new()
+            self.handles_in(ty, found)
+            for r in found.as_view() { if self.value_matches(s.ty, r) { return false } }
+        }
+        return true
+    }
+
+    // Destroy the local or temporary in one slot.
+    func destroy_slot(edit self, f: view[Unit], slot: usize, ty: usize, site: usize, spawn: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        held := Vec[usize].new()
+        if spawn == 0usize && slot < st.slots.len() && self.follows_drops() && self.handles.node != 0usize { self.handles_in(ty, held) }
+        if held.len() != 0usize {
+            if !self.handles.read {
+                self.handles.read = true
+                fn := self.handles.node
+                if f.ast.kind(fn) == syntax.N_DESTRUCTOR {
+                    self.unknown_handles(self.symbol(fn).ty)
+                    self.read_handles(f, f.ast.child(fn, 0usize))
+                } else {
+                    self.read_params(f, f.ast.child(fn, 2usize))
+                    self.read_handles(f, f.ast.child(fn, 5usize))
+                }
+            }
+            for i in 0usize..self.handles.sources.len() {
+                s := self.handles.sources.as_view()[i]
+                if self.source_open(s, slot, st) { self.handles.open.push(s.ty) } else { self.handles.ended.push(s.ty) }
+            }
+        }
+        self.destroy(f, ty, site, spawn, st, errors)
+        self.handles.open.clear()
+        self.handles.ended.clear()
+    }
+
+    // The handle being dropped only leaves this result to an open scope.
+    func only_leaves(view self, ty: usize) -> bool {
+        for i in 0usize..self.handles.ended.len() { if self.value_matches(self.handles.ended.as_view()[i], ty) { return false } }
+        for i in 0usize..self.handles.open.len() { if self.value_matches(self.handles.open.as_view()[i], ty) { return true } }
+        return false
+    }
+}

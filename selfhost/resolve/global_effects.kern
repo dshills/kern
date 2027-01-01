@@ -20,6 +20,9 @@ struct FunctionValue { target: usize; ty: usize }
 struct ValueFlow { param: usize; target: usize }
 struct PointerCall { ty: usize; body: usize }
 
+// A one-based body, and the number of outer owners visible inside it.
+struct Walk { body: usize; outer: usize }
+
 // Keep the direct facts apart from uses, which also contains everything
 // reached through calls. Warm checks compare an edit with the former.
 struct BodyEffects nocopy {
@@ -39,8 +42,14 @@ struct GlobalEffects nocopy {
     destroys: bool // a destructor can reach an access
     recording: bool // the ownership walk adds calls to summaries
     grown: bool
-    walking: Vec[usize] // one-based bodies, outermost first
+    walking: Vec[Walk] // outermost first
     destructors: Vec[Destructor]
+    left: Vec[LeftResult] // results a body leaves to its callers' scopes
+    left_values: Vec[FunctionValue] // results function values can leave
+    opens: Vec[usize] // one-based bodies that lend their own scope to code they are passed
+    results: Vec[usize] // what scoped workers return
+    spawned: Vec[usize] // function types of workers known only by value
+    shared: Vec[LeftResult] // results whose handles a body can share with any thread
     nodes: Vec[usize] // graph node to one-based body
     scopes: Vec[usize] // declaration ID to graph node
     bodies: Vec[BodyEffects]
@@ -48,6 +57,9 @@ struct GlobalEffects nocopy {
     pointers: Vec[PointerCall]
     dropped_types: Vec[usize]
     drop_edges: Vec[ValueFlow]
+    receivers: Vec[ValueFlow] // the types passed to each type parameter
+    bound: bool // receivers is complete
+    library: Vec[bool] // standard files, by index
 }
 
 func new_body_effects() -> BodyEffects {
@@ -57,9 +69,12 @@ func new_body_effects() -> BodyEffects {
 
 func new_global_effects() -> GlobalEffects {
     return GlobalEffects { present: false, ready: false, dead: false, destroys: false, recording: false, grown: false,
-        walking: Vec[usize].new(), destructors: Vec[Destructor].new(), nodes: Vec[usize].new(), scopes: Vec[usize].new(),
+        walking: Vec[Walk].new(), destructors: Vec[Destructor].new(), left: Vec[LeftResult].new(), left_values: Vec[FunctionValue].new(),
+        opens: Vec[usize].new(), results: Vec[usize].new(), spawned: Vec[usize].new(), shared: Vec[LeftResult].new(),
+        nodes: Vec[usize].new(), scopes: Vec[usize].new(),
         bodies: Vec[BodyEffects].new(), accesses: Vec[GlobalAccess].new(), pointers: Vec[PointerCall].new(),
-        dropped_types: Vec[usize].new(), drop_edges: Vec[ValueFlow].new() }
+        dropped_types: Vec[usize].new(), drop_edges: Vec[ValueFlow].new(),
+        receivers: Vec[ValueFlow].new(), bound: false, library: Vec[bool].new() }
 }
 
 func add_once(list: edit[Vec[usize]], x: usize) {
@@ -132,6 +147,7 @@ impl GlobalEffects {
             if call >= self.nodes.len() { return 0usize }
             return self.nodes.as_view()[call]
         }
+        if call >= JOINS_OF { return 0usize }
         for p in self.pointers.as_view() { if p.ty == call - VALUES_OF { return p.body } }
         return 0usize
     }
@@ -206,8 +222,10 @@ impl Typing {
         }
     }
 
-    // All implementations of an interface can be behind an open type.
-    func implementations(view self, iface: usize, name: view[]u8, dst: edit[Vec[usize]]) {
+    // All implementations of an interface can be behind an open type. The
+    // results a call chooses by its own type arguments are known here, so
+    // leave out those of types that no caller passes for the receiver.
+    func implementations(view self, variable: usize, iface: usize, name: view[]u8, arguments: usize, dst: edit[Vec[usize]]) {
         for i in 0usize..self.impls.len() {
             pair := self.impls.as_view()[i]
             if pair.iface != iface { continue }
@@ -215,20 +233,38 @@ impl Typing {
             if m != self.members.len() {
                 scope := self.members.get(m).scope
                 add_once(dst, scope)
+                chosen := Vec[usize].new()
+                self.argument_drops(scope, self.members.get(m).params, arguments, true, chosen)
+                passed := chosen.len() == 0usize || self.can_receive(variable, pair.owner)
+                for call in chosen.as_view() { if call < JOINS_OF || passed { add_once(dst, call) } }
                 if self.effects.destroys && self.members.get(m).pattern != 0usize {
                     slot := self.effects.target(scope)
                     if slot != 0usize {
                         v := self.members.get(m).pattern
                         while v != 0usize {
-                            param := VALUES_OF + self.shape(v).a
+                            ty := self.shape(v).a
+                            param := VALUES_OF + ty
                             for c in self.effects.bodies.get(slot - 1usize).calls.as_view() {
                                 if c == param { add_once(dst, c); break }
+                            }
+                            for l in self.effects.left.as_view() {
+                                if l.body == slot && l.ty == ty { add_once(dst, JOINS_OF + l.ty); break }
                             }
                             v = self.shape(v).b
                         }
                     }
                 }
             }
+        }
+    }
+
+    func implementation_drops(view self, iface: usize, name: view[]u8, arguments: usize, dst: edit[Vec[usize]]) {
+        if arguments == 0usize { return }
+        for i in 0usize..self.impls.len() {
+            pair := self.impls.as_view()[i]
+            if pair.iface != iface { continue }
+            m := self.member_index(pair.owner, name, syntax.N_FUNC)
+            if m != self.members.len() { self.argument_drops(self.members.get(m).scope, self.members.get(m).params, arguments, false, dst) }
         }
     }
 
@@ -247,7 +283,7 @@ impl Typing {
                 if self.members.get(at).kind != syntax.N_FUNC { continue }
                 name := str.String.from(self.members.get(at).name.as_view())
                 if t.tag == PARAM {
-                    if inside { self.implementations(b.iface, name.as_view(), dst) }
+                    if inside { self.implementations(0usize, b.iface, name.as_view(), 0usize, dst) }
                     continue
                 }
                 m := self.member_index(self.owner_key(actual), name.as_view(), syntax.N_FUNC)
@@ -372,12 +408,14 @@ impl Typing {
             if call.releases { self.release_target(self.members.get(call.method - 1usize).scope, dst) }
             need = self.members.get(call.method - 1usize).needs_head
         } else if call.owner != 0usize && self.shape(call.owner).tag == PARAM {
-            if inside {
-                // Specialization picks the implementation.
-                method := str.String.from(f.ast.spelling(applied_name(f, callee)))
-                for i in 0usize..self.bounds.len() {
-                    b := self.bounds.as_view()[i]
-                    if b.variable == call.owner && b.iface != 0usize { self.implementations(b.iface, method.as_view(), dst) }
+            // Specialization picks the implementation. Callers add it, but
+            // cannot see the type arguments that this call chooses for it.
+            method := str.String.from(f.ast.spelling(applied_name(f, callee)))
+            for i in 0usize..self.bounds.len() {
+                b := self.bounds.as_view()[i]
+                if b.variable != call.owner || b.iface == 0usize { continue }
+                if inside { self.implementations(call.owner, b.iface, method.as_view(), call.arguments, dst) } else {
+                    self.implementation_drops(b.iface, method.as_view(), call.arguments, dst)
                 }
             }
         } else if self.symbol(name).kind == syntax.N_FUNC {
@@ -446,7 +484,7 @@ impl Typing {
         if k == syntax.N_CLOSURE || self.named_function(f, n) {
             values := Vec[usize].new()
             self.value_targets(f, n, true, values)
-            for v in values.as_view() { dst.add_value(FunctionValue { target: v, ty: self.fact(n) }) }
+            for v in values.as_view() { if v < JOINS_OF { dst.add_value(FunctionValue { target: v, ty: self.fact(n) }) } }
             if k != syntax.N_CLOSURE { return }
             self.closure_body(f, n)
         }
@@ -456,6 +494,7 @@ impl Typing {
             // a worker runs. A receiver can contain calls of its own.
             callee := f.ast.child(n, 0usize)
             call := self.call_modes.read(self.offset + n)
+            if call.spawn { self.spawned_values(f, n) }
             if call.spawn || self.named_function(f, callee) || call.owner != 0usize {
                 base := applied_name(f, callee)
                 if f.ast.kind(base) == syntax.N_FIELDX { self.body_calls(f, f.ast.child(base, 0usize), inside, dst) }
@@ -471,6 +510,17 @@ impl Typing {
         for i in 0usize..f.ast.child_count(n) {
             self.body_calls(f, f.ast.child(n, i), inside, dst)
             if self.leaves_block(f, k, f.ast.child(n, i)) { return }
+        }
+    }
+
+    // A worker adds no accesses to this thread, so nothing calls these. The
+    // functions they can stand for still decide what happens to handles.
+    func spawned_values(edit self, f: view[Unit], n: usize) {
+        args := f.ast.child(n, 1usize)
+        for i in 0usize..f.ast.child_count(args) {
+            x := ungroup(f, f.ast.child(f.ast.child(args, i), 0usize))
+            ty := self.value(self.fact(x))
+            if self.shape(ty).tag == FUNCTION && !self.named_function(f, x) { add_once(self.effects.spawned, ty) }
         }
     }
 
@@ -583,7 +633,10 @@ impl Typing {
         // bodies before reading the first one.
         for i in 0usize..g.files.len() {
             self.offset = self.offsets.as_view()[i]
-            with f := g.files.get(i) { self.declare_effects(f, f.ast.declarations()) }
+            with f := g.files.get(i) {
+                self.effects.library.push(f.standard)
+                self.declare_effects(f, f.ast.declarations())
+            }
         }
         for i in 0usize..g.files.len() {
             self.offset = self.offsets.as_view()[i]
@@ -643,6 +696,7 @@ impl Typing {
         for i in 0usize..hidden.len() {
             for j in 0usize..fx.bodies.get(i).calls.len() {
                 call := fx.bodies.get(i).calls.as_view()[j]
+                if call >= JOINS_OF { continue }
                 if call >= VALUES_OF { ready := fx.pointer_body(call - VALUES_OF) }
                 // Callers add the drops of the types they choose.
                 if self.open_type(call) { continue }
@@ -650,13 +704,19 @@ impl Typing {
             }
             for j in 0usize..fx.bodies.get(i).flows.len() {
                 v := fx.bodies.get(i).flows.as_view()[j]
+                if v.target >= JOINS_OF { continue }
                 if v.target >= VALUES_OF { ready := fx.pointer_body(v.target - VALUES_OF) }
                 fx.add_caller(fx.target(v.target), fx.target(v.param))
             }
         }
+        for i in 0usize..fx.spawned.len() {
+            ty := fx.spawned.as_view()[i]
+            ready := fx.pointer_body(ty)
+        }
         for i in 0usize..hidden.len() {
             for j in 0usize..fx.bodies.get(i).values.len() {
                 v := fx.bodies.get(i).values.as_view()[j]
+                if v.target >= JOINS_OF { continue }
                 if v.target >= VALUES_OF { ready := fx.pointer_body(v.target - VALUES_OF) }
                 for k in 0usize..fx.pointers.len() {
                     p := fx.pointers.as_view()[k]
@@ -664,10 +724,22 @@ impl Typing {
                 }
             }
         }
+        for i in 0usize..fx.left_values.len() {
+            lv := fx.left_values.as_view()[i]
+            for k in 0usize..fx.pointers.len() {
+                p := fx.pointers.as_view()[k]
+                if self.shape(p.ty).tag == FUNCTION && self.value_matches(p.ty, lv.ty) {
+                    found := false
+                    for prev in fx.left.as_view() { if prev.body == p.body && prev.ty == lv.target { found = true; break } }
+                    if !found { fx.left.push(LeftResult { body: p.body, ty: lv.target, open: true }) }
+                }
+            }
+        }
         // Propagate only the destructors of types actually passed to each
         // generic parameter. Fall back to every destructor when unknown.
         for i in 0usize..fx.drop_edges.len() {
             e := fx.drop_edges.as_view()[i]
+            if e.target >= JOINS_OF { continue }
             src := 0usize
             if e.target >= VALUES_OF { src = fx.pointer_body(e.target - VALUES_OF) } else { src = fx.target(e.target) }
             dst := fx.pointer_body(e.param)

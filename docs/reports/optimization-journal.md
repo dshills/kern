@@ -7490,3 +7490,25 @@ Linux native with an LLVM worker and a concurrent regression suite saw
 control was mixed at 12.84 → 12.93 and 12.83 → 12.74. Clean comparisons
 agreed, and self-live reused 30/32 objects throughout. The main evidence
 is the repeatable JIT gain on edits early in a large module graph.
+
+### Scoped-worker result checking in the self-hosted compiler
+
+A dropped Join can leave a result for the scope to destroy in join order.
+Its destructor can still overlap a later or outer worker's borrow. Keep
+those checks across helpers, field and container storage, failed spawns,
+scope replacement and branches. The new cases only check source. Programs
+with conflicting accesses were never run.
+
+The M4 ran 20 alternating check pairs after two warmups, comparing the
+aligned-table compiler with the new native checker. All outputs matched.
+Median ms and wins for the new checker were krg 10.30 → 10.31 (9/20),
+kcache 11.57 → 11.77 (6/20), kdb 7.85 → 7.90 (7/20), and the compiler
+80.67 → 81.45 (5/20). The small cost merits monitoring. A first attempt
+passed only main.kern for krg and failed name resolution on both sides.
+The measurements use all its module files.
+
+Linux amd64 and macOS arm64 passed the native scope and drop tests and
+independently rebuilt identical stage 2 and 3 binaries on each machine.
+All 239 compiler tests passed with zero live allocations on both. This
+milestone covers the self-hosted compiler. The separate Go checker work
+and the exact release archives still need qualification together.

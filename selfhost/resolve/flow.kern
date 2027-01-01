@@ -19,7 +19,7 @@ struct Slot {
     invalid: bool
     possible: bool // an output value can need cleanup on some incoming path
     staged: bool
-    site: usize // where a temporary was made
+    site: usize // where a temporary was made, or the spawn a handle came from
 }
 struct Flow nocopy {
     active: Vec[Holding]
@@ -251,7 +251,14 @@ impl Flow {
             self.paths.clear()
             self.paths.extend(other.paths.as_view())
         }
+        sites := self.unite_sites(other)
         self.merge_loans(other)
+        for i in 0usize..sites.len() {
+            if sites.as_view()[i] == 0usize { continue }
+            for j in 0usize..self.loans.len() {
+                with r := self.loans.at(j) { if r.result != 0usize && r.handle() == other.slots.as_view()[i].site { r.root = sites.as_view()[i] } }
+            }
+        }
         i := 0usize
         while i < self.slots.len() {
             if !self.dead && self.slots.as_view()[i].output {
@@ -262,8 +269,10 @@ impl Flow {
             b := prior.state
             with s := self.slots.at(i) {
                 a := s.state
+                if !self.dead && s.site != prior.site && sites.as_view()[i] == 0usize { s.site = 0usize }
                 if self.dead {
                     s.state = b
+                    s.site = prior.site
                     s.possible = prior.possible
                     s.invalid = prior.invalid
                 } else if s.invalid || prior.invalid {
@@ -288,12 +297,38 @@ impl Flow {
         self.dead = false
     }
 
+    // A variable can hold a handle from a different spawn on each path. Name
+    // both after one of them, unless the results of either are on both paths:
+    // then the variable does not hold them all.
+    func unite_sites(view self, other: view[Flow]) -> Vec[usize] {
+        sites := Vec[usize].new()
+        sites.resize(self.slots.len(), 0usize)
+        if self.dead || !self.has_results() || !other.has_results() { return sites }
+        for i in 0usize..self.slots.len() {
+            s := self.slots.as_view()[i]
+            b := other.slots.as_view()[i].site
+            if s.site == 0usize || b == 0usize || s.site == b || s.id >= EFFECT_PATH || s.output { continue }
+            if s.state != LIVE || other.slots.as_view()[i].state != LIVE || self.has_result(b) || other.has_result(s.site) { continue }
+            sites.as_edit()[i] = s.site
+        }
+        return sites
+    }
+
+    func has_result(view self, spawn: usize) -> bool {
+        for r in self.loans.as_view() { if r.result != 0usize && (r.handle() == spawn || r.expr == spawn) { return true } }
+        return false
+    }
+
     // A later iteration can find what an earlier one left in an out place.
     func carry_outputs(edit self, other: view[Flow]) -> bool {
         grew := false
         if other.dead { return false }
         for i in 0usize..self.slots.len() {
             s := self.slots.as_view()[i]
+            if s.site != other.slots.as_view()[i].site && s.site != 0usize {
+                with slot := self.slots.at(i) { slot.site = 0usize }
+                grew = true
+            }
             if s.output && s.field == 0usize {
                 end := i + 1usize
                 while end < self.slots.len() && self.slots.as_view()[end].field != 0usize { end = end + 1usize }

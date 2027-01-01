@@ -40,7 +40,8 @@ impl Typing {
         } else {
             self.flow_params(f, f.ast.child(n, 2usize), st, errors)
         }
-        self.walk_body(ctx_scope)
+        self.handles = new_handle_text(n)
+        self.walk_body(ctx_scope, 0usize)
         self.cleanups.clear()
         self.cleanup_floor = 0usize
         self.cleanups.push(zero[Cleanup]())
@@ -49,6 +50,7 @@ impl Typing {
         if !st.dead && errors.len() == 0usize { st.normal_exit(f, self.symbols.as_view(), body, errors) }
         self.settle(f, st, 0usize, false, errors)
         self.effects.walking.clear()
+        self.handles = new_handle_text(0usize)
         self.context = 0usize
         self.return_type = UNIT
         findings.append_all(self.ownership_issues)
@@ -71,19 +73,28 @@ impl Typing {
         } else if k == syntax.N_SHORT || k == syntax.N_VAR {
             init := a
             if k == syntax.N_VAR { init = b }
-            self.flow_expr(f, init, VALUE, st, errors)
+            self.flow_moving(f, init, VALUE, st, errors)
             self.settle(f, st, first, false, errors)
             state := LIVE
             if init == 0usize { state = UNINIT }
+            spawn := self.spawn_site(f, init, st)
             st.bind(self.id(n), state, false, false)
+            st.set_spawn(self.id(n), spawn)
+            self.adopt_results(f, self.id(n), init, true, st)
         } else if k == syntax.N_ASSIGN {
             // Replacing a whole variable can restore a value just moved
             // by the right hand side. Evaluate the target at store time.
-            self.flow_expr(f, b, VALUE, st, errors)
+            self.flow_moving(f, b, VALUE, st, errors)
             self.stage(f, b, st)
             replaced := self.follows_drops() && self.replaces_value(f, a, st, errors)
+            held := self.held_loans(f, a, st)
             self.flow_expr(f, a, STORE, st, errors)
             if replaced { self.destroy_target(f, a, st, errors) }
+            for loan in held.as_view() { st.add_loan(loan) }
+            if f.ast.kind(ungroup(f, a)) == syntax.N_IDENT {
+                st.set_spawn(self.id(ungroup(f, a)), self.spawn_site(f, b, st))
+                self.adopt_results(f, self.id(ungroup(f, a)), b, true, st)
+            } else if st.has_results() { self.adopt_results(f, self.storage_root(f, a), b, true, st) }
             st.unstage(first)
             self.settle(f, st, first, false, errors)
         } else if k == syntax.N_EXPR {
@@ -98,7 +109,7 @@ impl Typing {
                 self.check_access_return(f, a, errors)
                 mode = READ
             }
-            self.flow_expr(f, a, mode, st, errors)
+            self.flow_moving(f, a, mode, st, errors)
             // Only the core Result constructor guarantees failure. A
             // function or method named Err could return a successful value.
             call := ungroup(f, a)
@@ -110,7 +121,8 @@ impl Typing {
             may_fail := (result && !variant) || failure
             if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }
-            self.unwind(f, st, self.cleanup_floor, false, may_fail, errors)
+            left := self.unwind(f, st, self.cleanup_floor, false, may_fail, errors)
+            if st.callback { self.callback_exits.extend(left.as_view()) }
             st.dead = true
         } else if k == syntax.N_IF {
             self.flow_expr(f, a, VALUE, st, errors)
@@ -143,12 +155,13 @@ impl Typing {
             }
             edge := jumps.len()
             scope := self.id(f.ast.child(a, 0usize))
+            self.adopt_results(f, scope, b, true, st)
             self.cleanups.push(Cleanup { subject: b, scope: scope, inner: st.active.len(), held: held, slots: st.slots.len(), base: first, loop: false })
             self.flow_statement(f, f.ast.child(n, 2usize), st, jumps, errors)
             ended := self.cleanups.pop()
             // Every exit from this scope joins its workers, including
             // a break or continue targeting an enclosing loop.
-            st.finish_scope(scope)
+            self.end_scope(f, scope, st, errors)
             while edge < jumps.len() {
                 with jump := jumps.at(edge) { jump.path.finish_scope(scope) }
                 edge = edge + 1usize
@@ -260,6 +273,8 @@ impl Typing {
             self.loop_paths(f, n, st, base, first, second, nested, sharing, replay, errors)
             // Breaks on later iterations inherit earlier workers too.
             jumps = replay
+            // It also finds loans taken after an earlier iteration's spawn.
+            for edge in jumps.as_view() { if !edge.stop && !edge.path.dead { st.merge_loans(edge.path) } }
         }
         if cond != 0usize && always_true(f, cond) { st.dead = true }
         for edge in jumps.as_view() {
@@ -283,6 +298,7 @@ impl Typing {
                 self.freeze(f, body, iter, iter, hold, st.active.len(), errors)
             }
             self.node_effects(f, n, iter, body, st.active.len(), errors)
+            self.call_results(f, n, self.lent_exits.len(), body, errors)
         }
         self.cleanups.push(Cleanup { subject: subject, scope: 0usize, inner: body.active.len(), held: st.active.len(), slots: st.slots.len(), base: base, loop: true })
         self.flow_statement(f, f.ast.child(n, 1usize), body, jumps, errors)
@@ -297,7 +313,11 @@ impl Typing {
         first := st.slots.len()
         mode := MATCH_CALL
         if move_subject { mode = CONSUME }
+        failures := self.failed_spawns.len()
         self.flow_expr(f, subject, mode, st, errors)
+        split := self.failed_spawns.len() > failures
+        past_ok := false
+        past_err := false
         call := subject
         while f.ast.kind(call) == syntax.N_PAREN { call = f.ast.child(call, 0usize) }
         outputs := 0usize
@@ -317,6 +337,18 @@ impl Typing {
         while i < f.ast.child_count(arms) {
             arm := f.ast.child(arms, i)
             branch := st.fork()
+            wild := f.ast.flagged(arm, syntax.F_VIEW)
+            failed := str.equal(f.ast.spelling(arm), "Err") && self.shape(self.value(self.fact(subject))).key == self.core.result
+            if split {
+                if failed || (wild && past_ok) { branch = self.failed_spawns.get(failures).fork() } else if wild && !past_err {
+                    branch.merge_loans(self.failed_spawns.get(failures))
+                }
+                failed = failed || (wild && past_ok)
+                if str.equal(f.ast.spelling(arm), "Ok") { past_ok = true }
+                if str.equal(f.ast.spelling(arm), "Err") { past_err = true }
+            }
+            // Where the spawn failed there is neither a worker nor a handle.
+            if failed && self.owned_subject(f, subject, move_subject) { branch.forget_result(self.spawn_site(f, subject, branch)) }
             if outputs != 0usize {
                 state := UNINIT
                 if str.equal(f.ast.spelling(arm), "Ok") {
@@ -333,8 +365,8 @@ impl Typing {
             }
             names := f.ast.child(arm, 1usize)
             // A wildcard drops an owned subject before its first statement.
-            if f.ast.flagged(arm, syntax.F_VIEW) && self.owned_subject(f, subject, move_subject) {
-                self.destroy(f, self.value(self.fact(subject)), arm, branch, errors)
+            if wild && !failed && self.owned_subject(f, subject, move_subject) {
+                self.destroy(f, self.value(self.fact(subject)), arm, self.spawn_site(f, subject, branch), branch, errors)
             }
             start := branch.slots.len()
             j := 0usize
@@ -353,7 +385,11 @@ impl Typing {
                         first_edit = id
                     }
                 }
+                spawn := 0usize
+                if !borrowed && !failed && self.owned_subject(f, subject, move_subject) { spawn = self.spawn_site(f, subject, branch) }
                 branch.bind(id, LIVE, borrowed, false)
+                branch.set_spawn(id, spawn)
+                self.adopt_results(f, id, subject, f.ast.child_count(names) == 1usize, branch)
                 j = j + 1usize
             }
             if freeze {
@@ -372,6 +408,7 @@ impl Typing {
             joined.merge(f, self.symbols.as_view(), n, branch, errors, self.ownership_issues)
             i = i + 1usize
         }
+        while self.failed_spawns.len() > failures { ended := self.failed_spawns.pop() }
         st.dead = true
         st.merge(f, self.symbols.as_view(), n, joined, errors, self.ownership_issues)
         self.release_effects(f, subject, st, errors)

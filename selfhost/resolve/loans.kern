@@ -105,6 +105,7 @@ impl Typing {
             self.conflict(f, site, overlap, "overlapping borrows of the same place", errors)
             return
         }
+        if write { st.set_spawn(root, 0usize) }
         reserved := mode == 2usize && self.field_path(f, path)
         st.active.push(Holding { root: root, path: path, write: write, reserved: reserved, loop_view: mode == LOOP_VIEW, shared: write && !worker_write, closure: false, binding: 0usize })
     }

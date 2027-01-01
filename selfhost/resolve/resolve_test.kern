@@ -172,8 +172,8 @@ func test_scoped_loan_join() {
     // inner scope removes only its own loans, regardless of insertion order.
     st := new_flow(false)
     child := st.fork()
-    child.add_loan(ScopedLoan { scope: 2usize, root: 3usize, expr: 4usize, mutable: false })
-    child.add_loan(ScopedLoan { scope: 1usize, root: 5usize, expr: 6usize, mutable: true })
+    child.add_loan(ScopedLoan { scope: 2usize, root: 3usize, expr: 4usize, mutable: false, direct: false, after: 0usize, result: 0usize })
+    child.add_loan(ScopedLoan { scope: 1usize, root: 5usize, expr: 6usize, mutable: true, direct: false, after: 0usize, result: 0usize })
     child.finish_scope(2usize)
     st.merge_loans(child)
     st.merge_loans(child)

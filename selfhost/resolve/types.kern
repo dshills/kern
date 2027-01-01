@@ -117,8 +117,12 @@ struct Typing nocopy {
     core: SpawnTypes
     ownership_issues: Diagnostics
     callback_exits: Vec[ScopedLoan]
+    lent_exits: Vec[ScopedLoan] // what closure arguments leave to a scope their callee picks
+    carried: Vec[usize] // scopes this statement moves to an owner it names
+    failed_spawns: Vec[Flow] // the path on which a matched spawn failed
     constant_loans: Vec[ConstantLoan]
     effects: GlobalEffects
+    handles: HandleText
     cleanups: Vec[Cleanup]
     cleanup_floor: usize
     releases: Vec[ReleaseTarget]
@@ -163,7 +167,7 @@ struct Typing nocopy {
 func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
     c := Typing { snapshot: None, retaining: false, narrow: wasm32(g.codegen_target.as_view()), reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
         ownership_issues: new_diagnostics(),
-        callback_exits: Vec[ScopedLoan].new(), constant_loans: Vec[ConstantLoan].new(), effects: new_global_effects(), cleanups: Vec[Cleanup].new(), cleanup_floor: 0usize,
+        callback_exits: Vec[ScopedLoan].new(), lent_exits: Vec[ScopedLoan].new(), carried: Vec[usize].new(), failed_spawns: Vec[Flow].new(), constant_loans: Vec[ConstantLoan].new(), effects: new_global_effects(), handles: new_handle_text(0usize), cleanups: Vec[Cleanup].new(), cleanup_floor: 0usize,
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_heads: Vec[usize].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,

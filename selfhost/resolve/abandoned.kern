@@ -1,0 +1,798 @@
+// A scope joins its workers in creation order and destroys each result
+// whose handle is already gone right after that result's own join. Later
+// workers of the scope still run then, and so do those of outer scopes.
+// Dropping a handle while its scope is open only leaves the result to it.
+module resolve
+import "syntax"
+
+// A result type some call can leave to a scope that outlives the call.
+// Lists of destroyed values hold these above every function type.
+const JOINS_OF: usize = 2147483648usize
+
+// A loan that follows this instead of a spawn outlives every result of its
+// scope. No spawn has such a number.
+const PAST_JOIN: usize = JOINS_OF
+
+struct LeftResult { body: usize; ty: usize; open: bool }
+
+impl Typing {
+    // The scoped spawn an expression's handle came from, if it is certain.
+    func spawn_site(view self, f: view[Unit], expr: usize, st: view[Flow]) -> usize {
+        n := ungroup(f, expr)
+        while f.ast.kind(n) == syntax.N_TRY { n = ungroup(f, f.ast.child(n, 0usize)) }
+        k := f.ast.kind(n)
+        if k == syntax.N_CALL && self.call_modes.read(self.offset + n).scoped { return n }
+        if k != syntax.N_IDENT && k != syntax.N_MOVE && k != syntax.N_DROP { return 0usize }
+        at := st.find(self.id(n))
+        if at == st.slots.len() { return 0usize }
+        return st.slots.as_view()[at].site
+    }
+
+    // A worker's result can be left to its scope from here on.
+    func begin_result(edit self, f: view[Unit], n: usize, st: edit[Flow]) {
+        if !self.follows_drops() || !self.call_modes.read(self.offset + n).scoped { return }
+        handle := self.shape(self.shape(self.fact(n)).a).a
+        ty := self.shape(self.shape(handle).a).a
+        if !self.move_only(ty) { return }
+        if self.effects.recording { add_once(self.effects.results, ty) }
+        scope := self.storage_root(f, f.ast.child(f.ast.child(n, 0usize), 0usize))
+        st.repeat_spawn(scope, n)
+        st.add_loan(ScopedLoan { scope: scope, root: 0usize, expr: n, mutable: false, direct: true, after: 0usize, result: ty })
+    }
+
+    // Leave one spawn's result to its scope. False if that scope may have
+    // ended, when dropping the handle destroys the result at once. Callers
+    // must learn of a scope that this body does not end itself.
+    func abandon(edit self, spawn: usize, st: edit[Flow]) -> bool {
+        if spawn == 0usize { return false }
+        found := false
+        live := true
+        for i in 0usize..st.loans.len() {
+            r := st.loans.as_view()[i]
+            if r.result == 0usize || r.mutable || r.handle() != spawn || r.after == r.expr { continue }
+            found = true
+            if st.floating(r.scope) { live = false }
+            self.record_scope_left(r.scope, r.result, st)
+            r.mutable = true
+            st.add_loan(r)
+        }
+        return found && live
+    }
+
+    // Callers must learn of a result left to a scope this body does not
+    // end. A closure's own parameter is a scope that its callee chose, so
+    // the functions around that closure leave nothing to their callers.
+    func record_scope_left(edit self, scope: usize, ty: usize, st: view[Flow]) {
+        if !self.effects.recording { return }
+        kind := 0u32
+        if scope < EFFECT_PATH { kind = self.symbols.as_view()[scope].kind }
+        // A scope that has an owner here ends here, unless it is moved.
+        if scope != 0usize && kind != syntax.N_PARAM && !st.floating(scope) { return }
+        at := st.find(scope)
+        if kind == syntax.N_PARAM && at < st.slots.len() {
+            i := self.effects.walking.len()
+            while i > 0usize {
+                i = i - 1usize
+                w := self.effects.walking.as_view()[i]
+                if w.outer <= at { self.record_left(w.body, ty, i != 0usize); return }
+            }
+            return
+        }
+        left := Vec[usize].new()
+        left.push(JOINS_OF + ty)
+        self.record_calls(left.as_view())
+    }
+
+    // Any of these calls can drop a handle whose spawn is not known. It
+    // is not one that a variable here still holds.
+    func abandon_any(edit self, calls: view[]usize, st: edit[Flow]) {
+        if !st.has_results() { return }
+        left := Vec[usize].new()
+        self.left_by(calls, left)
+        for ty in left.as_view() {
+            if !self.move_only(ty) { continue }
+            for i in 0usize..st.loans.len() {
+                r := st.loans.as_view()[i]
+                if r.result == 0usize || r.mutable || st.holds(r) { continue }
+                if !self.value_matches(r.result, ty) { continue }
+                r.mutable = true
+                st.add_loan(r)
+            }
+        }
+    }
+
+    // The result types these calls can leave behind, found from the few
+    // bodies that leave any. Callers already follow values and bounds.
+    func left_by(view self, calls: view[]usize, dst: edit[Vec[usize]]) {
+        for call in calls { if call >= JOINS_OF { add_once(dst, call - JOINS_OF) } }
+        for l in 0usize..self.effects.left.len() {
+            left := self.effects.left.as_view()[l]
+            // Each caller records the type it chose for a bare parameter.
+            if !left.open && self.shape(left.ty).tag == PARAM { continue }
+            work := Vec[usize].new()
+            work.push(left.body - 1usize)
+            i := 0usize
+            while i < work.len() {
+                at := work.as_view()[i]
+                i = i + 1usize
+                for call in calls { if call < JOINS_OF && self.effects.target(call) == at + 1usize { add_once(dst, left.ty) } }
+                for caller in self.effects.bodies.get(at).callers.as_view() { add_once(work, caller) }
+            }
+        }
+    }
+
+    // Everything a worker can run: the function and those it is passed.
+    func worker_targets(view self, f: view[Unit], n: usize, dst: edit[Vec[usize]]) {
+        args := f.ast.child(n, 1usize)
+        for i in 0usize..f.ast.child_count(args) {
+            x := f.ast.child(f.ast.child(args, i), 0usize)
+            if self.shape(self.value(self.fact(x))).tag == FUNCTION { self.value_targets(f, x, !self.effects.recording, dst) }
+        }
+    }
+
+    // A callee can spawn on a scope it was lent, or return one. It can drop
+    // the handle, or hand it back. Only this body sees that scope end. A
+    // worker that borrows a scope does the same at some point after here.
+    // lent is where the entries of this call's closure arguments begin.
+    func call_results(edit self, f: view[Unit], n: usize, lent: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if !self.follows_drops() { self.lent_exits.resize(lent, zero[ScopedLoan]()); return }
+        call := self.call_modes.read(self.offset + n)
+        calls := Vec[usize].new()
+        if f.ast.kind(n) != syntax.N_CALL {
+            self.node_calls(f, n, !self.effects.recording, calls)
+            self.abandon_any(calls.as_view(), st)
+            return
+        }
+        first := 0usize
+        operands := Vec[usize].new()
+        if call.spawn {
+            // The scope that runs the worker is not lent to it.
+            self.worker_targets(f, n, calls)
+            first = 1usize
+        } else {
+            self.node_calls(f, n, !self.effects.recording, calls)
+            if call.receiver != 0u8 { operands.push(f.ast.child(applied_name(f, f.ast.child(n, 0usize)), 0usize)) }
+        }
+        args := f.ast.child(n, 1usize)
+        for i in first..f.ast.child_count(args) { operands.push(f.ast.child(f.ast.child(args, i), 0usize)) }
+        scopes := Vec[usize].new()
+        for x in operands.as_view() {
+            if self.holds_scope(self.value(self.fact(x))) { scopes.push(self.storage_root(f, x)) }
+        }
+        if !call.spawn { self.opened_scopes(f, n, calls.as_view(), scopes.as_view(), st, errors) }
+        // A projection of a scope is not a new one.
+        if !self.access_result(self.fact(n)) && self.holds_scope(self.fact(n)) { scopes.push(0usize) }
+        self.place_lent(lent, scopes.as_view(), st)
+        if !call.spawn && !call.variant { self.passed_scopes(f, operands.as_view(), st, errors) }
+        if !call.spawn { self.replaced_scopes(f, n, calls.as_view(), operands.as_view(), st, errors) }
+        self.abandon_any(calls.as_view(), st)
+        self.finish_handles(f, n, calls.as_view(), operands.as_view(), st)
+        if call.spawn && self.effects.recording { self.record_worker(f, calls.as_view(), operands.as_view(), scopes.as_view(), st) }
+        if scopes.len() == 0usize { return }
+        left := Vec[usize].new()
+        self.left_by(calls.as_view(), left)
+        seen := Vec[usize].new()
+        parts := Vec[usize].new()
+        operands.push(n)
+        for x in operands.as_view() { self.destroyed(self.value(self.fact(x)), false, seen, parts) }
+        handed := Vec[usize].new()
+        for part in parts.as_view() { if part >= JOINS_OF { handed.push(part - JOINS_OF) } }
+        for scope in scopes.as_view() {
+            st.leave(scope, n, handed.as_view(), false)
+            st.leave(scope, n, left.as_view(), false)
+            st.leave(scope, n, left.as_view(), true)
+        }
+    }
+
+    // Summaries follow calls on this thread, but not workers. Callers also
+    // need what a worker leaves to their scopes, and the handles it drops.
+    func record_worker(edit self, f: view[Unit], calls: view[]usize, operands: view[]usize, scopes: view[]usize, st: view[Flow]) {
+        left := Vec[usize].new()
+        self.left_by(calls, left)
+        seen := Vec[usize].new()
+        parts := Vec[usize].new()
+        for x in operands { self.destroyed(self.value(self.fact(x)), false, seen, parts) }
+        dropped := Vec[usize].new()
+        for ty in left.as_view() {
+            for scope in scopes { self.record_scope_left(scope, ty, st) }
+            for part in parts.as_view() { if part == JOINS_OF + ty { add_once(dropped, part) } }
+        }
+        self.record_calls(dropped.as_view())
+    }
+
+    // The callee can pass any scope it was lent on to a closure argument,
+    // and can run it again while workers of an earlier run are live.
+    func place_lent(edit self, lent: usize, scopes: view[]usize, st: edit[Flow]) {
+        for i in lent..self.lent_exits.len() {
+            r := self.lent_exits.as_view()[i]
+            if r.result == 0usize { continue }
+            for scope in scopes {
+                r.rehome(scope)
+                st.add_loan(r)
+                for j in lent..self.lent_exits.len() { st.pair(self.lent_exits.as_view()[j], r) }
+                if r.mutable { self.record_scope_left(scope, r.result, st) }
+            }
+        }
+        self.lent_exits.resize(lent, zero[ScopedLoan]())
+    }
+
+    // Results and loans outlive a closure's body if their scope does. Its
+    // callee may run it repeatedly, so each loan can follow each result.
+    func leave_closure(edit self, exits: usize, argument: bool, st: edit[Flow]) {
+        loans := Vec[ScopedLoan].new()
+        results := Vec[ScopedLoan].new()
+        for j in exits..self.callback_exits.len() {
+            loan := self.callback_exits.as_view()[j]
+            outside := st.find(loan.scope) < st.slots.len()
+            if outside && st.has_loan(loan) { continue }
+            if loan.result != 0usize {
+                if outside { results.push(loan) } else if argument && loan.scope < EFFECT_PATH && self.symbols.as_view()[loan.scope].kind == syntax.N_PARAM { results.push(loan) }
+            } else if outside { loans.push(loan) }
+        }
+        for loan in loans.as_view() { st.add_loan(loan) }
+        if argument { self.lent_exits.extend(loans.as_view()) }
+        for r in results.as_view() {
+            if st.find(r.scope) == st.slots.len() { self.lent_exits.push(r); continue }
+            st.add_loan(r)
+            for loan in loans.as_view() { st.pair(loan, r) }
+            // The callee can also run an earlier closure argument after it.
+            for loan in self.lent_exits.as_view() { st.pair(loan, r) }
+        }
+        self.callback_exits.resize(exits, zero[ScopedLoan]())
+    }
+
+    // A callee that passes a scope of its own to the code it is given also
+    // ends that scope. What the code leaves there is destroyed during the
+    // call, while every worker of this body still runs.
+    func opened_scopes(edit self, f: view[Unit], n: usize, calls: view[]usize, scopes: view[]usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        args := f.ast.child(n, 1usize)
+        given := Vec[usize].new()
+        for i in 0usize..f.ast.child_count(args) {
+            x := ungroup(f, f.ast.child(f.ast.child(args, i), 0usize))
+            if f.ast.kind(x) == syntax.N_CLOSURE { given.push(self.offset + x) }
+        }
+        if self.effects.recording {
+            ends := false
+            for scope in scopes {
+                sym := self.symbols.as_view()[scope]
+                if sym.kind != syntax.N_PARAM || (sym.convention != 1usize && sym.convention != 2usize) { ends = true }
+            }
+            if ends {
+                every := Vec[usize].new()
+                self.node_calls(f, n, true, every)
+                if given.len() != 0usize || every.len() != len(calls) {
+                    for w in self.effects.walking.as_view() {
+                        before := self.effects.opens.len()
+                        add_once(self.effects.opens, w.body)
+                        if self.effects.opens.len() != before { self.effects.grown = true }
+                    }
+                }
+            }
+        }
+        if self.effects.opens.len() == 0usize || !self.reaches(self.effects.opens.as_view(), calls) { return }
+        // A declared callee comes first. Its own results are its concern.
+        skip := 0usize
+        name := self.call_name(f, f.ast.child(n, 0usize))
+        if self.call_modes.read(self.offset + n).method != 0usize || self.symbol(name).kind == syntax.N_FUNC { skip = 1usize }
+        for i in skip..len(calls) { given.push(calls[i]) }
+        left := Vec[usize].new()
+        self.left_by(given.as_view(), left)
+        for ty in left.as_view() { self.destroy(f, ty, n, 0usize, st, errors) }
+    }
+
+    // Whether any of these calls can run one of these one-based bodies.
+    func reaches(view self, bodies: view[]usize, calls: view[]usize) -> bool {
+        work := Vec[usize].new()
+        for body in bodies { work.push(body - 1usize) }
+        i := 0usize
+        while i < work.len() {
+            at := work.as_view()[i]
+            i = i + 1usize
+            for call in calls { if self.effects.target(call) == at + 1usize { return true } }
+            for caller in self.effects.bodies.get(at).callers.as_view() { add_once(work, caller) }
+        }
+        return false
+    }
+
+    // Storage that changes through a view lets any thread that can name it
+    // take out a handle and drop it, at a point no single body shows. Code
+    // that uses such storage may leave the results to their scopes.
+    func share_list(edit self, f: view[Unit], list: usize) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.share_list(f, f.ast.child(n, 3usize))
+                dtor := f.ast.child(n, 4usize)
+                if dtor != 0usize && f.check_body(dtor) { self.share_body(f, dtor, f.ast.child(dtor, 0usize)) }
+            } else if k == syntax.N_FUNC && f.check_body(n) { self.share_body(f, n, f.ast.child(n, 5usize)) }
+        }
+    }
+
+    func share_body(edit self, f: view[Unit], n: usize, body: usize) {
+        types := Vec[usize].new()
+        self.body_types(f, body, types)
+        waits := false
+        for ty in types.as_view() { if self.prelude_type(ty, "Condvar") { waits = true } }
+        for ty in types.as_view() {
+            owners := Vec[usize].new()
+            // Waiting unlocks a place that only the caller knows is shared.
+            if !waits && !self.interior(ty, owners) { continue }
+            seen := Vec[usize].new()
+            parts := Vec[usize].new()
+            self.destroyed(ty, false, seen, parts)
+            for part in parts.as_view() {
+                if part < JOINS_OF { continue }
+                slot := self.effects.target(self.offset + n)
+                self.effects.shared.push(LeftResult { body: slot, ty: part - JOINS_OF, open: false })
+                self.record_left(slot, part - JOINS_OF, false)
+            }
+        }
+    }
+
+    func body_types(view self, f: view[Unit], n: usize, dst: edit[Vec[usize]]) {
+        if n == 0usize { return }
+        ty := self.value(self.fact(n))
+        if ty > UNIT && self.shape(ty).tag == NAMED { add_once(dst, ty) }
+        for i in 0usize..f.ast.child_count(n) { self.body_types(f, f.ast.child(n, i), dst) }
+    }
+
+    func prelude_type(view self, ty: usize, name: view[]u8) -> bool {
+        t := self.shape(ty)
+        if t.tag != NAMED || !self.symbols.as_view()[t.key].prelude { return false }
+        with label := self.labels.get(t.key) { return label.equals(name) }
+    }
+
+    func interior(view self, ty: usize, owners: edit[Vec[usize]]) -> bool {
+        t := self.shape(ty)
+        if t.tag == ARRAY { return self.interior(t.a, owners) }
+        if t.tag == TUPLE {
+            elem := t.a
+            while elem != 0usize {
+                if self.interior(self.shape(elem).a, owners) { return true }
+                elem = self.shape(elem).b
+            }
+            return false
+        }
+        if t.tag != NAMED { return false }
+        for prev in owners.as_view() { if prev == t.key { return false } }
+        owners.push(t.key)
+        if self.prelude_type(ty, "Mutex") || self.prelude_type(ty, "Shared") || self.prelude_type(ty, "Atomic") { return true }
+        cursor := self.first_member(t.key)
+        while cursor != 0usize {
+            m := self.advance_member(cursor)
+            if self.members.get(m).kind == syntax.N_FIELD && self.interior(self.members.get(m).ty, owners) { return true }
+        }
+        return false
+    }
+
+    // Whether the body being checked can share a handle of this result.
+    func shared_result(view self, ty: usize) -> bool {
+        slot := self.effects.target(self.context)
+        for i in 0usize..self.effects.shared.len() {
+            s := self.effects.shared.as_view()[i]
+            if s.body == slot && (s.ty == ty || self.uses_parameter(s.ty) || self.uses_parameter(ty)) { return true }
+        }
+        return false
+    }
+
+    func holds_scope(view self, ty: usize) -> bool {
+        if self.shape(ty).tag == NAMED && self.shape(ty).key == self.core.scope { return true }
+        dtor := self.destructor_of(self.core.scope)
+        seen := Vec[usize].new()
+        calls := Vec[usize].new()
+        self.destroyed(ty, false, seen, calls)
+        for call in calls.as_view() { if dtor != 0usize && call == dtor { return true } }
+        return false
+    }
+
+    // A scope that moves keeps the results left to it. Its new owner ends
+    // it. Take the results of a scope the new value is known to hold. If a
+    // call was given a scope, its value can hold any that has no owner.
+    func adopt_results(view self, f: view[Unit], id: usize, value: usize, sole: bool, st: edit[Flow]) {
+        if id == 0usize || value == 0usize || !st.has_results() || !self.holds_scope(self.value(self.symbols.as_view()[id].ty)) { return }
+        moved := Vec[usize].new()
+        made := Vec[usize].new()
+        unknown := !self.scope_sources(f, value, moved, made)
+        for i in 0usize..st.loans.len() {
+            r := st.loans.as_view()[i]
+            if r.result == 0usize || r.scope == id || !st.floating(r.scope) { continue }
+            known := false
+            if r.scope == 0usize {
+                for x in made.as_view() { if x == r.expr { known = true } }
+            } else if r.scope >= EFFECT_PATH {
+                for x in made.as_view() { if EFFECT_PATH + x == r.scope { known = true } }
+            } else { for x in moved.as_view() { if x == r.scope { known = true } } }
+            if !known && !unknown { continue }
+            r.rehome(id)
+            if known && sole { with entry := st.loans.at(i) { entry = r } } else { st.add_loan(r) }
+        }
+    }
+
+    // List the locals and the calls whose scopes a value holds. Returns
+    // false if it can hold another.
+    func scope_sources(view self, f: view[Unit], expr: usize, moved: edit[Vec[usize]], made: edit[Vec[usize]]) -> bool {
+        n := ungroup(f, expr)
+        k := f.ast.kind(n)
+        if !self.holds_scope(self.value(self.fact(n))) { return true }
+        if k == syntax.N_TRY { return self.scope_sources(f, f.ast.child(n, 0usize), moved, made) }
+        if k == syntax.N_IDENT || k == syntax.N_MOVE { moved.push(self.id(n)); return true }
+        if k == syntax.N_TAKE || k == syntax.N_REPLACE { made.push(n); return true }
+        known := true
+        if k == syntax.N_STRUCTLIT {
+            fields := f.ast.child(n, 1usize)
+            for i in 0usize..f.ast.child_count(fields) {
+                if !self.scope_sources(f, f.ast.child(f.ast.child(fields, i), 0usize), moved, made) { known = false }
+            }
+            return known
+        }
+        if k != syntax.N_CALL { return false }
+        made.push(n)
+        call := self.call_modes.read(self.offset + n)
+        args := f.ast.child(n, 1usize)
+        for i in 0usize..f.ast.child_count(args) {
+            x := f.ast.child(f.ast.child(args, i), 0usize)
+            if call.variant { if !self.scope_sources(f, x, moved, made) { known = false } } else if
+                !call.spawn && self.holds_scope(self.value(self.fact(x))) { known = false }
+        }
+        if call.receiver != 0u8 && !call.spawn {
+            base := f.ast.child(applied_name(f, f.ast.child(n, 0usize)), 0usize)
+            if self.holds_scope(self.value(self.fact(base))) {
+                // A handle from a known spawn carries the worker's scopes.
+                if f.ast.kind(ungroup(f, base)) == syntax.N_IDENT && self.shape(self.value(self.fact(base))).key == self.core.join { moved.push(self.id(ungroup(f, base))) } else { known = false }
+            }
+        }
+        return known
+    }
+
+    // Evaluate a value that a variable or the caller then owns. A scope in
+    // it stays open, and its results go along.
+    func flow_moving(edit self, f: view[Unit], value: usize, mode: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        outer := replace(self.carried, Vec[usize].new())
+        if value != 0usize && st.has_results() && self.follows_drops() {
+            moved := Vec[usize].new()
+            made := Vec[usize].new()
+            known := self.scope_sources(f, value, moved, made)
+            if known { self.carried = moved } else { drop(moved) }
+        }
+        self.flow_expr(f, value, mode, st, errors)
+        self.carried = outer
+    }
+
+    // The next owner may end a scope at any point from here. If that is a
+    // caller, it has to learn what this body has left to the scope.
+    func move_scope(edit self, f: view[Unit], n: usize, id: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if f.ast.kind(n) == syntax.N_DROP { return }
+        // A worker's handle can still give the scope back, or be dropped.
+        runs := self.open_runs(self.spawn_site(f, n, st), st)
+        if runs.len() != 0usize { self.leave_scope_results(id, runs.as_view(), st); return }
+        carried := false
+        for x in self.carried.as_view() { if x == id { carried = true } }
+        if !carried { self.end_results(f, id, st, errors) }
+        if !self.effects.recording { return }
+        left := Vec[usize].new()
+        for r in st.loans.as_view() { if r.result != 0usize && r.mutable && r.scope == id { add_once(left, JOINS_OF + r.result) } }
+        self.record_calls(left.as_view())
+    }
+
+    // A callee can end a scope that another call made for it, just as it
+    // can end a variable's scope that moves to it.
+    func passed_scopes(edit self, f: view[Unit], operands: view[]usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if !st.has_results() { return }
+        for x in operands {
+            if self.access_result(self.fact(x)) || !self.holds_scope(self.value(self.fact(x))) { continue }
+            moved := Vec[usize].new()
+            made := Vec[usize].new()
+            known := self.scope_sources(f, x, moved, made)
+            for site in made.as_view() {
+                for i in 0usize..st.loans.len() {
+                    with r := st.loans.at(i) { if r.result != 0usize && r.scope == 0usize && r.expr == site { r.rehome(EFFECT_PATH + site) } }
+                }
+                self.end_results(f, EFFECT_PATH + site, st, errors)
+            }
+        }
+    }
+
+    func edits_operand(view self, f: view[Unit], n: usize, at: usize) -> bool {
+        p := self.shape(self.fact(f.ast.child(n, 0usize))).a
+        i := at
+        receiver := self.call_modes.read(self.offset + n).receiver
+        if receiver != 0u8 {
+            if i == 0usize { return receiver == 2u8 }
+            i = i - 1usize
+        }
+        while i > 0usize { p = self.shape(p).b; i = i - 1usize }
+        return self.shape(p).key == 2usize
+    }
+
+    // A surviving handle may now destroy its result directly. Keep
+    // loans for scopes that can still be open on another path.
+    func retire_handles(view self, f: view[Unit], owner: usize, target: usize, st: edit[Flow]) {
+        for i in 0usize..st.loans.len() {
+            r := st.loans.as_view()[i]
+            if r.result == 0usize || r.scope != owner { continue }
+            if target != 0usize && r.direct {
+                base := f.ast.child(f.ast.child(r.expr, 0usize), 0usize)
+                if !self.paths_overlap(f, base, target) { continue }
+            }
+            st.forget_handle(r.handle())
+        }
+    }
+
+    // A callee that can replace a scope it may edit destroys the old one.
+    func replaced_scopes(edit self, f: view[Unit], n: usize, calls: view[]usize, operands: view[]usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if st.loans.len() == 0usize { return }
+        dtor := self.effects.target(self.destructor_of(self.core.scope))
+        p := self.shape(self.fact(f.ast.child(n, 0usize))).a
+        first := 0usize
+        receiver := self.call_modes.read(self.offset + n).receiver
+        if receiver != 0u8 { first = 1usize }
+        for i in 0usize..len(operands) {
+            mode := usize(receiver)
+            if i >= first {
+                mode = self.shape(p).key
+                p = self.shape(p).b
+            }
+            if mode != 2usize || !self.holds_scope(self.value(self.fact(operands[i]))) { continue }
+            held := self.held_loans(f, operands[i], st)
+            for loan in held.as_view() { st.add_loan(loan) }
+            if dtor == 0usize || !st.has_results() { continue }
+            starts := Vec[usize].new()
+            starts.push(dtor)
+            owner := self.storage_root(f, operands[i])
+            if self.reaches(starts.as_view(), calls) {
+                self.end_results(f, owner, st, errors)
+                self.retire_handles(f, owner, operands[i], st)
+            }
+            // Even an edit that only swaps two fields can change the path.
+            for j in 0usize..st.loans.len() {
+                with r := st.loans.at(j) { if r.scope == owner { r.direct = false } }
+            }
+            // It can also store there any scope it was given, or one it
+            // takes from another place that it may edit.
+            given := false
+            for j in 0usize..len(operands) {
+                if j == i || !self.holds_scope(self.value(self.fact(operands[j]))) { continue }
+                given = true
+                other := self.storage_root(f, operands[j])
+                if owner == 0usize || other == 0usize || other == owner || !self.edits_operand(f, n, j) { continue }
+                for l in 0usize..st.loans.len() {
+                    r := st.loans.as_view()[l]
+                    if r.result == 0usize || r.scope != other { continue }
+                    r.rehome(owner)
+                    st.add_loan(r)
+                }
+            }
+            if !given || owner == 0usize { continue }
+            for j in 0usize..st.loans.len() {
+                r := st.loans.as_view()[j]
+                if r.result == 0usize || !st.floating(r.scope) { continue }
+                r.rehome(owner)
+                st.add_loan(r)
+            }
+        }
+    }
+
+    // A place that can hold another scope from here on does not say when the
+    // workers of the old one are joined. What they borrow stays lent until
+    // the with-block ends, beside every result the new scope destroys.
+    func held_loans(view self, f: view[Unit], place: usize, st: view[Flow]) -> Vec[ScopedLoan] {
+        held := Vec[ScopedLoan].new()
+        if !self.follows_drops() || st.loans.len() == 0usize || !self.holds_scope(self.value(self.fact(place))) { return held }
+        scope := self.storage_root(f, place)
+        for loan in st.loans.as_view() {
+            if loan.result != 0usize || loan.scope != scope { continue }
+            later := loan
+            later.after = PAST_JOIN
+            held.push(later)
+        }
+        return held
+    }
+
+    // A closure can store what it is given in its captures, and a slice in
+    // its elements. Neither owns them, so no destructor shows them.
+    func hides_handles(view self, ty: usize) -> bool {
+        t := self.shape(self.value(ty))
+        return (t.tag == FUNCTION && t.key != 0usize) || t.tag == SLICE || t.tag == PTR
+    }
+
+    // A call took a handle, and neither dropped it nor can have put it
+    // anywhere. Then it took the result as well. Workers and callees that
+    // can drop or share the handle have marked the result already.
+    func finish_handles(edit self, f: view[Unit], n: usize, calls: view[]usize, operands: view[]usize, st: edit[Flow]) {
+        if !st.has_results() { return }
+        left := Vec[usize].new()
+        for x in operands {
+            spawn := self.spawn_site(f, x, st)
+            handle := self.shape(self.value(self.fact(x)))
+            if spawn == 0usize || handle.tag != NAMED || handle.key != self.core.join || st.keeps(spawn) { continue }
+            result := self.shape(handle.a).a
+            if left.len() == 0usize { self.left_by(calls, left) }
+            kept := self.call_modes.read(self.offset + n).provider_count != 0usize || self.hides_handles(self.fact(f.ast.child(n, 0usize)))
+            for ty in left.as_view() { if self.value_matches(result, ty) { kept = true } }
+            seen := Vec[usize].new()
+            parts := Vec[usize].new()
+            self.destroyed(self.value(self.fact(n)), false, seen, parts)
+            for other in operands {
+                if other == x { continue }
+                self.destroyed(self.value(self.fact(other)), false, seen, parts)
+                if self.hides_handles(self.fact(other)) { kept = true }
+            }
+            i := 0usize
+            while i < parts.len() {
+                part := parts.as_view()[i]
+                i = i + 1usize
+                // An open type can stand for one that holds the handle.
+                if self.open_type(part) { kept = true }
+                if part < JOINS_OF { continue }
+                if self.value_matches(result, part - JOINS_OF) { kept = true }
+                // Another worker's result can have the handle inside.
+                self.destroyed(part - JOINS_OF, false, seen, parts)
+            }
+            if !kept { st.forget_result(spawn) }
+        }
+    }
+
+    // Destroy the results left to a scope. Its workers that were already
+    // running before a result's own have been joined. Zero stands for
+    // any scope without a name here. A result can itself hold handles,
+    // so destroying one can add more.
+    func end_results(edit self, f: view[Unit], scope: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        if !self.follows_drops() || st.dead { return }
+        i := 0usize
+        while i < st.loans.len() && errors.len() == 0usize {
+            r := st.loans.as_view()[i]
+            i = i + 1usize
+            if r.result == 0usize || (!r.mutable && (st.holds(r) || !self.shared_result(r.result))) { continue }
+            if r.scope != scope && (scope != 0usize || !st.floating(r.scope)) { continue }
+            path := st.fork()
+            path.join_before(r.scope, r.expr)
+            self.destroy(f, r.result, r.expr, 0usize, path, errors)
+            // A handle in this result can only leave its own one to a scope
+            // that joins that worker later. In this scope, fewer workers
+            // are live then than in the comparison just made.
+            for loan in path.loans.as_view() { if loan.result != 0usize && loan.scope != r.scope { st.add_loan(loan) } }
+        }
+    }
+
+    // A scope inside a worker's result ends with that result, which may
+    // itself be left to the scope that runs the worker.
+    func end_owner(edit self, f: view[Unit], scope: usize, spawn: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        runs := self.open_runs(spawn, st)
+        if runs.len() == 0usize { self.end_scope(f, scope, st, errors); return }
+        self.leave_scope_results(scope, runs.as_view(), st)
+        st.finish_scope(scope)
+    }
+
+    // The entries of the results, on open scopes, that a handle stands for.
+    func open_runs(view self, spawn: usize, st: view[Flow]) -> Vec[ScopedLoan] {
+        runs := Vec[ScopedLoan].new()
+        if spawn == 0usize { return runs }
+        for i in 0usize..st.loans.len() {
+            r := st.loans.as_view()[i]
+            if r.result != 0usize && !r.mutable && r.after != r.expr && r.handle() == spawn && !st.floating(r.scope) { runs.push(r) }
+        }
+        return runs
+    }
+
+    func leave_scope_results(view self, scope: usize, runs: view[]ScopedLoan, st: edit[Flow]) {
+        for i in 0usize..st.loans.len() {
+            r := st.loans.as_view()[i]
+            if r.result == 0usize || r.scope != scope { continue }
+            for run in runs { st.add_loan(ScopedLoan { scope: run.scope, root: 0usize, expr: run.expr, mutable: true, direct: false, after: 0usize, result: r.result }) }
+        }
+    }
+
+    func end_scope(edit self, f: view[Unit], scope: usize, st: edit[Flow], errors: edit[Diagnostics]) {
+        self.end_results(f, scope, st, errors)
+        st.finish_scope(scope)
+    }
+}
+
+impl Flow {
+    func has_results(view self) -> bool {
+        for r in self.loans.as_view() { if r.result != 0usize { return true } }
+        return false
+    }
+
+    // A variable still has the handle of this very result.
+    func holds(view self, r: ScopedLoan) -> bool {
+        return r.after != r.expr && self.keeps(r.handle())
+    }
+
+    func keeps(view self, spawn: usize) -> bool {
+        for s in self.slots.as_view() {
+            if s.site == spawn && s.id < EFFECT_PATH && s.field == 0usize && s.state == LIVE && !s.output && !s.invalid { return true }
+        }
+        return false
+    }
+
+    // A spawn runs again. Its earlier results are no longer those of the
+    // handle that it returns now.
+    func repeat_spawn(edit self, scope: usize, spawn: usize) {
+        for i in 0usize..self.loans.len() {
+            with r := self.loans.at(i) { if r.result != 0usize && (r.expr == spawn || r.handle() == spawn) && r.scope == scope { r.after = r.expr } }
+        }
+    }
+
+    // A handle gave up its result, or never had one on this path.
+    func forget_result(edit self, spawn: usize) {
+        if spawn == 0usize { return }
+        prior := replace(self.loans, Vec[ScopedLoan].new())
+        for r in prior.as_view() {
+            if r.result == 0usize || r.mutable || r.handle() != spawn || r.after == r.expr { self.loans.push(r) }
+        }
+    }
+
+    // A scope's old value is now a temporary of this expression. No local
+    // has such a number, so the scope counts as one without a name.
+    func release_scope(edit self, scope: usize, site: usize) {
+        for i in 0usize..self.loans.len() {
+            with r := self.loans.at(i) {
+                if r.result == 0usize || r.scope != scope { continue }
+                r.rehome(EFFECT_PATH + site)
+            }
+        }
+    }
+
+    func has_loan(view self, loan: ScopedLoan) -> bool {
+        for prev in self.loans.as_view() { if prev == loan { return true } }
+        return false
+    }
+
+    // Keep this loan live when the scope destroys that result.
+    func pair(edit self, loan: ScopedLoan, r: ScopedLoan) {
+        if loan.result != 0usize || loan.scope != r.scope { return }
+        later := loan
+        later.after = r.expr
+        self.add_loan(later)
+    }
+
+    // The scope has no name on this path, or has been moved from it.
+    func floating(view self, scope: usize) -> bool {
+        at := self.find(scope)
+        return at == self.slots.len() || self.slots.as_view()[at].state != LIVE
+    }
+
+    // Record the spawn a new or replaced owner holds. An edit of the
+    // owner can exchange its handle for another, so it forgets the spawn.
+    func set_spawn(edit self, id: usize, spawn: usize) {
+        at := self.find(id)
+        if id == 0usize || at == self.slots.len() || self.slots.as_view()[at].output { return }
+        with s := self.slots.at(at) { s.site = spawn }
+    }
+
+    func leave(edit self, scope: usize, site: usize, left: view[]usize, gone: bool) {
+        for ty in left {
+            self.add_loan(ScopedLoan { scope: scope, root: 0usize, expr: site, mutable: gone, direct: false, after: 0usize, result: ty })
+        }
+    }
+
+    // Lend to a worker. Pair the loan with each result whose worker is
+    // joined before this one. Paths and iterations then merge exactly.
+    func lend(edit self, loan: ScopedLoan) {
+        self.add_loan(loan)
+        for i in 0usize..self.loans.len() {
+            r := self.loans.as_view()[i]
+            if r.result == 0usize || r.mutable || r.scope != loan.scope { continue }
+            later := loan
+            later.after = r.expr
+            self.add_loan(later)
+        }
+    }
+
+    // Keep the loans still live when one result of a scope is destroyed.
+    func join_before(edit self, scope: usize, spawn: usize) {
+        prior := replace(self.loans, Vec[ScopedLoan].new())
+        for loan in prior.as_view() {
+            if loan.result != 0usize || loan.scope != scope || loan.after == spawn || loan.after == PAST_JOIN { self.loans.push(loan) }
+        }
+    }
+
+    // What an exit's own drops leave to scopes that are still open.
+    func left_results(view self) -> Vec[ScopedLoan] {
+        left := Vec[ScopedLoan].new()
+        for r in self.loans.as_view() { if r.result != 0usize && r.mutable { left.push(r) } }
+        return left
+    }
+}

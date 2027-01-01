@@ -150,6 +150,10 @@ impl Typing {
             if mode == STORE {
                 if first == 0usize {
                     with restored := st.slots.at(at) { restored.invalid = false }
+                    // Reusing a moved slot does not reopen its old scope.
+                    if slot.state == MOVED && st.has_results() && self.holds_scope(self.value(self.symbol(base).ty)) {
+                        self.retire_handles(f, id, 0usize, st)
+                    }
                     st.set_whole(at, LIVE)
                 } else if slot.state == MOVED {
                     f.error(n, "OWN_USE_AFTER_MOVE", "cannot assign a field of a moved variable", errors)
@@ -165,6 +169,8 @@ impl Typing {
                 if first != 0usize || slot.borrowed {
                     f.error(n, "OWN_PARTIAL_MOVE", "cannot move a field or borrowed value, use take or replace", errors)
                 } else {
+                    // Its next owner may end a scope at any point from here.
+                    if st.has_results() && self.holds_scope(self.value(self.symbol(base).ty)) { self.move_scope(f, n, id, st, errors) }
                     st.set_whole(at, MOVED)
                 }
             }
@@ -254,6 +260,7 @@ impl Typing {
         live := Vec[Borrow].new()
         self.captures(f, n, n, 0usize, live, errors)
         self.drop_captures(n, live)
+        for capture in live.as_view() { if capture.mutable { st.set_spawn(capture.id, 0usize) } }
         if st.loans.len() != 0usize { self.worker_captures(f, st, n, live.as_view(), errors) }
         if errors.len() != 0usize { return }
         inner := st.fork()
@@ -294,7 +301,7 @@ impl Typing {
         self.cleanup_floor = depth
         self.cleanups.push(Cleanup { subject: 0usize, scope: 0usize, inner: inner.active.len(), held: inner.active.len(), slots: inner.slots.len(), base: inner.slots.len(), loop: false })
         walking := self.effects.walking.len()
-        self.walk_body(self.offset + n)
+        self.walk_body(self.offset + n, st.slots.len())
         self.flow_params(f, f.ast.child(n, 0usize), inner, body_errors)
         jumps := Vec[LoopExit].new()
         previous := self.return_type
@@ -302,7 +309,7 @@ impl Typing {
         self.flow_expr(f, f.ast.child(n, 1usize), VALUE, inner, body_errors)
         self.flow_statement(f, f.ast.child(n, 2usize), inner, jumps, body_errors)
         self.settle(f, inner, st.slots.len(), false, body_errors)
-        self.effects.walking.resize(walking, 0usize)
+        self.effects.walking.resize(walking, zero[Walk]())
         self.cleanups.resize(depth, zero[Cleanup]())
         self.cleanup_floor = floor
         self.return_type = previous
@@ -311,11 +318,7 @@ impl Typing {
         // Only workers in a scope already live at the call can survive it.
         if !inner.dead { self.callback_exits.extend(inner.loans.as_view()) }
         before := st.loans.len()
-        for j in exits..self.callback_exits.len() {
-            loan := self.callback_exits.as_view()[j]
-            if st.find(loan.scope) < st.slots.len() { st.add_loan(loan) }
-        }
-        self.callback_exits.resize(exits, zero[ScopedLoan]())
+        self.leave_closure(exits, argument, st)
         // The callee may invoke the callback again. Its captures must
         // remain legal while a previous invocation's workers are active.
         if errors.len() == 0usize && st.loans.len() > before {
@@ -330,7 +333,9 @@ impl Typing {
         call := self.call_modes.read(self.offset + n)
         recv := call.receiver
         first := st.slots.len()
-        loans := st.loans.len()
+        lent := self.lent_exits.len()
+        prior := Vec[ScopedLoan].new()
+        if call.spawn { prior.extend(st.loans.as_view()) }
         if recv != 0u8 {
             use := READ
             if recv == 3u8 { use = VALUE }
@@ -387,11 +392,35 @@ impl Typing {
         // Every argument is borrowed now, and so is the receiver.
         if outputs && self.follows_drops() { self.retire_outputs(f, args, st, errors) }
         self.call_effects(f, n, st, mark, errors)
-        if call.spawn { self.destroy_spawn(f, n, args, loans, st, errors) }
+        if call.spawn {
+            failed := self.fail_spawn(f, n, args, first, prior.as_view(), st, errors)
+            self.call_results(f, n, lent, st, errors)
+            if mode == TRY_CALL {
+                self.unwind_try(f, failed, errors)
+                drop(failed)
+            } else if mode == MATCH_CALL && self.follows_drops() {
+                // The arms tell the two paths apart. Access checks still
+                // treat the worker's own borrows as live on both.
+                for loan in st.loans.as_view() { if loan.result == 0usize && loan.after == 0usize { failed.add_loan(loan) } }
+                failed.active.resize(mark, zero[Holding]())
+                self.settle(f, failed, first, false, errors)
+                self.failed_spawns.push(failed)
+            } else {
+                st.merge_loans(failed)
+                drop(failed)
+            }
+        } else { self.call_results(f, n, lent, st, errors) }
+        // The handle is gone, but its result has been handed over.
+        if recv == 3u8 && self.follows_drops() {
+            base := f.ast.child(applied_name(f, callee), 0usize)
+            handle := self.shape(self.value(self.fact(base)))
+            if handle.tag == NAMED && handle.key == self.core.join { st.forget_result(self.spawn_site(f, base, st)) }
+        }
         st.active.resize(mark, zero[Holding]())
         st.unstage(first)
         // A failure leaves before any output is initialized.
-        if mode == TRY_CALL { self.unwind(f, st, self.cleanup_floor, false, true, errors) }
+        if mode == TRY_CALL && !call.spawn { self.unwind_try(f, st, errors) }
+        self.begin_result(f, n, st)
         if outputs {
             if !self.result_call(n) || mode == TRY_CALL {
                 self.set_outputs(f, args, st, LIVE)
@@ -415,7 +444,10 @@ impl Typing {
             self.flow_place(f, n, mode, st, errors)
         } else if k == syntax.N_MOVE || k == syntax.N_DROP {
             self.flow_place(f, n, CONSUME, st, errors)
-            if k == syntax.N_DROP { self.destroy(f, self.value(self.symbol(n).ty), n, st, errors) }
+            if k == syntax.N_DROP && st.has_results() && self.holds_scope(self.value(self.symbol(n).ty)) {
+                self.end_owner(f, self.id(n), self.spawn_site(f, n, st), st, errors)
+            }
+            if k == syntax.N_DROP { self.destroy_slot(f, st.find(self.id(n)), self.value(self.symbol(n).ty), n, self.spawn_site(f, n, st), st, errors) }
         } else if k == syntax.N_PAREN {
             self.flow_expr(f, a, mode, st, errors)
         } else if k == syntax.N_CALL {
@@ -427,7 +459,7 @@ impl Typing {
             }
         } else if k == syntax.N_TRY {
             self.flow_expr(f, a, TRY_CALL, st, errors)
-            if f.ast.kind(ungroup(f, a)) != syntax.N_CALL { self.unwind(f, st, self.cleanup_floor, false, true, errors) }
+            if f.ast.kind(ungroup(f, a)) != syntax.N_CALL { self.unwind_try(f, st, errors) }
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }
         } else if k == syntax.N_COPY || k == syntax.N_TAKE || k == syntax.N_REPLACE {
             // The replacement is evaluated first. A failing index can
@@ -442,6 +474,13 @@ impl Typing {
                 if overlap.found { self.conflict(f, n, overlap, "cannot write a borrowed place", errors) }
             }
             self.flow_expr(f, a, READ, st, errors)
+            if k != syntax.N_COPY {
+                st.set_spawn(self.local_root(f, a), 0usize)
+                // The old value goes on, and so do the results left to it.
+                if st.has_results() && self.holds_scope(self.value(self.fact(a))) { st.release_scope(self.storage_root(f, a), n) }
+                held := self.held_loans(f, a, st)
+                for loan in held.as_view() { st.add_loan(loan) }
+            }
             if k == syntax.N_REPLACE { st.unstage(mark) }
         } else if k == syntax.N_BINARY && (str.equal(f.ast.spelling(n), "&&") || str.equal(f.ast.spelling(n), "||")) {
             self.flow_expr(f, a, VALUE, st, errors)

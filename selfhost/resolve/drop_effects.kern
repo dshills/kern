@@ -30,7 +30,7 @@ impl Typing {
     }
 
     func open_type(view self, call: usize) -> bool {
-        return call >= VALUES_OF && self.shape(call - VALUES_OF).tag == PARAM
+        return call >= VALUES_OF && call < JOINS_OF && self.shape(call - VALUES_OF).tag == PARAM
     }
 
     // Every destructor one value can run. Visit fields with the owner's
@@ -55,6 +55,10 @@ impl Typing {
         if t.tag != NAMED { return }
         for prev in seen.as_view() { if prev == ty { return } }
         seen.push(ty)
+        if t.key == self.core.join {
+            add_once(dst, JOINS_OF + self.shape(t.a).a)
+            if self.only_leaves(self.shape(t.a).a) { return }
+        }
         dtor := self.destructor_of(t.key)
         if dtor != 0usize {
             add_once(dst, dtor)
@@ -77,12 +81,27 @@ impl Typing {
         a := t.a
         while v != 0usize && a != 0usize {
             used := dtor != 0usize
-            for p in parts.as_view() { if p == VALUES_OF + self.shape(v).a { used = true } }
-            if used { self.destroyed(self.shape(a).a, inside, seen, dst) }
+            param := self.shape(v).a
+            arg := self.shape(a).a
+            for p in parts.as_view() {
+                if p == VALUES_OF + param { used = true }
+                if p == JOINS_OF + param || (p >= JOINS_OF && self.shape(p - JOINS_OF).tag != PARAM && self.mentions(p - JOINS_OF, param)) {
+                    add_once(dst, JOINS_OF + arg)
+                }
+            }
+            if used { self.destroyed(arg, inside, seen, dst) }
             v = self.shape(v).b
             a = self.shape(a).b
         }
-        for p in parts.as_view() { if !self.open_type(p) { add_once(dst, p) } }
+        for p in parts.as_view() {
+            if !self.open_type(p) && !(p >= JOINS_OF && self.shape(p - JOINS_OF).tag == PARAM) { add_once(dst, p) }
+        }
+    }
+
+    func mentions(view self, ty: usize, param: usize) -> bool {
+        if ty == param { return true }
+        if ty <= UNIT || self.shape(ty).tag == PARAM { return false }
+        return self.mentions(self.shape(ty).a, param) || self.mentions(self.shape(ty).b, param)
     }
 
     // Generic code destroys whatever its caller chose for a parameter.
@@ -94,10 +113,19 @@ impl Typing {
         v := variables
         a := actuals
         while v != 0usize && a != 0usize {
+            param := self.shape(v).a
+            arg := self.shape(a).a
+            // A result built from parameters can hold any of the arguments.
+            for i in 0usize..self.effects.left.len() {
+                left := self.effects.left.as_view()[i]
+                if left.body == slot && (left.ty == param || (self.shape(left.ty).tag != PARAM && self.mentions(left.ty, param))) {
+                    add_once(dst, JOINS_OF + arg)
+                }
+            }
             for i in 0usize..self.effects.bodies.get(slot - 1usize).calls.len() {
-                if self.effects.bodies.get(slot - 1usize).calls.as_view()[i] != VALUES_OF + self.shape(v).a { continue }
+                if self.effects.bodies.get(slot - 1usize).calls.as_view()[i] != VALUES_OF + param { continue }
                 seen := Vec[usize].new()
-                self.destroyed(self.shape(a).a, inside, seen, dst)
+                self.destroyed(arg, inside, seen, dst)
                 break
             }
             v = self.shape(v).b
@@ -135,6 +163,10 @@ impl Typing {
     func record_drops(edit self, g: view[Graph], count: usize) {
         if !self.destructors_matter() { return }
         self.effects.destroys = true
+        for i in 0usize..g.files.len() {
+            self.offset = self.offsets.as_view()[i]
+            with f := g.files.get(i) { self.share_list(f, f.ast.declarations()) }
+        }
         self.effects.recording = true
         self.effects.grown = true
         while self.effects.grown {
@@ -316,13 +348,21 @@ impl Typing {
                 values := Vec[usize].new()
                 self.value_targets(f, n, true, values)
                 ty := self.fact(n)
-                with body := self.effects.bodies.at(slot - 1usize) {
-                    for v in values.as_view() { body.add_value(FunctionValue { target: v, ty: ty }) }
+                for v in values.as_view() {
+                    if v >= JOINS_OF {
+                        lv := FunctionValue { target: v - JOINS_OF, ty: ty }
+                        seen_lv := false
+                        for prev in self.effects.left_values.as_view() { if prev == lv { seen_lv = true; break } }
+                        if !seen_lv { self.effects.left_values.push(lv) }
+                    } else {
+                        self.effects.bodies.at(slot - 1usize).add_value(FunctionValue { target: v, ty: ty })
+                    }
                 }
             }
             self.named_binds(f, n, binds)
             return
         }
+        if k == syntax.N_CALL { self.receiver_binds(f, n) }
         if k == syntax.N_FOR {
             iter := f.ast.child(n, 0usize)
             if f.ast.kind(iter) != syntax.N_RANGE {
@@ -345,8 +385,13 @@ impl Typing {
             if slot != 0usize {
                 extra := new_body_effects()
                 self.value_flows(f, n, extra)
-                with body := self.effects.bodies.at(slot - 1usize) {
-                    for fl in extra.flows.as_view() { body.add_flow(fl) }
+                for fl in extra.flows.as_view() {
+                    if fl.target >= JOINS_OF {
+                        param_slot := self.effects.target(fl.param)
+                        if param_slot != 0usize { self.record_left(param_slot, fl.target - JOINS_OF, true) }
+                    } else {
+                        self.effects.bodies.at(slot - 1usize).add_flow(fl)
+                    }
                 }
             }
             call := self.call_modes.read(self.offset + n)
@@ -423,6 +468,15 @@ impl Typing {
         for i in 0usize..self.effects.dropped_types.len() {
             self.type_binds(self.effects.dropped_types.as_view()[i], seen, binds)
         }
+        for i in 0usize..self.effects.left.len() {
+            self.type_binds(self.effects.left.as_view()[i].ty, seen, binds)
+        }
+        for i in 0usize..self.effects.results.len() {
+            self.type_binds(self.effects.results.as_view()[i], seen, binds)
+        }
+        for i in 0usize..self.effects.left_values.len() {
+            self.type_binds(self.effects.left_values.as_view()[i].target, seen, binds)
+        }
         at := 0usize
         while at < binds.len() {
             actual := binds.as_view()[at].target
@@ -443,6 +497,16 @@ impl Typing {
                 fl := self.effects.bodies.get(i).flows.as_view()[j].target
                 if self.open_type(fl) { add_once(needed, fl - VALUES_OF) }
             }
+        }
+        for i in 0usize..self.effects.left.len() {
+            self.need_open_type(self.effects.left.as_view()[i].ty, needed)
+        }
+        // Recording does not show which results a callback leaves.
+        for i in 0usize..self.effects.results.len() {
+            self.need_open_type(self.effects.results.as_view()[i], needed)
+        }
+        for i in 0usize..self.effects.left_values.len() {
+            self.need_open_type(self.effects.left_values.as_view()[i].target, needed)
         }
         done := Vec[bool].new()
         done.resize(binds.len(), false)
@@ -465,6 +529,7 @@ impl Typing {
                     self.destroyed(b.target, true, dseen, drops)
                 }
                 for d in drops.as_view() {
+                    if d >= JOINS_OF { continue }
                     if self.open_type(d) {
                         before := needed.len()
                         add_once(needed, d - VALUES_OF)
@@ -475,36 +540,153 @@ impl Typing {
             }
         }
         self.effects.drop_edges = edges
+        // Arguments of bound calls add no drops here: every implementation
+        // already gets them. They can still name a receiver.
+        receivers := take(self.effects.receivers)
+        for b in receivers.as_view() { self.add_bind(b.param, b.target, binds) }
+        while at < binds.len() {
+            actual := binds.as_view()[at].target
+            self.type_binds(actual, seen, binds)
+            at = at + 1usize
+        }
+        self.effects.receivers = binds
+        self.effects.bound = true
+    }
+
+    // A method called through a bound takes the arguments of that call.
+    func receiver_binds(edit self, f: view[Unit], n: usize) {
+        call := self.call_modes.read(self.offset + n)
+        if call.owner == 0usize || call.arguments == 0usize || self.shape(call.owner).tag != PARAM { return }
+        method := str.String.from(f.ast.spelling(applied_name(f, f.ast.child(n, 0usize))))
+        for i in 0usize..self.bounds.len() {
+            b := self.bounds.as_view()[i]
+            if b.variable != call.owner || b.iface == 0usize { continue }
+            for j in 0usize..self.impls.len() {
+                pair := self.impls.as_view()[j]
+                if pair.iface != b.iface { continue }
+                m := self.member_index(pair.owner, method.as_view(), syntax.N_FUNC)
+                if m == self.members.len() { continue }
+                binds := Vec[ValueFlow].new()
+                rem := self.bind_args(self.members.get(m).params, call.arguments, binds)
+                self.effects.receivers.extend(binds.as_view())
+            }
+        }
+    }
+
+    // Whether some caller can pass a value of this owner's type for a type
+    // parameter. Generic wrappers can forward theirs, even recursively.
+    func can_receive(view self, variable: usize, owner: usize) -> bool {
+        if variable == 0usize || !self.effects.bound { return true }
+        work := Vec[usize].new()
+        work.push(variable)
+        i := 0usize
+        while i < work.len() {
+            param := work.as_view()[i]
+            i = i + 1usize
+            bound := false
+            for j in 0usize..self.effects.receivers.len() {
+                b := self.effects.receivers.as_view()[j]
+                if b.param != param { continue }
+                bound = true
+                actual := b.target
+                while self.shape(actual).tag == ARRAY { actual = self.shape(actual).a }
+                if actual == 0usize || self.owner_key(actual) == owner { return true }
+                if self.shape(actual).tag == PARAM { add_once(work, actual) }
+            }
+            if !bound && !self.names_arguments(param) { return true }
+        }
+        return false
+    }
+
+    // A function's own parameter takes its arguments where the function is
+    // named. Capabilities and release functions are chosen out of sight.
+    func names_arguments(view self, param: usize) -> bool {
+        for i in 1usize..self.symbols.len() {
+            sym := self.symbols.as_view()[i]
+            if sym.kind != syntax.N_FUNC || !self.lists(sym.params, param) { continue }
+            return i < self.effects.scopes.len() && !self.releases_through(self.effects.scopes.as_view()[i])
+        }
+        for i in 0usize..self.members.len() {
+            if self.members.get(i).kind == syntax.N_FUNC && self.lists(self.members.get(i).params, param) {
+                return !self.releases_through(self.members.get(i).scope)
+            }
+        }
+        return false
+    }
+
+    func lists(view self, list: usize, param: usize) -> bool {
+        link := list
+        while link != 0usize {
+            if self.shape(link).a == param { return true }
+            link = self.shape(link).b
+        }
+        return false
+    }
+
+    func releases_through(view self, scope: usize) -> bool {
+        for target in self.releases.as_view() { if target.scope == scope { return true } }
+        return false
+    }
+
+    func need_open_type(view self, ty: usize, needed: edit[Vec[usize]]) {
+        if self.shape(ty).tag == PARAM {
+            add_once(needed, ty)
+        } else if self.uses_parameter(ty) {
+            lseen := Vec[usize].new()
+            ldrops := Vec[usize].new()
+            self.destroyed(ty, false, lseen, ldrops)
+            for d in ldrops.as_view() { if self.open_type(d) { add_once(needed, d - VALUES_OF) } }
+        }
     }
 
     // A closure's drops also belong to the function that contains it.
     func record_calls(edit self, calls: view[]usize) {
         for i in 0usize..self.effects.walking.len() {
-            slot := self.effects.walking.as_view()[i]
+            slot := self.effects.walking.as_view()[i].body
+            for call in calls {
+                if call >= JOINS_OF { self.record_left(slot, call - JOINS_OF, i != 0usize) } else if !self.open_type(call) {
+                    self.effects.add_caller(self.effects.target(call), slot)
+                }
+            }
             with body := self.effects.bodies.at(slot - 1usize) {
                 before := body.calls.len()
-                for call in calls { add_once(body.calls, call) }
+                for call in calls { if call < JOINS_OF { add_once(body.calls, call) } }
                 if body.calls.len() == before { continue }
             }
             self.effects.grown = true
         }
     }
 
-    func walk_body(edit self, node: usize) {
+    func record_left(edit self, slot: usize, ty: usize, open: bool) {
+        for i in 0usize..self.effects.left.len() {
+            prev := self.effects.left.as_view()[i]
+            if prev.body == slot && prev.ty == ty {
+                if open && !prev.open { with entry := self.effects.left.at(i) { entry.open = true } }
+                return
+            }
+        }
+        self.effects.left.push(LeftResult { body: slot, ty: ty, open: open })
+        self.effects.grown = true
+    }
+
+    func walk_body(edit self, node: usize, outer: usize) {
         if !self.effects.recording { return }
         slot := self.effects.target(node)
-        if slot != 0usize { self.effects.walking.push(slot) }
+        if slot != 0usize { self.effects.walking.push(Walk { body: slot, outer: outer }) }
     }
 
     func follows_drops(view self) -> bool {
         return self.effects.destroys && (self.effects.ready || self.effects.recording)
     }
 
-    func destroy(edit self, f: view[Unit], ty: usize, site: usize, st: view[Flow], errors: edit[Diagnostics]) {
+    // A handle from a known spawn leaves its result to the open scope.
+    func destroy(edit self, f: view[Unit], ty: usize, site: usize, spawn: usize, st: edit[Flow], errors: edit[Diagnostics]) {
         if !self.follows_drops() || errors.len() != 0usize || st.dead || !self.move_only(ty) { return }
+        if self.abandon(spawn, st) { return }
         calls := Vec[usize].new()
         seen := Vec[usize].new()
         self.destroyed(ty, !self.effects.recording, seen, calls)
+        self.abandon_any(calls.as_view(), st)
         if self.effects.recording {
             self.record_calls(calls.as_view())
             if ty > UNIT && self.shape(ty).tag != PARAM { add_once(self.effects.dropped_types, ty) }
@@ -547,9 +729,13 @@ impl Typing {
                 continue
             }
             if s.state != LIVE { continue }
-            if s.id >= EFFECT_PATH { self.destroy(f, s.id - EFFECT_PATH, s.site, st, errors) } else {
+            if s.id >= EFFECT_PATH {
+                if st.has_results() && self.holds_scope(s.id - EFFECT_PATH) { self.end_owner(f, 0usize, self.spawn_site(f, s.site, st), st, errors) }
+                self.destroy_slot(f, i, s.id - EFFECT_PATH, s.site, self.spawn_site(f, s.site, st), st, errors)
+            } else {
                 sym := self.symbols.as_view()[s.id]
-                self.destroy(f, self.value(sym.ty), sym.node, st, errors)
+                if st.has_results() && self.holds_scope(self.value(sym.ty)) { self.end_owner(f, s.id, s.site, st, errors) }
+                self.destroy_slot(f, i, self.value(sym.ty), sym.node, s.site, st, errors)
             }
         }
         if st.slots.len() > mark { st.slots.resize(mark, zero[Slot]()) }
@@ -557,9 +743,10 @@ impl Typing {
 
     // Run the cleanups an early exit passes through, on a copy of its
     // path. Leaving a loop or starting its next iteration also ends the
-    // owners of the body, but not the loop's own subject.
-    func unwind(edit self, f: view[Unit], st: view[Flow], depth: usize, loop: bool, failed: bool, errors: edit[Diagnostics]) {
-        if st.dead || errors.len() != 0usize || !(self.effects.ready || self.effects.recording) { return }
+    // owners of the body, but not the loop's own subject. Return what
+    // this exit leaves to scopes that are open where it arrives.
+    func unwind(edit self, f: view[Unit], st: view[Flow], depth: usize, loop: bool, failed: bool, errors: edit[Diagnostics]) -> Vec[ScopedLoan] {
+        if st.dead || errors.len() != 0usize || !(self.effects.ready || self.effects.recording) { return Vec[ScopedLoan].new() }
         path := st.fork()
         i := self.cleanups.len()
         while i > depth && errors.len() == 0usize {
@@ -567,7 +754,7 @@ impl Typing {
             c := self.cleanups.as_view()[i]
             path.active.resize(c.inner, zero[Holding]())
             self.settle(f, path, c.slots, failed, errors)
-            path.finish_scope(c.scope)
+            if c.scope != 0usize { self.end_scope(f, c.scope, path, errors) }
             path.active.resize(c.held, zero[Holding]())
             if c.subject != 0usize { self.release_effects(f, c.subject, path, errors) }
             self.settle(f, path, c.base, failed, errors)
@@ -577,18 +764,27 @@ impl Typing {
             path.active.resize(c.inner, zero[Holding]())
             self.settle(f, path, c.slots, failed, errors)
         }
+        return path.left_results()
     }
 
-    func unwind_loop(edit self, f: view[Unit], st: view[Flow], errors: edit[Diagnostics]) {
+    // Only the failing path drops its owners. The caller continues with
+    // st, but a callback's failure returns to the scopes around it.
+    func unwind_try(edit self, f: view[Unit], st: view[Flow], errors: edit[Diagnostics]) {
+        left := self.unwind(f, st, self.cleanup_floor, false, true, errors)
+        if st.callback { self.callback_exits.extend(left.as_view()) }
+    }
+
+    func unwind_loop(edit self, f: view[Unit], st: edit[Flow], errors: edit[Diagnostics]) {
         depth := self.cleanups.len()
         while depth > self.cleanup_floor && !self.cleanups.as_view()[depth - 1usize].loop { depth = depth - 1usize }
-        self.unwind(f, st, depth, true, false, errors)
+        left := self.unwind(f, st, depth, true, false, errors)
+        for r in left.as_view() { st.add_loan(r) }
     }
 
     // Whether a store finds a value to replace. A destructor then runs
     // with an edit of the place, before the new value arrives. An out
     // place may hold only some fields, so destroy those here.
-    func replaces_value(edit self, f: view[Unit], target: usize, st: view[Flow], errors: edit[Diagnostics]) -> bool {
+    func replaces_value(edit self, f: view[Unit], target: usize, st: edit[Flow], errors: edit[Diagnostics]) -> bool {
         x := ungroup(f, target)
         base := x
         if f.ast.kind(x) == syntax.N_FIELDX && !self.qualified_place(f, x) { base = ungroup(f, f.ast.child(x, 0usize)) }
@@ -614,7 +810,15 @@ impl Typing {
         if self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
             st.active.push(Holding { root: root, path: target, write: true, reserved: false, loop_view: false, shared: false, closure: false, binding: 0usize })
         }
-        self.destroy(f, self.value(self.fact(target)), target, st, errors)
+        // Other fields of the target can hold scopes that stay open.
+        if st.has_results() && self.holds_scope(self.value(self.fact(target))) {
+            owner := self.storage_root(f, target)
+            if f.ast.kind(ungroup(f, target)) == syntax.N_IDENT { self.end_owner(f, owner, self.spawn_site(f, target, st), st, errors) } else {
+                self.end_results(f, owner, st, errors)
+                self.retire_handles(f, owner, target, st)
+            }
+        }
+        self.destroy(f, self.value(self.fact(target)), target, self.spawn_site(f, target, st), st, errors)
         st.active.resize(held, zero[Holding]())
     }
 
@@ -636,32 +840,44 @@ impl Typing {
 
     // Partial output storage owns just the fields some path has set. A
     // complete object also runs its own destructor.
-    func destroy_output(edit self, f: view[Unit], at: usize, site: usize, st: view[Flow], errors: edit[Diagnostics]) {
+    func destroy_output(edit self, f: view[Unit], at: usize, site: usize, st: edit[Flow], errors: edit[Diagnostics]) {
         root := st.slots.as_view()[at]
         ty := self.symbols.as_view()[root.id].ty
-        if root.state == LIVE || root.possible { self.destroy(f, ty, site, st, errors); return }
+        if root.state == LIVE || root.possible { self.destroy(f, ty, site, 0usize, st, errors); return }
         for j in (at + 1usize)..st.slots.len() {
             part := st.slots.as_view()[j]
             if part.field == 0usize { break }
             if part.state != LIVE && !part.possible { continue }
             member := self.select_member(f, site, ty, part.field - 1usize, errors)
-            self.destroy(f, member.ty, site, st, errors)
+            self.destroy(f, member.ty, site, 0usize, st, errors)
         }
     }
 
     // A failed spawn destroys the owned arguments on this thread. No
-    // worker then holds the borrows passed to the same call.
-    func destroy_spawn(edit self, f: view[Unit], n: usize, args: usize, loans: usize, st: view[Flow], errors: edit[Diagnostics]) {
-        if !self.follows_drops() || errors.len() != 0usize { return }
+    // worker then holds the borrows passed to the same call, unless an
+    // earlier run of it has lent the same places.
+    func fail_spawn(edit self, f: view[Unit], n: usize, args: usize, first: usize, prior: view[]ScopedLoan, st: view[Flow], errors: edit[Diagnostics]) -> Flow {
         path := st.fork()
-        path.loans.resize(loans, zero[ScopedLoan]())
+        path.loans.clear()
+        for loan in st.loans.as_view() {
+            passed := false
+            if loan.result == 0usize {
+                for i in 0usize..f.ast.child_count(args) { if loan.expr == f.ast.child(f.ast.child(args, i), 0usize) { passed = true } }
+                for prev in prior { if prev == loan { passed = false; break } }
+            }
+            if !passed { path.loans.push(loan) }
+        }
         p := self.shape(self.fact(f.ast.child(n, 0usize))).a
         for i in 0usize..f.ast.child_count(args) {
             x := f.ast.child(f.ast.child(args, i), 0usize)
             mode := self.shape(p).key
             p = self.shape(p).b
-            if mode != 1usize && mode != 2usize && mode != 4usize { self.destroy(f, self.value(self.fact(x)), n, path, errors) }
+            if mode != 1usize && mode != 2usize && mode != 4usize {
+                self.destroy(f, self.value(self.fact(x)), n, self.spawn_site(f, x, path), path, errors)
+            }
         }
+        path.unstage(first)
+        return path
     }
 
     // A callback runs its own drops, and a closure it writes runs more.

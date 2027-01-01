@@ -174,7 +174,7 @@ impl Typing {
             self.conflict(f, arg, overlap, "scoped worker conflicts with a live borrow", errors)
             return
         }
-        st.add_loan(ScopedLoan { scope: scope, root: root, expr: x, mutable: mutable })
+        st.lend(ScopedLoan { scope: scope, root: root, expr: x, mutable: mutable, direct: false, after: 0usize, result: 0usize })
     }
 
     func worker_conflict(view self, f: view[Unit], st: view[Flow], storage: usize, path: usize, write: bool) -> bool {
@@ -205,7 +205,7 @@ impl Typing {
         while i < st.loans.len() {
             loan := st.loans.as_view()[i]
             i = i + 1usize
-            if !loan.mutable && (!write || (receiver != 0usize && self.shares_receiver(f, receiver, loan.expr))) { continue }
+            if loan.result != 0usize || (!loan.mutable && (!write || (receiver != 0usize && self.shares_receiver(f, receiver, loan.expr)))) { continue }
             // Split results can be borrowed independently. The worker
             // still prevents reuse of their backing pool after the with.
             root := loan.root
@@ -234,8 +234,31 @@ impl Typing {
 
 // The scope owns these borrows until its with-block exits, even when a
 // join handle goes out of scope earlier. Record the path as a source node.
-struct ScopedLoan { scope: usize; root: usize; expr: usize; mutable: bool }
+// An entry with a result type is instead a spawn whose result the scope
+// may have to destroy, and mutable once its handle can be gone. If after
+// repeats that spawn, the entry stands for results of earlier runs of it.
+// Its root is zero, or the spawn that names a handle from either of two.
+struct ScopedLoan {
+    scope: usize
+    root: usize
+    expr: usize
+    mutable: bool
+    direct: bool // the spawn still names this scope’s storage path
+    after: usize // an earlier spawn whose result this loan outlives
+    result: usize
+}
 struct ConstantLoan nocopy { base: usize; parts: Vec[LoanPart] }
+impl ScopedLoan {
+    func rehome(edit self, owner: usize) {
+        self.scope = owner
+        self.direct = false
+    }
+
+    func handle(view self) -> usize {
+        if self.root != 0usize { return self.root }
+        return self.expr
+    }
+}
 struct LoanPart { kind: u32; field: usize; span: Interval }
 struct Interval { known: bool; lo: u64; hi: u64 }
 
@@ -374,13 +397,19 @@ impl Flow {
     // does not introduce a new site.
     func add_loan(edit self, loan: ScopedLoan) {
         for prev in self.loans.as_view() {
-            if prev.expr == loan.expr { return }
+            if prev == loan { return }
         }
         self.loans.push(loan)
     }
 
     func merge_loans(edit self, other: view[Flow]) {
         for loan in other.loans.as_view() { self.add_loan(loan) }
+    }
+
+    func forget_handle(edit self, site: usize) {
+        for j in 0usize..self.slots.len() {
+            with s := self.slots.at(j) { if s.id < EFFECT_PATH && s.site == site { s.site = 0usize } }
+        }
     }
 
     func finish_scope(edit self, scope: usize) {
@@ -391,6 +420,9 @@ impl Flow {
             if loan.scope != scope {
                 if keep != i { with dest := self.loans.at(keep) { dest = loan } }
                 keep = keep + 1usize
+            } else if loan.result != 0usize {
+                // A handle kept past the join owns its result alone.
+                self.forget_handle(loan.handle())
             }
             i = i + 1usize
         }
