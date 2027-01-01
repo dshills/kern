@@ -113,6 +113,12 @@ Changing object link order moved welding times by less than 1%. All
 builds produced identical check records. Check comparator placement before
 attributing a timing change to a library edit.
 
+The Go-built compiler began exposing short library callbacks across release
+units in `3ba66034`. A [60-round rerun](m4-pro-callbacks.json) on the M4 Pro
+measured 31.3 µs for small welds, 1.18 ms for large welds and 8.66 ms for
+large edge preparation. These separate runs agree with the controlled
+visibility experiment above. Large smoothing remained at 2.35 ms.
+
 ### Self-hosted comparison
 
 At `5d10338b`, both default self-hosted release builds inlined the
@@ -132,7 +138,28 @@ For this revision, inspect the default release binary with `objdump -d`.
 Requesting `--emit-llvm` disabled splitting in both compilers and hid the
 placement difference. In single-module builds, large-mesh smoothing took
 2.306 ms with the Go-built compiler and 2.307 ms with the self-hosted one.
-The comparison alone does not identify which optimization changed.
+
+### Isolating the smoothing difference
+
+At the same revision, the self-hosted compiler stored floating-point
+literal text in each function's string table. Its sharing rule excluded
+functions with any string entries. That prevented five small math helpers
+from being inlined across modules in this benchmark.
+
+A separate test rebuilt just the LLVM unit containing smoothing, exposing
+the helper bodies with `available_externally` and keeping every other
+object fixed. Each build ran eight interleaved blocks of six rounds.
+
+| Bodies visible to the smoothing unit | Large smoothing median |
+| --- | ---: |
+| Original relinked build | 2.824 ms |
+| Add `math.is_finite` and `math.abs` | 2.473 ms |
+| Also add `Vec3.length`, `geometry.finite` and `Vec3.largest` | 2.318 ms |
+| Single-module control | 2.325 ms |
+
+Both meshes produced identical vertex buffers across the variants.
+The five-body result measures the effect of visibility in captured LLVM
+units. A compiler implementation may also change how it groups functions.
 
 ## Limits
 
