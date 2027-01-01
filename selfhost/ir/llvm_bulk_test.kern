@@ -120,12 +120,12 @@ func test_bulk_unoptimized() {
 func test_bulk_order() {
     p := bulk_program(false, true)
     p.bulk_results(optimized_code())
-    held := p.Funcs.get(0usize).bulk_values(p.Layouts, p.Funcs)
+    plan := p.Funcs.get(0usize).plan_bulk(p.Layouts, p.Funcs, true)
     seen := false
-    for i in 0usize..held.len() {
+    for i in 0usize..plan.held.len() {
         if p.Funcs.get(0usize).code.as_view()[i].op == Load {
             seen = true
-            expect(!held.as_view()[i])
+            expect(!plan.holds(i))
         }
     }
     expect(seen)

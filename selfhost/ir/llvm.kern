@@ -136,11 +136,11 @@ func checked(o: edit[str.String], file: usize, i: usize, s: Step, rel: RelSite) 
 }
 
 impl Function {
-    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], held: view[]bool, bulk: bool, rel: RelSite) {
+    func instruction(view self, o: edit[str.String], id: usize, i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, proven: bool, options: HostedCode, sites: view[CallSites], limits: view[InlineLimits], funcs: view[Vec[Function]], plan: view[BulkPlan], bulk: bool, rel: RelSite) {
         narrow := options.Narrow
         op := s.op
-        if s.op == Store && self.builds_local(s.y, held, funcs) { return }
-        if self.bulk_step(o, i, s, layouts, held) { return }
+        if s.op == Store && self.builds_local(s.y, plan, funcs) { return }
+        if self.bulk_step(o, i, s, layouts, plan) { return }
         // Empty records and unit have a value but no bytes to transfer.
         // A zero-width LLVM access can still trigger instrumentation at
         // the end of an allocation. Keep evaluation and ownership in IR.
@@ -309,7 +309,7 @@ impl Function {
             return
         }
         if op >= Add && op <= Mul { checked(o, self.trap_file(s), i, s, rel); return }
-        if direct_call(op) { self.bulk_arguments(o, s, layouts, funcs, held) }
+        if direct_call(op) { self.bulk_arguments(o, s, layouts, funcs, plan) }
         if op == Trap { trap_call_rel(o, self.trap_file(s), s.at, s.x, rel); return }
         o.push_str("  ")
         if s.ty != Void && !bulk { ref(o, "%v", i); o.push_str(" = ") }
@@ -358,7 +358,7 @@ impl Function {
                 o.push(40u8)
                 if bulk {
                     ref(o, "ptr noalias sret(%t", s.ty)
-                    if self.builds_local(i, held, funcs) {
+                    if self.builds_local(i, plan, funcs) {
                         ref(o, ") %s", self.code.as_view()[i + 1usize].x)
                     } else { ref(o, ") %bulk", i) }
                     if s.z != 0usize || sites.direct.as_view()[s.x] { o.push_str(", ") }
@@ -384,7 +384,7 @@ impl Function {
             }
             o.push(41u8)
             if self.retain_call(i, s, limits, layouts, id, sites.expansion.as_view()) { o.push_str(" noinline") }
-            if bulk && (len(held) == 0usize || !held[i]) {
+            if bulk && !plan.holds(i) {
                 o.push(10u8)
                 result_name(o, i)
                 ref(o, "load %t", s.ty)
@@ -539,9 +539,10 @@ impl Function {
         if self.caller_site { unpack_site(o) }
         guarded := options.StackCheck || options.Wasm
         if !guarded && self.ClosureType != Void { self.unpack_environment(o, id, count) }
+        plan := self.plan_bulk(layouts, funcs, options.Optimized)
         i = 0usize
         for slot in self.Slots.as_view() {
-            if slot.Borrowed || (i < self.bulk_inputs.len() && self.bulk_inputs.as_view()[i]) { i = i + 1usize; continue }
+            if slot.Borrowed || plan.moved(i) || (i < self.bulk_inputs.len() && self.bulk_inputs.as_view()[i]) { i = i + 1usize; continue }
             ref(o, "  %s", i)
             o.push_str(" = alloca ")
             type_name(o, slot.ty, true)
@@ -551,11 +552,11 @@ impl Function {
             }
             i = i + 1usize
         }
-        held := self.bulk_values(layouts, funcs)
+        self.place_slots(o, plan, layouts)
         copies := Vec[BulkSlot].new()
         for j in 0usize..self.code.len() {
             op := self.code.as_view()[j].op
-            if op == Call && funcs.get(self.code.as_view()[j].x).bulk_result && !self.builds_local(j, held.as_view(), funcs) {
+            if op == Call && funcs.get(self.code.as_view()[j].x).bulk_result && !self.builds_local(j, plan, funcs) {
                 ref(o, "  %bulk", j)
                 ref(o, " = alloca %t", self.code.as_view()[j].ty)
                 o.push(10u8)
@@ -650,7 +651,7 @@ impl Function {
             }
             if omit.len() != 0usize && omit.as_view()[i] { i = i + 1usize; continue }
             bulk := step.op == Call && funcs.get(step.x).bulk_result
-            if held.len() != 0usize && held.as_view()[i] && !bulk { i = i + 1usize; continue }
+            if plan.holds(i) && !bulk { i = i + 1usize; continue }
             if edge != 0usize { edge = trace_edges(o, step, edge) }
             proven := proofs.len() != 0usize && proofs.as_view()[i]
             if i == latch && step.op == Jump {
@@ -670,10 +671,11 @@ impl Function {
                 emit_checked_vec_fast_path(o, self.code.as_view(), sites.checked.as_view()[checked_vec], unaligned)
                 checked_vec = checked_vec + 1usize
             } else if scope == 0usize || step.op == Label {
-                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk, rel)
+                self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, plan, bulk, rel)
+                self.place_value(o, i, plan, layouts)
             } else {
                 fragment.clear()
-                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk, rel)
+                self.instruction(fragment, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, plan, bulk, rel)
                 file := source_file(self.File, step)
                 block := scope
                 if file != self.File {

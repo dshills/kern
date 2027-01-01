@@ -1,0 +1,111 @@
+//! phase: 6
+//! expect: output
+// Large literals write their elements straight into the local that will
+// hold them. Nothing may observe that. An early exit drops exactly the
+// elements evaluated so far, newest first, and evaluation order, loops,
+// replacement and elements that read the old value all stay the same.
+module main
+import "std/str"
+
+struct Token nocopy { id: u64; pad: [3]u64 }
+impl Token { destructor(edit self) { print_str(" ~"); print_u64(self.id) } }
+
+func token(id: u64) -> Token {
+    print_str(" +")
+    print_u64(id)
+    return Token { id: id, pad: [id, id * 2u64, id * 3u64] }
+}
+func check(id: u64, bad: u64) -> Result[Token, u64] {
+    if id == bad { return Err(id) }
+    return Ok(token(id))
+}
+
+struct Row nocopy { name: str.String; item: Token; flag: bool }
+func row(id: u64, name: view[]u8) -> Row { return Row { name: str.String.from(name), item: token(id), flag: id > 2u64 } }
+struct Point { x: u64; y: u64; z: u64; w: u64 }
+func point(n: u64) -> Point { return Point { x: n, y: n + 1u64, z: n * n, w: 7u64 } }
+struct Nested nocopy { head: Token; rows: [2]Row; points: [5]Point; tail: Option[Token] }
+
+func total(t: view[[6]Token]) -> u64 {
+    s := 0u64
+    for i in 0usize..6usize { s = s + t[i].id + t[i].pad[2usize] }
+    return s
+}
+
+// A failing element leaves the literal half built.
+func build(bad: u64) -> Result[u64, u64] {
+    t := [check(1u64, bad)?, check(2u64, bad)?, check(3u64, bad)?, check(4u64, bad)?, check(5u64, bad)?, check(6u64, bad)?]
+    return Ok(total(t))
+}
+
+func nested(skip: bool, bad: u64) -> Result[u64, u64] {
+    n := Nested {
+        head: token(10u64),
+        rows: [row(11u64, "inline"), row(12u64, "a name that is long enough for the heap")],
+        points: [point(1u64), point(2u64), point(3u64), point(4u64), point(5u64)],
+        tail: Some(check(13u64, bad)?),
+    }
+    if skip { return Ok(0u64) }
+    s := n.head.id + n.rows[1usize].item.id + n.points[4usize].z + u64(n.rows[1usize].name.len())
+    match n.tail {
+        Some(t) => s = s + t.id
+        None => { }
+    }
+    return Ok(s)
+}
+
+func points(seed: u64) -> u64 {
+    // Each iteration overwrites the storage of the one before it.
+    s := 0u64
+    for i in 0u64..4u64 {
+        if i == 2u64 { continue }
+        p := [point(seed + i), point(s), point(i), point(3u64), point(s + 1u64)]
+        s = s + p[0usize].z + p[1usize].x + p[4usize].y
+    }
+    // The elements read the array that they replace.
+    p := [point(1u64), point(2u64), point(3u64), point(4u64), point(5u64)]
+    for i in 0u64..3u64 {
+        p = [p[4usize], point(p[0usize].z), p[1usize], point(p[2usize].x + i), p[3usize]]
+    }
+    for i in 0usize..5usize { s = s * 31u64 % 1000003u64 + p[i].x + p[i].z }
+    return s
+}
+
+// Leave from the middle of a literal after completing it before.
+func again(bad: u64) -> Result[u64, u64] {
+    s := 0u64
+    for i in 0u64..3u64 {
+        t := [token(20u64), token(21u64), token(22u64), check(30u64 + i, bad)?, token(24u64), token(25u64)]
+        s = s + total(t)
+        print_str(" |")
+    }
+    return Ok(s)
+}
+
+func main() {
+    for bad in 0u64..7u64 {
+        match build(bad) {
+            Ok(n) => { print_str(" ok "); print_u64(n) }
+            Err(e) => { print_str(" err "); print_u64(e) }
+        }
+        println()
+    }
+    for bad in 12u64..14u64 {
+        for skip in 0u64..2u64 {
+            match nested(skip == 1u64, bad) {
+                Ok(n) => { print_str(" ok "); print_u64(n) }
+                Err(e) => { print_str(" err "); print_u64(e) }
+            }
+            println()
+        }
+    }
+    for bad in 31u64..34u64 {
+        match again(bad) {
+            Ok(n) => { print_str(" ok "); print_u64(n) }
+            Err(e) => { print_str(" err "); print_u64(e) }
+        }
+        println()
+    }
+    print_u64(points(5u64))
+    println()
+}

@@ -82,8 +82,8 @@ impl Function {
 
     // The held bit proves there is exactly one use. Only forward into
     // an immediately following local store, never a projected write.
-    func builds_local(view self, i: usize, held: view[]bool, funcs: view[Vec[Function]]) -> bool {
-        if len(held) == 0usize || !held[i] || i + 1usize >= self.code.len() { return false }
+    func builds_local(view self, i: usize, plan: view[BulkPlan], funcs: view[Vec[Function]]) -> bool {
+        if !plan.holds(i) || i + 1usize >= self.code.len() { return false }
         call := self.code.as_view()[i]
         dst := self.code.as_view()[i + 1usize]
         if call.op != Call || dst.op != Store || dst.y != i || dst.x < self.params { return false }
@@ -104,14 +104,12 @@ impl Function {
     // Find large values with a single use that can take them from memory.
     // Emit nothing at the definition of such a value. Its user writes it
     // straight into the destination with bulk_into.
-    func bulk_values(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]]) -> Vec[bool] {
+    func bulk_values(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], uses: edit[Vec[usize]], users: edit[Vec[usize]]) -> Vec[bool] {
         held := Vec[bool].new()
         if !self.keeps_bulk { return held }
         found := false
         for s in self.code.as_view() { if bulky(layouts, s.ty) { found = true; break } }
         if !found { return held }
-        uses := Vec[usize].new()
-        users := Vec[usize].new()
         uses.resize(self.code.len(), 0usize)
         users.resize(self.code.len(), 0usize)
         for i in 0usize..self.code.len() {
@@ -180,10 +178,10 @@ impl Function {
         return size
     }
 
-    func bulk_into(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], held: view[]bool) {
+    func bulk_into(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], plan: view[BulkPlan]) {
         s := self.code.as_view()[i]
         size := representation(layouts, s.ty).Size
-        if len(held) == 0usize || !held[i] {
+        if !plan.holds(i) {
             if size == 0usize { return }
             o.push_str("  store ")
             value(o, s.ty, i)
@@ -207,6 +205,8 @@ impl Function {
             while j < s.y {
                 arg := self.Args.as_view()[s.x + j]
                 if representation(layouts, self.code.as_view()[arg].ty).Size == 0usize { j = j + 1usize; continue }
+                // Nested literals still write their remaining fields here.
+                if plan.placed(arg) && self.code.as_view()[arg].op != Construct { j = j + 1usize; continue }
                 field := str.String.from("%into")
                 field.push_u64(u64(i))
                 field.push(46u8)
@@ -221,7 +221,7 @@ impl Function {
                 o.push_u64(u64(j))
                 o.push(10u8)
                 if repeat == 0usize || j < 2usize {
-                    self.bulk_into(o, arg, field.as_view(), layouts, held)
+                    self.bulk_into(o, arg, field.as_view(), layouts, plan)
                     j = j + 1usize
                 } else {
                     // Give the first two stores independent inputs, then
@@ -248,25 +248,25 @@ impl Function {
 
     // Give each large argument its own copy, as passing it by value would.
     // The callee owns that copy and uses it as the parameter's storage.
-    func bulk_arguments(view self, o: edit[str.String], s: Step, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], held: view[]bool) {
+    func bulk_arguments(view self, o: edit[str.String], s: Step, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], plan: view[BulkPlan]) {
         for j in 0usize..s.z {
             if !funcs.get(s.x).bulk_input(j) { continue }
             dst := str.String.new()
             arg := self.Args.as_view()[s.y + j]
             bulk_copy(dst, self.code.as_view()[arg].ty, j)
-            self.bulk_into(o, arg, dst.as_view(), layouts, held)
+            self.bulk_into(o, arg, dst.as_view(), layouts, plan)
         }
     }
 
     // Lower a step that consumes a held value, or returns through memory.
-    func bulk_step(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], held: view[]bool) -> bool {
+    func bulk_step(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], plan: view[BulkPlan]) -> bool {
         if s.op == Return && self.bulk_result {
             self.failed_outputs(o, i, s, layouts)
-            self.bulk_into(o, s.x, "%ret", layouts, held)
+            self.bulk_into(o, s.x, "%ret", layouts, plan)
             o.push_str("  ret void\n")
             return true
         }
-        if (s.op != Store && s.op != Write) || len(held) == 0usize || !held[s.y] { return false }
+        if (s.op != Store && s.op != Write) || !plan.holds(s.y) { return false }
         dst := str.String.from("%s")
         if s.op == Write { dst = str.String.from("%v") }
         dst.push_u64(u64(s.x))
@@ -276,7 +276,7 @@ impl Function {
             ref(o, "(ptr %v", s.x)
             o.push_str(")\n")
         }
-        self.bulk_into(o, s.y, dst.as_view(), layouts, held)
+        self.bulk_into(o, s.y, dst.as_view(), layouts, plan)
         return true
     }
 }

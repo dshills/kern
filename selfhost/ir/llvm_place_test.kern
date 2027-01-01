@@ -1,0 +1,103 @@
+module ir
+import "std/str"
+
+// main builds a five-element table. Two elements wait in temporaries, as
+// owning values do, one is a direct call and the rest are zero.
+// change edits the otherwise eligible program.
+//   0 none, 1 store the table twice, 2 borrow a temporary,
+//   3 store a temporary twice, 4 keep using a copied temporary
+func place_program(change: usize) -> Program {
+    p := New()
+    p.Files.push(Source("demo.kern", "func main() {}"))
+    row := NewLayout(Record, "Row", 4usize, false)
+    for i in 0usize..4usize { row.Fields.push(U64) }
+    row.ABI = row.measure(p.Layouts)
+    p.Layouts.push(row)
+    table := NewLayout(Fixed, "table", 5usize, false)
+    table.Fields.push(Aggregate)
+    table.ABI = table.measure(p.Layouts)
+    p.Layouts.push(table)
+    at := Span { Start: 0usize, End: 14usize }
+
+    main := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    main.Declaration = at
+    local := main.slot(1usize, Aggregate + 1usize)
+    first := main.slot(0usize, Aggregate)
+    second := main.slot(0usize, Aggregate)
+    entry := main.label()
+    main.start(entry, at)
+    a := main.emit(Op(Call, Aggregate, 1usize, 0usize, 0usize, at))
+    main.effect(Store, first, a, 0usize, at)
+    if change == 3usize { main.effect(Store, first, a, 0usize, at) }
+    if change == 2usize { main.emit(Op(SlotAddr, Aggregate, first, 0usize, 0usize, at)) }
+    b := main.emit(Op(Call, Aggregate, 1usize, 0usize, 0usize, at))
+    main.effect(Store, second, b, 0usize, at)
+    c := main.emit(Op(Call, Aggregate, 1usize, 0usize, 0usize, at))
+    d := main.emit(Op(Load, Aggregate, first, 0usize, 0usize, at))
+    e := main.emit(Op(Load, Aggregate, second, 0usize, 0usize, at))
+    zeros := main.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    main.Args.push(d)
+    main.Args.push(e)
+    main.Args.push(c)
+    main.Args.push(zeros)
+    main.Args.push(zeros)
+    made := main.emit(Op(Construct, Aggregate + 1usize, 0usize, 5usize, 0usize, at))
+    main.effect(Store, local, made, 0usize, at)
+    if change == 1usize {
+        empty := main.emit(Op(Zero, Aggregate + 1usize, 0usize, 0usize, 0usize, at))
+        main.effect(Store, local, empty, 0usize, at)
+    }
+    if change == 4usize { main.emit(Op(Load, Aggregate, first, 0usize, 0usize, at)) }
+    main.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(main)
+
+    maker := NewFunction(str.String.from("demo.row"), 0usize, Aggregate, 0usize)
+    maker.Declaration = at
+    start := maker.label()
+    maker.start(start, at)
+    n := maker.literal(U64, 7u64, false, at)
+    for i in 0usize..4usize { maker.Args.push(n) }
+    made_row := maker.emit(Op(Construct, Aggregate, 0usize, 4usize, 0usize, at))
+    maker.effect(Return, made_row, 0usize, 0usize, at)
+    p.Funcs.push(maker)
+    p.Entry = 0usize
+    return p
+}
+
+func test_literal_placement() {
+    p := place_program(0usize)
+    expect(p.validate_module(false))
+    text := bulk_text(p, optimized_code())
+    expect(bulk_has(text, "  %s1 = getelementptr inbounds %t13, ptr %s0, i32 0, i32 0, i32 0\n"))
+    expect(bulk_has(text, "  %s2 = getelementptr inbounds %t13, ptr %s0, i32 0, i32 0, i32 1\n"))
+    expect(bulk_has(text, "  %at5 = getelementptr inbounds %t13, ptr %s0, i32 0, i32 0, i32 2\n  store %t12 %v5, ptr %at5\n"))
+    expect(!bulk_has(text, "%s1 = alloca") && !bulk_has(text, "%s2 = alloca"))
+    expect(!bulk_has(text, "load %t12"))
+    options := optimized_code()
+    options.Optimized = false
+    plain := bulk_text(p, options)
+    expect(bulk_has(plain, "%s1 = alloca") && bulk_has(plain, "%s2 = alloca") && !bulk_has(plain, "%at5"))
+}
+
+// One more store could replace the table while an element still needs its
+// own storage. Everything stays where the program put it.
+func test_literal_placement_store() {
+    p := place_program(1usize)
+    expect(p.validate_module(false))
+    text := bulk_text(p, optimized_code())
+    expect(bulk_has(text, "%s1 = alloca") && bulk_has(text, "%s2 = alloca"))
+    expect(!bulk_has(text, "%at5"))
+}
+
+// A temporary with a borrow, a second value or another reader keeps its
+// slot. The rest of the literal is still written in place.
+func test_literal_placement_temporary() {
+    for change in 2usize..5usize {
+        p := place_program(change)
+        expect(p.validate_module(false))
+        text := bulk_text(p, optimized_code())
+        expect(bulk_has(text, "%s1 = alloca"))
+        expect(!bulk_has(text, "%s2 = alloca"))
+        expect(bulk_has(text, "  %s2 = getelementptr inbounds %t13, ptr %s0, i32 0, i32 0, i32 1\n"))
+    }
+}

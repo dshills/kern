@@ -1,0 +1,166 @@
+// A literal under construction in memory used to collect its elements
+// first and write them all at the end. Each element of an option table
+// then stayed live across every later constructor call, and LLVM spilled,
+// reloaded and scheduled hundreds of scalars in one block. Write elements
+// into the destination as they are evaluated instead. Owning temporaries
+// keep their slots in semantic IR. Only their storage changes here, so an
+// early exit still drops exactly the elements initialized so far.
+//
+// This is sound for a local with a single Store. Validation requires that
+// Store to dominate each access to the local, and an element to dominate
+// the Store. No path can therefore evaluate an element again and reach an
+// older use of the local without executing the Store in between, even in
+// a loop. The element may overwrite the previous iteration's storage.
+module ir
+import "std/str"
+
+// The result of one large construction step, or one of its elements.
+// root is a local slot. parent is zero for the outermost literal and the
+// enclosing Construct otherwise, with index naming the field within it.
+struct Place { root: usize; parent: usize; index: usize }
+
+struct BulkPlan nocopy {
+    held: Vec[bool]
+    places: Vec[Place]
+    // One-based indices into places. Values are numbered by step.
+    values: Vec[usize]
+    slots: Vec[usize]
+}
+
+impl BulkPlan {
+    func new() -> BulkPlan {
+        return BulkPlan { held: Vec[bool].new(), places: Vec[Place].new(), values: Vec[usize].new(), slots: Vec[usize].new() }
+    }
+    func holds(view self, i: usize) -> bool { return self.held.len() != 0usize && self.held.as_view()[i] }
+    func placed(view self, i: usize) -> bool { return self.values.len() != 0usize && self.values.as_view()[i] != 0usize }
+    func moved(view self, slot: usize) -> bool { return self.slots.len() != 0usize && self.slots.as_view()[slot] != 0usize }
+}
+
+struct SlotUse { stores: usize; loads: usize; moves: usize; drops: usize; other: bool; written: bool }
+
+impl Function {
+    func slot_uses(view self, layouts: view[Vec[Layout]]) -> Vec[SlotUse] {
+        uses := Vec[SlotUse].new()
+        uses.resize(self.Slots.len(), zero[SlotUse]())
+        for s in self.code.as_view() {
+            if s.op == Store { with u := uses.at(s.x) { u.stores = u.stores + 1usize } }
+            if s.op == Load { with u := uses.at(s.x) { u.loads = u.loads + 1usize } }
+            if s.op == Move { with u := uses.at(s.x) { u.moves = u.moves + 1usize } }
+            if s.op == Drop { with u := uses.at(s.x) { u.drops = u.drops + 1usize } }
+            if s.op == SlotAddr { with u := uses.at(s.x) { u.other = true } }
+            if s.op == OutAddr || s.op == InitOut || s.op == OutReady || s.op == DropField {
+                with u := uses.at(s.x) { u.other = true; u.written = true }
+            }
+            if s.op == Unpack {
+                with u := uses.at(s.x) { u.other = true }
+                with layout := layouts.get(self.Slots.as_view()[s.x].ty - Aggregate) {
+                    count := layout.Starts.as_view()[s.z + 1usize] - layout.Starts.as_view()[s.z]
+                    for j in 0usize..count { with u := uses.at(s.y + j) { u.other = true; u.written = true } }
+                }
+            }
+        }
+        return uses
+    }
+
+    func plan_bulk(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], optimized: bool) -> BulkPlan {
+        plan := BulkPlan.new()
+        uses := Vec[usize].new()
+        users := Vec[usize].new()
+        plan.held = self.bulk_values(layouts, funcs, uses, users)
+        // Unoptimized builds gained nothing and kawk's debug build slowed.
+        if !optimized || plan.held.len() == 0usize { return plan }
+        built := false
+        for i in 0usize..self.code.len() {
+            if self.code.as_view()[i].op == Construct && plan.holds(i) { built = true; break }
+        }
+        if !built { return plan }
+        slots := self.slot_uses(layouts)
+        plan.values.resize(self.code.len(), 0usize)
+        plan.slots.resize(self.Slots.len(), 0usize)
+        // Users follow definitions, so an enclosing literal comes first.
+        i := self.code.len()
+        while i != 0usize {
+            i = i - 1usize
+            s := self.code.as_view()[i]
+            if s.op != Construct || !plan.holds(i) { continue }
+            user := self.code.as_view()[users.as_view()[i]]
+            if user.op == Store {
+                slot := self.Slots.as_view()[user.x]
+                u := slots.as_view()[user.x]
+                if user.x < self.params || slot.Borrowed || slot.Output || u.stores != 1usize || u.written { continue }
+                plan.places.push(Place { root: user.x, parent: 0usize, index: 0usize })
+                plan.values.as_edit()[i] = plan.places.len()
+            } else if !plan.placed(i) { continue }
+            root := plan.places.as_view()[plan.values.as_view()[i] - 1usize].root
+            for j in 0usize..s.y {
+                arg := self.Args.as_view()[s.x + j]
+                item := self.code.as_view()[arg]
+                if uses.as_view()[arg] != 1usize || representation(layouts, item.ty).Size == 0usize { continue }
+                place := Place { root: root, parent: i, index: j }
+                if item.op == Move || item.op == Load {
+                    // The literal must consume the only read. A borrow or
+                    // a second initialization could outlive the element.
+                    slot := self.Slots.as_view()[item.x]
+                    u := slots.as_view()[item.x]
+                    if item.ty < Aggregate || item.x < self.params || slot.Borrowed || slot.Output || item.x == root ||
+                        u.stores != 1usize || u.other || u.loads + u.moves != 1usize || (item.op == Load && u.drops != 0usize) { continue }
+                    plan.places.push(place)
+                    plan.slots.as_edit()[item.x] = plan.places.len()
+                    plan.values.as_edit()[arg] = plan.places.len()
+                    plan.held.as_edit()[arg] = true
+                } else if (item.op == Construct && plan.holds(arg)) ||
+                    (!plan.holds(arg) && (item.op == Call || item.op == Indirect || (item.op == Variant && item.ty >= Aggregate))) {
+                    plan.places.push(place)
+                    plan.values.as_edit()[arg] = plan.places.len()
+                }
+            }
+        }
+        return plan
+    }
+
+    // Index from the local through each enclosing literal. Kern arrays
+    // are wrapped in a struct, so they contribute two LLVM indices.
+    func place_indices(view self, o: edit[str.String], plan: view[BulkPlan], place: Place, layouts: view[Vec[Layout]]) {
+        if place.parent == 0usize { return }
+        self.place_indices(o, plan, plan.places.as_view()[plan.values.as_view()[place.parent] - 1usize], layouts)
+        if layouts.get(self.code.as_view()[place.parent].ty - Aggregate).Kind == Fixed { o.push_str(", i32 0") }
+        ref(o, ", i32 ", place.index)
+    }
+
+    func place_address(view self, o: edit[str.String], plan: view[BulkPlan], place: Place, layouts: view[Vec[Layout]]) {
+        ref(o, " = getelementptr inbounds %t", self.Slots.as_view()[place.root].ty)
+        ref(o, ", ptr %s", place.root)
+        o.push_str(", i32 0")
+        self.place_indices(o, plan, place, layouts)
+        o.push(10u8)
+    }
+
+    // A literal can itself be an element of another. Name the outer
+    // storage first. Dominance rules out a cycle.
+    func place_slot(view self, o: edit[str.String], plan: view[BulkPlan], slot: usize, layouts: view[Vec[Layout]], done: edit[Vec[bool]]) {
+        if !plan.moved(slot) || done.as_view()[slot] { return }
+        done.as_edit()[slot] = true
+        place := plan.places.as_view()[plan.slots.as_view()[slot] - 1usize]
+        self.place_slot(o, plan, place.root, layouts, done)
+        ref(o, "  %s", slot)
+        self.place_address(o, plan, place, layouts)
+    }
+
+    func place_slots(view self, o: edit[str.String], plan: view[BulkPlan], layouts: view[Vec[Layout]]) {
+        if plan.slots.len() == 0usize { return }
+        done := Vec[bool].new()
+        done.resize(self.Slots.len(), false)
+        for i in 0usize..self.Slots.len() { self.place_slot(o, plan, i, layouts, done) }
+    }
+
+    // Write a computed element before the next one is evaluated.
+    func place_value(view self, o: edit[str.String], i: usize, plan: view[BulkPlan], layouts: view[Vec[Layout]]) {
+        if !plan.placed(i) || plan.holds(i) { return }
+        ref(o, "  %at", i)
+        self.place_address(o, plan, plan.places.as_view()[plan.values.as_view()[i] - 1usize], layouts)
+        o.push_str("  store ")
+        value(o, self.code.as_view()[i].ty, i)
+        ref(o, ", ptr %at", i)
+        o.push(10u8)
+    }
+}
