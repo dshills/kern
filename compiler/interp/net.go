@@ -514,14 +514,7 @@ func netSend(it *Interp, a []Value, _ callCtx) []Value {
 		return i64Val(0)
 	}
 	_ = s.conn.SetWriteDeadline(time.Time{})
-	n, err := s.conn.Write(data)
-	if n > 0 {
-		return i64Val(int64(n))
-	}
-	if err != nil {
-		return i64Val(netErr(err))
-	}
-	return i64Val(0)
+	return sendStream(s.conn, data, true)
 }
 
 // netSendTimeout is the runtime's kern_net_send_timeout (specs/std-streams
@@ -539,14 +532,6 @@ func netSendTimeout(it *Interp, a []Value, _ callCtx) []Value {
 	if s == nil || s.conn == nil {
 		return i64Val(-int64(syscall.EBADF))
 	}
-	sc, ok := s.conn.(syscall.Conn)
-	if !ok {
-		return i64Val(-int64(syscall.EBADF))
-	}
-	rc, err := sc.SyscallConn()
-	if err != nil {
-		return i64Val(netErr(err))
-	}
 	ns := a[2].(Int).Bits
 	wait := ns != 0
 	if wait {
@@ -555,6 +540,20 @@ func netSendTimeout(it *Interp, a []Value, _ callCtx) []Value {
 		_ = s.conn.SetWriteDeadline(time.Time{})
 	}
 	defer func() { _ = s.conn.SetWriteDeadline(time.Time{}) }()
+	return sendStream(s.conn, data, wait)
+}
+
+// sendStream returns after the first successful write, even for an
+// untimed stream. Go's Conn.Write would wait for the entire buffer.
+func sendStream(conn stream, data []byte, wait bool) []Value {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return i64Val(-int64(syscall.EBADF))
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return i64Val(netErr(err))
+	}
 	var n int
 	var werr error
 	err = rc.Write(func(fd uintptr) bool {
@@ -650,9 +649,12 @@ func netSendTo(it *Interp, a []Value, _ callCtx) []Value {
 	if s == nil || s.udp == nil {
 		return i64Val(-int64(syscall.EBADF))
 	}
-	ip, port, zone, _, ok := recAddr(seqBytes(acc(a[2])))
+	ip, port, zone, family, ok := recAddr(seqBytes(acc(a[2])))
 	if !ok {
 		return i64Val(-int64(syscall.EINVAL))
+	}
+	if (family == 4) != (s.udp.LocalAddr().(*net.UDPAddr).IP.To4() != nil) {
+		return i64Val(-int64(syscall.EAFNOSUPPORT))
 	}
 	_ = s.udp.SetWriteDeadline(time.Time{})
 	n, err := s.udp.WriteToUDP(seqBytes(acc(a[1])), &net.UDPAddr{IP: ip, Port: port, Zone: zone})
@@ -670,12 +672,15 @@ func netRecvFrom(it *Interp, a []Value, _ callCtx) []Value {
 	if byteSeq(acc(a[2])).length() < addrBytes {
 		return i64Val(-int64(syscall.EINVAL))
 	}
-	buf := make([]byte, byteSeq(acc(a[1])).length())
+	// A zero-byte read can succeed without a datagram on Darwin.
+	size := byteSeq(acc(a[1])).length()
+	buf := make([]byte, max(1, size))
 	_ = s.udp.SetReadDeadline(deadline(a[3], a[4]))
 	n, from, err := s.udp.ReadFromUDP(buf)
 	if err != nil && from == nil {
 		return i64Val(netErr(err))
 	}
+	n = min(n, size)
 	putBytes(a[1], buf[:n])
 	putBytes(a[2], addrRec(from.IP, from.Port, from.Zone))
 	return i64Val(int64(n))

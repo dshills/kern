@@ -64,6 +64,22 @@ func exchange(lo: net.SocketAddr) -> Result[(), io.IoErr] {
         None => say("a look finds nothing")
     }
 
+    // An empty destination still waits for and consumes one datagram.
+    var none: [0]u8 = zero()
+    match b.recv_from_timeout(none, time.millis(5u64))? {
+        Some(unexpected) => trap()
+        None => { }
+    }
+    a.send_to("discard", b_at)?
+    match b.recv_from_timeout(none, time.seconds(10u64))? {
+        Some(packet) => { if packet.len != 0usize || !same(packet.from, a_at) { trap() } }
+        None => trap()
+    }
+    match a.send_to("x", net.loopback_v6(b_at.port)) {
+        Ok(sent) => trap()
+        Err(e) => { }
+    }
+
     // an empty datagram is a datagram
     num("an empty datagram is sent:", u64(a.send_to("", b_at)?))
     match b.recv_from_timeout(buf, time.seconds(10u64))? {
@@ -116,6 +132,10 @@ func six() -> Result[(), io.IoErr] {
     b := net.UdpSocket.bind(net.loopback_v6(0u16))?
     b_at := b.local_addr()?
     a_at := a.local_addr()?
+    match a.send_to("x", net.loopback_v4(b_at.port)) {
+        Ok(sent) => trap()
+        Err(e) => { }
+    }
     n := a.send_to("six", b_at)?
     var buf: [16]u8 = zero()
     d := b.recv_from(buf)?

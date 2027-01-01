@@ -806,6 +806,11 @@ int64_t kern_net_send_to(int32_t fd, const char *p, int64_t n, const uint8_t *ad
     struct sockaddr_storage ss;
     socklen_t len = kern_net_to_sa(addr, an, &ss);
     if (len == 0 || n < 0) return -EINVAL;
+    // Darwin can report a successful send to the wrong address family.
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof local;
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) < 0) return -errno;
+    if (local.ss_family != ss.ss_family) return -EAFNOSUPPORT;
     for (;;) {
         ssize_t r = sendto(fd, p, (size_t)n, KERN_SEND_FLAGS, (struct sockaddr *)&ss, len);
         if (r >= 0) return (int64_t)r;
@@ -819,7 +824,11 @@ int64_t kern_net_send_to(int32_t fd, const char *p, int64_t n, const uint8_t *ad
 // n when it is longer, and its sender's record into from.
 int64_t kern_net_recv_from(int32_t fd, char *buf, int64_t n, uint8_t *from, int64_t fcap, uint64_t ns, uint8_t timed) {
     if (n < 0 || fcap < KERN_ADDR_BYTES) return -EINVAL;
+    // Darwin may complete a zero-byte receive without a sender.
+    // Consume one datagram even when all its bytes will be discarded.
+    char discard;
     size_t want = kern_io_chunk((size_t)n);
+    if (n == 0) { buf = &discard; want = 1; }
     uint64_t start = timed ? kern_now_ns() : 0;
     for (;;) {
         struct sockaddr_storage ss;
@@ -827,6 +836,7 @@ int64_t kern_net_recv_from(int32_t fd, char *buf, int64_t n, uint8_t *from, int6
         memset(&ss, 0, sizeof ss);
         ssize_t r = recvfrom(fd, buf, want, 0, (struct sockaddr *)&ss, &len);
         if (r >= 0) {
+            if (n == 0) r = 0;
             int e = kern_net_from_sa(&ss, from);
             return e < 0 ? e : (int64_t)r;
         }
