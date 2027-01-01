@@ -1,0 +1,204 @@
+//! phase: 6
+//! expect: output regex_fold
+// std/regex, ignore_case (specs/std-regex/SPEC.md, R10) where it meets
+// ranges, negated brackets, multi-byte text, groups (R13) and anchors
+// (R9). Only the 26 ASCII letters have another case: not the bytes beside
+// them that also differ by 32 (`@` and a backquote, `[` and `{`), and no
+// byte above 127. A bracket's set is folded before its `^` applies.
+//
+// Each row prints the match and groups 1 and 2 of the pattern, then, after
+// `^`, those of the pattern with a `^` before it. The second is compiled
+// again with an alternative that matches nothing here but makes the
+// program too long for a transition table, and must answer the same; so
+// must find and is_match each time. The expected output was written from
+// the specification before the fixture was first run.
+module t
+import "std/regex"
+
+func folding(newline: bool) -> regex.Options {
+    o := regex.options()
+    o.ignore_case = true
+    o.newline = newline
+    return o
+}
+
+// show prints bytes, one outside 32 to 126 as its value in angle brackets.
+func show(p: view[]u8) {
+    for i in 0usize..len(p) {
+        if p[i] >= 32u8 && p[i] <= 126u8 {
+            print_str(p[i:i + 1usize])
+        } else {
+            print_str("<")
+            print_u64(u64(p[i]))
+            print_str(">")
+        }
+    }
+}
+
+func span(s: Option[regex.Span]) {
+    match s {
+        Some(m) => {
+            print_str(" ")
+            print_u64(u64(m.start))
+            print_str("-")
+            print_u64(u64(m.end))
+        }
+        None => print_str(" -")
+    }
+}
+
+func same(a: Option[regex.Span], b: Option[regex.Span]) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => { return x.start == y.start && x.end == y.end }
+                None => { return false }
+            }
+        }
+        None => {
+            match b {
+                Some(y) => { return false }
+                None => { return true }
+            }
+        }
+    }
+}
+
+// Rows counts the rows, and the answers that disagreed with another way of
+// asking the same question.
+struct Rows nocopy { sc: regex.Scratch; count: u64; differ: u64 }
+
+// ask puts the match and two groups in g, all None when there is no match.
+func ask(rs: edit[Rows], p: view[]u8, text: view[]u8, g: edit[]Option[regex.Span]) {
+    for i in 0usize..len(g) { g[i] = None }
+    with r := regex.compile_with(p, folding(false)) {
+        match r {
+            Err(e) => { print_str(" refused") }
+            Ok(re) => {
+                hit := re.captures(rs.sc, text, 0usize, g)
+                whole := re.find(rs.sc, text, 0usize)
+                if !same(g[0usize], whole) { rs.differ = rs.differ + 1u64 }
+                if re.is_match(rs.sc, text) != hit { rs.differ = rs.differ + 1u64 }
+            }
+        }
+    }
+}
+
+func row(rs: edit[Rows], p: view[]u8, text: view[]u8) {
+    rs.count = rs.count + 1u64
+    print_str("/")
+    show(p)
+    print_str("/ in \"")
+    show(text)
+    print_str("\" =>")
+    var g: [3]Option[regex.Span] = zero()
+    ask(rs, p, text, g)
+    for i in 0usize..3usize { span(g[i]) }
+
+    at_start := Vec[u8].new()
+    at_start.push(94u8)
+    at_start.extend(p)
+    print_str(" ^")
+    ask(rs, at_start.as_view(), text, g)
+    for i in 0usize..3usize { span(g[i]) }
+    println()
+
+    at_start.extend("|^z{64}")
+    var long: [3]Option[regex.Span] = zero()
+    ask(rs, at_start.as_view(), text, long)
+    for i in 0usize..3usize {
+        if !same(g[i], long[i]) { rs.differ = rs.differ + 1u64 }
+    }
+}
+
+// lines prints every match, with newline set as well.
+func lines(rs: edit[Rows], p: view[]u8, text: view[]u8) {
+    print_str("/")
+    show(p)
+    print_str("/ newline in \"")
+    show(text)
+    print_str("\" =>")
+    with r := regex.compile_with(p, folding(true)) {
+        match r {
+            Err(e) => { print_str(" refused") }
+            Ok(re) => {
+                cur := regex.cursor()
+                for i in 0usize..len(text) + 2usize {
+                    match re.next(rs.sc, text, cur) {
+                        Some(m) => { span(Some(m)) }
+                        None => { break }
+                    }
+                }
+            }
+        }
+    }
+    println()
+}
+
+func swap(rs: edit[Rows], p: view[]u8, text: view[]u8, template: view[]u8) {
+    with r := regex.compile_with(p, folding(false)) {
+        match r {
+            Err(e) => { print_str("refused") }
+            Ok(re) => {
+                dst := Vec[u8].new()
+                print_u64(u64(re.replace_all(rs.sc, text, template, dst)))
+                print_str(" ")
+                show(dst.as_view())
+            }
+        }
+    }
+    println()
+}
+
+func main() -> i32 {
+    rs := Rows { sc: regex.Scratch.new(), count: 0u64, differ: 0u64 }
+
+    print_str("-- ranges\n")
+    row(rs, "[m-p]+", "NOqp")
+    row(rs, "[Z-a]+", "bzA^_`aZy")
+    row(rs, "[@-A]+", "`aA@")
+    row(rs, "[z-{]+", "[Zz{")
+    row(rs, "[\\x41-\\x43]+", "dcBa")
+    print_str("[a-Z] is out of order all the same: ")
+    swap(rs, "[a-Z]", "a", "")
+
+    print_str("-- negated\n")
+    row(rs, "[^aB]+", "AbCaB")
+    row(rs, "[^B-d]+", "Ae-1_z")
+    row(rs, "[^[:lower:]]+", "qQ7-x")
+    row(rs, "[^K]+", "kK\xe2\x84\xaak")
+
+    print_str("-- bytes above 127\n")
+    row(rs, "caf\xc3\xa9", "xCAF\xc3\xa9")
+    row(rs, "caf\xc3\xa9", "CAF\xc3\xa9!")
+    row(rs, "caf\xc3\xa9", "CAF\xc3\x89")
+    row(rs, "\\xe9", "\xc9\xe9")
+    row(rs, "[\xc1-\xda]+", "\xe1\xc1\xda\xfa")
+    row(rs, "k", "\xe2\x84\xaaK")
+    row(rs, "[s]", "\xc5\xbfS")
+
+    print_str("-- groups\n")
+    row(rs, "(a|ab)(c|bcd)", "xABCD")
+    row(rs, "(a|ab)(c|bcd)", "ABCD")
+    row(rs, "((a)|b)+", "AB")
+    row(rs, "([a-c]+)(Z)?", "1CaB")
+    row(rs, "([[:upper:]]+)=([^;x]+)", "Key=a1X")
+    row(rs, "(\xc3\xa9)([a-z]+)", "\xc3\x89a \xc3\xa9B\xc3\xa7d")
+    row(rs, "(\xc3\xa9)([a-z]+)", "\xc3\xa9Bc")
+
+    print_str("-- the end of the text, and lines\n")
+    row(rs, "([a-z]+)$", "1aB")
+    row(rs, "([a-z]+)$", "aB")
+    row(rs, "([a-z]+)$", "aB1")
+    lines(rs, "^k[^b]+$", "Ka\nkB\nxk\nK\xc3\xa9")
+
+    print_str("-- a replacement keeps the text's own case\n")
+    swap(rs, "(k)(\xc3\xa9)", "K\xc3\xa9-k\xc3\x89-k\xc3\xa9", "\\2\\1")
+
+    print_str("rows ")
+    print_u64(rs.count)
+    print_str(", differences ")
+    print_u64(rs.differ)
+    println()
+    return 0i32
+}
