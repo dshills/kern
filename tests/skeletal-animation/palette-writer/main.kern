@@ -1,0 +1,165 @@
+module fixture
+import "std/geometry"
+import "std/scene"
+import "std/skin"
+
+func actor(s: edit[scene.Writer], id: u32, parent: scene.Node, pose: view[]geometry.Transform) -> Result[(), scene.Error] {
+    group := scene.node(id)
+    p := scene.palette(id + 1u32)
+    s.group(group, parent)?
+    s.palette(p, group, scene.rig_key(42u32, 0u32), pose)?
+    return s.skinned_mesh(scene.node(id + 2u32), group, scene.skin(4u32), p, scene.material(3u32))
+}
+
+func point(x: f32, y: f32, z: f32) -> scene.Vertex {
+    return scene.vertex(scene.xyz(x,y,z), scene.xyz(0.0f32,0.0f32,1.0f32))
+}
+
+func setup(s: edit[scene.Writer], pose: view[]geometry.Transform, data: edit[]scene.Influence4, lit: bool) -> Result[(), scene.Error] {
+    shape := scene.geometry(2u32)
+    finish := scene.material(3u32)
+    indices := [0u32,1u32,2u32]
+    verts := [point(0.0f32,0.0f32,0.0f32), point(2.0f32,0.0f32,0.0f32), point(1.0f32,2.0f32,0.0f32)]
+    if lit {
+        s.camera(scene.node(1u32), scene.xyz(2.0f32,0.0f32,10.0f32), scene.xyz(2.0f32,0.0f32,0.0f32), 1.0f32,0.1f32,100.0f32)?
+        verts[2usize] = point(0.0f32,1.0f32,0.0f32)
+        uv := [scene.vec2(0.0f32,1.0f32),scene.vec2(1.0f32,1.0f32),scene.vec2(0.0f32,0.0f32)]
+        t := scene.tangent(1.0f32,0.0f32,0.0f32,-1.0f32)
+        tangents := [t,t,t]
+        s.indexed_uv_tangent(shape, verts, indices, uv, tangents)?
+    } else {
+        s.camera(scene.node(1u32), scene.xyz(0.0f32,0.0f32,5.0f32), scene.uniform(0.0f32), 1.0f32,0.1f32,100.0f32)?
+        s.indexed(shape, verts, indices)?
+    }
+    s.standard(finish, scene.white(), 0.5f32, 0.0f32)?
+    parent := scene.root()
+    if lit {
+        s.directional(scene.node(5u32), scene.white(), 1.0f32, scene.xyz(0.0f32,0.0f32,-1.0f32))?
+        floor := [point(-5.0f32,-5.0f32,-3.0f32), point(9.0f32,-5.0f32,-3.0f32),
+                  point(9.0f32,5.0f32,-3.0f32), point(-5.0f32,5.0f32,-3.0f32)]
+        faces := [0u32,1u32,2u32,0u32,2u32,3u32]
+        s.indexed(scene.geometry(6u32), floor, faces)?
+        s.mesh(scene.node(7u32), scene.root(), scene.geometry(6u32), finish)?
+        parent = scene.node(8u32)
+        s.group(parent, scene.root())?
+        heavy := 0.5f64 + 1.0f64 / 134217728.0f64
+        tied := scene.influence4([1u16,0u16,0u16,0u16], [f32(heavy),f32(1.0f64-heavy),0.0f32,0.0f32])
+        for i in 0usize..3usize { data[i] = tied }
+    }
+    s.skin(scene.skin(4u32), shape, 64u32, scene.rig_key(42u32,0u32), data)?
+    actor(s, 10u32, parent, pose)?
+    if !lit {
+        actor(s, 20u32, scene.root(), pose)?
+        s.transform(scene.node(20u32), scene.translation(scene.xyz(3.0f32,0.0f32,0.0f32)))?
+    }
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    tick := f.tick
+    var pose: [64]geometry.Transform = zero()
+    for i in 0usize..64usize { pose[i] = geometry.Transform.identity() }
+    p := scene.palette(11u32)
+    group := scene.node(10u32)
+    key := scene.rig_key(42u32,0u32)
+    a := skin.Influence4 { joints: [0u16,0u16,0u16,0u16], weights: [1.0f32,0.0f32,0.0f32,0.0f32] }
+    b := scene.influence4(a.joints, a.weights)
+    b.joints[0usize] = 1u16
+    c := scene.influence4([0u16,1u16,0u16,0u16], [0.5f32,0.5f32,0.0f32,0.0f32])
+    data := [scene.influence4(a.joints,a.weights),b,c]
+    if tick == 0u32 || tick == 7u32 { return setup(s, pose, data, tick == 7u32) }
+    if tick == 1u32 || tick == 2u32 {
+        if tick == 2u32 {
+            s.update_palette(p, pose)?
+            p = scene.palette(21u32)
+        }
+        pose[1usize].x_axis = geometry.vec3(0.0f64,1.0f64,0.0f64)
+        pose[1usize].y_axis = geometry.vec3(-1.0f64,0.0f64,0.0f64)
+        pose[1usize].origin = geometry.vec3(1.0f64,-1.0f64,0.0f64)
+        return s.update_palette(p, pose)
+    }
+    if tick == 3u32 || tick == 4u32 {
+        id := 10u32
+        if tick == 4u32 { id = 20u32 }
+        s.remove(scene.node(id+2u32))?
+        s.remove_palette(scene.palette(id+1u32))?
+        s.remove(scene.node(id))?
+        if tick == 4u32 {
+            s.remove_skin(scene.skin(4u32))?
+            s.remove_geometry(scene.geometry(2u32))?
+            s.remove_material(scene.material(3u32))?
+        }
+        return Ok(())
+    }
+    if tick == 5u32 {
+        s.skin(scene.skin(30u32), scene.geometry(2u32), 64u32, key, data)?
+        return s.skinned_mesh(scene.node(31u32), group, scene.skin(30u32), p, scene.material(3u32))
+    }
+    if tick == 6u32 {
+        s.remove(scene.node(31u32))?
+        return s.remove_skin(scene.skin(30u32))
+    }
+    if tick == 8u32 {
+        for i in 0usize..2usize {
+            pose[i].x_axis = geometry.vec3(0.6f64,0.0f64,-0.8f64)
+            pose[i].z_axis = geometry.vec3(0.8f64,0.0f64,0.6f64)
+            pose[i].origin.x = 3.0f64
+        }
+        return s.update_palette(p, pose)
+    }
+    if tick == 9u32 { return s.transform(scene.node(8u32), scene.translation(scene.xyz(-3.0f32,0.0f32,0.0f32))) }
+    if tick == 10u32 {
+        pixel := [128u8,204u8,230u8,255u8]
+        s.normal_texture(scene.texture(40u32), 1u32, 1u32, pixel)?
+        s.standard_normal(scene.material(41u32), scene.white(), 0.5f32, 0.0f32, scene.texture(40u32))?
+        s.remove(scene.node(12u32))?
+        return s.skinned_mesh(scene.node(13u32), group, scene.skin(4u32), p, scene.material(41u32))
+    }
+    if tick == 11u32 { return Ok(()) }
+    if tick == 12u32 { data[2usize].joints[3usize] = 64u16 }
+    if tick == 13u32 { data[2usize].weights[0usize] = 0.0f32 }
+    if tick == 14u32 { data[2usize].joints = [1u16,0u16,0u16,0u16] }
+    if tick == 15u32 { data[2usize].joints[1usize] = 0u16 }
+    if tick == 16u32 { data[2usize].joints[2usize] = 1u16 }
+    if tick == 17u32 { data[2usize].weights[0usize] = sqrt(-1.0f32) }
+    if tick == 18u32 { key = scene.rig_key(0u32,0u32) }
+    if tick <= 18u32 { return s.skin(scene.skin(4u32), scene.geometry(2u32), 64u32, key, data) }
+    if tick == 19u32 { pose[63usize].x_axis.x = -1.0f64 }
+    if tick == 20u32 { pose[63usize].origin.x = sqrt(-1.0f64) }
+    if tick == 21u32 { pose[63usize].origin.x = skin.f32_max * 2.0f64 }
+    if tick == 22u32 { pose[63usize].x_axis.y = 0.00002f64 }
+    if tick == 23u32 { pose[63usize].x_axis.x = 1.000004999f64 }
+    if tick == 24u32 { s.update_palette(p, pose)? }
+    if tick == 25u32 { s.palette(p, group, key, pose)? }
+    if tick == 26u32 { return s.palette(p, scene.root(), key, pose) }
+    if tick == 27u32 { return s.skinned_mesh(scene.node(12u32), group, scene.skin(0u32), p, scene.material(3u32)) }
+    if tick == 28u32 {
+        var empty: [0]geometry.Transform = zero()
+        return s.update_palette(p, empty)
+    }
+    if tick == 29u32 {
+        var large: [257]geometry.Transform = zero()
+        for i in 0usize..257usize { large[i] = geometry.Transform.identity() }
+        return s.update_palette(p, large)
+    }
+    if tick == 30u32 {
+        var full: [256]geometry.Transform = zero()
+        for i in 0usize..256usize { full[i] = geometry.Transform.identity() }
+        data[2usize] = scene.influence4([255u16,7u16,1u16,2u16], [0.125f32,0.5f32,0.125f32,0.25f32])
+        key = scene.rig_key(0u32,4294967295u32)
+        s.skin(scene.skin(4u32), scene.geometry(2u32), 256u32, key, data)?
+        s.palette(scene.palette(21u32), group, key, full)?
+        return s.update_palette(p, pose)
+    }
+    return s.update_palette(p, pose)
+}
+
+extern "C" func scene_version() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 16384u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step_pal1(state, input, output, capacity, draw)
+}
+extern "C" func v1_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

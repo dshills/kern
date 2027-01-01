@@ -1,6 +1,8 @@
-// Allocation-free scene protocol v1. Each invocation writes its own complete
+// Allocation-free scene protocol v1 and opt-in PAL1. Each invocation writes its own complete
 // frame into caller-owned storage. See specs/web-graphics/PROTOCOL.md.
 module scene
+
+import "std/geometry"
 
 union Error { Capacity; Invalid; Application }
 struct Node { id: u32 }
@@ -180,7 +182,10 @@ func read_frame(input: RawPtr[u8]) -> Result[Frame, Error] {
 
 // The adapter owns this move-only cursor. Each command validates all
 // values and reserves its entire record before writing the first byte.
-struct Writer nocopy { base: RawPtr[u8]; capacity: u32; used: u32; count: u32 }
+struct Writer nocopy {
+    base: RawPtr[u8]; capacity: u32; used: u32; count: u32
+    pal1: bool; max_palette_id: u32
+}
 impl Writer {
     contract { requires "base addresses capacity writable bytes aligned to 4" }
     func word(edit self, x: u32) {
@@ -200,8 +205,16 @@ impl Writer {
         self.number(v.z)
     }
     func record(edit self, op: u32, id: u32, bytes: u32) -> Result[(), Error] {
+        if !self.pal1 && op >= 18u32 && op <= 21u32 { return Err(Invalid) }
         if id == 0u32 || bytes < 16u32 || bytes % 4u32 != 0u32 { return Err(Invalid) }
         if self.count == 65535u32 || bytes > self.capacity - self.used { return Err(Capacity) }
+        if op == 19u32 || op == 21u32 {
+            if id <= self.max_palette_id {
+                self.check_palette_write(id)?
+            } else {
+                self.max_palette_id = id
+            }
+        }
         self.word(op)
         self.word(bytes)
         self.word(id)
@@ -401,6 +414,166 @@ impl Writer {
         for m in matrices { for x in m.values { self.number(x) } }
     }
 }
+// PAL1 (specs/skeletal-animation/palette). Use step_pal1 and export
+// scene_version() = 4 only in an explicitly selected palette module.
+// The registry checks live references, rig compatibility and ownership.
+struct Skin { id: u32 }
+struct Palette { id: u32 }
+struct RigKey { low: u32; high: u32 }
+func skin(id: u32) -> Skin { return Skin { id: id } }
+func palette(id: u32) -> Palette { return Palette { id: id } }
+func rig_key(low: u32, high: u32) -> RigKey { return RigKey { low: low, high: high } }
+
+// Pass the two fields of skin.prepare(...).influence. Reduction happens
+// before narrowing, so distinct weights can now tie. Restore packed order.
+struct Influence4 { joints: [4]u16; weights: [4]f32 }
+func influence4(joints: [4]u16, weights: [4]f32) -> Influence4 {
+    p := Influence4 { joints: joints, weights: weights }
+    for i in 0usize..4usize {
+        if p.weights[i] == 0.0f32 {
+            p.joints[i] = 0u16
+            p.weights[i] = 0.0f32
+        }
+        for j in 0usize..i {
+            w := p.weights[j]
+            k := p.joints[j]
+            if p.weights[i] > w || (p.weights[i] == w && p.joints[i] < k) {
+                p.weights[j] = p.weights[i]
+                p.joints[j] = p.joints[i]
+                p.weights[i] = w
+                p.joints[i] = k
+            }
+        }
+    }
+    return p
+}
+
+func valid_influence(p: Influence4, joints: u32) -> bool {
+    sum := 0.0f64
+    for i in 0usize..4usize {
+        w := p.weights[i]
+        k := p.joints[i]
+        if u32(k) >= joints || !finite(w) || w < 0.0f32 { return false }
+        if w == 0.0f32 {
+            if k != 0u16 { return false }
+        } else {
+            for j in 0usize..i {
+                if k == p.joints[j] || w > p.weights[j] || (w == p.weights[j] && k < p.joints[j]) { return false }
+            }
+        }
+        sum = sum + f64(w)
+    }
+    error := sum - 1.0f64
+    return error >= -0.00001f64 && error <= 0.00001f64
+}
+
+func packed_axis(v: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(f64(f32(v.x)), f64(f32(v.y)), f64(f32(v.z)))
+}
+func rigid_near(x: f64, target: f64) -> bool {
+    d := x - target
+    return d >= -0.00001f64 && d <= 0.00001f64
+}
+func valid_palette(pose: view[]geometry.Transform) -> bool {
+    if len(pose) == 0usize || len(pose) > 256usize { return false }
+    for t in pose {
+        x := packed_axis(t.x_axis)
+        y := packed_axis(t.y_axis)
+        z := packed_axis(t.z_axis)
+        if !rigid_near(x.dot(x), 1.0f64) || !rigid_near(y.dot(y), 1.0f64) || !rigid_near(z.dot(z), 1.0f64) { return false }
+        if !rigid_near(x.dot(y), 0.0f64) || !rigid_near(y.dot(z), 0.0f64) || !rigid_near(z.dot(x), 0.0f64) { return false }
+        if x.cross(y).dot(z) <= 0.0f64 { return false }
+        if !finite(f32(t.origin.x)) || !finite(f32(t.origin.y)) || !finite(f32(t.origin.z)) { return false }
+    }
+    return true
+}
+
+impl Writer {
+    func skin(edit self, id: Skin, shape: Geometry, joints: u32, key: RigKey, data: view[]Influence4) -> Result[(), Error] {
+        if !self.pal1 || shape.id == 0u32 || joints == 0u32 || joints > 256u32 { return Err(Invalid) }
+        if (key.low | key.high) == 0u32 || len(data) < 3usize { return Err(Invalid) }
+        if len(data) > (16777216usize - 52usize) / 24usize { return Err(Capacity) }
+        for p in data { if !valid_influence(p, joints) { return Err(Invalid) } }
+        self.record(18u32, id.id, 36u32 + 24u32*u32(len(data)))?
+        self.word(shape.id)
+        self.word(u32(len(data)))
+        self.word(joints)
+        self.word(key.low)
+        self.word(key.high)
+        for p in data {
+            self.word(u32(p.joints[0usize]) | (u32(p.joints[1usize]) << 16u32))
+            self.word(u32(p.joints[2usize]) | (u32(p.joints[3usize]) << 16u32))
+            for w in p.weights {
+                if w == 0.0f32 { self.word(0u32) } else { self.number(w) }
+            }
+        }
+        return Ok(())
+    }
+    func palette(edit self, id: Palette, actor: Node, key: RigKey, pose: view[]geometry.Transform) -> Result[(), Error] {
+        if actor.id == 0u32 || (key.low | key.high) == 0u32 { return Err(Invalid) }
+        if !self.pal1 || !valid_palette(pose) { return Err(Invalid) }
+        self.record(19u32, id.id, 32u32 + 48u32*u32(len(pose)))?
+        self.word(actor.id)
+        self.word(u32(len(pose)))
+        self.word(key.low)
+        self.word(key.high)
+        self.write_pose(pose)
+        return Ok(())
+    }
+    func skinned_mesh(edit self, id: Node, actor: Node, binding: Skin, pose: Palette, finish: Material) -> Result[(), Error] {
+        if !self.pal1 || actor.id == 0u32 || binding.id == 0u32 || pose.id == 0u32 || finish.id == 0u32 { return Err(Invalid) }
+        self.record(20u32, id.id, 32u32)?
+        self.word(actor.id)
+        self.word(binding.id)
+        self.word(pose.id)
+        self.word(finish.id)
+        return Ok(())
+    }
+    func update_palette(edit self, id: Palette, pose: view[]geometry.Transform) -> Result[(), Error] {
+        if !self.pal1 || !valid_palette(pose) { return Err(Invalid) }
+        self.record(21u32, id.id, 20u32 + 48u32*u32(len(pose)))?
+        self.word(u32(len(pose)))
+        self.write_pose(pose)
+        return Ok(())
+    }
+    func remove_skin(edit self, id: Skin) -> Result[(), Error] {
+        if !self.pal1 { return Err(Invalid) }
+        return self.record(11u32, id.id, 16u32)
+    }
+    func remove_palette(edit self, id: Palette) -> Result[(), Error] {
+        if !self.pal1 { return Err(Invalid) }
+        return self.record(11u32, id.id, 16u32)
+    }
+    // Increasing palette IDs never need a scan. Otherwise inspect only
+    // initialized headers, skipping all array payloads.
+    contract { requires "base holds the complete records emitted so far" }
+    func check_palette_write(view self, id: u32) -> Result[(), Error] {
+        offset := 16u32
+        unsafe {
+            while offset < self.used {
+                if self.used - offset < 16u32 { return Err(Invalid) }
+                p := ptr_offset(ptr_cast[u32, u8](self.base), isize(offset / 4u32))
+                kind := ptr_load(p)
+                if (kind == 19u32 || kind == 21u32) && ptr_load(ptr_offset(p, 2isize)) == id { return Err(Invalid) }
+                size := ptr_load(ptr_offset(p, 1isize))
+                if size < 16u32 || size % 4u32 != 0u32 || size > self.used - offset { return Err(Invalid) }
+                offset = offset + size
+            }
+        }
+        return Ok(())
+    }
+    func write_pose(edit self, pose: view[]geometry.Transform) {
+        for t in pose {
+            self.vector(xyz(f32(t.x_axis.x), f32(t.y_axis.x), f32(t.z_axis.x)))
+            self.number(f32(t.origin.x))
+            self.vector(xyz(f32(t.x_axis.y), f32(t.y_axis.y), f32(t.z_axis.y)))
+            self.number(f32(t.origin.y))
+            self.vector(xyz(f32(t.x_axis.z), f32(t.y_axis.z), f32(t.z_axis.z)))
+            self.number(f32(t.origin.z))
+        }
+    }
+}
+
 // Bytes in a complete RGBA8 mip chain, with the level sizes of std/texture.
 // Level 0 alone stays below 2^64 for dimensions within the frame limit, so
 // larger ones return early with a size that no frame can hold.
@@ -471,6 +644,16 @@ func valid_region(a: usize, n: usize) -> bool {
 // host ranges or exposes the writer's pointer to the application callback.
 contract { requires "the host provides aligned, initialized 80-byte input, exclusive state and output buffers as in scene protocol v1; T is a pointer-free Copy state with valid zero initial representation" }
 func step[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32, draw: func(edit[Writer], view[Frame], edit[T]) -> Result[(), Error]) -> i32 {
+    return step_profile(state, input, output, capacity, draw, false)
+}
+
+contract { requires "the host provides aligned, initialized 80-byte input, exclusive state and output buffers as in scene protocol v1; T is a pointer-free Copy state with valid zero initial representation" }
+func step_pal1[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32, draw: func(edit[Writer], view[Frame], edit[T]) -> Result[(), Error]) -> i32 {
+    return step_profile(state, input, output, capacity, draw, true)
+}
+
+contract { requires "the host provides aligned, initialized 80-byte input, exclusive state and output buffers as in scene protocol v1; T is a pointer-free Copy state with valid zero initial representation" }
+func step_profile[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32, draw: func(edit[Writer], view[Frame], edit[T]) -> Result[(), Error], pal1: bool) -> i32 {
     if capacity < 16u32 { return -1i32 }
     if capacity > 16777216u32 || size_of[T]() > 16777216usize { return -2i32 }
     unsafe {
@@ -487,7 +670,7 @@ func step[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], cap
         Ok(f) => frame = f
         Err(e) => return -2i32
     }
-    s := Writer { base: output, capacity: capacity, used: 16u32, count: 0u32 }
+    s := Writer { base: output, capacity: capacity, used: 16u32, count: 0u32, pal1: pal1, max_palette_id: 0u32 }
     unsafe {
         with application := ptr_edit(ptr_cast[T, u8](state)) {
             match draw(s, frame, application) {
@@ -504,7 +687,9 @@ func step[T: Copy](state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], cap
         // Publish the header only after every record has succeeded.
         header := ptr_cast[u32, u8](output)
         ptr_store(header, 1313035083u32)
-        ptr_store(ptr_offset(header, 1isize), 1u32)
+        version := 1u32
+        if pal1 { version = 4u32 }
+        ptr_store(ptr_offset(header, 1isize), version)
         ptr_store(ptr_offset(header, 2isize), s.used)
         ptr_store(ptr_offset(header, 3isize), s.count)
     }
