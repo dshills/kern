@@ -9,6 +9,7 @@ drawing-buffer dimensions in pixels.
 
 ```js
 import {openScene} from '../scene-session.mjs';
+import {pick} from './pick.mjs';
 import {directFrame} from './frame.mjs';
 import {createRenderer} from './renderer.mjs';
 
@@ -25,12 +26,23 @@ function draw(delta, pick) {
   return frame.stats;
 }
 draw(0);
+canvas.addEventListener('click', event => {
+  const rect = canvas.getBoundingClientRect();
+  const x = 2 * (event.clientX - rect.left) / rect.width - 1;
+  const y = 1 - 2 * (event.clientY - rect.top) / rect.height;
+  draw(0, pick(session.registry, canvas.width, canvas.height, x, y));
+});
 ```
 
 The default `auto` mode tries WebGPU first and falls back to WebGL 2 on a
 fresh canvas if initialization fails. Inspect `renderer.backend` for the
 active API and the returned `fallback` error for the reason. Pass `'webgpu'`
 or `'webgl2'` to force a backend. WebGPU requires a secure context.
+
+Picking uses normalized device coordinates with positive Y up. It returns
+the nearest visible front face as `{id, instance}`. A miss has ID zero.
+An uninstanced mesh has instance `0xffffffff`. Pick against the committed
+frame before advancing the scene.
 
 Call `draw` again for updates, with elapsed seconds and an optional scene
 pick. The caller supplies input and owns the animation loop. Keep the same
@@ -47,7 +59,7 @@ the same draw list with its own projection and specialized shading.
 
 Run these checks from the repository root after installing the web graphics
 dependencies. The Chrome test builds the box, reads back pixels, resizes
-the canvas and sends a synthetic pick to Kern. With a WebGPU adapter it
+the canvas and sends the center ray hit to Kern. With a WebGPU adapter it
 compares both backends and exercises fallback after a failed WebGPU setup.
 
 ```sh

@@ -23,6 +23,7 @@ try {
       absWorkingDir:web, bundle:true, write:false, metafile:true, format:'iife',
       globalName:'direct', stdin:{resolveDir:web,contents:`
         export {openScene} from './scene-session.mjs';
+        export {pick} from './direct/pick.mjs';
         export {directFrame} from './direct/frame.mjs';
         export {createRenderer} from './direct/renderer.mjs';
       `},
@@ -58,12 +59,17 @@ try {
             return {pixels:[...pixel(width/2,height/2),...pixel(0,0)],stats:frame.stats,error:gl ? gl.getError() : 0};
           }
           try {
-            return {backend:renderer.backend, fallback:fallback?.message, first:render(256,256),
-              picked:render(480,300,{id:3,instance:0xffffffff})};
+            const first = render(256,256);
+            const hit = direct.pick(session.registry,canvas.width,canvas.height,0,0);
+            const miss = direct.pick(session.registry,canvas.width,canvas.height,-0.99,0.99);
+            return {backend:renderer.backend, fallback:fallback?.message, first, hit, miss,
+              picked:render(480,300,hit)};
           } finally { renderer.dispose(); session.dispose(); }
         },{bytes,mode});
         assert.equal(result.backend,available && ['auto','webgpu'].includes(mode) ? 'webgpu' : 'webgl2');
         if (mode === 'fallback') assert.match(result.fallback,/cannot draw/);
+        assert.deepEqual(result.hit,{id:3,instance:0xffffffff});
+        assert.deepEqual(result.miss,{id:0,instance:0xffffffff});
         reference ??= result;
         for (const key of ['first','picked']) {
           result[key].pixels.forEach((value,i) => assert.ok(Math.abs(value-reference[key].pixels[i]) <= 2));
