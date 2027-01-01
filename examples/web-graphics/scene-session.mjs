@@ -11,27 +11,29 @@ function diagnose(error, code, target) {
   return Object.assign(error, {code, target});
 }
 
-function checkPick(pick, registry) {
+function checkPick(pick, registry, pal) {
   if (!pick?.id) return;
   const r = registry.objects.get(pick.id);
   const instance = pick.instance ?? 0xffffffff;
   if (r?.op === 5 ? instance >= r.matrices.length / 16 :
-      (r?.op !== 4 && r?.op !== 10) || instance !== 0xffffffff) {
+      (r?.op !== 4 && r?.op !== 10 && !(pal && r?.op === 20)) || instance !== 0xffffffff) {
     throw Object.assign(Error('Invalid pick of ID ' + pick.id), {id: pick.id, offset: 32});
   }
 }
 
 // One allocation, then one call per step. Keep the last committed CPU scene
 // available on failure. A rejected step may already have advanced Wasm state.
-export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42, controlExport, createExtension} = {}) {
+export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42, controlExport, createExtension, preflight} = {}) {
   const met = profile === 'MET1';
   const orb = profile === 'ORB1';
-  const versionExpected = orb ? 3 : met ? 2 : 1;
+  const pal = profile === 'PAL1';
+  const versionExpected = pal ? 4 : orb ? 3 : met ? 2 : 1;
   const inputSize = 80 + (orb ? 16 : met ? commandBytes : 0);
   const prefix = orb ? telemetryBytes : met ? summaryBytes : 0;
   let code = 'MODULE', extension, library, registry, state, input, output, capacity, buffer;
   try {
-    if (profile !== undefined && !met && !orb) throw Error('Unknown scene profile');
+    if (profile !== undefined && !met && !orb && !pal) throw Error('Unknown scene profile');
+    if (pal && typeof preflight !== 'function') throw Error('PAL1 requires renderer preflight');
     const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes);
     const exports = WebAssembly.Module.exports(module);
     // An opted-in scene may accept one u32 control through a separate setter.
@@ -69,7 +71,7 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
     // Freshly grown pages are zero-initialized, including application state.
     buffer = library.view(output, capacity, 16).buffer;
     code = 'ASSET';
-    registry = new SceneRegistry({assets});
+    registry = new SceneRegistry({assets, profile:pal ? profile : undefined});
   } catch (error) {
     throw diagnose(error, code, target);
   }
@@ -95,7 +97,7 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
       if (orb) encodeControls(bytes,values.controls);
       encodeInput(bytes.subarray(inputSize-80), values);
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.input = performance.now()-timing.input;
-      checkPick(values.pick, registry);
+      checkPick(values.pick, registry, pal);
       if (values.control !== undefined && (!controlExport || !Number.isInteger(values.control) ||
           values.control < 0 || values.control > 0xffffffff)) throw Error('Invalid scene control');
       code = 'TRAP';
@@ -122,9 +124,16 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
       const nextSummary = orb ? telemetry(data) : met ? decodeSummary(data, command, summary) : undefined;
       const staged = registry.stage(data.subarray(prefix, length));
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.validation = performance.now()-timing.validation;
+      // PAL1 preparation must finish before a commit can be offered. Any
+      // rejection retires the Wasm session without publishing the candidate.
+      if (pal && preflight(staged.candidate) !== true) throw Error('PAL1 preflight rejected');
       return {...staged, bytes:length, commit() {
         if (failure) throw failure;
-        staged.commit();
+        try { staged.commit(); }
+        catch (error) {
+          if (pal) failure = diagnose(error, 'FRAME', target);
+          throw error;
+        }
         summary = nextSummary;
         stepMs = elapsed;
         pending = false;
