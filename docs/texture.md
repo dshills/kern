@@ -40,7 +40,7 @@ func build_checker_mips() -> Result[color.Rgba8, texture.Error] {
 |---|---|
 | `texture.bytes_per_pixel` | `4usize` (`[r, g, b, a]` byte stride per pixel). |
 | `texture.max_levels` | `64usize` (maximum mip levels for any 64-bit `usize` dimension). |
-| `texture.Mode` | `SrgbStraight`, `SrgbPremultiplied`, `LinearStraight`, `LinearData`. |
+| `texture.Mode` | `SrgbStraight`, `SrgbPremultiplied`, `LinearStraight`, `LinearData`, `NormalMap`. |
 | `texture.Error` | `InvalidDimensions`, `Overflow`, `InvalidSrcLen`, `InvalidLevel`, `ShortBuffer(usize)`. |
 | `texture.Level { width, height, offset, byte_len }` | Dimensions, byte offset, and byte length of one level in a contiguous chain. |
 | `texture.LinearRgba { r, g, b, a }` | Normalized linear-light `f64` RGBA pixel (`0.0..=1.0` for standard 8-bit inputs). |
@@ -65,7 +65,11 @@ func build_checker_mips() -> Result[color.Rgba8, texture.Error] {
 
 Pixels are tightly packed RGBA8 bytes (`[r, g, b, a]`, matching
 `std/color.to_bytes`, `std/color.from_bytes`, and `std/png.Format.Rgba`),
-ordered by rows from the top and columns from the left with no row padding.
+ordered by rows from the top and columns from the left with no row padding. The
+row stride of every level is exactly `width * 4` bytes. Remove any padding, such
+as WebGPU's 256-byte row alignment, before calling: a padded source has the
+wrong length and returns `InvalidSrcLen`. `generate_chain_in_place` has no
+separate source length to check, so it would read padded rows as pixels.
 
 A contiguous mipmap chain stores level `0` at byte offset `0`, followed
 immediately by levels `1..level_count - 1`. Each level `k + 1` has dimensions
@@ -123,14 +127,67 @@ Choosing the right `Mode` is essential for physically correct rendering:
   Applies the same premultiply–filter–unpremultiply alpha weighting as
   `SrgbStraight`, without the sRGB transfer function. Transparent zero output
   yields `(0, 0, 0, 0)`.
-- **`Mode.LinearData`** (metallic/roughness/AO, height, masks, normal maps,
-  generic 4-channel numeric data):
+- **`Mode.LinearData`** (metallic/roughness/AO, height, masks, generic
+  4-channel numeric data):
   All four channels are filtered independently as linear scalar quantities in
   `0..=255`, with no sRGB transfer function and no alpha weighting. A zero value
   in channel 3 (`a == 0`) never attenuates or zeroes channels 0–2 (`r, g, b`).
-  Note that normal maps filtered in `LinearData` are linearly averaged per
-  component; callers that require unit-length normals per mip level should
-  renormalize afterward.
+  Do not use it for normal maps: averaged normals are shorter than unit length.
+- **`Mode.NormalMap`** (tangent-space normal maps):
+  RGB holds a linear unit vector. The vectors are averaged and the average is
+  renormalized; alpha is filtered as in `LinearData`. See
+  [Normal Maps](#normal-maps-modenormalmap).
+
+### Normal Maps (`Mode.NormalMap`)
+
+Each RGB channel stores a component as `n = 2 * c / 255 - 1`, the usual UNORM8
+encoding of glTF, WebGPU, and OpenGL. There is no sRGB transfer function. Every
+output normal is the area-weighted average of its source vectors, scaled back to
+unit length and rounded to the nearest code (ties up).
+
+```kern
+module normal_demo
+import "std/color"
+import "std/texture"
+
+func merge_slopes() -> Result[color.Rgba8, texture.Error] {
+    // Two normals leaning 60 degrees left and right of +Z.
+    var base: [8]u8 = zero()
+    expect(texture.set_pixel(base, 2usize, 1usize, 0usize, 0usize, color.rgb(17u8, 128u8, 191u8)))
+    expect(texture.set_pixel(base, 2usize, 1usize, 1usize, 0usize, color.rgb(238u8, 127u8, 191u8)))
+
+    var mip: [4]u8 = zero()
+    written := texture.downsample(2usize, 1usize, base, texture.Mode.NormalMap, mip)?
+    expect(written == 4usize)
+    match texture.pixel(mip, 1usize, 1usize, 0usize, 0usize) {
+        // (128, 128, 255) points along +Z. LinearData would give b = 191, half as long.
+        Some(c) => return Ok(c)
+        None => return Err(texture.Error.InvalidLevel)
+    }
+}
+```
+
+- **Cancellation.** Opposite normals can average to nothing. Rounding to 8 bits
+  moves a vector by up to `sqrt(3) / 255` (about `0.0068`), so an average no
+  longer than that has no meaningful direction and becomes the flat normal
+  `(128, 128, 255)`, the nearest encoding of `(0, 0, 1)`. The weighted
+  component sums are exact integers in `f64` when
+  `255 × width × height ≤ 2^53`, so adding those terms in a different
+  order gives the same sums.
+- **Uniform areas.** Where all source texels are equal and already unit length
+  to 8-bit precision, they are kept exactly, so flat and evenly tilted areas do
+  not drift from level to level. Equal texels of any other length are
+  normalized.
+- **Unnormalized input.** Source vectors are averaged as stored, so a short one
+  counts for less. Level `0` is copied or left in place as it is and is never
+  renormalized.
+- **Alpha.** Alpha is averaged on its own, so packed height or roughness
+  survives and `a == 0` does not hide a normal.
+- **Green up or down.** Both conventions work, since a flipped Y only mirrors
+  the vectors. All three components must be stored: two-channel maps that
+  rebuild Z in the shader need it filled in first.
+- **Roughness.** Renormalizing discards how much the normals spread, so distant
+  bumpy surfaces can look too shiny. This mode does not adjust roughness.
 
 ### Exact 8-bit sRGB Transfer Functions
 
@@ -169,7 +226,8 @@ scratch buffer. This guarantees:
   axis), so edge columns and rows are never dropped on odd dimensions (for
   example, `3 x 3 -> 1 x 1` averages all 9 texels equally).
 - Exact left–right flip, top–bottom flip, and transpose symmetry.
-- Exact preservation of uniform solid-color textures across every mip level.
+- Exact preservation of uniform solid-color textures across every mip level. In
+  `NormalMap` this holds for unit-length normals.
 
 ## Guarantees and Errors (`texture.Error`)
 

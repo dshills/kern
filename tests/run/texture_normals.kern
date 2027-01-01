@@ -1,0 +1,180 @@
+//! phase: 6
+//! expect: output texture_normals
+// std/texture NormalMap mode: averaged normals are linear and renormalized,
+// cancellation falls back to the flat normal, alpha is independent, odd sizes
+// keep every texel, unit uniform areas are fixed points, and capacity, stride
+// and size errors leave the destination alone.
+module t
+
+import "std/color"
+import "std/texture"
+
+func show(c: color.Rgba8) {
+    print_u64(u64(c.r))
+    print_str(",")
+    print_u64(u64(c.g))
+    print_str(",")
+    print_u64(u64(c.b))
+    print_str(",")
+    print_u64(u64(c.a))
+}
+
+func show_pixels(label: view[]u8, px: view[]u8) {
+    print_str(label)
+    for i in 0usize..len(px) / 4usize {
+        o := i * 4usize
+        print_str(" ")
+        show(color.from_bytes([px[o], px[o + 1usize], px[o + 2usize], px[o + 3usize]]))
+    }
+    println()
+}
+
+// merge filters one level and prints every output texel.
+func merge(label: view[]u8, w: usize, h: usize, src: view[]u8) {
+    var dst: [32]u8 = zero()
+    match texture.downsample(w, h, src, texture.Mode.NormalMap, dst) {
+        Ok(n) => show_pixels(label, dst[0usize:n])
+        Err(e) => expect(false)
+    }
+}
+
+func check_direction() {
+    // 60 degrees left and right of +Z: the plain average is half as long.
+    steep := [17u8, 128u8, 191u8, 255u8, 238u8, 127u8, 191u8, 255u8]
+    merge("steep", 2usize, 1usize, steep)
+    var naive: [4]u8 = zero()
+    match texture.downsample(2usize, 1usize, steep, texture.Mode.LinearData, naive) {
+        Ok(n) => show_pixels("steep as data", naive)
+        Err(e) => expect(false)
+    }
+    // +X and +Z meet at 45 degrees. An sRGB decode would not.
+    quarter_turn := [255u8, 128u8, 128u8, 255u8, 128u8, 128u8, 255u8, 255u8]
+    merge("quarter turn", 2usize, 1usize, quarter_turn)
+    // Directions below the surface are kept.
+    below := [128u8, 128u8, 0u8, 255u8, 255u8, 128u8, 128u8, 255u8]
+    merge("below", 1usize, 2usize, below)
+    // A short vector, alone and in a 1x1 source, is normalized.
+    short := [192u8, 128u8, 128u8, 7u8]
+    merge("short", 1usize, 1usize, short)
+    // Alpha is averaged on its own and never weights the normal.
+    alpha_zero := [255u8, 128u8, 128u8, 0u8, 255u8, 128u8, 128u8, 0u8]
+    merge("alpha zero", 2usize, 1usize, alpha_zero)
+    alpha_mix := [255u8, 128u8, 128u8, 0u8, 128u8, 128u8, 255u8, 255u8]
+    merge("alpha mix", 2usize, 1usize, alpha_mix)
+}
+
+func check_cancellation() {
+    cancel_x := [255u8, 128u8, 128u8, 100u8, 0u8, 128u8, 128u8, 200u8]
+    merge("cancel x", 2usize, 1usize, cancel_x)
+    cancel_x_swapped := [0u8, 128u8, 128u8, 200u8, 255u8, 128u8, 128u8, 100u8]
+    merge("cancel x swapped", 2usize, 1usize, cancel_x_swapped)
+    cancel_y := [128u8, 255u8, 128u8, 9u8, 128u8, 0u8, 128u8, 9u8]
+    merge("cancel y", 1usize, 2usize, cancel_y)
+    cancel_z := [127u8, 127u8, 255u8, 9u8, 127u8, 127u8, 0u8, 9u8]
+    merge("cancel z", 1usize, 2usize, cancel_z)
+    cancel_corners := [
+        0u8, 0u8, 0u8, 10u8, 255u8, 255u8, 255u8, 20u8,
+        255u8, 255u8, 255u8, 20u8, 0u8, 0u8, 0u8, 10u8
+    ]
+    merge("cancel corners", 2usize, 2usize, cancel_corners)
+    // Both codes next to zero count as zero. The next code out has a direction.
+    zero_127 := [127u8, 127u8, 127u8, 1u8]
+    merge("zero 127", 1usize, 1usize, zero_127)
+    zero_128 := [128u8, 128u8, 128u8, 1u8]
+    merge("zero 128", 1usize, 1usize, zero_128)
+    not_zero := [126u8, 128u8, 128u8, 1u8]
+    merge("not zero", 1usize, 1usize, not_zero)
+}
+
+func check_odd() {
+    // The third column counts as much as the others.
+    odd_edge := [
+        128u8, 128u8, 255u8, 255u8, 128u8, 128u8, 255u8, 255u8, 255u8, 128u8, 128u8, 255u8
+    ]
+    merge("odd edge", 3usize, 1usize, odd_edge)
+    // Five texels make two: weights 2, 2, 1 and 1, 2, 2.
+    row := [
+        255u8, 128u8, 128u8, 250u8, 128u8, 128u8, 255u8, 0u8, 128u8, 128u8, 255u8, 50u8,
+        128u8, 128u8, 255u8, 0u8, 128u8, 255u8, 128u8, 100u8
+    ]
+    merge("odd row", 5usize, 1usize, row)
+    merge("odd column", 1usize, 5usize, row)
+}
+
+func check_chain() {
+    // Encoding (164, 181, 238) again would move it, so level by level it would drift.
+    var base: [140]u8 = zero()
+    for i in 0usize..35usize {
+        base[i * 4usize] = 164u8
+        base[i * 4usize + 1usize] = 181u8
+        base[i * 4usize + 2usize] = 238u8
+        base[i * 4usize + 3usize] = 200u8
+    }
+    var chain: [172]u8 = zero()
+    for i in 0usize..172usize { chain[i] = 171u8 }
+    match texture.generate_chain(7usize, 5usize, base, texture.Mode.NormalMap, chain) {
+        Ok(n) => expect(n == 168usize)
+        Err(e) => expect(false)
+    }
+    for i in 0usize..168usize { expect(chain[i] == base[i % 4usize]) }
+    for i in 168usize..172usize { expect(chain[i] == 171u8) }
+
+    // Level 0 is left as it is, short vectors included.
+    var place: [24]u8 = zero()
+    for i in 0usize..24usize { place[i] = 192u8 }
+    match texture.generate_chain_in_place(2usize, 2usize, texture.Mode.NormalMap, place) {
+        Ok(n) => expect(n == 20usize)
+        Err(e) => expect(false)
+    }
+    show_pixels("in place", place)
+}
+
+func show_result(label: view[]u8, r: Result[usize, texture.Error], dst: view[]u8) {
+    for i in 0usize..len(dst) { expect(dst[i] == 171u8) }
+    print_str(label)
+    match r {
+        Ok(n) => print_str(" ok")
+        Err(e) => match e {
+            InvalidDimensions => print_str(" invalid dimensions")
+            Overflow => print_str(" overflow")
+            InvalidSrcLen => print_str(" invalid source length")
+            InvalidLevel => print_str(" invalid level")
+            ShortBuffer(need) => {
+                print_str(" short buffer, need ")
+                print_u64(u64(need))
+            }
+        }
+    }
+    println()
+}
+
+func check_errors() {
+    mode := texture.Mode.NormalMap
+    var src: [64]u8 = zero()
+    var dst: [32]u8 = zero()
+    for i in 0usize..32usize { dst[i] = 171u8 }
+
+    r0 := texture.downsample(0usize, 2usize, src[0usize:0usize], mode, dst)
+    show_result("no width", r0, dst)
+    r1 := texture.downsample(wrapping_sub(0usize, 1usize), 2usize, src, mode, dst)
+    show_result("huge", r1, dst)
+    // A 3x2 image in rows of 16 bytes instead of 12.
+    r2 := texture.downsample(3usize, 2usize, src[0usize:32usize], mode, dst)
+    show_result("padded rows", r2, dst)
+    r3 := texture.generate_chain(3usize, 2usize, src[0usize:32usize], mode, dst)
+    show_result("padded chain", r3, dst)
+    r4 := texture.downsample(4usize, 4usize, src, mode, dst[0usize:15usize])
+    show_result("short level", r4, dst)
+    r5 := texture.generate_chain(3usize, 2usize, src[0usize:24usize], mode, dst[0usize:27usize])
+    show_result("short chain", r5, dst)
+    r6 := texture.generate_chain_in_place(3usize, 2usize, mode, dst[0usize:27usize])
+    show_result("short in place", r6, dst)
+}
+
+func main() {
+    check_direction()
+    check_cancellation()
+    check_odd()
+    check_chain()
+    check_errors()
+}

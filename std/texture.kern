@@ -1,7 +1,7 @@
 // std/texture: pure-Kern, allocation-free RGBA8 mipmap generation in
 // caller-owned storage with sRGB linear-light filtering, alpha-correct
 // premultiplied filtering, exact area-weighted odd-dimension downsampling,
-// and a distinct linear data mode.
+// a distinct linear data mode, and renormalized tangent-space normal maps.
 // Imported with `import "std/texture"`; every declaration is exported
 // (spec/types.md §1).
 //
@@ -31,8 +31,12 @@
 //         filtered, and unpremultiplied (transparent black when weighted alpha
 //         sum is zero).
 //       * `LinearData`: all four channels are independent linear scalar values
-//         (for roughness/metallic/AO, height, normal, mask, or lookup data).
+//         (for roughness/metallic/AO, height, mask, or lookup data).
 //         No sRGB transfer function and no alpha weighting are applied.
+//       * `NormalMap`: RGB is a linear tangent-space normal, `n = 2 * c / 255 - 1`
+//         per channel. Normals are averaged as vectors and the average is
+//         renormalized. Where they cancel, the output is the flat normal
+//         `(128, 128, 255)`. A is an independent linear channel.
 //   - Spatial filter (exact separable polyphase box filter):
 //       * Dimension 1: 1 tap with weight 1.
 //       * Even dimension `2 * d'`: 2 taps at `2x, 2x + 1` with equal weights
@@ -65,6 +69,7 @@ union Mode {
     SrgbPremultiplied  // sRGB linear-premultiplied RGB + linear alpha (decode sRGB, filter all 4 channels, encode sRGB)
     LinearStraight     // linear RGB + linear straight alpha (premultiply, filter, unpremultiply)
     LinearData         // 4 independent linear data channels (no sRGB transfer, no alpha weighting)
+    NormalMap          // linear tangent-space normal in RGB (average, renormalize) + independent linear alpha
 }
 
 // Error reports why sizing, querying, or generating a mipmap failed.
@@ -464,6 +469,57 @@ func level_pixel(chain: view[]u8, level: Level, x: usize, y: usize) -> Option[co
     return pixel(chain[level.offset:end], level.width, level.height, x, y)
 }
 
+// ---- Tangent-space normals ----
+
+// normal_component maps an 8-bit normal channel to `2 * v - 255`, the signed
+// component scaled by 255. Unlike `2 * v / 255 - 1` it is an exact integer, so
+// weighted sums are exact too and opposite normals cancel without rounding
+// noise, whatever order they are added in.
+func normal_component(v: u8) -> f64 {
+    return 2.0f64 * f64(v) - 255.0f64
+}
+
+// encode_normal_component encodes `v / length` from `-1.0..=1.0` to
+// `0..=255`, rounding ties up. Dividing last keeps exact ties exact.
+func encode_normal_component(v: f64, length: f64) -> u8 {
+    return round_u8(127.5f64 + 127.5f64 * v / length)
+}
+
+// resolve_normal turns the weighted sum `(x, y, z)` of `normal_component`
+// vectors, of total weight `total_w`, into an encoded unit normal.
+//
+// Rounding to 8 bits moves a component by at most 1 on this scale, and so a
+// vector by at most `sqrt(3)`. That one bound decides both special cases:
+//   - An average no longer than `sqrt(3)` cannot be told from zero and has no
+//     direction to keep. It becomes the flat normal `(128, 128, 255)`.
+//   - `same` says that every texel was `first`. If its length is within
+//     `sqrt(3)` of 255 it is already a unit normal and is returned as it is,
+//     since encoding it again could move it by one code.
+func resolve_normal(
+    x: f64,
+    y: f64,
+    z: f64,
+    total_w: f64,
+    alpha: u8,
+    first: color.Rgba8,
+    same: bool
+) -> color.Rgba8 {
+    square := x * x + y * y + z * z
+    if square <= 3.0f64 * total_w * total_w {
+        return color.rgba(128u8, 128u8, 255u8, alpha)
+    }
+    length := sqrt(square)
+    if same && math.abs(length / total_w - 255.0f64) <= sqrt(3.0f64) {
+        return color.rgba(first.r, first.g, first.b, alpha)
+    }
+    return color.rgba(
+        encode_normal_component(x, length),
+        encode_normal_component(y, length),
+        encode_normal_component(z, length),
+        alpha
+    )
+}
+
 // ---- Core separable polyphase filter ----
 
 func filter_pixel(
@@ -535,6 +591,8 @@ func filter_pixel(
     var sum_g: f64 = 0.0f64
     var sum_b: f64 = 0.0f64
     var sum_a: f64 = 0.0f64
+    var first: color.Rgba8 = color.rgba(0u8, 0u8, 0u8, 0u8)
+    var same: bool = true
     row_bytes := src_w * bytes_per_pixel
 
     for ty in 0usize..y_count {
@@ -574,6 +632,14 @@ func filter_pixel(
                     sum_r = sum_r + w * f64(px.r)
                     sum_g = sum_g + w * f64(px.g)
                     sum_b = sum_b + w * f64(px.b)
+                    sum_a = sum_a + w * f64(px.a)
+                }
+                NormalMap => {
+                    if tx == 0usize && ty == 0usize { first = px }
+                    if px.r != first.r || px.g != first.g || px.b != first.b { same = false }
+                    sum_r = sum_r + w * normal_component(px.r)
+                    sum_g = sum_g + w * normal_component(px.g)
+                    sum_b = sum_b + w * normal_component(px.b)
                     sum_a = sum_a + w * f64(px.a)
                 }
             }
@@ -619,6 +685,9 @@ func filter_pixel(
                 round_u8(sum_b / total_w),
                 round_u8(sum_a / total_w)
             )
+        }
+        NormalMap => {
+            return resolve_normal(sum_r, sum_g, sum_b, total_w, round_u8(sum_a / total_w), first, same)
         }
     }
 }

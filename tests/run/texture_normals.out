@@ -1,0 +1,26 @@
+steep 128,128,255,255
+steep as data 128,128,191,255
+quarter turn 218,128,218,255
+below 218,128,38,255
+short 255,128,128,7
+alpha zero 255,128,128,0
+alpha mix 218,128,218,128
+cancel x 128,128,255,150
+cancel x swapped 128,128,255,150
+cancel y 128,128,255,9
+cancel z 128,128,255,9
+cancel corners 128,128,255,15
+zero 127 128,128,255,1
+zero 128 128,128,255,1
+not zero 12,166,166,1
+odd edge 185,128,241,255
+odd row 198,128,233,110 128,198,233,50
+odd column 198,128,233,110 128,198,233,50
+in place 192,192,192,192 192,192,192,192 192,192,192,192 192,192,192,192 201,201,201,192 192,192,192,192
+no width invalid dimensions
+huge overflow
+padded rows invalid source length
+padded chain invalid source length
+short level short buffer, need 16
+short chain short buffer, need 28
+short in place short buffer, need 28
