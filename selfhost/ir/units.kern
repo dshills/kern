@@ -18,6 +18,21 @@ struct Partition nocopy {
     indirect: Vec[usize]; constructors: Vec[usize]; adapters: Vec[usize]
 }
 
+// Linux x86-64 debug jobs are cheap enough to split medium programs
+// more finely. Beyond eight units repeated declarations and Clang
+// startup eat the gain. Keep the usual scaling for larger programs.
+func clean_unit_count(total: usize, jobs: usize, optimized: bool, target: view[]u8) -> usize {
+    size := 6000usize
+    if optimized { size = 2500usize }
+    count := (total + size - 1usize) / size
+    if !optimized && count < 8usize && str.equal(target, "x86_64-unknown-linux-gnu") {
+        count = (total + 1999usize) / 2000usize
+        if count > 8usize { count = 8usize }
+    }
+    if count > jobs { return jobs }
+    return count
+}
+
 func partition(count: usize) -> Partition {
     return Partition { count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
         helpers: None,
@@ -523,11 +538,8 @@ impl Program {
         floor := 6000usize
         if options.Optimized { floor = 2000usize }
         if live < 32usize || total < floor { return }
-        size := 6000usize
-        if options.Optimized { size = 2500usize }
-        count := (total + size - 1usize) / size
         // The caller caps jobs at 16, so each unit fits in a single mask.
-        if count > jobs { count = jobs }
+        count := clean_unit_count(total, jobs, options.Optimized, target)
         if count < 2usize { return }
 
         part := partition(count)

@@ -444,3 +444,15 @@ func test_object_units_shift_invariance() {
         expect(has_ir_text(unit1, "call void @kern.trap.rel("))
     }
 }
+
+func test_clean_unit_count() {
+    expect(clean_unit_count(11000usize, 16usize, false, "x86_64-unknown-linux-gnu") == 6usize)
+    expect(clean_unit_count(11000usize, 3usize, false, "x86_64-unknown-linux-gnu") == 3usize)
+    expect(clean_unit_count(11000usize, 1usize, false, "x86_64-unknown-linux-gnu") == 1usize)
+    expect(clean_unit_count(11000usize, 16usize, true, "x86_64-unknown-linux-gnu") == 5usize)
+    expect(clean_unit_count(11000usize, 16usize, false, "aarch64-apple-macosx") == 2usize)
+    expect(clean_unit_count(11000usize, 16usize, false, "aarch64-unknown-linux-gnu") == 2usize)
+    expect(clean_unit_count(24000usize, 16usize, false, "x86_64-unknown-linux-gnu") == 8usize)
+    expect(clean_unit_count(48001usize, 16usize, false, "x86_64-unknown-linux-gnu") == 9usize)
+    expect(clean_unit_count(120000usize, 16usize, false, "x86_64-unknown-linux-gnu") == 16usize)
+}

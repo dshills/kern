@@ -2114,3 +2114,53 @@ This is a correctness change. No timing improvement is claimed.
 Mac and Linux passed the native capability comparisons, type suite,
 callback checks and 186 internal release tests. The Mac also passed
 bootstrap, interpreter tests, lint on touched packages and hosted inventory.
+
+### Clean debug unit sizing on Linux x86-64
+
+Clean debug builds on Linux x86-64 now aim for 2,000 IR steps per unit
+up to eight units. Larger programs retain the previous scaling of one
+unit per 6,000 steps once that exceeds eight. Keep the existing minimum
+program size, job cap, release policy and stable cache partitions.
+
+Release compilers with sources through 2f0985e9, warm runtime cache,
+no project cache. One warmup and 16 alternating pairs per application
+on the Ryzen 7 9800X3D. Wall medians in ms for build --opt=debug.
+Counted Clang jobs separately. Ran each output, checking the six
+examples against their .out files with the supplied input for kload.
+Compared help status and both streams for the tools, then ran their
+application checks, including all nine Forge tests.
+
+| Project | Units before → after | Before | After | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| kload | 2 → 4 | 59.76 | 52.17 | 16 |
+| ksort | 2 → 6 | 81.33 | 55.80 | 16 |
+| kzip | 2 → 5 | 62.18 | 51.73 | 16 |
+| kq | 2 → 4 | 59.84 | 48.98 | 16 |
+| klisp | 2 → 5 | 80.03 | 61.56 | 16 |
+| kawk | 7 → 8 | 94.11 | 97.07 | 6 |
+| krg | 4 → 8 | 97.99 | 83.13 | 16 |
+| Forge | 2 → 6 | 84.64 | 59.76 | 16 |
+
+A second 32-pair kawk run gave 95.20 → 96.05 ms with 15 wins.
+Uncapped splitting sent kawk to 16 units and took 96.27 → 98.73 ms.
+On M4 Pro even 3,000 steps per unit hurt kawk (98.60 → 108.22 ms)
+without a consistent benefit elsewhere, so Mac scheduling stays unchanged.
+Both hosts passed 187 internal tests per mode with zero live debug
+allocations, parallel and trap tests and identical successive release
+rebuilds. Release krg and Forge binaries matched the reference byte for
+byte on each host.
+
+The generated scale-one program still used 16 units on Linux, with
+identical debug binaries and the expected checksum. Ten pairs gave
+119.43 → 118.69 ms, five wins. The debug compiler rebuild was also
+essentially unchanged (494.94 → 493.53 ms, four pairs). For the next
+investigation, separate stress commands after warmup gave 44.85 ms
+for emit-llvm and 120.01 ms for build on M4, 43.86 and 119.76 on Linux.
+The standalone emitter produces a single module, so these timings
+cannot isolate the link or code generation cost by subtraction.
+
+Also rejected applying debug helper pruning to split release builds.
+M4 krg LLVM input shrank from 2,088,500 to 1,785,411 bytes across nine
+units. The executable matched, but builds moved 198.55 → 197.28 ms
+with five wins in ten pairs. Linux krg also won five of ten. Forge
+changed by less than a millisecond on both hosts.
