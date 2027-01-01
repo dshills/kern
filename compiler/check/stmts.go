@@ -93,8 +93,8 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		r := f.exprUse(st, s.X, outDiscarded)
 		if r != nil && r.isAccess {
 			f.closeAccess(r)
-		} else if r != nil && r.owned {
-			f.dropAccess(r.t, s.X.Span())
+		} else {
+			f.dropTemporary(s.X, r)
 		}
 		f.finish(st, s)
 		if f.c.info.Terminates(s.X) {
@@ -555,8 +555,11 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		f.popScope()
 		results = append(results, end)
 	}
-	f.popScope()
 	out := f.join(results, s.Pos)
+	if !out.dead {
+		f.exitSyms(out, len(f.scopes)-1)
+	}
+	f.popScope()
 	f.endBindings(out, []*bindScope{sc})
 	return out
 }

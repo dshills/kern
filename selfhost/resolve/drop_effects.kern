@@ -192,7 +192,7 @@ impl Typing {
     // view leaves that value behind.
     func keep_constant(edit self, f: view[Unit], base: usize, whole: bool, mode: usize, st: edit[Flow]) {
         sym := self.symbol(base)
-        if sym.kind != syntax.N_CONST || (whole && mode != READ && mode != DISCARD) { return }
+        if sym.kind != syntax.N_CONST || (whole && mode != READ && mode != DISCARD && mode != MATCH_CALL) { return }
         if self.follows_drops() && self.move_only(sym.ty) { st.temporary(sym.ty, base, false) }
     }
 

@@ -114,13 +114,13 @@ func (f *fn) destructorAccess(accs []*access, pos ast.Pos) {
 // A return can cross several scopes. Only workers whose scope still
 // encloses the drop are live. Keep the expression's pending accesses
 // intact on conditional exits such as error propagation.
-func (f *fn) exitDrop(st *flow, level int, sym *resolve.Symbol) {
+func (f *fn) exitDrop(st *flow, level int, t resolve.Type, pos ast.Pos) {
 	if !f.tracksDrops() {
 		return
 	}
 	saved := f.accs
 	f.accs = nil
-	f.dropAccess(sym.Type, sym.Pos)
+	f.dropAccess(t, pos)
 	if len(f.accs) > 0 {
 		at := flow{}
 		for _, w := range st.workers {
@@ -199,10 +199,24 @@ func (g *callGraph) linkDrops() map[*resolve.TypeParamType]*callNode {
 // A projection or borrowed argument leaves its temporary owner behind.
 func (f *fn) temporary(st *flow, e ast.Expr) *result {
 	r := f.expr(st, e)
-	if r != nil && r.owned {
+	f.dropTemporary(e, r)
+	return r
+}
+
+// Each use of a value constant constructs a fresh owner. Account for
+// its cleanup here without changing whether a match consumes its subject.
+func (f *fn) dropTemporary(e ast.Expr, r *result) {
+	if r == nil || !f.tracksDrops() {
+		return
+	}
+	if r.owned || f.owningConstant(e, r.t) {
 		f.dropAccess(r.t, e.Span())
 	}
-	return r
+}
+
+func (f *fn) owningConstant(e ast.Expr, t resolve.Type) bool {
+	_, access := t.(*resolve.Access)
+	return !access && f.c.info.Consts[unparen(e)] && resolve.NeedsDrop(t)
 }
 
 func (f *fn) stageValue(st *flow, e ast.Expr) {

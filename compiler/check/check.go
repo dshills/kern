@@ -325,18 +325,25 @@ func (f *fn) exitSyms(st *flow, stop int) []*resolve.Symbol {
 	var out []*resolve.Symbol
 	for i := len(f.scopes) - 1; i >= stop; i-- {
 		s := f.scopes[i]
+		// A constant matched by reference leaves its temporary owner
+		// alive until the arm exits, even on a return or a loop jump.
+		if m, ok := s.node.(*ast.Match); ok && !m.Move && f.tracksDrops() {
+			if t := f.c.info.Types[m.Subject]; f.owningConstant(m.Subject, t) {
+				f.exitDrop(st, i, t, m.Subject.Span())
+			}
+		}
 		for j := len(s.bindings) - 1; j >= 0; j-- {
 			sym := s.bindings[j]
 			out = append(out, sym)
 			if w, ok := s.node.(*ast.With); ok && f.c.info.OwnedSubject[w] && f.c.info.Decls[w] == sym {
-				f.exitDrop(st, i, sym)
+				f.exitDrop(st, i, sym.Type, sym.Pos)
 			}
 		}
 		for j := len(s.owned) - 1; j >= 0; j-- {
 			sym := s.owned[j]
 			if vs, ok := st.vars[sym]; ok && vs.st == stInit {
 				out = append(out, sym)
-				f.exitDrop(st, i, sym)
+				f.exitDrop(st, i, sym.Type, sym.Pos)
 			}
 		}
 	}
