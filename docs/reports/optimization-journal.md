@@ -3591,3 +3591,42 @@ On Linux, six-worker krg and ksearch searched 1,346 Kern files for
 Over 32 alternating pairs the consolidated policy won 16 and 17 pairs
 respectively. No application speedup established. The Mac results are
 sensitive to scheduling under load and need quiet-host confirmation.
+
+### Self-hosted guard release on Linux x86-64
+
+At 8b29e333, ten rotating harness rounds on the Ryzen 9800X3D agreed on
+checksums across all three concurrency workloads. Clang 18.1.3 differs
+from the 23.1.4 lock. Blood 0.0.26, Go 1.27.3 and Rattle 3237c1496bb7
+(--unproved -O3). Release throughput in Mops/s before the change.
+
+| Workload | Kern | Go | Kern/Blood | Kern/Rattle (paired 95% CI) |
+| --- | ---: | ---: | ---: | ---: |
+| thread_pool | 68.8 | 43.0 | 6.192 | 0.807 (0.800–0.813) |
+| lock_protected_map | 95.4 | 42.3 | 8.594 | 0.843 (0.836–0.849) |
+| lock_free_queue | 1050.6 | 590.1 | 1.131 | 0.904 (0.864–0.945) |
+
+Reading the lock before the initial CAS lost 22/24 pool pairs and 24/24
+map pairs. Skipping the exchange when already marked contended won only
+12 and 9. Neither runtime change survived. In an LLVM prototype, inlining
+both acquisition and release raised map p99 from 1.91 to 4.76 µs. Keep
+acquisition in the runtime. Guard drops can clear the owner and exchange
+the state directly using the runtime's asserted layout, waking one waiter
+on prior state 2. The queue does not use this path.
+
+The first compiler version slowed ksearch across selfhost and std at
+1, 4 and 16 workers in two runs. Marking the unpark call cold recovered
+that loss. Two sets of 32 alternating pairs at each count returned the
+same 548,427 bytes. Second set medians in ms were 14.98 → 15.01,
+4.58 → 4.57 and 3.10 → 3.06. No application speedup claimed.
+
+**Rejected after extended latency checks.** Over 100 alternating release
+pairs after two warmups, median map elapsed fell 42.075 → 40.448 ms
+(100 wins), p99 1.91 → 1.92 µs. Pool elapsed fell 14.425 → 14.203 ms
+(88 wins) but median per-run p99 rose 2.345 → 2.495 µs. A further
+200 pool pairs confirmed the cost. Elapsed fell 14.281 → 14.093 ms
+(193 wins), median p99 rose 1.98 → 2.49 µs and the upper quartile of
+per-run p99 rose 2.48 → 4.27 µs. All timings checked checksums.
+The candidate passed Mac and Linux layout and scoped mutex tests and
+20 Linux release runs each of mutex_parked, mutex_counter and
+condvar_handoff. Keep the existing path. Future work should track
+handoff latency alongside throughput from the first experiment.
