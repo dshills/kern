@@ -174,7 +174,12 @@ stack.
   `s.remove(old)?` first, then define the new size under an ID the session has
   never used.
 - **Turn it off with `s.remove(id)?`.** That ID cannot return either. To
-  fade out and back, replace the map with darker values instead.
+  dim the studio without changing IDs, send darker values under the same ID.
+
+Each update makes Three.js filter the map again for reflections at different
+roughness levels. The [Spline Flight benchmark](../../bench/scene/environment/README.md)
+measures this separately from camera motion. For a continuous fade, profile
+the GPU cost before sending a new map every frame.
 
 The writer checks a map's dimensions, length and values. It does not track
 live IDs, so reusing one wrongly fails in the host and not in your Kern code.
