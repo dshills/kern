@@ -2092,6 +2092,27 @@ func run() -> u64 {
     }
 }
 func main() { print_u64(run()) }`, "call"},
+			{"capability indexed", `interface Counter { func bump(edit self) -> u64 }
+struct Count { n: u64 }
+impl Counter for Count {
+    func bump(edit self) -> u64 { self.n = self.n + 1u64; return self.n }
+}
+capability count: edit Counter
+func inc() -> u64 needs { count } { return count.bump() }
+func choose(i: usize) -> usize { print_str("P"); return i }
+func main() {
+    xs := [Count { n: 0u64 }, Count { n: 8u64 }]
+    i := 0usize
+    provide { count = xs[choose(i)] } {}
+    provide { count = xs[choose(i)] } {
+        print_u64(inc())
+        i = 1usize
+        print_u64(count.bump())
+        print_u64(inc())
+    }
+    print_u64(xs[0usize].n)
+    print_u64(xs[1usize].n)
+}`, "call"},
 			{"capability field", `interface Counter { func bump(edit self) -> u64 }
 struct Count { n: u64 }
 impl Counter for Count {
@@ -2111,7 +2132,13 @@ func main() {
     print_u64(p.right.n)
 }`, "call"},
 			{"capability imported", `import "lib"
+struct Env { clock: lib.ClockImpl }
 func main() {
+    env := Env { clock: lib.ClockImpl { N: 4u64 } }
+    provide { lib.Timer = env.clock } {
+        print_u64(lib.Read())
+        print_u64(lib.Timer.Now())
+    }
     provide { lib.Timer = lib.ClockImpl { N: 9u64 } } {
         print_u64(lib.Read())
         print_u64(lib.Timer.Now())
@@ -2399,7 +2426,8 @@ func Read() -> u64 needs { Timer } { return Timer.Now() }
 					"capability implicit closure":  "45",
 					"capability temporary":         "M8D8",
 					"capability field":             "61771",
-					"capability imported":          "99",
+					"capability indexed":           "PP12338",
+					"capability imported":          "4499",
 					"constant single rounding":     "truetruetruetruetrue",
 					"constant per use":             "144",
 					"constant imported bytes":      "bcd065",

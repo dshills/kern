@@ -16,13 +16,13 @@ func unwrapParen(e ast.Expr) ast.Expr {
 	}
 }
 
-// provideStmt resolves `provide { cap = expr, ... } { body }` into a lowered
-// block containing any temporary bindings for non-place provider expressions
-// followed by Body. Place providers (locals, parameters, fields) are borrowed
-// per call without moving them out of the caller's scope.
+// Resolve all initializers in the outer scope, then execute them in
+// source order. Each projected place opens a borrow around the remaining
+// initializers and body so even an unused index is evaluated exactly once.
 func (c *fnCtx) provideStmt(sc *scope, s *ast.Provide) {
 	child := sc.child()
 	lowered := &ast.Block{Pos: s.Pos}
+	body := lowered
 	seen := map[*CapDecl]bool{}
 	for _, b := range s.Binds {
 		cd := c.r.lookupCap(c.m, c.file, b.Cap)
@@ -65,10 +65,23 @@ func (c *fnCtx) provideStmt(sc *scope, s *ast.Provide) {
 		// Nested place expression (e.g. self.clock or arr[0]): keep place
 		// semantics without moving move-only values.
 		if c.isPlace(sc, b.Value) {
-			if cd.Edit && !c.placeIsMutable(sc, b.Value) {
+			mutable := c.placeIsMutable(sc, b.Value)
+			if cd.Edit && !mutable {
 				c.errorf("ACC_PERMISSION_ESCALATION", b.Value.Span(), "capability %s requires edit access, but provided place is read-only", cd.Name)
 			}
-			child.bindCap(cd, &capBinding{cap: cd, place: b.Value, placeOut: sc})
+			name := fmt.Sprintf("$prov_%s_%d", cd.Name, c.newID())
+			w := &ast.With{Pos: b.Pos, Names: []string{name}, NamePos: []ast.Pos{b.Cap.NamePos}, Subject: b.Value, Body: &ast.Block{Pos: s.Body.Pos}, BorrowPlace: true}
+			conv := ast.ConvView
+			if mutable {
+				conv = ast.ConvEdit
+			}
+			sym := c.declare(child, w, name, SymAccess, elemT, conv, b.Cap.NamePos)
+			if root := c.placeRoot(sc, b.Value); root != nil && root.copyBound() {
+				sym.Derived = root
+			}
+			child.bindCap(cd, &capBinding{cap: cd, sym: sym})
+			body.Stmts = append(body.Stmts, w)
+			body = w.Body
 			continue
 		}
 		// Rvalue provider (e.g. time.SystemClock.new()): bind once into a
@@ -78,54 +91,21 @@ func (c *fnCtx) provideStmt(sc *scope, s *ast.Provide) {
 		sym := &Symbol{Kind: SymLocal, Name: tmpName, Type: elemT, Conv: ast.ConvValue, Pos: b.Pos, NamePos: b.Cap.NamePos, ID: c.newID(), File: c.file}
 		child.vars[tmpName] = sym
 		c.r.prog.Info.Decls[sd] = sym
-		lowered.Stmts = append(lowered.Stmts, sd)
+		body.Stmts = append(body.Stmts, sd)
 		child.bindCap(cd, &capBinding{cap: cd, sym: sym})
 	}
 	c.block(child, s.Body)
-	lowered.Stmts = append(lowered.Stmts, s.Body)
+	body.Stmts = append(body.Stmts, s.Body)
 	s.SetLowered(lowered)
 }
 
 func (c *fnCtx) capBindingMutable(b *capBinding) bool {
-	if b.sym != nil {
-		if (b.sym.Kind == SymParam || b.sym.Kind == SymAccess) && b.sym.Conv == ast.ConvView {
-			return false
-		}
-		return true
-	}
-	if b.place != nil {
-		return c.placeIsMutable(b.placeOut, b.place)
-	}
-	return false
+	return (b.sym.Kind != SymParam && b.sym.Kind != SymAccess) || b.sym.Conv != ast.ConvView
 }
 
-// capArgExpr synthesizes a fresh argument expression at callPos for capability
-// binding b and returns both the expression and its resolved type.
 func (c *fnCtx) capArgExpr(b *capBinding, callPos ast.Pos) (ast.Expr, Type) {
-	if b.sym != nil {
-		id := &ast.Ident{Pos: callPos, Name: b.sym.Name}
-		c.r.prog.Info.Idents[id] = b.sym
-		c.r.prog.Info.Types[id] = b.sym.Type
-		return id, b.sym.Type
-	}
-	cloned := clonePlaceExpr(b.place, callPos)
-	t := c.expr(b.placeOut, cloned, nil)
-	return cloned, t
-}
-
-func clonePlaceExpr(e ast.Expr, pos ast.Pos) ast.Expr {
-	switch x := e.(type) {
-	case *ast.Paren:
-		return clonePlaceExpr(x.X, pos)
-	case *ast.Ident:
-		return &ast.Ident{Pos: pos, Name: x.Name}
-	case *ast.FieldExpr:
-		return &ast.FieldExpr{Pos: pos, X: clonePlaceExpr(x.X, pos), Name: x.Name}
-	case *ast.IndexExpr:
-		args := make([]ast.Expr, len(x.Args))
-		copy(args, x.Args)
-		return &ast.IndexExpr{Pos: pos, X: clonePlaceExpr(x.X, pos), Args: args}
-	default:
-		return e
-	}
+	id := &ast.Ident{Pos: callPos, Name: b.sym.Name}
+	c.r.prog.Info.Idents[id] = b.sym
+	c.r.prog.Info.Types[id] = b.sym.Type
+	return id, b.sym.Type
 }

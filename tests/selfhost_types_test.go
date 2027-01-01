@@ -855,6 +855,25 @@ capability writable: edit Meter
 func get() -> u64 needs { meter } { return meter.read() }
 func set(v: u64) needs { writable } { writable.set(v) }
 `
+	t.Run("capability projected owner replacement", func(t *testing.T) {
+		check(t, capTypes+`func f() {
+    box := Box[Gauge].new(Gauge { v: 1u64 })
+    provide { meter = box.get() } {
+        box = Box[Gauge].new(Gauge { v: 2u64 })
+        print_u64(get())
+    }
+}`, "ACC_CONFLICT")
+	})
+	t.Run("capability moved provider", func(t *testing.T) {
+		for _, read := range []string{"get()", "meter.read()"} {
+			check(t, strings.Replace(capTypes, "struct Gauge", "struct Gauge nocopy", 1)+`
+func consume(g: own Gauge) {}
+func f() {
+    g := Gauge { v: 1u64 }
+    provide { meter = g } { consume(g); print_u64(`+read+`) }
+}`, "OWN_USE_AFTER_MOVE")
+		}
+	})
 	t.Run("scoped shared capability", func(t *testing.T) {
 		check(t, capTypes+"func inspect(g: view[Gauge]) {}\nfunc f(g: edit[Gauge]) { provide { meter = g } { with s := thread.scope() { j := s.spawn(inspect, g); n := get() } } }", "")
 	})

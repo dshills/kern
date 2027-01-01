@@ -9,14 +9,12 @@ import (
 	"github.com/dshills/kern/compiler/target"
 )
 
-// scope is a lexical scope for names.
 type capBinding struct {
-	cap      *CapDecl
-	sym      *Symbol  // non-nil when bound to a parameter, local, or synthetic temp
-	place    ast.Expr // non-nil when bound to a nested place (e.g. self.clock)
-	placeOut *scope   // scope where place was written
+	cap *CapDecl
+	sym *Symbol
 }
 
+// scope is a lexical scope for names.
 type scope struct {
 	parent    *scope
 	vars      map[string]*Symbol

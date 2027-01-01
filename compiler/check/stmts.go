@@ -355,7 +355,7 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	if r != nil {
 		// A slice of a temporary or a named constant can have no local
 		// place to freeze. Its binding still ends on every exit from with.
-		if _, ok := r.t.(*resolve.Access); ok {
+		if _, ok := r.t.(*resolve.Access); ok || s.BorrowPlace {
 			r.isAccess = true
 		} else if f.c.info.Decls[s] != nil {
 			// Resolution permits a single non-access binding only for a

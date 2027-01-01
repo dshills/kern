@@ -317,10 +317,11 @@ type Assign struct {
 // With is `with a, b := subject { }`.
 type With struct {
 	Pos
-	Names   []string
-	NamePos []Pos
-	Subject Expr
-	Body    *Block
+	BorrowPlace bool // synthetic provide binding of a field or element
+	Names       []string
+	NamePos     []Pos
+	Subject     Expr
+	Body        *Block
 }
 
 // Arm is one match arm.
@@ -413,8 +414,8 @@ type Provide struct {
 	Pos
 	Binds []*ProvideBind
 	Body  *Block
-	// lowered holds the desugared block (temporary locals for non-place
-	// provider expressions followed by Body) that check and lower execute.
+	// lowered holds the desugared block (temporary locals and scoped
+	// borrows surrounding Body) that check and lower execute.
 	lowered *Block
 }
 

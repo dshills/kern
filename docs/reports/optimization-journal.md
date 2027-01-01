@@ -2099,3 +2099,18 @@ ownership and variant tests and 186 compiler tests in each mode. Debug
 reports showed no live allocations. Successive release rebuilds matched
 byte for byte on each machine. Cross-target IR tests verify the final
 word of a padded four-word payload and the platform guard.
+
+### Provider evaluation and ownership parity
+
+The Go seed replayed each indexed provider expression for every implicit
+call. An index with a visible effect ran zero or three times in two
+blocks where the self-hosted compiler ran it once each. Changing the
+index between edits produced counters 1 and 1 instead of 2 and 0.
+Use a scoped borrow at block entry, including when the provider goes
+unused. Both compilers now reject replacement of an owner while its
+projection is borrowed and diagnose reads of a moved named provider.
+This is a correctness change. No timing improvement is claimed.
+
+Mac and Linux passed the native capability comparisons, type suite,
+callback checks and 186 internal release tests. The Mac also passed
+bootstrap, interpreter tests, lint on touched packages and hosted inventory.

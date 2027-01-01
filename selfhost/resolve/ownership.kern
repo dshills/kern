@@ -55,6 +55,18 @@ impl Typing {
         }
     }
 
+    // A named provider can be moved between calls. Both a direct
+    // capability read and a hidden argument must still see a live owner.
+    func read_provider(edit self, f: view[Unit], id: usize, site: usize, st: edit[Flow]) {
+        if id == 0usize { return }
+        local := self.symbols.as_view()[id]
+        if local.kind != syntax.N_PBIND || local.origin == 0usize { return }
+        at := st.find(local.origin)
+        if at < st.slots.len() && st.slots.as_view()[at].state == MOVED {
+            st.readable(f, site, local.source, at, 0usize, self.ownership_issues)
+        }
+    }
+
     // Walk the base just once. Subscripts are evaluations in their own
     // right, and a nested path reads the first field of an out struct.
     func flow_place(edit self, f: view[Unit], n: usize, mode: usize, st: edit[Flow], errors: edit[Diagnostics]) {
@@ -92,6 +104,7 @@ impl Typing {
                 return
             }
             // Implicit capability bindings also have no local slot.
+            self.read_provider(f, id, n, st)
             if st.loans.len() != 0usize && id != 0usize && self.worker_conflict(f, st, self.storage_root(f, n), n, mode == STORE || mode == CONSUME) {
                 f.error(n, "ACC_CONFLICT", "place is borrowed by a scoped worker", errors)
             }
@@ -336,9 +349,10 @@ impl Typing {
             i = i + 1usize
             p = param.b
         }
-        if st.loans.len() != 0usize {
-            for j in 0usize..call.provider_count {
-                use := self.cap_uses.as_view()[call.provider_start + j]
+        for j in 0usize..call.provider_count {
+            use := self.cap_uses.as_view()[call.provider_start + j]
+            self.read_provider(f, use.binding, n, st)
+            if st.loans.len() != 0usize {
                 local := self.symbols.as_view()[use.binding]
                 root := use.binding
                 if local.origin != 0usize { root = local.origin }

@@ -130,13 +130,22 @@ impl Typing {
             st.slots.resize(mark, zero[Slot]())
             st.active.resize(held, zero[Holding]())
         } else if k == syntax.N_PROVIDE {
+            held := st.active.len()
             i := 0usize
             while i < f.ast.child_count(a) {
                 entry := f.ast.child(a, i)
-                self.flow_expr(f, f.ast.child(entry, 1usize), READ, st, errors)
+                value := f.ast.child(entry, 1usize)
+                self.flow_expr(f, value, READ, st, errors)
+                // Projected providers keep the address selected at entry.
+                // Protect its owner just as a with binding would.
+                value = ungroup(f, value)
+                if self.is_place(f, value) && f.ast.kind(value) != syntax.N_IDENT && !self.qualified_place(f, value) {
+                    self.freeze(f, st, value, value, FREEZE, held, errors)
+                }
                 i = i + 1usize
             }
             self.flow_statement(f, b, st, jumps, errors)
+            st.active.resize(held, zero[Holding]())
         }
     }
 
