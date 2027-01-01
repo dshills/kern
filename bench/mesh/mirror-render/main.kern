@@ -1,0 +1,251 @@
+// Browser fixture scene for mirrored UVs and normal-map handedness on real
+// GPU pixels. Uses std/mesh (split_mirrored, tangents, smooth_tangents),
+// std/texture (height_to_normal, generate_chain_in_place), and std/scene.
+//
+// Frame 0 (setup): 2x2 flat quadrants covering all four UV handedness cases:
+//   bottom-left  plain     (u+, v+, w = +1)
+//   bottom-right mirror-u  (u-, v+, w = -1) -- shares vertical seam with BL
+//   top-left     mirror-v  (u+, v-, w = -1) -- shares vertical seam with TR
+//   top-right    mirror-uv (u-, v-, w = +1)
+//   Built with mesh.normals -> mesh.split_mirrored -> mesh.tangents.
+//
+// Frame 1 (tick 1): curved cylindrical arc facing +Z, mirrored in U across the
+//   center meridian. Built with mesh.split_mirrored -> mesh.weld ->
+//   mesh.smooth_tangents so opposite-handedness copies share a weld group.
+//
+// Frame 2 (tick 2): restores the 2x2 mirrored stride-12 geometry on a plain
+//   material (no normalMap) with scene lights so both direct backends
+//   (examples/web-graphics/direct) can render it and confirm stride-12
+//   mirrored-UV/negative-w geometry is drawn cleanly without normal mapping.
+module mirror_render
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/texture"
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 16384u32 }
+
+const MAP_W: usize = 8usize
+const MAP_H: usize = 8usize
+
+// Builds an 8x8 repeating asymmetric normal-map mip chain with strong slopes
+// along both u and v so flipping either T or B (handedness w) changes pixels.
+func emit_relief(s: edit[scene.Writer], id: scene.Texture) -> Result[(), scene.Error] {
+    var heights: [256]u8 = zero()
+    var chain: [512]u8 = zero()
+    for y in 0usize..MAP_H {
+        for x in 0usize..MAP_W {
+            i := (y * MAP_W + x) * 4usize
+            heights[i] = truncate[u8](x * x * 23usize + y * y * 11usize + x * 29usize + y * 43usize + x * y * 17usize)
+            heights[i + 1usize] = 0u8
+            heights[i + 2usize] = 0u8
+            heights[i + 3usize] = 255u8
+        }
+    }
+    match texture.height_to_normal(MAP_W, MAP_H, heights[0usize:256usize], 3.0f64, texture.Edge.Repeat, chain) {
+        Ok(n) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match texture.generate_chain_in_place(MAP_W, MAP_H, texture.Mode.NormalMap, chain) {
+        Ok(total) => return s.normal_texture(id, u32(MAP_W), u32(MAP_H), chain[0usize:total])
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+// Emits the 2x2 flat quadrants after splitting opposite-handedness seam
+// vertices with mesh.split_mirrored and computing tangents with mesh.tangents.
+func emit_quadrants(s: edit[scene.Writer], id: scene.Geometry) -> Result[(), scene.Error] {
+    n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+    var verts: [16]scene.Vertex = zero()
+    var uvs: [16]scene.Vec2 = zero()
+    // Bottom strip (y in [-1, 0]): BL plain (+1) and BR mirror-u (-1) share
+    // vertices 1 and 4 along x = 0.
+    verts[0usize] = scene.vertex(scene.xyz(-1.0f32, -1.0f32, 0.0f32), n)
+    verts[1usize] = scene.vertex(scene.xyz( 0.0f32, -1.0f32, 0.0f32), n)
+    verts[2usize] = scene.vertex(scene.xyz( 1.0f32, -1.0f32, 0.0f32), n)
+    verts[3usize] = scene.vertex(scene.xyz(-1.0f32,  0.0f32, 0.0f32), n)
+    verts[4usize] = scene.vertex(scene.xyz( 0.0f32,  0.0f32, 0.0f32), n)
+    verts[5usize] = scene.vertex(scene.xyz( 1.0f32,  0.0f32, 0.0f32), n)
+    uvs[0usize] = scene.vec2(0.0f32, 0.0f32)
+    uvs[1usize] = scene.vec2(1.0f32, 0.0f32)
+    uvs[2usize] = scene.vec2(0.0f32, 0.0f32)
+    uvs[3usize] = scene.vec2(0.0f32, 1.0f32)
+    uvs[4usize] = scene.vec2(1.0f32, 1.0f32)
+    uvs[5usize] = scene.vec2(0.0f32, 1.0f32)
+
+    // Top strip (y in [0, 1]): TL mirror-v (-1) and TR mirror-uv (+1) share
+    // vertices 7 and 10 along x = 0. Kept separate from the bottom strip so
+    // BL (+X, w=+1) and TR (-X, w=+1) do not cancel at the origin.
+    verts[6usize]  = scene.vertex(scene.xyz(-1.0f32, 0.0f32, 0.0f32), n)
+    verts[7usize]  = scene.vertex(scene.xyz( 0.0f32, 0.0f32, 0.0f32), n)
+    verts[8usize]  = scene.vertex(scene.xyz( 1.0f32, 0.0f32, 0.0f32), n)
+    verts[9usize]  = scene.vertex(scene.xyz(-1.0f32, 1.0f32, 0.0f32), n)
+    verts[10usize] = scene.vertex(scene.xyz( 0.0f32, 1.0f32, 0.0f32), n)
+    verts[11usize] = scene.vertex(scene.xyz( 1.0f32, 1.0f32, 0.0f32), n)
+    uvs[6usize]  = scene.vec2(0.0f32, 1.0f32)
+    uvs[7usize]  = scene.vec2(1.0f32, 1.0f32)
+    uvs[8usize]  = scene.vec2(0.0f32, 1.0f32)
+    uvs[9usize]  = scene.vec2(0.0f32, 0.0f32)
+    uvs[10usize] = scene.vec2(1.0f32, 0.0f32)
+    uvs[11usize] = scene.vec2(0.0f32, 0.0f32)
+
+    var indices: [24]u32 = [
+        0u32, 1u32, 4u32, 0u32, 4u32, 3u32,    // BL: plain (+1)
+        1u32, 2u32, 5u32, 1u32, 5u32, 4u32,    // BR: mirror-u (-1)
+        6u32, 7u32, 10u32, 6u32, 10u32, 9u32,  // TL: mirror-v (-1)
+        7u32, 8u32, 11u32, 7u32, 11u32, 10u32, // TR: mirror-uv (+1)
+    ]
+
+    var work: [32]mesh.Sum = zero()
+    match mesh.normals(verts[0usize:12usize], indices, work[0usize:12usize]) {
+        Ok(r) => { if r.skipped != 0usize || r.fallbacks != 0usize { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+
+    var tangents: [16]scene.Tangent = zero()
+    match mesh.tangents(verts[0usize:12usize], uvs[0usize:12usize], indices, tangents[0usize:12usize], work[0usize:24usize]) {
+        Ok(r) => { if r.mixed != 4usize { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+
+    var sources: [12]u32 = zero()
+    var split_work: [12]u32 = zero()
+    var added: usize = 0usize
+    match mesh.split_mirrored(verts[0usize:12usize], uvs[0usize:12usize], indices, sources, split_work) {
+        Ok(k) => added = k
+        Err(e) => return Err(scene.Error.Application)
+    }
+    if added != 4usize { return Err(scene.Error.Application) }
+    for k in 0usize..added {
+        src := usize(sources[k])
+        verts[12usize + k] = verts[src]
+        uvs[12usize + k] = uvs[src]
+    }
+    match mesh.tangents(verts[0usize:16usize], uvs[0usize:16usize], indices, tangents[0usize:16usize], work[0usize:32usize]) {
+        Ok(r) => { if r.skipped != 0usize || r.fallbacks != 0usize || r.mixed != 0usize { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    return s.indexed_uv_tangent(id, verts[0usize:16usize], indices, uvs[0usize:16usize], tangents[0usize:16usize])
+}
+
+// Emits a curved cylindrical arc spanning [-60 deg, +60 deg] around Y with U
+// mirrored across the center meridian, processed through split_mirrored, weld,
+// and smooth_tangents.
+func emit_arc(s: edit[scene.Writer], id: scene.Geometry) -> Result[(), scene.Error] {
+    cols := 12usize
+    rows := 4usize
+    vcols := cols + 1usize
+    vrows := rows + 1usize
+    base_n := vcols * vrows // 65
+
+    var verts: [80]scene.Vertex = zero()
+    var uvs: [80]scene.Vec2 = zero()
+    var indices: [288]u32 = zero()
+
+    half_span := math.pi / 3.0f64
+    for j in 0usize..vrows {
+        v := f64(j) / f64(rows)
+        y := -0.9f64 + 1.8f64 * v
+        for i in 0usize..vcols {
+            theta := -half_span + (2.0f64 * half_span) * f64(i) / f64(cols)
+            sc := linalg.sin_cos(theta)
+            idx := j * vcols + i
+            verts[idx] = scene.vertex(
+                scene.xyz(f32(sc.sin), f32(y), f32(sc.cos - 0.5f64)),
+                scene.xyz(f32(sc.sin), 0.0f32, f32(sc.cos)),
+            )
+            var u: f64 = 0.0f64
+            if i <= cols / 2usize {
+                u = f64(i) / f64(cols / 2usize)
+            } else {
+                u = f64(cols - i) / f64(cols / 2usize)
+            }
+            uvs[idx] = scene.vec2(f32(u), f32(v))
+        }
+    }
+
+    var at: usize = 0usize
+    for j in 0usize..rows {
+        for i in 0usize..cols {
+            a := u32(j * vcols + i)
+            b := a + 1u32
+            c := a + u32(vcols) + 1u32
+            d := a + u32(vcols)
+            indices[at] = a
+            indices[at + 1usize] = b
+            indices[at + 2usize] = c
+            indices[at + 3usize] = a
+            indices[at + 4usize] = c
+            indices[at + 5usize] = d
+            at = at + 6usize
+        }
+    }
+
+    var tangents: [80]scene.Tangent = zero()
+    var sums: [320]mesh.Sum = zero()
+    match mesh.tangents(verts[0usize:base_n], uvs[0usize:base_n], indices, tangents[0usize:base_n], sums[0usize:2usize * base_n]) {
+        Ok(r) => { if r.mixed != vrows { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+
+    var sources: [65]u32 = zero()
+    var split_work: [65]u32 = zero()
+    var added: usize = 0usize
+    match mesh.split_mirrored(verts[0usize:base_n], uvs[0usize:base_n], indices, sources, split_work) {
+        Ok(k) => added = k
+        Err(e) => return Err(scene.Error.Application)
+    }
+    if added != vrows { return Err(scene.Error.Application) }
+    total_n := base_n + added
+    for k in 0usize..added {
+        src := usize(sources[k])
+        verts[base_n + k] = verts[src]
+        uvs[base_n + k] = uvs[src]
+    }
+
+    var groups: [80]u32 = zero()
+    var keys: [80]mesh.Key = zero()
+    match mesh.weld(verts[0usize:total_n], groups[0usize:total_n], keys[0usize:total_n]) {
+        Ok(g) => { if g != base_n { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match mesh.smooth_tangents(verts[0usize:total_n], uvs[0usize:total_n], indices, groups[0usize:total_n], tangents[0usize:total_n], sums[0usize:4usize * total_n]) {
+        Ok(r) => { if r.skipped != 0usize || r.fallbacks != 0usize || r.mixed != 0usize { return Err(scene.Error.Application) } }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    return s.indexed_uv_tangent(id, verts[0usize:total_n], indices, uvs[0usize:total_n], tangents[0usize:total_n])
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    panel := scene.geometry(1u32)
+    finish := scene.material(2u32)
+    mesh_node := scene.node(3u32)
+    cam := scene.node(4u32)
+    tex := scene.texture(10u32)
+    tint := scene.rgb(1.0f32, 0.75f32, 0.5f32)
+    if frame.setup {
+        emit_quadrants(s, panel)?
+        emit_relief(s, tex)?
+        s.standard_normal(finish, tint, 0.5f32, 0.25f32, tex)?
+        s.mesh(mesh_node, scene.root(), panel, finish)?
+        s.camera(cam, scene.xyz(0.0f32, 0.0f32, 5.0f32), scene.uniform(0.0f32), 1.0f32, 0.125f32, 256.0f32)?
+    } else if frame.tick == 1u32 {
+        emit_arc(s, panel)?
+        // Roughness 1 keeps geometric specular anti-aliasing from diverging
+        // against flat per-pixel reference quads on the curved arc.
+        s.standard_normal(finish, tint, 1.0f32, 0.0f32, tex)?
+    } else if frame.tick == 2u32 {
+        emit_quadrants(s, panel)?
+        s.standard(finish, tint, 0.5f32, 0.25f32)?
+        s.ambient(scene.node(5u32), scene.rgb(0.4f32, 0.5f32, 0.6f32), 0.6f32)?
+        s.directional(scene.node(6u32), scene.rgb(1.0f32, 0.95f32, 0.85f32), 2.2f32, scene.normalized(scene.xyz(-0.4f32, -0.5f32, -0.75f32)))?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
