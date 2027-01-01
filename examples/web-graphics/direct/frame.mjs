@@ -1,0 +1,48 @@
+// A camera record uses a right-handed world with +Y up, looking down -Z
+// in view space. The two browser APIs disagree on the near clip plane.
+import {background, collectDraws, collectLights, cross, multiply} from './scene.mjs';
+
+function unit(v) {
+  const length = Math.hypot(...v);
+  return v.map(x => x / length);
+}
+
+export function project({eye, target, fov, near, far}, aspect, backend) {
+  if (backend !== 'webgpu' && backend !== 'webgl2') throw Error('Unknown direct renderer');
+  if (!(aspect > 0 && Number.isFinite(aspect))) throw Error('Invalid camera aspect');
+  const z = unit(eye.map((v,i) => v - target[i]));
+  const x = unit([z[2], 0, -z[0]]);
+  const y = cross(z, x);
+  const offset = axis => -(axis[0]*eye[0] + axis[1]*eye[1] + axis[2]*eye[2]);
+  const view = [
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    offset(x), offset(y), offset(z), 1,
+  ];
+  const scale = 1 / Math.tan(fov / 2);
+  const gl = backend === 'webgl2';
+  const projection = [
+    scale/aspect, 0, 0, 0,
+    0, scale, 0, 0,
+    0, 0, (far + (gl ? near : 0))/(near-far), -1,
+    0, 0, (gl ? 2 : 1)*near*far/(near-far), 0,
+  ];
+  const matrix = new Float32Array(multiply(projection, view));
+  if (!matrix.every(Number.isFinite)) throw Error('Camera projection exceeds f32 range');
+  return matrix;
+}
+
+// The initial direct path uses diffuse lighting only. Reject resources
+// that require a separate texture or environment pass.
+export function directFrame({objects, camera, environment}, width, height, backend) {
+  if (!camera) throw Error('Commit the scene before drawing');
+  if (environment) throw Error('Direct lighting does not support HDR environments');
+  if (!(width > 0 && height > 0)) throw Error('Invalid viewport');
+  const frame = collectDraws(objects);
+  for (const {node} of frame.draws) {
+    if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
+  }
+  return {...frame, ...collectLights(objects), background, eye:camera.eye,
+    viewProjection:project(camera, width/height, backend)};
+}
