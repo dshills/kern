@@ -83,6 +83,10 @@ flush again: ok
 write: 6
   mem 60 [ab] calls 2 flushes 0
 into_inner: Other 0
+-- into_inner drains all bytes but the writer fails to flush
+write: 6
+  mem 61 [abcdef] calls 3 flushes 1
+into_inner: Other 78
 -- dropped with bytes waiting
 write: 10
   buffered 10

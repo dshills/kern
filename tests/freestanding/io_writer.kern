@@ -214,6 +214,15 @@ func main() -> i32 {
         finish(w)
     }
 
+    say("-- into_inner drains all bytes but the writer fails to flush")
+    if true {
+        var m: Mem = mem(61u64, 2usize, 0u64, Nothing)
+        m.stuck = true
+        w := io.BufWriter[Mem].with_capacity(m, 16usize)
+        count("write", w.write("abcdef"))
+        finish(w)
+    }
+
     say("-- dropped with bytes waiting")
     if true {
         w := io.BufWriter[Mem].new(mem(70u64, 64usize, 0u64, Nothing))

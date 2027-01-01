@@ -23,11 +23,12 @@ struct Sink nocopy {
     count: usize
     calls: u64
     flushes: u64
+    fail_flush: bool
     script: u64
     failed: i64
 }
 func sink(limit: usize, bad: u64, count: usize) -> Sink {
-    return Sink { got: zero(), n: 0usize, limit: limit, bad: bad, count: count, calls: 0u64, flushes: 0u64, script: 0u64, failed: 0i64 }
+    return Sink { got: zero(), n: 0usize, limit: limit, bad: bad, count: count, calls: 0u64, flushes: 0u64, fail_flush: false, script: 0u64, failed: 0i64 }
 }
 impl io.Writer for Sink {
     func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
@@ -56,6 +57,10 @@ impl io.Writer for Sink {
     }
     func flush(edit self) -> Result[(), io.IoErr] {
         self.flushes = self.flushes + 1u64
+        if self.fail_flush {
+            self.fail_flush = false
+            return Err(io.IoErr.Other(78i32))
+        }
         return Ok(())
     }
 }
@@ -119,6 +124,22 @@ func plain() {
     did("flush", b.flush(storage, s))
     state(b, storage, s)
     did("flush", b.flush(storage, s))
+    state(b, storage, s)
+}
+
+// Once the drain succeeds, retry only the underlying flush.
+func retry_flush() {
+    print_str("-- flush fails after a successful drain")
+    println()
+    var storage: [6]u8 = zero()
+    s := sink(2usize, 0u64, 0usize)
+    s.fail_flush = true
+    b := io.FixedWriter.new(storage)
+    wrote(b.write(storage, s, "abcde"))
+    state(b, storage, s)
+    did("flush", b.flush(storage, s))
+    state(b, storage, s)
+    did("retry", b.flush(storage, s))
     state(b, storage, s)
 }
 
@@ -343,6 +364,7 @@ func recovers(text: view[]u8, size: usize, script: u64) -> bool {
 
 func main() -> i32 {
     plain()
+    retry_flush()
     print_str("-- a drain that fails part way: an error, 0, too many, the largest")
     println()
     retried(1usize)

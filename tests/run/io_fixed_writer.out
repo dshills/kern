@@ -9,6 +9,10 @@
   write 1 | waiting [l] sink [abcdefghijk] calls 4 flushes 0
   flush ok | waiting [] sink [abcdefghijkl] calls 5 flushes 1
   flush ok | waiting [] sink [abcdefghijkl] calls 5 flushes 2
+-- flush fails after a successful drain
+  write 5 | waiting [abcde] sink [] calls 0 flushes 0
+  flush Other 78 | waiting [] sink [abcde] calls 3 flushes 1
+  retry ok | waiting [] sink [abcde] calls 3 flushes 2
 -- a drain that fails part way: an error, 0, too many, the largest
   write 5 | waiting [abcde] sink [] calls 0 flushes 0
   flush Other 77 | waiting [cde] sink [ab] calls 2 flushes 0
