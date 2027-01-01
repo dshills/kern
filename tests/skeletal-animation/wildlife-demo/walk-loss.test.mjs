@@ -114,16 +114,20 @@ function control() {
   }
   globalThis.walkTest = {
     ready,
+    get pending() { return queue.size; },
+    tick() {
+      const due = [...queue.values()];
+      queue.clear();
+      for (const callback of due) callback(now);
+    },
     arm(moment) { armed = moment; },
     get armed() { return armed; },
     lose:() => lose(canvas().getContext('webgl2')),
     actual:() => canvas().getContext('webgl2') ? 'webgl2' : canvas().getContext('webgpu') ? 'webgpu' : undefined,
     async frames(count, ms = STEP_MS) {
       for (; count; count--) {
-        const due = [...queue.values()];
-        queue.clear();
         now += ms;
-        for (const callback of due) callback(now);
+        this.tick();
         await ready();
       }
     },
@@ -227,3 +231,53 @@ describe('offline Wildlife loses its device while walking',{concurrency:4,timeou
     });
   }
 });
+
+for (const profile of ['CPU','PAL1']) {
+  test(profile+' releases a replacement device that arrives after pagehide',{timeout:20000},async t => {
+    const {page,errors} = await open(t,{profile,backend:'webgpu'});
+    const released = await page.evaluate(async () => {
+      await walkTest.lose();
+      const request = GPUAdapter.prototype.requestDevice;
+      const replacement = new Promise(resolve => {
+        GPUAdapter.prototype.requestDevice = async function(...args) {
+          const device = await request.apply(this,args);
+          dispatchEvent(new PageTransitionEvent('pagehide',{persisted:false}));
+          resolve(device);
+          return device;
+        };
+      });
+      walkTest.tick();
+      const device = await replacement;
+      return Promise.race([device.lost.then(info => info.reason),
+        new Promise(resolve => setTimeout(() => resolve('still live'),3000))]);
+    });
+    assert.equal(released,'destroyed');
+    assert.deepEqual(errors,[]);
+  });
+
+  test(profile+' parks a paused replay until the stage has size again',async t => {
+    const d = await open(t,{profile,backend:'webgl2'}), {page} = d;
+    const start = await d.picture();
+    await d.walk(MORE);
+    assert.ok(count(start,await d.picture()) > 500);
+    const pending = await page.evaluate(async () => {
+      document.getElementById('play').click();
+      document.getElementById('stage').style.display = 'none';
+      document.getElementById('replay').click();
+      await walkTest.shown(); // Deliver the resize observer before draining the queue.
+      walkTest.tick();
+      return walkTest.pending;
+    });
+    assert.equal(pending,0);
+    await page.evaluate(async () => {
+      document.getElementById('stage').style.display = '';
+      await walkTest.shown();
+      if (!walkTest.pending) throw Error('resize did not wake playback');
+      walkTest.tick();
+      await walkTest.shown();
+    });
+    same(start,await d.picture(),'replay after resize');
+    assert.equal((await d.data()).state,'paused');
+    assert.deepEqual(d.errors,[]);
+  });
+}

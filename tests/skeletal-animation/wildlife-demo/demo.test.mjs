@@ -349,6 +349,10 @@ describe('offline Wildlife',{concurrency:6},() => {
       assert.equal((await d.actual()).backend,'webgl2');
       assert.equal(await d.text('fallback'),'WebGPU could not start, so this is WebGL 2. WebGPU is unavailable.');
       await d.until('motion','walking');
+      await d.lose('webgl2');
+      await d.until('recoveries','1');
+      assert.equal((await d.data()).recovered,'resumed');
+      assert.equal(await d.text('fallback'),'WebGPU could not start, so this is WebGL 2. WebGPU is unavailable.');
     });
 
     test(profile+' with a forced renderer does not switch to the other',async t => {

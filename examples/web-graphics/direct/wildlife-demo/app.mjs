@@ -48,9 +48,10 @@ function cpuEngine(bytes, renderer) {
     async reconnect(api) {
       renderer.dispose();
       const next = await createRenderer(api,makeCanvas);
-      ({renderer} = next);
       attach(next);
+      ({renderer} = next);
       draw();
+      return next.fallback;
     },
     dispose() {
       session.dispose();
@@ -91,6 +92,7 @@ function paletteEngine(bytes, first) {
       const next = await openWildlifeRenderer(api,makeCanvas);
       attach(next);
       await player.recover(adapt(next.renderer));
+      return next.fallback;
     },
     dispose() { player.dispose(); },
   };
@@ -104,12 +106,20 @@ function makeCanvas() {
 // The canvas joins the page with its first frame. Until then it may hold the
 // synthetic picture that qualified it for PAL1.
 function attach(next) {
-  const old = canvas;
-  ({canvas} = next);
-  if (old) Object.assign(canvas,{width:old.width,height:old.height});
-  if (orbit) orbit.connect(canvas);
-  else orbit = createOrbit(canvas,{onChange:invalidate,onTap,resetButton:$('reset'),
-    minDistance:1.4,maxDistance:6,maxPolarAngle:Math.PI/2}); // Stay above the ground and on it.
+  // Opening or qualifying a replacement can outlive the page. No engine
+  // owns this renderer yet, and the orbit may already have been disposed.
+  try {
+    if (stopped) throw Error('The page was closed');
+    const old = canvas;
+    ({canvas} = next);
+    if (old) Object.assign(canvas,{width:old.width,height:old.height});
+    if (orbit) orbit.connect(canvas);
+    else orbit = createOrbit(canvas,{onChange:invalidate,onTap,resetButton:$('reset'),
+      minDistance:1.4,maxDistance:6,maxPolarAngle:Math.PI/2}); // Stay above the ground and on it.
+  } catch (error) {
+    next.renderer.dispose();
+    throw error;
+  }
 }
 function aim(frame, backend) {
   const aspect = canvas.width/canvas.height;
@@ -156,9 +166,8 @@ async function start(api) {
   const pair = {...PAIR,cpu:decode(CPU_BYTES),palette:decode(PALETTE_BYTES)};
   const choice = await selectWildlife(pair,{profile:wanted,mode:api,makeCanvas});
   const open = choice.profile ? choice : await createRenderer(api,makeCanvas);
+  attach(open);
   try {
-    if (stopped) throw Error('The page was closed');
-    attach(open);
     engine = (choice.profile ? paletteEngine : cpuEngine)(choice.bytes,open.renderer);
   } catch (error) {
     open.renderer.dispose();
@@ -193,8 +202,9 @@ async function recover(error) {
   let kept = true;
   try {
     try {
-      await engine.reconnect(api);
-      name();
+      const fallback = await engine.reconnect(api);
+      if (stopped) return;
+      name(fallback);
     } catch {
       if (stopped) return;
       kept = false;
@@ -231,11 +241,12 @@ async function frame(now) {
   pending = undefined;
   if (stopped || busy || idle()) return;
   busy = true;
+  let waitForSize = false;
   try {
     if (engine.lost) throw engine.failure ?? Error('The renderer was lost');
     if (!resize()) { // The observer asks again.
       last = undefined;
-      dirty = false;
+      waitForSize = true;
       return;
     }
     const delta = paused ? 0 : Math.min(.1,(now-(last ?? now))/1000);
@@ -260,7 +271,7 @@ async function frame(now) {
   } finally {
     busy = false;
     describe();
-    request();
+    if (!waitForSize) request();
   }
 }
 

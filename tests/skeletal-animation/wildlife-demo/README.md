@@ -22,6 +22,8 @@ WebGPU and WebGL 2 that qualifies for PAL1.
   upload that is not a uniform is the 1,392-byte palette for PAL1 and much more
   for CPU.
 - **Pause.** A paused page draws no frames, but orbit, zoom, reset and replay work.
+  With a zero-size stage, a queued replay waits for resize without requesting more
+  frames. The restored picture must match the first pose.
 - **Reduced motion.** The page starts paused, and pauses when the setting turns on.
   Play still works, and turning the setting off starts nothing.
 - **Picks after an orbit.** Taps are real mouse clicks. The expected part comes from
@@ -35,6 +37,8 @@ WebGPU and WebGL 2 that qualifies for PAL1.
   after commit resumes the last committed pose. PAL1 restarts when interrupted
   before commit. CPU commits before its first GPU call. Screenshots must match
   an uninterrupted walk at recovery and 20 steps later.
+- **Teardown.** A synthetic non-persisted pagehide interrupts WebGPU replacement.
+  The late device must report destruction on both builds.
 - **Fallback.** Auto moves to WebGL 2 without WebGPU, or after a second loss, and the
   third loss stops the page. A forced renderer never switches. PAL1 falls back to
   the CPU build if the GPU lacks its limits.
