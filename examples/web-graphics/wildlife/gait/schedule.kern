@@ -4,7 +4,8 @@
 // Time is measured in strides. In a bout of n strides every hoof takes n
 // steps. Hoof f swings during [k + lead[f], k + lead[f] + swing] for k in
 // 0..n and is down for the rest, so the bout begins and ends standing square.
-// A print goes where the body will be halfway through the stance on it.
+// A print goes just ahead of where the body will be halfway through the
+// stance on it.
 module gait
 
 import "std/linalg"
@@ -25,6 +26,10 @@ const swing: f64 = 0.38f64
 
 // settle is the strides a body takes to reach full speed, or to stop.
 const settle: f64 = 0.8f64
+
+// ahead is how many metres a walking print is in front of the middle of its
+// stance. A fore leg has less reach behind it than in front.
+const ahead: f64 = 0.01f64
 
 // max_strides bounds each bout, which keeps distances exact to well under
 // a micrometre.
@@ -126,12 +131,13 @@ impl Plan {
     // its bind position under an animal at the origin.
     func print(view self, b: Bout, foot: usize, k: u32) -> linalg.Vec2 {
         var middle: f64 = 0.0f64
+        var offset: f64 = 0.01f64 * self.chance(foot, b.steps + k, 1i64)
         if k >= b.strides { middle = length(b.strides) } else if k > 0u32 {
             middle = f64(k) - 1.0f64 + lead[foot] + 0.5f64 * (1.0f64 + swing)
+            offset = offset + ahead
         }
         // The side and the forward distance, with the scatter of real steps.
-        step := b.steps + k
-        return linalg.vec2(0.006f64 * self.chance(foot, step, 0i64), self.travelled(b, middle) + 0.01f64 * self.chance(foot, step, 1i64))
+        return linalg.vec2(0.006f64 * self.chance(foot, b.steps + k, 0i64), self.travelled(b, middle) + offset)
     }
 
     // step says what hoof foot is doing in bout b.

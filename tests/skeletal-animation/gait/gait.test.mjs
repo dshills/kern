@@ -192,6 +192,38 @@ test('motion is smooth', t => {
   }
 });
 
+// Hills put the prints of one animal on different slopes, so a leg can come
+// to full stretch on a hill that has passed on every ramp. The gait limits
+// the line from shoulder to fetlock without reporting it, and the elbow then
+// snaps, so the slack left in that line is measured too.
+test('no leg snaps on any hill or ramp', t => {
+  const rate = 480, run = targets[2][1], ground = [];
+  for (const grade of [-0.3, -0.2, -0.1, 0.1, 0.2, 0.3]) for (let i = 0; i < 20; i++) {
+    ground.push({kind: 'hill', grade, from: 0.23 * i, run: [0.3, 1, 2, 3][i % 4], seed: 10 + i});
+  }
+  for (const grade of [-0.3, -0.15, 0, 0.08, 0.15, 0.3]) for (let i = 0; i < 8; i++) ground.push({kind: 'ramp', grade, seed: 100 + i});
+  let jump = [0], slack = [Infinity];
+  for (const course of ground) {
+    const moments = play(run, course, Array.from({length: Math.ceil(timing(course).end * rate)}, (_, i) => i / rate));
+    const ws = moments.map(world), name = JSON.stringify(course);
+    assert.ok(moments.every(m => m.hooves.every(h => h.reached)), name);
+    ws.forEach((w, i) => {
+      if (i > 1) for (let j = 0; j < 29; j++) {
+        const change = size(w[j].at.map((x, k) => x - 2 * ws[i - 1][j].at[k] + ws[i - 2][j].at[k])) * rate;
+        if (change > jump[0]) jump = [change, name];
+      }
+      for (const top of [9, 14]) {
+        const [shoulder, elbow, , fetlock] = [0, 1, 2, 3].map(k => w[top + k].at);
+        const left = size(sub(elbow, shoulder)) + size(sub(fetlock, elbow)) - size(sub(fetlock, shoulder));
+        if (left < slack[0]) slack = [left, name];
+      }
+    });
+  }
+  t.diagnostic(`${ground.length} courses: largest change ${jump[0].toFixed(3)} m/s in 1/480 s (${jump[1]})`);
+  t.diagnostic(`least slack ${(1000 * slack[0]).toFixed(1)} mm (${slack[1]})`);
+  assert.ok(jump[0] < 0.25 && slack[0] > 0.005);
+});
+
 test('a seek gives the same bytes in any order', () => {
   const course = courses.hill, times = frames(course);
   for (const [target, run] of targets) {

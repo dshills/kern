@@ -71,9 +71,13 @@ right, at 0, 0.2, 0.5 and 0.7 of a stride. Each hoof is in the air for 0.38
 of a stride, and at least two are always down. On the flat a hind hoof
 lands within 35 mm of the print of the fore hoof on its side.
 
-The gait drives the cannon bone and pastern of a hind leg, and
-`std/ik` solves thigh and shank for the hock. In a fore leg it drives the
-upper arm and pastern, and solves forearm and cannon for the fetlock.
+The gait drives the cannon bone and foot of a hind leg, and `std/ik`
+solves thigh and shank for the hock. In a fore leg it drives the upper arm
+and foot, and solves forearm and cannon for the fetlock. The foot is the
+pastern and hoof, turned as one at the fetlock: skin it to that joint or
+to the tip, with the same result. It lies flat on the ground from landing
+to lift. To keep the fore legs short of full stretch, a walking trunk is
+60 mm lower than a standing one.
 Both ends of the trunk rise over their supporting leg twice a stride.
 
 Limits: the path is straight, the ground varies along z only, and a
@@ -82,4 +86,5 @@ allowed grade. Another rig should check `Reached`.
 
 Run `node --test tests/skeletal-animation/gait/gait.test.mjs` from the
 repository root. It measures hooves by forward kinematics on native and
-wasm32.
+wasm32. `hoof/hoof.test.mjs` and `attachment/attachment.test.mjs` beside it
+measure the skin.

@@ -1,0 +1,140 @@
+// Poses the real doe and returns where the skin of its hooves is, so that
+// hoof.test.mjs can send the same bytes to a native program and to a wasm32
+// library. Nothing here judges the result.
+//
+// A request is four f64s: grade, time, binding, 0. Binding 0 is the one that
+// binding.kern makes. Binding 1 is a control made here: hooves rigid on the
+// last joint of the leg, whose rotation the gait calls the sole. Binding 2
+// returns the bind mesh without posing it.
+//
+// A reply is a status (0 for success), the actor, 15 numbers for each hoof
+// (planted, reached, residual, target, normal, tip joint, its up axis) and
+// then the region and world position of every hoof vertex.
+module hoofcheck
+
+import "anatomy"
+import "binding"
+import "gait"
+import "std/geometry"
+import "std/pose"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+
+const REQUEST: usize = 4usize
+const VERTICES: usize = 976usize  // also written out in array types below
+const FIRST: usize = 64usize
+const REPLY: usize = 3968usize  // 64 + 976 * 4
+
+// part is the mesh part that holds hooves, and the nose.
+const part: usize = 2usize
+
+func is_leg(region: u8) -> bool { return region == 9u8 || region == 14u8 || region == 19u8 || region == 24u8 }
+
+func truth(b: bool) -> f64 {
+    if b { return 1.0f64 }
+    return 0.0f64
+}
+
+func put(reply: edit[]f64, at: usize, v: geometry.Vec3) {
+    reply[at] = v.x
+    reply[at + 1usize] = v.y
+    reply[at + 2usize] = v.z
+}
+
+func rigid(joint: u16) -> skin.Influence4 {
+    return skin.Influence4 { joints: [joint, 0u16, 0u16, 0u16], weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32] }
+}
+
+// evaluate returns 0, or the number of the step that failed.
+func evaluate(m: view[anatomy.Mesh], request: view[]f64, reply: edit[]f64) -> u32 {
+    for i in 0usize..REPLY { reply[i] = 0.0f64 }
+    var bind: [976]scene.Vertex = zero()
+    var regions: [976]u8 = zero()
+    first := m.Parts[part].FirstVertex
+    count := 0usize
+    for i in first..first + m.Parts[part].VertexCount {
+        if is_leg(m.Regions[i]) {
+            if count == VERTICES { return 1u32 }
+            bind[count] = m.Vertices[i]
+            regions[count] = m.Regions[i]
+            count = count + 1usize
+        }
+    }
+    if count != VERTICES { return 1u32 }
+
+    var skinned: [976]scene.Vertex = bind
+    var actor: geometry.Vec3 = zero()
+    if request[2] != 2.0f64 {
+        var points: [29]scene.Vec3 = zero()
+        var parents: [29]i32 = zero()
+        var joints: [29]skeleton.Joint = zero()
+        var locals: [29]skeleton.Local = zero()
+        var inverse: [29]geometry.Transform = zero()
+        var globals: [29]geometry.Transform = zero()
+        var palette: [29]geometry.Transform = zero()
+        var weights: [976]skin.Influence4 = zero()
+        for i in 0usize..anatomy.JointCount {
+            j := anatomy.Joint(i)
+            points[i] = j.Position
+            parents[i] = j.Parent
+        }
+        match binding.BindInto(points, parents, joints) { Err(e) => return 2u32; Ok(u) => { } }
+        match binding.WeightsInto(points, bind, regions, weights) { Err(e) => return 3u32; Ok(u) => { } }
+        if request[2] == 1.0f64 {
+            for i in 0usize..VERTICES { weights[i] = rigid(u16(regions[i]) + 4u16) }
+        }
+        match skeleton.bind_inverse_into(joints, inverse) { Err(e) => return 4u32; Ok(u) => { } }
+        var ground: gait.Ground = gait.Flat()
+        if request[0] != 0.0f64 { ground = gait.Ramp(request[0]) }
+        walk := gait.Walk(ground, 7u64, 4u32, 3.0f64, 4u32)
+        match gait.PoseInto(walk, joints, request[1], locals) {
+            Err(e) => return 5u32
+            Ok(now) => {
+                match skeleton.globals_into(joints, locals, globals) { Err(e) => return 6u32; Ok(u) => { } }
+                actor = now.Actor
+                put(reply, 1usize, actor)
+                for f in 0usize..4usize {
+                    h := now.Hooves[f]
+                    at := 4usize + 15usize * f
+                    reply[at] = truth(h.Planted)
+                    reply[at + 1usize] = truth(h.Reached)
+                    reply[at + 2usize] = h.Residual
+                    put(reply, at + 3usize, h.Target)
+                    put(reply, at + 6usize, h.Normal)
+                    put(reply, at + 9usize, globals[h.Joint].origin.add(actor))
+                    put(reply, at + 12usize, globals[h.Joint].y_axis)
+                }
+            }
+        }
+        match skin.palette_into(globals, inverse, palette) { Err(e) => return 7u32; Ok(u) => { } }
+        match skin.deform_into(bind, weights, palette, skinned) { Err(e) => return 8u32; Ok(u) => { } }
+    }
+    for i in 0usize..VERTICES {
+        at := FIRST + 4usize * i
+        reply[at] = f64(regions[i])
+        p := skinned[i].position
+        put(reply, at + 1usize, geometry.vec3(f64(p.x), f64(p.y), f64(p.z)).add(actor))
+    }
+    return 0u32
+}
+
+func mesh_size() -> usize { return size_of[anatomy.Mesh]() }
+
+contract { requires "mesh addresses mesh_size() aligned zeroed bytes that nothing else uses" }
+func build_raw(mesh: RawPtr[u8]) {
+    unsafe {
+        with m := ptr_edit(ptr_cast[anatomy.Mesh, u8](mesh)) { anatomy.Build(m) }
+    }
+}
+
+contract { requires "mesh was filled by build_raw, request and reply address REQUEST and REPLY aligned f64s, none overlap, and nothing else uses them during the call" }
+func run_raw(mesh: RawPtr[u8], request: RawPtr[f64], reply: RawPtr[f64]) {
+    unsafe {
+        with m := ptr_view(ptr_cast[anatomy.Mesh, u8](mesh)) {
+            with n := ptr_view_seq(request, REQUEST) {
+                with answer := ptr_edit_seq(reply, REPLY) { answer[0] = f64(evaluate(m, n, answer)) }
+            }
+        }
+    }
+}

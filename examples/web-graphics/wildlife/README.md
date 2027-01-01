@@ -71,5 +71,8 @@ sent once at setup. Run `uv run tests/skeletal-animation/clearing/run.py`
 to check slope, stack and payload limits independently.
 
 This is the CPU deformation baseline. The neck and legs use overlapping
-surfaces. The toe targets stay fixed during stance, but the actual heel
-can lift too early. Full-mesh contact qualification is still open.
+surfaces. The hoof and pastern rotate together at the fetlock. The
+[contact tests](../../../tests/skeletal-animation/hoof/hoof.test.mjs) track
+244 vertices per hoof at 120 Hz on flat ground and the 8% slope. The
+[attachment tests](../../../tests/skeletal-animation/attachment/attachment.test.mjs)
+check the hoof seam and leg deformation through the stride.

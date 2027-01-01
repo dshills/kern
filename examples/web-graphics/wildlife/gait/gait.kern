@@ -94,8 +94,7 @@ func check_joints(joints: view[]skeleton.Joint) -> Result[(), Error] {
 struct Wanted {
     tip: geometry.Vec3
     cannon: linalg.Quat  // knee or hock to fetlock. Only hind legs use it.
-    pastern: linalg.Quat  // fetlock to tip
-    sole: linalg.Quat
+    foot: linalg.Quat  // fetlock to tip and the sole: pastern and hoof turn as one
     fold: f64  // 0 to 1 while the hoof is carried forward
 }
 
@@ -111,16 +110,18 @@ func elbow(shoulder: geometry.Vec3, goal: geometry.Vec3, a: f64, b: f64) -> geom
     return shoulder.add(axis.scale(along)).add(back.scale(aside))
 }
 
-// place_leg writes the five joints below body and returns the error of the
-// hoof. Fore legs fold at the elbow and knee over a driven pastern. Hind legs
-// fold at the stifle and hock over a driven cannon bone and pastern.
+// place_leg turns the top four joints of a leg below body and returns the
+// error of the hoof. Fore legs fold at the elbow and knee over a driven foot.
+// Hind legs fold at the stifle and hock over a driven cannon bone and foot.
+// The tip joint keeps its bind rotation, so the hoof cannot come away from
+// the pastern.
 func place_leg(joints: view[]skeleton.Joint, locals: edit[]skeleton.Local, top: usize, fore: bool, body: skeleton.Local, want: Wanted) -> Result[ik.Solution, ik.Error] {
     b1 := joints[top + 1usize].bind.translation
     b2 := joints[top + 2usize].bind.translation
     b3 := joints[top + 3usize].bind.translation
     b4 := joints[top + 4usize].bind.translation
     forward := geometry.vec3(0.0f64, 0.0f64, -1.0f64)
-    fetlock := want.tip.subtract(want.pastern.rotate(b4))
+    fetlock := want.tip.subtract(want.foot.rotate(b4))
 
     var above: skeleton.Local = body
     var chain: ik.Chain = ik.Chain { root: top, mid: top + 1usize, tip: top + 2usize }
@@ -129,7 +130,7 @@ func place_leg(joints: view[]skeleton.Joint, locals: edit[]skeleton.Local, top: 
         // A nearly straight forearm and cannon share the work with the
         // shoulder, which would otherwise have to hold still.
         shoulder := under(body, locals[top])
-        reach := b2.add(b3).length() * (1.0f64 - 0.24f64 * want.fold)
+        reach := b2.add(b3).length() * (1.0f64 - 0.14f64 * want.fold)
         bend := elbow(shoulder.translation, fetlock, b1.length(), reach)
         locals[top].rotation = ik.swing(linalg.Quat.identity(), b1, ik.unit(body.rotation.conjugate().rotate(bend.subtract(shoulder.translation))))?
         above = under(body, locals[top])
@@ -146,8 +147,7 @@ func place_leg(joints: view[]skeleton.Joint, locals: edit[]skeleton.Local, top: 
                 locals[chain.tip].rotation = bone.conjugate().mul(want.cannon)
                 bone = want.cannon
             }
-            locals[top + 3usize].rotation = bone.conjugate().mul(want.pastern)
-            locals[top + 4usize].rotation = want.pastern.conjugate().mul(want.sole)
+            locals[top + 3usize].rotation = bone.conjugate().mul(want.foot)
             return Ok(solved)
         }
     }
@@ -158,7 +158,9 @@ struct Body { root: skeleton.Local; chest: linalg.Quat; slope: f64 }
 
 // carry places the trunk over the ground below the four legs. Each end rises
 // over its supporting leg, twice in a stride, and the trunk sways and rolls
-// over the side that carries it. Breathing goes on at rest.
+// over the side that carries it. Breathing goes on at rest. A walking trunk is
+// 60 mm lower: with the foot flat to the end of stance, a fore leg needs that
+// to reach back to it, and a leg at full stretch snaps.
 func carry(p: Plan, b: Bout, t: f64, activity: f64, joints: view[]skeleton.Joint, actor: geometry.Vec3, fore_z: f64, hind_z: f64) -> Body {
     low := p.Ground.height(actor.z + hind_z) - actor.y
     high := p.Ground.height(actor.z + fore_z) - actor.y
@@ -168,7 +170,7 @@ func carry(p: Plan, b: Bout, t: f64, activity: f64, joints: view[]skeleton.Joint
     hip_rise := 0.009f64 * wave(2.0f64 * (b.at - lead[HindLeft] - 0.69f64))
     breath := 0.002f64 * wave(0.28f64 * t + p.chance(0usize, 0u32, 3i64))
     sway := -wave(b.at - 0.79f64) * activity
-    rise := activity * (0.5f64 * (chest_rise + hip_rise) - 0.03f64) + breath
+    rise := activity * (0.5f64 * (chest_rise + hip_rise) - 0.06f64) + breath
     nod := activity * (chest_rise - hip_rise) / (hind_z - fore_z)
     hips := -0.035f64 * activity * wave(b.at - lead[HindLeft] - swing)
     chest := -0.03f64 * activity * wave(b.at - lead[ForeLeft] - swing)
@@ -236,16 +238,16 @@ func PoseInto(p: Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skeleton
         target := geometry.vec3(tips[foot].x + where.x, p.Ground.height(z) + clearance * now.lift * air, z)
 
         // behind is how far the hoof trails the place it stands at rest. As
-        // the body passes over it the cannon and pastern lean forward. In the
-        // air the hock folds the other way, which also keeps the thigh low.
+        // the body passes over it a hind cannon leans forward. In the air the
+        // hock folds the other way, which also keeps the thigh low. The
+        // foot stays flat through stance: the skin of the hoof follows the
+        // fetlock, so any pitch there would lift the heel off the ground.
         ground := linalg.atan2_f64(p.Ground.grade_at(z), 1.0f64)
         behind := target.z - actor.z - tips[foot].z
-        roll := -0.8f64 * ease(behind - 0.03f64, 0.25f64)
         want := Wanted {
             tip: target.subtract(actor),
             cannon: about_x(ground - 1.3f64 * behind + 0.25f64 * air),
-            pastern: about_x(ground + roll - 0.5f64 * air),
-            sole: about_x(ground - 0.9f64 * air),
+            foot: about_x(ground - 0.7f64 * air),
             fold: air,
         }
         var above: skeleton.Local = body.root

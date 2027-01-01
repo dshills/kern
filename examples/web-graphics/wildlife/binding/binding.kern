@@ -68,7 +68,9 @@ func leg(points: view[]scene.Vec3, y: f32, base: u16) -> skin.Influence4 {
         d := points[i+k].y - y
         if d < 0.070f32 { return blend(base+u16(k)-1u16, base+u16(k), smooth(d, 0.070f32)) }
     }
-    // The ankle rotates the whole hoof. The last landmark is its tip.
+    // The fetlock carries pastern and hoof as one rigid piece, so the coat
+    // cannot part from the hoof. The pose must keep it level in stance. The
+    // last landmark is the tip, for contact, and moves no skin.
     return blend(base+2u16, base+3u16, smooth(points[i+3usize].y + 0.035f32 - y, 0.035f32))
 }
 

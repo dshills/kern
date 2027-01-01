@@ -1,0 +1,8 @@
+// The wasm32 side of hoof.test.mjs. The host owns the memory.
+module hoofcheck
+
+extern "C" func request_numbers() -> u32 { return u32(REQUEST) }
+extern "C" func reply_numbers() -> u32 { return u32(REPLY) }
+extern "C" func mesh_bytes() -> u32 { return u32(mesh_size()) }
+extern "C" func build(mesh: RawPtr[u8]) { build_raw(mesh) }
+extern "C" func run(mesh: RawPtr[u8], request: RawPtr[f64], reply: RawPtr[f64]) { run_raw(mesh, request, reply) }
