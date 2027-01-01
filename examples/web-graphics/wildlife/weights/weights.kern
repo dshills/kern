@@ -1,0 +1,98 @@
+module weights
+import "anatomy"
+import "std/scene"
+import "std/skin"
+
+// Reuse one compact indexed mesh across all five materials.
+struct Scratch {
+    shares: [16000]f64
+    bands: [32000]u8
+    remap: [16000]u32
+    vertices: [16000]scene.Vertex
+    indices: [96000]u32
+}
+
+func Share(influence: skin.Influence4, joint: usize) -> f64 {
+    sum := 0.0f64
+    for i in 0usize..4usize {
+        if usize(influence.joints[i]) == joint { sum = sum + f64(influence.weights[i]) }
+    }
+    return sum / skin.weight_sum(influence)
+}
+
+// The mean is the interpolated weight at the triangle centroid.
+func Band(mean: f64) -> u8 {
+    if mean == 0.0f64 { return 0u8 }
+    if mean < 0.25f64 { return 1u8 }
+    if mean < 0.50f64 { return 2u8 }
+    if mean < 0.75f64 { return 3u8 }
+    return 4u8
+}
+
+func Color(band: usize) -> scene.Vec3 {
+    colors := [scene.rgb(0.045f32,0.055f32,0.085f32), scene.rgb(0.04f32,0.22f32,0.95f32),
+        scene.rgb(0.02f32,0.80f32,0.70f32), scene.rgb(1.0f32,0.76f32,0.035f32),
+        scene.rgb(1.0f32,0.075f32,0.015f32)]
+    return colors[band]
+}
+
+// body is the unmodified result of anatomy.Build. The two slices follow
+// its vertex order. The actor group must already exist.
+func Draw(s: edit[scene.Writer], body: view[anatomy.Mesh], posed: view[]scene.Vertex,
+    influences: view[]skin.Influence4, joint: usize, setup: bool, work: edit[Scratch]) -> Result[(), scene.Error] {
+    n := body.VertexCount
+    if joint >= anatomy.JointCount || len(posed) != n || len(influences) != n { return Err(scene.Error.Invalid) }
+    match skin.validate(influences, anatomy.JointCount) {
+        Err(e) => return Err(scene.Error.Invalid)
+        Ok(u) => {}
+    }
+    for i in 0usize..n { work.shares[i] = Share(influences[i], joint) }
+    for p in body.Parts {
+        for t in 0usize..(p.IndexCount/3usize) {
+            start := p.FirstIndex + 3usize*t
+            total := 0.0f64
+            for k in 0usize..3usize {
+                total = total + work.shares[p.FirstVertex + usize(body.Indices[start+k])]
+            }
+            work.bands[start/3usize] = Band(total/3.0f64)
+        }
+    }
+    for b in 0usize..5usize {
+        for i in 0usize..n { work.remap[i] = 0u32 }
+        nv := 0usize
+        ni := 0usize
+        for p in body.Parts {
+            for t in 0usize..(p.IndexCount/3usize) {
+                start := p.FirstIndex + 3usize*t
+                if work.bands[start/3usize] != u8(b) { continue }
+                for k in 0usize..3usize {
+                    src := p.FirstVertex + usize(body.Indices[start+k])
+                    // Store index + 1 so zero means unseen.
+                    if work.remap[src] == 0u32 {
+                        work.vertices[nv] = posed[src]
+                        nv = nv + 1usize
+                        work.remap[src] = u32(nv)
+                    }
+                    work.indices[ni] = work.remap[src] - 1u32
+                    ni = ni + 1usize
+                }
+            }
+        }
+        // v1 requires nonempty geometry. Clear a previously occupied band
+        // with a zero-area triangle at an existing vertex.
+        if ni == 0usize {
+            for k in 0usize..3usize {
+                work.vertices[k] = posed[0usize]
+                work.indices[k] = 0u32
+            }
+            nv = 3usize
+            ni = 3usize
+        }
+        shape := scene.geometry(10u32+u32(b))
+        finish := scene.material(20u32+u32(b))
+        s.indexed(shape, work.vertices[:nv], work.indices[:ni])?
+        s.standard(finish, Color(b), 0.85f32, 0.0f32)?
+        if setup { s.mesh(scene.node(30u32+u32(b)), scene.node(1u32), shape, finish)? }
+    }
+    return Ok(())
+}

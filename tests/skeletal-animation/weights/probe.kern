@@ -1,0 +1,44 @@
+module probe
+import "anatomy"
+import "binding"
+import "weights"
+import "std/geometry"
+import "std/scene"
+import "std/skin"
+
+struct State {
+    influences: [16000]skin.Influence4
+    posed: [16000]scene.Vertex
+    body: anatomy.Mesh
+    work: weights.Scratch
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if f.setup {
+        anatomy.Build(st.body)
+        n := st.body.VertexCount
+        var points: [29]scene.Vec3 = zero()
+        var palette: [29]geometry.Transform = zero()
+        for i in 0usize..29usize {
+            points[i] = anatomy.Joint(i).Position
+            palette[i] = geometry.Transform.translation(geometry.vec3(0.0f64, f64(i)*0.001f64, 0.0f64))
+        }
+        match binding.WeightsInto(points, st.body.Vertices[:n], st.body.Regions[:n], st.influences) {
+            Err(e) => return Err(scene.Error.Application)
+            Ok(u) => {}
+        }
+        match skin.deform_into(st.body.Vertices[:n], st.influences[:n], palette, st.posed[:n]) {
+            Err(e) => return Err(scene.Error.Application)
+            Ok(u) => {}
+        }
+        s.group(scene.node(1u32), scene.root())?
+        s.camera(scene.node(5u32), f.eye, f.target, 0.58f32, 0.025f32, 65.0f32)?
+    }
+    count := st.body.VertexCount
+    return weights.Draw(s, st.body, st.posed[:count], st.influences[:count], usize(f.tick), f.setup, st.work)
+}
+
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
