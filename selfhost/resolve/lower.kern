@@ -368,8 +368,8 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
                 separate = program.separate_libraries(numbering)
             }
             program.renumber(numbering, stride)
+            program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs, separate, numbering)
         }
-        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs, separate)
     } else {
         if g.codegen_jobs > 1usize {
             plan := program.clean_plan(options, g.codegen_target.as_view(), g.codegen_jobs)

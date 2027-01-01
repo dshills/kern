@@ -9,10 +9,10 @@
 module ir
 import "std/str"
 
-struct Numbering nocopy { funcs: Vec[str.String]; layouts: Vec[str.String]; located_prefix: usize; separate: Option[bool] }
+struct Numbering nocopy { proofs: ProofCache; funcs: Vec[str.String]; layouts: Vec[str.String]; located_prefix: usize; separate: Option[bool] }
 
 func NewNumbering() -> Numbering {
-    return Numbering { funcs: Vec[str.String].new(), layouts: Vec[str.String].new(), located_prefix: 0usize, separate: None }
+    return Numbering { proofs: empty_proofs(), funcs: Vec[str.String].new(), layouts: Vec[str.String].new(), located_prefix: 0usize, separate: None }
 }
 
 // Map each name to the slots that used it, in ascending order.

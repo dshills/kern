@@ -250,6 +250,12 @@ C symbol still produces a link error.
 [structural_edits.py](../bench/dev/structural_edits.py) compares two
 compilers on such edits and checks that their replies agree.
 
+Worker sessions can reuse bounds proofs for large unchanged functions.
+Kern validates the new IR first, then compares the instructions, slots,
+parameters, labels, arguments and layout information used by the proof
+engine. A mismatch triggers fresh analysis. Proofs stay in memory for
+the session. Detailed bounds reports always run the analysis again.
+
 Use an absolute path to a trusted worker. Each application or test session
 starts helpers on demand and retains up to eight until the session closes.
 To limit memory use, set `KERN_CODEGEN_JOBS=4` for the previous limit or

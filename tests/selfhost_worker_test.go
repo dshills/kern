@@ -238,6 +238,39 @@ func TestSelfhostDevLLVMWorker(t *testing.T) {
 		t.Skip("clang not available")
 	}
 
+	t.Run("bounds-after-layout-edit", func(t *testing.T) {
+		dir := t.TempDir()
+		w := newFakeLLVMWorker(t)
+		t.Setenv("KERN_LLVM_WORKER", w.path)
+		// Keep the index instruction identical while changing the fixed
+		// array length. The loop-free body is large enough for proof reuse.
+		write := func(size, index int) int {
+			t.Helper()
+			src := fmt.Sprintf("module app\nfunc main() {\n xs := zero[[%d]u64]()\n n := 0u64\n%s print_u64(n + xs[%dusize])\n}\n",
+				size, strings.Repeat(" n = n + 1u64\n", 100), index)
+			if err := os.WriteFile(filepath.Join(dir, "app.kern"), []byte(src), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Index(src, "xs[")
+		}
+		write(8, 7)
+		dev := nativeDev(t, dir, "--stdio", "app.kern")
+		expectWorkerRun(t, dev, "100", false)
+		for _, edit := range [][2]int{{7, 7}, {8, 8}} {
+			start := write(edit[0], edit[1])
+			r := dev("run")
+			if r.Result == nil || r.Result.Run == nil {
+				t.Fatalf("missing run: %+v", r)
+			}
+			if r.OK || r.Result.Run.Outcome != "trap" ||
+				r.Result.Run.Trap.Kind != "bounds" || r.Result.Run.Trap.Span.Start != start || !strings.Contains(r.Result.Run.Stderr, `"line":105,`) {
+				t.Fatalf("edit %v expected bounds trap on line 105, got %+v %v", edit, r.Result.Run, r.Diagnostics)
+			}
+			write(8, 7)
+			expectWorkerRun(t, dev, "100", false)
+		}
+	})
+
 	t.Run("edits-and-cache", func(t *testing.T) {
 		dir := t.TempDir()
 		w := newFakeLLVMWorker(t)

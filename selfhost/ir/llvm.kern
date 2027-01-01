@@ -495,7 +495,7 @@ impl Function {
         }
     }
 
-    func emit_function(view self, id: usize, o: edit[str.String], layouts: view[Vec[Layout]], funcs: view[Vec[Function]], unaligned: bool, split: bool, imported: bool, hint: bool, split_sites: bool, unit_zero: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
+    func emit_function(view self, cache: view[ProofCache], id: usize, o: edit[str.String], layouts: view[Vec[Layout]], funcs: view[Vec[Function]], unaligned: bool, split: bool, imported: bool, hint: bool, split_sites: bool, unit_zero: bool, options: HostedCode, location: usize, files: view[Vec[File]], names: view[Vec[DebugName]], info: edit[DebugInfo], sites: view[CallSites]) {
         if self.CName.len() != 0usize && (!options.Wasm || self.Root) {
             self.c_bridge(id, o, split, layouts, options)
             if self.Imported { return }
@@ -630,7 +630,7 @@ impl Function {
         if profile { profile_entry(o, location) }
         o.push_str("  br label %b0\n")
         i = 0usize
-        proofs := self.bounds(layouts)
+        proofs := cache.solve(id, self, layouts)
         omit := self.memset_only(layouts)
         limits := self.inline_limits(layouts, options)
         latch := self.unroll_latch(layouts, options)
@@ -861,7 +861,7 @@ impl Program {
                 hint := part.small && self.Funcs.get(i).code.len() <= HelperSteps
                 with text := part.bodies.get(slot - 1usize).lock() {
                     if text.len() == 0usize {
-                        self.Funcs.get(i).emit_function(i, text, self.Layouts, self.Funcs, unaligned, true, true, hint, false, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
+                        self.Funcs.get(i).emit_function(part.proofs, i, text, self.Layouts, self.Funcs, unaligned, true, true, hint, false, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
                     }
                     if local {
                         o.push_str("define hidden ")
@@ -871,7 +871,7 @@ impl Program {
                 i = i + 1usize
                 continue
             }
-            self.Funcs.get(i).emit_function(i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), part.split_sites, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
+            self.Funcs.get(i).emit_function(part.proofs, i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), part.split_sites, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
         }
         o.push_str(info.nodes.as_view())

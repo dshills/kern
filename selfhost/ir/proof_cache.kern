@@ -1,0 +1,104 @@
+// Session-only reuse for large debug bodies. Validation and detailed
+// proof reporting always run independently of this cache.
+module ir
+
+struct ProofRow nocopy {
+    params: usize
+    code: Vec[Step]
+    slots: Vec[Slot]
+    labels: Vec[usize]
+    args: Vec[usize]
+    bits: Vec[bool]
+}
+
+func empty_proof() -> ProofRow {
+    return ProofRow { params: 0usize, code: Vec[Step].new(), slots: Vec[Slot].new(),
+        labels: Vec[usize].new(), args: Vec[usize].new(), bits: Vec[bool].new() }
+}
+
+func proof_ids_match(a: view[]usize, b: view[]usize) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+impl ProofRow {
+    func matches(view self, fn: view[Function]) -> bool {
+        if self.params != fn.params || self.code.len() != fn.code.len() || self.slots.len() != fn.Slots.len() { return false }
+        for i in 0usize..self.code.len() { if self.code.as_view()[i] != fn.code.as_view()[i] { return false } }
+        for i in 0usize..self.slots.len() { if self.slots.as_view()[i] != fn.Slots.as_view()[i] { return false } }
+        return proof_ids_match(self.labels.as_view(), fn.labels.as_view()) && proof_ids_match(self.args.as_view(), fn.Args.as_view())
+    }
+
+    func solve(edit self, fn: view[Function], layouts: view[Vec[Layout]]) -> Vec[bool] {
+        if !self.matches(fn) {
+            self.params = fn.params
+            self.code.clear()
+            self.code.extend(fn.code.as_view())
+            self.slots.clear()
+            self.slots.extend(fn.Slots.as_view())
+            self.labels.clear()
+            self.labels.extend(fn.labels.as_view())
+            self.args.clear()
+            self.args.extend(fn.Args.as_view())
+            self.bits = fn.bounds(layouts)
+        }
+        result := Vec[bool].new()
+        result.extend(self.bits.as_view())
+        return result
+    }
+}
+
+struct ProofCache nocopy {
+    key: Vec[usize]
+    slots: Vec[usize]
+    rows: Vec[Mutex[ProofRow]]
+}
+
+func empty_proofs() -> ProofCache {
+    return ProofCache { key: Vec[usize].new(), slots: Vec[usize].new(), rows: Vec[Mutex[ProofRow]].new() }
+}
+
+impl ProofCache {
+    func prepare(edit self, program: view[Program]) {
+        // Layout dependencies of solve_bounds and guarded_proofs include
+        // sequence kinds, fixed lengths, Unpack ranges and word width.
+        key := Vec[usize].new()
+        for layout in program.Layouts.as_view() {
+            key.push(layout.Kind)
+            key.push(layout.Count)
+            if layout.Narrow { key.push(1usize) } else { key.push(0usize) }
+            key.push(layout.Starts.len())
+            key.extend(layout.Starts.as_view())
+        }
+        if !proof_ids_match(self.key.as_view(), key.as_view()) { self.rows.clear() }
+        self.key = key
+        // Slot order is a lookup hint. Each worker still compares the
+        // complete function inputs before using any saved bit.
+        self.slots.clear()
+        count := 0usize
+        remaining := 16384usize
+        for fn in program.Funcs.as_view() {
+            slot := 0usize
+            steps := fn.code.len()
+            if !fn.Omitted && !fn.Imported && steps >= 256usize && steps <= remaining {
+                for s in fn.code.as_view() {
+                    if bounds_check(s.op) {
+                        remaining = remaining - steps
+                        count = count + 1usize
+                        slot = count
+                        break
+                    }
+                }
+            }
+            self.slots.push(slot)
+        }
+        while self.rows.len() > count { self.rows.pop() }
+        while self.rows.len() < count { self.rows.push(Mutex[ProofRow].new(empty_proof())) }
+    }
+
+    func solve(view self, id: usize, fn: view[Function], layouts: view[Vec[Layout]]) -> Vec[bool] {
+        if self.slots.len() == 0usize || self.slots.as_view()[id] == 0usize { return fn.bounds(layouts) }
+        with row := self.rows.get(self.slots.as_view()[id] - 1usize).lock() { return row.solve(fn, layouts) }
+    }
+}

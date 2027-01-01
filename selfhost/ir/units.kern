@@ -25,6 +25,7 @@ struct UnitPlan { Count: usize; Small: bool }
 struct UnitHelpers nocopy { reductions: str.String; bodies: str.String }
 
 struct Partition nocopy {
+    proofs: ProofCache
     count: usize
     prune: bool // Drop helpers that the unit never uses.
     small: bool // Recover whole-module inlining despite the split.
@@ -56,7 +57,7 @@ func clean_unit_count(total: usize, jobs: usize, optimized: bool, target: view[]
 }
 
 func partition(count: usize) -> Partition {
-    return Partition { count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
+    return Partition { proofs: empty_proofs(), count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
         helpers: None, slots: Vec[usize].new(), bodies: Vec[Mutex[str.String]].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
@@ -271,7 +272,7 @@ impl Program {
         return separate
     }
 
-    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize, separate: bool) {
+    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize, separate: bool, last: edit[Numbering]) {
         self.trim_object_sources()
         count := DebugObjectCount(self.Funcs.len(), worker_jobs)
         // Even medium programs need enough slots for application bodies
@@ -294,7 +295,12 @@ impl Program {
         // cached unit the scan costs more than it saves on small edits.
         part.prune = count > 1usize && !options.Optimized && !options.DebugInfo && !options.Profile
         part.split_sites = count > 1usize && self.Entry < self.Funcs.len() && !options.Optimized && !options.DebugInfo && !options.Profile && !options.Freestanding && !options.Wasm
+        if worker_jobs != 0usize {
+            part.proofs = replace(last.proofs, empty_proofs())
+            part.proofs.prepare(self)
+        }
         self.emit_units(units, options, trim_prefix, target, part, Vec[Expansion].new(), worker_jobs)
+        if worker_jobs != 0usize { last.proofs = replace(part.proofs, empty_proofs()) }
     }
 
     func llvm_unit(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, unit: usize, part: view[Partition], sites: view[CallSites]) {

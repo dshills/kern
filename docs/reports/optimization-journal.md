@@ -5107,3 +5107,68 @@ Every kload edit and revert won on both machines. Stream-limit and
 Linux krg body edits were mixed. The 10 ms goal remains open.
 Focused bounds, budget, worker, parallel, dev and trap checks passed
 on both hosts, with JIT exercised on M4. The stage0 hash matched.
+
+## 2027-01-01 · Reuse bounds proofs across worker edits
+
+Baseline `5172f2c4`. A worker object hit still paid for proving bounds
+while generating LLVM text for comparison. Keep the proof bits for large
+validated bodies in the numbering session. Only consider bodies with
+at least 256 steps and a bounds operation, up to 16,384 selected steps
+per generation. Function position selects a candidate. No names, hashes,
+file timestamps or test outcomes establish equality.
+
+Compare all steps (including spans), slots, parameter count, labels and
+argument indices exactly. Invalidate rows on a change to the sequence
+of layout kinds, array counts, target widths or variant starts. Check
+these inputs against solve_bounds, guarded_proofs and their callees when
+extending the solver. Each parallel writer gets its own result vector.
+The prototype stored cache slots on every IR function. Moving them into
+the partition keeps the state local to emission. The cost is retained
+IR copies and an extra comparison for eligible bodies.
+
+Median wall ms, 16 alternating pairs after warmup, structural_edits.py
+--clean, Linux 9800X3D native LLVM and LLD workers, M4 Pro LLVM worker
+and prewarmed JIT. Candidate and reference used the same object counts.
+
+| Edit | Linux | M4 Pro |
+| --- | ---: | ---: |
+| kload-add | 11.75 → 10.11 | 12.11 → 9.95 |
+| stream-limit | 11.11 → 10.80 | 11.14 → 10.82 |
+| krg body | 13.34 → 13.21 | 13.65 → 13.28 |
+| krg helper | 13.97 → 13.87 | 13.55 → 13.43 |
+
+All kload edits and reverts won on both machines. M4 kload revert
+still took 10.05 ms. The krg helper comparison was mixed, including
+a slower M4 revert (13.27 → 13.66). Six paired fresh sessions gave
+stream-log 292.30 → 290.64 and kload 99.01 → 97.69 on Linux,
+1221.56 → 1217.50 for stream-log and 101.49 →
+100.55 for kload on M4. No clear first-request change.
+
+Eight pairs of additional krg edits including a live layout, generic
+specialization, deletion, failure and invalid syntax agreed on verdicts,
+selection and diagnostics. Timing was mixed. Linux generic edits took
+15.05 → 15.26 ms, M4 13.48 → 13.31. Six fresh sessions on the compiler
+running front.test_bad_lexeme took 618.65 → 623.04 ms on Linux and
+381.05 → 395.89 on M4. A subsequent test body edit took 257.51 →
+258.30 and 180.90 → 180.99. A 12-pair M4 repeat gave 393.98 → 404.52
+initial and 182.75 → 181.25 edited. This warrants watching first
+requests in larger projects.
+
+The layout and instruction regression checks exercise a proven fixed
+array access, shorten the array or change the index, then revert each
+edit. Both native workers reported the bounds trap at the expected
+source span and line. The internal test also checks a cached row and
+its removal. Both hosts reproduced the compiler byte for byte and
+passed 219 internal tests per mode, focused bounds, budget, worker,
+parallel, callback and trap tests. M4 covered JIT. Debug allocation
+reports showed zero live allocations. Native kload and stream-log
+binaries matched their fixture bytes before, during and after each edit.
+Go seed check, bootstrap input hash and test package lint passed.
+
+A nine-round rotation compared baseline, bounded reuse and disabling
+reuse entirely if eligible bodies exceeded the budget. Compiler initial
+requests measured 643.89 / 637.72 / 625.09 on Linux and 397.36 / 394.84 /
+395.95 on M4. Edits measured 257.17 / 257.94 / 264.85 and 187.04 /
+185.57 / 182.58. The earlier first-request regression did not repeat
+consistently, and the all-or-nothing policy lost on Linux edits. Keep
+bounded reuse. The broader 10 ms target remains open.

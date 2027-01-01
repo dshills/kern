@@ -1,0 +1,41 @@
+module ir
+import "std/str"
+
+func test_proof_cache_invalidation() {
+    p := New()
+    p.Files.push(Source("test.kern", ""))
+    array := NewLayout(Fixed, "array", 8usize, false)
+    array.Fields.push(Byte)
+    p.Layouts.push(array)
+    fn := NewFunction(str.String.from("demo.index"), 0usize, Void, 1usize)
+    fn.borrow_slot(1usize, Aggregate)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    for i in 0usize..256usize { fn.literal(U64, u64(i), false, at) }
+    addr := fn.emit(Op(SlotAddr, Aggregate, 0usize, 0usize, 0usize, at))
+    index := fn.literal(U64, 7u64, false, at)
+    access := fn.emit(Op(IndexPtr, Byte, addr, index, 0usize, at))
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    expect(fn.validate(p))
+    p.Funcs.push(fn)
+    cache := empty_proofs()
+    for size in [8usize, 8usize, 7usize, 8usize] {
+        with layout := p.Layouts.at(0usize) { layout.Count = size }
+        cache.prepare(p)
+        expect(cache.rows.len() == 1usize)
+        saved := cache.solve(0usize, p.Funcs.get(0usize), p.Layouts)
+        expect(saved.as_view()[access] == (size == 8usize))
+        with row := cache.rows.get(0usize).lock() { expect(row.matches(p.Funcs.get(0usize))) }
+    }
+    with body := p.Funcs.at(0usize) {
+        with s := body.code.at(index) { s.magnitude = 8u64 }
+    }
+    cache.prepare(p)
+    with row := cache.rows.get(0usize).lock() { expect(!row.matches(p.Funcs.get(0usize))) }
+    changed := cache.solve(0usize, p.Funcs.get(0usize), p.Layouts)
+    expect(!changed.as_view()[access])
+    with body := p.Funcs.at(0usize) { body.Omitted = true }
+    cache.prepare(p)
+    expect(cache.rows.len() == 0usize)
+}
