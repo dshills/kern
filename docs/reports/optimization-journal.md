@@ -6485,3 +6485,54 @@ vectorization at ordinary joins. Next investigate repeated optimization
 within large callers. Linux InstCombine alone accounted for 537 summed
 ms in the traced generated build, compared with 217 for SLP. These are
 overlapping worker times and cannot be subtracted from wall time.
+
+## 2027-01-01 · Repeated arrays inside larger records
+
+Inspected the large callers from the LLVM traces. In a scratch replay of
+split IR, passed the address of an immediately loaded local to direct
+procedures and copied the value at callee entry. Tried flat records of
+two or more words (1,024 sites) and three or more (768). Neither
+matched any sites in krg or kawk. Twelve rotating rounds after two
+warmups, including the wrapper copying units. Linux generated wall ms
+302.36 → 298.65 / 301.06, chained build 297.60 → 295.37 / 301.48.
+M4 generated 446.63 → 457.17 / 450.68, chained build 446.60 → 464.67 /
+457.68. Discarded. Too little benefit to justify changing how value
+arguments are passed. On Mac the first scratch .app filenames exited
+137. Verified the copied executable with an ordinary filename and used
+ordinary output paths throughout the timed runs.
+
+The existing shuffle optimization missed an array nested in a larger
+record when the array itself fit exactly within the 128-byte cutoff.
+The parent already has destination storage. Allow a single-use fixed
+array in that parent to use the same two shuffle stores if all existing
+eligibility checks pass, including consecutive reads of the same local,
+no ownership, no padding and the lane limits. The first possible shape
+has two 8-lane stores of 64-bit words. Standalone values, debug emission
+and the calling convention are unchanged.
+
+Alternating whole builds on the isolated 57aaa296 compiler inputs with
+warm runtime support. The initial prototype allowed other small repeated
+arrays too. The final version restricts the exception to shuffle-eligible
+arrays in optimized builds. Both emitted identical generated LLVM.
+Twelve pairs after two warmups in the first pass and 16 more starting
+in reverse order on the final compiler. Verified 12749891652333117353
+for scale one and 2668303414855674890 for the 2,000-seed chain each time.
+
+| Median ms (wins) | Prototype | Final |
+| --- | --- | --- |
+| Linux scale one build | 288.29 → 280.42 (11) | 289.84 → 281.88 (14) |
+| Linux chained build | 289.41 → 285.10 (8) | 285.09 → 283.32 (10) |
+| Linux chained execution | 127.94 → 127.56 (9) | 127.64 → 127.87 (5) |
+| M4 scale one build | 431.04 → 428.78 (5) | 384.77 → 370.44 (9) |
+| M4 chained build | 464.11 → 449.25 (9) | 338.41 → 338.25 (10) |
+| M4 chained execution | 197.29 → 195.03 (8) | 167.09 → 167.51 (9) |
+
+Keep for the reproducible Linux scale-one build improvement. No
+consistent runtime gain. Mac was busy (one-minute load 28.88 at the
+start of the final run), so no Mac speed claim. No M1 run. On each host
+kawk, ksort and krg produced byte-identical executables. Of the 614
+emission comparisons only scale one changed, with four additional
+shuffles. Both hosts passed byte-identical compiler rebuilds, 233 tests
+in each mode and five targeted Go tests. Re-ran all three repeated
+array tests after sharing the fixture checks. Local Go seed and input
+hash passed.

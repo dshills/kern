@@ -69,15 +69,44 @@ func main() {
     println()
 }
 `
+	checkRepeatedShuffle(t, src, "9-23", "1-23", "4-56", "", "store <12 x i64> %repeat.")
+}
+
+// The array alone is exactly 128 bytes. Only the enclosing record uses
+// a bulk return. Check that both surrounding fields survive the stores.
+func TestSelfhostRepeatedArrayNested(t *testing.T) {
+	const src = `module main
+struct Pair { a: u64; b: i64 }
+struct Block { first: u64; rows: [8]Pair; last: u64 }
+func fill(r: Pair, other: Pair) -> Block {
+    return Block { first: 7u64, rows: [r, r, r, r, r, r, r, r], last: 8u64 }
+}
+func main() {
+    block := fill(Pair { a: 1u64, b: -2i64 }, Pair { a: 3u64, b: -4i64 })
+    block.rows[0usize].a = 9u64
+    print_u64(block.first)
+    for i in 0usize..8usize {
+        print_u64(block.rows[i].a)
+        print_i64(block.rows[i].b)
+    }
+    print_u64(block.last)
+    println()
+}
+`
+	checkRepeatedShuffle(t, src, "79-2", "1-2", "3-4", "8", "store <8 x i64> %repeat.")
+}
+
+func checkRepeatedShuffle(t *testing.T, src, first, pair, other, end, store string) {
+	t.Helper()
 	dir, write, _ := selfhostJSONProject(t)
 	for _, mixed := range []bool{false, true} {
-		program, last := src, "1-23"
+		program, last := src, pair
 		if mixed {
 			program = strings.Replace(src, ", r]", ", other]", 1)
-			last = "4-56"
+			last = other
 		}
 		write("main.kern", program)
-		want := "9-23" + strings.Repeat("1-23", 6) + last + "\n"
+		want := first + strings.Repeat(pair, 6) + last + end + "\n"
 		for _, mode := range []string{"--opt=debug", "--opt=release", "--engine=interp"} {
 			if got := string(sourceCommand(t, dir, nil, 0, "run", mode, "main.kern")); got != want {
 				t.Fatalf("%s mixed=%v got %q, want %q", mode, mixed, got, want)
@@ -89,7 +118,7 @@ func main() {
 			if !mixed && args[1] == "--release" {
 				wantStores = 2
 			}
-			if got := strings.Count(llvm, "store <12 x i64> %repeat."); got != wantStores {
+			if got := strings.Count(llvm, store); got != wantStores {
 				t.Fatalf("%v mixed=%v got %d shuffle stores, want %d", args, mixed, got, wantStores)
 			}
 		}

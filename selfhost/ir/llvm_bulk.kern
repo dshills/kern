@@ -104,7 +104,7 @@ impl Function {
     // Find large values with a single use that can take them from memory.
     // Emit nothing at the definition of such a value. Its user writes it
     // straight into the destination with bulk_into.
-    func bulk_values(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], uses: edit[Vec[usize]], users: edit[Vec[usize]]) -> Vec[bool] {
+    func bulk_values(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], uses: edit[Vec[usize]], users: edit[Vec[usize]], optimized: bool) -> Vec[bool] {
         held := Vec[bool].new()
         if !self.keeps_bulk { return held }
         found := false
@@ -136,9 +136,17 @@ impl Function {
         while i != 0usize {
             i = i - 1usize
             s := self.code.as_view()[i]
-            if uses.as_view()[i] != 1usize || !bulky(layouts, s.ty) { continue }
+            if uses.as_view()[i] != 1usize || s.ty < Aggregate { continue }
             j := users.as_view()[i]
             user := self.code.as_view()[j]
+            // A nested array can fill its parent's storage directly even
+            // at the bulk threshold. Keep standalone values on the usual
+            // ABI and require two full shuffle stores for the exception.
+            if !bulky(layouts, s.ty) {
+                if !optimized || s.op != Construct || user.op != Construct || !held.as_view()[j] ||
+                    layouts.get(s.ty - Aggregate).Kind != Fixed || self.repeated_bytes(s, layouts) == 0usize ||
+                    !self.can_shuffle_repeat(layouts, s) { continue }
+            }
             if user.op == Return && inspect_result { continue }
             final := ((user.op == Store || user.op == Write) && user.y == i) || (user.op == Return && self.bulk_result) ||
                 self.bulk_argument(user, i, funcs)
@@ -178,10 +186,7 @@ impl Function {
         return size
     }
 
-    // Like the Go emitter's repeatArray, build a vector from one record.
-    // repeated_bytes has already proved the consecutive loads identical.
-    // Store two identical halves to bound the cost of vector legalization.
-    func shuffle_repeat(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], s: Step) -> bool {
+    func can_shuffle_repeat(view self, layouts: view[Vec[Layout]], s: Step) -> bool {
         if s.y > 32usize || s.y % 2usize != 0usize { return false }
         first := self.Args.as_view()[s.x]
         ty := self.code.as_view()[first].ty
@@ -193,6 +198,18 @@ impl Function {
             if layout.Kind != Record || layout.Packed || layout.ABI.Size != n * 8usize || layout.ABI.Alignment != 8usize { return false }
             for field in layout.Fields.as_view() { if field != U64 && field != S64 { return false } }
         }
+        return true
+    }
+
+    // Like the Go emitter's repeatArray, build a vector from one record.
+    // repeated_bytes has already proved the consecutive loads identical.
+    // Store two identical halves to bound the cost of vector legalization.
+    func shuffle_repeat(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], s: Step) -> bool {
+        if !self.can_shuffle_repeat(layouts, s) { return false }
+        first := self.Args.as_view()[s.x]
+        ty := self.code.as_view()[first].ty
+        n := layouts.get(ty - Aggregate).Fields.len()
+        width := n * (s.y / 2usize)
         for k in 0usize..n {
             indexed_name(o, "  %word.", i, k)
             ref(o, " = extractvalue %t", ty)

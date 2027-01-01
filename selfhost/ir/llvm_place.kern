@@ -69,7 +69,7 @@ impl Function {
         plan.optimized = optimized
         uses := Vec[usize].new()
         users := Vec[usize].new()
-        plan.held = self.bulk_values(layouts, funcs, uses, users)
+        plan.held = self.bulk_values(layouts, funcs, uses, users, optimized)
         // Unoptimized builds gained nothing and kawk's debug build slowed.
         if !optimized || plan.held.len() == 0usize { return plan }
         built := false
