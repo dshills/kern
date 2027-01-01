@@ -5512,3 +5512,63 @@ Both machines reproduced the compiler byte for byte and passed 223
 internal tests in each mode, including owner-only and mixed import
 masks. Debug reports showed zero live allocations. All 29 focused Go
 tests passed per host. Stage0 input hash verified. No M1 Pro run.
+
+## 2027-01-01 · Shuffle repeated word records in the self-hosted emitter
+
+Instruction selection in a saved generated unit spent much of its time
+combining DAG nodes. Replayed all saved release IR jobs from the grouping
+baseline, eight rotating rounds after two warmups. Disabling store merging,
+limiting token factor inlining to 64 or disabling the combiner's global
+alias analysis moved generated object wall time from 249.32 to
+247.01 / 246.75 / 247.42 ms on Linux and 254.95 to 258.31 / 259.17 /
+256.46 ms on M4 Pro. No consistent improvement across krg and kawk.
+Left LLVM settings unchanged.
+
+Giving repeated prefix copies explicit alignment preserved generated
+binaries on both hosts. Starting with one record instead of two changed
+the code but did not reliably improve build or run time. Tried the
+[Go emitter's shuffle](llvm-release.md) in scratch. Both a full-width
+shuffle and a half-width shuffle stored twice cut Linux execution from
+129.55 to 127.52 ms, winning 12/12 each. The full width version raised
+the M4 chained build from 326.95 to 333.32 ms. Kept only the two-store
+form for even arrays of identical, non-owning, padding-free records of
+two to eight i64/u64 fields. The existing consecutive load check still
+applies. Limit each vector to 8–32 lanes and keep debug emission unchanged.
+
+Final comparison against e36c8c6d. Clean optimized builds with warm
+runtime support and fresh application objects, alternating order after
+two warmup pairs. Twelve pairs for generated inputs, six for each app.
+Medians in ms with faster pairs in parentheses. Every binary ran.
+
+| Workload | Linux Ryzen 9800X3D | M4 Pro |
+| --- | ---: | ---: |
+| Scale one build | 297.17 → 293.48 (11) | 307.63 → 309.34 (7) |
+| Chained build | 301.56 → 289.08 (12) | 312.51 → 303.19 (10) |
+| Chained execution | 129.51 → 127.55 (12) | 170.78 → 167.40 (7) |
+| krg build | 219.34 → 225.00 (2) | 173.16 → 176.52 (1) |
+| kawk build | 309.93 → 307.45 (4) | 236.14 → 235.17 (4) |
+
+The chained version sums 2,000 results with wrapping arithmetic, varying
+the input seed at fixed depth. With a zero initial sum, independent Go
+and Kern implementations agreed on 2668303414855674890. This differs by
+one from the earlier journal's checksum. Unmodified scale one still
+printed 12749891652333117353. Timings include process startup. Both
+real applications produced byte-identical binaries per host.
+
+Followed up the krg slowdown. Two 20-pair blocks with opposite starting
+orders gave 219.41 → 228.16 (7 wins) and 214.45 → 218.11 (11 wins) on
+Linux, 174.27 → 172.03 (14) and 173.67 → 176.97 (9) on M4. All 48
+split krg and kawk units matched byte for byte across the two hosts.
+Forty alternating single-module release emission pairs for krg gave
+19.11 → 19.12 ms Linux and 22.10 → 22.17 M4. The Linux wall medians
+warrant watching. There is no clear effect in emission or consistent
+pairwise slowdown in the reversed block. This optimization benefits
+repeated records specifically. It does not establish a general speedup.
+
+Both hosts matched the compiler fixed point, passed 223 internal tests
+per mode with zero live debug allocations and passed 31 focused Go
+tests plus both repeated-array tests. Linux skipped Wasm library runs
+for missing target tools. M4 ran both widths. A scratch grid of 108
+record and array shapes matched independently generated values in
+debug, release and interpreter on both hosts. Each emitted 31 expected
+shuffles. Go seed check and bootstrap hash passed. No M1 Pro rerun.

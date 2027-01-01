@@ -20,6 +20,7 @@ import "std/str"
 struct Place { root: usize; parent: usize; index: usize }
 
 struct BulkPlan nocopy {
+    optimized: bool
     held: Vec[bool]
     places: Vec[Place]
     // One-based indices into places. Values are numbered by step.
@@ -29,7 +30,7 @@ struct BulkPlan nocopy {
 
 impl BulkPlan {
     func new() -> BulkPlan {
-        return BulkPlan { held: Vec[bool].new(), places: Vec[Place].new(), values: Vec[usize].new(), slots: Vec[usize].new() }
+        return BulkPlan { optimized: false, held: Vec[bool].new(), places: Vec[Place].new(), values: Vec[usize].new(), slots: Vec[usize].new() }
     }
     func holds(view self, i: usize) -> bool { return self.held.len() != 0usize && self.held.as_view()[i] }
     func placed(view self, i: usize) -> bool { return self.values.len() != 0usize && self.values.as_view()[i] != 0usize }
@@ -64,6 +65,7 @@ impl Function {
 
     func plan_bulk(view self, layouts: view[Vec[Layout]], funcs: view[Vec[Function]], optimized: bool) -> BulkPlan {
         plan := BulkPlan.new()
+        plan.optimized = optimized
         uses := Vec[usize].new()
         users := Vec[usize].new()
         plan.held = self.bulk_values(layouts, funcs, uses, users)

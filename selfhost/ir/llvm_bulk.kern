@@ -178,6 +178,61 @@ impl Function {
         return size
     }
 
+    // Like the Go emitter's repeatArray, build a vector from one record.
+    // repeated_bytes has already proved the consecutive loads identical.
+    // Store two identical halves to bound the cost of vector legalization.
+    func shuffle_repeat(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], s: Step) -> bool {
+        if s.y > 32usize || s.y % 2usize != 0usize { return false }
+        first := self.Args.as_view()[s.x]
+        ty := self.code.as_view()[first].ty
+        n := layouts.get(ty - Aggregate).Fields.len()
+        if n < 2usize || n > 8usize { return false }
+        width := n * (s.y / 2usize)
+        if width < 8usize || width > 32usize { return false }
+        with layout := layouts.get(ty - Aggregate) {
+            if layout.Kind != Record || layout.Packed || layout.ABI.Size != n * 8usize || layout.ABI.Alignment != 8usize { return false }
+            for field in layout.Fields.as_view() { if field != U64 && field != S64 { return false } }
+        }
+        for k in 0usize..n {
+            indexed_name(o, "  %word.", i, k)
+            ref(o, " = extractvalue %t", ty)
+            ref(o, " %v", first)
+            ref(o, ", ", k)
+            indexed_name(o, "\n  %pat.", i, k)
+            ref(o, " = insertelement <", n)
+            o.push_str(" x i64> ")
+            if k == 0usize { o.push_str("poison") } else { indexed_name(o, "%pat.", i, k - 1usize) }
+            indexed_name(o, ", i64 %word.", i, k)
+            ref(o, ", i32 ", k)
+            o.push(10u8)
+        }
+        ref(o, "  %repeat.", i)
+        ref(o, " = shufflevector <", n)
+        indexed_name(o, " x i64> %pat.", i, n - 1usize)
+        ref(o, ", <", n)
+        ref(o, " x i64> poison, <", width)
+        o.push_str(" x i32> <")
+        for k in 0usize..width {
+            if k != 0usize { o.push_str(", ") }
+            ref(o, "i32 ", k % n)
+        }
+        o.push_str(">\n")
+        ref(o, "  store <", width)
+        ref(o, " x i64> %repeat.", i)
+        o.push_str(", ptr ")
+        o.push_str(dst)
+        o.push_str(", align 8\n")
+        ref(o, "  %next.", i)
+        o.push_str(" = getelementptr inbounds i64, ptr ")
+        o.push_str(dst)
+        ref(o, ", i64 ", width)
+        ref(o, "\n  store <", width)
+        ref(o, " x i64> %repeat.", i)
+        ref(o, ", ptr %next.", i)
+        o.push_str(", align 8\n")
+        return true
+    }
+
     func bulk_into(view self, o: edit[str.String], i: usize, dst: view[]u8, layouts: view[Vec[Layout]], plan: view[BulkPlan]) {
         s := self.code.as_view()[i]
         size := representation(layouts, s.ty).Size
@@ -201,6 +256,7 @@ impl Function {
             array := layouts.get(s.ty - Aggregate).Kind == Fixed
             repeat := 0usize
             if array { repeat = self.repeated_bytes(s, layouts) }
+            if plan.optimized && repeat != 0usize && self.shuffle_repeat(o, i, dst, layouts, s) { return }
             j := 0usize
             while j < s.y {
                 arg := self.Args.as_view()[s.x + j]
