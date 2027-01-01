@@ -181,3 +181,95 @@ What stands out:
   times as long for scattered rays as for coherent ones, with the same
   arithmetic. Mispredicted branches in the triangle test are the likely
   reason; that was not measured.
+
+## Why needles are slow
+
+`traversal.py` counts what a search does, for the same meshes and rays. It is
+separate from the benchmark and times nothing, so the host's load does not
+matter, and `picking.kern` is the same program with or without it.
+
+```sh
+python3 bench/bvh/traversal.py --smoke       # about a second once Kern is built
+python3 bench/bvh/traversal.py --million --pieces 1 4 --times bench/bvh/m4-pro.json
+```
+
+Each number is a mean per ray, except **most**, the most triangles tested for
+one ray.
+
+- **Boxes tested** and **triangles tested** are the work of `Bvh.nearest`.
+- **Needed** is the triangles the same tree would test if the search knew the
+  distance of the answer from the start. The rest is the price of the order.
+- **Own box entered** is the triangles whose own box the ray enters before its
+  answer. However triangles are grouped, a tree over those boxes tests at
+  least these.
+- **Pieces** is 1 for `std/bvh` as it is. At 4, an experiment described below.
+- **Time, repeated** is from the results above, and **per box** is that time
+  over the boxes tested, with the triangle tests included in it.
+
+| Mesh | Triangles | Pieces | Rays | Hit | Boxes tested | Triangles tested | most | Needed | Own box entered | Time, repeated | per box |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| terrain | 1,922 | 1 | coherent | 94% | 20.0 | 6.0 | 8 | 6.0 | 2.6 | 171 ns | 8.57 ns |
+| terrain | 1,922 | 1 | scattered | 94% | 24.8 | 6.3 | 34 | 6.3 | 2.9 | 218 ns | 8.78 ns |
+| terrain | 1,922 | 1 | miss | 0% | 22.3 | 2.9 | 40 | 2.9 | 1.1 | 178 ns | 8 ns |
+| needles | 2,000 | 1 | coherent | 85% | 156.0 | 85.4 | 233 | 83.6 | 30.7 | 1.18 µs | 7.57 ns |
+| needles | 2,000 | 1 | scattered | 71% | 109.0 | 54.5 | 207 | 52.8 | 16.9 | 1.67 µs | 15.3 ns |
+| needles | 2,000 | 1 | miss | 0% | 118.6 | 60.0 | 219 | 60.0 | 19.4 | 2.01 µs | 17 ns |
+| needles | 2,000 | 4 | coherent | 85% | 139.2 | 37.9 | 108 | 37.8 | 9.8 |  |  |
+| needles | 2,000 | 4 | scattered | 71% | 98.1 | 24.2 | 86 | 24.1 | 5.1 |  |  |
+| needles | 2,000 | 4 | miss | 0% | 113.8 | 27.4 | 134 | 27.4 | 5.3 |  |  |
+| terrain | 49,928 | 1 | coherent | 100% | 40.8 | 9.0 | 40 | 9.0 | 4.9 | 303 ns | 7.42 ns |
+| terrain | 49,928 | 1 | scattered | 95% | 40.0 | 5.6 | 28 | 5.6 | 2.9 | 318 ns | 7.94 ns |
+| terrain | 49,928 | 1 | miss | 0% | 27.4 | 0.9 | 24 | 0.9 | 0.4 | 166 ns | 6.08 ns |
+| needles | 50,000 | 1 | coherent | 83% | 2,498.4 | 1,812.5 | 3,611 | 1,780.7 | 818.1 | 27.1 µs | 10.8 ns |
+| needles | 50,000 | 1 | scattered | 71% | 1,484.1 | 1,044.3 | 3,288 | 1,007.7 | 435.8 | 35.5 µs | 23.9 ns |
+| needles | 50,000 | 1 | miss | 0% | 1,485.5 | 1,060.0 | 3,360 | 1,060.0 | 466.1 | 33.1 µs | 22.3 ns |
+| needles | 50,000 | 4 | coherent | 83% | 1,136.0 | 586.1 | 1,233 | 583.6 | 210.6 |  |  |
+| needles | 50,000 | 4 | scattered | 71% | 649.6 | 315.3 | 1,027 | 312.8 | 107.2 |  |  |
+| needles | 50,000 | 4 | miss | 0% | 707.9 | 341.3 | 1,085 | 341.3 | 115.8 |  |  |
+| terrain | 999,698 | 1 | coherent | 52% | 32.7 | 2.1 | 6 | 2.1 | 1.2 | 247 ns | 7.55 ns |
+| terrain | 999,698 | 1 | scattered | 94% | 53.8 | 5.3 | 15 | 5.3 | 2.6 | 396 ns | 7.36 ns |
+| terrain | 999,698 | 1 | miss | 0% | 29.0 | 0.3 | 14 | 0.3 | 0.1 | 170 ns | 5.84 ns |
+| needles | 1,000,000 | 1 | coherent | 77% | 44,360.5 | 36,609.2 | 66,797 | 36,041.3 | 17,382.5 | 897 µs | 20.2 ns |
+| needles | 1,000,000 | 1 | scattered | 75% | 24,898.8 | 19,784.4 | 45,541 | 18,865.0 | 8,891.6 | 664 µs | 26.7 ns |
+| needles | 1,000,000 | 1 | miss | 0% | 23,393.5 | 18,765.5 | 59,582 | 18,765.5 | 8,970.2 | 613 µs | 26.2 ns |
+| needles | 1,000,000 | 4 | coherent | 77% | 13,478.3 | 9,676.7 | 18,355 | 9,645.4 | 4,292.2 |  |  |
+| needles | 1,000,000 | 4 | scattered | 75% | 6,984.8 | 4,899.8 | 12,502 | 4,869.4 | 2,158.0 |  |  |
+| needles | 1,000,000 | 4 | miss | 0% | 7,144.0 | 5,022.5 | 16,163 | 5,022.5 | 2,242.3 |  |  |
+
+[Every count](traversal.json), with the other meshes
+
+- **It is the amount of work.** At 50,000 triangles a coherent ray tests 61
+  times as many boxes on needles as on terrain, and 202 times as many
+  triangles. It takes 89 times as long. Time per box differs far less: 1.5
+  times for coherent rays and 3 times for scattered ones.
+- **The boxes are empty.** That ray enters the own boxes of 818 needles, and
+  of 5 triangles of terrain, to find one hit. A needle keeps its length as
+  the mesh grows, so its box does not shrink, and the number entered grows
+  with the mesh: 31, 818, 17,383. On terrain it stays below 5.
+- **It is not the grouping.** On both meshes the tree tests two to three times
+  the triangles whose own boxes are entered. A perfect grouping of whole
+  triangles could save no more than that factor.
+- **It is not the order.** Knowing the answer beforehand would save 2% of the
+  triangle tests for coherent rays and 5% or less for scattered ones.
+- **Coherence does not reduce the work.** The coherent rays on needles enter
+  more boxes than the scattered ones, but each box costs about half as much at
+  50,000 triangles. Why it costs less was not measured.
+
+**The experiment.** With `--pieces N`, a triangle whose box is mostly empty is
+clipped into up to N pieces, a power of two, by halving the longest side of
+the box. The builder of `std/bvh` then groups the pieces' boxes, and leaves
+hold the whole triangles, which may now be in several. Four pieces divide the
+boxes entered by 3 to 4 and the triangle tests by 2 to 4. Terrain and torus
+have no such triangles and keep the same tree. Four pieces also mean four
+times the leaf entries and nodes for needles, and a slower build.
+
+This is not a drop-in change. The proof in `std/bvh.kern` that answers are
+exact relies on a hit lying within the box of its triangle, which a piece's
+box does not promise. Here the answers are only compared, not proved.
+
+The program checks every answer against the scan, `Bvh.nearest` and
+`bvh.nearest_in`, to the last bit. It counts in its own copy of `nearest_in`,
+and the script stops if the two searches are no longer the same line for line.
+The counts are checked too: a plain loop over all nodes finds the boxes a
+ray enters, and the search must visit each of those, and no others when the
+ray hits nothing.

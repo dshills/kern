@@ -1,0 +1,380 @@
+// Counts the work std/bvh does for a ray, on the meshes and rays that
+// picking.kern times. It times nothing. traversal.py builds the two files
+// as one module, with this main in place of picking's.
+//
+//     traversal SHAPE TRIANGLES RAYS PIECES
+//
+// PIECES is 1 for the tree that bvh.build makes. Above 1 it is an
+// experiment: triangles that fill little of their boxes are first cut into
+// up to that many pieces, and the same builder groups the pieces' boxes.
+// The leaves still hold whole triangles. It prints one record a line, with
+// sums over all the rays except for DEEPEST and WORST:
+//
+//     tree TRIANGLES PIECES NODES LEAVES ENTRIES
+//     count PATTERN RAYS HITS BOXES INNER LEAVES TESTS MET BETTER DEEPEST
+//           WORST NEEDED_NODES NEEDED_TESTS PIERCED
+//     done
+//
+// Counts describes each. Any wrong answer or impossible count prints an
+// error line and exits 1.
+module picking
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/rand"
+import "std/spatial"
+
+// hollow is how many times its area a triangle's box may have in half its
+// surface before the experiment cuts it. Even triangles of a surface are
+// mostly below 8 at any angle.
+const hollow: f64 = 8.0f64
+
+struct Counts {
+    // boxes is the boxes tested against a ray, and inner and leaves the
+    // nodes searched.
+    boxes: u64
+    inner: u64
+    leaves: u64
+    // tests is the triangles tested, met how many of them the ray's line
+    // meets, and better how many became the best hit so far.
+    tests: u64
+    met: u64
+    better: u64
+    // deepest is the most boxes put aside at once, and worst the most
+    // triangles tested for one ray.
+    deepest: u64
+    worst: u64
+    // needed is what the same tree costs a search that knows the answer's t
+    // from the start: every box that the ray enters by then.
+    needed_nodes: u64
+    needed_tests: u64
+    // pierced is how many triangles (or pieces) have a box of their own that the
+    // ray enters by then. No grouping of these boxes tests fewer.
+    pierced: u64
+}
+
+// Polygon is a triangle, or what halving its box has left of it. Each of at
+// most 6 cuts adds at most one corner to the 3.
+struct Polygon { corners: [9]geometry.Vec3; count: usize }
+
+impl Polygon {
+    func of(triangle: bvh.Triangle) -> Polygon {
+        var polygon: Polygon = zero()
+        for p in [triangle.a, triangle.b, triangle.c] { polygon.add(p) }
+        return polygon
+    }
+
+    func add(edit self, p: geometry.Vec3) {
+        self.corners[self.count] = p
+        self.count = self.count + 1usize
+    }
+
+    func bounds(view self) -> spatial.Aabb {
+        var box: spatial.Aabb = bvh.nothing()
+        for i in 0usize..self.count { box = bvh.union_of(box, spatial.Aabb { min: self.corners[i], max: self.corners[i] }) }
+        return box
+    }
+
+    func area(view self) -> f64 {
+        var sum: geometry.Vec3 = zero()
+        for i in 2usize..self.count {
+            sum = sum.add(self.corners[i - 1usize].subtract(self.corners[0usize]).cross(self.corners[i].subtract(self.corners[0usize])))
+        }
+        return sum.length() * 0.5f64
+    }
+
+    // side is the part where sign * the coordinate is at most sign * at.
+    func side(view self, axis: u8, at: f64, sign: f64) -> Polygon {
+        var part: Polygon = zero()
+        for i in 0usize..self.count {
+            p := self.corners[i]
+            q := self.corners[(i + 1usize) % self.count]
+            d := (bvh.along(p, axis) - at) * sign
+            e := (bvh.along(q, axis) - at) * sign
+            if d <= 0.0f64 { part.add(p) }
+            if (d < 0.0f64 && e > 0.0f64) || (d > 0.0f64 && e < 0.0f64) {
+                part.add(p.add(q.subtract(p).scale(d / (d - e))))
+            }
+        }
+        return part
+    }
+}
+
+// Entries is what a tree is built over: the boxes of triangles, or of
+// pieces of them, and which triangle each is of.
+struct Entries nocopy { boxes: Vec[spatial.Aabb]; owners: Vec[u32] }
+
+impl Entries {
+    // cut adds a polygon's box, or those of up to this many pieces of it,
+    // halving the longest side of the box while it is mostly empty.
+    func cut(edit self, polygon: Polygon, owner: u32, pieces: usize) {
+        box := polygon.bounds()
+        if pieces < 2usize || bvh.half_area(box) <= hollow * polygon.area() {
+            self.boxes.push(box)
+            self.owners.push(owner)
+            return
+        }
+        size := box.max.subtract(box.min)
+        var axis: u8 = 2u8
+        if size.x >= size.y && size.x >= size.z { axis = 0u8 } else if size.y >= size.z { axis = 1u8 }
+        at := bvh.along(bvh.centre(box), axis)
+        self.cut(polygon.side(axis, at, 1.0f64), owner, pieces / 2usize)
+        self.cut(polygon.side(axis, at, -1.0f64), owner, pieces / 2usize)
+    }
+}
+
+// Tree is what build_into wrote. Each box is then replaced by the
+// whole triangle it came from, once a leaf.
+struct Tree nocopy { nodes: Vec[bvh.Node]; triangles: Vec[bvh.Triangle] }
+
+func plant(entries: view[Entries], whole: view[]bvh.Triangle) -> Option[Tree] {
+    n := entries.owners.len()
+    var nodes: Vec[bvh.Node] = Vec[bvh.Node].new()
+    var triangles: Vec[bvh.Triangle] = Vec[bvh.Triangle].new()
+    nodes.resize(n, zero())
+    triangles.resize(n, zero())
+    // build_into sees no more of a triangle than its box, so two opposite
+    // corners stand for it
+    var positions: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var indices: Vec[u32] = Vec[u32].new()
+    for box in entries.boxes.as_view() {
+        low := u32(positions.len())
+        positions.push(box.min)
+        positions.push(box.max)
+        for k in [low, low + 1u32, low] { indices.push(k) }
+    }
+    match bvh.build_into(positions.as_view(), indices.as_view(), nodes.as_edit(), triangles.as_edit()) {
+        Ok(used) => { nodes.resize(used, zero()) }
+        Err(e) => return None
+    }
+    for i in 0usize..nodes.len() {
+        node := nodes.as_view()[i]
+        first := usize(node.link)
+        var kept: usize = 0usize
+        for j in first..first + usize(node.count) {
+            triangle := whole[usize(entries.owners.as_view()[usize(triangles.as_view()[j].index)])]
+            var seen: bool = false
+            for k in first..first + kept {
+                if triangles.as_view()[k].index == triangle.index { seen = true }
+            }
+            if !seen {
+                triangles.as_edit()[first + kept] = triangle
+                kept = kept + 1usize
+            }
+        }
+        if node.count > 0u32 { nodes.as_edit()[i].count = u32(kept) }
+    }
+    return Some(Tree { nodes: nodes, triangles: triangles })
+}
+
+// walk is bvh.nearest_in with limits of spatial.forward(), counting. Keep
+// it in step with that: counted checks its answers and its counts.
+func walk(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, ray: spatial.Ray, counts: edit[Counts]) -> Option[bvh.Hit] {
+    root_box := nodes[0usize].bounds
+    probe := bvh.Probe.aim(ray, root_box)
+    var best: bvh.Hit = bvh.Hit { triangle: 0usize, t: bvh.t_limit, a: 0.0f64, b: 0.0f64, c: 0.0f64, front: false }
+    var found: bool = false
+    counts.boxes = counts.boxes + 1u64
+    if !probe.clip(root_box).meets(0.0f64, best.t) { return None }
+    var waiting: [64]u32 = zero()
+    var starts: [64]f64 = zero()
+    var depth: usize = 0usize
+    var at: usize = 0usize
+    while true {
+        node := nodes[at]
+        if node.count == 0u32 {
+            counts.inner = counts.inner + 1u64
+            counts.boxes = counts.boxes + 2u64
+            left := at + 1usize
+            right := usize(node.link)
+            l := probe.clip(nodes[left].bounds)
+            r := probe.clip(nodes[right].bounds)
+            into_left := l.meets(0.0f64, best.t)
+            into_right := r.meets(0.0f64, best.t)
+            if into_left && into_right {
+                if r.start < l.start {
+                    waiting[depth] = u32(left)
+                    starts[depth] = l.start
+                    at = right
+                } else {
+                    waiting[depth] = u32(right)
+                    starts[depth] = r.start
+                    at = left
+                }
+                depth = depth + 1usize
+                if u64(depth) > counts.deepest { counts.deepest = u64(depth) }
+                continue
+            }
+            if into_left { at = left; continue }
+            if into_right { at = right; continue }
+        } else {
+            counts.leaves = counts.leaves + 1u64
+            first := usize(node.link)
+            for i in first..first + usize(node.count) {
+                counts.tests = counts.tests + 1u64
+                match probe.meet(triangles[i]) {
+                    Some(hit) => {
+                        counts.met = counts.met + 1u64
+                        if hit.t >= 0.0f64 && (hit.t < best.t || (hit.t == best.t && (!found || hit.triangle < best.triangle))) {
+                            counts.better = counts.better + 1u64
+                            best = hit
+                            found = true
+                        }
+                    }
+                    None => { }
+                }
+            }
+        }
+        var more: bool = false
+        while depth > 0usize && !more {
+            depth = depth - 1usize
+            more = starts[depth] <= best.t
+        }
+        if !more { break }
+        at = usize(waiting[depth])
+    }
+    if found { return Some(best) }
+    return None
+}
+
+func same(a: Option[bvh.Hit], b: Option[bvh.Hit]) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => return x == y
+                None => return false
+            }
+        }
+        None => {
+            match b {
+                Some(y) => return false
+                None => return true
+            }
+        }
+    }
+}
+
+// counted searches for one ray and adds to sum. It is None when an answer
+// differs from the scan, or a count cannot be right. needed comes from a
+// plain loop over the nodes, without a search, so it holds walk's counts to
+// something: a search visits every needed node, and when nothing is hit,
+// so that best never shrinks, it visits no other.
+func counted(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, std_tree: view[bvh.Bvh], whole: view[]bvh.Triangle, boxes: view[]spatial.Aabb, box: spatial.Aabb, ray: spatial.Ray, sum: edit[Counts]) -> Option[bool] {
+    var one: Counts = zero()
+    answer := walk(nodes, triangles, ray, one)
+    if !same(answer, scan(whole, box, ray)) { return None }
+    if !same(answer, std_tree.nearest(ray, spatial.forward())) { return None }
+    if !same(answer, bvh.nearest_in(nodes, triangles, ray, spatial.forward())) { return None }
+
+    var t: f64 = bvh.t_limit
+    var hit: bool = false
+    match answer {
+        Some(h) => { t = h.t; hit = true }
+        None => { }
+    }
+    probe := bvh.Probe.aim(ray, nodes[0usize].bounds)
+    for node in nodes {
+        if probe.clip(node.bounds).meets(0.0f64, t) {
+            one.needed_nodes = one.needed_nodes + 1u64
+            one.needed_tests = one.needed_tests + u64(node.count)
+        }
+    }
+    for b in boxes {
+        if probe.clip(b).meets(0.0f64, t) { one.pierced = one.pierced + 1u64 }
+    }
+    visited := one.inner + one.leaves
+    if one.boxes != 1u64 + 2u64 * one.inner { return None }
+    if visited < one.needed_nodes || one.tests < one.needed_tests { return None }
+    if !hit && (visited != one.needed_nodes || one.tests != one.needed_tests) { return None }
+    // without pieces, a triangle whose own box is entered is in such a leaf
+    if len(boxes) == len(whole) && one.needed_tests < one.pierced { return None }
+
+    sum.boxes = sum.boxes + one.boxes
+    sum.inner = sum.inner + one.inner
+    sum.leaves = sum.leaves + one.leaves
+    sum.tests = sum.tests + one.tests
+    sum.met = sum.met + one.met
+    sum.better = sum.better + one.better
+    if one.deepest > sum.deepest { sum.deepest = one.deepest }
+    if one.tests > sum.worst { sum.worst = one.tests }
+    sum.needed_nodes = sum.needed_nodes + one.needed_nodes
+    sum.needed_tests = sum.needed_tests + one.needed_tests
+    sum.pierced = sum.pierced + one.pierced
+    return Some(hit)
+}
+
+func count_work(shape: view[]u8, n: usize, count: usize, pieces: usize) -> i32 {
+    var mesh: Mesh = Mesh.new()
+    match generate(shape, n) {
+        Some(made) => { mesh = made }
+        None => return fail("no such shape")
+    }
+    whole := Vec[bvh.Triangle].new()
+    var entries: Entries = Entries { boxes: Vec[spatial.Aabb].new(), owners: Vec[u32].new() }
+    var box: spatial.Aabb = bvh.nothing()
+    for i in 0usize..mesh.len() {
+        triangle := mesh.triangle(i)
+        whole.push(triangle)
+        box = bvh.union_of(box, triangle.bounds())
+        entries.cut(Polygon.of(triangle), u32(i), pieces)
+    }
+    match bvh.Bvh.build(mesh.positions.as_view(), mesh.indices.as_view()) {
+        Ok(std_tree) => {
+            match plant(entries, whole.as_view()) {
+                Some(tree) => return report(mesh, std_tree, tree, whole.as_view(), entries.boxes.as_view(), box, count)
+                None => return fail("the build failed")
+            }
+        }
+        Err(e) => return fail("the build failed")
+    }
+}
+
+func report(mesh: view[Mesh], std_tree: view[bvh.Bvh], tree: view[Tree], whole: view[]bvh.Triangle, boxes: view[]spatial.Aabb, box: spatial.Aabb, count: usize) -> i32 {
+    var leaves: u64 = 0u64
+    var held: u64 = 0u64
+    for node in tree.nodes.as_view() {
+        if node.count > 0u32 { leaves = leaves + 1u64; held = held + u64(node.count) }
+    }
+    print_str("tree")
+    for k in [u64(len(whole)), u64(len(boxes)), u64(tree.nodes.len()), leaves, held] { field(k) }
+    println()
+
+    // the same draws in the same order as picking's query, for the same rays
+    var r: rand.Rng = rand.Rng.seeded(2u64)
+    around := Around.of(box)
+    patterns := Vec[Pattern].new()
+    patterns.push(named("coherent", coherent(mesh, count)))
+    patterns.push(named("scattered", scattered(mesh, around, count, r)))
+    patterns.push(named("miss", misses(std_tree, around, count, r)))
+    patterns.push(named("outside", outside(around, count, r)))
+    for pattern in patterns.as_view() {
+        if pattern.rays.len() != count { return fail("too few rays") }
+        var sum: Counts = zero()
+        var hits: u64 = 0u64
+        for ray in pattern.rays.as_view() {
+            match counted(tree.nodes.as_view(), tree.triangles.as_view(), std_tree, whole, boxes, box, ray, sum) {
+                Some(hit) => { if hit { hits = hits + 1u64 } }
+                None => return fail("a wrong answer or an impossible count")
+            }
+        }
+        print_str("count ")
+        print_str(pattern.name.as_view())
+        for k in [u64(count), hits, sum.boxes, sum.inner, sum.leaves, sum.tests, sum.met, sum.better, sum.deepest, sum.worst, sum.needed_nodes, sum.needed_tests, sum.pierced] { field(k) }
+        println()
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 5usize { return fail("usage: traversal SHAPE TRIANGLES RAYS PIECES") }
+    n := number(args, 2usize)
+    count := number(args, 3usize)
+    pieces := number(args, 4usize)
+    if n < 100usize || n > 100000000usize { return fail("TRIANGLES must be from 100 to 100000000") }
+    if count == 0usize || root(count) * root(count) != count { return fail("RAYS must be a square number") }
+    if pieces == 0usize || pieces > 64usize { return fail("PIECES must be from 1 to 64") }
+    return count_work(args.as_view()[1usize].as_view(), n, count, pieces)
+}
