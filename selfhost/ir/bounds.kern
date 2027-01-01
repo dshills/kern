@@ -116,7 +116,9 @@ impl Bounds {
 // A join indexes at most 256 incoming facts in 512 slots. Always
 // compare the full constraint, including the gap, on a bucket hit.
 func limit_bucket(e: Limit) -> usize {
-    return ((e.left & 511usize) * 73usize + (e.right & 511usize) * 151usize) & 511usize
+    // Opposite parity keeps a run of adjacent pairs (i, i+1) from
+    // cycling through only a fraction of the 512 buckets.
+    return ((e.left & 511usize) * 73usize + (e.right & 511usize) * 150usize) & 511usize
 }
 
 func limit_slot(edges: view[]Limit, slots: view[]u16, edge: Limit) -> usize {
@@ -128,14 +130,18 @@ func limit_slot(edges: view[]Limit, slots: view[]u16, edge: Limit) -> usize {
 impl JoinBounds {
     // The first incoming edge seeds a block. Every subsequent edge can
     // only remove facts. Recompute the block when a back edge weakens it.
-    func merge(edit self, incoming: view[Bounds]) -> bool {
+    // The sender has finished using both buffers, so keep them on
+    // first arrival. Subsequent arrivals are only read.
+    func merge(edit self, incoming: edit[Bounds]) -> bool {
         if !self.seen {
             self.seen = true
-            self.facts = incoming.fork()
+            self.facts = Bounds { edges: take(incoming.edges), terms: take(incoming.terms) }
             return true
         }
         slots := zero[[512]u16]()
+        prefix := 0usize
         misses := 0usize
+        index_after := 4usize
         before := self.facts.edges.len()
         i := 0usize
         while i < self.facts.edges.len() {
@@ -144,12 +150,17 @@ impl JoinBounds {
             // swap removal order for later fuel-limited proof searches.
             edge := self.facts.edges.as_view()[i]
             if i < incoming.edges.len() && incoming.edges.as_view()[i] == edge { i = i + 1usize; continue }
+            // Facts are unique. The matching prefix cannot contain any
+            // remaining edge, even after a swap in the unmatched tail.
+            if misses == 0usize { prefix = i }
             misses = misses + 1usize
-            if misses < 12usize || incoming.edges.len() < 48usize || incoming.edges.len() > 256usize {
-                if incoming.contains(edge) { i = i + 1usize; continue }
+            if misses < index_after || incoming.edges.len() - prefix < 24usize || incoming.edges.len() > 256usize {
+                found := false
+                for known in incoming.edges.as_view()[prefix:] { if known == edge { found = true; break } }
+                if found { i = i + 1usize; continue }
             } else {
-                if misses == 12usize {
-                    for j in 0usize..incoming.edges.len() {
+                if misses == index_after {
+                    for j in prefix..incoming.edges.len() {
                         slot := limit_slot(incoming.edges.as_view(), slots[:], incoming.edges.as_view()[j])
                         slots[slot] = u16(j + 1usize)
                     }
@@ -165,7 +176,7 @@ impl JoinBounds {
     }
 }
 
-func send_bounds(states: edit[Vec[JoinBounds]], queue: edit[Vec[usize]], target: usize, facts: view[Bounds]) {
+func send_bounds(states: edit[Vec[JoinBounds]], queue: edit[Vec[usize]], target: usize, facts: edit[Bounds]) {
     with state := states.at(target) {
         if state.merge(facts) { queue.push(target) }
     }

@@ -6134,3 +6134,37 @@ on each host. All 230 debug and release self-tests passed, as did
 focused bounds, budgets, checked loops, inlining and trap tests. The
 Mac-only JIT standby budget test passed separately with its runner.
 No M1 Pro rerun.
+
+### Reuse incoming buffers and matching prefixes at bounds joins
+
+The first incoming path gives the join its two buffers. Later paths
+skip the identical prefix when intersecting unique facts. Index the
+remaining tail after four mismatches if at least 24 entries remain.
+Changing the bucket coefficients spreads consecutive pairs across all
+512 slots. Full equality, swap removal order and proof fuel are unchanged.
+A separate dirty flag for duplicate queue entries gave mixed results
+(M4 228.48 → 225.11 ms, Linux 226.83 → 227.24) and was dropped.
+
+Against 498d0605, 12 alternating release LLVM emission pairs after two
+warmups, median wall ms. Every pair produced identical output.
+
+| Input | M4 Pro | Linux 9800X3D |
+| --- | ---: | ---: |
+| Compiler | 213.37 → 205.72 | 227.43 → 220.46 |
+| krg | 20.82 → 20.31 | 17.86 → 17.71 |
+| kawk | 29.85 → 29.47 | 27.46 → 27.18 |
+| kload | 13.79 → 13.40 | 10.95 → 10.79 |
+| Generated | 42.52 → 42.38 | 42.18 → 42.00 |
+
+The compiler won all pairs on both hosts. An earlier busy M4 run of
+the indexing change alone won 9/12 but regressed in median wall time
+(363 → 412 ms). Ten alternating edit pairs with clean checks and LLVM
+workers showed little consistent change. M4 JIT self-live apply fell
+95.74 → 93.31 ms but revert rose 92.54 → 93.90. Linux LLD apply fell
+109.18 → 107.96 and revert 108.62 → 108.31. krg helper apply measured
+12.94 → 12.80 and 13.59 → 13.62 respectively. Same hits and selections.
+
+Both machines matched the previous corpus comparison on all 614 inputs,
+produced byte-identical successive compiler builds and passed 231 tests
+in each of debug and release. Focused bounds, budget, trap and inlining
+tests passed. The Mac JIT standby test skipped on Linux. No M1 rerun.

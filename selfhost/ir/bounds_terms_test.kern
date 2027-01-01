@@ -49,7 +49,9 @@ func test_bounds_join_reordered_facts() {
         first.add(i, 0usize, 1i64)
         first.terms.push(i)
     }
-    expect(join.merge(first))
+    seed := first.fork()
+    expect(join.merge(seed))
+    expect(seed.edges.len() == 0usize && seed.terms.len() == 0usize)
     expect(!join.merge(first))
     // Removing 2 swaps 4 into its slot. Both 4 and 3 survive even
     // though their positions in the incoming list differ.
@@ -114,7 +116,8 @@ func test_bounds_fresh_result() {
     initial := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
     for i in 1usize..256usize { initial.add(i, 0usize, i64(i)) }
     join := JoinBounds { seen: false, facts: initial.fork() }
-    expect(join.merge(initial))
+    seed := initial.fork()
+    expect(join.merge(seed))
     back := initial.fork()
     checked := initial.fork()
     back.fresh_pair(300usize, 7usize, 2i64)
@@ -125,4 +128,26 @@ func test_bounds_fresh_result() {
     expect(join.facts.edges.len() == 223usize)
     for e in join.facts.edges.as_view() { expect(e.left != 300usize && e.right != 300usize) }
     expect(!join.merge(back))
+}
+
+// Search only the unmatched tail, including collisions and an incoming
+// set ending exactly at the matched prefix.
+func test_bounds_join_partial_prefix() {
+    first := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    for i in 1usize..97usize { first.add(i, i + 1usize, -1i64) }
+    join := JoinBounds { seen: true, facts: first.fork() }
+    incoming := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    for i in 1usize..49usize { incoming.add(i, i + 1usize, -1i64) }
+    short := incoming.fork()
+    for j in 0usize..48usize {
+        i := 96usize - j
+        if i == 80usize { i = i + 512usize }
+        incoming.add(i, i + 1usize, -1i64)
+    }
+    expect(join.merge(incoming))
+    expect(join.facts.edges.len() == 95usize)
+    expect(join.facts.edges.as_view()[79usize].left == 96usize)
+    expect(!join.merge(incoming))
+    expect(join.merge(short))
+    expect(join.facts.edges.len() == 48usize && !join.merge(short))
 }
