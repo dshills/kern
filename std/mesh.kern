@@ -32,10 +32,6 @@ union Error {
     Capacity  // storage is too short, or a vertex number does not fit in u32
 }
 
-// Tangent is a unit vector along increasing u, perpendicular to the normal,
-// and w, the handedness: 1, or -1 where the texture is mirrored.
-struct Tangent { x: f32; y: f32; z: f32; w: f32 }
-
 // Sum is the storage for one running total. Its contents before a call do
 // not matter, and after it they have no meaning.
 struct Sum { direction: geometry.Vec3; weight: f64 }
@@ -349,7 +345,7 @@ func unit_normal(v: scene.Vertex) -> geometry.Vec3 {
 // a tie, and counts as mixed; call split_mirrored first to avoid that. A
 // vertex without a direction gets some perpendicular to its normal, with
 // w = 1. work holds two Sums per vertex.
-func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, results: edit[]Tangent, work: edit[]Sum) -> Result[Report, Error] {
+func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, results: edit[]scene.Tangent, work: edit[]Sum) -> Result[Report, Error] {
     count := len(vertices)
     if len(results) != count { return Err(Error.Length) }
     check_positions(vertices)?
@@ -407,14 +403,14 @@ func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view
                 w = 1.0f32
             }
         }
-        results[i] = Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: w }
+        results[i] = scene.Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: w }
     }
     return Ok(report)
 }
 
 // bitangent is the direction of increasing v that a shader rebuilds from a
 // normal and a tangent: w * (normal cross tangent).
-func bitangent(normal: scene.Vec3, tangent: Tangent) -> scene.Vec3 {
+func bitangent(normal: scene.Vec3, tangent: scene.Tangent) -> scene.Vec3 {
     b := scene.cross(normal, scene.xyz(tangent.x, tangent.y, tangent.z))
     return scene.xyz(tangent.w * b.x, tangent.w * b.y, tangent.w * b.z)
 }

@@ -216,3 +216,37 @@ test('UVs share the geometry buffer and preserve tiling coordinates', () => {
     assert.deepEqual([uv.getX(0), uv.getX(1), uv.getY(2)], [-1, 2, 1]);
   } finally { view.dispose(); }
 });
+
+test('tangents share the geometry buffer and follow replacements', () => {
+  const view = createSceneView(new Map([[1,new T.Group()]]));
+  try {
+    const r = new SceneRegistry({assets:[1]});
+    const step = bytes => {
+      const tx = r.stage(bytes);
+      view.apply(tx.records);
+      tx.commit();
+      bytes.fill(0);
+    };
+    step(writerFrame(0));
+    let drops = 0;
+    for (const [tick, names] of [[7, ['normal','position','tangent','uv']],
+      [6, ['normal','position','uv']], [7, ['normal','position','tangent','uv']]]) {
+      view.get(2).addEventListener('dispose', () => drops++);
+      step(writerFrame(tick));
+      assert.deepEqual(Object.keys(view.get(2).attributes).sort(), names);
+      assert.equal(view.get(4).geometry, view.get(2));
+      assert.equal(view.get(5).geometry, view.get(2));
+    }
+    assert.equal(drops, 3);
+    const {position, normal, uv, tangent} = view.get(2).attributes;
+    for (const attribute of [normal, uv, tangent]) assert.equal(attribute.data, position.data);
+    assert.equal(tangent.data.stride, 12);
+    assert.deepEqual([tangent.itemSize, tangent.offset, tangent.count], [4, 8, 3]);
+    const read = i => [tangent.getX(i), tangent.getY(i), tangent.getZ(i), tangent.getW(i)];
+    assert.deepEqual(read(0), [1,0,0,1]);
+    assert.deepEqual(read(1), [Math.fround(.6),Math.fround(.8),0,-1]);
+    assert.deepEqual(read(2), [0,-1,0,1]);
+    assert.deepEqual([uv.getX(1), normal.getZ(1), position.getX(1)], [2,1,1]);
+    assert.deepEqual(view.pick(.1,.1), hit(4));
+  } finally { view.dispose(); }
+});

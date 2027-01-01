@@ -16,6 +16,11 @@ func asset(id: u32) -> Asset { return Asset { id: id } }
 struct Vec2 { x: f32; y: f32 }
 func vec2(x: f32, y: f32) -> Vec2 { return Vec2 { x: x, y: y } }
 struct Vec3 { x: f32; y: f32; z: f32 }
+// A unit vector along increasing u, perpendicular to the vertex normal, and
+// w, which is 1, or -1 where the texture is mirrored. The direction of
+// increasing v is w * (normal cross tangent).
+struct Tangent { x: f32; y: f32; z: f32; w: f32 }
+func tangent(x: f32, y: f32, z: f32, w: f32) -> Tangent { return Tangent { x: x, y: y, z: z, w: w } }
 struct Quaternion { x: f32; y: f32; z: f32; w: f32 }
 struct Transform { position: Vec3; rotation: Quaternion; scale: Vec3 }
 struct Vertex { position: Vec3; normal: Vec3 }
@@ -80,6 +85,10 @@ func unit(v: Vec3) -> bool { return unit_square(dot64(v, v)) }
 func perpendicular(a: Vec3, b: Vec3) -> bool {
     d := dot64(a, b)
     return d >= -0.001f64 && d <= 0.001f64
+}
+func valid_tangent(normal: Vec3, t: Tangent) -> bool {
+    d := xyz(t.x, t.y, t.z)
+    return unit(d) && perpendicular(normal, d) && (t.w == 1.0f32 || t.w == -1.0f32)
 }
 func cross(a: Vec3, b: Vec3) -> Vec3 {
     return xyz(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x)
@@ -204,14 +213,24 @@ impl Writer {
         return Ok(())
     }
     func indexed(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32) -> Result[(), Error] {
-        var empty: [0]Vec2 = zero()
-        return self.indexed_data(id, vertices, indices, empty)
+        var uvs: [0]Vec2 = zero()
+        return self.indexed_data(id, vertices, indices, uvs)
     }
     func indexed_uv(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2) -> Result[(), Error] {
         if len(uvs) != len(vertices) { return Err(Invalid) }
         return self.indexed_data(id, vertices, indices, uvs)
     }
+    // Needs a host that accepts opcode 14.
+    func indexed_uv_tangent(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2, tangents: view[]Tangent) -> Result[(), Error] {
+        if len(uvs) != len(vertices) || len(tangents) != len(vertices) { return Err(Invalid) }
+        return self.indexed_attributes(id, vertices, indices, uvs, tangents)
+    }
     func indexed_data(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2) -> Result[(), Error] {
+        var tangents: [0]Tangent = zero()
+        return self.indexed_attributes(id, vertices, indices, uvs, tangents)
+    }
+    // Empty uvs or tangents are left out of the record. Tangents need uvs.
+    func indexed_attributes(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2, tangents: view[]Tangent) -> Result[(), Error] {
         var stride: u32 = 24u32
         var op: u32 = 2u32
         if len(uvs) != 0usize {
@@ -219,10 +238,16 @@ impl Writer {
             stride = 32u32
             op = 13u32
         }
+        if len(tangents) != 0usize {
+            if len(uvs) == 0usize || len(tangents) != len(vertices) { return Err(Invalid) }
+            stride = 48u32
+            op = 14u32
+        }
         if len(vertices) < 3usize || len(indices) == 0usize || len(indices) % 3usize != 0usize { return Err(Invalid) }
         if len(vertices) > 16777216usize / usize(stride) || len(indices) > 16777216usize / 4usize { return Err(Capacity) }
         for v in vertices { if !finite3(v.position) || !unit(v.normal) { return Err(Invalid) } }
         for uv in uvs { if !finite(uv.x) || !finite(uv.y) { return Err(Invalid) } }
+        for i in 0usize..len(tangents) { if !valid_tangent(vertices[i].normal, tangents[i]) { return Err(Invalid) } }
         for i in indices { if usize(i) >= len(vertices) { return Err(Invalid) } }
         nv := u32(len(vertices))
         ni := u32(len(indices))
@@ -235,6 +260,10 @@ impl Writer {
             if len(uvs) != 0usize {
                 self.number(uvs[i].x)
                 self.number(uvs[i].y)
+            }
+            if len(tangents) != 0usize {
+                self.vector(xyz(tangents[i].x, tangents[i].y, tangents[i].z))
+                self.number(tangents[i].w)
             }
         }
         for i in indices { self.word(i) }

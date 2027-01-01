@@ -59,7 +59,7 @@ function verifyWire(module, target) {
 
 function verifySession(module, target) {
   const {registry, step, dispose} = openScene(module, {target, assets: [1]});
-  const lengths = [65928, 72, 65572, 32, 16, 52];
+  const lengths = [65928, 72, 65572, 32, 16, 52, 148, 196];
   for (const [tick, length] of lengths.entries()) {
     const txn = step({...size, pick: tick === 5 ? {id: 4} : null});
     assert.equal(txn.bytes, length);
@@ -73,7 +73,8 @@ function verifySession(module, target) {
   assert.deepEqual(registry.objects.get(1).transform.translation, [1,2,3]);
   assert.deepEqual(registry.objects.get(3).color, [0,0.5,1]);
   assert.deepEqual([...registry.objects.get(2).indices], [0,1,2]);
-  assert.equal(registry.retainedBytes, 84 + 1024*64);
+  assert.equal(registry.objects.get(2).stride, 12);
+  assert.equal(registry.retainedBytes, 156 + 1024*64);
   const prior = registry.objects;
   assert.throws(() => step({...size, pick: {id: 5, instance: 1024}}), /Invalid pick/);
   assert.throws(() => step(size), /Invalid pick/);

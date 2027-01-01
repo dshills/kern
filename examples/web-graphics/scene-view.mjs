@@ -7,7 +7,9 @@ function makeGeometry({vertices, indices, stride = 6}) {
   const data = new T.InterleavedBuffer(vertices, stride);
   geometry.setAttribute('position', new T.InterleavedBufferAttribute(data, 3, 0));
   geometry.setAttribute('normal', new T.InterleavedBufferAttribute(data, 3, 3));
-  if (stride === 8) geometry.setAttribute('uv', new T.InterleavedBufferAttribute(data, 2, 6));
+  if (stride >= 8) geometry.setAttribute('uv', new T.InterleavedBufferAttribute(data, 2, 6));
+  // Three.js also takes the bitangent as w * (normal cross tangent).
+  if (stride === 12) geometry.setAttribute('tangent', new T.InterleavedBufferAttribute(data, 4, 8));
   geometry.setIndex(new T.BufferAttribute(indices, 1));
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();

@@ -75,7 +75,7 @@ test('range, header, lengths and reserved fields', () => {
   reject(r, Buffer.concat([changed(b, 8, b.length + 4), words(0)]));
   reject(r, new Uint8Array(16*1024*1024 + 4));
   reject(new SceneRegistry(), frame());
-  for (let op = 1; op <= 12; op++) reject(r, frame(record(op, 1, words(42,42))));
+  for (let op = 1; op <= 15; op++) reject(r, frame(record(op, 1, words(42,42))));
 });
 
 test('owned data, staged resource replacement, reference counts, ID lifetime and atomicity', () => {
@@ -250,6 +250,57 @@ test('UV geometry replaces plain geometry with the same ID and rejects nonfinite
   r.stage(frame(triangle)).commit();
   assert.equal(r.retainedBytes, initial);
   assert.equal(r.objects.get(2).stride, 6);
+});
+
+test('tangent geometry has an exact size and rejects malformed frames', () => {
+  const r = setup();
+  const bytes = writerFrame(7);
+  const vertex = i => 16 + 24 + 48*i;
+  const at = (i, k) => vertex(i) + 4*k;
+  // Keep each bad value in the last vertex, after two valid ones.
+  for (const [k, value, error] of [
+    [8, 0.1, /Invalid tangent at/], [9, 0, /Invalid tangent at/], [9, -1.002, /Invalid tangent at/],
+    [10, 0.002, /Invalid tangent at/], [10, -0.002, /Invalid tangent at/],
+    [8, NaN, /Nonfinite/], [9, -Infinity, /Nonfinite/], [11, NaN, /Nonfinite/],
+    [11, 0, /handedness/], [11, -2, /handedness/], [11, 0.9999, /handedness/],
+    [5, 2, /Invalid normal/], [6, Infinity, /Nonfinite/],
+  ]) {
+    const bad = changed(bytes, at(2, k), value, true);
+    assert.throws(() => r.stage(bad), error, `${k}: ${value}`);
+    reject(r, bad, `${k}: ${value}`);
+  }
+  assert.throws(() => r.stage(changed(bytes, at(1, 11), 0, true)), {offset: at(1, 11), id: 2});
+  // A unit tangent parallel to the normal has no perpendicular part.
+  const parallel = changed(changed(bytes, at(2, 9), 0, true), at(2, 10), 1, true);
+  assert.throws(() => r.stage(parallel), /Invalid tangent at/);
+  // Neither other opcode may read this payload, nor this one theirs.
+  for (const op of [2, 13]) reject(r, changed(bytes, 16, op));
+  reject(r, changed(writerFrame(6), 16, 14));
+  reject(r, changed(frame(triangle), 16, 14));
+  for (const count of [2, 4, 0xffffffff]) reject(r, changed(bytes, 32, count));
+  reject(r, changed(bytes, bytes.length - 4, 3));
+  // Both tolerances admit f32 rounding.
+  const near = changed(changed(bytes, at(2, 9), -1.0009, true), at(2, 10), 0.0009, true);
+  r.stage(near).commit();
+});
+
+test('plain, UV and tangent geometry replace one another and account for their bytes', () => {
+  const r = setup();
+  const initial = r.retainedBytes;
+  const kinds = [[frame(triangle), 6, 0], [writerFrame(6), 8, 24], [writerFrame(7), 12, 72]];
+  for (const i of [2, 1, 2, 0, 1, 0, 2, 2]) {
+    const [bytes, stride, extra] = kinds[i];
+    r.stage(bytes).commit();
+    assert.equal(r.objects.get(2).stride, stride);
+    assert.equal(r.objects.get(2).op, 2);
+    assert.equal(r.retainedBytes, initial + extra);
+  }
+  // A material cannot become a geometry, and a later failure keeps the old one.
+  const other = Buffer.from(writerFrame(7));
+  other.writeUInt32LE(3, 24);
+  reject(r, other);
+  reject(r, frame(triangle, record(11, 2)));
+  assert.equal(r.objects.get(2).stride, 12);
 });
 
 test('a changed ancestor or batch revalidates the composed instance even after a rejected frame', () => {

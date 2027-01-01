@@ -97,12 +97,13 @@ Payloads are inline. No offsets into a later frame or target-sized fields.
 | 11 | Remove | empty |
 | 12 | Instance transforms | count N, N replacement local matrices |
 | 13 | Geometry with UVs | vertex count V, index count I, V triples of position vec3, normal vec3 and UV vec2, then I u32 indices |
+| 14 | Geometry with UVs and tangents | vertex count V, index count I, V groups of position vec3, normal vec3, UV vec2 and tangent vec4, then I u32 indices |
 
 Use one namespace of nonzero u32 IDs for subjects. Zero denotes the implicit
 root only in parent fields. Asset IDs have a separate namespace. Definitions
 create fresh IDs. IDs cannot be reused after removal until a new session.
-Ops 2 and 13 define the same geometry kind and can replace each other.
-Only ops 2, 3, 7, 8, 9 and 13 can also replace an existing definition of the
+Ops 2, 13 and 14 define the same geometry kind and can replace each other.
+Only ops 2, 3, 7, 8, 9, 13 and 14 can also replace an existing definition of the
 same kind. Replacing shared resources updates all users. Op 6 sets local
 TRS on a group, mesh, instanced mesh or model, initially identity. Compose
 as parent × translation × rotation × scale. Require positive scales,
@@ -121,12 +122,20 @@ subject with no children or references and cannot remove the camera.
 
 Geometry requires V ≥ 3, I positive and divisible by three, and all indices
 below V. Triangles are counterclockwise from the front. On both targets op 2 has a
-24-byte vertex stride and op 13 has a 32-byte stride. Position, normal and
-optional UV start at offsets 0, 3 and 6 in f32 components. UVs must be
-finite and may extend beyond [0,1] for tiling. Use op 2 for older hosts
-that reject the optional op 13. This describes vertex fetch only.
+24-byte vertex stride, op 13 has a 32-byte stride and op 14 has a 48-byte
+stride. Position, normal, optional UV and optional tangent start at offsets
+0, 3, 6 and 8 in f32 components. UVs must be finite and may extend beyond
+[0,1] for tiling. This describes vertex fetch only.
 [WGSL storage alignment](https://www.w3.org/TR/WGSL/#alignment-and-size)
 would pad a pair of vec3f members differently.
+
+A tangent's xyz points along increasing u. Require unit length within 0.001
+and a dot product with the vertex normal within 0.001 of zero. Its w is the
+handedness, exactly 1, or −1 where the texture is mirrored, so increasing v
+follows w × (normal cross tangent). No tolerance applies to w. A tangent
+needs UVs, so there is no op for tangents alone. Older hosts reject the
+optional ops 13 and 14 as unknown. Use op 2 for hosts without op 13, and
+op 2 or 13 for hosts without op 14.
 
 ## Validation and ownership
 

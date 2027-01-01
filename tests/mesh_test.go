@@ -85,7 +85,7 @@ import "std/scene"
 struct State {
     vertices: [16]scene.Vertex
     uvs: [16]scene.Vec2
-    tangents: [16]mesh.Tangent
+    tangents: [16]scene.Tangent
     work: [32]mesh.Sum
     keys: [16]mesh.Key
     groups: [16]u32
@@ -213,7 +213,7 @@ func put_report(s: edit[str.String], r: mesh.Report) {
     put(s, f64(r.mixed))
 }
 
-func put_tangent(s: edit[str.String], t: mesh.Tangent) {
+func put_tangent(s: edit[str.String], t: scene.Tangent) {
     put(s, f64(t.x))
     put(s, f64(t.y))
     put(s, f64(t.z))
@@ -224,7 +224,7 @@ func one(buf: view[]u8, pos: edit[usize], s: edit[str.String]) -> Result[(), mes
     var vertices: [64]scene.Vertex = zero()
     var uvs: [64]scene.Vec2 = zero()
     var indices: [192]u32 = zero()
-    var tangents: [64]mesh.Tangent = zero()
+    var tangents: [64]scene.Tangent = zero()
     var work: [128]mesh.Sum = zero()
     var keys: [64]mesh.Key = zero()
     var groups: [32]u32 = zero()

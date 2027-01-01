@@ -5,6 +5,7 @@ const MAX_COUNT = 65535, NONE = 0xffffffff;
 const u32 = x => Number.isInteger(x) && x >= 0 && x <= NONE;
 const finite = x => Number.isFinite(x) && Number.isFinite(Math.fround(x));
 const unit = v => Math.abs(Math.hypot(...v) - 1) <= 0.001;
+const STRIDES = {2: 6, 13: 8, 14: 12}; // f32 components per vertex
 const fraction = x => x >= 0 && x <= 1;
 
 function fail(reason, offset, id) {
@@ -155,8 +156,9 @@ function decodeRecord(view, start, end, op, id) {
       size(20);
       return {op, id, parent: word()};
     case 2:
-    case 13: {
-      const stride = op === 13 ? 8 : 6;
+    case 13:
+    case 14: {
+      const stride = STRIDES[op];
       require(end - start >= 24, 'Missing geometry header');
       const v = word(), n = word();
       require(v >= 3 && n > 0 && n % 3 === 0, 'Invalid triangle counts');
@@ -164,7 +166,13 @@ function decodeRecord(view, start, end, op, id) {
       const vertices = new Float32Array(stride*v), indices = new Uint32Array(n);
       for (let i = 0; i < vertices.length; i += stride) {
         for (let j = 0; j < stride; j++) vertices[i+j] = number();
-        if (!unit([vertices[i+3], vertices[i+4], vertices[i+5]])) fail('Invalid normal', cursor-4*(stride-3), id);
+        const normal = [vertices[i+3], vertices[i+4], vertices[i+5]];
+        if (!unit(normal)) fail('Invalid normal', cursor-4*(stride-3), id);
+        if (op === 14) {
+          const tangent = [vertices[i+8], vertices[i+9], vertices[i+10]], w = vertices[i+11];
+          if (!unit(tangent) || Math.abs(dot(normal, tangent)) > 0.001) fail('Invalid tangent', cursor-16, id);
+          if (w !== 1 && w !== -1) fail('Invalid tangent handedness', cursor-4, id);
+        }
       }
       for (let i = 0; i < n; i++) {
         indices[i] = word();

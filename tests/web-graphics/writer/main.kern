@@ -1,17 +1,63 @@
-// Exactly representable scene records for byte-for-byte cross-target tests.
+// Scene records for byte-for-byte cross-target tests. Every value is exact
+// or the nearest f32 to a literal the independent writer also uses.
 module demo
 import "std/scene"
+import "std/mesh"
 
 extern "C" func scene_version() -> u32 { return 1u32 }
 extern "C" func scene_state_bytes() -> u32 { return 4u32 }
 extern "C" func scene_output_bytes() -> u32 { return 131072u32 }
+
+// Every tangent frame here is malformed. The byte comparison shows that none
+// of them reaches the output.
+func rejects_bad_tangents(s: edit[scene.Writer], id: scene.Geometry, verts: view[]scene.Vertex, indices: view[]u32, uv: view[]scene.Vec2) -> bool {
+    good := scene.tangent(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    nan := sqrt(-1.0f32)
+    infinite := 1.0f32 / 0.0f32
+    bad := [
+        scene.tangent(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        scene.tangent(2.0f32, 0.0f32, 0.0f32, 1.0f32),
+        scene.tangent(0.998f32, 0.0f32, 0.0f32, 1.0f32),
+        scene.tangent(0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        scene.tangent(1.0f32, 0.0f32, 0.002f32, 1.0f32),
+        scene.tangent(1.0f32, 0.0f32, -0.002f32, 1.0f32),
+        scene.tangent(nan, 0.0f32, 0.0f32, 1.0f32),
+        scene.tangent(1.0f32, infinite, 0.0f32, 1.0f32),
+        scene.tangent(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        scene.tangent(1.0f32, 0.0f32, 0.0f32, 0.9999f32),
+        scene.tangent(1.0f32, 0.0f32, 0.0f32, -2.0f32),
+        scene.tangent(1.0f32, 0.0f32, 0.0f32, nan),
+    ]
+    for t in bad {
+        tangents := [good, good, t]
+        match s.indexed_uv_tangent(id, verts, indices, uv, tangents) {
+            Ok(u) => return false
+            Err(e) => { }
+        }
+    }
+    tangents := [good, good, good]
+    // Counts must match, and tangents need UVs.
+    match s.indexed_uv_tangent(id, verts, indices, uv, tangents[0usize:2usize]) {
+        Ok(u) => return false
+        Err(e) => { }
+    }
+    match s.indexed_uv_tangent(id, verts, indices, uv[0usize:2usize], tangents) {
+        Ok(u) => return false
+        Err(e) => { }
+    }
+    match s.indexed_attributes(id, verts, indices, uv[0usize:0usize], tangents) {
+        Ok(u) => return false
+        Err(e) => { }
+    }
+    return true
+}
 
 func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
     state = wrapping_add(state, 1u32)
     group := scene.node(1u32)
     geometry := scene.geometry(2u32)
     material := scene.material(3u32)
-    mesh := scene.node(4u32)
+    mesh_node := scene.node(4u32)
     batch := scene.node(5u32)
     model := scene.node(9u32)
     if frame.setup || frame.tick == 2u32 {
@@ -26,7 +72,7 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> 
             indices := [0u32, 1u32, 2u32]
             s.indexed(geometry, verts, indices)?
             s.standard(material, scene.rgb(1.0f32, 0.5f32, 0.0f32), 0.25f32, 0.0f32)?
-            s.mesh(mesh, group, geometry, material)?
+            s.mesh(mesh_node, group, geometry, material)?
             s.instances(batch, group, geometry, material, matrices)?
             s.ambient(scene.node(6u32), scene.white(), 0.5f32)?
             s.directional(scene.node(7u32), scene.white(), 2.0f32, scene.xyz(0.0f32, -1.0f32, 0.0f32))?
@@ -52,7 +98,23 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> 
             Err(e) => { }
         }
         s.indexed_uv(geometry, verts, indices, uv)?
-    } else if frame.picked(mesh) {
+    } else if frame.tick == 7u32 {
+        n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+        verts := [scene.vertex(scene.uniform(0.0f32), n), scene.vertex(scene.xyz(1.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(0.0f32, 1.0f32, 0.0f32), n)]
+        indices := [0u32, 1u32, 2u32]
+        uv := [scene.vec2(-1.0f32, 0.0f32), scene.vec2(2.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32)]
+        if !rejects_bad_tangents(s, geometry, verts, indices, uv) { return Err(scene.Error.Application) }
+        var tangents: [3]scene.Tangent = zero()
+        var work: [6]mesh.Sum = zero()
+        match mesh.tangents(verts, uv, indices, tangents, work) {
+            Ok(report) => { }
+            Err(e) => return Err(scene.Error.Application)
+        }
+        // Keep the generated first tangent and vary the others to check wire order and sign.
+        tangents[1usize] = scene.tangent(0.6f32, 0.8f32, 0.0f32, -1.0f32)
+        tangents[2usize] = scene.tangent(0.0f32, -1.0f32, 0.0f32, 1.0f32)
+        s.indexed_uv_tangent(geometry, verts, indices, uv, tangents)?
+    } else if frame.picked(mesh_node) {
         s.standard(material, scene.rgb(0.0f32, 0.5f32, 1.0f32), 0.25f32, 0.0f32)?
     }
     return Ok(())

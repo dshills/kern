@@ -12,7 +12,7 @@ import "std/mesh"
 import "std/scene"
 
 // Fill in normals from the positions, then tangents from the normals.
-func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, tangents: edit[]mesh.Tangent, work: edit[]mesh.Sum) -> Result[(), mesh.Error] {
+func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, tangents: edit[]scene.Tangent, work: edit[]mesh.Sum) -> Result[(), mesh.Error] {
     mesh.normals(vertices, indices, work)?
     report := mesh.tangents(vertices, uvs, indices, tangents, work)?
     if report.mixed != 0usize { print_str("call split_mirrored first\n") }
@@ -28,7 +28,7 @@ func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u
 | `weld(vertices, groups, work)` | Groups vertices at equal positions and returns the number of groups. | `n` `Key`s |
 | `smooth_normals(vertices, indices, groups, work)` | Writes each vertex's normal, averaged over its group. | `n` `Sum`s |
 | `split_mirrored(vertices, uvs, indices, sources, work)` | Gives mirrored triangles their own vertices and returns how many to add. | `n` `u32`s |
-| `tangents(vertices, uvs, indices, results, work)` | Writes one `Tangent` per vertex. Needs unit normals. | `2n` `Sum`s |
+| `tangents(vertices, uvs, indices, results, work)` | Writes one `scene.Tangent` per vertex for `scene.Writer.indexed_uv_tangent`. Needs unit normals. | `2n` `Sum`s |
 | `bitangent(normal, tangent)` | Returns `w * (normal cross tangent)`, the direction of increasing v. | none |
 
 `uvs`, `groups` and `results` must be exactly `n` long. Scratch storage may

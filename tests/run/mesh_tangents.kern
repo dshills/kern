@@ -51,14 +51,14 @@ func near(a: f32, b: f32) -> bool {
 
 func near3(a: scene.Vec3, x: f32, y: f32, z: f32) -> bool { return near(a.x, x) && near(a.y, y) && near(a.z, z) }
 
-func is(t: mesh.Tangent, x: f32, y: f32, z: f32, w: f32) -> bool {
+func is(t: scene.Tangent, x: f32, y: f32, z: f32, w: f32) -> bool {
     return near3(scene.xyz(t.x, t.y, t.z), x, y, z) && t.w == w
 }
 
 func up(x: f32, y: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, 0.0f32), scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
 
 // usable is a unit vector perpendicular to the normal with w = 1 or -1.
-func usable(v: scene.Vertex, t: mesh.Tangent) -> bool {
+func usable(v: scene.Vertex, t: scene.Tangent) -> bool {
     d := scene.xyz(t.x, t.y, t.z)
     return scene.unit(d) && near(scene.dot(d, v.normal), 0.0f32) && (t.w == 1.0f32 || t.w == -1.0f32)
 }
@@ -67,7 +67,7 @@ func usable(v: scene.Vertex, t: mesh.Tangent) -> bool {
 func square() {
     vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(1.0f32, 1.0f32), up(0.0f32, 1.0f32)]
     indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
-    var tangents: [4]mesh.Tangent = zero()
+    var tangents: [4]scene.Tangent = zero()
     var work: [8]mesh.Sum = zero()
 
     plain := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32), scene.vec2(0.0f32, 1.0f32)]
@@ -121,7 +121,7 @@ func mirror() {
     }
     indices := [0u32, 1u32, 4u32, 0u32, 4u32, 3u32, 1u32, 2u32, 5u32, 1u32, 5u32, 4u32]
     original := indices
-    var tangents: [12]mesh.Tangent = zero()
+    var tangents: [12]scene.Tangent = zero()
     var work: [24]mesh.Sum = zero()
     show("shared", mesh.tangents(vertices[0usize:6usize], uvs[0usize:6usize], indices, tangents[0usize:6usize], work))
     check("left and right", is(tangents[0usize], 1.0f32, 0.0f32, 0.0f32, 1.0f32) && is(tangents[2usize], -1.0f32, 0.0f32, 0.0f32, -1.0f32))
@@ -162,7 +162,7 @@ func larger_side() {
     // 45 degrees unmirrored, then 90 degrees mirrored, at vertex 0.
     uvs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32), scene.vec2(3.0f32, 1.0f32)]
     indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
-    var tangents: [4]mesh.Tangent = zero()
+    var tangents: [4]scene.Tangent = zero()
     var work: [8]mesh.Sum = zero()
     show("unequal", mesh.tangents(vertices, uvs, indices, tangents, work))
     check("mirrored side wins", is(tangents[0usize], -1.0f32, 0.0f32, 0.0f32, -1.0f32))
@@ -177,7 +177,7 @@ func tube() {
     var groups: [34]u32 = zero()
     var keys: [34]mesh.Key = zero()
     var work: [68]mesh.Sum = zero()
-    var tangents: [34]mesh.Tangent = zero()
+    var tangents: [34]scene.Tangent = zero()
     x := 1.0f32
     y := 0.0f32
     for i in 0usize..17usize {
@@ -218,7 +218,7 @@ func tube() {
 func degenerate() {
     vertices := [up(0.0f32, 0.0f32), up(1.0f32, 0.0f32), up(0.0f32, 1.0f32)]
     indices := [0u32, 1u32, 2u32]
-    var tangents: [3]mesh.Tangent = zero()
+    var tangents: [3]scene.Tangent = zero()
     var work: [6]mesh.Sum = zero()
     point := [scene.vec2(0.5f32, 0.5f32), scene.vec2(0.5f32, 0.5f32), scene.vec2(0.5f32, 0.5f32)]
     // Collinear but for rounding.
@@ -246,7 +246,7 @@ func extremes() {
     large := 1.0f32
     for i in 0usize..127usize { large = large * 2.0f32 }
     indices := [0u32, 1u32, 2u32]
-    var tangents: [3]mesh.Tangent = zero()
+    var tangents: [3]scene.Tangent = zero()
     var work: [6]mesh.Sum = zero()
     ok := true
     for p in [tiny, large] {
@@ -268,7 +268,7 @@ func rejected() {
     uvs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32)]
     indices := [0u32, 1u32, 2u32]
     past := [0u32, 1u32, 2u32, 0u32, 1u32, 3u32]
-    var tangents: [3]mesh.Tangent = zero()
+    var tangents: [3]scene.Tangent = zero()
     var work: [6]mesh.Sum = zero()
     var sources: [3]u32 = zero()
     var sides: [3]u32 = zero()
@@ -286,7 +286,7 @@ func rejected() {
     uvs[1usize].x = zero32 / zero32
     show("nan uv", mesh.tangents(vertices, uvs, indices, tangents, work))
     show_count("split nan uv", mesh.split_mirrored(vertices, uvs, indices, sources, sides))
-    var untouched: [3]mesh.Tangent = zero()
+    var untouched: [3]scene.Tangent = zero()
     check("untouched", tangents == untouched)
 }
 
