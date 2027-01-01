@@ -153,6 +153,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         test_driver(g, c, ctx, program, tests, errors)
         if errors.len() != 0usize { return }
     }
+    program.Tables = replace(ctx.tables, Vec[ir.Table].new())
     program.Data = replace(ctx.data, ir.NewData())
     program.Layouts = replace(ctx.layouts, Vec[ir.Layout].new())
     // A library has no process entry. Retain its concrete definitions
@@ -447,7 +448,11 @@ impl Typing {
             }
             if init != 0usize {
                 local := slot < fn.Slots.len() && !fn.Slots.as_view()[slot].Borrowed
-                value := self.lower_expr(f, init, ctx, fn, errors)
+                value := 0usize
+                if local && f.ast.kind(init) == syntax.N_ARRAYLIT {
+                    value = self.local_float_array(f, init, fn.slot_type(slot), ctx, fn, errors)
+                }
+                if value == 0usize { value = self.lower_expr(f, init, ctx, fn, errors) }
                 if errors.len() != 0usize { return }
                 if local {
                     fn.destroy(ctx.layouts, slot, at)

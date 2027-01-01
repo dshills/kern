@@ -3461,3 +3461,36 @@ including initial and warmup requests via --require-llvm-worker. The stale
 worker failed this check at 0/32. Both variants cleared 25 ms on Linux.
 The local Mac passed a strict smoke run but took 159/151 ms for one
 native edit pair. That single sample warrants a separate investigation.
+
+The local arm64 Mac follow-up used the installed compiler with strict
+LLVM worker verification, two warmups and seven measured cycles. The
+prewarmed JIT ran shifted failure/repair in 20.69/20.13 ms and native
+took 66.86/66.31 ms. Both reused 31/32 and omitted eight tests.
+
+### Local floating array templates
+
+A triangulation report prompted a standalone probe with a local f64
+array of 16,000 literals (0.5 through 15999.5). The reported multi-second
+build did not reproduce here. Linux debug LLVM nevertheless took 3,346,221
+bytes, largely scalar materialization and stores. Reusing constant data
+and copying it into a writable local reduced that to 256,053 bytes.
+Apply this to direct hosted local stores of at least 64 plain floating
+elements. Keep ordinary lowering for dynamic expressions, debug info,
+freestanding and Wasm. The cutoff is conservative and has not been tuned.
+
+Clean builds with warm runtime support, two warmup pairs then six
+alternating pairs. Each executable printed 15999. Median wall ms,
+candidate faster in all six pairs per cell. Mac compilers built against
+0e49e963 and Linux used the 0469fe79 scratch snapshot with the same
+three lowering files overlaid for the candidate.
+
+| Host | Debug before → after | Release before → after |
+| --- | ---: | ---: |
+| Linux x86-64 | 224.99 → 59.88 | 112.80 → 59.94 |
+| Mac arm64 | 270.39 → 91.96 | 770.58 → 123.85 |
+
+Both hosts passed 197 compiler tests. Mac also passed both triangulation
+fixtures in debug and release, parallel code generation and focused
+literal, aggregate and array tests. New coverage checks negative zero,
+f32 rounding, mutation across calls, a dynamic tail and LLVM copy sizes.
+These timings measure the array probe only.

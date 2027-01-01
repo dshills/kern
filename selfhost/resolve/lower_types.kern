@@ -24,6 +24,7 @@ struct Lowering nocopy {
     // A slice fragment can request nested closures or copy helpers
     // before any function is active in the specialization queue.
     frame: Instance
+    tables: Vec[ir.Table]
     data: ir.StaticData
     templates: Vec[Template]
     budgets: Vec[Budget]
@@ -44,7 +45,7 @@ struct Lowering nocopy {
 }
 
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
-    ctx := Lowering { folded_layouts: Vec[ir.WasmLayoutUse].new(), debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm_target(g.codegen_target.as_view()), availability: g.freestanding || wasm_target(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
+    ctx := Lowering { folded_layouts: Vec[ir.WasmLayoutUse].new(), debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm_target(g.codegen_target.as_view()), availability: g.freestanding || wasm_target(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), tables: Vec[ir.Table].new(), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
         cycle_types: Vec[usize].new(), types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())

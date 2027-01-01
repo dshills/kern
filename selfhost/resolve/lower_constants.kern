@@ -135,10 +135,36 @@ impl Typing {
                 result.projection = ctx.projections.len()
             } else { result.initializer = scope }
         } else if !projection && (tls || ty >= ir.Aggregate) {
-            program.Tables.push(ir.Table { Ty: ty, Root: result.root, ThreadLocal: tls })
-            result.table = program.Tables.len()
+            ctx.tables.push(ir.Table { Ty: ty, Root: result.root, ThreadLocal: tls })
+            result.table = ctx.tables.len()
         }
         with entry := ctx.constants.at(self.id(n)) { entry = result }
+    }
+
+    // Large local literals otherwise become thousands of individual stores.
+    // Use the same rounding as named constants. A direct local store copies
+    // the template into distinct writable storage for every execution.
+    func local_float_array(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
+        if ctx.availability || ctx.debug_info || ty < ir.Aggregate { return 0usize }
+        list := f.ast.child(n, 0usize)
+        count := f.ast.child_count(list)
+        if count < 64usize { return 0usize }
+        with layout := ctx.layouts.get(ty - ir.Aggregate) {
+            if layout.Kind != ir.Fixed || layout.Count != count || !ir.Floating(layout.Fields.as_view()[0usize]) { return 0usize }
+        }
+        // Preflight before folding so a dynamic tail cannot leave unused data.
+        for i in 0usize..count {
+            item := f.ast.child(list, i)
+            if f.ast.kind(item) == syntax.N_UNARY && str.equal(f.ast.spelling(item), "-") { item = f.ast.child(item, 0usize) }
+            if f.ast.kind(item) != syntax.N_FLOAT && f.ast.kind(item) != syntax.N_INT { return 0usize }
+        }
+        root := self.fold(f, n, ty, ctx, errors)
+        if root == 0usize { return 0usize }
+        slot := ctx.tables.len()
+        ctx.tables.push(ir.Table { Ty: ty, Root: root, ThreadLocal: false })
+        at := ir_span(f, n)
+        ptr := fn.emit(ir.Op(ir.TableAddr, ty, slot, 0usize, 0usize, at))
+        return fn.emit(ir.Op(ir.Read, ty, ptr, 0usize, 0usize, at))
     }
 
     func fold(edit self, f: view[Unit], n: usize, ty: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {

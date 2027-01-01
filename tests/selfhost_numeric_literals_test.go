@@ -56,3 +56,35 @@ func TestSelfhostFloatSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfhostLocalFloatArray(t *testing.T) {
+	src := `module demo
+const table: [2]f64 = [5.5, 9.0]
+func last() -> f64 { print_u64(7u64); return 3.5 }
+func run() {
+    a := [` + strings.Repeat("2.5, ", 63) + `-0.0]
+    print_i64(i64(a[0usize]))
+    print_bool(1.0 / a[63usize] < 0.0)
+    a[0usize] = table[0usize]
+    print_i64(i64(a[0usize]))
+    a = [` + strings.Repeat("1.5, ", 63) + `last()]
+    print_i64(i64(a[63usize]))
+    var b: [64]f32 = [` + strings.Repeat("1.0f32, ", 63) + `9223372586610589697]
+    print_u64(u64(b[63usize])); println()
+}
+func main() { run(); run() }
+`
+	want := strings.Repeat("2true5739223373136366403584\n", 2)
+	checkOutputTrace(t, src, []byte(want))
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", src)
+	if got := string(sourceCommand(t, dir, nil, 0, "run", "--engine=interp", "main.kern")); got != want {
+		t.Fatalf("interpreter got %q, want %q", got, want)
+	}
+	llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "main.kern"))
+	for _, size := range []string{"512", "256"} {
+		if !strings.Contains(llvm, ", i64 "+size+", i1 false)") {
+			t.Fatalf("missing %s-byte literal copy", size)
+		}
+	}
+}
