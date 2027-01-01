@@ -42,3 +42,13 @@ at cbc0f0fd with both drivers, native and wasm32. The integration case
 samples two times, masks out the root and checks the half-faded child.
 The suite checks 5 m forward and reverse, no native allocations and
 stable Wasm memory. The converter checks include reordered inputs.
+
+## P4 · Two-link contacts
+
+`bash tests/skeletal-animation/ik/run.sh` passed in debug and with
+`OPT=release` against the integrated skeleton. Both drivers ran native
+and wasm32. Each Wasm run retained 131,072 bytes over 10,000 steps.
+The synthetic sliding case measured 59 mm of drift, and an unreachable
+target left a 563.8 mm residual. The flat, ramp and step cases passed.
+These measurements cover the solver fixture. The wildlife scene still
+needs its own contact measurements.

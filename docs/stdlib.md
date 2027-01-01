@@ -792,6 +792,7 @@ write into a caller-owned buffer instead.
 | `std/skeleton` | Hosted & freestanding | [Joint hierarchies](skeleton.md), bind inverses and model-space transforms. |
 | `std/pose` | Hosted & freestanding | [Rest poses and masked blending](skeleton.md) in local joint space. |
 | `std/motion` | Native and WebAssembly | [Clip sampling, fades and root movement](motion.md) for skeletal animation. |
+| `std/ik` | Native and WebAssembly | [Two-bone inverse kinematics](ik.md) with reach clamping and bend-plane continuity. |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |
 | `std/spline` | Hosted & freestanding | [3D camera paths](spline.md) with cubic Bézier and centripetal Catmull–Rom curves, distance sampling and parallel transport. |
 | `std/refine` | Hosted & freestanding | [Subdivide triangle meshes](refine.md) with shared edge midpoints while preserving winding and UV seams. |

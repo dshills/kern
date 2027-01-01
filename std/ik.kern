@@ -1,0 +1,117 @@
+// Analytic two-link IK on a prepared skeleton. See docs/ik.md.
+module ik
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/skeleton"
+
+struct Chain { root: usize; mid: usize; tip: usize }
+struct State { direction: geometry.Vec3; bend: geometry.Vec3 }
+struct Solution { clamped: bool; residual: f64; state: State }
+union Error { BadChain; Short(usize); InvalidNumber; Degenerate }
+
+func unit(v: geometry.Vec3) -> geometry.Vec3 {
+    match v.normalized() {
+        Some(u) => return u
+        None => return zero()
+    }
+}
+
+// Project a pole onto the plane normal to the reach axis. Ignore angular
+// noise when the two vectors are parallel to within 1e-8 radians.
+func project(axis: geometry.Vec3, pole: geometry.Vec3) -> geometry.Vec3 {
+    side := axis.cross(unit(pole))
+    if side.length() <= 0.00000001f64 { return zero() }
+    return unit(side.cross(axis))
+}
+
+func choose_bend(axis: geometry.Vec3, pole: geometry.Vec3, previous: State, upper: geometry.Vec3, lower: geometry.Vec3) -> geometry.Vec3 {
+    p := project(axis, pole)
+    if p.dot(p) > 0.0f64 { return p }
+    // Intersect the old bend plane with the new transverse plane.
+    old := previous.direction.cross(previous.bend).cross(axis)
+    if old.length() > 0.00000001f64 { return unit(old) }
+    bind := unit(lower).cross(unit(upper)).cross(axis)
+    if bind.length() > 0.00000001f64 { return unit(bind) }
+    if math.abs(axis.x) < 0.9f64 { return project(axis, geometry.vec3(1.0f64, 0.0f64, 0.0f64)) }
+    return project(axis, geometry.vec3(0.0f64, 1.0f64, 0.0f64))
+}
+
+// Minimal swing from the animated bone, expressed in its parent's frame.
+func swing(q: linalg.Quat, offset: geometry.Vec3, goal: geometry.Vec3) -> Result[linalg.Quat, Error] {
+    match linalg.Quat.from_rotation_arc(q.rotate(unit(offset)), goal) {
+        Err(e) => return Err(Error.InvalidNumber)
+        Ok(delta) => {
+            match delta.mul(q).normalized() {
+                Some(r) => return Ok(r)
+                None => return Err(Error.InvalidNumber)
+            }
+        }
+    }
+}
+
+func valid_rotation(q: linalg.Quat) -> bool {
+    return math.abs(q.dot(q) - 1.0f64) <= 0.00000001f64
+}
+
+// parent is the model-space transform immediately above chain.root.
+// Only two rotations are published, after both have succeeded.
+func solve_two_bone(joints: view[]skeleton.Joint, pose: edit[]skeleton.Local, chain: Chain, parent: geometry.Transform, target: geometry.Vec3, pole: geometry.Vec3, previous: State) -> Result[Solution, Error] {
+    i := chain.root
+    j := chain.mid
+    k := chain.tip
+    if i >= j || j >= k || k >= len(joints) { return Err(Error.BadChain) }
+    if joints[j].parent != i32(i) || joints[k].parent != i32(j) { return Err(Error.BadChain) }
+    if len(pose) <= k { return Err(Error.Short(k + 1usize)) }
+
+    root := pose[i]
+    mid := pose[j]
+    tip := pose[k]
+    if !valid_rotation(root.rotation) || !valid_rotation(mid.rotation) { return Err(Error.InvalidNumber) }
+    a := mid.translation.length()
+    b := tip.translation.length()
+    if a == 0.0f64 || b == 0.0f64 { return Err(Error.Degenerate) }
+    origin := parent.point(root.translation)
+    ray := target.subtract(origin)
+    hint := pole.subtract(origin)
+    distance := ray.length()
+    far := a + b
+    near := math.abs(a - b)
+    if !geometry.finite(far) || !geometry.finite(distance) || !linalg.vec3_is_finite(hint) ||
+        !linalg.vec3_is_finite(previous.direction) || !linalg.vec3_is_finite(previous.bend) {
+        return Err(Error.InvalidNumber)
+    }
+
+    bind_rotation := joints[i].bind.rotation
+    upper := parent.direction(bind_rotation.rotate(joints[j].bind.translation))
+    lower := parent.direction(bind_rotation.mul(joints[j].bind.rotation).rotate(joints[k].bind.translation))
+    var axis: geometry.Vec3 = unit(ray)
+    if distance == 0.0f64 {
+        axis = unit(previous.direction)
+        if axis.dot(axis) == 0.0f64 { axis = unit(upper.add(lower)) }
+        if axis.dot(axis) == 0.0f64 { axis = unit(upper) }
+    }
+    bend := choose_bend(axis, hint, previous, upper, lower)
+    var d: f64 = distance
+    if d < near { d = near }
+    if d > far { d = far }
+
+    // Solve in units of total reach. Factor the difference of squares
+    // before division so tiny distances work even for equal lengths.
+    var along: f64 = 0.0f64
+    var height: f64 = a / far
+    if d > 0.0f64 {
+        ratio := (a - b) / d
+        span := d / far
+        along = 0.5f64 * (span + ratio)
+        height = 0.5f64 * sqrt(((far - d) / far) * (1.0f64 + span) * (1.0f64 - ratio) * (1.0f64 + ratio))
+    }
+    first := axis.scale(along).add(bend.scale(height))
+    second := axis.scale(d / far - along).subtract(bend.scale(height))
+    inverse := linalg.Mat3.from_transform(parent).transpose()
+    r := swing(root.rotation, mid.translation, inverse.mul_vec(first))?
+    m := swing(mid.rotation, tip.translation, r.conjugate().rotate(inverse.mul_vec(second)))?
+    pose[i].rotation = r
+    pose[j].rotation = m
+    return Ok(Solution { clamped: d != distance, residual: math.abs(distance - d), state: State { direction: axis, bend: bend } })
+}

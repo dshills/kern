@@ -1,0 +1,244 @@
+// Same assertions in native main and wasm32. All lengths in metres.
+module legs
+import "std/geometry"
+import "std/ik"
+import "std/linalg"
+import "std/math"
+import "std/skeleton"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func local(p: geometry.Vec3) -> skeleton.Local {
+    return skeleton.Local { translation: p, rotation: linalg.Quat.identity() }
+}
+func rig(a: f64, b: f64) -> [4]skeleton.Joint {
+    return [
+        skeleton.Joint { parent: -1i32, bind: local(zero()) },
+        skeleton.Joint { parent: 0i32, bind: local(zero()) },
+        skeleton.Joint { parent: 1i32, bind: local(v(0.0f64, -a, 0.0f64)) },
+        skeleton.Joint { parent: 2i32, bind: local(v(0.0f64, -b, 0.0f64)) }
+    ]
+}
+func leg() -> ik.Chain { return ik.Chain { root: 1usize, mid: 2usize, tip: 3usize } }
+
+func compose(p: skeleton.Local, c: skeleton.Local) -> skeleton.Local {
+    return skeleton.Local {
+        translation: p.translation.add(p.rotation.rotate(c.translation)),
+        rotation: p.rotation.mul(c.rotation)
+    }
+}
+
+func close(a: geometry.Vec3, b: geometry.Vec3) -> bool {
+    return a.subtract(b).length() <= 0.000000001f64
+}
+
+func endpoint(a: f64, b: f64, target: geometry.Vec3, pole: geometry.Vec3, prior: ik.State, expected: geometry.Vec3, knee: geometry.Vec3, error: f64) -> bool {
+    joints := rig(a, b)
+    var pose: [4]skeleton.Local = [joints[0].bind, joints[1].bind, joints[2].bind, joints[3].bind]
+    // Twist the thigh around its long axis before the solve.
+    pose[1].rotation = linalg.quat(0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    match ik.solve_two_bone(joints, pose, leg(), geometry.Transform.identity(), target, pole, prior) {
+        Err(e) => return false
+        Ok(s) => {
+            mid := compose(pose[1], pose[2])
+            tip := compose(mid, pose[3])
+            if !close(mid.translation, knee) || !close(tip.translation, expected) { return false }
+            if s.clamped != (error > 0.0f64) || math.abs(s.residual - error) > 0.000000001f64 { return false }
+            if pose[0] != joints[0].bind || pose[3] != joints[3].bind { return false }
+            if knee == joints[2].bind.translation && math.abs(pose[1].rotation.y) < 0.999999999f64 { return false }
+            return true
+        }
+    }
+}
+
+func cases() -> i32 {
+    x := v(1.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 1.0f64, 0.0f64)
+    z := v(0.0f64, 0.0f64, 1.0f64)
+    down := y.scale(-1.0f64)
+    if !endpoint(1.0f64, 1.0f64, down.scale(2.0f64), x, zero(), down.scale(2.0f64), down, 0.0f64) { return 1i32 }
+    if !endpoint(1.0f64, 1.0f64, y.scale(3.0f64), x, zero(), y.scale(2.0f64), y, 1.0f64) { return 2i32 }
+    if !endpoint(1.0f64, 2.0f64, zero(), x, zero(), down, y, 1.0f64) { return 3i32 }
+    prior := ik.State { direction: z, bend: y }
+    if !endpoint(2.0f64, 1.0f64, zero(), z, prior, z, z.scale(2.0f64), 1.0f64) { return 4i32 }
+    if !endpoint(1.0f64, 1.0f64, zero(), zero(), prior, zero(), y, 0.0f64) { return 5i32 }
+    if !endpoint(1.0f64, 1.0f64, zero(), zero(), zero(), zero(), x, 0.0f64) { return 6i32 }
+    for sign in [-1.0f64, 1.0f64] {
+        knee := v(sign * sqrt(0.75f64), -0.5f64, 0.0f64)
+        if !endpoint(1.0f64, 1.0f64, down, x.scale(sign), zero(), down, knee, 0.0f64) { return 7i32 }
+    }
+    var joints: [4]skeleton.Joint = rig(1.0f64, 1.0f64)
+    var pose: [4]skeleton.Local = [joints[0].bind, joints[1].bind, joints[2].bind, joints[3].bind]
+    for index in 2usize..4usize {
+        pose[index].translation = zero()
+        before := pose
+        match ik.solve_two_bone(joints, pose, leg(), geometry.Transform.identity(), x, y, prior) {
+            Ok(s) => return 8i32
+            Err(e) => if e != ik.Error.Degenerate || pose != before { return 9i32 }
+        }
+        pose[index] = joints[index].bind
+    }
+    before := pose
+    match ik.solve_two_bone(joints, pose[0usize:3usize], leg(), geometry.Transform.identity(), x, y, prior) {
+        Ok(s) => return 10i32
+        Err(e) => if e != ik.Error.Short(4usize) || pose != before { return 11i32 }
+    }
+    inf := 1.0f64 / 0.0f64
+    match ik.solve_two_bone(joints, pose, leg(), geometry.Transform.identity(), v(inf, 0.0f64, 0.0f64), y, prior) {
+        Ok(s) => return 14i32
+        Err(e) => if e != ik.Error.InvalidNumber || pose != before { return 15i32 }
+    }
+    joints[3].parent = 0i32
+    match ik.solve_two_bone(joints, pose, leg(), geometry.Transform.identity(), x, y, prior) {
+        Ok(s) => return 12i32
+        Err(e) => if e != ik.Error.BadChain || pose != before { return 13i32 }
+    }
+    // A bent bind chooses +Z rather than the deterministic +X fallback.
+    // Cross the axis inside the angular dead band, then recover the pole.
+    joints[3].parent = 2i32
+    joints[2].bind.translation = down.add(z)
+    joints[3].bind.translation = down.subtract(z)
+    var state: ik.State = zero()
+    for offset in [0.0f64, 0.1f64, 0.000000001f64, 0.0f64, -0.000000001f64, 0.1f64] {
+        pole := down.add(z.scale(offset))
+        match ik.solve_two_bone(joints, pose, leg(), geometry.Transform.identity(), down, pole, state) {
+            Err(e) => return 16i32
+            Ok(s) => {
+                if !close(s.state.bend, z) || !close(compose(pose[1], pose[2]).translation, v(0.0f64, -0.5f64, sqrt(0.75f64))) { return 17i32 }
+                state = s.state
+            }
+        }
+        // After the first frame the bind plane would select the other side.
+        joints[2].bind.translation = down.subtract(z)
+        joints[3].bind.translation = down.add(z)
+    }
+    return 0i32
+}
+
+struct Peak { value: f64; frame: i32 }
+impl Peak {
+    func record(edit self, value: f64, frame: i32) {
+        if value > self.value { self.value = value; self.frame = frame }
+    }
+}
+struct Report { drift: Peak; penetration: Peak; residual: Peak; length_error: Peak; knee_step: Peak }
+
+func ground(course: i32, x: f64) -> f64 {
+    if course == 1i32 { return 0.2f64 * x }
+    if course == 2i32 && x >= 0.25f64 { return 0.12f64 }
+    return 0.0f64
+}
+
+// Two consecutive strides. Hold the world lock for 60 frames, then
+// release, lift, and ease into the next lock over the remaining 40.
+func walk(course: i32) -> Result[Report, i32] {
+    joints := rig(0.55f64, 0.55f64)
+    var previous: ik.State = zero()
+    var last_knee: geometry.Vec3 = zero()
+    var report: Report = zero()
+    var normal: geometry.Vec3 = v(0.0f64, 1.0f64, 0.0f64)
+    if course == 1i32 { normal = ik.unit(v(-0.2f64, 1.0f64, 0.0f64)) }
+    var sole: linalg.Quat = linalg.Quat.identity()
+    match linalg.Quat.from_rotation_arc(v(0.0f64, 1.0f64, 0.0f64), normal) {
+        Ok(q) => sole = q
+        Err(e) => return Err(20i32)
+    }
+    for frame in 0i32..200i32 {
+        phase := frame % 100i32
+        start := 0.5f64 * f64(frame / 100i32)
+        lock := v(start, ground(course, start), 0.0f64)
+        next := v(start + 0.5f64, ground(course, start + 0.5f64), 0.0f64)
+        t := math.max(0.0f64, f64(phase - 60i32) / 40.0f64)
+        lift := 4.0f64 * t * (1.0f64 - t)
+        var toe: geometry.Vec3 = lock.add(next.subtract(lock).scale(t * t * (3.0f64 - 2.0f64 * t))).add(v(0.0f64, 0.16f64 * lift, 0.0f64))
+        if course == 4i32 { toe.x = toe.x + 0.001f64 * f64(phase) }
+        travel := 0.005f64 * f64(frame) - 0.15f64
+        actor := v(travel, 0.0f64, 0.0f64)
+        var parent: skeleton.Local = local(v(0.0f64, 0.98f64 + ground(course, travel), 0.0f64))
+        if course == 3i32 { parent.translation.y = 1.8f64 }
+        yaw := travel * 0.2f64
+        parent.rotation = linalg.quat(0.0f64, yaw, 0.0f64, sqrt(1.0f64 - yaw * yaw))
+        var pose: [4]skeleton.Local = [parent, joints[1].bind, joints[2].bind, joints[3].bind]
+        pose[1].translation = v(0.0f64, 0.0f64, 0.04f64)
+        hip := compose(parent, pose[1])
+        // Gait drives the hock. Solve for its pivot, then orient the hoof
+        // and measure the toe through both offsets by forward kinematics.
+        flex := lift * 0.3f64
+        hock := linalg.quat(0.0f64, 0.0f64, flex, sqrt(1.0f64 - flex * flex))
+        ankle := v(-0.04f64, -0.12f64, 0.0f64)
+        pad := v(0.09f64, -0.03f64, 0.0f64)
+        goal := toe.subtract(actor).subtract(hock.rotate(ankle)).subtract(sole.rotate(pad))
+        ray := goal.subtract(hip.translation)
+        off := f64(phase - 30i32) / 100.0f64
+        pole := goal.add(v(0.0f64, 0.0f64, off * off))
+        var global: geometry.Transform = zero()
+        match linalg.transform_from_quat(parent.rotation, parent.translation) {
+            Ok(g) => global = g
+            Err(e) => return Err(28i32)
+        }
+        match ik.solve_two_bone(joints, pose, leg(), global, goal, pole, previous) {
+            Err(e) => return Err(21i32)
+            Ok(s) => {
+                root := compose(parent, pose[1])
+                knee := compose(root, pose[2])
+                pose[3].rotation = knee.rotation.conjugate().mul(hock)
+                pivot := compose(knee, pose[3])
+                hoof := compose(pivot, skeleton.Local { translation: ankle, rotation: pivot.rotation.conjugate().mul(sole) })
+                actual := actor.add(hoof.translation).add(hoof.rotation.rotate(pad))
+                if !linalg.vec3_is_finite(actual) || !geometry.finite(s.residual) { return Err(22i32) }
+                if !close(hoof.rotation.rotate(v(0.0f64, 1.0f64, 0.0f64)), normal) { return Err(23i32) }
+                upper := knee.translation.subtract(hip.translation)
+                lower := pivot.translation.subtract(knee.translation)
+                report.length_error.record(math.max(math.abs(upper.length() - 0.55f64), math.abs(lower.length() - 0.55f64)), frame)
+                if s.clamped != (course == 3i32) { return Err(24i32) }
+                if math.abs(actual.subtract(toe).length() - s.residual) > 0.000000001f64 { return Err(25i32) }
+                report.residual.record(s.residual, frame)
+                if frame > 0i32 {
+                    if previous.bend.dot(s.state.bend) < 0.99f64 { return Err(26i32) }
+                    if course <= 1i32 { report.knee_step.record(knee.translation.subtract(last_knee).length(), frame) }
+                }
+                last_knee = knee.translation
+                previous = s.state
+                if !s.clamped {
+                    if ik.project(ik.unit(ray), upper).dot(s.state.bend) < 0.999999999f64 { return Err(27i32) }
+                    if phase < 60i32 {
+                        delta := actual.subtract(lock)
+                        report.drift.record(v(delta.x, 0.0f64, delta.z).length(), frame)
+                        report.penetration.record(ground(course, actual.x) - actual.y, frame)
+                    }
+                }
+            }
+        }
+    }
+    return Ok(report)
+}
+
+extern "C" func verify() -> i32 {
+    code := cases()
+    if code != 0i32 { return code }
+    for repeat in 0i32..10i32 {
+        for course in 0i32..5i32 {
+            match walk(course) {
+                Err(e) => return e
+                Ok(r) => {
+                    if r.length_error.value > 0.000000001f64 || r.knee_step.value > 0.05f64 { return 30i32 }
+                    if course == 3i32 && r.residual.value < 0.5f64 { return 31i32 }
+                    if (r.drift.value > 0.01f64) != (course == 4i32) { return 32i32 }
+                    if r.penetration.value > 0.005f64 { return 33i32 }
+                }
+            }
+        }
+    }
+    return 0i32
+}
+
+extern "C" func metric(course: i32, index: i32) -> f64 {
+    match walk(course) {
+        Err(e) => return -1.0f64
+        Ok(r) => {
+            peaks := [r.drift, r.penetration, r.residual, r.length_error, r.knee_step]
+            peak := peaks[usize(index / 2i32)]
+            if index % 2i32 == 0i32 { return peak.value }
+            return f64(peak.frame)
+        }
+    }
+}
