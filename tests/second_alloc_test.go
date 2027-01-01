@@ -56,6 +56,20 @@ func main() -> i32 {
     say("normalize freed", fits(128usize))
     normalized("/abcdefghijklmnopqrstuvwx/..//abcdefghijklmnopqrstuvwx")
 
+    // A 128-byte result fits only if normalization reuses its scratch
+    // buffer and joining reserves the slash before appending either half.
+    with full := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789c" {
+        match path.try_normalize(full) {
+            Ok(s) => say("normalize once", s.equals(full))
+            Err(e) => say("normalize once", false)
+        }
+        match path.try_join(full[0usize:64usize], full[65usize:128usize]) {
+            Ok(s) => say("join once", s.equals(full))
+            Err(e) => say("join once", false)
+        }
+    }
+    say("paths freed", fits(128usize))
+
     // 64 bytes of bounds, then 72 of counts.
     eight := [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64]
     say("new first fits", fits(64usize))
@@ -89,6 +103,9 @@ normalize first fits: yes
 OutOfMemory
 normalize freed: yes
 /abcdefghijklmnopqrstuvwx
+normalize once: yes
+join once: yes
+paths freed: yes
 new first fits: yes
 NoMemory
 new freed: yes
