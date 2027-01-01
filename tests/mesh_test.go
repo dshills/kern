@@ -445,11 +445,13 @@ func TestMeshOracle(t *testing.T) {
 		for _, p := range m.pos {
 			distinct[p] = meshVec{}
 		}
+		used := map[meshVec]bool{} // positions at a corner of a triangle with an area
 		triangles, flat := m.corners()
 		for _, tri := range triangles {
 			for _, c := range tri {
 				p := m.pos[c.vertex]
 				distinct[p] = distinct[p].plus(c.normal, c.angle)
+				used[p] = true
 			}
 		}
 		normals := make([]meshVec, len(m.pos))
@@ -564,8 +566,11 @@ func TestMeshOracle(t *testing.T) {
 		}
 		seen.flat += flat
 		seen.mixed += mixed
-		for _, s := range distinct {
-			if s != (meshVec{}) && s.dot(s) <= 1e-16 {
+		// Every contribution is non-zero, so a used position without a sum had
+		// its normals cancel. The sum itself cannot tell: whether it is exactly
+		// zero or only tiny depends on whether Go fuses multiply-adds.
+		for p := range used {
+			if s := distinct[p]; s.dot(s) <= 1e-16 {
 				seen.cancelled++
 			}
 		}
