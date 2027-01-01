@@ -128,9 +128,11 @@ func setup(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> 
     ]
     halves := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
     s.indexed(scene.geometry(SQUARE), corners, halves)?
-    make_layer(s, st.contours, CONTOUR_NODES, CONTOUR_INK, 48usize, SQUARE)?
-    make_layer(s, st.creases, CREASE_NODES, CREASE_INK, 64usize, SQUARE)?
-    make_layer(s, st.axes, AXIS_NODES, AXIS_INK, 1usize, SQUARE)?
+    make_layer(s, st.contours, CONTOUR_NODES, CONTOUR_INK, 48usize * BATCH, SQUARE)?
+    make_layer(s, st.creases, CREASE_NODES, CREASE_INK, 64usize * BATCH, SQUARE)?
+    // At scale <= 1, chain emits two ribbons per 0.34 units. The shaft
+    // spans at most 10.85 units and each of six bolts at most 1.66.
+    make_layer(s, st.axes, AXIS_NODES, AXIS_INK, 112usize, SQUARE)?
     eye := scene.xyz(0.0f32, 3.9f32, 12.2f32)
     target := scene.uniform(0.0f32)
     s.camera(scene.node(CAMERA), eye, target, f32(FOV), 0.1f32, 200.0f32)?

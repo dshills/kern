@@ -24,7 +24,7 @@ const FOV: f64 = 0.5f64
 // One kind of line, in batches of ribbons. Only the batches in use are sent.
 struct Layer {
     node: u32
-    batches: usize
+    capacity: usize
     count: usize
     shown: usize                     // batches that held lines last time
     ends: [16]u32                    // where each piece's lines end
@@ -71,20 +71,29 @@ func blank() -> scene.Matrix {
     return matrix4(v3(speck, 0.0f64, 0.0f64), v3(0.0f64, speck, 0.0f64), v3(0.0f64, 0.0f64, speck), v3(0.0f64, 0.0f64, 0.0f64))
 }
 
-func make_layer(s: edit[scene.Writer], l: edit[Layer], node: u32, material: u32, batches: usize, square: u32) -> Result[(), scene.Error] {
+func make_layer(s: edit[scene.Writer], l: edit[Layer], node: u32, material: u32, capacity: usize, square: u32) -> Result[(), scene.Error] {
     l.node = node
-    l.batches = batches
+    l.capacity = capacity
     for i in 0usize..BATCH { l.staged[i] = blank() }
-    for b in 0usize..batches { s.instances(scene.node(node + u32(b)), scene.root(), scene.geometry(square), scene.material(material), l.staged)? }
+    for b in 0usize..((capacity + BATCH - 1usize) / BATCH) {
+        s.instances(scene.node(node + u32(b)), scene.root(), scene.geometry(square), scene.material(material), l.staged[0usize:batch_size(capacity, b)])?
+    }
     return Ok(())
 }
 
+// Setup and subsequent writes must use the same instance count for each node.
+func batch_size(capacity: usize, batch: usize) -> usize {
+    left := capacity - batch * BATCH
+    if left < BATCH { return left }
+    return BATCH
+}
+
 func flush(s: edit[scene.Writer], l: edit[Layer], batch: usize) -> Result[(), scene.Error] {
-    return s.instance_transforms(scene.node(l.node + u32(batch)), l.staged)
+    return s.instance_transforms(scene.node(l.node + u32(batch)), l.staged[0usize:batch_size(l.capacity, batch)])
 }
 
 func push(s: edit[scene.Writer], l: edit[Layer], m: scene.Matrix) -> Result[(), scene.Error] {
-    if l.count == l.batches * BATCH { return Err(scene.Error.Capacity) }
+    if l.count == l.capacity { return Err(scene.Error.Capacity) }
     l.staged[l.count % BATCH] = m
     l.count = l.count + 1usize
     if l.count % BATCH == 0usize { flush(s, l, l.count / BATCH - 1usize)? }
@@ -93,7 +102,6 @@ func push(s: edit[scene.Writer], l: edit[Layer], m: scene.Matrix) -> Result[(), 
 
 func end_layer(s: edit[scene.Writer], l: edit[Layer]) -> Result[(), scene.Error] {
     var batch: usize = l.count / BATCH
-    full := batch
     rest := l.count % BATCH
     if rest != 0usize {
         for i in rest..BATCH { l.staged[i] = blank() }

@@ -376,6 +376,7 @@ test('a still picture sends nothing, and a turned camera redraws while paused', 
 
 test('hidden lines fit from every side, and odd cameras do no harm', t => {
   const host = open();
+  assert.equal(matrices(host, AXES).length, 112 * 16);
   let seed = 20261231, most = [0, 0], bytes = 0;
   const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2**32;
   host.tap(FLANGE);

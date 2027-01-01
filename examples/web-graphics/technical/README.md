@@ -73,8 +73,9 @@ are moved by half the distance, in front of everything. They have the color
 of the visible lines and are thinner, so they vanish where those are drawn.
 While dashes show, a tap on a line is traced to the part behind it.
 
-**Cost.** The parts have 10,260 triangles, sent once. Ribbons go to the host
-in batches of 256, and only batches in use are sent: about 320 KB a frame in
+**Cost.** The parts have 10,260 triangles, sent once. Contours and creases use
+batches of 256 ribbons. The axes use one batch of 112. Updates send only
+active or newly cleared batches, about 320 KB a frame in
 the first style and 600 KB with hidden lines. A still picture sends nothing.
 
 ## Verify
