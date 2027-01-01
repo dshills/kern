@@ -1,5 +1,7 @@
 // Run after build.mjs. Exercise every second of the rail independently of
 // browser frame rate, then verify picking and playback through the real host.
+import {Matrix4, Quaternion, Vector3} from 'three';
+import {OBB} from 'three/addons/math/OBB.js';
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
 import {readFileSync} from 'node:fs';
@@ -214,6 +216,42 @@ assert.deepEqual(
 // finials, using actual transformed vertices rather than keyframe data.
 const capitolMeshes = first.filter((r) => r.op === 4 && r.parent === 31);
 const transforms = new Map(first.filter((r) => r.op === 6).map((r) => [r.id, r]));
+// Test the emitted lamps against the actual rotated bridge parts, including
+// the pedestrian bridge. Expand each lamp by half a metre for clearance.
+const poles = boxes(0, 19).filter((m) => Math.abs(m[13] - 4.94) < 0.01 && Math.abs(m[5] - 4.6) < 0.01);
+const bankHeads = boxes(0, 15).filter((m) => Math.abs(m[13] - 7.28) < 0.01 && Math.abs(m[5] - 0.34) < 0.01);
+assert.equal(poles.length, 43);
+assert.equal(bankHeads.length, poles.length);
+assert.equal(new Set(poles.map((m) => [m[12], m[14]].join())).size, poles.length);
+for (const [i, pole] of poles.entries()) {
+  assert.equal(pole[12], bankHeads[i][12]);
+  assert.equal(pole[14], bankHeads[i][14]);
+}
+function unitBox(matrix) {
+  return new OBB(new Vector3(), new Vector3(0.5, 0.5, 0.5)).applyMatrix4(matrix);
+}
+const bankLamps = [...poles, ...bankHeads].map((m) => {
+  const box = unitBox(new Matrix4().fromArray(m));
+  box.halfSize.addScalar(0.5);
+  return box;
+});
+for (const id of [32, 70, 71, 72, 73, 74, 75, 76, 77]) {
+  const {translation, rotation, scale} = transforms.get(id);
+  const parent = new Matrix4().compose(
+    new Vector3(...translation), new Quaternion(...rotation), new Vector3(...scale),
+  );
+  const parts = first.filter((r) => r.op === 5 && r.parent === id && r.geometry === 1);
+  assert.ok(parts.length > 0);
+  for (const {matrices} of parts) {
+    for (let i = 0; i < matrices.length; i += 16) {
+      const part = unitBox(new Matrix4().fromArray(matrices, i).premultiply(parent));
+      for (const lamp of bankLamps) {
+        assert.ok(!part.intersectsOBB(lamp), `Lamp at ${lamp.center.toArray()} clips bridge ${id}`);
+      }
+    }
+  }
+}
+
 const finials = capitolMeshes.filter((r) => r.geometry === 47);
 const shellMeshes = capitolMeshes.filter((r) => r.geometry === 45);
 const windows = capitolMeshes.filter((r) => r.geometry === 48);

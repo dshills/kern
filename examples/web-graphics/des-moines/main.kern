@@ -464,8 +464,13 @@ func riverwalk(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error]
 }
 
 // Locust, Grand, Walnut, Court, the river trail, rail and MLK crossings.
+// Shared deck centers, lengths, turns and widths for construction and lamp clearance.
+func bridgeSpans() -> [8][5]f32 {
+    return [[173.0f32, -203.5f32, 145.0f32, 0.041f32, 22.0f32], [194.0f32, -99.0f32, 145.0f32, 0.038f32, 21.0f32], [228.0f32, 2.0f32, 156.0f32, 0.043f32, 24.0f32], [275.0f32, 155.0f32, 158.0f32, 0.039f32, 26.0f32], [297.0f32, 246.0f32, 168.0f32, 0.0415f32, 7.0f32], [315.0f32, 305.0f32, 192.0f32, 0.043f32, 6.0f32], [398.0f32, 579.0f32, 241.0f32, -0.002f32, 41.0f32], [157.0f32, -746.0f32, 330.0f32, 0.004f32, 43.0f32]]
+}
+
 func bridges(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
-    crossings := [[173.0f32, -203.5f32, 145.0f32, 0.041f32, 22.0f32], [194.0f32, -99.0f32, 145.0f32, 0.038f32, 21.0f32], [228.0f32, 2.0f32, 156.0f32, 0.043f32, 24.0f32], [275.0f32, 155.0f32, 158.0f32, 0.039f32, 26.0f32], [297.0f32, 246.0f32, 168.0f32, 0.0415f32, 7.0f32], [315.0f32, 305.0f32, 192.0f32, 0.043f32, 6.0f32], [398.0f32, 579.0f32, 241.0f32, -0.002f32, 41.0f32], [157.0f32, -746.0f32, 330.0f32, 0.004f32, 43.0f32]]
+    crossings := bridgeSpans()
     for i in 0usize..8usize {
         v := crossings[i]
         id := 70u32 + u32(i)
@@ -1059,6 +1064,7 @@ func damZ(x: f32) -> f32 {
 }
 
 func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
+    crossings := bridgeSpans()
     for side in [-1.0f32, 1.0f32] {
         edge := bankLine(side)
         count := len(edge)
@@ -1082,8 +1088,28 @@ func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
                 p := x + (xx - x) * f
                 b.box(zinc, p - 3.0f32 * off, 3.21f32, z + dz * f, 0.13f32, 1.1f32, 0.13f32)
                 if dz >= 25.0f32 && k == posts / 2usize {
-                    b.box(black, p, 4.94f32, z + dz * f, 0.155f32, 4.6f32, 0.155f32)
-                    b.box(cream, p, 7.28f32, z + dz * f, 0.47f32, 0.34f32, 0.47f32)
+                    // Use the bay center even when the railing has an odd post count.
+                    lx := (x + xx) * 0.5f32
+                    lz := z + dz * 0.5f32
+                    clear := true
+                    for span in crossings {
+                        sn := wave(1.0f32 + span[3])
+                        cs := wave(1.25f32 + span[3])
+                        dx := lx - span[0]
+                        dz := lz - span[1]
+                        along := dx * cs - dz * sn
+                        cross := dx * sn + dz * cs
+                        if along < 0.0f32 { along = -along }
+                        if cross < 0.0f32 { cross = -cross }
+                        if along < span[2] * 0.5f32 + 28.0f32 && cross < span[4] * 0.5f32 + 0.75f32 {
+                            clear = false
+                            break
+                        }
+                    }
+                    if clear {
+                        b.box(black, lx, 4.94f32, lz, 0.155f32, 4.6f32, 0.155f32)
+                        b.box(cream, lx, 7.28f32, lz, 0.47f32, 0.34f32, 0.47f32)
+                    }
                 }
             }
         }
