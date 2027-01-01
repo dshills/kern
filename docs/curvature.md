@@ -97,8 +97,8 @@ time is O(m log m + n).
 
 ## Per-vertex results
 
-Each entry in `results` is a `curvature.Vertex`. Its fields are `f64`, in
-radians and in the length units of the positions.
+Each `curvature.Vertex` in `results` has a `Kind`, three `f64` measurements
+and an optional Gaussian curvature (`Option[f64]`).
 
 | Field | Meaning |
 | --- | --- |
@@ -157,8 +157,8 @@ cell area (`defect / area`). `std/curvature` uses the mixed Voronoi area
 - For an acute triangle, each corner receives the Voronoi region bounded by
   the perpendicular bisectors of its two incident edges:
   $\frac{1}{8}(|e_{ij}|^2 \cot \theta_k + |e_{ik}|^2 \cot \theta_j)$.
-- For a right or obtuse triangle, the obtuse corner receives half the
-  triangle's area and the other two corners each receive a quarter.
+- For a right or obtuse triangle, the corner with the largest angle receives
+  half the triangle's area and the other two corners each receive a quarter.
 
 The two branches match continuously on right triangles, remain strictly
 positive for every usable triangle, and sum across the three corners to the
@@ -236,7 +236,41 @@ total area are not double-counted along seams.
 
 ## Accuracy
 
-Inputs are `f32` positions and all arithmetic is `f64`.
+Keep positions local and put the world translation in `scene.Transform`.
+For imported `f64` world positions, subtract one origin shared by the mesh
+(such as its bounding box center) **before** narrowing to `f32`. Use those
+local vertices for welding and curvature. Here a one-unit offset disappears
+if the world positions are rounded first.
+
+```kern
+module demo
+import "std/geometry"
+import "std/mesh"
+import "std/scene"
+
+func main() -> i32 {
+    origin := geometry.vec3(100000000.0f64, 0.0f64, 0.0f64)
+    point := geometry.vec3(100000001.0f64, 0.0f64, 0.0f64)
+    vertex := scene.vertex(mesh.narrow(point.subtract(origin)), scene.uniform(0.0f32))
+    if vertex.position.x == 1.0f32 { print_str("local offset preserved\n") }
+    if mesh.narrow(point).x == mesh.narrow(origin).x { print_str("world positions coincide\n") }
+    return 0i32
+}
+```
+
+```text
+local offset preserved
+world positions coincide
+```
+
+The [coordinate benchmark](../bench/curvature/coordinates/README.md) shows
+that pointwise curvature can change sign even when `skipped` is zero and
+`total_defect` looks correct. Sensitivity depends on mesh scale and sampling
+density. Compare per-vertex `gaussian` values against a local mesh if you
+must store world coordinates.
+
+Both measurement functions widen `f32` positions to `f64` for arithmetic.
+This cannot recover detail already lost to rounding.
 
 - **Scale invariance.** Each triangle's edges are scaled by its longest
   side before computing cross products, angles (`atan2`) and cotangents, so
