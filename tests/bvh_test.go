@@ -81,6 +81,19 @@ func number(x: f64) {
     print_str(s.as_view())
 }
 
+func show(found: Option[bvh.Hit]) {
+    match found {
+        Some(hit) => {
+            print_u64(u64(hit.triangle))
+            number(hit.t); number(hit.a); number(hit.b); number(hit.c)
+            print_str(" ")
+            print_bool(hit.front)
+        }
+        None => print_str("miss")
+    }
+    println()
+}
+
 func main() -> i32 {
     var r: Random = Random { state: 1u64 }
     for m in 0usize..%dusize {
@@ -109,16 +122,9 @@ func main() -> i32 {
                     d[axis] = 8.0f64
                     if r.below(2u64) == 0i64 { d[axis] = -8.0f64 }
                     ray := spatial.Ray { origin: geometry.vec3(ox, oy, oz), direction: geometry.vec3(d[0], d[1], d[2]) }
-                    match mesh.nearest(ray, spatial.forward()) {
-                        Some(hit) => {
-                            print_u64(u64(hit.triangle))
-                            number(hit.t); number(hit.a); number(hit.b); number(hit.c)
-                            print_str(" ")
-                            print_bool(hit.front)
-                        }
-                        None => print_str("miss")
-                    }
-                    println()
+                    show(mesh.nearest(ray, spatial.forward()))
+                    show(mesh.nearest_facing(ray, spatial.forward(), bvh.Facing.Front))
+                    show(mesh.nearest_facing(ray, spatial.forward(), bvh.Facing.Back))
                 }
             }
             Err(e) => return 1i32
@@ -159,17 +165,18 @@ func bvhMeet(origin, d bvhVec, tri [3]bvhVec) (bvhExact, bool) {
 	return h, h.t >= 0 && h.a >= 0 && h.b >= 0 && h.c >= 0
 }
 
-// TestBVHExactOracle compares nearest with integer arithmetic.
+// TestBVHExactOracle compares nearest, and nearest_facing for each side, with
+// integer arithmetic.
 func TestBVHExactOracle(t *testing.T) {
 	bin := buildBVHProgram(t, "bvh_oracle", fmt.Sprintf(bvhOracleDriver, bvhOracleMeshes, bvhOracleTriangles, bvhOracleRays))
 	lines := strings.Split(strings.TrimSuffix(runBVHProgram(t, bin), "\n"), "\n")
-	if want := bvhOracleMeshes * bvhOracleRays; len(lines) != want {
+	if want := 3 * bvhOracleMeshes * bvhOracleRays; len(lines) != want {
 		t.Fatalf("got %d lines, want %d", len(lines), want)
 	}
 	r := bvhRandom(1)
 	around := func(n int64) int64 { return r.below(2*n+1) - n }
 	point := func(n int64) bvhVec { x, y := around(n), around(n); return bvhVec{x, y, around(n)} }
-	hits, borders, ties := 0, 0, 0
+	hits, borders, ties, hidden := 0, 0, 0, 0
 	for m := range bvhOracleMeshes {
 		var mesh [bvhOracleTriangles][3]bvhVec
 		for i := range mesh {
@@ -185,63 +192,72 @@ func TestBVHExactOracle(t *testing.T) {
 			if r.below(2) == 0 {
 				d[axis] = -8
 			}
-			line := lines[m*bvhOracleRays+i]
-			var all [bvhOracleTriangles]bvhExact
-			nearest := -1
-			for j, tri := range mesh {
-				h, ok := bvhMeet(origin, d, tri)
-				if !ok {
+			either := -1
+			for side, facing := range []string{"either", "front", "back"} {
+				line := lines[3*(m*bvhOracleRays+i)+side]
+				var all [bvhOracleTriangles]bvhExact
+				nearest := -1
+				for j, tri := range mesh {
+					h, ok := bvhMeet(origin, d, tri)
+					if !ok || facing == "front" && !h.front || facing == "back" && h.front {
+						continue
+					}
+					all[j] = h
+					if nearest < 0 || h.t*all[nearest].det < all[nearest].t*h.det {
+						nearest = j
+					}
+				}
+				if side == 0 {
+					either = nearest
+				} else if nearest >= 0 && nearest != either {
+					hidden++
+				}
+				if nearest < 0 || line == "miss" {
+					if nearest >= 0 || line != "miss" {
+						t.Fatalf("mesh %d ray %d: got %q, want triangle %d", m, i, line, nearest)
+					}
 					continue
 				}
-				all[j] = h
-				if nearest < 0 || h.t*all[nearest].det < all[nearest].t*h.det {
-					nearest = j
+				var got int
+				var at, a, b, c float64
+				var front bool
+				if _, err := fmt.Sscan(line, &got, &at, &a, &b, &c, &front); err != nil {
+					t.Fatalf("%q: %v", line, err)
 				}
-			}
-			if nearest < 0 || line == "miss" {
-				if nearest >= 0 || line != "miss" {
-					t.Fatalf("mesh %d ray %d: got %q, want triangle %d", m, i, line, nearest)
+				hits++
+				// t itself is rounded, so of triangles met at exactly the same
+				// point any may come out first
+				want, first := all[got], all[nearest]
+				if want.det == 0 || want.t*first.det != first.t*want.det {
+					t.Fatalf("mesh %d ray %d: got %q, want triangle %d at %d/%d", m, i, line, nearest, first.t, first.det)
 				}
-				continue
-			}
-			var got int
-			var at, a, b, c float64
-			var front bool
-			if _, err := fmt.Sscan(line, &got, &at, &a, &b, &c, &front); err != nil {
-				t.Fatalf("%q: %v", line, err)
-			}
-			hits++
-			// t itself is rounded, so of triangles met at exactly the same
-			// point any may come out first
-			want, first := all[got], all[nearest]
-			if want.det == 0 || want.t*first.det != first.t*want.det {
-				t.Fatalf("mesh %d ray %d: got %q, want triangle %d at %d/%d", m, i, line, nearest, first.t, first.det)
-			}
-			if got != nearest {
-				ties++
-			}
-			if want.a == 0 || want.b == 0 || want.c == 0 {
-				borders++
-			}
-			near := func(x float64, n int64) bool {
-				exact := float64(n) / float64(want.det)
-				return math.Abs(x-exact) <= 1e-14*math.Max(1, exact)
-			}
-			if !near(at, want.t) || !near(a, want.a) || !near(b, want.b) || !near(c, want.c) || front != want.front {
-				t.Fatalf("mesh %d ray %d: got %q, want %+v", m, i, line, want)
+				if got != nearest {
+					ties++
+				}
+				if want.a == 0 || want.b == 0 || want.c == 0 {
+					borders++
+				}
+				near := func(x float64, n int64) bool {
+					exact := float64(n) / float64(want.det)
+					return math.Abs(x-exact) <= 1e-14*math.Max(1, exact)
+				}
+				if !near(at, want.t) || !near(a, want.a) || !near(b, want.b) || !near(c, want.c) || front != want.front {
+					t.Fatalf("mesh %d ray %d: got %q, want %+v", m, i, line, want)
+				}
 			}
 		}
 	}
-	t.Logf("%d rays, %d hits, %d on an edge or corner, %d ties settled by rounding", len(lines), hits, borders, ties)
-	if hits < len(lines)/10 || borders < 50 {
-		t.Fatalf("only %d hits and %d on an edge: the meshes are too thin to test much", hits, borders)
+	t.Logf("%d picks, %d hits, %d on an edge or corner, %d ties settled by rounding, %d behind a side left out",
+		len(lines), hits, borders, ties, hidden)
+	if hits < len(lines)/10 || borders < 50 || hidden < 200 {
+		t.Fatalf("only %d hits, %d on an edge and %d behind another: the meshes are too thin to test much", hits, borders, hidden)
 	}
 }
 
 // TestBVHSelfhostFixtures runs the fixtures with the self-hosted compiler.
 func TestBVHSelfhostFixtures(t *testing.T) {
 	bin := frontBinary(t)
-	for _, name := range []string{"bvh_nearest", "bvh_differential"} {
+	for _, name := range []string{"bvh_nearest", "bvh_differential", "bvh_facing"} {
 		path := filepath.Join("run", name+".kern")
 		want, err := os.ReadFile(filepath.Join("run", name+".out"))
 		if err != nil {
@@ -312,6 +328,39 @@ extern "C" func pick(x: f64, y: f64, want: u32) -> f64 {
         Err(e) => return -2.0f64
     }
 }
+
+// stacked is t for a ray down through four squares, 1 to 4 below its origin,
+// whose fronts are up where the bit of up is set. side is 0 for either, 1 for
+// fronts and 2 for backs.
+extern "C" func stacked(up: u32, side: u32) -> f64 {
+    var positions: [16]geometry.Vec3 = zero()
+    var indices: [24]u32 = zero()
+    for i in 0usize..4usize {
+        z := -f64(i)
+        positions[4usize * i] = geometry.vec3(0.0f64, 0.0f64, z)
+        positions[4usize * i + 1usize] = geometry.vec3(1.0f64, 0.0f64, z)
+        positions[4usize * i + 2usize] = geometry.vec3(1.0f64, 1.0f64, z)
+        positions[4usize * i + 3usize] = geometry.vec3(0.0f64, 1.0f64, z)
+        var corners: [6]u32 = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+        if (up >> u32(i)) & 1u32 == 1u32 { corners = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] }
+        for k in 0usize..6usize { indices[6usize * i + k] = 4u32 * u32(i) + corners[k] }
+    }
+    var nodes: [8]bvh.Node = zero()
+    var triangles: [8]bvh.Triangle = zero()
+    var facing: bvh.Facing = bvh.Facing.Either
+    if side == 1u32 { facing = bvh.Facing.Front }
+    if side == 2u32 { facing = bvh.Facing.Back }
+    ray := spatial.Ray { origin: geometry.vec3(0.75f64, 0.25f64, 1.0f64), direction: geometry.vec3(0.0f64, 0.0f64, -1.0f64) }
+    match bvh.build_into(positions, indices, nodes, triangles) {
+        Ok(used) => {
+            match bvh.nearest_facing_in(nodes[0usize:used], triangles, ray, spatial.forward(), facing) {
+                Some(hit) => return hit.t
+                None => return -1.0f64
+            }
+        }
+        Err(e) => return -2.0f64
+    }
+}
 `
 
 const wasmBVHHost = `
@@ -319,12 +368,20 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {openLibrary} from "../examples/wasm64/host.mjs";
 const [path, arch] = process.argv.slice(1);
-const lib = openLibrary(readFileSync(path), {pick: ["f64", "f64", "u32"]}, arch, {pick: "f64"});
+const lib = openLibrary(readFileSync(path), {pick: ["f64", "f64", "u32"], stacked: ["u32", "u32"]}, arch, {pick: "f64", stacked: "f64"});
 for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
   assert.equal(lib.call("pick", x + 0.75, y + 0.25, 2 * (8 * y + x)), 1.5);
   assert.equal(lib.call("pick", x + 0.25, y + 0.75, 2 * (8 * y + x) + 1), 1.5);
 }
 assert.equal(lib.call("pick", 8.5, 1, 0), -1);
+for (let up = 0; up < 16; up++) {
+  const first = (wanted) => [0, 1, 2, 3].findIndex((i) => (up >> i & 1) === wanted);
+  assert.equal(lib.call("stacked", up, 0), 1);
+  for (const [side, wanted] of [[1, 1], [2, 0]]) {
+    const i = first(wanted);
+    assert.equal(lib.call("stacked", up, side), i < 0 ? -1 : i + 1);
+  }
+}
 `
 
 // TestBVHWasm picks without a heap, which WebAssembly does not have.

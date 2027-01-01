@@ -79,9 +79,15 @@ def tables(report, times=None):
     return "\n".join(out) + "\n"
 
 
+# the one condition of the library's loop that walk leaves out, as EitherSide always takes a hit
+FACING = " && S.takes(hit.front)"
+EITHER = "impl Sides for EitherSide { func takes(front: bool) -> bool { return true } }"
+NEAREST = "    return search[EitherSide](nodes, triangles, ray, limits)\n"
+
+
 def loop(text, name):
     """The lines of a function's search, without counting, comments or module names."""
-    body = text[text.index(f"func {name}("):]
+    body = text[text.index(f"\nfunc {name}"):]
     body = body[body.index("    while true {\n"):body.index("\n}\n")]
     lines = [line for line in body.splitlines() if "counts." not in line and not line.lstrip().startswith("//")]
     # forward() starts at 0
@@ -89,8 +95,12 @@ def loop(text, name):
 
 
 def check_walk(counting, library):
-    """walk must be the search of std/bvh, or it counts something else."""
-    if loop(counting, "walk") != loop(library, "nearest_in"):
+    """walk must be the search that nearest_in does, or it counts something else."""
+    nearest = library[library.index("\nfunc nearest_in("):]
+    nearest = nearest[nearest.index("{\n") + 2:nearest.index("\n}\n") + 1]
+    search = loop(library, "search[S: Sides](")
+    if (nearest != NEAREST or library.count(EITHER) != 1 or search.count(FACING) != 1
+            or loop(counting, "walk(") != search.replace(FACING, "")):
         raise SystemExit("walk in traversal.kern is no longer bvh.nearest_in with counts. Bring it up to date.")
 
 

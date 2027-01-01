@@ -84,8 +84,8 @@ ask whether something is in the way before a known distance.
   order. Each is from 0 to 1, and they add up to 1 to rounding.
   `hit.blend(na, nb, nc)` applies them to normals, colors or positions.
 - **`front`** is whether the ray meets the side from which the corners run
-  counter-clockwise. Both sides are hit. To pass through backs, ask again
-  from just after a hit with `front` false.
+  counter-clockwise. `nearest` hits both sides;
+  [one side only](#one-side-only) tells how to leave one out.
 
 **Ties.** When several triangles are met at the same `t`, the lowest triangle
 number wins, whatever the shape of the tree. The same `t` means the same
@@ -106,10 +106,81 @@ The accepted magnitudes reach 2^320, and a direction's largest component must
 be at least 2^-320. Triangles smaller than about 1e-150 across may be missed
 because their area is below the range of `f64`.
 
+## One side only
+
+`mesh.nearest_facing(ray, limits, facing)` answers as if the sides that
+`facing` leaves out were not there. This matches a renderer that culls backs:
+what is picked is what is drawn.
+
+| `bvh.Facing` | Hits |
+| --- | --- |
+| `Either` | both sides, exactly as `nearest` |
+| `Front` | only where `hit.front` is true |
+| `Back` | only where `hit.front` is false |
+
+```kern
+module sides
+import "std/bvh"
+import "std/geometry"
+import "std/spatial"
+
+func main() -> i32 {
+    // a triangle with its back to us, and one behind it with its front
+    positions := [
+        geometry.vec3(0.0f64, 0.0f64, 2.0f64),
+        geometry.vec3(0.0f64, 4.0f64, 2.0f64),
+        geometry.vec3(4.0f64, 0.0f64, 2.0f64),
+        geometry.vec3(0.0f64, 0.0f64, 0.0f64),
+        geometry.vec3(4.0f64, 0.0f64, 0.0f64),
+        geometry.vec3(0.0f64, 4.0f64, 0.0f64),
+    ]
+    indices := [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    match bvh.Bvh.build(positions, indices) {
+        Ok(mesh) => {
+            ray := spatial.Ray {
+                origin: geometry.vec3(1.0f64, 1.0f64, 5.0f64),
+                direction: geometry.vec3(0.0f64, 0.0f64, -1.0f64),
+            }
+            for facing in [bvh.Facing.Either, bvh.Facing.Front, bvh.Facing.Back] {
+                match mesh.nearest_facing(ray, spatial.forward(), facing) {
+                    Some(hit) => print_u64(u64(hit.triangle))
+                    None => print_str("miss")
+                }
+                println()
+            }
+        }
+        Err(e) => return 1i32
+    }
+    return 0i32
+}
+```
+
+```text
+0
+1
+0
+```
+
+A triangle met on a side left out hides nothing behind it and takes no part
+in ties, so the lowest number wins among the triangles that count. There is no
+need to ask again from behind an unwanted hit, which could skip a triangle at
+the same `t`.
+
+The side is that of the corners' order in the mesh the tree was built from. A
+transform that mirrors, such as a negative scale, turns triangles over on the
+screen: a ray taken into the mesh's own space still sees the original order,
+so swap `Front` and `Back` if the renderer does not correct for it.
+
+The search is compiled separately for each side, and `nearest` holds no test
+for sides. A one-sided pick can cost more than a two-sided one, because it
+searches on past the hits it leaves out. `nearest_facing_in` is the same for
+trees in the caller's slices.
+
 ## Without a heap
 
 `Bvh` needs a heap, which a WebAssembly library does not have. `build_into`
-and `nearest_in` do the same work in slices of the caller's, in any build:
+and `nearest_in` do the same work in slices of the caller's, in any build,
+and `nearest_facing_in` takes a side as well:
 
 ```kern
 module fixed
@@ -196,5 +267,7 @@ so that a ray along an edge is not lost to rounding in the box test.
 
 The [fixtures](../tests/run/bvh_differential.kern) compare the tree with the
 scan, and aim rays from inside a closed surface at its corners and edges.
+[Another](../tests/run/bvh_facing.kern) does so for each side, with every
+winding of six stacked triangles.
 [`tests/bvh_test.go`](../tests/bvh_test.go) compares it with integer
-arithmetic in Go on 12,000 rays, where edges and corners are exact.
+arithmetic in Go on 12,000 rays, for both sides and for each, where edges and corners are exact.

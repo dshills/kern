@@ -1,0 +1,8 @@
+stacks: every winding true
+stacks: the same in slices true
+stacks: either is nearest true
+stacks: behind others 60, misses 4
+loose: same as a scan true
+loose: the same in slices true
+loose: behind others 57
+refused on every side true

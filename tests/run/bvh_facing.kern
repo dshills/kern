@@ -1,0 +1,229 @@
+//! phase: 6
+//! expect: output bvh_facing
+// std/bvh's nearest_facing: a triangle met on a side that was not asked for
+// hides nothing and settles no tie. Every winding of six stacked triangles
+// is compared with an answer worked out from their heights, and loose
+// triangles with a scan, in the tree that owns its storage and in slices.
+module t
+import "std/bvh"
+import "std/geometry"
+import "std/rand"
+import "std/spatial"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func same(a: Option[bvh.Hit], b: Option[bvh.Hit]) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => return x == y
+                None => return false
+            }
+        }
+        None => {
+            match b {
+                Some(y) => return false
+                None => return true
+            }
+        }
+    }
+}
+
+func built(positions: view[]geometry.Vec3, indices: view[]u32) -> bvh.Bvh {
+    match bvh.Bvh.build(positions, indices) {
+        Ok(mesh) => return mesh
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func wanted(facing: bvh.Facing, front: bool) -> bool {
+    match facing {
+        Either => return true
+        Front => return front
+        Back => return !front
+    }
+}
+
+func facings() -> [3]bvh.Facing { return [bvh.Facing.Either, bvh.Facing.Front, bvh.Facing.Back] }
+
+// stacks has six triangles over each other, two at each of three heights,
+// more than a leaf holds. Bit i of a winding turns triangle i over.
+func stacks() {
+    heights := [2.0f64, 1.0f64, 2.0f64, 0.0f64, 1.0f64, 0.0f64]
+    positions := Vec[geometry.Vec3].new()
+    for z in heights {
+        for p in [v(0.0f64, 0.0f64, z), v(4.0f64, 0.0f64, z), v(0.0f64, 4.0f64, z)] { positions.push(p) }
+    }
+    var right: bool = true
+    var slices: bool = true
+    var plain: bool = true
+    var behind: usize = 0usize
+    var misses: usize = 0usize
+    for winding in 0u32..64u32 {
+        var indices: [18]u32 = zero()
+        for i in 0usize..6usize {
+            base := u32(3usize * i)
+            indices[3usize * i] = base
+            indices[3usize * i + 1usize] = base + 1u32
+            indices[3usize * i + 2usize] = base + 2u32
+            if (winding >> u32(i)) & 1u32 == 1u32 {
+                indices[3usize * i + 1usize] = base + 2u32
+                indices[3usize * i + 2usize] = base + 1u32
+            }
+        }
+        mesh := built(positions.as_view(), indices)
+        var nodes: [6]bvh.Node = zero()
+        var triangles: [6]bvh.Triangle = zero()
+        var used: usize = 0usize
+        match bvh.build_into(positions.as_view(), indices, nodes, triangles) {
+            Ok(n) => { used = n }
+            Err(e) => { slices = false }
+        }
+        for down in [true, false] {
+            var ray: spatial.Ray = spatial.Ray { origin: v(1.0f64, 1.0f64, -3.0f64), direction: v(0.0f64, 0.0f64, 1.0f64) }
+            if down { ray = spatial.Ray { origin: v(1.0f64, 1.0f64, 5.0f64), direction: v(0.0f64, 0.0f64, -1.0f64) } }
+            for facing in facings() {
+                // the least distance, and the lowest number of those there
+                var number: usize = 6usize
+                var t: f64 = 100.0f64
+                for i in 0usize..6usize {
+                    front := ((winding >> u32(i)) & 1u32 == 0u32) == down
+                    var far: f64 = heights[i] + 3.0f64
+                    if down { far = 5.0f64 - heights[i] }
+                    if wanted(facing, front) && far < t { t = far; number = i }
+                }
+                got := mesh.nearest_facing(ray, spatial.forward(), facing)
+                match got {
+                    Some(hit) => {
+                        if hit.triangle != number || hit.t != t || !wanted(facing, hit.front) { right = false }
+                        if t > 3.0f64 { behind = behind + 1usize }
+                    }
+                    None => {
+                        if number != 6usize { right = false }
+                        misses = misses + 1usize
+                    }
+                }
+                if !same(got, bvh.nearest_facing_in(nodes[0usize:used], triangles, ray, spatial.forward(), facing)) { slices = false }
+                match facing {
+                    Either => {
+                        if !same(got, mesh.nearest(ray, spatial.forward())) { plain = false }
+                        if !same(got, bvh.nearest_in(nodes[0usize:used], triangles, ray, spatial.forward())) { plain = false }
+                    }
+                    _ => { }
+                }
+            }
+        }
+    }
+    check("stacks: every winding", right)
+    check("stacks: the same in slices", slices)
+    check("stacks: either is nearest", plain)
+    print_str("stacks: behind others "); print_u64(u64(behind)); print_str(", misses "); print_u64(u64(misses)); println()
+}
+
+// scan is nearest_facing without a tree.
+func scan(triangles: view[]bvh.Triangle, box: spatial.Aabb, ray: spatial.Ray, limits: spatial.Interval, facing: bvh.Facing) -> Option[bvh.Hit] {
+    probe := bvh.Probe.aim(ray, box)
+    var best: Option[bvh.Hit] = None
+    for triangle in triangles {
+        match probe.meet(triangle) {
+            Some(hit) => {
+                if wanted(facing, hit.front) && hit.t >= limits.start && hit.t <= limits.end {
+                    match best {
+                        Some(old) => { if hit.t < old.t || (hit.t == old.t && hit.triangle < old.triangle) { best = Some(hit) } }
+                        None => { best = Some(hit) }
+                    }
+                }
+            }
+            None => { }
+        }
+    }
+    return best
+}
+
+// loose compares with the scan on triangles at random, each of which is in
+// the mesh again the other way round.
+func loose() {
+    var r: rand.Rng = rand.Rng.seeded(20270101u64)
+    var agree: bool = true
+    var slices: bool = true
+    var farther: usize = 0usize
+    for n in [1usize, 5usize, 60usize, 150usize] {
+        positions := Vec[geometry.Vec3].new()
+        indices := Vec[u32].new()
+        for i in 0usize..n {
+            centre := point(r)
+            base := u32(positions.len())
+            for k in 0usize..3usize { positions.push(centre.add(point(r).scale(0.5f64))) }
+            for k in [0u32, 1u32, 2u32] { indices.push(base + k) }
+            if i % 3usize == 0usize { for k in [0u32, 2u32, 1u32] { indices.push(base + k) } }
+        }
+        mesh := built(positions.as_view(), indices.as_view())
+        count := mesh.len()
+        nodes := Vec[bvh.Node].new()
+        triangles := Vec[bvh.Triangle].new()
+        nodes.resize(count, zero())
+        triangles.resize(count, zero())
+        match bvh.build_into(positions.as_view(), indices.as_view(), nodes.as_edit(), triangles.as_edit()) {
+            Ok(used) => nodes.resize(used, zero())
+            Err(e) => trap_kind(explicit)
+        }
+        for i in 0usize..45usize {
+            origin := point(r).scale(2.0f64)
+            ray := spatial.Ray { origin: origin, direction: point(r).scale(0.5f64).subtract(origin) }
+            var limits: spatial.Interval = spatial.forward()
+            if i % 3usize == 1usize { limits = spatial.Interval { start: -bvh.infinity, end: bvh.infinity } }
+            if i % 3usize == 2usize { limits = spatial.Interval { start: 0.5f64, end: 1.5f64 } }
+            first := mesh.nearest(ray, limits)
+            for facing in facings() {
+                got := mesh.nearest_facing(ray, limits, facing)
+                if !same(got, scan(triangles.as_view(), nodes.as_view()[0usize].bounds, ray, limits, facing)) { agree = false }
+                if !same(got, bvh.nearest_facing_in(nodes.as_view(), triangles.as_view(), ray, limits, facing)) { slices = false }
+                match got {
+                    Some(hit) => { if !same(got, first) { farther = farther + 1usize } }
+                    None => { }
+                }
+            }
+        }
+    }
+    check("loose: same as a scan", agree)
+    check("loose: the same in slices", slices)
+    print_str("loose: behind others "); print_u64(u64(farther)); println()
+}
+
+func point(r: edit[rand.Rng]) -> geometry.Vec3 {
+    x := unit(r)
+    y := unit(r)
+    return v(x, y, unit(r))
+}
+
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.below(2000001u64)) / 1000000.0f64 - 1.0f64 }
+
+// refusals are those of nearest, whatever the side.
+func refusals() {
+    corners := [v(0.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 0.0f64), v(0.0f64, 4.0f64, 0.0f64)]
+    order := [0u32, 1u32, 2u32]
+    mesh := built(corners, order)
+    none := Vec[u32].new()
+    empty := built(corners, none.as_view())
+    down := spatial.Ray { origin: v(1.0f64, 1.0f64, 2.0f64), direction: v(0.0f64, 0.0f64, -1.0f64) }
+    still := spatial.Ray { origin: down.origin, direction: v(0.0f64, 0.0f64, 0.0f64) }
+    along := spatial.Ray { origin: v(-1.0f64, 1.0f64, 0.0f64), direction: v(1.0f64, 0.0f64, 0.0f64) }
+    reversed := spatial.Interval { start: 9.0f64, end: 0.0f64 }
+    var ok: bool = true
+    for facing in facings() {
+        if !same(empty.nearest_facing(down, spatial.forward(), facing), None) { ok = false }
+        if !same(mesh.nearest_facing(still, spatial.forward(), facing), None) { ok = false }
+        if !same(mesh.nearest_facing(along, spatial.forward(), facing), None) { ok = false }
+        if !same(mesh.nearest_facing(down, reversed, facing), None) { ok = false }
+    }
+    check("refused on every side", ok)
+}
+
+func main() -> i32 {
+    stacks()
+    loose()
+    refusals()
+    return 0i32
+}

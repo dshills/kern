@@ -25,6 +25,8 @@
 //     leaves the hit out.
 //   - A box is passed over only when its span starts after the best hit. One
 //     that starts level with it is searched, so ties are settled by index.
+//   - Only a hit on a side asked for becomes the best, so one on the other
+//     side never causes a box to be passed over.
 module bvh
 import "std/geometry"
 import "std/sort"
@@ -109,6 +111,25 @@ impl Hit {
         return a.scale(self.a).add(b.scale(self.b)).add(c.scale(self.c))
     }
 }
+
+// Facing is which sides of triangles nearest_facing may hit, as Hit.front
+// tells them apart.
+union Facing { Either; Front; Back }
+
+// Sides is a Facing known to the compiler. search is compiled once for each,
+// so that asking for either side costs no test of a hit's side.
+interface Sides {
+    // takes reports whether a hit with this front counts.
+    func takes(front: bool) -> bool
+}
+
+struct EitherSide { }
+struct FrontSide { }
+struct BackSide { }
+
+impl Sides for EitherSide { func takes(front: bool) -> bool { return true } }
+impl Sides for FrontSide { func takes(front: bool) -> bool { return front } }
+impl Sides for BackSide { func takes(front: bool) -> bool { return !front } }
 
 // Triangle is a triangle of the mesh with its place there.
 struct Triangle { a: geometry.Vec3; b: geometry.Vec3; c: geometry.Vec3; index: u32 }
@@ -364,6 +385,13 @@ impl Bvh {
     func nearest(view self, ray: spatial.Ray, limits: spatial.Interval) -> Option[Hit] {
         return nearest_in(self.nodes.as_view(), self.triangles.as_view(), ray, limits)
     }
+
+    // nearest_facing is nearest with the sides that facing leaves out
+    // missing from the mesh: a triangle met on such a side hides nothing
+    // behind it and takes no part in ties. Either gives what nearest does.
+    func nearest_facing(view self, ray: spatial.Ray, limits: spatial.Interval, facing: Facing) -> Option[Hit] {
+        return nearest_facing_in(self.nodes.as_view(), self.triangles.as_view(), ray, limits, facing)
+    }
 }
 
 // count_of is the number of triangles in a list of indices.
@@ -473,6 +501,21 @@ func in_range(ray: spatial.Ray) -> bool {
 // nothing. Nodes and triangles that are not from the same build_into give
 // wrong answers, trap, or keep it from returning.
 func nearest_in(nodes: view[]Node, triangles: view[]Triangle, ray: spatial.Ray, limits: spatial.Interval) -> Option[Hit] {
+    return search[EitherSide](nodes, triangles, ray, limits)
+}
+
+// nearest_facing_in is Bvh.nearest_facing over what build_into wrote, on the
+// terms of nearest_in.
+func nearest_facing_in(nodes: view[]Node, triangles: view[]Triangle, ray: spatial.Ray, limits: spatial.Interval, facing: Facing) -> Option[Hit] {
+    match facing {
+        Either => return nearest_in(nodes, triangles, ray, limits)
+        Front => return search[FrontSide](nodes, triangles, ray, limits)
+        Back => return search[BackSide](nodes, triangles, ray, limits)
+    }
+}
+
+// search finds the nearest hit on the sides that S takes.
+func search[S: Sides](nodes: view[]Node, triangles: view[]Triangle, ray: spatial.Ray, limits: spatial.Interval) -> Option[Hit] {
     if len(nodes) == 0usize || !limits.valid() || !in_range(ray) { return None }
     root := nodes[0usize].bounds
     probe := Probe.aim(ray, root)
@@ -514,7 +557,7 @@ func nearest_in(nodes: view[]Node, triangles: view[]Triangle, ray: spatial.Ray, 
             for i in first..first + usize(node.count) {
                 match probe.meet(triangles[i]) {
                     Some(hit) => {
-                        if hit.t >= start && (hit.t < best.t || (hit.t == best.t && (!found || hit.triangle < best.triangle))) {
+                        if hit.t >= start && (hit.t < best.t || (hit.t == best.t && (!found || hit.triangle < best.triangle))) && S.takes(hit.front) {
                             best = hit
                             found = true
                         }

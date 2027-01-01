@@ -59,6 +59,16 @@ class Walk(unittest.TestCase):
             self.assertEqual(counting.count(old), 1)
             with self.subTest(new), self.assertRaises(SystemExit):
                 traversal.check_walk(counting.replace(old, new), library)
+        # a library whose nearest_in is no longer a two-sided search of this loop
+        for old, new in {"more = starts[depth] <= best.t": "more = true",
+                         "return search[EitherSide](": "return search[FrontSide](",
+                         "for EitherSide { func takes(front: bool) -> bool { return true }":
+                             "for EitherSide { func takes(front: bool) -> bool { return front }",
+                         " && S.takes(hit.front)": "",
+                         "hit.t >= start && (hit.t": "S.takes(hit.front) && hit.t >= start && (hit.t"}.items():
+            self.assertEqual(library.count(old), 1)
+            with self.subTest(new), self.assertRaises(SystemExit):
+                traversal.check_walk(counting, library.replace(old, new))
 
 
 class Times(unittest.TestCase):

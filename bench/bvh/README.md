@@ -272,8 +272,10 @@ exact relies on a hit lying within the box of its triangle, which a piece's
 box does not promise. Here the answers are only compared, not proved.
 
 The program checks every answer against the scan, `Bvh.nearest` and
-`bvh.nearest_in`, to the last bit. It counts in its own copy of `nearest_in`,
-and the script stops if the two searches are no longer the same line for line.
+`bvh.nearest_in`, to the last bit. It counts in its own copy of the search
+behind `nearest_in`, without the test of a hit's side that `nearest_facing`
+adds to it. The script stops if the two searches are otherwise no longer the
+same line for line, or if `nearest_in` leaves a side out.
 The counts are checked too: a plain loop over all nodes finds the boxes a
 ray enters, and the search must visit each of those, and no others when the
 ray hits nothing.
