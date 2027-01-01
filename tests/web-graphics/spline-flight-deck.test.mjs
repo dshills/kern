@@ -219,9 +219,10 @@ test('spline-flight deck relief, mip chain, tangents, studio, plinths and palett
     return {p: f.slice(0, 3), n: f.slice(3, 6), uv: f.slice(6, 8), t: f.slice(8, 11), w: f[11]};
   };
   const vertices = Array.from({length: V}, (_, i) => vertex(i));
-  for (const v of vertices) {
+  const bitangent = v => scale(cross(v.n, v.t), v.w);
+  for (const [i, v] of vertices.entries()) {
     assert.ok(Math.abs(Math.hypot(...v.t) - 1) < 1e-4 && Math.abs(dot(v.t, v.n)) < 1e-4);
-    assert.equal(v.w, 1);
+    assert.equal(v.w, 1, `deck handedness at vertex ${i}`);
   }
   let worst = 1, ratios = [];
   for (let i = 0; i < I; i += 3) {
@@ -233,7 +234,7 @@ test('spline-flight deck relief, mip chain, tangents, studio, plinths and palett
     const du = scale(sub(scale(p, v2), scale(q, v1)), 1 / area);
     const dv = scale(sub(scale(q, u1), scale(p, u2)), 1 / area);
     for (const x of [a, b, c]) {
-      worst = Math.min(worst, dot(unit(du), x.t), dot(unit(dv), cross(x.n, x.t)));
+      worst = Math.min(worst, dot(unit(du), x.t), dot(unit(dv), bitangent(x)));
     }
     if (a.n[1] > 0.5 && Math.abs(a.uv[1]) < 1.4) ratios.push(Math.hypot(...du) / Math.hypot(...dv));
   }
@@ -248,6 +249,16 @@ test('spline-flight deck relief, mip chain, tangents, studio, plinths and palett
     const [a, b] = [vertices[j], vertices[RING * STATIONS + j]];
     assert.deepEqual([b.p, b.n, b.t], [a.p, a.n, a.t]);
     assert.deepEqual([b.uv[0] - a.uv[0], b.uv[1]], [72, a.uv[1]]);
+
+    // Matching endpoints can hide a kink or a stretched half-tile on either side.
+    for (const station of [STATIONS - 1, 0]) {
+      const i = RING * station + j, from = vertices[i], to = vertices[i + RING];
+      const edge = `station ${station} to ${station + 1}, profile vertex ${j}`;
+      assert.ok(Math.abs(to.uv[0] - from.uv[0] - 72 / STATIONS) < 0.01, `texture repeat at ${edge}`);
+      assert.equal(to.uv[1], from.uv[1], `texture drift at ${edge}`);
+      assert.ok(dot(from.t, to.t) > 0.995, `tangent kink at ${edge}`);
+      assert.ok(dot(bitangent(from), bitangent(to)) > 0.995, `bitangent kink at ${edge}`);
+    }
   }
   // A lane seam runs down the middle of the top, and a cross seam under each arch.
   const top = [0, 1].map(j => vertices[j].uv[1]);
