@@ -1,6 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 import {parseArgs} from 'node:util';
@@ -9,7 +9,7 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
-  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'},
+  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'}, 'wildlife-pair':{type:'boolean'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
@@ -19,6 +19,13 @@ if (inspect && (!args.project || args.cutaway)) throw Error('Use --wildlife-insp
 if (!['wasm32','wasm64'].includes(target)) throw Error('Expected wasm32 or wasm64');
 const here = import.meta.dirname;
 const root = resolve(here,'../..');
+if (args['wildlife-pair']) {
+  // The pair is two bare modules. It has no page, so page options are mistakes.
+  const extra = ['title','guide','cutaway','wildlife-inspect','serve','module'].find(name => args[name] !== undefined);
+  if (extra) throw Error('--wildlife-pair cannot be combined with --'+extra);
+  if (target !== 'wasm32') throw Error('--wildlife-pair requires wasm32');
+  if (!args.project || resolve(args.project) !== resolve(here,'wildlife')) throw Error('Use --wildlife-pair with the wildlife project of this checkout only');
+}
 const dest = resolve(args.out ?? resolve(root,'dist/web-graphics'));
 mkdirSync(dest,{recursive:true});
 const template = readFileSync(resolve(here,'stage.html.in'),'utf8');
@@ -71,7 +78,61 @@ async function pack(name,title,guide) {
   }
 }
 
-if (args.project || args.module) {
+// Builds the CPU and PAL1 entries of wildlife for hosts that choose between them
+// (direct/palette-player.mjs). wildlife-pair.json names both files and hashes.
+// It is removed first and written last, so it never describes a failed or
+// half-finished build. A host should load modules only through it.
+async function packPair() {
+  const {directFrame} = await import('./direct/frame.mjs');
+  const cwd = resolve(here,'wildlife'), manifest = resolve(dest,'wildlife-pair.json');
+  const sha256 = data => createHash('sha256').update(data).digest('hex');
+  const digest = () => {
+    const files = readdirSync(cwd,{recursive:true}).filter(name => /(\.kern|kern\.mod)$/.test(name)).sort();
+    return sha256(JSON.stringify(files.map(name => [name,sha256(readFileSync(resolve(cwd,name)))])));
+  };
+  rmSync(manifest,{force:true});
+  const sourceSha256 = digest(), size = {width:1200,height:780};
+  function variant(path, entry, sceneVersion, options) {
+    const file = resolve(dest,path);
+    execFileSync(kern,['build','--target='+target,'--opt=release','-o',file,...entry],
+      {cwd,env:{...process.env,KERN_ROOT:root},stdio:'inherit'});
+    const wasm = readFileSync(file);
+    // openScene rejects any other scene version.
+    const session = openScene(wasm,{target,...options});
+    session.step(size).commit();
+    session.step({...size,delta:.1}).commit();
+    const {objects,camera} = session.registry;
+    session.dispose();
+    return {objects,camera,info:{path,profile:options.profile ?? null,sceneVersion,bytes:wasm.length,sha256:sha256(wasm)}};
+  }
+  const cpu = variant('wildlife-cpu.wasm',[],1,{});
+  const palette = variant('wildlife-pal1.wasm',['palette/main.kern'],4,{profile:'PAL1',preflight(candidate) {
+    directFrame(candidate,size.width,size.height,'webgpu',{profile:'PAL1',shadow:true});
+    return true;
+  }});
+  if (digest() !== sourceSha256) throw Error('Wildlife sources changed while the pair was building');
+
+  // Both must show the same scene after one step. The frame-by-frame proof is
+  // tests/skeletal-animation/wildlife-palette.
+  const nodes = ({objects}) => JSON.stringify([...objects.values()].filter(r => [4,20].includes(r.op))
+    .map(({id,parent,material}) => [id,parent,material]).sort((a,b) => a[0]-b[0]));
+  if (nodes(cpu) !== nodes(palette) || JSON.stringify(cpu.camera) !== JSON.stringify(palette.camera)) {
+    throw Error('Wildlife CPU and PAL1 builds describe different scenes');
+  }
+  const rigs = new Set([...palette.objects.values()].filter(r => r.op === 19).map(r => r.rigLow+':'+r.rigHigh));
+  if (rigs.size !== 1) throw Error('Expected one Wildlife rig');
+  const [rigLow,rigHigh] = [...rigs][0].split(':').map(Number);
+  writeFileSync(manifest,JSON.stringify({
+    kind:'wildlife-pair', version:1, pair:sha256(cpu.info.sha256+palette.info.sha256), target, rigLow, rigHigh,
+    // Kern embeds its standard library. KERN may come from another checkout.
+    compiler:process.env.KERN ? 'KERN' : 'checkout', sourceSha256, cpu:cpu.info, palette:palette.info,
+  },null,2)+'\n');
+  console.log(manifest);
+}
+
+if (args['wildlife-pair']) {
+  await packPair();
+} else if (args.project || args.module) {
   if (!args.project) args.project = process.cwd();
   await pack('scene',args.title ?? 'Kern scene',args.guide ?? 'Drag to orbit. Tap an object to select it.');
 } else {

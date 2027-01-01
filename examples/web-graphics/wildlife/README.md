@@ -76,3 +76,16 @@ surfaces. The hoof and pastern rotate together at the fetlock. The
 244 vertices per hoof at 120 Hz on flat ground and the 8% slope. The
 [attachment tests](../../../tests/skeletal-animation/attachment/attachment.test.mjs)
 check the hoof seam and leg deformation through the stride.
+
+### Paired modules for the direct renderer
+
+From the repository root, build both wasm32 variants together.
+
+```sh
+node examples/web-graphics/build-scenes.mjs --project examples/web-graphics/wildlife --wildlife-pair --out dist/web-graphics/wildlife-pair
+```
+
+This writes two bare Wasm files and `wildlife-pair.json`. Load the files
+named in that manifest as byte arrays for [selectWildlife](../direct/wildlife-selection.mjs).
+Keep the CPU variant available for fallback. Only request `profile: 'PAL1'`
+for the direct renderer. The ordinary scene page still uses CPU skinning.
