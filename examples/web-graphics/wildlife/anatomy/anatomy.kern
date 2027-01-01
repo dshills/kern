@@ -1,0 +1,307 @@
+module anatomy
+import "std/scene"
+import "std/linalg"
+
+struct Landmark { Parent: i32; Position: scene.Vec3 }
+struct Part {
+    FirstVertex: usize; VertexCount: usize
+    FirstIndex: usize; IndexCount: usize
+    Color: scene.Vec3
+}
+struct Mesh {
+    Vertices: [16000]scene.Vertex
+    Regions: [16000]u8
+    Indices: [96000]u32
+    Parts: [5]Part
+    VertexCount: usize; IndexCount: usize
+}
+
+func joint(parent: i32, x: i32, y: i32, z: i32) -> Landmark {
+    return Landmark { Parent: parent, Position: scene.xyz(f32(x)/1000.0f32, f32(y)/1000.0f32, f32(z)/1000.0f32) }
+}
+
+const JointCount: usize = 29usize
+func Joint(i: usize) -> Landmark {
+    table := [
+        joint(-1,0,810,340), joint(0,0,807,35), joint(1,0,812,-285),
+        joint(2,0,936,-425), joint(3,0,1180,-594), joint(4,0,1080,-826),
+        joint(4,-47,1220,-590), joint(4,47,1220,-590), joint(0,0,878,495),
+        joint(2,-104,730,-380), joint(9,-104,531,-278), joint(10,-104,304,-354),
+        joint(11,-104,92,-340), joint(12,-104,0,-406),
+        joint(2,104,730,-380), joint(14,104,531,-278), joint(15,104,304,-354),
+        joint(16,104,92,-340), joint(17,104,0,-406),
+        joint(0,-108,810,340), joint(19,-108,572,211), joint(20,-108,349,430),
+        joint(21,-108,94,380), joint(22,-108,0,314),
+        joint(0,108,810,340), joint(24,108,572,211), joint(25,108,349,430),
+        joint(26,108,94,380), joint(27,108,0,314)
+    ]
+    return table[i]
+}
+
+// Elliptical sections in mm. The ventral arc extends from -bib to +bib
+// degrees. Horizontal slices run downwards, transverse slices rearwards.
+struct Ring { x: f32; y: f32; z: f32; width: f32; depth: f32; bib: f32 }
+func r(x: i32, y: i32, z: i32, w: i32, d: i32, bib: i32) -> Ring {
+    return Ring { x: f32(x), y: f32(y), z: f32(z), width: f32(w), depth: f32(d), bib: f32(bib) }
+}
+func point(a: Ring, down: bool, angle: f32, ear: bool) -> scene.Vec3 {
+    t := linalg.sin_cos(f64(angle)*0.017453292519943295f64)
+    x := a.x + a.width*f32(t.sin)
+    h := a.depth*f32(t.cos)
+    // Hollow the forward face of the pinna inside its rolled rim.
+    if ear && t.cos > 0.0f64 {
+        c := f32(t.cos)
+        h = h*(1.0f32-0.64f32*c*c*c*c)
+    }
+    if down { return scene.xyz(x,a.y,a.z-h) }
+    return scene.xyz(x,a.y-h,a.z)
+}
+func difference(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
+    return scene.xyz(a.x-b.x,a.y-b.y,a.z-b.z)
+}
+func perpendicular(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 {
+    x := a.y*b.z-a.z*b.y
+    y := a.z*b.x-a.x*b.z
+    z := a.x*b.y-a.y*b.x
+    d := sqrt(x*x+y*y+z*z)
+    return scene.xyz(x/d,y/d,z/d)
+}
+// Fade both intersecting shells toward the same rounded brisket normal.
+// Work in bind space so the duplicated bib boundary shades identically.
+func brisket(p: scene.Vec3, n: scene.Vec3) -> scene.Vec3 {
+    dy := (p.y-751.0f32)/123.0f32
+    dz := (p.z+455.0f32)/140.0f32
+    t := 1.0f32-dy*dy-dz*dz
+    if t <= 0.0f32 { return n }
+    blend := t*t*(3.0f32-2.0f32*t)
+    x := n.x*(1.0f32-blend) + blend*p.x/117.0f32
+    y := n.y*(1.0f32-blend) + blend*(p.y-841.0f32)/300.0f32
+    z := n.z*(1.0f32-blend) + blend*(p.z+381.0f32)/145.0f32
+    d := sqrt(x*x+y*y+z*z)
+    return scene.xyz(x/d,y/d,z/d)
+}
+
+func add_vertex(m: edit[Mesh], tag: u8, p: scene.Vec3, n: scene.Vec3) {
+    normal := n
+    if tag == 1u8 || tag == 3u8 { normal = brisket(p,n) }
+    m.Vertices[m.VertexCount] = scene.vertex(scene.xyz(p.x/1000.0f32,p.y/1000.0f32,p.z/1000.0f32),normal)
+    m.Regions[m.VertexCount] = tag
+    m.VertexCount = m.VertexCount + 1usize
+}
+func tri(m: edit[Mesh], a: u32, b: u32, c: u32) {
+    m.Indices[m.IndexCount] = a
+    m.Indices[m.IndexCount+1usize] = b
+    m.Indices[m.IndexCount+2usize] = c
+    m.IndexCount = m.IndexCount + 3usize
+}
+
+// Each end is one pole. Duplicate just the boundary of a two-tone
+// surface, evaluating both normals on the same unsplit profile.
+func loft(m: edit[Mesh], part: usize, tag: u8, down: bool, rows: view[]Ring, inside: bool) {
+    ear := tag == 6u8 || tag == 7u8
+    split := rows[1usize].bib > 0.0f32
+    steps := 24usize
+    if split {
+        steps = 32usize
+        if inside { steps = 8usize }
+    }
+    stride := steps
+    if split { stride = stride + 1usize }
+    last := len(rows)-1usize
+    base := u32(m.VertexCount-m.Parts[part].FirstVertex)
+    axis := scene.xyz(0.0f32,0.0f32,1.0f32)
+    if down { axis = scene.xyz(0.0f32,-1.0f32,0.0f32) }
+    add_vertex(m,tag,point(rows[0usize],down,0.0f32,ear),difference(scene.uniform(0.0f32),axis))
+    for i in 1usize..last {
+        a := rows[i]
+        for j in 0usize..stride {
+            t := f32(j)/f32(steps)
+            angle := a.bib+(360.0f32-2.0f32*a.bib)*t
+            if inside { angle = (2.0f32*t-1.0f32)*a.bib }
+            if angle > 180.0f32 { angle = angle-360.0f32 }
+            across := difference(point(a,down,angle+1.0f32,ear),point(a,down,angle-1.0f32,ear))
+            along := difference(point(rows[i+1usize],down,angle,ear),point(rows[i-1usize],down,angle,ear))
+            add_vertex(m,tag,point(a,down,angle,ear),perpendicular(across,along))
+        }
+    }
+    tip := u32(m.VertexCount-m.Parts[part].FirstVertex)
+    add_vertex(m,tag,point(rows[last],down,0.0f32,ear),axis)
+    for j in 0usize..steps {
+        a := base+1u32+u32(j)
+        b := base+1u32+u32((j+1usize)%stride)
+        tri(m,base,b,a)
+        for i in 2usize..last {
+            tri(m,a,b,a+u32(stride))
+            tri(m,b,b+u32(stride),a+u32(stride))
+            a = a + u32(stride)
+            b = b + u32(stride)
+        }
+        tri(m,a,b,tip)
+    }
+}
+
+// Rib cage, narrow flank, croup, dewlap and lower jaw. The planes at
+// the poll and shoulder overlap to give the neck room to turn.
+func trunk(m: edit[Mesh], part: usize) {
+    cream := part == 1usize
+    body := [
+        r(0,767,-528,0,0,0), r(0,757,-511,56,104,11), r(0,748,-475,93,153,12),
+        r(0,760,-405,121,189,16), r(0,763,-346,138,211,20),
+        r(0,762,-280,148,206,26), r(0,754,-205,156,193,35),
+        r(0,750,-110,165,182,43), r(0,747,-15,164,179,46),
+        r(0,751,75,153,175,43), r(0,769,171,137,164,34),
+        r(0,790,242,139,159,24), r(0,796,315,153,164,16),
+        r(0,789,382,159,169,15), r(0,783,434,145,163,22),
+        r(0,784,483,112,137,31), r(0,790,514,72,100,41),
+        r(0,794,533,37,56,53), r(0,797,540,0,0,0)
+    ]
+    loft(m,part,1u8,false,body,cream)
+    neck := [
+        r(0,1210,-585,0,0,0), r(0,1180,-592,54,61,32),
+        r(0,1140,-578,67,81,49), r(0,1094,-560,68,92,55),
+        r(0,1056,-536,69,94,53), r(0,1015,-514,73,99,44),
+        r(0,970,-488,82,110,32), r(0,920,-457,96,128,21),
+        r(0,867,-426,109,137,14), r(0,804,-399,117,144,9),
+        r(0,745,-377,120,146,4), r(0,681,-363,95,117,4),
+        r(0,639,-340,0,0,0)
+    ]
+    loft(m,part,3u8,true,neck,cream)
+    skull := [
+        r(0,1069,-832,0,0,0), r(0,1066,-826,26,23,79),
+        r(0,1066,-814,38,36,77), r(0,1069,-791,43,42,71),
+        r(0,1078,-767,42,45,60), r(0,1090,-742,44,49,46),
+        r(0,1107,-712,49,57,32), r(0,1128,-684,59,69,20),
+        r(0,1144,-661,70,80,15), r(0,1154,-638,77,88,12),
+        r(0,1160,-610,79,89,10), r(0,1165,-580,73,80,9),
+        r(0,1166,-555,60,67,8), r(0,1164,-536,38,48,6),
+        r(0,1162,-524,0,0,0)
+    ]
+    loft(m,part,4u8,false,skull,cream)
+    brush := [
+        r(0,903,487,0,0,0), r(0,882,504,31,32,48),
+        r(0,850,531,42,38,79), r(0,809,552,46,36,97),
+        r(0,765,563,37,28,108), r(0,729,572,23,18,114),
+        r(0,701,581,0,0,0)
+    ]
+    loft(m,part,8u8,true,brush,cream)
+}
+
+func limbs(m: edit[Mesh], side: i32, fore: u8, hind: u8) {
+    x := side*104
+    front := [
+        r(side*68,927,-305,0,0,0), r(side*78,886,-330,42,65,0),
+        r(side*88,818,-349,59,89,0), r(side*96,743,-357,65,97,0),
+        r(x,690,-344,62,98,0), r(x,624,-313,54,91,0), r(x,571,-294,46,76,0),
+        r(x,528,-296,41,63,0), r(x,472,-309,35,49,0), r(x,408,-329,27,35,0),
+        r(x,354,-344,22,27,0), r(x,325,-351,24,29,0), r(x,302,-353,25,31,0),
+        r(x,280,-352,21,26,0), r(x,249,-350,17,21,0), r(x,170,-346,15,19,0),
+        r(x,124,-343,17,21,0), r(x,99,-340,22,26,0), r(x,84,-342,21,25,0),
+        r(x,65,-351,19,23,0), r(x,39,-362,22,24,0), r(x,23,-366,0,0,0)
+    ]
+    loft(m,0usize,fore,true,front,false)
+    h := side*108
+    rear := [
+        r(side*65,930,343,0,0,0), r(side*79,898,353,53,88,0),
+        r(side*89,850,353,70,131,0), r(side*94,794,346,79,155,0),
+        r(side*98,726,332,80,165,0), r(side*102,663,312,74,155,0),
+        r(h,609,293,65,136,0), r(h,568,285,58,112,0),
+        r(h,528,303,50,90,0), r(h,483,338,42,73,0), r(h,437,372,33,54,0),
+        r(h,391,406,26,43,0), r(h,365,425,27,42,0), r(h,347,428,27,37,0),
+        r(h,325,425,23,28,0), r(h,294,418,19,23,0), r(h,216,403,16,20,0),
+        r(h,139,387,17,20,0), r(h,112,382,20,24,0), r(h,94,380,23,27,0),
+        r(h,79,377,20,24,0), r(h,61,368,19,22,0), r(h,40,358,21,25,0),
+        r(h,23,354,0,0,0)
+    ]
+    loft(m,0usize,hind,true,rear,false)
+}
+
+// Two tapered digits with a recessed cleft and a flat bearing surface.
+func hoof(m: edit[Mesh], tag: u8, x: i32, z: i32) {
+    for i in 0i32..2i32 {
+        sign := i*2-1
+        digit := [
+            r(x,65,z+49,0,0,0), r(x+sign*8,55,z+48,10,18,0),
+            r(x+sign*11,41,z+44,13,26,0), r(x+sign*13,19,z+38,14,34,0),
+            r(x+sign*14,5,z+36,13,36,0), r(x+sign*14,0,z+36,12,36,0),
+            r(x+sign*14,0,z+36,0,0,0)
+        ]
+        loft(m,2usize,tag,true,digit,false)
+    }
+}
+
+func face(m: edit[Mesh], part: usize, side: i32, ear: u8) {
+    if part == 0usize || part == 4usize {
+        pinna := [
+            r(side*185,1371,-554,0,0,0), r(side*178,1362,-556,12,6,12),
+            r(side*165,1349,-559,24,11,37), r(side*146,1330,-562,37,17,50),
+            r(side*123,1307,-566,46,22,59), r(side*101,1283,-571,45,24,60),
+            r(side*81,1258,-577,35,22,53), r(side*61,1236,-584,23,17,32),
+            r(side*46,1211,-591,16,14,9), r(side*39,1196,-594,0,0,0)
+        ]
+        loft(m,part,ear,true,pinna,part == 4usize)
+    }
+    if part == 1usize {
+        orbit := [
+            r(side*54,1153,-700,0,0,0), r(side*55,1159,-691,6,8,0),
+            r(side*60,1164,-680,9,14,0), r(side*65,1169,-666,10,17,0),
+            r(side*68,1174,-651,9,14,0), r(side*72,1179,-636,0,0,0)
+        ]
+        loft(m,part,4u8,false,orbit,false)
+    }
+    if part == 2usize {
+        lip := [
+            r(side*11,1056,-831,0,0,0), r(side*23,1054,-826,4,2,0),
+            r(side*34,1051,-814,3,2,0), r(side*39,1051,-801,3,2,0),
+            r(side*39,1053,-786,3,2,0), r(side*37,1057,-770,3,2,0),
+            r(side*33,1065,-751,0,0,0)
+        ]
+        loft(m,part,4u8,false,lip,false)
+    }
+    if part == 3usize {
+        nostril := [
+            r(side*16,1084,-841,0,0,0), r(side*22,1084,-838,5,4,0),
+            r(side*27,1086,-834,5,5,0), r(side*30,1088,-829,4,4,0),
+            r(side*31,1090,-822,0,0,0)
+        ]
+        loft(m,part,4u8,false,nostril,false)
+        eye := [
+            r(side*63,1157,-692,0,0,0), r(side*64,1162,-684,6,8,0),
+            r(side*67,1166,-675,9,12,0), r(side*70,1169,-666,10,13,0),
+            r(side*72,1172,-657,9,10,0), r(side*75,1176,-646,0,0,0)
+        ]
+        loft(m,part,4u8,false,eye,false)
+    }
+}
+
+func Build(m: edit[Mesh]) {
+    m.VertexCount = 0usize
+    m.IndexCount = 0usize
+    colors := [scene.rgb(0.37f32,0.145f32,0.055f32), scene.rgb(0.86f32,0.71f32,0.49f32),
+        scene.rgb(0.043f32,0.028f32,0.021f32), scene.rgb(0.012f32,0.006f32,0.004f32),
+        scene.rgb(0.49f32,0.227f32,0.153f32)]
+    for p in 0usize..5usize {
+        m.Parts[p] = Part { FirstVertex: m.VertexCount, VertexCount: 0usize,
+            FirstIndex: m.IndexCount, IndexCount: 0usize, Color: colors[p] }
+        if p < 2usize { trunk(m,p) }
+        if p == 0usize {
+            limbs(m,-1,9u8,19u8)
+            limbs(m,1,14u8,24u8)
+        }
+        if p == 2usize {
+            hoof(m,9u8,-104,-406)
+            hoof(m,14u8,104,-406)
+            hoof(m,19u8,-108,314)
+            hoof(m,24u8,108,314)
+            nose := [
+                r(0,1078,-842,0,0,0), r(0,1079,-839,22,13,0),
+                r(0,1080,-832,32,19,0), r(0,1082,-823,35,20,0),
+                r(0,1084,-814,30,17,0), r(0,1086,-803,0,0,0)
+            ]
+            loft(m,p,4u8,false,nose,false)
+        }
+        face(m,p,-1,6u8)
+        face(m,p,1,7u8)
+        m.Parts[p].VertexCount = m.VertexCount-m.Parts[p].FirstVertex
+        m.Parts[p].IndexCount = m.IndexCount-m.Parts[p].FirstIndex
+    }
+}

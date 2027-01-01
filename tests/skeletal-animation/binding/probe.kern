@@ -1,0 +1,117 @@
+module probe
+import "binding"
+import "std/scene"
+import "std/skin"
+import "std/skeleton"
+import "std/linalg"
+import "std/geometry"
+
+func weight(w: skin.Influence4, j: u16) -> f32 {
+    for i in 0usize..4usize {
+        if w.joints[i] == j { return w.weights[i] }
+    }
+    return 0.0f32
+}
+
+func check() -> i32 {
+    points := landmarks()
+    parents := hierarchy()
+    joints := zero[[29]skeleton.Joint]()
+    match binding.BindInto(points, parents, joints) {
+        Err(e) => return 1i32
+        Ok(v) => {}
+    }
+    world := zero[[29]geometry.Vec3]()
+    for i in 0usize..29usize {
+        j := joints[i]
+        if j.parent != parents[i] || j.bind.rotation != linalg.Quat.identity() { return 2i32 }
+        world[i] = j.bind.translation
+        if i > 0usize { world[i] = world[i].add(world[usize(j.parent)]) }
+        p := points[i]
+        if world[i] != geometry.vec3(f64(p.x), f64(p.y), f64(p.z)) { return 3i32 }
+    }
+    parents[28usize] = 28i32
+    joints[0usize].parent = 42i32
+    match binding.BindInto(points, parents, joints) {
+        Ok(v) => return 4i32
+        Err(e) => {}
+    }
+    if joints[0usize].parent != 42i32 { return 5i32 }
+
+    vertices := zero[[29]scene.Vertex]()
+    tags := [1u8,1u8,1u8,3u8,4u8,4u8,6u8,7u8,8u8,9u8,9u8,9u8,9u8,9u8,
+        14u8,14u8,14u8,14u8,14u8,19u8,19u8,19u8,19u8,19u8,24u8,24u8,24u8,24u8,24u8]
+    for i in 0usize..29usize { vertices[i].position = points[i] }
+    match verify(points, vertices, tags) {
+        Ok(code) => return code
+        Err(e) => return 6i32
+    }
+}
+
+func verify(points: view[]scene.Vec3, vertices: edit[]scene.Vertex, tags: edit[]u8) -> Result[i32, binding.Error] {
+    dst := zero[[29]skin.Influence4]()
+    binding.WeightsInto(points, vertices, tags, dst)?
+    for i in 0usize..9usize {
+        if i == 3usize {
+            if weight(dst[i], 2u16) != 0.5f32 || weight(dst[i], 3u16) != 0.5f32 { return Ok(7i32) }
+        } else {
+            j := u16(i)
+            if i == 5usize { j = 4u16 }
+            if weight(dst[i], j) != 1.0f32 { return Ok(8i32) }
+        }
+    }
+    for base in [9usize, 14usize, 19usize, 24usize] {
+        for k in 0usize..3usize {
+            if weight(dst[base+k], u16(base+k)) != 0.5f32 { return Ok(9i32) }
+        }
+        for k in 3usize..5usize {
+            if weight(dst[base+k], u16(base+3usize)) != 1.0f32 { return Ok(10i32) }
+        }
+    }
+    // Sweep coincident samples down all four legs in millimetre steps.
+    previous := zero[[29]f32]()
+    for n in 0usize..951usize {
+        for i in 9usize..29usize { vertices[i].position = scene.xyz(0.0f32, f32(950usize-n)*0.001f32, 0.0f32) }
+        binding.WeightsInto(points, vertices, tags, dst)?
+        for i in 9usize..29usize {
+            w := dst[i]
+            base := u16(tags[i])
+            body := 0u16
+            if base < 19u16 { body = 2u16 }
+            total := 0.0f32
+            progress := 0.0f32
+            for k in 0usize..4usize {
+                j := w.joints[k]
+                x := w.weights[k]
+                if x == 0.0f32 && j != 0u16 { return Ok(11i32) }
+                if x > 0.0f32 && j != body && (j < base || j > base+3u16) { return Ok(12i32) }
+                if !(x >= 0.0f32 && x <= w.weights[0usize]) { return Ok(13i32) }
+                if x > 0.0f32 && j != body { progress = progress + x*f32(j-base+1u16) }
+                total = total+x
+            }
+            // The shortest smoothstep spans 70 mm, max slope 1.5/70 per mm.
+            step := progress - previous[i]
+            if step < -0.000001f32 || step > 0.022f32 { return Ok(17i32) }
+            previous[i] = progress
+            if !(total >= 0.99999f32 && total <= 1.00001f32) { return Ok(14i32) }
+        }
+    }
+    match binding.WeightsInto(points, vertices, tags, dst[:28usize]) {
+        Ok(v) => return Ok(18i32)
+        Err(e) => {}
+    }
+    vertices[28usize].position.x = sqrt(-1.0f32)
+    match binding.WeightsInto(points, vertices, tags, dst) {
+        Ok(v) => return Ok(19i32)
+        Err(e) => {}
+    }
+    vertices[28usize].position.x = 0.0f32
+    tags[28usize] = 255u8
+    dst[0usize].joints[0usize] = 42u16
+    match binding.WeightsInto(points, vertices, tags, dst) {
+        Ok(v) => return Ok(15i32)
+        Err(e) => {}
+    }
+    if dst[0usize].joints[0usize] != 42u16 { return Ok(16i32) }
+    return Ok(0i32)
+}

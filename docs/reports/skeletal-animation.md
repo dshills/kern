@@ -69,3 +69,16 @@ node --test tests/web-graphics/articulation.test.mjs
 # Build the scene as described in the articulation README first.
 node tests/web-graphics/articulation.browser.mjs
 ```
+
+## P5 · Deer bind fixture
+
+The Go seed and self-hosted driver both passed the anatomy wasm32
+probe and the native and wasm32 binding checks. The probe builds all
+29 joints from the same landmarks as the mesh and skins 6,510 vertices
+in batches of 256. Every bind position was preserved within 1e-5 m.
+This does not check moving attachments or hoof placement.
+
+```sh
+bash tests/skeletal-animation/anatomy/run.sh
+node tests/skeletal-animation/binding/check.mjs
+```

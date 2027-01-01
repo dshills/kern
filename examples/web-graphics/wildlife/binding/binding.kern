@@ -1,0 +1,112 @@
+// Deer landmarks and bind vertices are in model-space metres. Region IDs
+// select anatomy, so even coincident vertices on different legs stay separate.
+module binding
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+
+union Error { Size; Parent; Position; Region }
+
+func model(p: scene.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(f64(p.x), f64(p.y), f64(p.z))
+}
+
+func BindInto(points: view[]scene.Vec3, parents: view[]i32, joints: edit[]skeleton.Joint) -> Result[(), Error] {
+    if len(points) != 29usize || len(parents) != len(points) || len(joints) < len(points) { return Err(Size) }
+    for i in 0usize..len(points) {
+        if !scene.finite3(points[i]) { return Err(Position) }
+        p := parents[i]
+        if i == 0usize {
+            if p != -1i32 { return Err(Parent) }
+        } else {
+            if p < 0i32 || p >= i32(i) { return Err(Parent) }
+        }
+    }
+    for i in 0usize..len(points) {
+        offset := model(points[i])
+        if i != 0usize { offset = offset.subtract(model(points[usize(parents[i])])) }
+        local := skeleton.Local { translation: offset, rotation: linalg.Quat.identity() }
+        joints[i] = skeleton.Joint { parent: parents[i], bind: local }
+    }
+    return Ok(())
+}
+
+func rigid(j: u16) -> skin.Influence4 {
+    return skin.Influence4 { joints: [j, 0u16, 0u16, 0u16], weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32] }
+}
+
+// a < b. Keep the dominant joint first and zero every unused slot.
+func blend(a: u16, b: u16, t: f32) -> skin.Influence4 {
+    if t <= 0.0f32 { return rigid(a) }
+    if t >= 1.0f32 { return rigid(b) }
+    s := 1.0f32 - t
+    if s >= t {
+        return skin.Influence4 { joints: [a, b, 0u16, 0u16], weights: [s, t, 0.0f32, 0.0f32] }
+    }
+    return skin.Influence4 { joints: [b, a, 0u16, 0u16], weights: [t, s, 0.0f32, 0.0f32] }
+}
+
+func smooth(distance: f32, radius: f32) -> f32 {
+    if distance <= -radius { return 0.0f32 }
+    if distance >= radius { return 1.0f32 }
+    t := 0.5f32 + 0.5f32 * (distance / radius)
+    return t*t*(3.0f32 - 2.0f32*t)
+}
+
+func leg(points: view[]scene.Vec3, y: f32, base: u16) -> skin.Influence4 {
+    i := usize(base)
+    body := 0u16
+    if base < 19u16 { body = 2u16 }
+    // Blend down from the shoulder/hip. Each window ends before the
+    // next starts, leaving the middle of each link rigid.
+    if y > points[i].y - 0.100f32 {
+        return blend(body, base, smooth(points[i].y - y, 0.100f32))
+    }
+    for k in 1usize..3usize {
+        d := points[i+k].y - y
+        if d < 0.070f32 { return blend(base+u16(k)-1u16, base+u16(k), smooth(d, 0.070f32)) }
+    }
+    // The ankle rotates the whole hoof. The last landmark is its tip.
+    return blend(base+2u16, base+3u16, smooth(points[i+3usize].y + 0.035f32 - y, 0.035f32))
+}
+
+func influence(points: view[]scene.Vec3, p: scene.Vec3, region: u8) -> skin.Influence4 {
+    if region >= 9u8 { return leg(points, p.y, u16(region)) }
+    if region == 1u8 {
+        if p.z >= points[1usize].z {
+            radius := (points[0usize].z - points[1usize].z) * 0.5f32
+            return blend(0u16, 1u16, smooth(points[0usize].z - p.z - radius, radius))
+        }
+        radius := (points[1usize].z - points[2usize].z) * 0.5f32
+        return blend(1u16, 2u16, smooth(points[1usize].z - p.z - radius, radius))
+    }
+    if region == 3u8 {
+        if p.y < points[3usize].y + 0.100f32 {
+            return blend(2u16, 3u16, smooth(p.y - points[3usize].y, 0.100f32))
+        }
+        return blend(3u16, 4u16, smooth(p.y - points[4usize].y + 0.065f32, 0.065f32))
+    }
+    // Head (including muzzle and eyes), ears and tail move independently.
+    return rigid(u16(region))
+}
+
+// Validate before writing so a failed detail mesh cannot partially replace
+// a previous binding. Only the prefix corresponding to vertices is written.
+func WeightsInto(points: view[]scene.Vec3, vertices: view[]scene.Vertex, regions: view[]u8, dst: edit[]skin.Influence4) -> Result[(), Error] {
+    if len(points) != 29usize || len(vertices) != len(regions) || len(dst) < len(vertices) { return Err(Size) }
+    for i in 0usize..len(points) {
+        if !scene.finite3(points[i]) { return Err(Position) }
+    }
+    for i in 0usize..len(vertices) {
+        if !scene.finite3(vertices[i].position) { return Err(Position) }
+        r := regions[i]
+        if r != 1u8 && r != 3u8 && r != 4u8 && r != 6u8 && r != 7u8 && r != 8u8 &&
+            r != 9u8 && r != 14u8 && r != 19u8 && r != 24u8 { return Err(Region) }
+    }
+    for i in 0usize..len(vertices) {
+        dst[i] = influence(points, vertices[i].position, regions[i])
+    }
+    return Ok(())
+}

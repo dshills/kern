@@ -1,0 +1,68 @@
+module probe
+import "anatomy"
+import "binding"
+import "std/geometry"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+import "std/pose"
+import "std/math"
+
+func verify_bind(m: view[anatomy.Mesh]) -> bool {
+    var points: [29]scene.Vec3 = zero()
+    var parents: [29]i32 = zero()
+    var joints: [29]skeleton.Joint = zero()
+    var locals: [29]skeleton.Local = zero()
+    var globals: [29]geometry.Transform = zero()
+    var inverse: [29]geometry.Transform = zero()
+    var palette: [29]geometry.Transform = zero()
+    for i in 0usize..anatomy.JointCount {
+        j := anatomy.Joint(i)
+        points[i] = j.Position
+        parents[i] = j.Parent
+    }
+    match binding.BindInto(points, parents, joints) { Err(e) => return false; Ok(u) => { } }
+    match pose.rest_into(joints, locals) { Err(e) => return false; Ok(u) => { } }
+    match skeleton.bind_inverse_into(joints, inverse) { Err(e) => return false; Ok(u) => { } }
+    match skeleton.globals_into(joints, locals, globals) { Err(e) => return false; Ok(u) => { } }
+    match skin.palette_into(globals, inverse, palette) { Err(e) => return false; Ok(u) => { } }
+    var weights: [256]skin.Influence4 = zero()
+    var result: [256]scene.Vertex = zero()
+    var start: usize = 0usize
+    while start < m.VertexCount {
+        var end: usize = start + 256usize
+        if end > m.VertexCount { end = m.VertexCount }
+        match binding.WeightsInto(points, m.Vertices[start:end], m.Regions[start:end], weights) { Err(e) => return false; Ok(u) => { } }
+        match skin.deform_into(m.Vertices[start:end], weights[0usize:end-start], palette, result) { Err(e) => return false; Ok(u) => { } }
+        for i in 0usize..(end-start) {
+            a := m.Vertices[start+i].position
+            b := result[i].position
+            if math.abs(f64(a.x-b.x)) > 0.00001f64 || math.abs(f64(a.y-b.y)) > 0.00001f64 || math.abs(f64(a.z-b.z)) > 0.00001f64 { return false }
+        }
+        start = end
+    }
+    return true
+}
+
+extern "C" func bytes() -> u32 { return u32(size_of[anatomy.Mesh]()) }
+
+contract { requires "p points to aligned, exclusive, zero-initialized storage of bytes() bytes" }
+func fill(p: RawPtr[u8]) -> u32 {
+    unsafe {
+        with m := ptr_edit(ptr_cast[anatomy.Mesh,u8](p)) {
+            anatomy.Build(m)
+            if !verify_bind(m) { return 0u32 }
+            for i in 0usize..anatomy.JointCount {
+                j := anatomy.Joint(i)
+                if i == 0usize {
+                    if j.Parent != -1i32 { return 0u32 }
+                } else {
+                    if j.Parent < 0i32 || j.Parent >= i32(i) { return 0u32 }
+                }
+                m.Vertices[m.VertexCount+i].position = j.Position
+            }
+            return u32(m.VertexCount)
+        }
+    }
+}
+extern "C" func generate(p: RawPtr[u8]) -> u32 { return fill(p) }
