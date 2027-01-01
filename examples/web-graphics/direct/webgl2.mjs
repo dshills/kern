@@ -32,9 +32,35 @@ const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 // Shadow is a shadowFilter. Several shadows number their variables from 0.
 const several = shadow => shadow && shadow.includes('+');
 const each = (shadow, text) => shadow ? several(shadow) ? shadow.split('+').map((_,k) => text(k)).join('') : text('') : '';
-const vertexSource = (pbr, shadow, open) => `#version 300 es
+// PAL1 stores three affine rows per joint. Keep them as columns and
+// multiply on the left. Both passes use the same model-space deformation.
+const paletteSource = `
+layout(location=7) in uvec4 joints;
+layout(location=8) in vec4 weights;
+uniform highp sampler2D palette;
+mat3x4 joint(int j) {
+  return mat3x4(texelFetch(palette,ivec2(0,j),0),
+                texelFetch(palette,ivec2(1,j),0),
+                texelFetch(palette,ivec2(2,j),0));
+}
+mat3x4 blend(out mat3x4 dominant) {
+  vec4 w = weights / dot(weights,vec4(1.));
+  dominant = joint(int(joints.x));
+  mat3x4 pose = w.x * dominant;
+  for (int i = 1; i < 4; i++)
+    if (w[i] > 0.) pose += w[i] * joint(int(joints[i]));
+  return pose;
+}
+`;
+const placement = skin => skin ? `  mat3x4 dominant;
+  mat3x4 pose = blend(dominant);
+  vec4 p = world*vec4(vec4(position,1.)*pose,1.);` :
+  '  vec4 p = world*(instance*vec4(position,1.));';
+
+const vertexSource = (pbr, shadow, open, skin) => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
+${skin ? paletteSource : ''}
 layout(location=1) in vec3 normal;
 layout(location=2) in mat4 instance;
 ${open ? 'layout(location=6) in float vertexOpenness;\nout float openness;\n' : ''}uniform mat4 viewProjection, world;
@@ -42,16 +68,18 @@ uniform mat3 worldNormal;
 out vec3 shadingNormal;
 ${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}${each(shadow,k => `uniform mat4 toLight${k};\nout vec3 inLight${k};\n`)}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
 void main() {
-${open ? '  openness = vertexOpenness;\n' : ''}${pbr || shadow ? `  vec4 p = world*(instance*vec4(position,1.));
-${pbr ? '  toEye = eye-p.xyz;\n' : ''}${each(shadow,k => `  inLight${k} = (toLight${k}*p).xyz;\n`)}  gl_Position = viewProjection*p;` :
-'  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));'}
+${open ? '  openness = vertexOpenness;\n' : ''}${placement(skin)}
+${pbr ? '  toEye = eye-p.xyz;\n' : ''}${each(shadow,k => `  inLight${k} = (toLight${k}*p).xyz;\n`)}  gl_Position = viewProjection*p;
+${skin ? `  vec3 turned = vec4(normal,0.)*pose;
+  if (length(turned) < 1e-6) turned = vec4(normal,0.)*dominant;
+  shadingNormal = normalize(worldNormal*normalize(turned));` : `
   // Instances are right-handed, so cofactors are the inverse transpose up to
   // a positive factor. Rescale first to keep tiny and huge scales in range.
   mat3 m = mat3(instance);
   m /= max(largest(m[0]),max(largest(m[1]),largest(m[2])));
   mat3 n = mat3(cross(m[1],m[2]),cross(m[2],m[0]),cross(m[0],m[1]));
   n /= max(largest(n[0]),max(largest(n[1]),largest(n[2])));
-  shadingNormal = worldNormal*(n*normal);
+  shadingNormal = worldNormal*(n*normal);`}
 }`;
 
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},1.)`;
@@ -72,14 +100,16 @@ ${several(shadow) ? '  look();\n' : shadow ? '  visibility = seen();\n' : ''}${p
 }`;
 
 // Depth as the light sees it. Both sides of a surface cast a shadow.
-const depthVertexSource = `#version 300 es
+const depthVertexSource = skin => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
+${skin ? paletteSource : ''}
 layout(location=2) in mat4 instance;
 uniform mat4 toLight, world;
 uniform vec4 shadow;
 void main() {
-  vec3 p = (toLight*(world*(instance*vec4(position,1.)))).xyz;
+${placement(skin)}
+  p = toLight*p;
   gl_Position = vec4(p.xy,2.*(shadow.x-shadow.y*p.z)-1.,1.);
 }`;
 const depthFragmentSource = `#version 300 es
@@ -159,6 +189,7 @@ export async function createRenderer(canvas) {
   // when they change, so their identity decides what to upload. Only indices
   // are compared by content too.
   const geometries = new Map(), nodes = new Map(), programs = new Map();
+  const skins = new Map(), palettes = new Map();
   let single, maps = [], tick = 0, allocated = false, failure;
 
   function alive(object) {
@@ -196,13 +227,13 @@ export async function createRenderer(canvas) {
     gl.useProgram(item.program);
     return item.uniforms;
   }
-  function use(shading = 'diffuse', shadow = false, toneMapping = 'none', open = false) {
+  function use(shading = 'diffuse', shadow = false, toneMapping = 'none', open = false, skin = false) {
     const pbr = shading === 'pbr';
     if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
-    return select([shading,shadow,tone,open].join(),() => [vertexSource(pbr,shadow,open),fragmentSource(pbr,shadow,tone,open)],
-      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
+    return select([shading,shadow,tone,open,skin].join(),() => [vertexSource(pbr,shadow,open,skin),fragmentSource(pbr,shadow,tone,open)],
+      [...UNIFORMS,...skin ? ['palette'] : [],...pbr ? ['eye','metalness','roughness'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
         ['toLight','shadow','shadowSun','shadowMap',...filter === 'soft' ? ['softness'] : []].map(name => name+(several(shadow) ? k : ''))) : []]);
   }
   function build() {
@@ -249,7 +280,43 @@ export async function createRenderer(canvas) {
     }
     return item;
   }
-  function syncNode({id, matrices}, geometry, open = false) {
+  // One influence pair per immutable skin, one mutable texture per palette ID.
+  // Unit MAX_SUNS never aliases a shadow sampler.
+  function syncPose({skin,palette}, uniforms) {
+    let pair = skins.get(skin);
+    if (!pair) {
+      pair = {};
+      skins.set(skin,pair);
+      pair.joints = alive(gl.createBuffer());
+      pair.weights = alive(gl.createBuffer());
+      allocate(gl.ARRAY_BUFFER,pair.joints,skin.joints);
+      allocate(gl.ARRAY_BUFFER,pair.weights,skin.weights);
+    }
+    pair.tick = tick;
+    let item = palettes.get(palette.id);
+    gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
+    if (!item || item.count !== palette.jointCount) {
+      if (item) gl.deleteTexture(item.texture);
+      palettes.delete(palette.id);
+      item = {texture:alive(gl.createTexture()),count:palette.jointCount};
+      palettes.set(palette.id,item);
+      gl.bindTexture(gl.TEXTURE_2D,item.texture);
+      gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,3,item.count);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+      allocated = true;
+    } else gl.bindTexture(gl.TEXTURE_2D,item.texture);
+    if (item.revision !== palette.revision) {
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,3,item.count,gl.RGBA,gl.FLOAT,palette.rows);
+      item.revision = palette.revision;
+    }
+    item.tick = tick;
+    gl.uniform1i(uniforms.palette,MAX_SUNS);
+    return pair;
+  }
+  function syncNode(draw, uniforms, open = false) {
+    const {id,matrices} = draw.node, geometry = syncGeometry(draw.geometry);
+    const pair = draw.skin && syncPose(draw,uniforms);
     let item = nodes.get(id);
     if (!item) {
       item = {};
@@ -268,6 +335,19 @@ export async function createRenderer(canvas) {
     const instances = matrices ? item.instances : single, {stride} = geometry.record;
     if (![6,8,12].includes(stride)) throw Error('Unknown vertex stride '+stride+' (ID '+geometry.record.id+')');
     gl.bindVertexArray(item.array);
+    if (item.pair !== pair) {
+      if (pair) {
+        gl.bindBuffer(gl.ARRAY_BUFFER,pair.joints);
+        gl.enableVertexAttribArray(7);
+        gl.vertexAttribIPointer(7,4,gl.UNSIGNED_SHORT,0,0);
+        gl.bindBuffer(gl.ARRAY_BUFFER,pair.weights);
+        attribute(8,4,4,0);
+      } else {
+        gl.disableVertexAttribArray(7);
+        gl.disableVertexAttribArray(8);
+      }
+      item.pair = pair;
+    }
     if (item.geometry !== geometry || item.stride !== stride || item.source !== instances) {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,geometry.indices);
       gl.bindBuffer(gl.ARRAY_BUFFER,geometry.vertices);
@@ -328,16 +408,22 @@ export async function createRenderer(canvas) {
     shadows.forEach((shadow,i) => { if (!sameContent(maps[i].content,contents[i])) drawMap(draws,shadow,maps[i],contents[i]); });
   }
   function drawMap(draws, shadow, map, content) {
-    const uniforms = select('depth',() => [depthVertexSource,depthFragmentSource],['toLight','world','shadow']);
+    let uniforms, skin;
     gl.bindTexture(gl.TEXTURE_2D,null);
     gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
     gl.viewport(0,0,map.size,map.size);
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    setShadow(uniforms,shadow);
-    for (const {node,geometry,instances,world} of draws) {
+    for (const draw of draws) {
+      const {node,geometry,instances,world} = draw;
       if (shadow.casters && !shadow.casters.has(node.id)) continue;
-      syncNode(node,syncGeometry(geometry));
+      if (skin !== !!draw.skin) {
+        skin = !!draw.skin;
+        uniforms = select(skin ? 'depthPAL1' : 'depth',() => [depthVertexSource(skin),depthFragmentSource],
+          ['toLight','world','shadow',...skin ? ['palette'] : []]);
+        setShadow(uniforms,shadow);
+      }
+      syncNode(draw,uniforms);
       gl.uniformMatrix4fv(uniforms.world,false,world);
       gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
     }
@@ -352,6 +438,15 @@ export async function createRenderer(canvas) {
 
   // Deleting null or an object of a lost context does nothing.
   function sweep(all) {
+    for (const [skin,pair] of skins) if (all || pair.tick !== tick) {
+      gl.deleteBuffer(pair.joints ?? null);
+      gl.deleteBuffer(pair.weights ?? null);
+      skins.delete(skin);
+    }
+    for (const [id,item] of palettes) if (all || item.tick !== tick) {
+      gl.deleteTexture(item.texture);
+      palettes.delete(id);
+    }
     for (const [id,item] of nodes) if (all || item.tick !== tick) {
       gl.deleteVertexArray(item.array ?? null);
       gl.deleteBuffer(item.instances ?? null);
@@ -395,14 +490,15 @@ export async function createRenderer(canvas) {
     syncMaps(frame,shadows);
     const filter = shadowFilter(shadow), pbr = shading === 'pbr';
     const isOpen = draw => !!openness && draw?.geometry.stride > 6, ready = new Set();
-    let open = isOpen(draws[0]), uniforms = use(shading,filter,toneMapping,open);
+    let open = isOpen(draws[0]), skin = !!draws[0]?.skin;
+    let uniforms = use(shading,filter,toneMapping,open,skin);
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
     gl.clearColor(...background,1);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     // Each program of a frame needs these once.
     function begin() {
-      ready.add(open);
+      ready.add(uniforms);
       gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection);
       gl.uniform3fv(uniforms.ambient,ambient);
       gl.uniform3fv(uniforms.toSun,toSun);
@@ -421,12 +517,13 @@ export async function createRenderer(canvas) {
     begin();
     for (const draw of draws) {
       const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} = draw;
-      if (isOpen(draw) !== open) {
-        open = !open;
-        uniforms = use(shading,filter,toneMapping,open);
-        if (!ready.has(open)) begin();
+      if (isOpen(draw) !== open || !!draw.skin !== skin) {
+        open = isOpen(draw);
+        skin = !!draw.skin;
+        uniforms = use(shading,filter,toneMapping,open,skin);
+        if (!ready.has(uniforms)) begin();
       }
-      syncNode(node,syncGeometry(geometry),open);
+      syncNode(draw,uniforms,open);
       gl.uniformMatrix4fv(uniforms.world,false,world);
       gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
       gl.uniform3fv(uniforms.albedo,albedo);
@@ -437,6 +534,11 @@ export async function createRenderer(canvas) {
       gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
     }
     gl.bindVertexArray(null);
+    if (palettes.size) {
+      gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
+      gl.bindTexture(gl.TEXTURE_2D,null);
+      gl.activeTexture(gl.TEXTURE0);
+    }
     for (let unit = shadows.length-1; unit >= 0; unit--) { // Unit 0 stays active.
       gl.activeTexture(gl.TEXTURE0+unit);
       gl.bindTexture(gl.TEXTURE_2D,null);
