@@ -1,0 +1,12 @@
+{
+  "units": ["metres", "seconds", "radians"],
+  "parents": [-1, 0, 1, 1],
+  "bindTranslations": [[0,0,0], [1,0,0], [1,0,0], [0,1,0]],
+  "clips": [
+    {"joint": 1, "times": [0, 1], "rotationZ": [0, 1.5707963267948966]},
+    {"joint": 0, "times": [0, 0.25, 2], "translationX": [0, 0.25, 2]}
+  ],
+  "firstClipEndPositions": [[0,0,0], [1,0,0], [1,1,0], [0,0,0]],
+  "leg": {"lengths": [1,1], "hip": [0,0,0], "pole": [1,0,0], "target": [0,-1.2,0], "knee": [0.8,-0.6,0]},
+  "invalid": {"parents": [-1,2,1], "times": [0,0], "weights": [0,0,0,0], "sentinel": 12345}
+}

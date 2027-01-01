@@ -1,0 +1,28 @@
+module reference
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+
+// Exercise the existing math without importing the skeletal evaluator.
+func evaluate(mode: u32) -> Result[[12]f64, linalg.Error] {
+    pivot := geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+    tip := geometry.vec3(2.0f64, 0.0f64, 0.0f64)
+    shift := geometry.vec3(3.0f64, -2.0f64, 5.0f64)
+    end := linalg.Quat.from_axis_angle(geometry.vec3(0.0f64, 0.0f64, 1.0f64), linalg.radians(120.0f64))?
+    q := linalg.Quat.identity().slerp(end, 0.75f64)?
+    child := linalg.transform_from_quat(q, pivot)?
+    inv := linalg.transform_inverse(geometry.Transform.translation(pivot))?
+    root := geometry.Transform.translation(shift)
+    var global_pose: geometry.Transform = root.compose(child)
+    if mode == 1u32 { global_pose = child.compose(root) }
+    var palette: geometry.Transform = global_pose.compose(inv)
+    if mode == 2u32 { palette = global_pose }
+    full := palette.point(tip)
+    mixed := full.add(root.point(tip)).scale(0.5f64)
+    m := scene.matrix(scene.trs(scene.xyz(3.0f32, -2.0f32, 5.0f32), scene.quat(f32(q.x), f32(q.y), f32(q.z), f32(q.w)), scene.uniform(1.0f32)))
+    var offset: usize = 12usize
+    if mode == 3u32 { offset = 3usize }
+    return Ok([full.x, full.y, full.z, mixed.x, mixed.y, mixed.z,
+        f64(m.values[0]), f64(m.values[1]), f64(m.values[2]),
+        f64(m.values[offset]), f64(m.values[offset+1usize]), f64(m.values[offset+2usize])])
+}

@@ -1,0 +1,22 @@
+# Skeletal animation verification
+
+[Specification](../../specs/skeletal-animation/SPEC.md) · [Plan](../../specs/skeletal-animation/PLAN.md)
+
+## P0 · Reference math
+
+On 2027-01-01 the Go driver built from 58d4bd67 and the local
+`dist/bootstrap/kern-self` both passed the following on macOS.
+
+```sh
+node tests/skeletal-animation/reference/check.mjs
+KERN="$PWD/dist/bootstrap/kern-self" node tests/skeletal-animation/reference/check.mjs
+```
+
+Both release targets (native and wasm32) agreed with the independent
+matrix fixture. Reversing the parent and child changed component 1,
+dropping the inverse bind changed component 2 and reading the wrong
+translation lanes changed component 10. These are one-based offsets.
+This checks math conventions before the new libraries are linked.
+
+Fixture SHA-256 for [fixtures.json](../../tests/skeletal-animation/reference/fixtures.json)
+is `0da29f9256fc27ee47695ad00969e0a6ac341129a7b253799a1633512e5c966e`.
