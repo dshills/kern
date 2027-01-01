@@ -5,6 +5,9 @@
 //   renderer.draw({draws,stats,ambient,toSun,sun,viewProjection,eye,background});
 //   renderer.dispose();
 //
+// For preflighted PAL1 frames use createRenderer(canvas,{profile:'PAL1'}).
+// See tests/skeletal-animation/palette-webgpu-render for the caller contract.
+//
 // Shading is Lambert in linear light, clamped and then encoded as sRGB. The
 // background is sRGB already. Roughness, metalness and eye have no effect,
 // unless the frame has shading:'pbr'. Then a GGX highlight and a reflection of
@@ -36,7 +39,29 @@ const ambientLight = open => open ? 'frame.ambient*clamp(openness,0,1)' : 'frame
 // Shadow is a shadowFilter. Several shadows number their variables from 0.
 const several = shadow => shadow && shadow.includes('+');
 const each = (shadow, text) => shadow ? several(shadow) ? shadow.split('+').map((_,k) => text(k,k)).join('') : text('',0) : '';
-const code = (pbr, shadow, tone, open) => `
+// PAL1 leaves have one actor placement and no instance stream. Use its
+// attribute slots for the registry's two packed arrays. Both passes perform
+// the same four transforms and weighted sum before applying world once.
+const inputs = skin => skin
+  ? '@location(2) joints: vec4u, @location(3) weights: vec4f'
+  : '@location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f';
+const deform = group => `
+@group(${group}) @binding(0) var<storage,read> rows: array<vec4f>;
+fn transform(joint: u32, v: vec4f) -> vec3f {
+  let i = 3u*joint;
+  return vec3f(dot(rows[i],v),dot(rows[i+1u],v),dot(rows[i+2u],v));
+}
+fn blend(joints: vec4u, weights: vec4f, v: vec4f) -> vec3f {
+  var result = vec3f(0);
+  for (var lane = 0u; lane < 4u; lane++) {
+    result += weights[lane]*transform(joints[lane],v);
+  }
+  return result;
+}
+`;
+const point = skin => skin ? 'vec4f(blend(joints,weights,vec4f(position,1)),1)' : 'mat4x4f(i0,i1,i2,i3)*vec4f(position,1)';
+const code = (pbr, shadow, tone, open, skin) => `
+${skin ? deform(shadow ? 3 : 1) : ''}
 struct Frame {
   viewProjection: mat4x4f,
   ambient: vec3f,
@@ -51,13 +76,15 @@ struct Varyings { @builtin(position) clip: vec4f, @location(0) normal: vec3f${pb
 fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
 
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
-    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f${open ? ', @location(6) vertexOpenness: f32' : ''}) -> Varyings {
-  // The cofactors are the inverse transpose up to a positive factor. Scale the
+    ${inputs(skin)}${open ? ', @location(6) vertexOpenness: f32' : ''}) -> Varyings {
+${skin ? `  var direction = blend(joints,weights,vec4f(normal,0));
+  if (length(direction) < 1e-6) { direction = transform(joints.x,vec4f(normal,0)); }
+  let n = normalize(direction);` : `  // The cofactors are the inverse transpose up to a positive factor. Scale the
   // axes first, so that tiny instances do not underflow.
   let size = max(max(largest(i0.xyz),largest(i1.xyz)),largest(i2.xyz));
   let a = i0.xyz/size; let b = i1.xyz/size; let c = i2.xyz/size;
-  let n = cross(b,c)*normal.x+cross(c,a)*normal.y+cross(a,b)*normal.z;
-  let p = node.world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
+  let n = cross(b,c)*normal.x+cross(c,a)*normal.y+cross(a,b)*normal.z;`}
+  let p = node.world*(${point(skin)});
   return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${each(shadow,k => `,(shadow${k}.toLight*p).xyz`)}${open ? ',vertexOpenness' : ''});
 }
 ${open ? 'var<private> openness: f32;\n' : ''}${several(shadow) ? wgslShadows(shadow) : shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
@@ -69,13 +96,14 @@ ${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone
 }`;
 
 // Depth as the light sees it. Both sides of a surface cast a shadow.
-const depthCode = `
+const depthCode = skin => `
+${skin ? deform(2) : ''}
 struct Shadow { toLight: mat4x4f, settings: vec4f }
 @group(0) @binding(1) var<uniform> world: mat4x4f;
 @group(1) @binding(0) var<uniform> shadow: Shadow;
 @vertex fn vertex(@location(0) position: vec3f,
-    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f) -> @builtin(position) vec4f {
-  let p = shadow.toLight*(world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1)));
+    ${inputs(skin)}) -> @builtin(position) vec4f {
+  let p = shadow.toLight*(world*(${point(skin)}));
   return vec4f(p.xy,shadow.settings.x-shadow.settings.y*p.z,1);
 }`;
 
@@ -123,7 +151,8 @@ fn shade(n: vec3f, v: vec3f) -> vec3f {
 }
 `;
 
-export async function createRenderer(canvas) {
+export async function createRenderer(canvas, {profile} = {}) {
+  if (profile !== undefined && profile !== 'PAL1') throw Error('Unknown WebGPU profile');
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw Error('WebGPU is unavailable');
   const {maxTextureDimension2D} = adapter.limits; // The default is less than some displays need.
@@ -132,13 +161,14 @@ export async function createRenderer(canvas) {
   // changes, so array identity decides what to upload. Only indices are
   // compared by content too.
   const vertices = new Map(), indices = new Map(), instances = new Map();
+  const joints = new Map(), weights = new Map(), palettes = new Map();
   let context, failure, released = false, values, uniforms, bindings, targets, maps = [], reading;
 
   function dispose() {
     if (released) return;
     released = true;
     failure ??= Error('The WebGPU renderer is disposed');
-    for (const cache of [vertices,indices,instances]) cache.clear();
+    for (const cache of [vertices,indices,instances,joints,weights,palettes]) cache.clear();
     values = uniforms = bindings = targets = reading = undefined;
     maps = [];
     context?.unconfigure();
@@ -162,17 +192,31 @@ export async function createRenderer(canvas) {
       {binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
       {binding:1,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{hasDynamicOffset:true,minBindingSize:4*NODE_FLOATS}},
     ]});
+    if (profile === 'PAL1') {
+      const limits = device.limits;
+      if (limits.maxBindGroups < 4 || limits.maxVertexBuffers < 3 || limits.maxVertexAttributes < 7 ||
+          limits.maxStorageBuffersPerShaderStage < 1 || limits.maxStorageBuffersInVertexStage < 1) {
+        throw Error('Insufficient WebGPU limits for PAL1');
+      }
+    }
+    const paletteLayout = profile === 'PAL1' && device.createBindGroupLayout({entries:[
+      {binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage',minBindingSize:48}},
+    ]});
+    const withPalette = groups => device.createPipelineLayout({bindGroupLayouts:[...groups,paletteLayout]});
     const pipelineLayout = device.createPipelineLayout({bindGroupLayouts:[layout]});
     // WebGPU fixes the vertex stride in the pipeline. Build the diffuse ones
     // now, so that a shader or pipeline error rejects createRenderer.
-    const buffers = (stride, open) => [
+    const buffers = (stride, open, skin) => [
       {arrayStride:4*stride,attributes:[...[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'})),
         ...open ? [{shaderLocation:6,offset:24,format:'float32'}] : []]},
-      {arrayStride:64,stepMode:'instance',attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))},
+      ...skin ? [
+        {arrayStride:8,attributes:[{shaderLocation:2,offset:0,format:'uint16x4'}]},
+        {arrayStride:16,attributes:[{shaderLocation:3,offset:0,format:'float32x4'}]},
+      ] : [{arrayStride:64,stepMode:'instance',attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))}],
     ];
-    const pipeline = (module, stride, layout = pipelineLayout, open = false) => ({
+    const pipeline = (module, stride, layout = pipelineLayout, open = false, skin = false) => ({
       layout,
-      vertex:{module,entryPoint:'vertex',buffers:buffers(stride,open)},
+      vertex:{module,entryPoint:'vertex',buffers:buffers(stride,open,skin)},
       fragment:{module,entryPoint:'fragment',targets:[{format}]},
       primitive:{topology:'triangle-list',cullMode:'back'},
       depthStencil:{format:DEPTH,depthWriteEnabled:true,depthCompare:'less'},
@@ -185,18 +229,20 @@ export async function createRenderer(canvas) {
     if (failure) throw failure;
 
     // The first frame that needs a shader compiles it.
-    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none', openness}) {
+    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none', openness}, skin = false) {
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
       const tone = toneMapping !== 'none', filter = shadowFilter(shadow);
-      const open = !!openness, key = [shading,filter,tone,open].join();
+      const open = !!openness, key = [shading,filter,tone,open].join()+(skin ? ',skin' : '');
       if (!shaded.has(key)) {
         // Geometry without texture coordinates looks the same in both frames.
-        const plain = open ? pipelinesFor({shading,shadow,toneMapping}) : new Map();
-        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open)});
-        const layout = shadow ? caster.reads(shadowList(shadow).length).colorLayout : pipelineLayout;
+        const plain = open ? pipelinesFor({shading,shadow,toneMapping},skin) : new Map();
+        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open,skin)});
+        const reads = shadow && caster.reads(shadowList(shadow).length);
+        const colorLayout = skin ? withPalette(reads ? [layout,reads.settings,reads.read] : [layout])
+          : reads ? reads.colorLayout : pipelineLayout;
         shaded.set(key,new Map(STRIDES.map(stride => [stride,open && stride === 6 ? plain.get(6) :
-          device.createRenderPipeline(pipeline(module,stride,layout,open))])));
+          device.createRenderPipeline(pipeline(module,stride,colorLayout,open,skin))])));
       }
       return shaded.get(key);
     }
@@ -205,8 +251,16 @@ export async function createRenderer(canvas) {
       const settingsFor = count => device.createBindGroupLayout({entries:Array.from({length:count},(_,binding) =>
         ({binding,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*SHADOW_FLOATS}}))});
       const settings = settingsFor(1), layouts = new Map();
-      const module = device.createShaderModule({code:depthCode});
-      const depthLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings]});
+      function depthPipelines(skin) {
+        const module = device.createShaderModule({code:depthCode(skin)});
+        const depthLayout = skin ? withPalette([layout,settings]) : device.createPipelineLayout({bindGroupLayouts:[layout,settings]});
+        return new Map(STRIDES.map(stride => [stride,device.createRenderPipeline({
+          layout:depthLayout,
+          vertex:{module,entryPoint:'vertex',buffers:buffers(stride,false,skin)},
+          primitive:{topology:'triangle-list',cullMode:'none'},
+          depthStencil:{format:MAP,depthWriteEnabled:true,depthCompare:'less'},
+        })]));
+      }
       // What the color pass needs for this many shadows: their settings in one
       // group, and in another their maps followed by the sampler.
       function reads(count) {
@@ -226,12 +280,8 @@ export async function createRenderer(canvas) {
         settings, reads,
         values:new Float32Array(SHADOW_FLOATS),
         sampler:device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear'}),
-        depth:new Map(STRIDES.map(stride => [stride,device.createRenderPipeline({
-          layout:depthLayout,
-          vertex:{module,entryPoint:'vertex',buffers:buffers(stride)},
-          primitive:{topology:'triangle-list',cullMode:'none'},
-          depthStencil:{format:MAP,depthWriteEnabled:true,depthCompare:'less'},
-        })])),
+        depth:depthPipelines(false),
+        skinned:paletteLayout && depthPipelines(true),
       };
     }
     function createMap(size) {
@@ -283,6 +333,13 @@ export async function createRenderer(canvas) {
       device.queue.writeBuffer(item.buffer,0,data);
       item.data = data;
       return item.buffer;
+    }
+    function paletteBinding({revision,rows}) {
+      if (!palettes.has(revision)) {
+        const buffer = sync(palettes,revision,GPUBufferUsage.STORAGE,rows);
+        palettes.get(revision).group = device.createBindGroup({layout:paletteLayout,entries:[{binding:0,resource:{buffer}}]});
+      }
+      return palettes.get(revision).group;
     }
     function sweep(cache, live) {
       for (const [id,{buffer}] of cache) if (!live.has(id)) {
@@ -349,23 +406,43 @@ export async function createRenderer(canvas) {
       const {draws, shadow} = frame, shadows = shadowList(shadow), shapes = new Set(), batches = new Set();
       if (shadow) caster ??= createCaster();
       const pipelines = pipelinesFor(frame);
-      for (const {node,geometry} of draws) {
+      const skins = new Set(), revisions = new Set();
+      for (const {node,skin,palette,geometry,instances} of draws) {
         if (!pipelines.has(geometry.stride)) throw Error('Unknown vertex stride '+geometry.stride+' (ID '+geometry.id+')');
         shapes.add(geometry.id);
         if (node.matrices) batches.add(node.id);
+        if (!skin && !palette && node.op !== 20) continue;
+        if (!paletteLayout || !skin || !palette?.revision || node.op !== 20 || instances !== 1 ||
+            node.skin !== skin.id || node.palette !== palette.id || skin.geometry !== geometry.id) {
+          throw Error('Expected a validated PAL1 draw and WebGPU profile');
+        }
+        if (palette.rows.byteLength > device.limits.maxStorageBufferBindingSize ||
+            Math.max(palette.rows.byteLength,skin.joints.byteLength,skin.weights.byteLength) > device.limits.maxBufferSize) {
+          throw Error('PAL1 data exceeds WebGPU buffer limits');
+        }
+        skins.add(skin);
+        revisions.add(palette.revision);
       }
+      const skinned = skins.size && pipelinesFor(frame,true);
       // Free what this frame no longer draws before it uploads more.
       sweep(vertices,shapes);
       sweep(indices,shapes);
       sweep(instances,batches);
+      sweep(joints,skins);
+      sweep(weights,skins);
+      sweep(palettes,revisions);
       const contents = syncMaps(frame,shadows);
       const offset = writeUniforms(frame), encoder = device.createCommandEncoder();
-      const record = (pass, pipelines, casters) => draws.forEach(({node,geometry,instances:count},i) => {
+      const record = (pass, pipelines, posed, group, casters) => draws.forEach(({node,geometry,skin,palette,instances:count},i) => {
         if (casters && !casters.has(node.id)) return;
-        pass.setPipeline(pipelines.get(geometry.stride));
+        pass.setPipeline((skin ? posed : pipelines).get(geometry.stride));
         pass.setBindGroup(0,bindings,[offset(i)]);
         pass.setVertexBuffer(0,sync(vertices,geometry.id,GPUBufferUsage.VERTEX,geometry.vertices));
-        pass.setVertexBuffer(1,node.matrices ? sync(instances,node.id,GPUBufferUsage.VERTEX,node.matrices) : single);
+        if (skin) {
+          pass.setBindGroup(group,paletteBinding(palette));
+          pass.setVertexBuffer(1,sync(joints,skin,GPUBufferUsage.VERTEX,skin.joints));
+          pass.setVertexBuffer(2,sync(weights,skin,GPUBufferUsage.VERTEX,skin.weights));
+        } else pass.setVertexBuffer(1,node.matrices ? sync(instances,node.id,GPUBufferUsage.VERTEX,node.matrices) : single);
         pass.setIndexBuffer(sync(indices,geometry.id,GPUBufferUsage.INDEX,geometry.indices),'uint32');
         pass.drawIndexed(geometry.indices.length,count);
       });
@@ -375,7 +452,7 @@ export async function createRenderer(canvas) {
         const pass = encoder.beginRenderPass({colorAttachments:[],
           depthStencilAttachment:{view:map.view,depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
         pass.setBindGroup(1,map.bindings);
-        record(pass,caster.depth,shadow.casters);
+        record(pass,caster.depth,caster.skinned,2,shadow.casters);
         pass.end();
         map.content = contents[i];
       });
@@ -384,7 +461,7 @@ export async function createRenderer(canvas) {
         pass.setBindGroup(1,reading.settings);
         pass.setBindGroup(2,reading.maps);
       }
-      record(pass,pipelines);
+      record(pass,pipelines,skinned,shadow ? 3 : 1);
       pass.end();
       device.queue.submit([encoder.finish()]);
     }
