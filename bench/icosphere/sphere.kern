@@ -1,0 +1,400 @@
+// Times icosphere.build at each level, and measures how much storage it takes
+// and how far the mesh is from a true sphere. sphere.py builds and runs it;
+// README.md explains the measurement.
+//
+//     sphere ROUNDS CLOCK CALLS...
+//
+// CALLS has one number for each level from 0 on, and decides how many levels
+// there are. CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times
+// are the thread's processor time in nanoseconds, for all the calls of a
+// sample in a row. It prints one record a line:
+//
+//     mesh LEVEL VERTICES TRIANGLES OUTPUT_BYTES SCRATCH_BYTES
+//     accuracy LEVEL DEPTH STRAY AREA VOLUME LONGEST SHORTEST
+//     time LEVEL ROUND NS
+//     done
+//
+// All spheres have radius 1, and the accuracy line is in units of 1e-12.
+// DEPTH is how far the deepest point of a triangle is inside the sphere, and
+// STRAY how far a vertex is from it, either way. LONGEST and SHORTEST are
+// edges. A wrong answer prints an error line and exits 1.
+module sphere
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/refine"
+import "std/scene"
+import "std/sort"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+func tiny(x: f64) { field(u64(x * 1000000000000.0f64)) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- choosing a level ----
+
+// outline is the radius of a sphere's image at focal length 1, for a sphere in
+// the middle of the view. s is its radius over its distance, below 1.
+func outline(s: f64) -> f64 { return s / sqrt(1.0f64 - s * s) }
+
+// choose returns the lowest level, up to most, whose outline is within
+// tolerance pixels of a true sphere's. focal is half the image's height in
+// pixels over the tangent of half the vertical field of view.
+func choose(radius: f64, distance: f64, focal: f64, tolerance: f64, most: u32) -> u32 {
+    s := radius / distance
+    if !(s < 1.0f64) { return most }
+    // no triangle of level n is deeper than 0.3 / 4^n of the radius
+    depth := 0.3f64
+    level := 0u32
+    while level < most && focal * (outline(s) - outline(s * (1.0f64 - depth))) > tolerance {
+        depth = depth * 0.25f64
+        level = level + 1u32
+    }
+    return level
+}
+
+// ---- storage ----
+
+// Room is the storage of one build. Every slice has the length measure gives.
+struct Room nocopy {
+    vertices: Vec[scene.Vertex]
+    indices: Vec[u32]
+    coarse: Vec[scene.Vertex]
+    coarse_indices: Vec[u32]
+    work: Vec[refine.Side]
+}
+
+// Case is one level, with the checked answer in want.
+struct Case nocopy { level: u32; size: icosphere.Size; depth: f64; want: Room; room: Room }
+
+func blank_vertex() -> scene.Vertex { return scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32)) }
+
+func room_for(size: icosphere.Size) -> Room {
+    var r: Room = Room { vertices: Vec[scene.Vertex].new(), indices: Vec[u32].new(), coarse: Vec[scene.Vertex].new(), coarse_indices: Vec[u32].new(), work: Vec[refine.Side].new() }
+    for i in 0usize..size.vertices { r.vertices.push(blank_vertex()) }
+    for i in 0usize..size.indices { r.indices.push(4294967295u32) }
+    for i in 0usize..size.coarse_vertices { r.coarse.push(blank_vertex()) }
+    for i in 0usize..size.coarse_indices {
+        r.coarse_indices.push(4294967295u32)
+        r.work.push(refine.Side { a: 0u32, b: 0u32, corner: 0u32 })
+    }
+    return r
+}
+
+func output_bytes(r: view[Room]) -> usize {
+    return r.vertices.len() * size_of[scene.Vertex]() + r.indices.len() * size_of[u32]()
+}
+
+func scratch_bytes(r: view[Room]) -> usize {
+    return r.coarse.len() * size_of[scene.Vertex]() + r.coarse_indices.len() * size_of[u32]() + r.work.len() * size_of[refine.Side]()
+}
+
+func run(level: u32, size: icosphere.Size, r: edit[Room]) -> bool {
+    match icosphere.build(level, 1.0f32, r.vertices.as_edit(), r.indices.as_edit(), r.coarse.as_edit(), r.coarse_indices.as_edit(), r.work.as_edit()) {
+        Ok(made) => return made == size
+        Err(e) => return false
+    }
+}
+
+// erase removes the answer, so that the next one is known to be new.
+func erase(r: edit[Room]) {
+    for i in 0usize..r.vertices.len() { r.vertices.as_edit()[i] = blank_vertex() }
+    for i in 0usize..r.indices.len() { r.indices.as_edit()[i] = 4294967295u32 }
+}
+
+func same(a: view[Room], b: view[Room]) -> bool {
+    for i in 0usize..b.vertices.len() { if a.vertices.as_view()[i] != b.vertices.as_view()[i] { return false } }
+    for i in 0usize..b.indices.len() { if a.indices.as_view()[i] != b.indices.as_view()[i] { return false } }
+    return true
+}
+
+// trace is one number of the answer, and another for each call.
+func trace(r: view[Room], call: usize) -> f64 {
+    return f64(r.indices.as_view()[call % r.indices.len()]) + f64(r.vertices.as_view()[call % r.vertices.len()].position.x)
+}
+
+// ---- checks ----
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+// closed says that every edge has two triangles, which run along it in
+// opposite directions, and returns the number of edges, or 0.
+func closed(indices: view[]u32) -> usize {
+    var sides: Vec[u64] = Vec[u64].new()
+    for t in 0usize..len(indices) / 3usize {
+        for s in 0usize..3usize {
+            a := u64(indices[3usize * t + s])
+            b := u64(indices[3usize * t + (s + 1usize) % 3usize])
+            if a == b { return 0usize }
+            // both ends in order, then the direction
+            if a < b { sides.push((a << 32u32 | b) << 1u32) } else { sides.push((b << 32u32 | a) << 1u32 | 1u64) }
+        }
+    }
+    sort.by(sides.as_edit(), less)
+    if sides.len() % 2usize != 0usize { return 0usize }
+    for e in 0usize..sides.len() / 2usize {
+        up := sides.as_view()[2usize * e]
+        if up % 2u64 != 0u64 || sides.as_view()[2usize * e + 1usize] != up + 1u64 { return 0usize }
+        if e > 0usize && sides.as_view()[2usize * e - 1usize] >= up { return 0usize }
+    }
+    return sides.len() / 2usize
+}
+
+// Shape is what the triangles alone say, added up without std/mass.
+struct Shape {
+    ok: bool  // each triangle faces out, and is deepest inside its edges
+    depth: f64
+    longest: f64
+    shortest: f64
+    area: f64
+    volume: f64
+    angle: f64  // the solid angles of the triangles, seen from the center
+}
+
+func shape_of(vertices: view[]scene.Vertex, indices: view[]u32) -> Shape {
+    r := Shape { ok: true, depth: 0.0f64, longest: 0.0f64, shortest: 4.0f64, area: 0.0f64, volume: 0.0f64, angle: 0.0f64 }
+    for t in 0usize..len(indices) / 3usize {
+        a := mesh.wide(vertices[usize(indices[3usize * t])].position)
+        b := mesh.wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        c := mesh.wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        n := b.subtract(a).cross(c.subtract(a))
+        twice := n.length()
+        sixfold := a.dot(n)
+        if !(twice > 0.0f64 && sixfold > 0.0f64) { r.ok = false; return r }
+        // The plane is nearest to the center at foot. If that is inside the
+        // triangle, it is the triangle's nearest point too.
+        foot := n.scale(sixfold / (twice * twice))
+        corners := [a, b, c, a]
+        for s in 0usize..3usize {
+            side := corners[s + 1usize].subtract(corners[s])
+            if !(side.cross(foot.subtract(corners[s])).dot(n) > 0.0f64) { r.ok = false }
+            length := side.length()
+            r.longest = math.max(r.longest, length)
+            r.shortest = math.min(r.shortest, length)
+        }
+        r.depth = math.max(r.depth, 1.0f64 - sixfold / twice)
+        r.area = r.area + twice / 2.0f64
+        r.volume = r.volume + sixfold / 6.0f64
+        // Van Oosterom and Strackee's formula for the solid angle
+        la := a.length()
+        lb := b.length()
+        lc := c.length()
+        r.angle = r.angle + 2.0f64 * linalg.atan2_f64(sixfold, la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+    }
+    return r
+}
+
+func near(a: f64, b: f64, part: f64) -> bool { return math.abs(a - b) <= part * math.abs(b) }
+
+// too_short says that build refuses a slice of one element less, so that the
+// bytes reported are the fewest it takes.
+func too_short(level: u32, r: edit[Room]) -> bool {
+    nv := r.vertices.len()
+    ni := r.indices.len()
+    nc := r.coarse.len()
+    nw := r.work.len()
+    for which in 0usize..5usize {
+        if which >= 2usize && level == 0u32 { break }
+        lengths := [nv, ni, nc, nw, nw]
+        lengths[which] = lengths[which] - 1usize
+        match icosphere.build(level, 1.0f32, r.vertices.as_edit()[0usize:lengths[0usize]], r.indices.as_edit()[0usize:lengths[1usize]], r.coarse.as_edit()[0usize:lengths[2usize]], r.coarse_indices.as_edit()[0usize:lengths[3usize]], r.work.as_edit()[0usize:lengths[4usize]]) {
+            Ok(size) => return false
+            Err(e) => { if e != icosphere.Error.Capacity { return false } }
+        }
+    }
+    return true
+}
+
+// check fills c.want with the reference answer and tests it.
+func check(c: edit[Case]) -> bool {
+    // four times the triangles at each level, and Euler's V - E + F = 2
+    triangles := 20usize << (2u32 * c.level)
+    if c.size.indices != 3usize * triangles || c.size.vertices != triangles / 2usize + 2usize { return fail("measure gives another size than the formula") }
+    if !too_short(c.level, c.want) { return fail("build takes less storage than measure says") }
+    if !run(c.level, c.size, c.want) { return fail("build failed") }
+    for v in c.want.indices.as_view() { if usize(v) >= c.size.vertices { return fail("an index is out of range") } }
+    // With these sizes and this many edges the mesh is a sphere, unless it is
+    // in several pieces. The solid angles rule that out.
+    if closed(c.want.indices.as_view()) != 3usize * triangles / 2usize { return fail("the mesh is not a closed, consistently wound surface") }
+
+    stray := 0.0f64
+    for v in c.want.vertices.as_view() {
+        if v.position != v.normal { return fail("a normal does not point straight out") }
+        stray = math.max(stray, math.abs(mesh.wide(v.position).length() - 1.0f64))
+    }
+    // two units in the last place of an f32 just below 1
+    if !(stray <= 0.00000012f64) { return fail("a vertex is not on the sphere") }
+
+    found := shape_of(c.want.vertices.as_view(), c.want.indices.as_view())
+    if !found.ok { return fail("a triangle faces in, or is deepest at an edge") }
+    sphere := 4.0f64 * math.pi
+    // A closed mesh that faces out covers every direction equally often.
+    if !near(found.angle, sphere, 0.000000001f64) { return fail("the mesh does not go around the center once") }
+    c.depth = found.depth
+    match mass.measure(c.want.vertices.as_view(), c.want.indices.as_view()) {
+        Ok(m) => {
+            if !near(m.area, found.area, 0.0000000001f64) || !near(m.volume, found.volume, 0.0000000001f64) { return fail("std/mass and the sums here disagree") }
+            match m.centroid {
+                Some(p) => { if !(p.length() < 0.0000001f64) { return fail("the centroid is not the center") } }
+                None => return fail("the mesh has no volume")
+            }
+            // The mesh is convex, since each triangle is deepest inside its
+            // edges. So it lies between the sphere and a smaller one that
+            // touches its deepest triangle. over allows for stray.
+            inner := 1.0f64 - found.depth
+            over := 1.000001f64
+            if !(m.area < sphere * over && m.area * over > sphere * inner * inner) { return fail("the area is not between the two spheres'") }
+            if !(3.0f64 * m.volume < sphere * over && 3.0f64 * m.volume * over > sphere * inner * inner * inner) { return fail("the volume is not between the two spheres'") }
+            print_str("mesh")
+            for n in [usize(c.level), c.size.vertices, triangles, output_bytes(c.want), scratch_bytes(c.want)] { field(u64(n)) }
+            println()
+            print_str("accuracy")
+            field(u64(c.level))
+            for x in [found.depth, stray, m.area, m.volume, found.longest, found.shortest] { tiny(x) }
+            println()
+        }
+        Err(e) => return fail("std/mass refused the mesh")
+    }
+    return true
+}
+
+// chooses_well tests choose on the depths just measured, for spheres from half
+// a pixel to past the last level, seen from near and far. The level chosen
+// must be good enough, and the one two below it must not be.
+func chooses_well(cases: view[]Case) -> bool {
+    for c in cases { if c.depth > 0.3f64 / f64(1u64 << (2u32 * c.level)) { return false } }
+    last := u32(len(cases)) - 1u32
+    for distance in [1.01f64, 1.5f64, 4.0f64, 1000.0f64] {
+        pixels := 0.5f64
+        while pixels < 100000.0f64 {
+            focal := pixels / outline(1.0f64 / distance)
+            level := choose(1.0f64, distance, focal, 0.5f64, last)
+            for c in cases {
+                // the largest sphere inside the mesh has an outline inside the mesh's
+                error := pixels - focal * outline((1.0f64 - c.depth) / distance)
+                if c.level == level && level < last && error > 0.5f64 { return false }
+                if c.level + 2u32 == level && error <= 0.5f64 { return false }
+            }
+            pixels = pixels * 1.07f64
+        }
+    }
+    return choose(1.0f64, 1.0f64, 1000.0f64, 0.5f64, 6u32) == 6u32 && choose(1.0f64, 0.5f64, 1000.0f64, 0.5f64, 6u32) == 6u32
+}
+
+// ---- timing ----
+
+// turn is the place of step i in a round. Each round starts one further on,
+// and every second one goes backwards.
+func turn(round: usize, i: usize, n: usize) -> usize {
+    if round % 2usize == 0usize { return (round + i) % n }
+    return (round + n - i) % n
+}
+
+func time_build(c: edit[Case], round: usize, calls: usize, clock: Clock) -> bool {
+    // one call outside the clock, for the caches and the pages
+    if !run(c.level, c.size, c.room) { return fail("a build failed before its sample") }
+    erase(c.room)
+    // what each call wrote at a place of its own, so that none can be dropped
+    sum := 0.0f64
+    good := true
+    begun := clock.now()
+    for call in 0usize..calls {
+        if !run(c.level, c.size, c.room) { good = false }
+        sum = sum + trace(c.room, call)
+    }
+    spent := clock.now() - begun
+    wanted := 0.0f64
+    for call in 0usize..calls { wanted = wanted + trace(c.want, call) }
+    if !good || sum != wanted || !same(c.room, c.want) { return fail("a timed build differs") }
+    print_str("time")
+    field(u64(c.level))
+    field(u64(round))
+    field(spent)
+    println()
+    return true
+}
+
+func measure(rounds: usize, calls: view[]usize, clock: Clock) -> bool {
+    var cases: Vec[Case] = Vec[Case].new()
+    for level in 0usize..len(calls) {
+        match icosphere.measure(u32(level)) {
+            Ok(size) => cases.push(Case { level: u32(level), size: size, depth: 0.0f64, want: room_for(size), room: room_for(size) })
+            Err(e) => return fail("measure failed")
+        }
+        if !check(cases.as_edit()[level]) { return false }
+    }
+    if !chooses_well(cases.as_view()) { return fail("choose picks a wrong level") }
+    for round in 0usize..rounds {
+        for i in 0usize..cases.len() {
+            k := turn(round, i, cases.len())
+            if !time_build(cases.as_edit()[k], round, calls[k], clock) { return false }
+        }
+    }
+    print_str("done")
+    println()
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 4usize {
+        fail("usage: sphere ROUNDS CLOCK CALLS...")
+        return 1i32
+    }
+    var calls: Vec[usize] = Vec[usize].new()
+    for i in 3usize..args.len() {
+        calls.push(number(args, i))
+        if calls.as_view()[i - 3usize] == 0usize {
+            fail("all CALLS must be 1 or more")
+            return 1i32
+        }
+    }
+    rounds := number(args, 1usize)
+    if rounds == 0usize {
+        fail("ROUNDS must be 1 or more")
+        return 1i32
+    }
+    if !measure(rounds, calls.as_view(), Clock.new(i32(number(args, 2usize)))) { return 1i32 }
+    return 0i32
+}
