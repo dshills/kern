@@ -685,7 +685,8 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.70f32, 0.28f32), 0.22f32, 0.02f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.28f32, 0.88f32, 0.98f32), 0.20f32, 0.08f32)?
         deck_finish(s, scene.rgb(0.09f32, 0.115f32, 0.155f32), 0.46f32, 0.74f32)?
-        s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.24f32, 0.84f32, 0.94f32), 0.20f32, 0.10f32)?
+        // Satin, so the key strip and lights do not burn the cool rails to white.
+        s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.204f32, 0.714f32, 0.80f32), 0.60f32, 0.10f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.78f32, 0.38f32), 0.20f32, 0.04f32)?
         look := Studio {
             floor: scene.xyz(0.01f32, 0.014f32, 0.022f32),
@@ -726,7 +727,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
     s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(0.42f32, 0.98f32, 0.78f32), 0.18f32, 0.04f32)?
     s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.38f32, 0.70f32, 1.0f32), 0.20f32, 0.10f32)?
     deck_finish(s, scene.rgb(0.08f32, 0.12f32, 0.18f32), 0.46f32, 0.74f32)?
-    s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.48f32, 0.98f32, 0.82f32), 0.16f32, 0.10f32)?
+    s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.408f32, 0.833f32, 0.697f32), 0.60f32, 0.10f32)?
     s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(0.62f32, 0.86f32, 1.0f32), 0.16f32, 0.08f32)?
     look := Studio {
         floor: scene.xyz(0.008f32, 0.016f32, 0.024f32),
