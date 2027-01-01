@@ -1,0 +1,18 @@
+cone 120 276
+arch 608 1764
+equal 608 1764
+good: ok
+few scales: ScaleCount 3
+bad x: BadScale 1
+bad y: BadScale 2
+bad x: BadScale 1
+bad y: BadScale 2
+bad x: BadScale 1
+bad y: BadScale 2
+bad x: BadScale 1
+bad y: BadScale 2
+huge y: OutOfRange 1 2
+lost y: Collapsed 1 1
+large corner: BadCorner 2
+high bend: ok
+wide bend: Folded 0 1

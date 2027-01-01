@@ -211,6 +211,46 @@ func main() -> i32 {
 Room, layout and indices are those of `sweep_into`, and scales of 1 give the
 same mesh.
 
+### A size for each axis
+
+`sweep_scaled_xy_into` takes a `linalg.Vec2` for each frame: `x` scales the
+profile's x and `y` its y. So a rib can get thinner and keep most of its
+depth:
+
+```kern
+module demo
+import "std/linalg"
+import "std/scene"
+import "std/sweep"
+
+// At each station the crown is how near it is to the top, from 0 to 1.
+func rib(frames: view[]sweep.Frame, path: sweep.Path, crown: view[]f64, section: view[]linalg.Vec2, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[sweep.Size, sweep.ScaledError] {
+    var scales: [37]linalg.Vec2 = zero()
+    expect(len(frames) <= len(scales) && len(crown) == len(frames))
+    for i in 0usize..len(frames) {
+        taper := 1.0f64 - 0.34f64 * crown[i]
+        scales[i] = linalg.vec2(0.85f64 + 0.15f64 * taper, taper)
+    }
+    surface := sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: linalg.vec2(1.0f64, 1.0f64) }
+    return sweep.sweep_scaled_xy_into(frames, path, scales[0usize:len(frames)], section, surface, scratch, vertices, uvs, indices)
+}
+```
+
+All of the list above holds, with these additions:
+
+- **Round profiles** are shaded as what they become. A smooth ring drawn as a
+  circle gets the normals of an ellipse, exact on a straight elliptic cone.
+- **`crease`** is for the angles of the profile as you drew it, so that a corner
+  is smooth or hard all along the path, however it is stretched.
+- **Slanted sides** change their direction when x and y change differently. Such
+  a side is bent between two stations, and two triangles can only come close to
+  it. Use more stations where the two scales change quickly.
+- **Your own frames** may turn about the path, for example to stay upright. The
+  normals follow the turn from each station to the next, and `path.twist` is
+  not used. The other two functions use only `path.twist`.
+- **Equal scales** give the mesh of `sweep_scaled_into`, but for rounding in the
+  normals.
+
 ## Storage
 
 All storage belongs to the caller. Longer slices are fine, and their old
@@ -309,12 +349,12 @@ gives a mesh that does as well.
 | `Collapsed(place)` | The corner and the next one round to the same `f32` position. |
 | `Folded(place)` | Between the station and the next, the corner moves backwards or not at all. |
 
-`sweep_scaled_into` has an error type of its own, so that `Error` is as it was:
+`sweep_scaled_into` and `sweep_scaled_xy_into` have an error type of their own, so that `Error` is as it was:
 
 | `ScaledError` | Meaning |
 | --- | --- |
 | `ScaleCount(n)` | `scales` must have `n` elements, one for each frame. |
-| `BadScale(i)` | The scale of station `i` is not positive and finite. |
+| `BadScale(i)` | The scale of station `i`, or one of its two, is not positive and finite. |
 | `Mesh(error)` | Any error above, for the profile at its scaled size. `BadCorner(j)` is also a corner that does not fit in `f32` before it is scaled. |
 
 `place` has the `station` and the `corner`. `Collapsed`, and `Folded` on a

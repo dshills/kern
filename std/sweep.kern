@@ -11,7 +11,8 @@
 //     w.indexed_uv(shape, vertices[0usize:made.vertices], indices[0usize:made.indices], uvs[0usize:made.vertices])?
 //
 // sweep_scaled_into does the same with a size for the profile at each
-// station, for ribs, horns and cones.
+// station, for ribs, horns and cones. sweep_scaled_xy_into has two of them,
+// so that the profile may get narrower and keep its height.
 //
 // A frame is a place on the path with three unit axes: tangent is forward,
 // up is the profile's y, and right = tangent x up is its x. Looking forward
@@ -106,11 +107,12 @@ union Error {
     Folded(Place)
 }
 
-// ScaledError is why sweep_scaled_into made no mesh.
+// ScaledError is why sweep_scaled_into or sweep_scaled_xy_into made no mesh.
 union ScaledError {
     // There must be this many scales, one for each frame.
     ScaleCount(usize)
-    // The scale of this station is not positive and finite.
+    // The scale of this station, or one of its two, is not positive and
+    // finite.
     BadScale(usize)
     // What sweep_into reports too. Places are those of the scaled mesh.
     Mesh(Error)
@@ -403,10 +405,7 @@ func sweep_into(frames: view[]Frame, path: Path, profile: view[]linalg.Vec2, sur
 func sweep_scaled_into(frames: view[]Frame, path: Path, scales: view[]f64, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, ScaledError] {
     if len(scales) != len(frames) { return Err(ScaleCount(len(frames))) }
     for i in 0usize..len(scales) { if !(scales[i] > 0.0f64) || !math.is_finite(scales[i]) { return Err(BadScale(i)) } }
-    // Small scales could hide corners that are too large to measure.
-    for j in 0usize..len(profile) {
-        if !scene.finite(f32(profile[j].x)) || !scene.finite(f32(profile[j].y)) { return Err(Mesh(BadCorner(j))) }
-    }
+    check_measurable(profile)?
     by := Scaled { }
     match build(by, frames, path, scales, profile, surface, scratch, vertices, uvs, indices) {
         Ok(made) => return Ok(made)
@@ -414,19 +413,53 @@ func sweep_scaled_into(frames: view[]Frame, path: Path, scales: view[]f64, profi
     }
 }
 
+// sweep_scaled_xy_into is sweep_scaled_into with a scale for each axis of the
+// profile: at station i its x is scaled by scales[i].x and its y by
+// scales[i].y. Everything said there holds here, and equal scales give the
+// same mesh, but for rounding in the normals.
+//
+// Normals are those of the stretched profile: a smooth ring that is drawn as
+// a circle is shaded as the ellipse it becomes. crease is for the angles of
+// the profile as drawn, so that a corner is smooth or hard all along the
+// path. Frames made elsewhere may turn about the path as they like; normals
+// follow the turn from station to station, and path.twist is not used.
+func sweep_scaled_xy_into(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, ScaledError] {
+    if len(scales) != len(frames) { return Err(ScaleCount(len(frames))) }
+    for i in 0usize..len(scales) {
+        s := scales[i]
+        if !(s.x > 0.0f64 && s.y > 0.0f64) || !s.is_finite() { return Err(BadScale(i)) }
+    }
+    check_measurable(profile)?
+    by := Stretched { }
+    match build(by, frames, path, scales, profile, surface, scratch, vertices, uvs, indices) {
+        Ok(made) => return Ok(made)
+        Err(e) => return Err(Mesh(e))
+    }
+}
+
+// check_measurable finds corners that are too large to measure, which small
+// scales could hide.
+func check_measurable(profile: view[]linalg.Vec2) -> Result[(), ScaledError] {
+    for j in 0usize..len(profile) {
+        if !scene.finite(f32(profile[j].x)) || !scene.finite(f32(profile[j].y)) { return Err(Mesh(BadCorner(j))) }
+    }
+    return Ok(())
+}
+
 // Sizing is how large the profile is along the path: the Same everywhere, or
-// Scaled by one of the scales at each station. build is generic in it, so
-// that sweep_into does no work for scales.
-interface Sizing {
+// Scaled by one of the scales at each station, or Stretched by two. K is the
+// type of a scale. build is generic in both, so that sweep_into does no work
+// for scales.
+interface Sizing[K] {
     // sized is the corner p as large as it is at station i.
-    func sized(view self, p: linalg.Vec2, scales: view[]f64, i: usize) -> linalg.Vec2
+    func sized(view self, p: linalg.Vec2, scales: view[]K, i: usize) -> linalg.Vec2
     // normal is the normal n at p turned into one of the surface.
-    func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]K, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3
 }
 
 struct Same { }
 
-impl Sizing for Same {
+impl Sizing[f64] for Same {
     func sized(view self, p: linalg.Vec2, scales: view[]f64, i: usize) -> linalg.Vec2 { return p }
     func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
         return normal_at(frames, path, i, p, n)
@@ -435,15 +468,26 @@ impl Sizing for Same {
 
 struct Scaled { }
 
-impl Sizing for Scaled {
+impl Sizing[f64] for Scaled {
     func sized(view self, p: linalg.Vec2, scales: view[]f64, i: usize) -> linalg.Vec2 { return p.scale(scales[i]) }
     func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
         return scaled_normal(frames, path, scales, i, p, n)
     }
 }
 
-// build makes the mesh of both.
-func build[S: Sizing](by: view[S], frames: view[]Frame, path: Path, scales: view[]f64, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, Error] {
+struct Stretched { }
+
+impl Sizing[linalg.Vec2] for Stretched {
+    func sized(view self, p: linalg.Vec2, scales: view[]linalg.Vec2, i: usize) -> linalg.Vec2 { return stretch(p, scales[i]) }
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+        return stretched_normal(frames, path, scales, i, p, n)
+    }
+}
+
+func stretch(p: linalg.Vec2, s: linalg.Vec2) -> linalg.Vec2 { return linalg.vec2(p.x * s.x, p.y * s.y) }
+
+// build makes the mesh of all three.
+func build[K, S: Sizing[K]](by: view[S], frames: view[]Frame, path: Path, scales: view[]K, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, Error] {
     n := len(frames)
     m := len(profile)
     check_stations(n, path.closed, n)?
@@ -662,6 +706,66 @@ func scaled_normal(frames: view[]Frame, path: Path, scales: view[]f64, i: usize,
     return narrow(unit_or(first.add(second), flat))
 }
 
+// stretched_normal is scaled_normal for two scales. An edge that is stretched
+// along one axis turns towards it, and its normal away from it: n is divided
+// by the scales. The turn of the frames is measured, so it may differ from
+// station to station.
+func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+    count := len(frames)
+    s := scales[i]
+    f := frames[i]
+    // n / s, times the smaller scale so that it stays in range
+    least := math.min(s.x, s.y)
+    across := unit2_or(linalg.vec2(n.x * (least / s.x), n.y * (least / s.y)), n)
+    flat := f.direction(across)
+    q := stretch(p, s)
+    // how p moves along the normal in the profile's plane when the frames turn
+    lever := q.y * across.x - q.x * across.y
+    var first: geometry.Vec3 = f.place(q)
+    var last: geometry.Vec3 = f.place(q)
+    var from: f64 = 0.0f64
+    var to: f64 = 0.0f64
+    var back: f64 = 0.0f64
+    var ahead: f64 = 0.0f64
+    if path.closed || i > 0usize {
+        k := preceding(i, count)
+        g := frames[k]
+        r := stretch(p, scales[k])
+        first = g.place(r)
+        back = f.distance - g.distance
+        if k > i { back = back + path.length }
+        from = (q.subtract(r).dot(across) + lever * turn_between(g, f)) / back
+    }
+    if path.closed || i + 1usize < count {
+        k := following(i, count)
+        g := frames[k]
+        r := stretch(p, scales[k])
+        last = g.place(r)
+        ahead = g.distance - f.distance
+        if k < i { ahead = ahead + path.length }
+        to = (r.subtract(q).dot(across) + lever * turn_between(f, g)) / ahead
+    } else {
+        to = from
+    }
+    if back == 0.0f64 { from = to }
+    speed := last.subtract(first).dot(f.tangent) / (back + ahead)
+    if !(speed > 0.0f64) { return narrow(flat) }
+    one := unit_or(flat.subtract(f.tangent.scale(from / speed)), flat)
+    other := unit_or(flat.subtract(f.tangent.scale(to / speed)), flat)
+    return narrow(unit_or(one.add(other), flat))
+}
+
+// turn_between is the angle, right-handed about the tangent, by which g is
+// turned from f carried to it. It is path.twist times the distance for frames
+// from this module.
+func turn_between(f: Frame, g: Frame) -> f64 {
+    // f.up and f.right along g.up, after the parallel transport
+    k := g.up.dot(f.tangent) / (1.0f64 + f.tangent.dot(g.tangent))
+    along := f.up.dot(g.up) - f.up.dot(g.tangent) * k
+    aside := f.right.dot(g.up) - f.right.dot(g.tangent) * k
+    return linalg.atan2_f64(aside, along)
+}
+
 // repeats is how many times a texture of length tile covers length.
 func repeats(length: f64, tile: f64, closed: bool) -> Result[f64, Error] {
     if !(tile > 0.0f64) || !math.is_finite(tile) { return Err(BadTile) }
@@ -694,7 +798,7 @@ func near(x: f64, y: f64) -> bool { return math.abs(x - y) <= 0.000001f64 }
 // check_positions tests the vertices as they will be, in f32. Every edge of
 // the profile must keep its direction, and every corner must move forward as
 // seen from both stations. So no triangle is folded over or has no area.
-func check_positions[S: Sizing](by: view[S], frames: view[]Frame, closed: bool, scales: view[]f64, profile: view[]linalg.Vec2, edges: usize) -> Result[(), Error] {
+func check_positions[K, S: Sizing[K]](by: view[S], frames: view[]Frame, closed: bool, scales: view[]K, profile: view[]linalg.Vec2, edges: usize) -> Result[(), Error] {
     n := len(frames)
     m := len(profile)
     for i in 0usize..n {

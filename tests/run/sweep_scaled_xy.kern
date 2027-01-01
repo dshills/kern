@@ -1,0 +1,286 @@
+//! phase: 6
+//! expect: output sweep_scaled_xy
+// std/sweep with two scales for each station: a round profile that becomes an
+// elliptic cone, the structural rib of Spline Flight's arches corner by
+// corner, equal scales, and the errors, none of which changes the mesh.
+module t
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/sweep"
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func wide(v: scene.Vec3) -> geometry.Vec3 { return at(f64(v.x), f64(v.y), f64(v.z)) }
+func apart(a: geometry.Vec3, b: geometry.Vec3) -> f64 { return a.subtract(b).length() }
+func unit(v: geometry.Vec3) -> geometry.Vec3 {
+    match v.normalized() {
+        Some(u) => return u
+        None => trap()
+    }
+}
+
+struct Room {
+    frames: [37]sweep.Frame
+    scales: [37]linalg.Vec2
+    scratch: [36]u32
+    vertices: [1000]scene.Vertex
+    uvs: [1000]scene.Vec2
+    indices: [2000]u32
+}
+
+func count(name: view[]u8, made: sweep.Size) {
+    print_str(name)
+    print_str(" ")
+    print_u64(u64(made.vertices))
+    print_str(" ")
+    print_u64(u64(made.indices))
+    println()
+}
+
+func solid(crease: f64) -> sweep.Surface { return sweep.Surface { ring: true, caps: true, crease: crease, tile: p(1.0f64, 1.0f64) } }
+
+// mesh_of also tests that every triangle faces as its normals do.
+func mesh_of(path: sweep.Path, n: usize, profile: view[]linalg.Vec2, surface: sweep.Surface, room: edit[Room]) -> sweep.Size {
+    match sweep.sweep_scaled_xy_into(room.frames[0usize:n], path, room.scales[0usize:n], profile, surface, room.scratch, room.vertices, room.uvs, room.indices) {
+        Ok(made) => {
+            for t in 0usize..made.indices / 3usize {
+                a := room.vertices[usize(room.indices[3usize * t])]
+                b := room.vertices[usize(room.indices[3usize * t + 1usize])]
+                c := room.vertices[usize(room.indices[3usize * t + 2usize])]
+                face := wide(b.position).subtract(wide(a.position)).cross(wide(c.position).subtract(wide(a.position)))
+                for v in [a, b, c] { expect(scene.unit(v.normal) && face.dot(wide(v.normal)) > 0.0f64) }
+            }
+            return made
+        }
+        Err(e) => trap()
+    }
+}
+
+// cone is a circle whose width grows while its height shrinks, with stations
+// at uneven distances. With half axes a and b at a height h, the surface is
+// (x / a)^2 + (y / b)^2 = 1, and its normal is the gradient of that.
+func cone(room: edit[Room]) {
+    line := [at(1.0f64, 2.0f64, 3.0f64), at(1.0f64, 2.0f64, 2.5f64), at(1.0f64, 2.0f64, 1.0f64), at(1.0f64, 2.0f64, -1.0f64)]
+    match sweep.frames_from_points_into(line, false, None, room.frames) {
+        Ok(path) => {
+            for i in 0usize..4usize {
+                h := room.frames[i].distance
+                room.scales[i] = p(1.0f64 + 0.5f64 * h, 2.0f64 - 0.375f64 * h)
+            }
+            var ring: [12]linalg.Vec2 = zero()
+            for j in 0usize..12usize {
+                sc := linalg.sin_cos(2.0f64 * math.pi * f64(j) / 12.0f64)
+                ring[j] = p(sc.cos, sc.sin)
+            }
+            made := mesh_of(path, 4usize, ring, solid(1.0f64), room)
+            for v in 0usize..96usize {
+                // looking along -z, x is right and y is up
+                d := wide(room.vertices[v].position).subtract(line[0usize])
+                a := 1.0f64 - 0.5f64 * d.z
+                b := 2.0f64 + 0.375f64 * d.z
+                x := d.x / a
+                y := d.y / b
+                expect(math.abs(x * x + y * y - 1.0f64) < 0.000001f64)
+                want := unit(at(x / a, y / b, x * x * 0.5f64 / a - y * y * 0.375f64 / b))
+                expect(apart(wide(room.vertices[v].normal), want) < 0.000001f64)
+            }
+            count("cone", made)
+        }
+        Err(e) => trap()
+    }
+}
+
+// ---- The rib of examples/web-graphics/spline-flight ----
+
+func arch_point(u: f64) -> geometry.Vec3 {
+    sc := linalg.sin_cos((1.0f64 - u) * math.pi)
+    s := sc.sin
+    return at(3.30f64 * sc.cos, -2.28f64 + 6.00f64 * s + 0.55f64 * s * s * s, -0.24f64 * s * s)
+}
+
+// arch_frame is upright: its x is the demo's depth, as near to z as it can
+// be, and its y is the demo's outward. It is not carried along the arch.
+func arch_frame(u: f64) -> sweep.Frame {
+    tangent := unit(arch_point(math.min(u + 0.002f64, 1.0f64)).subtract(arch_point(math.max(u - 0.002f64, 0.0f64))))
+    z := at(0.0f64, 0.0f64, 1.0f64)
+    depth := unit(z.subtract(tangent.scale(z.dot(tangent))))
+    return sweep.Frame { position: arch_point(u), tangent: tangent, right: depth, up: unit(depth.cross(tangent)), distance: 0.0f64 }
+}
+
+func arch_scale(u: f64) -> linalg.Vec2 {
+    taper := 1.0f64 - 0.34f64 * linalg.sin_cos((1.0f64 - u) * math.pi).sin
+    return p(0.85f64 + 0.15f64 * taper, taper)
+}
+
+// rib_point is the demo's formula for a corner.
+func rib_point(u: f64, outward: f64, depth: f64) -> geometry.Vec3 {
+    f := arch_frame(u)
+    s := arch_scale(u)
+    return f.position.add(f.up.scale(outward * s.y)).add(f.right.scale(depth * s.x))
+}
+
+func arch(room: edit[Room]) {
+    px := [-0.14f64, 0.14f64, 0.42f64, 0.62f64, 0.62f64, 0.42f64, 0.14f64, -0.14f64]
+    pz := [-0.34f64, -0.44f64, -0.38f64, -0.16f64, 0.16f64, 0.38f64, 0.44f64, 0.34f64]
+    // depth is x and outward is y, which turns the demo's ring around
+    var section: [8]linalg.Vec2 = zero()
+    for j in 0usize..8usize { section[j] = p(pz[j], px[j]) }
+    var length: f64 = 0.0f64
+    for i in 0usize..37usize {
+        u := f64(i) / 36.0f64
+        room.frames[i] = arch_frame(u)
+        room.scales[i] = arch_scale(u)
+        if i > 0usize { length = length + apart(room.frames[i].position, room.frames[i - 1usize].position) }
+        room.frames[i].distance = length
+    }
+    made := mesh_of(sweep.Path { closed: false, length: length, twist: 0.0f64 }, 37usize, section, solid(0.0f64), room)
+    var worst: f64 = 0.0f64
+    for i in 0usize..37usize {
+        u := f64(i) / 36.0f64
+        for k in 0usize..8usize {
+            // counter-clockwise from corner 0, against the demo's order
+            a := (8usize - k) % 8usize
+            b := 7usize - k
+            ends := [rib_point(u, px[a], pz[a]), rib_point(u, px[b], pz[b])]
+            for s in 0usize..2usize {
+                v := room.vertices[16usize * i + 2usize * k + s]
+                expect(apart(wide(v.position), ends[s]) < 0.000001f64)
+                // the normal of the smooth rib that the demo's rings sample
+                var j: usize = a
+                if s == 1usize { j = b }
+                along := rib_point(math.min(u + 0.00001f64, 1.0f64), px[j], pz[j]).subtract(rib_point(math.max(u - 0.00001f64, 0.0f64), px[j], pz[j]))
+                want := unit(along.cross(ends[1usize].subtract(ends[0usize])))
+                worst = math.max(worst, apart(wide(v.normal), want))
+            }
+        }
+    }
+    // radians, nearly
+    expect(worst < 0.002f64)
+    // the crown keeps 0.949 of its depth, and 0.66 of its height
+    crown := room.scales[18usize]
+    expect(math.abs(crown.x - 0.949f64) < 0.000001f64 && math.abs(crown.y - 0.66f64) < 0.000001f64)
+    count("arch", made)
+    equal(sweep.Path { closed: false, length: length, twist: 0.0f64 }, section, room)
+}
+
+// equal compares two equal scales with one, on carried frames.
+func equal(path: sweep.Path, section: view[]linalg.Vec2, room: edit[Room]) {
+    var line: [37]geometry.Vec3 = zero()
+    var scales: [37]f64 = zero()
+    for i in 0usize..37usize {
+        line[i] = room.frames[i].position
+        scales[i] = room.scales[i].y
+        room.scales[i].x = scales[i]
+    }
+    match sweep.frames_from_points_into(line, false, None, room.frames) {
+        Ok(carried) => {
+            made := mesh_of(carried, 37usize, section, solid(1.0f64), room)
+            var vertices: [1000]scene.Vertex = zero()
+            var uvs: [1000]scene.Vec2 = zero()
+            var indices: [2000]u32 = zero()
+            match sweep.sweep_scaled_into(room.frames, carried, scales, section, solid(1.0f64), room.scratch, vertices, uvs, indices) {
+                Ok(one) => expect(one == made)
+                Err(e) => trap()
+            }
+            for i in 0usize..made.vertices {
+                expect(vertices[i].position == room.vertices[i].position && uvs[i] == room.uvs[i])
+                expect(apart(wide(vertices[i].normal), wide(room.vertices[i].normal)) < 0.000001f64)
+            }
+            for i in 0usize..made.indices { expect(indices[i] == room.indices[i]) }
+            count("equal", made)
+        }
+        Err(e) => trap()
+    }
+}
+
+// ---- Errors ----
+
+func number(x: usize) { print_str(" "); print_u64(u64(x)) }
+
+func attempt(name: view[]u8, frames: view[]sweep.Frame, path: sweep.Path, scales: view[]linalg.Vec2, profile: view[]linalg.Vec2) {
+    var scratch: [12]u32 = zero()
+    var vertices: [40]scene.Vertex = zero()
+    var uvs: [40]scene.Vec2 = zero()
+    var indices: [100]u32 = zero()
+    print_str(name)
+    print_str(": ")
+    match sweep.sweep_scaled_xy_into(frames, path, scales, profile, solid(0.0f64), scratch, vertices, uvs, indices) {
+        Ok(made) => {
+            print_str("ok\n")
+            return
+        }
+        Err(e) => {
+            match e {
+                ScaleCount(n) => { print_str("ScaleCount"); number(n) }
+                BadScale(i) => { print_str("BadScale"); number(i) }
+                Mesh(m) => {
+                    match m {
+                        BadCorner(j) => { print_str("BadCorner"); number(j) }
+                        OutOfRange(q) => { print_str("OutOfRange"); number(q.station); number(q.corner) }
+                        Collapsed(q) => { print_str("Collapsed"); number(q.station); number(q.corner) }
+                        Folded(q) => { print_str("Folded"); number(q.station); number(q.corner) }
+                        _ => print_str("other")
+                    }
+                }
+            }
+        }
+    }
+    println()
+    for v in vertices { expect(v == zero()) }
+    for v in uvs { expect(v == zero()) }
+    for v in indices { expect(v == 0u32) }
+}
+
+func errors(room: edit[Room]) {
+    infinity := 1.0f64 / 0.0f64
+    // past the range of f32
+    big := 1000000000000000000000000000000000000000000.0f64
+    line := [at(1.0f64, 1.0f64, 0.0f64), at(1.0f64, 1.0f64, -1.0f64), at(1.0f64, 1.0f64, -2.0f64)]
+    square := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 1.0f64), p(0.0f64, 1.0f64)]
+    good := [p(1.0f64, 2.0f64), p(2.0f64, 1.0f64), p(1.0f64, 1.0f64)]
+    match sweep.frames_from_points_into(line, false, None, room.frames) {
+        Ok(path) => {
+            attempt("good", room.frames[0usize:3usize], path, good, square)
+            attempt("few scales", room.frames[0usize:3usize], path, good[0usize:2usize], square)
+            for bad in [0.0f64, -1.0f64, 0.0f64 / 0.0f64, infinity] {
+                var scales: [3]linalg.Vec2 = good
+                scales[1usize].x = bad
+                attempt("bad x", room.frames[0usize:3usize], path, scales, square)
+                scales = good
+                scales[2usize].y = bad
+                attempt("bad y", room.frames[0usize:3usize], path, scales, square)
+            }
+            var scales: [3]linalg.Vec2 = good
+            scales[1usize].y = big
+            attempt("huge y", room.frames[0usize:3usize], path, scales, square)
+            // flat, but next to a coordinate of 1
+            scales[1usize].y = 1.0f64 / big
+            attempt("lost y", room.frames[0usize:3usize], path, scales, square)
+            large := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, big)]
+            attempt("large corner", room.frames[0usize:3usize], path, good, large)
+        }
+        Err(e) => trap()
+    }
+    // a bend that is too tight for the width, and not for the height
+    bend := [at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -1.0f64), at(1.0f64, 0.0f64, -1.0f64)]
+    middle := [p(-0.5f64, -0.5f64), p(0.5f64, -0.5f64), p(0.5f64, 0.5f64), p(-0.5f64, 0.5f64)]
+    match sweep.frames_from_points_into(bend, false, None, room.frames) {
+        Ok(path) => {
+            high := [p(1.0f64, 4.0f64), p(1.0f64, 4.0f64), p(1.0f64, 4.0f64)]
+            broad := [p(4.0f64, 1.0f64), p(4.0f64, 1.0f64), p(4.0f64, 1.0f64)]
+            attempt("high bend", room.frames[0usize:3usize], path, high, middle)
+            attempt("wide bend", room.frames[0usize:3usize], path, broad, middle)
+        }
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    var room: Room = zero()
+    cone(room)
+    arch(room)
+    errors(room)
+    return 0i32
+}
