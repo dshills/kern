@@ -64,6 +64,8 @@ and checks street trees for clearance over vehicles and beside storefronts.
 Across the city it matches trunks to the original canopy returns and terrain,
 checks that discarded peaks overlap taller or equal crowns and verifies
 that the bank plantings follow the slope beside the pedestrian bridge.
+It checks that the ground stays below the promenade coping, that grading
+only lowers nearby terrain and that the bridge landings stay seated.
 It checks that the pool above the Center Street Dam ends inside the bank
 walls, the concrete return or the spillway, that its taper stays under I-235
 and that every route clears the raised water.
@@ -100,6 +102,11 @@ placements, bridge structures, moving traffic, architectural profiles,
 tree crowns and rooftop equipment. [build.mjs](build.mjs) embeds the
 canopy and roof placement tables and a crop of the terrain elevations into
 a staging copy before compilation.
+The 8 m survey grid is coarser than the promenade, so the raw bank cuts
+through its coping. The build compiles the scene once to read the coping
+from Kern, and [terrain.mjs](terrain.mjs) makes the smallest height changes
+that keep the ground below it. A second compile places trees and shrubs on
+the graded bank. `survey.gz` keeps the measured heights.
 [film.mjs](film.mjs) loads the static survey as a model through the shared
 Three.js scene view and shades the façades, grass, water, glass and sky.
 The fourth aerial band distinguishes vegetation from pavement. The river

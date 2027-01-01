@@ -11,7 +11,14 @@ import {withBrowser} from '../test/launch.mjs';
 const dir = new URL('../../../dist/des-moines/', import.meta.url);
 // Check that the supplied survey really contains the new roof coordinates
 // and each projected skyline strip. A stale map otherwise loads silently.
-const map = gunzipSync(readFileSync(new URL('survey.gz', import.meta.url)));
+// The build lowers the terrain under the promenade, so read its copy.
+const shippedMap = readFileSync(new URL('survey.gz', dir));
+const map = gunzipSync(shippedMap);
+const rawMap = gunzipSync(readFileSync(new URL('survey.gz', import.meta.url)));
+assert.ok(
+  readFileSync(new URL('index.html', dir)).includes(shippedMap.toString('base64')),
+  'Page built with another terrain',
+);
 const startBuildings = 8 + map.readUInt32LE(0) * 6 + map.readUInt32LE(4) * 4;
 const total = map.readUInt32LE(startBuildings);
 const codes = new Set();
@@ -558,6 +565,108 @@ for (const pole of poles) {
   assert.ok(onBank, `Embankment lamp off promenade at ${x},${z}`);
 }
 
+// The ground must stay below the coping. Terrain is flat between its grid
+// lines and diagonals, so its highest point under a coping triangle is at a
+// corner, where an edge crosses one of those lines or at a grid vertex.
+function highestGround(tri, survey) {
+  const cell = ([x, z]) => [(x + 3070) / 8, (z + 2046) / 8];
+  const points = [...tri];
+  for (let e = 0; e < 3; e++) {
+    const a = tri[e],
+      b = tri[(e + 1) % 3];
+    const [au, av] = cell(a),
+      [bu, bv] = cell(b);
+    for (const [p, q] of [[au, bu], [av, bv], [au + av, bu + bv]])
+      for (let line = Math.ceil(Math.min(p, q)); line <= Math.max(p, q); line++) {
+        if (p === q) continue;
+        const f = (line - p) / (q - p);
+        points.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+      }
+  }
+  const range = (k) => [Math.min(...tri.map((p) => p[k])), Math.max(...tri.map((p) => p[k]))];
+  const [x0, x1] = range(0),
+    [z0, z1] = range(1);
+  for (let x = Math.ceil((x0 + 3070) / 8) * 8 - 3070; x <= x1; x += 8)
+    for (let z = Math.ceil((z0 + 2046) / 8) * 8 - 2046; z <= z1; z += 8)
+      if (sdTopTri(tri, x, z) <= 0) points.push([x, z]);
+  return Math.max(...points.map(([x, z]) => grade(x, z, survey)));
+}
+for (const {name, coping, rail} of promenadeBanks) {
+  const peak = (survey) => Math.max(...coping.topTris.map((tri) => highestGround(tri, survey)));
+  assert.ok(peak(rawMap) > 4, `The raw survey no longer covers the ${name} coping`);
+  const top = peak(map);
+  assert.ok(top < 2.71, `Ground at ${top.toFixed(2)} m clips the ${name} coping`);
+  // Cross-check with samples along every segment, as seen from above.
+  for (const tri of coping.topTris)
+    for (let i = 0; i <= 40; i++)
+      for (let j = 0; i + j <= 40; j++) {
+        const at = [0, 1].map((k) => (tri[0][k] * i + tri[1][k] * j + tri[2][k] * (40 - i - j)) / 40);
+        assert.ok(grade(...at) < 2.71, `Buried ${name} coping at ${at}`);
+      }
+  // In two places the survey already dips to the river behind the west wall.
+  // Lowering the bank may widen those dips by a metre, but not open new ones.
+  // The rail runs near the river, 4.3 m from the landward edge.
+  let landward = 0,
+    flooded = 0;
+  for (const [a, b] of coping.boundary) {
+    const length = Math.hypot(b[0] - a[0], b[1] - a[1]),
+      parts = Math.ceil(length / 0.1);
+    for (let i = 0; i < parts; i++) {
+      const [x, z] = [0, 1].map((k) => a[k] + ((b[k] - a[k]) * (i + 0.5)) / parts);
+      if (sdSurface(rail, x, z) < 3) continue;
+      landward += length / parts;
+      if (grade(x, z) > 0 || grade(x, z, rawMap) <= 0) continue;
+      flooded += length / parts;
+      assert.ok(grade(x, z) > -0.2, `Flooded bank at ${x},${z}`);
+    }
+  }
+  assert.ok(landward > 1300, `Checked only ${landward} m of the ${name} bank`);
+  assert.ok(flooded < 1.5, `River now reaches ${flooded.toFixed(1)} m of the ${name} bank`);
+}
+// Grading changes only heights of vertices beside the promenade. It never
+// raises the survey or adds a steeper slope.
+assert.equal(map.length, rawMap.length);
+const ungraded = Buffer.from(map);
+const steepest = [0, 0];
+let lowered = 0;
+for (let k = 0; k < 768 * 512; k++) {
+  const at = 10 + 6 * k;
+  const drop = rawMap.readInt16LE(at) - map.readInt16LE(at);
+  if (!drop) continue;
+  lowered++;
+  rawMap.copy(ungraded, at, at, at + 2);
+  const x = map.readInt16LE(at - 2) / 10,
+    z = map.readInt16LE(at + 2) / 10;
+  assert.ok(drop > 0 && drop <= 40, `Terrain moved by ${-drop / 10} m at ${x},${z}`);
+  assert.ok(
+    promenadeBanks.some(({coping}) => sdSurface(coping, x, z) < 8 * Math.SQRT2),
+    `Terrain lowered away from the promenade at ${x},${z}`,
+  );
+  for (const n of [1, -1, 768, -768])
+    for (const [i, survey] of [rawMap, map].entries())
+      steepest[i] = Math.max(steepest[i], Math.abs(survey.readInt16LE(at) - survey.readInt16LE(at + 6 * n)));
+}
+assert.ok(ungraded.equals(rawMap), 'Grading changed more than the terrain heights');
+assert.ok(lowered > 0 && lowered < 200, `Lowered ${lowered} vertices`);
+assert.ok(steepest[1] <= steepest[0], 'Grading left a steeper bank');
+// Bridge parts that rest in the surveyed bank must stay seated.
+for (const id of [32, 70, 71, 72, 73, 74, 75, 76, 77]) {
+  const {translation, rotation, scale} = transforms.get(id);
+  const parent = new Matrix4().compose(
+    new Vector3(...translation), new Quaternion(...rotation), new Vector3(...scale),
+  );
+  for (const {matrices} of first.filter((r) => r.op === 5 && r.parent === id && r.geometry === 1))
+    for (let i = 0; i < matrices.length; i += 16) {
+      const pose = new Matrix4().fromArray(matrices, i).premultiply(parent);
+      for (const u of [-0.5, 0.5])
+        for (const v of [-0.5, 0.5]) {
+          const {x, y, z} = new Vector3(u, -0.5, v).applyMatrix4(pose);
+          if (grade(x, z, rawMap) < y) continue;
+          assert.ok(grade(x, z) > y - 0.05, `Bridge ${id} undercut at ${x},${z}`);
+        }
+    }
+}
+
 const finials = capitolMeshes.filter((r) => r.geometry === 47);
 const shellMeshes = capitolMeshes.filter((r) => r.geometry === 45);
 const windows = capitolMeshes.filter((r) => r.geometry === 48);
@@ -603,14 +712,14 @@ function gradeAtEastSteps(east, south) {
     s = 2 * q * w;
   return grade(x + east * c + south * s, z - east * s + south * c) - y;
 }
-function grade(x, z) {
+function grade(x, z, survey = map) {
   const gx = (x + 3070) / 8,
     gz = (z + 2046) / 8;
   const i = Math.floor(gx),
     j = Math.floor(gz),
     u = gx - i,
     v = gz - j;
-  const height = (dx, dz) => map.readInt16LE(10 + 6 * ((j + dz) * 768 + i + dx)) / 10;
+  const height = (dx, dz) => survey.readInt16LE(10 + 6 * ((j + dz) * 768 + i + dx)) / 10;
   return u + v <= 1
     ? height(0, 0) * (1 - u - v) + height(1, 0) * u + height(0, 1) * v
     : height(1, 1) * (u + v - 1) + height(0, 1) * (1 - u) + height(1, 0) * (1 - v);
@@ -1015,7 +1124,9 @@ console.log(
     stems.length +
     ' Capitol trees, ' +
     parked.length +
-    ' parked cars',
+    ' parked cars, ' +
+    lowered +
+    ' terrain vertices lowered',
 );
 await withBrowser(async (browser, modes) => {
   for (const mode of modes.length ? modes : ['auto', 'webgpu', 'webgl2']) {

@@ -1,10 +1,11 @@
-import {gunzipSync} from 'node:zlib';
+import {gunzipSync, gzipSync} from 'node:zlib';
 import {createServer} from 'node:http';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync, readFileSync, writeFileSync, copyFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {build} from 'esbuild';
 import {openScene} from '../scene-session.mjs';
+import {gradeTerrain} from './terrain.mjs';
 
 const here = import.meta.dirname;
 const root = resolve(here, '../../..');
@@ -15,10 +16,33 @@ const kern = process.env.KERN || resolve(dir, 'kern');
 const run = (cmd, args, cwd) => execFileSync(cmd, args, {cwd, stdio: 'inherit'});
 if (!process.env.KERN) run('go', ['build', '-o', kern, './cmd/kern'], root);
 const file = (name) => readFileSync(resolve(here, name));
+copyFileSync(resolve(here, 'kern.mod'), resolve(staging, 'kern.mod'));
+function compile(source) {
+  writeFileSync(resolve(staging, 'main.kern'), source);
+  run(kern, ['build', '--target=wasm32', '--opt=release', '-o', resolve(dir, 'scene.wasm')], staging);
+  return readFileSync(resolve(dir, 'scene.wasm'));
+}
+// Run the first frame of a scene and return its setup records.
+function setup(bytes) {
+  const session = openScene(bytes, {assets: [1]});
+  const step = session.step({width: 1920, height: 1080});
+  step.commit();
+  session.dispose();
+  return step.records;
+}
+const source = file('main.kern').toString();
+// Without its survey tables the scene still emits the promenade. Grade the
+// terrain to that coping, then compile again with plants on the new ground.
+const draft = setup(compile(source));
+const copings = [502, 508].map((id) => draft.find((r) => r.op === 2 && r.id === id));
 // Retain the Capitol and riverwalk patches of the terrain mesh for Kern's grade
 // queries. Each decimetre height uses the same base-80 alphabet as trees.
-const survey = gunzipSync(file('survey.gz'));
-if (survey.readUInt32LE(0) !== 768 * 512) throw Error('Unexpected terrain grid');
+const raw = gunzipSync(file('survey.gz'));
+if (raw.readUInt32LE(0) !== 768 * 512) throw Error('Unexpected terrain grid');
+const survey = gradeTerrain(raw, copings);
+const terrain = gzipSync(survey, {level: 9});
+// The tests compare this copy with the raw survey and the page.
+writeFileSync(resolve(dir, 'survey.gz'), terrain);
 // Base 80 with a replacement for the backslash in a Kern string literal.
 const digit = (n) => (n === 52 ? 'x' : String.fromCharCode(40 + n));
 function pair(n) {
@@ -40,7 +64,7 @@ if (roofs.length % 7 || /[^(-\[\]-x]/.test(roofs)) throw Error('Invalid roof sur
 const trees = file('canopy.txt').toString();
 if (!trees.length || trees.length % 6 || /[^(-\[\]-x]/.test(trees)) throw Error('Invalid canopy survey');
 // Upgrade the old whole-metre bases to exact triangle samples. One unit
-// is 1/80 m (8 m cells, decimetre vertices). Preserve the raw survey.
+// is 1/80 m (8 m cells, decimetre vertices) of the graded terrain.
 const code = (c) => (c === 'x' ? 52 : c.charCodeAt(0) - 40);
 const peaks = [];
 for (let i = 0; i < trees.length; i += 6) {
@@ -62,23 +86,14 @@ for (let i = 0; i < trees.length; i += 6) {
 peaks.sort((a, b) => code(b[6]) - code(a[6]));
 if (peaks.length > 32768) throw Error('Too many canopy peaks for the spatial index');
 const forest = peaks.join('');
-copyFileSync(resolve(here, 'kern.mod'), resolve(staging, 'kern.mod'));
-writeFileSync(
-  resolve(staging, 'main.kern'),
-  file('main.kern')
-    .toString()
+const bytes = compile(
+  source
     .replace(/mechanical\(s,\s*b,\s*""\)/, () => 'mechanical(s,b,"' + roofs + '")')
     .replace(/spillway\(s,\s*""\)/, () => 'spillway(s,"' + banks + '")')
     .replace(/grounds\(s,\s*b,\s*""\)/, () => 'grounds(s,b,"' + heights + '")')
     .replace(/trees\(s,\s*"",\s*data\)/, () => 'trees(s,"' + forest + '",data)'),
 );
-run(kern, ['build', '--target=wasm32', '--opt=release', '-o', resolve(dir, 'scene.wasm')], staging);
-const bytes = readFileSync(resolve(dir, 'scene.wasm'));
-const session = openScene(bytes, {assets: [1]});
-const step = session.step({width: 1920, height: 1080});
-step.commit();
-console.log(bytes.length, 'wasm32 bytes,', step.records.length, 'setup records');
-session.dispose();
+console.log(bytes.length, 'wasm32 bytes,', setup(bytes).length, 'setup records');
 const result = await build({
   absWorkingDir: here,
   entryPoints: ['film.mjs'],
@@ -97,7 +112,7 @@ const result = await build({
       ),
     ),
     SCENE_BYTES: JSON.stringify(bytes.toString('base64')),
-    MAP_BYTES: JSON.stringify(file('survey.gz').toString('base64')),
+    MAP_BYTES: JSON.stringify(terrain.toString('base64')),
     SCORE: JSON.stringify('data:audio/mpeg;base64,' + file('freefall.mp3').toString('base64')),
     SKY_BYTES: JSON.stringify(file('sky.hdr').toString('base64')),
     IR: JSON.stringify('data:image/jpeg;base64,' + file('infrared.jpg').toString('base64')),
