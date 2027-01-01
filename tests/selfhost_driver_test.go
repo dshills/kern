@@ -352,3 +352,24 @@ func TestSelfhostHelp(t *testing.T) {
 	run(2, "unknown", "--help")
 	run(2, "help", "dev", "extra")
 }
+
+func TestSelfhostStackEnvironment(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern","stack_bytes":3145728}`)
+	write("app.kern", "module m\nfunc main() { print_u64(u64(thread.stack_bytes())) }\n")
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ value, want string }{
+		{"0002097152", "2097152"},
+		{"00002097152", "3145728"}, // RB1 accepts at most ten decimal digits.
+	} {
+		cmd := exec.Command(frontBinary(t), "run", "--engine=interp")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "KERN_STACK_BYTES="+tt.value)
+		if out, err := cmd.Output(); err != nil || string(out) != tt.want {
+			t.Fatalf("KERN_STACK_BYTES=%s: %v, got %q, want %q", tt.value, err, out, tt.want)
+		}
+	}
+}
