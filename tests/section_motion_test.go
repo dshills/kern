@@ -1,13 +1,19 @@
 package tests
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dshills/kern/compiler/backend/native"
 )
@@ -388,6 +394,12 @@ type motionResult struct {
 // motionRun cuts solids[i] by every plane in planes[i].
 func motionRun(t *testing.T, solids []motionSolid, planes [][]motionPlane) [][]motionResult {
 	t.Helper()
+	out := runEdgesProgram(t, motionDriver, motionInput(solids, planes))
+	return motionRead(t, solids, planes, strings.Split(strings.TrimRight(out, "\n"), "\n"))
+}
+
+// motionInput is what motionDriver reads.
+func motionInput(solids []motionSolid, planes [][]motionPlane) string {
 	var input strings.Builder
 	number := func(x float64) {
 		input.WriteString(strconv.FormatFloat(x, 'f', -1, 64))
@@ -422,7 +434,12 @@ func motionRun(t *testing.T, solids []motionSolid, planes [][]motionPlane) [][]m
 			number(p.tolerance)
 		}
 	}
-	lines := strings.Split(strings.TrimRight(runEdgesProgram(t, motionDriver, input.String()), "\n"), "\n")
+	return input.String()
+}
+
+// motionRead parses the lines that motionDriver prints, one for each plane.
+func motionRead(t *testing.T, solids []motionSolid, planes [][]motionPlane, lines []string) [][]motionResult {
+	t.Helper()
 	var out [][]motionResult
 	for i, s := range solids {
 		var results []motionResult
@@ -843,5 +860,144 @@ func TestSectionContourAlignments(t *testing.T) {
 			t.Errorf("%s, %s: %d paths, %d loops, %d cancelled, %d junctions, area %.9f, want %d loops, %d cancelled, %d junctions, area %.9f",
 				c.solid.name, c.what, r.paths, r.loops, r.cancelled, r.junctions, r.area(), c.loops, c.cancelled, c.junctions, c.area)
 		}
+	}
+}
+
+// motionExact is motionDriver with a second line for each plane: the
+// coordinates of the segments, as text that reads back as the same numbers.
+// contourPrint cuts off what is below 2^-40, so it cannot show that two
+// compilers agree on a coordinate smaller than 2^-17.
+func motionExact(t *testing.T) string {
+	t.Helper()
+	const call = "put_result(r, paths.as_view(), results.as_view())\n"
+	if strings.Count(motionDriver, call) != 1 {
+		t.Fatal("motionDriver does not call put_result once")
+	}
+	return strings.Replace(motionDriver, call, `{
+                    put_result(r, paths.as_view(), results.as_view())
+                    put_exact(results.as_view()[0usize:r.count])
+                }
+`, 1) + `
+func put_exact(segments: view[]section.Segment) {
+    text := str.String.new()
+    for s in segments {
+        for c in [s.start.x, s.start.y, s.start.z, s.end.x, s.end.y, s.end.z] {
+            text.push_f64(f64(c))
+            text.push(32u8)
+        }
+    }
+    print_str(text.as_view())
+    println()
+}
+`
+}
+
+// TestSectionContourMotionSelfhost runs a few of the sections through the
+// self-hosted compiler. Every bit must be as from the Go one, whose results
+// are checked here against the boxes.
+func TestSectionContourMotionSelfhost(t *testing.T) {
+	front := frontBinary(t)
+	// Full boxes touch only along edges and at corners.
+	checkers := motionBlock("checkers", motionThree, func(c [3]int) bool { return (c[0]+c[1]+c[2])%2 == 1 })
+	all := motionSolids()
+	frame, tunnels := all[1], all[4]
+	sheared := tunnels
+	sheared.name, sheared.seams, sheared.shear = "tunnels sheared", true, motionShear{xy: 1, xz: 1, yz: 2}
+	// This one only has the plane next to its first edge, x = z = 0.
+	const near = 0x1p-44
+	washer := all[0]
+	washer.name, washer.lines = "washer near 0", [3][]float64{{0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1}}
+	solids := []motionSolid{frame, checkers, tunnels, sheared, washer}
+	var planes [][]motionPlane
+	for _, s := range solids[:4] {
+		var list []motionPlane
+		for _, n := range []motionVec{{1, 0, 0}, {1, 0, 2}, {1, -2, 1}} {
+			d := n.dot(s.at([3]int{1, 1, 2}))
+			for _, by := range []float64{0, 0x1p-12, -0x1p-12, 0x1p-34} {
+				list = append(list, motionPlane{n, d + by, 0x1p-30}, motionPlane{motionVec{-n[0], -n[1], -n[2]}, -d - by, 0x1p-30})
+			}
+		}
+		planes = append(planes, list)
+	}
+	planes = append(planes, []motionPlane{{motionVec{1, 0, 1}, near, 0}})
+
+	program, input := motionExact(t), motionInput(solids, planes)
+	want := runEdgesProgram(t, program, input)
+	var printed, exact []string
+	for i, line := range strings.Split(strings.TrimSuffix(want, "\n"), "\n") {
+		if i%2 == 0 {
+			printed = append(printed, line)
+		} else {
+			exact = append(exact, line)
+		}
+	}
+	holes, junctions, flat := 0, 0, 0
+	results := motionRead(t, solids, planes, printed)
+	for i, s := range solids {
+		for j, r := range results[i] {
+			p := planes[i][j]
+			w := s.expect(p)
+			if math.Abs(r.area()-w.area) > 1e-4 || r.coplanar != w.coplanar || w.exact && (r.junctions != w.junctions || r.cancelled != 0) {
+				t.Fatalf("%s %+v: area %.9f, %d coplanar, %d junctions, %d cancelled, want %+v", s.name, p, r.area(), r.coplanar, r.junctions, r.cancelled, w)
+			}
+			holes, junctions, flat = holes+w.holes, junctions+r.junctions, flat+r.coplanar
+		}
+	}
+	if holes == 0 || junctions == 0 || flat == 0 {
+		t.Fatalf("%d holes, %d junctions and %d coplanar, want some of each", holes, junctions, flat)
+	}
+
+	// Next to the edge the section is a strip between x = near and z = near.
+	// contourPrint shows both sides of it as one line.
+	strip := results[4][0]
+	x := strings.Fields(exact[len(exact)-1])
+	if strip.loops != 1 || strip.paths != 1 || len(x) != 6*strip.count {
+		t.Fatalf("near 0: %+v, %v", strip, x)
+	}
+	sides := map[[2]float64]bool{}
+	for i := 0; i < len(x); i += 3 {
+		a, errA := strconv.ParseFloat(x[i], 64)
+		c, errC := strconv.ParseFloat(x[i+2], 64)
+		if errA != nil || errC != nil || a < 0 || c < 0 || a+c != near {
+			t.Fatalf("near 0: %v is not on the plane", x[i:i+3])
+		}
+		sides[[2]float64{a, c}] = true
+	}
+	if !sides[[2]float64{near, 0}] || !sides[[2]float64{0, near}] {
+		t.Fatalf("near 0: a side is missing: %v", x)
+	}
+
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "driver.kern")
+	if err := os.WriteFile(path, []byte(program), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, opt := range []string{"debug", "release"} {
+		t.Run(opt, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			exe := filepath.Join(t.TempDir(), "driver")
+			build := exec.CommandContext(ctx, front, "build", "--human", "--opt="+opt, "-o", exe, path)
+			build.Env = append(os.Environ(), "KERN_ROOT="+root)
+			if out, err := build.CombinedOutput(); err != nil {
+				t.Fatalf("build: %v\n%s", err, out)
+			}
+			cmd := exec.CommandContext(ctx, exe)
+			cmd.Stdin = strings.NewReader(input)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, stderr.String())
+			}
+			if got := string(out); got != want {
+				i := firstDiff(want, got)
+				t.Fatalf("mismatch at %d: want %q, got %q", i, around(want, i), around(got, i))
+			}
+		})
 	}
 }
