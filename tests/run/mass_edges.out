@@ -1,0 +1,29 @@
+total 3
+empty area 0 volume 0 no centroid
+no triangles area 0 volume 0 no centroid
+sheet area 4 volume 0 no centroid
+two-sided sheet area 8 volume 0 no centroid
+a point area 0 volume 0 no centroid
+a line area 0 volume 0 no centroid
+tilted sheet volume 0 no centroid
+cube area 24 volume 8 centroid 1 1 1
+cube with thin triangles area 24 volume 8 centroid 1 1 1
+cube and unused vertices area 24 volume 8 centroid 1 1 1
+cancelled cubes area 48 volume 0 no centroid
+thin plate area 2.0000000037252903 volume 9.313225746154785e-10 centroid 0.5 0.5 4.656612873077393e-10
+too thin area 2.0000000000001137 volume 0 no centroid
+tiny cube true
+two indices Length
+index at the count Index
+greatest index Index
+no vertices Index
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+not finite NonFinite
+any normal area 2 volume 0 no centroid

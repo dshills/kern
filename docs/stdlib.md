@@ -815,6 +815,7 @@ write into a caller-owned buffer instead.
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals, tangents and quality checks](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
+| `std/mass` | Hosted & freestanding | [Surface area, signed volume and centroid](mass.md) of closed, consistently wound triangle meshes. |
 | `std/edges` | Hosted & freestanding | [Mesh edges and silhouettes](edges.md) with optional vertex welding and reusable adjacency for moving cameras. |
 | `std/projectshadow` | Hosted & freestanding | [Planar shadows](projectshadow.md) from convex polygons with directional lighting, clipping and coverage in caller-owned storage. |
 | `std/triangulate` | Hosted & freestanding | [Triangulation](triangulate.md) for simple concave polygons in either winding, retaining collinear boundary vertices. |

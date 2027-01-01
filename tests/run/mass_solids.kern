@@ -1,0 +1,160 @@
+//! phase: 6
+//! expect: output mass_solids
+// std/mass against solids with known answers: moved, scaled, turned inside
+// out, hollow, concave and in separate pieces.
+module t
+import "std/geometry"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.uniform(0.0f32)) }
+
+func measured(vertices: view[]scene.Vertex, indices: view[]u32) -> mass.Mass {
+    match mass.measure(vertices, indices) {
+        Ok(m) => return m
+        Err(e) => trap()
+    }
+}
+
+// near allows a relative error of 1e-14.
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) <= 0.00000000000001f64 * math.abs(b) }
+
+// is compares the centroid within 1e-14 of size.
+func is(m: mass.Mass, area: f64, volume: f64, c: geometry.Vec3, size: f64) -> bool {
+    match m.centroid {
+        Some(d) => return near(m.area, area) && near(m.volume, volume) && d.subtract(c).length() <= 0.00000000000001f64 * size
+        None => return false
+    }
+}
+
+// block is a box between two corners. Bit 0 of a vertex number is its x.
+func block(low: scene.Vec3, high: scene.Vec3) -> [8]scene.Vertex {
+    return [
+        at(low.x, low.y, low.z), at(high.x, low.y, low.z), at(low.x, high.y, low.z), at(high.x, high.y, low.z),
+        at(low.x, low.y, high.z), at(high.x, low.y, high.z), at(low.x, high.y, high.z), at(high.x, high.y, high.z)
+    ]
+}
+
+func sides() -> [36]u32 {
+    return [
+        1u32, 3u32, 7u32, 1u32, 7u32, 5u32, 0u32, 4u32, 6u32, 0u32, 6u32, 2u32, 2u32, 6u32, 7u32, 2u32, 7u32, 3u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 4u32, 5u32, 7u32, 4u32, 7u32, 6u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32
+    ]
+}
+
+// reverse turns every triangle over, by exchanging its first and last corner.
+func reverse(indices: edit[]u32) {
+    for t in 0usize..len(indices) / 3usize {
+        a := indices[3usize * t]
+        indices[3usize * t] = indices[3usize * t + 2usize]
+        indices[3usize * t + 2usize] = a
+    }
+}
+
+// A tetrahedron with three edges of length s along the axes from p.
+func corner(p: scene.Vec3, s: f32) -> [4]scene.Vertex {
+    return [at(p.x, p.y, p.z), at(p.x + s, p.y, p.z), at(p.x, p.y + s, p.z), at(p.x, p.y, p.z + s)]
+}
+
+func corner_sides() -> [12]u32 { return [0u32, 2u32, 1u32, 0u32, 1u32, 3u32, 0u32, 3u32, 2u32, 1u32, 2u32, 3u32] }
+
+func measure_corner(p: scene.Vec3, s: f32) -> mass.Mass {
+    vertices := corner(p, s)
+    indices := corner_sides()
+    return measured(vertices, indices)
+}
+
+func corner_is(p: scene.Vec3, s: f32) -> bool {
+    k := f64(s)
+    q := k * 0.25f64
+    c := mesh.wide(p).add(geometry.vec3(q, q, q))
+    return is(measure_corner(p, s), k * k * (1.5f64 + sqrt(3.0f64) * 0.5f64), k * k * k / 6.0f64, c, k)
+}
+
+func main() -> i32 {
+    faces := sides()
+    o := scene.uniform(0.0f32)
+    box := block(o, scene.xyz(2.0f32, 3.0f32, 4.0f32))
+    check("box", is(measured(box, faces), 52.0f64, 24.0f64, geometry.vec3(1.0f64, 1.5f64, 2.0f64), 4.0f64))
+    check("tetrahedron", corner_is(o, 1.0f32))
+
+    // A square pyramid, 4 wide and 3 high. Its centroid is a quarter of the
+    // way up, and its slant height is sqrt(13).
+    pyramid := [at(-2.0f32, -2.0f32, 0.0f32), at(2.0f32, -2.0f32, 0.0f32), at(2.0f32, 2.0f32, 0.0f32), at(-2.0f32, 2.0f32, 0.0f32), at(0.0f32, 0.0f32, 3.0f32)]
+    slopes := [0u32, 2u32, 1u32, 0u32, 3u32, 2u32, 0u32, 1u32, 4u32, 1u32, 2u32, 4u32, 2u32, 3u32, 4u32, 3u32, 0u32, 4u32]
+    check("pyramid", is(measured(pyramid, slopes), 16.0f64 + 8.0f64 * sqrt(13.0f64), 16.0f64, geometry.vec3(0.0f64, 0.0f64, 0.75f64), 4.0f64))
+
+    // An octahedron with its corners 2 from the centre (5, 6, 7).
+    octahedron := [at(7.0f32, 6.0f32, 7.0f32), at(3.0f32, 6.0f32, 7.0f32), at(5.0f32, 8.0f32, 7.0f32), at(5.0f32, 4.0f32, 7.0f32), at(5.0f32, 6.0f32, 9.0f32), at(5.0f32, 6.0f32, 5.0f32)]
+    eight := [0u32, 2u32, 4u32, 2u32, 1u32, 4u32, 1u32, 3u32, 4u32, 3u32, 0u32, 4u32, 2u32, 0u32, 5u32, 1u32, 2u32, 5u32, 3u32, 1u32, 5u32, 0u32, 3u32, 5u32]
+    check("octahedron", is(measured(octahedron, eight), 16.0f64 * sqrt(3.0f64), 32.0f64 / 3.0f64, geometry.vec3(5.0f64, 6.0f64, 7.0f64), 2.0f64))
+
+    // An L of three unit squares, 1 high. The corner at (1, 1) is concave.
+    var bend: [12]scene.Vertex = zero()
+    outline := [[0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32]]
+    for i in 0usize..6usize {
+        bend[i] = at(outline[i][0usize], outline[i][1usize], 0.0f32)
+        bend[i + 6usize] = at(outline[i][0usize], outline[i][1usize], 1.0f32)
+    }
+    var walls: [60]u32 = zero()
+    for i in 0u32..6u32 {
+        j := (i + 1u32) % 6u32
+        wall := [i, j, j + 6u32, i, j + 6u32, i + 6u32]
+        for k in 0usize..6usize { walls[6usize * usize(i) + k] = wall[k] }
+    }
+    // Seen from above. Corner 3 sees all the others.
+    cap := [3u32, 4u32, 5u32, 3u32, 5u32, 0u32, 3u32, 0u32, 1u32, 3u32, 1u32, 2u32]
+    for k in 0usize..12usize {
+        walls[36usize + k] = cap[k] + 6u32
+        walls[48usize + k] = cap[11usize - k]
+    }
+    check("concave", is(measured(bend, walls), 14.0f64, 3.0f64, geometry.vec3(5.0f64 / 6.0f64, 5.0f64 / 6.0f64, 0.5f64), 2.0f64))
+
+    // A box with a hollow, whose walls are wound the other way, and then the
+    // same with a second solid in place of the hollow.
+    var pair: [16]scene.Vertex = zero()
+    var both: [72]u32 = zero()
+    outer := block(o, scene.uniform(4.0f32))
+    inner := block(scene.uniform(1.0f32), scene.uniform(2.0f32))
+    apart := block(scene.xyz(10.0f32, 0.0f32, 0.0f32), scene.xyz(12.0f32, 4.0f32, 4.0f32))
+    for i in 0usize..8usize {
+        pair[i] = outer[i]
+        pair[i + 8usize] = inner[i]
+    }
+    for i in 0usize..36usize {
+        both[i] = faces[i]
+        both[i + 36usize] = faces[i] + 8u32
+    }
+    reverse(both[36usize:72usize])
+    c := (64.0f64 * 2.0f64 - 1.5f64) / 63.0f64
+    check("hollow", is(measured(pair, both), 102.0f64, 63.0f64, geometry.vec3(c, c, c), 4.0f64))
+    reverse(both[36usize:72usize])
+    for i in 0usize..8usize { pair[i + 8usize] = apart[i] }
+    check("two pieces", is(measured(pair, both), 160.0f64, 96.0f64, geometry.vec3(5.0f64, 2.0f64, 2.0f64), 12.0f64))
+
+    // Moving a solid changes nothing but its centroid. 2^22 leaves two bits
+    // for the unit, so these positions are exact.
+    far := 4194304.0f32
+    still := measure_corner(o, 1.0f32)
+    moved := measure_corner(scene.xyz(far, -far, far), 1.0f32)
+    check("far away", corner_is(scene.xyz(far, -far, far), 1.0f32))
+    check("far away, same bits", moved.area == still.area && moved.volume == still.volume)
+
+    // Scaling by powers of two, to both ends of the f32 range.
+    check("tiny", corner_is(o, 0.0000000000000000000000000000000000000000000014012984643f32))
+    check("huge", corner_is(o, 170141183460469231731687303715884105728.0f32))
+    greatest := 340282346638528859811704183484516925440.0f32
+    side := 2.0f64 * f64(greatest)
+    world := block(scene.uniform(-greatest), scene.uniform(greatest))
+    check("greatest", is(measured(world, faces), 6.0f64 * side * side, side * side * side, geometry.vec3(0.0f64, 0.0f64, 0.0f64), side))
+
+    // Inside out.
+    reverse(slopes)
+    m := measured(pyramid, slopes)
+    check("reversed", is(m, 16.0f64 + 8.0f64 * sqrt(13.0f64), -16.0f64, geometry.vec3(0.0f64, 0.0f64, 0.75f64), 4.0f64))
+    return 0i32
+}

@@ -1,0 +1,136 @@
+// std/mass: the surface area, signed volume and centroid of an indexed
+// triangle mesh.
+// Imported with `import "std/mass"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes. Arithmetic is f64, wide enough that no finite f32 mesh
+// overflows or underflows it.
+//
+//     m := mass.measure(vertices, indices)?
+//     match m.centroid {
+//         Some(c) => balance(c, density * m.volume)
+//         None => flat()
+//     }
+//
+// The area is that of any triangles. The volume and centroid are those of a
+// solid of uniform density, and have a meaning only if the mesh is
+//   - closed: every edge is shared, so that no side is open, and
+//   - consistently wound: neighbours run along their shared edge in opposite
+//     directions.
+// measure does not check either one. Without them it still returns numbers,
+// but the volume and centroid may depend on the choice of reference point.
+// std/edges finds open and flipped edges.
+//
+// Conventions:
+//   - Three indices make a triangle, counter-clockwise seen from outside, as
+//     in std/mesh. The volume is then positive. It is negative for a mesh
+//     that is inside out, whose area and centroid are the same.
+//   - Positions alone decide the result. Vertices need not be welded, and
+//     normals are ignored.
+//   - No triangle is skipped. A thin one adds what little it has, and leaving
+//     it out would open the mesh.
+module mass
+
+import "std/geometry"
+import "std/mesh"
+import "std/scene"
+
+// Mass is the result of measure, in the units of the positions. Multiply the
+// volume by a density to get a mass.
+struct Mass {
+    area: f64  // of every triangle, counted on one side
+    volume: f64  // negative if the mesh is inside out; 0 exactly when centroid is None
+    centroid: Option[geometry.Vec3]  // the centre of the solid, not of its surface or its vertices
+}
+
+// cutoff is 2^-40. A volume this small beside the sum of its parts' sizes
+// may be mostly rounding, and dividing by it would put the centroid anywhere.
+const cutoff: f64 = 0.0000000000009094947017729282379150390625f64
+
+// Total is a running sum that keeps what each addition rounds away, to reduce
+// accumulated rounding error.
+struct Total { value: f64; residual: f64 }
+
+impl Total {
+    func new() -> Total { return Total { value: 0.0f64, residual: 0.0f64 } }
+
+    // add is Knuth's TwoSum, which needs no order of size.
+    func add(edit self, x: f64) {
+        value := self.value + x
+        applied := value - self.value
+        self.residual = self.residual + ((self.value - (value - applied)) + (x - applied))
+        self.value = value
+    }
+
+    func sum(view self) -> f64 { return self.value + self.residual }
+}
+
+// middle is the centre of the box around the vertices that indices names.
+// Others must not move it. indices is valid and not empty.
+func middle(vertices: view[]scene.Vertex, indices: view[]u32) -> geometry.Vec3 {
+    low := mesh.wide(vertices[usize(indices[0usize])].position)
+    high := low
+    for i in indices {
+        p := mesh.wide(vertices[usize(i)].position)
+        if p.x < low.x { low.x = p.x }
+        if p.y < low.y { low.y = p.y }
+        if p.z < low.z { low.z = p.z }
+        high = geometry.vec3(mesh.larger(high.x, p.x), mesh.larger(high.y, p.y), mesh.larger(high.z, p.z))
+    }
+    return low.add(high).scale(0.5f64)
+}
+
+// measure adds up the triangles. For the volume, each one makes a
+// tetrahedron with a point in the middle of the mesh, so a mesh far from the
+// origin loses nothing to the distance.
+//
+// The volume is 0 and the centroid None if there is no solid: no triangles,
+// a flat mesh, a sheet with two sides, or parts that cancel. The same goes
+// for a volume too small to tell from rounding, such as that of a plate less
+// than about 1e-12 as thick as it is wide.
+//
+// Errors are those of mesh.quality: Length, Index, NonFinite or Capacity,
+// never Normal. All vertices must be finite, used or not.
+func measure(vertices: view[]scene.Vertex, indices: view[]u32) -> Result[Mass, mesh.Error] {
+    mesh.check_quality(vertices, indices)?
+    if len(indices) == 0usize { return Ok(Mass { area: 0.0f64, volume: 0.0f64, centroid: None }) }
+    origin := middle(vertices, indices)
+    area := Total.new()
+    volume := Total.new()
+    x := Total.new()
+    y := Total.new()
+    z := Total.new()
+    size := 0.0f64
+    for t in 0usize..len(indices) / 3usize {
+        p := mesh.wide(vertices[usize(indices[3usize * t])].position)
+        q := mesh.wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        r := mesh.wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        // The edges come from the positions, not from a, b and c, so the area
+        // does not depend on origin. Crossing edges rather than corners keeps
+        // the error of a small triangle small.
+        ab := q.subtract(p)
+        ac := r.subtract(p)
+        normal := ab.cross(ac)
+        area.add(normal.length())
+        // Six times the volume of the tetrahedron, whose centroid is a
+        // quarter of the sum of its corners.
+        a := p.subtract(origin)
+        sixfold := a.dot(normal)
+        corners := a.add(q.subtract(origin)).add(r.subtract(origin))
+        volume.add(sixfold)
+        x.add(sixfold * corners.x)
+        y.add(sixfold * corners.y)
+        z.add(sixfold * corners.z)
+        // |a| |ab| |ac| bounds sixfold, and the rounding in it.
+        size = size + sqrt(a.dot(a) * ab.dot(ab) * ac.dot(ac))
+    }
+    m := Mass { area: area.sum() * 0.5f64, volume: 0.0f64, centroid: None }
+    total := volume.sum()
+    if mesh.larger(total, -total) > cutoff * size {
+        m.volume = total / 6.0f64
+        m.centroid = Some(origin.add(geometry.vec3(x.sum(), y.sum(), z.sum()).over(4.0f64 * total)))
+    }
+    return Ok(m)
+}

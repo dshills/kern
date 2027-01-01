@@ -1,0 +1,13 @@
+box true
+tetrahedron true
+pyramid true
+octahedron true
+concave true
+hollow true
+two pieces true
+far away true
+far away, same bits true
+tiny true
+huge true
+greatest true
+reversed true

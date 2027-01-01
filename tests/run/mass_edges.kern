@@ -1,0 +1,172 @@
+//! phase: 6
+//! expect: output mass_edges
+// std/mass without a solid to measure: nothing at all, open, flat and
+// cancelling meshes, the cutoff for thin ones, and rejected inputs.
+module t
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/str"
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.uniform(0.0f32)) }
+
+func put(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+}
+
+func show(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32) {
+    print_str(label)
+    match mass.measure(vertices, indices) {
+        Ok(m) => {
+            print_str(" area ")
+            put(m.area)
+            print_str(" volume ")
+            put(m.volume)
+            match m.centroid {
+                Some(c) => {
+                    print_str(" centroid ")
+                    put(c.x)
+                    print_str(" ")
+                    put(c.y)
+                    print_str(" ")
+                    put(c.z)
+                }
+                None => print_str(" no centroid")
+            }
+        }
+        Err(e) => {
+            match e {
+                Length => print_str(" Length")
+                Index => print_str(" Index")
+                NonFinite => print_str(" NonFinite")
+                Normal => print_str(" Normal")
+                Capacity => print_str(" Capacity")
+            }
+        }
+    }
+    println()
+}
+
+func block(w: f32, h: f32) -> [8]scene.Vertex {
+    return [
+        at(0.0f32, 0.0f32, 0.0f32), at(w, 0.0f32, 0.0f32), at(0.0f32, w, 0.0f32), at(w, w, 0.0f32),
+        at(0.0f32, 0.0f32, h), at(w, 0.0f32, h), at(0.0f32, w, h), at(w, w, h)
+    ]
+}
+
+func main() -> i32 {
+    // A running total keeps what is too small for its value.
+    total := mass.Total.new()
+    total.add(1152921504606846976.0f64)
+    for i in 0usize..3usize { total.add(1.0f64) }
+    total.add(-1152921504606846976.0f64)
+    print_str("total ")
+    put(total.sum())
+    println()
+
+    var nothing: [0]scene.Vertex = zero()
+    var none: [0]u32 = zero()
+    square := [at(0.0f32, 0.0f32, 0.0f32), at(2.0f32, 0.0f32, 0.0f32), at(2.0f32, 2.0f32, 0.0f32), at(0.0f32, 2.0f32, 0.0f32)]
+    show("empty", nothing, none)
+    show("no triangles", square, none)
+    corners1 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    show("sheet", square, corners1)
+    corners2 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 2u32, 1u32, 0u32, 3u32, 2u32, 0u32]
+    show("two-sided sheet", square, corners2)
+    corners3 := [1u32, 1u32, 1u32]
+    show("a point", square, corners3)
+    line := [at(0.1f32, 0.1f32, 0.1f32), at(0.2f32, 0.2f32, 0.2f32), at(0.7f32, 0.7f32, 0.7f32)]
+    corners4 := [0u32, 1u32, 2u32]
+    show("a line", line, corners4)
+
+    // A two-sided sheet with no zero coordinate, whose back names its
+    // corners in another order, so that the two sides round differently.
+    tilted := [at(0.1f32, 0.7f32, 0.3f32), at(0.9f32, 0.2f32, 0.6f32), at(0.4f32, 0.8f32, -0.5f32), at(-0.3f32, 0.55f32, 0.15f32)]
+    corners5 := [0u32, 1u32, 2u32, 1u32, 0u32, 2u32, 0u32, 2u32, 3u32, 3u32, 2u32, 0u32]
+    match mass.measure(tilted, corners5) {
+        Ok(m) => {
+            print_str("tilted sheet volume ")
+            put(m.volume)
+            match m.centroid {
+                Some(c) => print_str(" centroid\n")
+                None => print_str(" no centroid\n")
+            }
+        }
+        Err(e) => trap()
+    }
+
+    faces := [
+        1u32, 3u32, 7u32, 1u32, 7u32, 5u32, 0u32, 4u32, 6u32, 0u32, 6u32, 2u32, 2u32, 6u32, 7u32, 2u32, 7u32, 3u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 4u32, 5u32, 7u32, 4u32, 7u32, 6u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32
+    ]
+    cube := block(2.0f32, 2.0f32)
+    show("cube", cube, faces)
+    // Triangles without area, at a corner, along an edge and across a face.
+    var more: [45]u32 = zero()
+    for i in 0usize..36usize { more[i] = faces[i] }
+    extra := [0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 7u32, 7u32, 1u32]
+    for i in 0usize..9usize { more[36usize + i] = extra[i] }
+    show("cube with thin triangles", cube, more)
+    // Unused vertices far away, first and last, do not move the reference.
+    var spare: [10]scene.Vertex = zero()
+    var shifted: [36]u32 = zero()
+    for i in 0usize..8usize { spare[i + 1usize] = cube[i] }
+    for i in 0usize..36usize { shifted[i] = faces[i] + 1u32 }
+    spare[0usize] = at(340282346638528859811704183484516925440.0f32, 0.0f32, 0.0f32)
+    spare[9usize] = at(0.0f32, -340282346638528859811704183484516925440.0f32, 0.0f32)
+    show("cube and unused vertices", spare, shifted)
+    // The same cube twice, once inside out.
+    var twice: [72]u32 = zero()
+    for i in 0usize..36usize {
+        twice[i] = faces[i]
+        twice[71usize - i] = faces[i]
+    }
+    show("cancelled cubes", cube, twice)
+    // 2^-30 thick, and then 2^-45, below the cutoff.
+    plate6 := block(1.0f32, 0.000000000931322574615478515625f32)
+    show("thin plate", plate6, faces)
+    plate7 := block(1.0f32, 0.00000000000002842170943040400743484497f32)
+    show("too thin", plate7, faces)
+    // Any scale has the same cutoff.
+    tiny := 0.000000000000000000000000000000000000011754943508222875f32
+    plate8 := block(tiny, tiny)
+    match mass.measure(plate8, faces) {
+        Ok(m) => {
+            k := f64(tiny)
+            print_str("tiny cube ")
+            print_bool(math.abs(m.volume / (k * k * k) - 1.0f64) < 0.00000000000001f64)
+            println()
+        }
+        Err(e) => trap()
+    }
+
+    corners9 := [0u32, 1u32]
+    show("two indices", square, corners9)
+    corners10 := [0u32, 1u32, 4u32]
+    show("index at the count", square, corners10)
+    corners11 := [0u32, 1u32, 4294967295u32]
+    show("greatest index", square, corners11)
+    corners12 := [0u32, 0u32, 0u32]
+    show("no vertices", nothing, corners12)
+    infinity := 1.0f32 / 0.0f32
+    for bad in [infinity, -infinity, infinity - infinity] {
+        for axis in 0usize..3usize {
+            spoiled := square
+            p := [0.0f32, 0.0f32, 0.0f32]
+            p[axis] = bad
+            // Vertex 3 is not in the triangle.
+            spoiled[3usize] = at(p[0usize], p[1usize], p[2usize])
+            corners13 := [0u32, 1u32, 2u32]
+            show("not finite", spoiled, corners13)
+        }
+    }
+    // Normals do not matter.
+    infinite := square
+    infinite[0usize].normal = scene.uniform(infinity)
+    corners14 := [0u32, 1u32, 2u32]
+    show("any normal", infinite, corners14)
+    return 0i32
+}
