@@ -136,6 +136,23 @@ async function controls(browser, mode, expected) {
   await page.getByRole('radio',{name:'Engraving'}).click();
   assert.ok((await look(page,contours)).png.equals(first.png),'pointer and controls agree');
 
+  // Dragging over a selectable part must change only the camera.
+  await page.mouse.move(bounds.x+bounds.width/2+40,bounds.y+bounds.height/2-270);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x+bounds.width/2+135,bounds.y+bounds.height/2-190,{steps:4});
+  await page.mouse.up();
+  const rotated = await look(page,contours);
+  drawnAs(rotated,0,label+' rotated');
+  assert.ok(!rotated.png.equals(first.png),'orbit changes the view');
+  await page.mouse.wheel(0,-120);
+  assert.ok(!(await look(page,contours)).png.equals(rotated.png),'wheel zooms');
+  await page.locator('#reset').click();
+  assert.ok((await look(page,contours)).png.equals(first.png),'reset restores the scene camera');
+  await page.locator('#pbr').check();
+  assert.ok(!(await look(page,contours,label+'-pbr')).png.equals(first.png),'PBR changes shading');
+  await page.locator('#pbr').uncheck();
+  assert.ok((await look(page,contours)).png.equals(first.png),'diffuse restored');
+
   // Resize while paused. Tall pictures must still show all of the parts.
   await page.getByRole('button',{name:'Take apart'}).click();
   for (const [width,height] of [[1024,768],[844,390],[768,1024],[390,844],[320,568]]) {

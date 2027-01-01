@@ -1,4 +1,5 @@
 import {openScene} from '../../scene-session.mjs';
+import {createOrbit} from '../orbit.mjs';
 import {pick} from '../pick.mjs';
 import {directFrame} from '../frame.mjs';
 import {createRenderer} from '../renderer.mjs';
@@ -26,7 +27,7 @@ const stage = $('stage'), root = document.documentElement;
 const radios = [...document.querySelectorAll('input[name=style]')];
 const mode = new URLSearchParams(location.search).get('renderer') || 'auto';
 
-let session, renderer, canvas, pending, last, stopped = false;
+let orbit, session, renderer, canvas, pending, last, stopped = false;
 let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
 let dirty = true; // The picture needs a step even while paused.
 let style = 0, apart = false, picks = [], recoveries = [];
@@ -37,6 +38,7 @@ function stop(error) {
   stopped = true;
   cancelAnimationFrame(pending);
   renderer?.dispose();
+  orbit?.dispose();
   session?.dispose();
   stage.replaceChildren();
   for (const control of document.querySelectorAll('button,fieldset')) control.disabled = true;
@@ -81,14 +83,15 @@ function tint(delta) {
 }
 
 function draw() {
-  const {width,height} = canvas, {objects,environment,camera} = session.registry;
-  const picture = directFrame({objects,environment,camera:cameraFor(camera,width/height,opened)},width,height,renderer.backend);
+  const {width,height} = canvas, {objects,environment,camera} = orbit.view(session.registry);
+  const picture = directFrame({objects,environment,camera:cameraFor(camera,width/height,opened)},width,height,renderer.backend,
+    {shading:$('pbr').checked ? 'pbr' : 'diffuse'});
   try { renderer.draw({...picture,background:sheet}); }
   catch (error) { recover(error).catch(stop); }
 }
 
 function step(delta, pick) {
-  const {width,height} = canvas, {camera} = session.registry;
+  const {width,height} = canvas, {camera} = orbit.view(session.registry);
   session.step({width,height,delta,pick,resize:dirty,
     eye:camera ? eyeFor(camera,width/height,opened) : undefined,target:camera?.target}).commit();
   dirty = false;
@@ -125,6 +128,8 @@ async function connect(selection) {
   // The renderer listens first, so this draw finds it closed and recovers,
   // even while paused. WebGPU reports a lost device only to the next draw.
   canvas.addEventListener('webglcontextlost',event => { if (!stopped && renderer && event.target === canvas) draw(); });
+  if (orbit) orbit.connect(canvas);
+  else orbit = createOrbit(canvas,{onChange:invalidate,onTap,resetButton:$('reset'),minDistance:5,maxDistance:36});
   stage.replaceChildren(canvas);
   $('status').textContent = names[renderer.backend];
   $('reason').textContent = result.fallback ? 'WebGPU did not start, so this is the fallback. '+result.fallback.message+'.' : '';
@@ -159,18 +164,16 @@ function select(hit) {
   request();
 }
 
-stage.addEventListener('click',event => {
-  if (!renderer || event.target !== canvas || !session.registry.camera) return;
-  const rect = canvas.getBoundingClientRect();
-  const x = 2*(event.clientX-rect.left)/rect.width-1;
-  const y = 1-2*(event.clientY-rect.top)/rect.height;
-  const {width,height} = canvas, {objects,camera} = session.registry;
+$('pbr').onchange = invalidate;
+function onTap(x,y) {
+  if (!renderer || !session.registry.camera) return;
+  const {width,height} = canvas, {objects,camera} = orbit.view(session.registry);
   // Pick through the drafting overlays (100 and above), including hidden
   // lines that Kern deliberately draws in front of the solid parts.
   const solids = new Map([...objects].filter(([id]) => id < 100));
   const hit = pick({objects:solids,camera:cameraFor(camera,width/height,opened)},width,height,x,y);
   if (hit.id) select(hit);
-});
+}
 radios.forEach((radio,i) => {
   radio.onchange = () => {
     for (let n = (i-style+styles.length)%styles.length; n > 0; n--) select(FLANGE);
@@ -193,6 +196,7 @@ addEventListener('pagehide',event => {
   if (event.persisted || stopped) return;
   stopped = true;
   renderer?.dispose();
+  orbit?.dispose();
   session?.dispose();
 });
 

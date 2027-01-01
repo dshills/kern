@@ -43,7 +43,9 @@ or `'webgl2'` to force a backend. WebGPU requires a secure context.
 Picking uses normalized device coordinates with positive Y up. It returns
 the nearest visible front face as `{id, instance}`. A miss has ID zero.
 An uninstanced mesh has instance `0xffffffff`. Pick against the committed
-frame before advancing the scene.
+frame before advancing the scene. For drag, pinch and wheel controls,
+replace the click listener with [orbit input](orbit.md). Its tap handler
+distinguishes a pick from a drag.
 
 Call `draw` again for updates, with elapsed seconds and an optional scene
 pick. The caller supplies input and owns the animation loop. Keep the same
