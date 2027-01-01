@@ -7148,3 +7148,31 @@ before the record change: krg release 208.80 ms, shifted fail/repair
 9.30/9.36 ms, 30 of 32 object hits. Matched generated debug/release
 97.81/262.41 ms vs Go 212.24/407.37 ms. One warmup, warm runtime cache,
 no application object cache for clean builds.
+
+## 2027-01-01 · Linux release worker allocator
+
+Ryzen 7 9800X3D, Ubuntu Clang/LLVM 18.1.3, release batch worker, warm
+runtime cache, no application cache. Nine instrumented runs put generated
+cleanup and file staging at 0.48 and 0.82 ms, with 227.79 ms from worker
+invocation through link and exit. Dropped the cleanup overlap prototype.
+
+Twelve rotating builds per allocator (one warmup) gave system / jemalloc /
+mimalloc medians in ms of 261.27 / 254.84 / 257.74 generated, 277.47 /
+269.69 / 268.15 kawk and 205.11 / 200.77 / 201.01 krg. Reversing the
+first two for 20 pairs, jemalloc won 17, 19 and 17 pairs respectively.
+Twelve more alternating pairs using build.sh gave 261.34 to 256.87,
+278.10 to 269.28 and 205.46 to 204.41. The last won only 5/12 pairs.
+Executables matched byte for byte and passed checksum, field extraction
+and search checks. Keep jemalloc optional given the dependency and variance.
+
+Independent realworld.py runs (11 rounds, one warmup) measured generated
+release 261.49 to 253.83 ms, still above 250. Debug was 98.43 and 97.45.
+krg release was 208.62 and 202.08. Shifted edit failure/repair was
+9.20/9.23 and 9.42/9.36 ms. The release worker does not target edits.
+
+Follow-up on the large-record change with aligned 64 KiB krg input and
+-ac to remove carry and binary checks, 32 pairs on Linux. Absent
+rare-event-X still regressed 1.843 to 1.930 ms, while zzzzzzzz went
+1.505 to 1.471. Dense and all-match counts improved 18.72 to 17.15
+and 18.75 to 17.26 ms in all pairs. The two absent patterns take
+different search paths. The cause of the regression remains open.

@@ -231,6 +231,12 @@ KERN_LLVM_LINUX_RELEASE=1 LLVM_CONFIG=llvm-config-18 tools/kern-llvm-worker/buil
 KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=release -o ./kern-release selfhost/main.kern
 ```
 
+To use jemalloc for LLVM allocations on this Ubuntu configuration, install
+`libjemalloc2` and add `KERN_LLVM_JEMALLOC=1` to the worker build command.
+The resulting worker needs `libjemalloc.so.2` wherever it runs. This option
+does not change the allocator in Kern applications. Omit it when building
+the worker to keep the default system allocator.
+
 Use an absolute path to a trusted worker. It loads LLVM once and forks
 one child per unit. A batch requires 2–16 units within the
 `KERN_CODEGEN_JOBS` limit. The driver checks the Clang job and direct

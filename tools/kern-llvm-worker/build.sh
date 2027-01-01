@@ -9,6 +9,10 @@ if [ $# -ne 1 ] || [ -z "$1" ]; then
     exit 2
 fi
 out=$1
+if [ "${KERN_LLVM_JEMALLOC:-0}" = 1 ] && [ "${KERN_LLVM_LINUX_RELEASE:-0}" != 1 ]; then
+    echo "$0: KERN_LLVM_JEMALLOC requires KERN_LLVM_LINUX_RELEASE=1" >&2
+    exit 2
+fi
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/worker.c
 
 config=${LLVM_CONFIG:-}
@@ -29,10 +33,16 @@ if [ "${KERN_LLVM_LINUX_RELEASE:-0}" = 1 ]; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     inc=$("$config" --includedir)
+    # LLVM allocates through the process allocator. Keep jemalloc ahead of
+    # libLLVM and libc even when the linker defaults to --as-needed.
+    set --
+    if [ "${KERN_LLVM_JEMALLOC:-0}" = 1 ]; then
+        set -- -Wl,--push-state,--no-as-needed -l:libjemalloc.so.2 -Wl,--pop-state
+    fi
     "${CC:-cc}" -std=gnu11 -O2 -pthread -Wall -Wextra -isystem "$inc" -DKERN_LINUX_RELEASE -c "$src" -o "$tmp/worker.o"
     # shellcheck disable=SC2086
     "${CXX:-c++}" -std=c++17 -O2 -pthread -isystem "$inc" "${src%/*}/addr.cc" "$tmp/worker.o" \
-        -o "$out" -L"$libdir" -Wl,-rpath,"$libdir" $libs
+        -o "$out" "$@" -L"$libdir" -Wl,-rpath,"$libdir" $libs
     exit 0
 fi
 # Only the include path: --cflags carries flags for LLVM's own compiler.

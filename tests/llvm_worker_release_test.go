@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"debug/elf"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,17 @@ func TestLLVMWorkerReleaseBatch(t *testing.T) {
 	invalidFeatures := ""
 	linux := runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && os.Getenv("KERN_LLVM_LINUX_RELEASE") == "1"
 	if linux {
+		if os.Getenv("KERN_LLVM_JEMALLOC") == "1" {
+			f, err := elf.Open(worker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			libs, err := f.ImportedLibraries()
+			if err != nil || len(libs) == 0 || libs[0] != "libjemalloc.so.2" {
+				t.Fatalf("expected jemalloc first in worker dependencies, got %v (%v)", libs, err)
+			}
+		}
 		module, otherModule = otherModule, module
 		head[1], head[2], head[3] = module, "x86-64", ""
 		invalidFeatures = "+avx"
