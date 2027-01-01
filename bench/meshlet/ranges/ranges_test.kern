@@ -1,0 +1,76 @@
+module ranges
+import "std/meshlet"
+import "std/frustum"
+
+func cluster(first: usize, triangles: usize) -> meshlet.Cluster {
+    var g: meshlet.Cluster = zero()
+    g.index_offset = first
+    g.triangle_count = triangles
+    return g
+}
+
+func test_policies() {
+    groups := [cluster(0usize, 2usize), cluster(6usize, 1usize), cluster(9usize, 2usize),
+               cluster(15usize, 1usize), cluster(18usize, 1usize)]
+    visible := [false, false, false, false, false,
+                true, true, false, true, false,
+                false, false, false, false, true]
+    var frames: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    frames.resize(3usize, zero())
+    var buffer: Vec[Draw] = Vec[Draw].new()
+    buffer.resize(15usize, zero())
+    var counts: Vec[usize] = Vec[usize].new()
+    counts.resize(3usize, 99usize)
+    expected := [3usize, 2usize, 2usize, 1usize]
+    lengths := [6usize, 9usize, 9usize, 18usize]
+    for i in 0usize..4usize {
+        gap := 0usize
+        if i > 0usize { gap = i - 1usize }
+        p := Policy { merge: i > 0usize, gap: gap }
+        emit(groups, frames.as_view(), visible, false, p, buffer.as_edit(), counts.as_edit())
+        expect(counts.as_view()[0usize] == 0usize && counts.as_view()[1usize] == expected[i])
+        expect(counts.as_view()[2usize] == 1usize && buffer.as_view()[10usize].first == 18usize)
+        expect(buffer.as_view()[5usize].first == 0usize && buffer.as_view()[5usize].count == lengths[i])
+        match check(groups, visible, p, buffer.as_view(), counts.as_view(), 21usize) {
+            None => expect(false)
+            Some(s) => {
+                expect(s.retained == 5usize && s.draws == expected[i] + 1usize)
+                if i == 3usize { expect(s.extra == 2usize) } else { expect(s.extra == 0usize) }
+            }
+        }
+    }
+}
+
+func test_invalid_ranges() {
+    groups := [cluster(0usize, 2usize), cluster(6usize, 1usize), cluster(9usize, 1usize)]
+    visible := [true, false, true]
+    p := Policy { merge: true, gap: 0usize }
+    two := [2usize]
+    one := [1usize]
+    for length in [3usize, 5usize, 9usize, 12usize, 15usize] {
+        draws := [Draw { first: 0usize, count: length }, Draw { first: 9usize, count: 3usize }]
+        match check(groups, visible, p, draws, two, 12usize) {
+            None => expect(true)
+            Some(s) => expect(false)
+        }
+    }
+    missing := [Draw { first: 0usize, count: 6usize }]
+    match check(groups, visible, p, missing, one, 12usize) {
+        None => expect(true)
+        Some(s) => expect(false)
+    }
+}
+
+func test_gap_budget_resets() {
+    groups := [cluster(0usize, 1usize), cluster(3usize, 1usize), cluster(6usize, 1usize),
+               cluster(9usize, 1usize), cluster(12usize, 1usize)]
+    visible := [true, false, true, false, true]
+    var f: frustum.Frustum = zero()
+    frames := [f]
+    var draws: Vec[Draw] = Vec[Draw].new()
+    draws.resize(5usize, zero())
+    counts := [0usize]
+    p := Policy { merge: true, gap: 1usize }
+    emit(groups, frames, visible, false, p, draws.as_edit(), counts)
+    expect(counts[0usize] == 1usize && draws.as_view()[0usize].count == 15usize)
+}

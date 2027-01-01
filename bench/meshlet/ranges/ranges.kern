@@ -1,0 +1,231 @@
+module ranges
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/meshlet"
+import "std/scene"
+import "std/sort"
+import "std/time"
+
+func terrain(n: usize) -> Vec[scene.Vertex] {
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    for z in 0usize..(n + 1usize) {
+        for x in 0usize..(n + 1usize) {
+            u := f64(x) / f64(n)
+            v := f64(z) / f64(n)
+            h := 6.0f64 * linalg.sin_cos(16.0f64 * u).sin * linalg.sin_cos(21.0f64 * v).cos + 2.0f64 * linalg.sin_cos(35.0f64 * (u + v)).sin
+            p := scene.xyz(f32(128.0f64 * u), f32(h), f32(128.0f64 * v))
+            vertices.push(scene.vertex(p, scene.xyz(0.0f32, 1.0f32, 0.0f32)))
+        }
+    }
+    return vertices
+}
+
+// tile divides n. Only the order of the cells changes.
+func cells(n: usize, tile: usize) -> Vec[u32] {
+    var indices: Vec[u32] = Vec[u32].new()
+    for row in 0usize..(n / tile) {
+        for col in 0usize..(n / tile) {
+            for z in 0usize..tile {
+                for x in 0usize..tile {
+                    a := u32((row * tile + z) * (n + 1usize) + col * tile + x)
+                    b := a + u32(n) + 1u32
+                    indices.push(a)
+                    indices.push(b)
+                    indices.push(a + 1u32)
+                    indices.push(a + 1u32)
+                    indices.push(b)
+                    indices.push(b + 1u32)
+                }
+            }
+        }
+    }
+    return indices
+}
+
+func flight(count: usize) -> Vec[frustum.Frustum] {
+    var frames: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    match linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 16.0f64 / 9.0f64, 0.25f64, 58.0f64) {
+        Ok(p) => {
+            for i in 0usize..count {
+                t := linalg.sin_cos(6.283185307179586f64 * f64(i) / f64(count))
+                x := 64.0f64 + 42.0f64 * t.cos
+                z := 64.0f64 + 42.0f64 * t.sin
+                eye := geometry.vec3(x, 18.0f64 + 5.0f64 * t.sin, z)
+                target := geometry.vec3(x - 28.0f64 * t.sin, 0.0f64, z + 28.0f64 * t.cos)
+                match linalg.Mat4.look_at(eye, target, geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+                    Ok(m) => {
+                        match frustum.Frustum.from_matrix_webgpu(p.mul(m)) {
+                            Ok(f) => frames.push(f)
+                            Err(e) => trap_kind(explicit)
+                        }
+                    }
+                    Err(e) => trap_kind(explicit)
+                }
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    return frames
+}
+
+// Index units in the original global buffer, never cluster-local indices.
+struct Draw { first: usize; count: usize }
+struct Policy { merge: bool; gap: usize }
+struct Stats { draws: usize; retained: usize; extra: usize }
+
+// One frame per row. The replay path reads precomputed visibility.
+func emit(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum, visible: view[]bool,
+          fused: bool, policy: Policy, output: edit[]Draw, counts: edit[]usize) {
+    for k in 0usize..len(frames) {
+        base := k * len(groups)
+        used := 0usize
+        var pending: Draw = zero()
+        for i in 0usize..len(groups) {
+            keep := false
+            if fused { keep = frames[k].intersects_aabb(groups[i].bounds) } else { keep = visible[base + i] }
+            if keep {
+                first := groups[i].index_offset
+                size := 3usize * groups[i].triangle_count
+                if policy.merge && pending.count > 0usize && first - (pending.first + pending.count) <= 3usize * policy.gap {
+                    pending.count = first + size - pending.first
+                } else {
+                    if pending.count > 0usize {
+                        output[base + used] = pending
+                        used = used + 1usize
+                    }
+                    pending = Draw { first: first, count: size }
+                }
+            }
+        }
+        if pending.count > 0usize {
+            output[base + used] = pending
+            used = used + 1usize
+        }
+        counts[k] = used
+    }
+}
+
+// Walk the output against the source partition. Require each retained
+// span inside one draw and each draw to start and end on retained spans.
+func check(groups: view[]meshlet.Cluster, visible: view[]bool, policy: Policy,
+           output: view[]Draw, counts: view[]usize, size: usize) -> Option[Stats] {
+    var stats: Stats = zero()
+    for k in 0usize..len(counts) {
+        base := k * len(groups)
+        if counts[k] > len(groups) { return None }
+        used := 0usize
+        end := 0usize
+        next := 0usize
+        skipped := 0usize
+        for i in 0usize..len(groups) {
+            g := groups[i]
+            if g.index_offset != next || g.triangle_count == 0usize || g.triangle_count > (size - next) / 3usize { return None }
+            next = next + 3usize * g.triangle_count
+            if visible[base + i] {
+                if used == 0usize || !policy.merge || skipped > policy.gap {
+                    if end != g.index_offset - 3usize * skipped || used >= counts[k] { return None }
+                    d := output[base + used]
+                    if d.first != g.index_offset || d.count > size - d.first || d.count % 3usize != 0usize { return None }
+                    end = d.first + d.count
+                    used = used + 1usize
+                } else {
+                    stats.extra = stats.extra + skipped
+                }
+                if next > end { return None }
+                stats.retained = stats.retained + g.triangle_count
+                skipped = 0usize
+            } else {
+                skipped = skipped + g.triangle_count
+            }
+        }
+        if next != size || end != size - 3usize * skipped || used != counts[k] { return None }
+        stats.draws = stats.draws + used
+    }
+    return Some(stats)
+}
+
+func less(a: u64, b: u64) -> bool { return a < b }
+func field(x: usize) {
+    print_u64(u64(x))
+    print_str(",")
+}
+
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]frustum.Frustum, tile: usize, cap: usize) {
+    var groups: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    var remap: Vec[u32] = Vec[u32].new()
+    var local: Vec[u8] = Vec[u8].new()
+    var work: Vec[usize] = Vec[usize].new()
+    groups.resize(len(indices) / 3usize, zero())
+    remap.resize(len(indices), 0u32)
+    local.resize(len(indices), 0u8)
+    work.resize(len(vertices), 0usize)
+    limits := meshlet.Limits { vertices: 256usize, triangles: cap }
+    match meshlet.build(vertices, indices, limits, groups.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit()) {
+        Ok(size) => groups.resize(size.clusters, zero())
+        Err(e) => trap_kind(explicit)
+    }
+    var visible: Vec[bool] = Vec[bool].new()
+    for f in frames {
+        for g in groups.as_view() { visible.push(f.intersects_aabb(g.bounds)) }
+    }
+    var output: Vec[Draw] = Vec[Draw].new()
+    var counts: Vec[usize] = Vec[usize].new()
+    output.resize(visible.len(), zero())
+    counts.resize(len(frames), 0usize)
+    policies := [Policy { merge: false, gap: 0usize }, Policy { merge: true, gap: 0usize },
+                 Policy { merge: true, gap: cap }, Policy { merge: true, gap: 2usize * cap }]
+    var samples: Vec[u64] = Vec[u64].new()
+    samples.resize(8usize * 9usize, 0u64)
+    var totals: Vec[Stats] = Vec[Stats].new()
+    totals.resize(4usize, zero())
+    // Rotate the eight cases together, with one warmup flight each.
+    for round in 0usize..10usize {
+        for step in 0usize..8usize {
+            id := (round + step) % 8usize
+            policy := policies[id / 2usize]
+            fused := id % 2usize == 1usize
+            start := now_ns()
+            emit(groups.as_view(), frames, visible.as_view(), fused, policy, output.as_edit(), counts.as_edit())
+            elapsed := now_ns() - start
+            if round > 0usize { samples.as_edit()[id * 9usize + round - 1usize] = elapsed }
+            match check(groups.as_view(), visible.as_view(), policy, output.as_view(), counts.as_view(), len(indices)) {
+                None => trap_kind(explicit)
+                Some(s) => totals.as_edit()[id / 2usize] = s
+            }
+        }
+    }
+    for i in 0usize..4usize {
+        s := totals.as_view()[i]
+        field(tile)
+        field(cap)
+        field(groups.len())
+        field(i)
+        field(policies[i].gap)
+        field(s.draws)
+        field(s.retained)
+        field(s.extra)
+        for j in 0usize..2usize {
+            var times: Vec[u64] = Vec[u64].new()
+            for r in 0usize..9usize { times.push(samples.as_view()[(2usize * i + j) * 9usize + r]) }
+            sort.by(times.as_edit(), less)
+            print_u64(times.as_view()[4usize])
+            if j == 0usize { print_str(",") }
+        }
+        println()
+    }
+}
+
+func main() -> i32 {
+    vertices := terrain(128usize)
+    frames := flight(180usize)
+    print_str("tile,cap,groups,policy,gap_triangles,draws,retained_triangles,extra_triangles,replay_ns,fused_ns")
+    println()
+    for tile in [128usize, 4usize] {
+        indices := cells(128usize, tile)
+        for cap in [32usize, 64usize, 128usize, 256usize] {
+            measure(vertices.as_view(), indices.as_view(), frames.as_view(), tile, cap)
+        }
+    }
+    return 0
+}
