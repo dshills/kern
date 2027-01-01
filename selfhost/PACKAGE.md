@@ -192,6 +192,24 @@ the server also checks other programs that import a renamed declaration.
 It considers up to 200 sorted entry paths and skips programs that fail
 to load. Check the editor log for discovery warnings.
 
+## Optional parallel debug builds on Linux x86-64
+
+With LLVM 18 or newer development files installed, you can compile the
+LLVM units of a clean debug build in one process. From the kit root, run
+
+```sh
+tools/kern-llvm-worker/build.sh "$PWD/bin/kern-llvm-worker"
+KERN_LLVM_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=debug -o ./kern-debug selfhost/main.kern
+```
+
+Set `LLVM_CONFIG` when building the helper to select the LLVM installation
+matching your Clang. Use an absolute path to a trusted worker. Each build
+starts a fresh process. There is no background service. The helper uses
+one LLVM context per unit and respects `KERN_CODEGEN_JOBS`. Clang still
+handles single-unit builds, release builds, `--debug` with DWARF, C
+companions, explicit object caches and retries after helper failures.
+Omit `KERN_LLVM_BATCH` to use the default Clang path.
+
 ## Faster edit and test sessions
 
 From the verified kit directory, run one setup command for the launcher

@@ -2,6 +2,9 @@
 // into object files without starting Clang for each one.
 //
 // Usage: kern-llvm-worker <target-triple>
+// Or: kern-llvm-worker --batch <target-triple> <input> <output> ...
+// Batch mode accepts 2..16 independent jobs, replies KERNBATCH1 on
+// success and exits. Only the persistent mode reads the stdin protocol.
 //
 // stdin:  "KERNLLVM2\n" once, then per request the input .ll path and the
 //         output .o path, each as "<decimal byte length>\n<path bytes>".
@@ -15,6 +18,7 @@
 // fall back to Clang.
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -309,7 +313,55 @@ static char *read_path(bool eof_allowed) {
     return path;
 }
 
+// One process shares the LLVM library and native target registration.
+// Each thread owns its context, module, diagnostics and target machine.
+typedef struct {
+    Config cfg;
+    const char *input, *output;
+    bool ok;
+} Job;
+
+static void *compile_job(void *arg) {
+    Job *job = arg;
+    Unit unit = {0};
+    job->ok = compile(&job->cfg, &unit, job->input, job->output);
+    dispose_unit(&unit);
+    if (job->cfg.machine) LLVMDisposeTargetMachine(job->cfg.machine);
+    return NULL;
+}
+
+static int batch(int argc, char **argv) {
+    if (argc < 7 || argc > 35 || argc % 2 == 0 || !LLVMIsMultithreaded()) return 2;
+    // The driver blocks on pipe EOF just as it does for Clang. Bound the
+    // one-shot helper itself without polling for exit in the driver.
+    alarm(15);
+    int count = (argc - 3) / 2;
+    Config cfg = {0};
+    configure(&cfg, argv[2]);
+    Job jobs[16];
+    pthread_t threads[16];
+    for (int i = 0; i < count; ++i) {
+        jobs[i] = (Job){cfg, argv[3 + 2*i], argv[4 + 2*i], false};
+        if (i != 0) jobs[i].cfg.machine = NULL;
+    }
+    int started = 1;
+    while (started < count) {
+        if (pthread_create(&threads[started], NULL, compile_job, &jobs[started])) break;
+        ++started;
+    }
+    compile_job(&jobs[0]);
+    bool ok = started == count && jobs[0].ok;
+    for (int i = 1; i < started; ++i) {
+        if (pthread_join(threads[i], NULL)) _Exit(1);
+        if (!jobs[i].ok) ok = false;
+    }
+    if (!ok) return 1;
+    puts("KERNBATCH1");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--batch") == 0) return batch(argc, argv);
     if (argc != 2) {
         fprintf(stderr, "usage: %s <target-triple>\n", argc > 0 ? argv[0] : "kern-llvm-worker");
         return 2;

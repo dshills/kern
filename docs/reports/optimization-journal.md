@@ -3910,3 +3910,37 @@ at 24.04 → 23.97 (42 wins) but confirmed the ksim regression at 4.86 →
 5.01 (10 wins). Leave the existing return convention in place. A more
 promising direction is to remove intermediate aggregate control flow
 inside the caller without changing the calling convention.
+
+## 2026-12-31 · One LLVM process for split Linux debug builds
+
+Opt in with KERN_LLVM_BATCH pointing at the built worker. Each thread
+owns its LLVM context and target machine. Keep Clang as the default and
+retry through it on helper or direct-link failure. Release and persistent
+cache builds stay on their existing paths.
+
+Linux Ryzen 9800X3D, LLVM and Clang 18.1.3, sources based on 80e62c09.
+Replaying 16 debug units alone took 51.70 → 43.90 ms (15/15 wins).
+The first integration lost time on ksort (48 → 55 ms) and kawk
+(86 → 91 ms). Driver timeout polling slept up to 10 ms. Moving the
+15-second alarm into the one-shot worker lets pipe closure wake the
+driver immediately.
+
+Clean debug wall medians with a warm runtime, fresh output and no project
+cache, two warmup pairs then 20 alternating pairs. Executed each output
+outside the timed region and compared stdout.
+
+| Input | Clang ms | Batch ms | Batch wins |
+| --- | ---: | ---: | ---: |
+| Generated scale 1 | 104.76 | 96.99 | 19 |
+| krg | 72.50 | 69.77 | 19 |
+| kawk | 86.22 | 82.68 | 13 |
+| ksort demo | 48.35 | 46.73 | 17 |
+
+A separate trace showed one batch and ld consuming all 16 batch objects.
+The generated checksum matched, and an overflow variant produced identical
+trap JSON and exit status 134. The unconfigured compiler preserved the
+baseline executable byte for byte. Linux debug and release compiler suites
+passed 202 tests each. The helper passed on macOS as well. Compiler
+integration remains Linux x86-64 only. The debug median clears 100 ms
+under these conditions with little headroom. Cold runtime, the locked
+LLVM version and other architectures need separate measurements.

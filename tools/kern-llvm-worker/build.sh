@@ -27,5 +27,5 @@ libs=$("$config" --link-shared --libs)
 # Only the include path: --cflags carries flags for LLVM's own compiler.
 # $libs is a list of flags, so it is split on purpose.
 # shellcheck disable=SC2086
-exec "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -isystem "$("$config" --includedir)" \
+exec "${CC:-cc}" -std=gnu11 -pthread -O2 -Wall -Wextra -isystem "$("$config" --includedir)" \
     -o "$out" "$src" -L"$libdir" -Wl,-rpath,"$libdir" $libs
