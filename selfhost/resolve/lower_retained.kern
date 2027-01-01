@@ -1,0 +1,19 @@
+module resolve
+import "ir"
+
+// Bound the extra heap storage retained between edits, independently of
+// session age. This excludes allocator overhead and transient build memory.
+const MaxLowerSnapshotBytes: usize = 67108864usize // 64 MiB
+
+impl LowerSnapshot {
+    func retained_bytes(view self) -> usize {
+        bytes := (self.inverse.capacity() + self.starts.capacity() + self.trace.capacity() + self.types.capacity()) * size_of[usize]()
+        bytes = bytes + self.defs.capacity() * size_of[Template]() + self.work.capacity() * size_of[Instance]()
+        bytes = bytes + self.spans.capacity() * size_of[ir.Span]() + ir.RetainedStrings(self.names)
+        return bytes + ir.RetainedIRBytes(self.funcs, self.layouts)
+    }
+
+    func fits(view self, limit: usize) -> bool {
+        return self.retained_bytes() <= limit
+    }
+}

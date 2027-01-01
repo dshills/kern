@@ -1,0 +1,20 @@
+module resolve
+import "ir"
+import "std/str"
+
+func test_lower_retained_limit() {
+    saved := empty_lower_snapshot()
+    expect(saved.fits(0usize))
+    saved.trace.reserve(128usize)
+    saved.defs.reserve(7usize)
+    saved.work.reserve(8usize)
+    saved.spans.reserve(9usize)
+    saved.names.push(str.String.from("short"))
+    saved.funcs.push(ir.NewFunction(str.String.from("test"), 0usize, ir.Void, 0usize))
+    limit := 128usize * size_of[usize]() + 7usize * size_of[Template]() + 8usize * size_of[Instance]()
+    limit = limit + 9usize * size_of[ir.Span]() + saved.names.capacity() * size_of[str.String]() + saved.funcs.capacity() * size_of[ir.Function]()
+    expect(saved.fits(limit))
+    expect(!saved.fits(limit - 1usize))
+    saved.types.reserve(1usize)
+    expect(!saved.fits(limit))
+}

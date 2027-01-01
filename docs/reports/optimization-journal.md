@@ -6769,3 +6769,50 @@ Twelve paired Linux edits against 47c097db, with fresh verdicts on the
 first pair, preserved the earlier speedup within a small cost. Compiler
 test apply 62.88 → 63.33 ms, body 62.98 → 63.28, krg 10.22 → 10.16,
 kload 8.24 → 8.38. Retain the correction for semantic consistency.
+
+## 2027-01-01 · Reuse validated IR between large test edits
+
+The typed body snapshot still rebuilt every function. Keep one compatible
+lowering queue for split debug tests with at least 256 initial requests.
+Restore function numbering before replay, replace every concrete body in
+modified files, then validate and rebuild the test driver. Restart from
+scratch on a changed specialization sequence, shifted array-copy symbol,
+unstable layout numbering or unsupported projections. Keep the existing
+16-edit expiry and limit the additional retained buffers to 64 MiB.
+This limit excludes temporary memory and allocator overhead.
+
+Against 21ba6cee on fixed inputs, twelve alternating paired edits using
+bench/dev/structural_edits.py with fresh verdict checks on the first pair.
+Linux x86-64 with LLVM and LLD workers, median apply in ms.
+
+| Edit | Before | Replay | Faster pairs |
+| --- | ---: | ---: | ---: |
+| self-live | 63.16 | 40.03 | 12/12 |
+| self-body | 62.98 | 40.47 | 11/12 |
+| krg body | 10.21 | 10.18 | 5/12 |
+| krg helper | 13.46 | 13.52 | 5/12 |
+| stream-log limit | 8.92 | 8.98 | 5/12 |
+| kload add | 8.28 | 8.32 | 6/12 |
+
+The selfhost rows normally filter to one test. Removing both the filter
+and affected selection ran all 233 tests. Six Linux pairs gave 151.03
+→ 127.22 ms on self-live and 131.17 → 107.56 ms on self-body. Small
+apps show no convincing gain. Under heavy M4 load, twelve filtered JIT
+pairs gave 99.54 → 68.52 and 81.01 → 56.19 ms. Small edits were mixed,
+including krg body 15.53 → 16.90. No quiet M4 or M1 claim.
+
+The first prototype compared every layout request literally. One repeated
+Vec acquisition caused a fallback and slowed self-live 63.18 → 72.03 ms
+on Linux. Collapse only adjacent identical storage requests when comparing
+traces. Preserve order and multiplicity of function requests. Thirteen
+additional structural workloads passed fresh comparisons, including
+invalid edits and generic changes. Linux and M4 reproduced release stages,
+passed 235 internal tests in each mode and matched 595 LLVM outputs and
+19 diagnostics. Both ran the warm/cold edit and fallback tests.
+
+Two Linux sessions agreed on every reply over 200 edits. Final RSS rose
+from 305 to 346 MiB. Instrumentation measured about 48 MiB of extra buffer
+capacity for this project. Earlier reservation experiments without IR
+reuse gave only 600 → 593 MiB on M4 and 311 → 306 on Linux after 200 edits,
+despite a larger early change. Recycling node buffers retained another
+15 MiB live on M4 to save 9 MiB in empty regions. Neither change landed.

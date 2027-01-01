@@ -31,6 +31,7 @@ impl DevNames {
         check_bodies(cycle.graph, idx, c, false, EMIT_TESTS, llvm, cycle.errors, age != 0usize)
         gate := new_gate_baseline()
         executable := ir.New()
+        c.retaining = age < 16usize
         finish_check(cycle.graph, idx, c, EMIT_TESTS, llvm, tests, filter, cycle.errors, true, units, gate, executable)
         // Bound retained specialization types, call rows and capability
         // arguments from obsolete bodies, even over long editing sessions.
@@ -58,6 +59,7 @@ impl BodySnapshot {
         // Access constants were checked against the current graph. Keep
         // their fresh links and never import stale initializer metadata.
         if next.cap_uses.len() != 0usize { return false }
+        next.snapshot = replace(self.c.snapshot, None)
         next.arena = take(self.c.arena)
         next.type_slots = take(self.c.type_slots)
         next.call_modes.rows = take(self.c.call_modes.rows)

@@ -1,0 +1,35 @@
+module ir
+import "std/str"
+
+// Count backing capacity, including the unused end of a vector. String
+// headers already include inline bytes. A promoted string can have a
+// short current value while still owning its entire heap buffer.
+func string_storage(s: view[str.String]) -> usize {
+    n := s.capacity()
+    if n == 23usize { return 0usize }
+    return n
+}
+
+func RetainedStrings(items: view[Vec[str.String]]) -> usize {
+    bytes := items.capacity() * size_of[str.String]()
+    for s in items.as_view() { bytes = bytes + string_storage(s) }
+    return bytes
+}
+
+// Functions and layouts own these disjoint allocations. Exclude temporary
+// program fields (source lines, tables and static data) discarded after emit.
+func RetainedIRBytes(funcs: view[Vec[Function]], layouts: view[Vec[Layout]]) -> usize {
+    bytes := funcs.capacity() * size_of[Function]() + layouts.capacity() * size_of[Layout]()
+    for fn in funcs.as_view() {
+        bytes = bytes + fn.code.capacity() * size_of[Step]() + fn.Slots.capacity() * size_of[Slot]()
+        bytes = bytes + (fn.Args.capacity() + fn.labels.capacity()) * size_of[usize]()
+        bytes = bytes + (fn.Live.capacity() + fn.bulk_inputs.capacity()) * size_of[bool]()
+        bytes = bytes + string_storage(fn.name) + string_storage(fn.CName) + RetainedStrings(fn.Strings)
+    }
+    for l in layouts.as_view() {
+        bytes = bytes + (l.Fields.capacity() + l.Offsets.capacity() + l.Starts.capacity()) * size_of[usize]()
+        bytes = bytes + l.Params.capacity() * size_of[Slot]()
+        bytes = bytes + string_storage(l.Name) + RetainedStrings(l.DebugFields)
+    }
+    return bytes
+}

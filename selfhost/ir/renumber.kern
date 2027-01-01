@@ -308,8 +308,15 @@ impl Program {
     // Run on a validated program, right before emission. Indices held
     // outside the program no longer apply afterwards.
     func renumber(edit self, last: edit[Numbering], stride: usize) {
+        unused := Vec[usize].new()
+        self.number_for_objects(last, stride, false, unused)
+    }
+
+    func number_for_objects(edit self, last: edit[Numbering], stride: usize, retain: bool, inverse: edit[Vec[usize]]) {
+        original := self.Layouts.len()
         types := self.layout_slots(last)
-        if !unmoved(types.as_view()) {
+        stable := unmoved(types.as_view())
+        if !stable {
             self.retype(types.as_view())
             for i in 0usize..types.len() {
                 while types.as_view()[i] != i {
@@ -320,6 +327,11 @@ impl Program {
             }
         }
         funcs := self.function_slots(last, stride)
+        // Reuse only with the original layout IDs and no padding records.
+        if retain && original == self.Layouts.len() && stable {
+            inverse.resize(funcs.len(), 0usize)
+            for i in 0usize..funcs.len() { inverse.as_edit()[funcs.as_view()[i]] = i }
+        }
         if !unmoved(funcs.as_view()) {
             self.retarget(funcs.as_view())
             for i in 0usize..funcs.len() {

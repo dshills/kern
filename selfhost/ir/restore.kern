@@ -1,0 +1,28 @@
+module ir
+import "std/str"
+
+impl Program {
+    // Emission numbers functions for object reuse. Restore the lowering
+    // order before validating again, removing generated wrappers and undoing
+    // location pruning and the frame and closure names from the previous run.
+    func undo_numbers(edit self, inverse: edit[Vec[usize]], spans: view[]Span, names: edit[Vec[str.String]]) {
+        self.retarget(inverse.as_view())
+        for i in 0usize..inverse.len() {
+            while inverse.as_view()[i] != i {
+                j := inverse.as_view()[i]
+                swap_at(self.Funcs.as_edit(), i, j)
+                swap_at(inverse.as_edit(), i, j)
+            }
+        }
+        while self.Funcs.len() > len(spans) {
+            match self.Funcs.pop() { None => break; Some(fn) => drop(fn) }
+        }
+        for i in 0usize..self.Funcs.len() {
+            with fn := self.Funcs.at(i) {
+                fn.Omitted = false
+                fn.Declaration = spans[i]
+                fn.name = replace(names.at(i), str.String.new())
+            }
+        }
+    }
+}

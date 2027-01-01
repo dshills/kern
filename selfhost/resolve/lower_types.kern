@@ -8,6 +8,10 @@ struct Alias { decl: usize; addr: usize }
 // parameters. Other indirect layouts have a single pointee.
 struct PendingElement { layout: usize; elem: usize; depth: usize; slot: usize }
 struct Lowering nocopy {
+    // Replay records only direct requests from the function. Recursive
+    // layout requests follow from the same interned source type. Even
+    // entries are type IDs and odd entries are function queue indices.
+    tracing: bool; trace: Vec[usize]
     // Source-level analysis follows the actual prelude methods, including
     // their unsafe blocks, allocator calls and cleanup. Native execution
     // can replace those methods with specialized instructions.
@@ -46,7 +50,7 @@ struct Lowering nocopy {
 }
 
 func lowering(g: view[Graph], c: edit[Typing]) -> Lowering {
-    ctx := Lowering { folded_layouts: Vec[ir.WasmLayoutUse].new(), debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm_target(g.codegen_target.as_view()), availability: g.freestanding || wasm_target(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), tables: Vec[ir.Table].new(), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), instance_slots: Vec[usize].new(), active: 0usize, depth: 0usize,
+    ctx := Lowering { tracing: false, trace: Vec[usize].new(), folded_layouts: Vec[ir.WasmLayoutUse].new(), debug_info: g.debugger, report: new_ownership_report(), source_effects: false, wasm: wasm_target(g.codegen_target.as_view()), availability: g.freestanding || wasm_target(g.codegen_target.as_view()), captures: Vec[Capture].new(), pending: Vec[PendingElement].new(), constants: Vec[Constant].new(), projections: Vec[ir.Function].new(), frame: zero[Instance](), tables: Vec[ir.Table].new(), data: ir.NewData(), templates: Vec[Template].new(), budgets: Vec[Budget].new(), work: Vec[Instance].new(), instance_slots: Vec[usize].new(), active: 0usize, depth: 0usize,
         bindings: Vec[Argument].new(), destructors: Vec[usize].new(), targets: Vec[usize].new(), hosts: Vec[usize].new(), records: Vec[bool].new(),
         cycle_types: Vec[usize].new(), types: Vec[usize].new(), layouts: Vec[ir.Layout].new(), aliases: Vec[Alias].new() }
     ctx.constants.resize(c.symbols.len(), zero[Constant]())
@@ -175,6 +179,7 @@ impl Typing {
         if t == U64 { return ir.U64 }
         if t == ISIZE { return ir.SignedWord(self.narrow) }
         if t == USIZE { return ir.Word(self.narrow) }
+        if ctx.tracing && ctx.depth == 0usize { ctx.trace.push(t * 2usize) }
         if t >= ctx.types.len() { ctx.types.resize(self.arena.len(), 0usize) }
         cached := ctx.types.as_view()[t]
         if cached >= ir.Aggregate { return cached }

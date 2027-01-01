@@ -1,0 +1,115 @@
+// A successful dev body snapshot already certifies all declaration IDs,
+// contracts, initializers and interned source types. Retain the validated IR
+// alongside it. The synthetic test driver and source files are always fresh.
+module resolve
+import "ir"
+import "std/str"
+import "syntax"
+
+struct LowerSnapshot nocopy {
+    inverse: Vec[usize]; starts: Vec[usize]; trace: Vec[usize]
+    roots: usize
+    defs: Vec[Template]; work: Vec[Instance]; types: Vec[usize]
+    names: Vec[str.String]; spans: Vec[ir.Span]
+    layouts: Vec[ir.Layout]; funcs: Vec[ir.Function]
+}
+
+func empty_lower_snapshot() -> LowerSnapshot {
+    return LowerSnapshot { inverse: Vec[usize].new(), starts: Vec[usize].new(), trace: Vec[usize].new(), roots: 0usize, defs: Vec[Template].new(), work: Vec[Instance].new(), types: Vec[usize].new(),
+        names: Vec[str.String].new(), spans: Vec[ir.Span].new(), layouts: Vec[ir.Layout].new(), funcs: Vec[ir.Function].new() }
+}
+
+impl LowerSnapshot {
+    // Rebuild the original work queue. Eager declarations keep their slots
+    // even when their node IDs change. Only reuse later specializations when
+    // their own syntax tree was moved intact. Scope offsets can still shift.
+    func replay(edit self, g: view[Graph], c: edit[Typing], ctx: edit[Lowering], p: edit[ir.Program], saved: edit[LowerSnapshot]) -> bool {
+        if ctx.work.len() != self.roots || ctx.projections.len() != 0usize { return false }
+        dirty := Vec[bool].new()
+        for i in 0usize..g.files.len() {
+            match g.prior.get(i) { None => dirty.push(false); Some(old) => dirty.push(true) }
+        }
+        for i in 0usize..self.defs.len() {
+            def := self.defs.as_view()[i]
+            item := self.work.as_view()[i]
+            if i < self.roots {
+                new_item := ctx.work.as_view()[i]
+                current := ctx.templates.as_view()[new_item.scope]
+                if current.file != def.file || new_item.owner != item.owner || new_item.args != item.args { return false }
+                if dirty.as_view()[def.file] {
+                    if g.files.get(def.file).ast.kind(current.node) != syntax.N_FUNC || g.files.get(def.file).ast.child(current.node, 6usize) != 0usize { return false }
+                } else if current.node != def.node { return false }
+            } else {
+                if dirty.as_view()[def.file] { return false }
+                // Array copier symbols include the absolute node offset.
+                scope := c.offsets.as_view()[def.file] + def.node
+                if scope != item.scope && g.files.get(def.file).ast.kind(def.node) == syntax.N_COPY { return false }
+                item.scope = scope
+                ctx.templates.as_edit()[item.scope] = def
+                ctx.work.push(item)
+            }
+            if def.file == 0usize && def.source == p.Files.len() { p.Files.push(ir_source(g.files.get(0usize), false)) }
+        }
+        // The instance hash incorporates scope, so rebuild its buckets.
+        ctx.instance_slots.clear()
+        while ctx.instance_slots.len() <= ctx.work.len() * 2usize {
+            if ctx.instance_slots.len() == 0usize { ctx.instance_slots.resize(16usize, 0usize) } else { ctx.instance_slots.resize(ctx.instance_slots.len() * 2usize, 0usize) }
+        }
+        for i in 0usize..ctx.work.len() {
+            item := ctx.work.as_view()[i]
+            slot := ctx.instance_slot(item.scope, item.owner, item.args)
+            ctx.instance_slots.as_edit()[slot] = i + 1usize
+        }
+        // Rerun lowering on every concrete body in changed files, including
+        // unreachable ones. Their requests for non-scalar layouts and concrete
+        // callees must match in order. Otherwise replaying the old queue could
+        // hide a specialization error or change lexical closure numbers.
+        ctx.types = take(self.types)
+        tables := ctx.tables.len()
+        layouts := self.layouts.len()
+        errs := new_diagnostics()
+        p.Funcs = take(self.funcs)
+        p.Layouts = take(self.layouts)
+        p.undo_numbers(self.inverse, self.spans.as_view(), self.names)
+        ctx.layouts = take(p.Layouts)
+        for i in 0usize..self.roots {
+            item := ctx.work.as_view()[i]
+            def := ctx.templates.as_view()[item.scope]
+            if !dirty.as_view()[def.file] { continue }
+            ctx.active = i + 1usize
+            ctx.frame = item
+            c.offset = c.offsets.as_view()[def.file]
+            ctx.trace.clear()
+            c.lower_instance(g.files.get(def.file), def, item, ctx, p, errs)
+            if errs.len() != 0usize || ctx.work.len() != self.defs.len() || ctx.tables.len() != tables || ctx.layouts.len() != layouts || p.Funcs.len() != self.defs.len() + 1usize { return false }
+            start := self.starts.as_view()[i]
+            end := self.starts.as_view()[i + 1usize]
+            if !same_requests(self.trace.as_view()[start:end], ctx.trace.as_view()) { return false }
+            match p.Funcs.pop() {
+                None => return false
+                Some(fn) => { with dest := p.Funcs.at(i) { dest = fn } }
+            }
+        }
+        saved.starts = take(self.starts)
+        saved.trace = take(self.trace)
+        return true
+    }
+}
+
+// Acquiring the same storage again is a cache hit after the first use.
+// Ignore runs of duplicate type requests, preserving every function
+// request and the first use of each type in its original position.
+func same_requests(before: view[]usize, after: view[]usize) -> bool {
+    i := 0usize
+    j := 0usize
+    while i < len(before) && j < len(after) {
+        request := before[i]
+        if request != after[j] { return false }
+        i = i + 1usize
+        j = j + 1usize
+        if (request & 1usize) != 0usize { continue }
+        while i < len(before) && before[i] == request { i = i + 1usize }
+        while j < len(after) && after[j] == request { j = j + 1usize }
+    }
+    return i == len(before) && j == len(after)
+}

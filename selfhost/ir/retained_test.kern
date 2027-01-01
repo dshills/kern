@@ -1,0 +1,31 @@
+module ir
+import "std/str"
+
+func test_retained_ir_bytes() {
+    p := New()
+    expect(RetainedIRBytes(p.Funcs, p.Layouts) == 0usize)
+    fn := NewFunction(str.String.from("inline"), 0usize, Void, 0usize)
+    fn.code.reserve(4096usize)
+    fn.Args.reserve(13usize)
+    fn.labels.reserve(5usize)
+    fn.Live.reserve(16usize)
+    fn.bulk_inputs.reserve(3usize)
+    fn.Slots.reserve(8usize)
+    long := str.String.from("a long literal exceeding the inline capacity")
+    held := long.capacity()
+    match long.pop_byte() { None => expect(false); Some(b) => {} }
+    fn.Strings.push(long)
+    l := NewLayout(Record, "R", 0usize, false)
+    l.DebugFields.push(str.String.from("x"))
+    l.Params.reserve(2usize)
+    l.Offsets.reserve(4usize)
+    l.Fields.reserve(4usize)
+    l.Starts.reserve(3usize)
+    str_slots := fn.Strings.capacity() + l.DebugFields.capacity()
+    p.Funcs.push(fn)
+    p.Layouts.push(l)
+    total := p.Funcs.capacity() * size_of[Function]() + p.Layouts.capacity() * size_of[Layout]()
+    total = total + 4096usize * size_of[Step]() + 29usize * size_of[usize]() + 19usize * size_of[bool]()
+    total = total + 10usize * size_of[Slot]() + str_slots * size_of[str.String]() + held
+    expect(RetainedIRBytes(p.Funcs, p.Layouts) == total)
+}

@@ -41,6 +41,11 @@ impl Lowering {
         if self.work.len() >= self.instance_slots.len() / 2usize { self.grow_instances() }
         slot := self.instance_slot(scope, owner, args)
         found := self.instance_slots.as_view()[slot]
+        if self.tracing && self.depth == 0usize {
+            id := self.work.len()
+            if found != 0usize { id = found - 1usize }
+            self.trace.push(id * 2usize + 1usize)
+        }
         if found != 0usize { return found - 1usize }
         // Ordinary recursion already hit the cache. Bound expanding
         // recursion (e.g. f[T] calling f[[1]T]) along this path only.

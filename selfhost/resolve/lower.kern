@@ -56,6 +56,17 @@ func generate_with_report(g: view[Graph], idx: view[Index], c: edit[Typing], emi
 }
 
 func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], places: edit[OwnershipReport], program: edit[ir.Program]) {
+    retry := false
+    generate_pass(g, idx, c, emit, costs, text, tests, errors, split, units, gate, places, program, retry)
+    if retry {
+        // Drop all speculative IR before restarting with the ordinary queue.
+        // generate_pass consumed the snapshot, so only one retry is possible.
+        program = ir.New()
+        generate_pass(g, idx, c, emit, costs, text, tests, errors, split, units, gate, places, program, retry)
+    }
+}
+
+func generate_pass(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usize, costs: usize, text: edit[str.String], tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline], places: edit[OwnershipReport], program: edit[ir.Program], retry: edit[bool]) {
     if c.deferred != 0usize {
         errors.add("", 0usize, 0usize, "IR_UNSUPPORTED", "unresolved expression types")
         return
@@ -126,6 +137,23 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             program.Entry = ctx.request(f, main.node, scope, 0usize, 0usize, errors)
         }
     }
+    // Avoid retaining full IR in small projects where lowering is cheap.
+    retaining := ctx.work.len() >= 256usize && c.retaining && emit == EMIT_TESTS && split && !g.debugger && !g.guided && !g.profile && !g.release && !g.interp_tests && !g.freestanding && !ctx.wasm
+    roots_count := ctx.work.len()
+    table_count := ctx.tables.len()
+    saved := empty_lower_snapshot()
+    ctx.tracing = retaining
+    if retaining {
+        match replace(c.snapshot, None) {
+            None => {}
+            Some(prev) => {
+                if !prev.replay(g, c, ctx, program, saved) {
+                    retry = true
+                    return
+                }
+            }
+        }
+    }
     // Each item has its final function index before its body is visited.
     // Calls and concrete record layouts can append more items.
     while program.Funcs.len() < ctx.work.len() {
@@ -141,12 +169,28 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             ctx.report.active = def.file == g.ownership.file
             if ctx.report.active { ctx.report.frame = ir_span(g.files.get(def.file), def.node) }
         }
+        if ctx.tracing {
+            if ctx.active > roots_count { ctx.tracing = false } else { saved.starts.push(ctx.trace.len()) }
+        }
         c.lower_instance(g.files.get(def.file), def, item, ctx, program, errors)
         if errors.len() != 0usize { return }
         // Checking has no executable entry or synthetic test driver.
         // Keep main if present, just as the reference show module does.
         if !wasm && inspect && g.release && item.scope == scope {
             with fn := program.Funcs.at(program.Funcs.len() - 1usize) { fn.Root = true }
+        }
+    }
+    ctx.tracing = false
+    if retaining && table_count == ctx.tables.len() && ctx.projections.len() == 0usize {
+        if saved.starts.len() == roots_count {
+            saved.starts.push(ctx.trace.len())
+            saved.trace = take(ctx.trace)
+        }
+        saved.roots = roots_count
+        for item in ctx.work.as_view() { saved.defs.push(ctx.templates.as_view()[item.scope]) }
+        for fn in program.Funcs.as_view() {
+            saved.names.push(str.String.from(fn.symbol_name()))
+            saved.spans.push(fn.Declaration)
         }
     }
     if emit == EMIT_TESTS {
@@ -375,8 +419,17 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
             if jobs != 0usize && !g.debugger && !g.profile && !g.guided {
                 separate = program.separate_libraries(numbering)
             }
-            program.renumber(numbering, stride)
+            inverse := Vec[usize].new()
+            program.number_for_objects(numbering, stride, saved.defs.len() != 0usize, inverse)
             program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs, separate, numbering)
+            if inverse.len() != 0usize {
+                saved.inverse = take(inverse)
+                saved.work = take(ctx.work)
+                saved.types = take(ctx.types)
+                saved.layouts = take(program.Layouts)
+                saved.funcs = take(program.Funcs)
+                if saved.fits(MaxLowerSnapshotBytes) { c.snapshot = Some(replace(saved, empty_lower_snapshot())) }
+            }
         }
     } else {
         if g.codegen_jobs > 1usize {
