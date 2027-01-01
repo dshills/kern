@@ -74,8 +74,9 @@ Each search uses logarithmically many comparisons and allocates nothing.
   constant time. The fallible pushes consume the argument even on failure.
   For `Copy` elements, `peek_front()` and `peek_back()` return a copy in
   `Some`, or `None` for an empty deque. Neither removes the element.
-  Pop explicitly if destruction order matters. Remaining values are dropped
-  in storage order, which can differ from queue order after wrapping.
+  Pop explicitly if destruction order matters. The deque drops remaining
+  values from the highest occupied slot index to the lowest. This runs
+  back to front when the occupied slots form a single unwrapped range.
   Even an empty deque needs the system allocator for cleanup. For a byte
   queue in Wasm, use `ring.Ring`.
 - `ring.Ring.new(storage)` in `std/ring` queues bytes in a fixed buffer.

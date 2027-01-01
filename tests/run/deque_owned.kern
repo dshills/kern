@@ -185,7 +185,31 @@ func small_wrapped_lifecycle() {
     report("tok post-exit", drops, sum, bad)
 }
 
+struct Trace nocopy { id: u64 }
+impl Trace {
+    destructor(edit self) { print_u64(self.id) }
+}
+
+func drop_order() {
+    print_str("unwrapped ")
+    {
+        d := deque.Deque[Trace].with_capacity(4usize)
+        for i in 1u64..4u64 { d.push_back(Trace { id: i }) }
+    }
+    println()
+    print_str("wrapped ")
+    {
+        // Same logical order, physical slots [2, 3, None, 1].
+        d := deque.Deque[Trace].with_capacity(4usize)
+        d.push_back(Trace { id: 2u64 })
+        d.push_back(Trace { id: 3u64 })
+        d.push_front(Trace { id: 1u64 })
+    }
+    println()
+}
+
 func main() -> i32 {
+    drop_order()
     grow_wrapped_back()
     grow_wrapped_front()
     small_wrapped_lifecycle()
