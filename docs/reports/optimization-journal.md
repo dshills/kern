@@ -3864,3 +3864,49 @@ layout probes on Linux and M4 Pro found a 312-byte C node and a 376-byte
 Kern node plus 8-byte slot metadata. Sixteen generation-checked handles
 add 64 bytes compared with C's plain indices. The resulting 384/312
 ratio predicts much of the gap. Retain stale-handle detection.
+
+### Tagged returns and the queue consumer
+
+The Linux Clang 18 optimizer kept an aggregate phi and a branch on a
+constant in the inlined consumer loop. In scratch LLVM, freezing the
+payload separately left that branch in place. Returning the tag directly
+and writing the aggregate through a separate pointer removed it but lost
+67/100 rotating comparisons (7.59 → 7.72 ms). A plain result pointer
+retained the branch and took 7.36 ms. These were isolated LLVM trials,
+not default builds. Every timing checked 8,000,000 operations and checksum
+9933137394116826624.
+
+In the compiler's existing direct-call bulk pass, tried routing 16-byte
+tagged returns through caller storage in optimized builds. Saving LLVM
+with `--emit-llvm` disables the usual object path. Separate that result
+(7.66 → 7.44 ms, 77/100) from ordinary release builds. On ordinary builds
+the queue took 7.62 → 7.52 ms (19/30), its full-ring variant took 7.61 →
+7.40 (25/30), and buffer pool took 119.64 → 117.67 (26/30). All other
+primary benchmark binaries matched byte for byte.
+
+Two independent 32-pair sweeps of all 12 krg cases verified status and
+output against the original release executable. The corpus combined
+generated logs and a copy of std, tools, tests and selfhost. Dense literal
+search regressed in both sweeps (30.89 → 31.22 and 30.89 → 31.23 ms,
+5 and 4 wins). Rejected the broad rule. The first eight krg build pairs
+also looked slower but 30 more were inconclusive (220.47 → 222.45 ms,
+14 wins).
+
+Then restricted the trial to exactly one direct call site. On ordinary
+release builds it produced the same queue binary as the broad rule
+and the original buffer pool binary. Two sets of 100 alternating queue
+pairs starting in opposite orders took 7.59 → 7.40 (75 wins) and 7.76 →
+7.50 ms (75 wins). Neither showed a penalty in median per-run p99.
+Two more 32-pair krg sweeps and an 80-pair follow-up did not reproduce
+the earlier dense search loss. Chained generated output, krg search
+and ksort results agreed. Thirty krg build pairs took 224.16 → 221.08 ms
+(17 wins).
+
+Additional checked application runs changed the decision. In 32 pairs
+kq filtered 200,000 records in 23.93 → 25.29 ms and ksim ran the seeded
+mmc simulation to time 10,000 in 5.07 → 5.23 ms. ksearch and kvm moved
+by less than 1%. Reversing the starting order for 80 more pairs put kq
+at 24.04 → 23.97 (42 wins) but confirmed the ksim regression at 4.86 →
+5.01 (10 wins). Leave the existing return convention in place. A more
+promising direction is to remove intermediate aggregate control flow
+inside the caller without changing the calling convention.
