@@ -54,12 +54,12 @@ if (wants('mesh')) {
   assert.ok(result.bytes < 0.9*16777216,'the setup frame is close to the protocol limit');
   assert.ok(stats.triangles > 2e5);
   for (const [i,name] of names.entries()) {
-    let triangles = 0, against = 0, flat = 0;
+    let triangles = 0, against = 0, flat = 0, thin = 0, folded = 0;
     for (let j = 0; j < PIECES; j++) {
       const {vertices:v, indices} = scene.objects.get(200+10*i+j);
       // An edge used once may only lie on the cut between two pieces, which is
       // level. Any other is a hole.
-      const uses = new Map();
+      const uses = new Map(), facing = new Map();
       let low = Infinity, high = -Infinity;
       for (let k = 1; k < v.length; k += 6) { low = Math.min(low,v[k]); high = Math.max(high,v[k]); }
       for (let t = 0; t < indices.length; t += 3) {
@@ -72,6 +72,15 @@ if (wants('mesh')) {
         const n = [e[1]*f[2]-e[2]*f[1],e[2]*f[0]-e[0]*f[2],e[0]*f[1]-e[1]*f[0]], area = Math.hypot(...n)/2;
         triangles++;
         if (area < 1e-8) { flat++; continue; }
+        // The smallest angle lies between the two longest sides.
+        const sides = at.map((p,k) => Math.hypot(...p.map((x,r) => x-at[(k+1)%3][r]))).sort((a,b) => b-a);
+        if (2*area < Math.sin(Math.PI/180)*sides[0]*sides[1]) thin++;
+        // Neighbours more than a right angle apart are folded over, level or not.
+        for (let k = 0; k < 3; k++) {
+          const a = c[k], b = c[(k+1)%3], key = Math.min(a,b)*v.length+Math.max(a,b), other = facing.get(key);
+          if (!other) facing.set(key,n);
+          else if (n[0]*other[0]+n[1]*other[1]+n[2]*other[2] < 0) folded++;
+        }
         // Shading may lean a normal down, but never sideways: seen from above,
         // it points the way the clay faces.
         const mean = [0,2].map(k => c.reduce((sum,m) => sum+v[6*m+3+k],0));
@@ -86,8 +95,12 @@ if (wants('mesh')) {
       }
       assert.equal(open,0,`${name} piece ${j} has ${open} open edges away from its cuts`);
     }
-    console.log(`${name}: ${triangles} triangles, ${against} turned against their normals, ${flat} below 1e-8 area`);
-    assert.ok(against < triangles*.001,`${name} has normals that disagree with its surface`);
+    console.log(`${name}: ${triangles} triangles, ${against} turned against their normals, ${flat} below 1e-8 area, `
+      +`${thin} with an angle below 1 degree, ${folded} edges folded over`);
+    assert.equal(against,0,`${name} has normals that disagree with its surface`);
+    assert.equal(flat,0,`${name} has faces below 1e-8 area`);
+    assert.ok(thin < triangles*.0001,`${name} has slivers`);
+    assert.equal(folded,0,`${name} has faces folded over each other`);
   }
   // Looking down into the mouth finds the floor inside, not a lid.
   const down = {eye:[.05,8,0],target:[0,0,0]};

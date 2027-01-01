@@ -132,6 +132,20 @@ func widest(f: view[Form]) -> f64 {
     return most
 }
 
+// axis is how far the middle has wandered in x.
+func axis(f: view[Form], t: f64) -> f64 { return f.sway * 9.0f64 * t * (1.0f64 - t) * (1.0f64 - 1.5f64 * t) * t }
+
+// clearance is how far from the y axis the vessel reaches between two heights,
+// with a little to spare.
+func clearance(f: view[Form], low: f64, high: f64) -> f64 {
+    most := 0.0f64
+    for i in 0usize..17usize {
+        t := math.clamp((low + (high - low) * f64(i) / 16.0f64) / f.height, 0.0f64, 1.0f64)
+        most = math.max(most, curve(f.radius, t).value + math.abs(axis(f, t)))
+    }
+    return most + 0.04f64
+}
+
 // groove is 0 along each crest and 1 along the bottom of each flute. It is
 // |sin(n a / 2)| with its cusps softened. The cosine of n a is a power of a
 // complex number, so there are no angles to find. slope is per radian.
@@ -172,9 +186,11 @@ func smooth_subtract(a: f64, b: f64, width: f64) -> f64 { return smooth_intersec
 // close to the true distance near the surface, and right in sign everywhere.
 struct Place { clay: f64; skin: f64; hollow: f64 }
 
-func locate(f: view[Form], p: geometry.Vec3) -> Place {
+// Farther than reach from the clay, which must be at least 0.2, locate saves
+// its effort: distances there are rough, but still greater than reach.
+func locate(f: view[Form], p: geometry.Vec3, reach: f64) -> Place {
     t := math.clamp(p.y / f.height, 0.0f64, 1.0f64)
-    x := p.x - f.sway * 9.0f64 * t * (1.0f64 - t) * (1.0f64 - 1.5f64 * t) * t
+    x := p.x - axis(f, t)
     r := sqrt(x * x + p.z * p.z)
     c := curve(f.radius, t)
     steep := c.slope * 7.0f64 / f.height
@@ -182,25 +198,26 @@ func locate(f: view[Form], p: geometry.Vec3) -> Place {
     lean := 1.0f64 / sqrt(1.0f64 + steep * steep)
     rough := (r - c.value) * lean
     // Far from the clay, its details do not matter.
-    if rough > 0.4f64 { return Place { clay: rough, skin: rough, hollow: rough } }
+    if rough > reach { return Place { clay: rough, skin: rough, hollow: rough } }
+    eye := sdf.empty
+    if f.eye > 0.0f64 { eye = sdf.capsule(p, v3(0.0f64, f.eye_height, -4.0f64), v3(0.0f64, f.eye_height, 4.0f64), f.eye) }
+    // The same for the air inside, clear of the floor and of the passage.
     deep := 0.0f64 - rough - f.depth - f.wall
-    if deep > 0.3f64 && f.eye == 0.0f64 && p.y > 0.6f64 && p.y < f.height - 0.3f64 {
+    if deep > reach && eye > reach + 0.2f64 && p.y > reach + 0.3f64 {
         return Place { clay: deep, skin: rough, hollow: 0.0f64 - deep }
     }
 
-    swell := c.value / widest(f) * ramp(0.02f64, 0.36f64, t) * (1.0f64 - ramp(f.fade, f.fade + 0.16f64, t))
-    eye := sdf.empty
-    if f.eye > 0.0f64 {
-        eye = sdf.capsule(p, v3(0.0f64, f.eye_height, -4.0f64), v3(0.0f64, f.eye_height, 4.0f64), f.eye)
-        swell = swell * ramp(0.04f64, 0.20f64, eye)
-    }
+    broad := widest(f)
+    swell := c.value / broad * ramp(0.02f64, 0.36f64, t) * (1.0f64 - ramp(f.fade, f.fade + 0.16f64, t))
+    if f.eye > 0.0f64 { swell = swell * ramp(0.04f64, 0.20f64, eye) }
     depth := f.depth * swell
+    round := lean  // before the flutes tilt it
     cut := 0.0f64
     dip := 1.0f64  // the same for the slope of a wavy rim
     if depth > 0.0f64 {
         // A crest is as round at the slim foot as at the shoulder. If it
         // narrowed with the body, no grid could follow it.
-        g := groove(f, x, p.z, r, t, f.edge * widest(f) / c.value)
+        g := groove(f, x, p.z, r, t, f.edge * broad / c.value)
         cut = g.value
         across := depth * g.slope / math.max(r, 0.5f64 * c.value)
         lean = 1.0f64 / sqrt(1.0f64 + steep * steep + across * across)
@@ -213,14 +230,19 @@ func locate(f: view[Form], p: geometry.Vec3) -> Place {
 
     // Petals are as thin in the flutes as on the crests. Elsewhere the inside
     // is thrown round, whatever was carved outside.
-    // Measured across the clay, so a shallow shoulder is no thinner.
-    wall := f.wall / math.max(lean, 0.25f64)
+    // Measured across the clay, so a shallow shoulder is no thinner. The slope
+    // of the flutes would press ridges into a round hollow.
+    inner := round
+    if f.petal > 0.0f64 { inner = lean }
+    wall := f.wall / math.max(inner, 0.25f64)
     bore := c.value - depth - wall
     if f.petal > 0.0f64 { bore = face - wall }
-    hollow := smooth_intersect((r - bore) * lean, 0.11f64 - y, 0.16f64)
+    hollow := smooth_intersect((r - bore) * inner, 0.11f64 - y, 0.16f64)
     if f.eye > 0.0f64 {
         outer = smooth_subtract(outer, eye, 0.13f64)
-        hollow = smooth_subtract(hollow, eye - f.wall, 0.10f64)
+        // Blend the inside over six hollow grid cells. A tight crease here
+        // can fold triangles back on themselves when the vertices settle.
+        hollow = smooth_subtract(hollow, eye - f.wall, 0.19f64)
     }
     shell := sdf.subtract(sdf.intersect(outer, (y - f.height) * dip), hollow)
 

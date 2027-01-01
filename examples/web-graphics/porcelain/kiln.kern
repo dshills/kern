@@ -9,18 +9,18 @@ import "std/math"
 import "std/mesh"
 import "std/scene"
 
-const MAX_SAMPLES: usize = 196608usize
+const MAX_SAMPLES: usize = 393216usize
 const MAX_VERTICES: usize = 40960usize
 const MAX_INDICES: usize = 245760usize
-const MAX_WORK: usize = 65536usize
+const MAX_WORK: usize = 131072usize
 const MAX_TURNED: usize = 8192usize
 
 // Storage for one piece at a time. The host keeps the finished mesh.
 struct Kiln {
-    sample: [196608]f64
+    sample: [393216]f64
     vertex: [40960]scene.Vertex
     index: [245760]u32
-    work: [65536]u32
+    work: [131072]u32
     sum: [8192]mesh.Sum
 }
 
@@ -56,7 +56,7 @@ func dim(n: geometry.Vec3, occlusion: f64) -> geometry.Vec3 {
 union Part { Skin; Hollow; Lip }
 
 func surface(f: view[Form], part: Part, p: geometry.Vec3) -> f64 {
-    at := locate(f, p)
+    at := locate(f, p, 0.2f64)
     match part {
         Skin => return at.skin
         Hollow => return 0.0f64 - at.hollow
@@ -64,19 +64,29 @@ func surface(f: view[Form], part: Part, p: geometry.Vec3) -> f64 {
     }
 }
 
+func inside(f: view[Form], part: Part, p: geometry.Vec3) -> bool {
+    match part {
+        Skin => return false
+        Hollow => return true
+        Lip => {
+            at := locate(f, p, 0.3f64)
+            return math.abs(at.hollow) < math.abs(at.skin)
+        }
+    }
+}
+
 // How much of the sky the clay hides from a point on its surface.
-func shade(f: view[Form], p: geometry.Vec3, n: geometry.Vec3) -> f64 {
+func shade(f: view[Form], part: Part, p: geometry.Vec3, n: geometry.Vec3) -> f64 {
     hidden := 0.0f64
     reach := 0.05f64
     for i in 0usize..3usize {
-        open := locate(f, p.add(n.scale(reach))).clay
+        open := locate(f, p.add(n.scale(reach)), 0.3f64).clay
         hidden = hidden + math.clamp((reach - open) / reach, 0.0f64, 1.0f64)
         reach = reach * 2.4f64
     }
     // Three short steps cannot see how deep the hollow goes.
-    at := locate(f, p)
     within := 0.0f64
-    if math.abs(at.hollow) < math.abs(at.skin) {
+    if inside(f, part, p) {
         mouth := f.radius[KNOTS - 1usize]
         within = math.clamp((f.height - p.y) / (1.1f64 * mouth), 0.0f64, 1.0f64)
     }
@@ -84,42 +94,62 @@ func shade(f: view[Form], p: geometry.Vec3, n: geometry.Vec3) -> f64 {
     return math.clamp(0.24f64 * hidden + within + foot, 0.0f64, 1.0f64)
 }
 
-// Extraction puts vertices on straight lines between samples. One Newton step
-// along the gradient settles them on the surface, and the gradient is the
+// Extraction puts vertices on straight lines between samples. Newton steps
+// along the gradient settle them on the surface, and the gradient is the
 // normal there, without facets. It is taken over about a cell, because a
-// crest sharper than that would comb the light into teeth.
+// crest sharper than that would comb the light into teeth. So would normals
+// from different depths: after a long step, the gradient is taken again.
+const SPAN: f64 = 0.6f64
+const SETTLED: f64 = 0.1f64
+
 func settle(f: view[Form], part: Part, vertices: edit[]scene.Vertex, cell: f64) -> Result[(), scene.Error] {
-    e := 0.6f64 * cell
+    e := SPAN * cell
     for i in 0usize..len(vertices) {
         p := mesh.wide(vertices[i].position)
-        a := surface(f, part, v3(p.x + e, p.y - e, p.z - e))
-        b := surface(f, part, v3(p.x - e, p.y - e, p.z + e))
-        c := surface(f, part, v3(p.x - e, p.y + e, p.z - e))
-        d := surface(f, part, v3(p.x + e, p.y + e, p.z + e))
-        g := v3(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25f64 / e)
-        square := g.dot(g)
-        match g.normalized() {
-            Some(n) => {
-                off := math.clamp(0.25f64 * (a + b + c + d) / sqrt(square), -0.5f64 * cell, 0.5f64 * cell)
-                q := p.subtract(n.scale(off))
-                lit := dim(n, shade(f, q, n))
-                vertices[i] = scene.vertex(mesh.narrow(q), scene.normalized(mesh.narrow(lit)))
+        n := v3(0.0f64, 0.0f64, 0.0f64)
+        for turn in 0usize..2usize {
+            a := surface(f, part, v3(p.x + e, p.y - e, p.z - e))
+            b := surface(f, part, v3(p.x - e, p.y - e, p.z + e))
+            c := surface(f, part, v3(p.x - e, p.y + e, p.z - e))
+            d := surface(f, part, v3(p.x + e, p.y + e, p.z + e))
+            g := v3(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25f64 / e)
+            match g.normalized() {
+                Some(x) => n = x
+                None => return Err(scene.Error.Application)
             }
-            None => return Err(scene.Error.Application)
+            off := math.clamp(0.25f64 * (a + b + c + d) / g.length(), -0.5f64 * cell, 0.5f64 * cell)
+            p = p.subtract(n.scale(off))
+            if math.abs(off) < SETTLED * cell { break }
         }
+        lit := dim(n, shade(f, part, p, n))
+        vertices[i] = scene.vertex(mesh.narrow(p), scene.normalized(mesh.narrow(lit)))
     }
     return Ok(())
+}
+
+// A surface that grazes a sample leaves slivers around it, which settling can
+// turn over. A sample this near, as a part of a cell, becomes a point of the
+// surface instead, and the slivers vanish into one vertex. Settling moves that
+// vertex back to where it belongs.
+const GRAZE: f64 = 0.2f64
+
+func graze(samples: edit[]f64, within: f64) {
+    for i in 0usize..len(samples) {
+        if math.abs(samples[i]) < within { samples[i] = 0.0f64 }
+    }
 }
 
 // fire makes the piece of a vessel between two heights, in cells of these
 // sizes, and sends it to the host.
 func fire(s: edit[scene.Writer], k: edit[Kiln], f: view[Form], part: Part, id: scene.Geometry, low: f64, rows: usize, wide: f64, cell: f64, rise: f64) -> Result[(), scene.Error] {
-    across := usize(2.0f64 * wide / cell) + 2usize
+    // An even number, so that slabs of any width meet sample for sample.
+    across := 2usize * (usize(wide / cell) + 2usize)
     half := 0.5f64 * f64(across - 1usize) * cell
     grid := isosurface.Grid { origin: v3(0.0f64 - half, low, 0.0f64 - half), spacing: v3(cell, rise, cell), nx: across, ny: rows + 1usize, nz: across }
     count := across * across * (rows + 1usize)
     if count > MAX_SAMPLES { return Err(scene.Error.Application) }
     mesh_error(isosurface.sample(grid, |p| surface(f, part, p), k.sample[0usize:count]))?
+    graze(k.sample[0usize:count], GRAZE * math.min(cell, rise))
     size := mesh_error(isosurface.extract(grid, k.sample[0usize:count], k.vertex, k.index, k.work))?
     settle(f, part, k.vertex[0usize:size.vertices], cell)?
     return s.indexed(id, k.vertex[0usize:size.vertices], k.index[0usize:size.indices])
@@ -131,26 +161,27 @@ const SLABS: usize = 4usize  // of skin
 const PIECES: usize = SLABS + 2usize
 
 func vessel_pieces(s: edit[scene.Writer], k: edit[Kiln], f: view[Form], first: u32) -> Result[(), scene.Error] {
-    wide := widest(f) + math.abs(f.sway) * 0.8f64 + 0.04f64
     below := 0.04f64
     top := f.height - 0.07f64 - f.petal
     tall := top + below
-    skin := 0.027f64
-    hollow := 0.055f64
-    fine := 0.0165f64
+    skin := 0.0245f64
+    hollow := 0.048f64
+    fine := 0.0155f64
+    if f.eye > 0.0f64 { hollow = 0.029f64 }  // for the crease around the passage
     if f.petal > 0.0f64 {
         // Petals are folded on both sides, and make a wide and wavy mouth.
-        skin = 0.030f64
-        hollow = 0.037f64
-        fine = 0.021f64
+        skin = 0.026f64
+        hollow = 0.026f64
+        fine = 0.019f64
     }
     rows := usize(tall / (f64(SLABS) * skin * 1.25f64)) + 1usize
     rise := tall / f64(SLABS * rows)
     for i in 0usize..SLABS {
-        fire(s, k, f, Skin, scene.geometry(first + u32(i)), f64(i * rows) * rise - below, rows, wide, skin, rise)?
+        low := f64(i * rows) * rise - below
+        fire(s, k, f, Skin, scene.geometry(first + u32(i)), low, rows, clearance(f, low, low + f64(rows) * rise), skin, rise)?
     }
     levels := usize(tall / (hollow * 1.1f64)) + 1usize
-    fire(s, k, f, Hollow, scene.geometry(first + u32(SLABS)), 0.0f64 - below, levels, wide, hollow, tall / f64(levels))?
+    fire(s, k, f, Hollow, scene.geometry(first + u32(SLABS)), 0.0f64 - below, levels, clearance(f, 0.0f64, top), hollow, tall / f64(levels))?
 
     mouth := f.radius[KNOTS - 1usize] + 0.06f64
     from := top - 0.02f64

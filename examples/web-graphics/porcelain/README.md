@@ -59,10 +59,13 @@ cuts the hollow, rounds the edges, opens the passage in Oculus and adds the
 bead of the lip. Distances are divided by the slope of the surface. Otherwise
 the clay would be too thin wherever it is steep.
 
-**The pieces.** `std/isosurface` extracts the fluted skin in cells of about
-0.03 and the smooth hollow in coarser ones. Because they are separate, a thin
-wall cannot fall between two samples. They meet under the lip, which has the
-finest cells and overlaps both.
+**The pieces.** `std/isosurface` extracts the skin and hollow separately so
+a thin wall cannot fall between two samples. The skin uses horizontal spacing
+of 0.0245 to 0.026 scene units. The hollow uses 0.048 on the smooth forms,
+0.029 around the passage in Oculus and 0.026 inside Corolla’s petals.
+The lip has the finest grid and overlaps both surfaces. Samples close to
+the surface snap to zero so neighboring triangles share a vertex instead
+of making slivers.
 
 **The normals.** Each vertex moves onto the true surface along the gradient
 of the field, which also gives its normal. The gradient is taken over about a
@@ -77,8 +80,9 @@ every frame in which the plinths move.
 
 ## For a host
 
-- The setup frame is 14.9 MB of the 16 MiB that the scene protocol allows, with
-  615,000 triangles in 29 draws. Finer cells need a smaller vessel elsewhere.
+- The setup frame is 12.1 MB of the 16 MiB that the scene protocol allows, with
+  497,978 triangles in 29 draws. The finer sampling grids use about 1.8 MB
+  more temporary storage than the original version. Each piece reuses it.
 - Kern sets the camera once. The vessels have nodes 300 to 335, ten to a
   vessel, and the plinths 120 to 123. A page can send these as picks, for
   example for keyboard controls.
@@ -92,12 +96,12 @@ every frame in which the plinths move.
 
 On an Apple M4 Pro with other work running, setup took about 0.4 s in Node
 26 and in Chrome. A step during a glide took 1.3 to 1.6 ms in Node. Both
-backends held 60 frames a second at 1440 × 900. The module is 57 KB. Safari,
+backends held 60 frames a second at 1440 × 900. The module is 57,617 bytes. Safari,
 Firefox and phones are untested.
 
 ## Limits
 
 - The standard smoke test leaves cast shadows off. The soft shadow beside each plinth follows the
   plinth and not the vessel on it.
-- Up close, a little serration remains on some of Corolla's folds, where the
-  surface bends within one cell.
+- Three triangles on Corolla have an angle below one degree. Fine serrations
+  remain visible on some folds and around the opening in Oculus up close.
