@@ -21,6 +21,14 @@ type result struct {
 	t         resolve.Type
 }
 
+// guard is the lock that protects a projection, or nil.
+func (r *result) guard() resolve.Type {
+	if r.acc == nil {
+		return nil
+	}
+	return r.acc.guard
+}
+
 // placeOf returns the place denoted by a place expression (identifier, field,
 // index, slice chains rooted in a local, parameter or binding), or nil.
 // It does not record accesses; callers do. When read is true, uninitialized
@@ -253,7 +261,7 @@ func (f *fn) exchange(st *flow, target ast.Expr, pos ast.Pos, op string) {
 		return
 	}
 	tk := f.tick()
-	f.accs = append(f.accs, &access{pl: r.pl, kind: accEdit, start: tk, end: tk, pos: pos})
+	f.accs = append(f.accs, &access{pl: r.pl, kind: accEdit, start: tk, end: tk, pos: pos, guard: r.guard()})
 }
 
 // expr evaluates an expression for access checking, recording argument
@@ -487,6 +495,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	}
 	var argAccs []*access
 	var sourceAcc *access
+	var sourceType resolve.Type
 	var sourcePlace *place
 	var srcResult *result
 	args := x.Args
@@ -518,10 +527,11 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 				// a projection passed down is reborrowed at the parameter's kind
 				// for the duration of the call
 				f.closeAccess(r)
-				acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, release: r.release}
+				acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, release: r.release, guard: r.guard()}
 				f.accs = append(f.accs, acc)
 				argAccs = append(argAccs, acc)
 				sourceAcc, sourcePlace, srcResult = acc, &r.pl, r
+				sourceType = valueType(f.c.info.Types[a.X])
 				continue
 			}
 			if r.pl.root == nil {
@@ -535,6 +545,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 			f.accs = append(f.accs, acc)
 			argAccs = append(argAccs, acc)
 			sourceAcc, sourcePlace, srcResult = acc, &r.pl, r
+			sourceType = valueType(f.c.info.Types[a.X])
 		case ast.ConvOut:
 			id, ok := a.X.(*ast.Ident)
 			if !ok {
@@ -609,8 +620,13 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 	projected := *sourcePlace
 	projected.perm = perm
 	acc := &access{pl: projected, kind: kind, start: start, end: forever, pos: x.Pos, release: info.Release, cursor: cursor}
-	acc.mutexLock = isCoreMethod(info, "Mutex", "lock")
-	_ = sourceAcc
+	// What a call derives from a guard is still behind that lock.
+	acc.guard = sourceAcc.guard
+	if acc.guard == nil && len(info.Ret) == 1 && sourceAcc.kind == accView && info.Fn != nil {
+		if n, ok := sourceType.(*resolve.Named); ok && info.Fn.Receiver == n.Decl && resolve.Escalates(n, info.Ret[0], info.Release) {
+			acc.guard = n
+		}
+	}
 	f.accs = append(f.accs, acc)
 	return &result{pl: projected, isAccess: true, acc: acc, release: info.Release || (srcResult != nil && srcResult.release), t: t}
 }
@@ -696,7 +712,10 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 					continue
 				}
 			}
-			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos, workerView: kind == accView}
+			acc := &access{pl: r.pl, kind: kind, start: f.tick(), end: forever, pos: a.Pos}
+			if kind == accView {
+				acc.workerView = valueType(f.c.info.Types[a.X])
+			}
 			f.accs = append(f.accs, acc)
 			st.workers = append(st.workers, workerLoan{scope: scopeSym, acc: acc})
 		default:

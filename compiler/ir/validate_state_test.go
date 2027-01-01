@@ -138,3 +138,63 @@ func TestValidatorSliceOverlap(t *testing.T) {
 		}
 	}
 }
+
+// A guard may be reborrowed while a scoped worker views the lock, and only
+// then: not beside a view nobody lent to a worker, not beside a worker's
+// edit, not beside a worker inside the lock, and not without the release
+// that makes the edit a guard.
+func TestGuardBesideWorkerView(t *testing.T) {
+	lock := &resolve.Named{Decl: &resolve.TypeDecl{
+		Name: "Lock", NoCopy: true, AssertInterior: true,
+		Fields: []*resolve.FieldDecl{{Name: "n", Type: u64Type()}},
+	}}
+	plain := nocopyStruct("Plain")
+	for _, tc := range []struct {
+		name    string
+		owner   resolve.Type
+		lent    resolve.Type
+		edit    bool // the worker's access
+		spawned bool
+		release string
+		ok      bool
+	}{
+		{"shared lock", lock, lock, false, true, "unlock", true},
+		{"no worker", lock, lock, false, false, "unlock", false},
+		{"worker edit", lock, lock, true, true, "unlock", false},
+		{"worker inside the lock", lock, u64Type(), false, true, "unlock", false},
+		{"no release", lock, lock, false, true, "", false},
+		{"not interior", plain, plain, false, true, "unlock", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f, b := makeFunc("m.guard")
+			x := &Local{Name: "x", Type: tc.owner, Conv: 1}
+			f.Params, f.Locals = []*Local{x}, []*Local{x}
+			lent := &Value{ID: 1, Type: &resolve.Access{Edit: tc.edit, Elem: tc.lent}}
+			recv := &Value{ID: 2, Type: &resolve.Access{Elem: tc.owner}}
+			guard := &Value{ID: 3, Type: &resolve.Access{Edit: true, Elem: u64Type()}}
+			arg := &Value{ID: 4, Type: &resolve.Access{Edit: true, Elem: u64Type()}}
+			// the path keeps x's accesses from counting as the parameter's own
+			field := Place{Local: x, Path: []PathElem{{Kind: PathField}}}
+			b.Instrs = []Instr{&AccessBegin{Dst: lent, Edit: tc.edit, Place: field}}
+			if tc.spawned {
+				b.Instrs = append(b.Instrs, &Call{Intrinsic: "scope.spawn", Args: []*Value{lent}})
+			}
+			b.Instrs = append(b.Instrs,
+				&AccessBegin{Dst: recv, Place: field},
+				&Call{Callee: "lock", Dsts: []*Value{guard}, Args: []*Value{recv}, Release: tc.release},
+				&AccessBegin{Dst: arg, Edit: true, Place: Place{Access: guard}},
+				&AccessEnd{Access: arg}, &AccessEnd{Access: guard}, &AccessEnd{Access: recv}, &AccessEnd{Access: lent},
+			)
+			b.Term = &Ret{}
+			errs := Validate(m)
+			if tc.ok {
+				if len(errs) != 0 {
+					t.Fatal(errs)
+				}
+				return
+			}
+			// the reborrow itself is refused, whatever else is
+			assertHasErr(t, errs, "access to *%v3 conflicts with open access %v1")
+		})
+	}
+}

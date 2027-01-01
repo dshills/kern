@@ -114,6 +114,11 @@ type openAccess struct {
 	// nil: the accesses of one call are disjoint from each other (spec
 	// §5.4, multi-access bindings), not from anything else
 	group *Call
+	// worker marks an access lent to a scoped worker until it joins.
+	worker bool
+	// guard is the lock type when this access is a lock's guard, or nil
+	// (resolve.Escalates).
+	guard resolve.Type
 }
 
 func (s *vstate) clone() *vstate {
@@ -506,6 +511,14 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 			}
 			delete(st.writableOpen(), i.Access)
 		case *Call:
+			if i.Intrinsic == "scope.spawn" {
+				for _, a := range i.Args {
+					if oa, ok := st.open[a]; ok {
+						oa.worker = true
+						st.writableOpen()[a] = oa
+					}
+				}
+			}
 			multi := 0
 			for _, d := range i.Dsts {
 				if _, isAcc := d.Type.(*resolve.Access); isAcc {
@@ -532,6 +545,10 @@ func (v *validator) transfer(b *Block, st *vstate) *vstate {
 					oa := openAccess{edit: d.Type.(*resolve.Access).Edit, root: root, path: path, parent: parent}
 					if multi > 1 {
 						oa.group = i // disjoint from its siblings only
+					} else if parent != nil && !st.open[parent].edit {
+						if lock := accessed(parent); resolve.Escalates(lock, d.Type, i.Release != "") {
+							oa.guard = lock
+						}
 					}
 					st.writableOpen()[d] = oa
 				}
@@ -640,9 +657,39 @@ func (v *validator) checkNoConflict(b *Block, st *vstate, p Place, edit bool, sk
 			if p.Access != nil && v.siblingOf(st, val, p.Access) {
 				continue
 			}
+			// a worker that views the lock reaches the guarded value only
+			// through the lock
+			if p.Access != nil && oa.worker && !oa.edit && v.guardedFrom(st, val, p.Access) {
+				continue
+			}
 			v.errorf("%s: access to %s conflicts with open access %s", blockName(b), PlaceString(p), v2(val))
 		}
 	}
+}
+
+// accessed is the type an access value reaches. An argument's access has
+// its parameter's type, which need not spell the access.
+func accessed(x *Value) resolve.Type {
+	if a, ok := x.Type.(*resolve.Access); ok {
+		return a.Elem
+	}
+	return x.Type
+}
+
+// guardedFrom reports whether a is, or derives from, a live guard of a
+// lock that worker, a view lent to a scoped worker, contains.
+func (v *validator) guardedFrom(st *vstate, worker, a *Value) bool {
+	for x, n := a, 0; x != nil && n < 64; n++ {
+		oa, ok := st.open[x]
+		if !ok {
+			return false
+		}
+		if oa.guard != nil && resolve.Contains(accessed(worker), oa.guard) {
+			return true
+		}
+		x = oa.parent
+	}
+	return false
 }
 
 // siblingOf reports whether val and a descend from two different

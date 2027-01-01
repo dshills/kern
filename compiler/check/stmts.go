@@ -249,7 +249,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			// which refused every such assignment
 			f.closeAccess(r)
 			t := f.tick()
-			f.accs = append(f.accs, &access{pl: r.pl, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
+			f.accs = append(f.accs, &access{pl: r.pl, kind: accEdit, start: t, end: t, pos: s.Target.Span(), guard: r.guard()})
 			if r.pl.perm != ast.ConvEdit {
 				f.errorf("ACC_PERMISSION_ESCALATION", s.Target.Span(), "assignment through a view")
 			}

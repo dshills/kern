@@ -118,14 +118,17 @@ func (k accKind) String() string {
 // access is one live access interval within a statement (or an enclosing
 // binding, with an unbounded interval).
 type access struct {
-	pl         place
-	kind       accKind
-	start      int
-	end        int
-	pos        ast.Pos
-	release    bool // carries a pending release function
-	workerView bool // shared borrow lasting until a scoped worker joins
-	mutexLock  bool // edit of the protected value returned by Mutex.lock
+	pl      place
+	kind    accKind
+	start   int
+	end     int
+	pos     ast.Pos
+	release bool // carries a pending release function
+	// workerView is the type a scoped worker views until it joins, or nil.
+	workerView resolve.Type
+	// guard is the lock whose guard this access is or derives from, or nil
+	// (resolve.Escalates).
+	guard resolve.Type
 	// note, on the freeze of a match arm, is the related span the conflict
 	// it causes is reported with (specs/match-bindings M7)
 	note *diag.Related
@@ -232,6 +235,10 @@ func twoPhaseExcused(a, b *access) *access {
 	return nil
 }
 
+func workerSharesLock(worker, guarded *access) bool {
+	return worker.workerView != nil && guarded.guard != nil && resolve.Contains(worker.workerView, guarded.guard)
+}
+
 func conflicts(a, b *access) bool {
 	if !overlaps(a, b) {
 		return false
@@ -239,9 +246,10 @@ func conflicts(a, b *access) bool {
 	if a.kind == accFreeze || b.kind == accFreeze {
 		return true
 	}
-	// A lock borrows the mutex by view and serializes access to its
-	// contents. Keep the local freeze and any exclusive worker borrow.
-	if (a.workerView && b.mutexLock) || (b.workerView && a.mutexLock) {
+	// A worker that views the lock reaches the guarded value only through
+	// the lock. Keep the local freeze, any exclusive worker borrow, and a
+	// worker's view of something inside the lock.
+	if workerSharesLock(a, b) || workerSharesLock(b, a) {
 		return false
 	}
 	return a.kind != accView || b.kind != accView

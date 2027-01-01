@@ -2,6 +2,7 @@ package resolve
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dshills/kern/compiler/ast"
@@ -153,6 +154,61 @@ func IsShare(t Type) bool { return markerOf(t, markerShare, nil) }
 
 // IsInterior reports whether t is Interior.
 func IsInterior(t Type) bool { return markerOf(t, markerInterior, nil) }
+
+// Escalates reports whether ret, which an accessor returns for a view of
+// source, is a guard: the runtime-exclusive escalation of rule 5.3.6. It is
+// an edit with a release function, and source is itself asserted Interior,
+// so its synchronization makes writes through the edit race-free
+// (rule 5.4.6). A type that only contains such a type asserts nothing.
+func Escalates(source, ret Type, release bool) bool {
+	a, ok := ret.(*Access)
+	if !ok || !a.Edit || !release {
+		return false
+	}
+	n, ok := source.(*Named)
+	return ok && n.Decl.AssertInterior
+}
+
+// Contains reports whether part is t or is reached through t's elements,
+// fields, variants, type arguments or pointers.
+func Contains(t, part Type) bool { return contains(t, part, map[string]bool{}) }
+
+func contains(t, part Type, visiting map[string]bool) bool {
+	if Identical(t, part) {
+		return true
+	}
+	switch x := t.(type) {
+	case *Array:
+		return contains(x.Elem, part, visiting)
+	case *Slice:
+		return contains(x.Elem, part, visiting)
+	case *RawPtr:
+		return contains(x.Elem, part, visiting)
+	case *Named:
+		key := x.String()
+		if visiting[key] || expansionDepth(visiting, x.Decl) > maxExpansion {
+			return false
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		for _, a := range x.Args {
+			if contains(a, part, visiting) {
+				return true
+			}
+		}
+		args := typeArgs(x)
+		field := func(f *FieldDecl) bool { return contains(Subst(f.Type, args), part, visiting) }
+		if slices.ContainsFunc(x.Decl.Fields, field) {
+			return true
+		}
+		for _, v := range x.Decl.Variants {
+			if slices.ContainsFunc(v.Fields, field) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // HasDestructor reports whether t or any field type has a destructor.
 func HasDestructor(t Type) bool { return markerOf(t, markerDestructor, nil) }
