@@ -123,3 +123,47 @@ func main() {
 		}
 	}
 }
+
+// The last case of a fieldless union crosses the i8/i16 tag boundary.
+func TestSelfhostEmptyVariant(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	for _, last := range []int{255, 256} {
+		var code strings.Builder
+		code.WriteString("module main\nunion Choice { First\n")
+		for i := 1; i <= last; i++ {
+			fmt.Fprintf(&code, "Empty%d\n", i)
+		}
+		fmt.Fprintf(&code, `}
+func choose(empty: bool) -> Choice {
+    if empty { return Empty%d }
+    return First
+}
+func main() {
+    for empty in [true, false] {
+        match choose(empty) {
+            Empty%d => println()
+            First => print_u64(42u64)
+            _ => trap()
+        }
+    }
+}
+`, last, last)
+		write("main.kern", code.String())
+		tag := "i8"
+		if last == 256 {
+			tag = "i16"
+		}
+		for _, opt := range []string{"--opt=debug", "--opt=release"} {
+			if got := string(sourceCommand(t, dir, nil, 0, "run", opt, "main.kern")); got != "\n42" {
+				t.Fatalf("%d %s: got %q", last, opt, got)
+			}
+		}
+		llvm := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "main.kern"))
+		want := fmt.Sprintf(" zeroinitializer, %s %d, 0", tag, last)
+		before, _, found := strings.Cut(llvm, want)
+		_, ty, instruction := strings.Cut(before[strings.LastIndex(before, "\n")+1:], "insertvalue %t")
+		if !found || !instruction || strings.Contains(llvm, fmt.Sprintf("@make.%s.%d()", ty, last)) {
+			t.Fatalf("expected inline tag %d with type %s", last, tag)
+		}
+	}
+}

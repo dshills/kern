@@ -16,6 +16,8 @@ impl Layout {
     }
 
     func variant_helpers(view self, o: edit[str.String], ty: usize, layouts: view[Vec[Layout]], options: HostedCode) {
+        // Fieldless unions are constructed directly in tagged_op.
+        if self.Fields.len() == 0usize { return }
         for which in 0usize..self.Count {
             first := self.Starts.as_view()[which]
             end := self.Starts.as_view()[which + 1usize]
@@ -191,6 +193,16 @@ impl Function {
         }
         if s.op == Variant {
             result_name(o, i)
+            if layouts.get(s.ty - Aggregate).Fields.len() == 0usize {
+                // The tag is the only data. Retain the layout's empty
+                // payload array and the same tag width used by Tag.
+                ref(o, "insertvalue %t", s.ty)
+                o.push_str(" zeroinitializer, ")
+                layouts.get(s.ty - Aggregate).tag_type(o)
+                ref(o, " ", s.z)
+                o.push_str(", 0\n")
+                return
+            }
             variant_call(o, s.ty, s.z)
             for j in 0usize..s.y {
                 if j != 0usize { o.push_str(", ") }

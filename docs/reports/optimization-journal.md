@@ -6536,3 +6536,67 @@ shuffles. Both hosts passed byte-identical compiler rebuilds, 233 tests
 in each mode and five targeted Go tests. Re-ran all three repeated
 array tests after sharing the fixture checks. Local Go seed and input
 hash passed.
+
+## 2027-01-01 · Construct fieldless unions without helper calls
+
+In the isolated release build through 3f12fddd, generated scale one
+included 481 available_externally copies on Linux (615,933 LLVM bytes)
+and 596 on the M4 (951,835). One branch-heavy function was imported
+into every other unit. Its fieldless union also required 32 constructor
+definitions per unit. Rather than changing inlining decisions for that
+function, emit the tag into the union's zero initializer with insertvalue.
+Keep the layout, including its empty payload array, and choose the same
+i8 or i16 tag as a read. That removes 512 helper definitions on Linux
+and 448 on Mac.
+
+Initially tried this for every case with no arguments, even if another
+case carries data. Dropped that version. Linux kawk summing the first
+column of 180,000 generated records rose 7.27 → 7.53 ms (2/20 wins).
+With 900,000 records and reversed starting order, 35.76 → 36.60 (3/20).
+Mac compiler rebuilds also rose 2072 → 2203 (2/5) then 2135 → 2348
+(3/8) under load. The Linux compiler rebuild improved 2190 → 2150
+(5/5) then 2162 → 2161 (5/8). The first attempt at the reversed rebuild
+had a missing reference variable and was discarded.
+
+Limit the change to layouts with no fields at all. A zero-size field
+still counts. On the 900,000 records the narrower implementation gave
+Linux kawk 35.68 → 35.98 ms (10/20), krg search 29.04 → 29.23 (9/20).
+M4 kawk 46.01 → 46.06 (11/20), krg 38.92 → 38.52 (15/20). Outputs
+matched and each search returned 600,000 hits.
+
+Final compiler, alternating clean release builds after two warmups,
+runtime support warm. Wall medians in ms, wins out of ten except
+compiler rebuilds (six). Checked generated checksums, kawk field
+extraction, krg search and compiler self-check. Application binaries
+matched the narrower runtime trial on each host.
+
+| Workload | Linux (wins) | M4 Pro (wins) |
+| --- | --- | --- |
+| Generated | 280.82 → 278.49 (6) | 334.44 → 319.22 (7) |
+| Chained build | 286.42 → 275.63 (9) | 289.66 → 293.45 (4) |
+| Chained execution | 127.78 → 125.99 (10) | 167.96 → 164.66 (8) |
+| kawk | 299.60 → 300.22 (6) | 219.24 → 229.69 (1) |
+| krg | 211.09 → 210.30 (5) | 169.77 → 167.87 (8) |
+| Compiler | 2183.21 → 2216.67 (3) | 1476.55 → 1643.35 (1) |
+
+M4 load rose from 17 to 37. Reversing order gave kawk 225.74 →
+226.06 (8/20) and compiler 1442.06 → 1397.57 (7/8). No reliable
+compiler rebuild improvement. On Linux, 30 pairs of the resulting
+compilers gave check 79.51 → 79.64 and emit-llvm 211.40 → 210.90.
+Linux debug generated rose from 95.76 to 97.86 (1/10), then 97.79 →
+98.05 (7/20) in reverse order. Watch that small cost. Reverse debug
+kawk 81.92 → 81.06 (15/20), krg 71.40 → 68.96 (18/20).
+Keep for simpler fieldless construction, fewer LLVM definitions and
+lower generated release CPU time (3373 → 3285 Linux and 2908 → 2874
+M4 summed ms, 10 and 9 wins).
+
+Both hosts had byte-identical stage rebuilds and passed 233 internal
+tests in debug and release. Focused tests covered 255 and 256 as final
+tags and payload-bearing siblings separately. M4 ran both Wasm widths
+and the freestanding boot test. Those subtests skipped on Linux. Of
+614 release comparisons, 274 LLVM outputs and 19 diagnostics matched
+exactly. The other 321 matched after replacing fieldless helpers and
+calls with their original tag width and value. The first comparison
+script confused eight zero-size payload cases with fieldless unions.
+Checked for actual constructor parameters to distinguish them. Seed
+check and input hash passed locally. No M1 measurement.
