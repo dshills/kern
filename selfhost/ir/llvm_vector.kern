@@ -284,9 +284,10 @@ impl Function {
         // A zero fill can use the allocator's lazy zero pages on the first
         // allocation. A cleared or truncated vector can still own storage.
         zero_fill := false
-        if op == VecResize && unsigned(elem) && options.zero_reserve() {
+        if op == VecResize && options.zero_reserve() {
             fill := self.code.as_view()[s.z]
-            zero_fill = fill.op == Literal && fill.magnitude == 0u64
+            zero_fill = (unsigned(elem) && fill.op == Literal && fill.magnitude == 0u64) ||
+                (elem >= Aggregate && fill.op == Zero)
         }
         if zero_fill {
             ref(o, "  %capptr", i)

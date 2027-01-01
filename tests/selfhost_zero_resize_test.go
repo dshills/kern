@@ -41,3 +41,36 @@ func main() {
 		t.Fatal("zero-initialized vectors still take the ordinary fill path")
 	}
 }
+
+func TestSelfhostZeroResizeRecord(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("main.kern", `module test
+struct Entry { active: bool; count: usize; weight: f64 }
+func main() {
+    v := Vec[Entry].new()
+    v.resize(4096usize, zero[Entry]())
+    for e in v.as_view() { expect(!e.active && e.count == 0usize && e.weight == 0.0f64) }
+    with e := v.at(0usize) { e.active = true; e.count = 17usize }
+    with e := v.at(4095usize) { e.weight = 1.5f64 }
+    v.resize(1usize, zero[Entry]())
+    v.resize(8192usize, zero[Entry]())
+    expect(v.get(0usize).active && v.get(0usize).count == 17usize)
+    expect(v.get(4095usize).weight == 0.0f64)
+    v.clear()
+    v.resize(1usize, zero[Entry]())
+    expect(!v.get(0usize).active && v.get(0usize).count == 0usize)
+    w := Vec[Entry].new()
+    w.resize(2usize, Entry { active: true, count: 9usize, weight: 2.0f64 })
+    expect(w.get(1usize).weight == 2.0f64)
+    print_u64(u64(w.get(1usize).count))
+}`)
+	for _, opt := range []string{"debug", "release"} {
+		if got := string(sourceCommand(t, dir, nil, 0, "run", "--engine=native", "--opt="+opt, "main.kern")); got != "9" {
+			t.Fatalf("%s: %q", opt, got)
+		}
+	}
+	ir := string(sourceCommand(t, dir, nil, 0, "emit-llvm", "--release", "main.kern"))
+	if got := strings.Count(ir, "br i1 %fresh"); got != 4 {
+		t.Fatalf("got %d fresh-storage checks, want four zero fills", got)
+	}
+}
