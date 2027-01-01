@@ -106,7 +106,7 @@ for (const [text, code] of [["", 1], ["2024-01-01T00:00:00", 1], ["2024-01-01T00
   ["2024-01-01T00:00:0\x00Z", 1], ["10000-01-01T00:00:00Z", 1], ["0000-01-01T00:00:00Z", 3], ["0000-13-32T24:60:60Z", 3],
   ["1900-02-29T00:00:00Z", 2], ["2100-02-29T00:00:00Z", 2], ["2024-04-31T00:00:00Z", 2], ["2016-12-31T23:59:60Z", 2]])
   assert.equal(parseText(text), err(code), "parse err " + JSON.stringify(text));
-for (const y of [1, 4, 99, 100, 400, 1900, 2000, 2023, 2024, 2100, 9999]) {
+for (const y of [0, 1, 4, 99, 100, 400, 1900, 2000, 2023, 2024, 2100, 9999, 10000, 10100]) {
   const feb = new Date(0); feb.setUTCFullYear(y, 2, 0);
   assert.equal(lib.call("leap", y), feb.getUTCDate() === 29 ? 1 : 0, "leap " + y);
   assert.equal(lib.call("dim", y, 2), feb.getUTCDate(), "dim feb " + y);

@@ -284,7 +284,9 @@ delimiters with `valid_delimiter` before constructing a reader or writer.
 
 ## Calendar dates and UTC
 
-`std/calendar` uses Gregorian dates for years 0001 through 9999.
+`std/calendar` accepts Gregorian dates for years 0001 through 9999.
+The arithmetic helpers `is_leap_year` and `days_in_month` apply Gregorian
+rules to any `u32` year, including 0. Use `calendar.new` to validate a date.
 `calendar.parse` accepts exactly `YYYY-MM-DDTHH:MM:SSZ`. The inverse
 `DateTime.format()` rechecks the fields and returns `Result[[20]u8, Error]`.
 Parsing and both Unix conversions also return a `Result`.
