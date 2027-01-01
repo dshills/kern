@@ -90,13 +90,13 @@ node --test tests/web-graphics/technical/cutaway.test.mjs
 ```
 
 Set `KERN` to the absolute path of a compiler to skip building one. The test
-needs no npm packages and no browser. `scripts/test-web-graphics.sh` does not
-run it.
+needs no npm packages and no browser. `scripts/test-web-graphics.sh` also
+runs it.
 
 - Cubes show the ranges, empty cuts, tolerance, refusals, and both limits
   exactly reached and exceeded.
-- A native build compares 18,304 cuts of each part with the benchmark: a grid
-  of angles and offsets, then planes at random. No cut parallel to the axis may
+- A native build compares 18,664 cuts of each part with the benchmark: a grid
+  of angles and offsets, random planes and all 360 whole-degree viewer angles. No cut parallel to the axis may
   be refused.
 - A wasm32 build with a 64 KB stack makes the same cuts. Its digest of every
   bit must equal the native one, and its memory must not grow.

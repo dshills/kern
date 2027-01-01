@@ -12,7 +12,8 @@ const ANGLES: usize = 192usize  // every corner of the 96-sided rings, and the m
 const OFFSETS: usize = 21usize
 const GRID: usize = 2usize * ANGLES * OFFSETS
 const AXIAL: usize = GRID + 8192usize  // and then planes at random, parallel to the axis
-const CUTS: usize = AXIAL + 2048usize  // and then at any slant
+const VIEWER: usize = AXIAL + 2048usize  // and then at any slant
+const CUTS: usize = VIEWER + 360usize  // every whole-degree viewer setting
 
 struct Tally {
     digest: u64
@@ -33,6 +34,10 @@ func scramble(x: u64) -> u64 {
 func chance(cut: usize, which: u64) -> f64 { return f64(scramble(u64(cut) * 4u64 + which + 1u64) >> 11u32) / 9007199254740992.0f64 }
 
 func plane_of(cut: usize) -> section.Plane {
+    if cut >= VIEWER {
+        n := polar(1.0f64, 2.0f64 * math.pi * f64(cut - VIEWER) / 360.0f64, 0.0f64)
+        return section.Plane { point: zero(), normal: n }
+    }
     pair := cut / 2usize
     n := polar(1.0f64, 2.0f64 * math.pi * f64(pair / OFFSETS) / f64(ANGLES), 0.0f64)
     d := 2.0f64 * f64(pair % OFFSETS) / f64(OFFSETS - 1usize)

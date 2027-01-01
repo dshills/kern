@@ -135,6 +135,13 @@ func main() -> i32 {
                         }
                     }
                 }
+                if cut >= VIEWER {
+                    match wanted {
+                        Ok(w) => good = good && w.Loops > 0usize && !want.WallContact(w, plane)
+                        Err(e) => good = false
+                    }
+                    match got { Ok(r) => good = good && r.Cap > 0usize; Err(e) => good = false }
+                }
                 if !good {
                     print_str("cut ")
                     print_u64(u64(cut))
