@@ -118,6 +118,44 @@ The prototype covers the demo's procedural meshes. It does not convert
 materials imported from GLB assets. The saved default run above predates
 this option.
 
+## Camera movement with a fixed environment
+
+A separate [scaling study](scale-m4-pro.csv) measured main-thread time in
+milliseconds for `view.apply` plus `renderer.render`. At ten meshes the
+difference was within the noise. At 1,000 separate meshes sharing ten
+materials, the shared `envNode` added about 0.8 ms per frame on both
+backends. Keep this option experimental for scenes with many draws.
+
+| Backend | Meshes | Materials | Standard | Shared node | Paired increase | Slower blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| WebGPU | 10 | 10 | 0.216 | 0.236 | 0.010 | 7/12 |
+| WebGPU | 100 | 10 | 0.338 | 0.419 | 0.103 | 11/12 |
+| WebGPU | 1000 | 10 | 1.355 | 2.139 | 0.844 | 12/12 |
+| WebGPU | 1000 | 1000 | 2.089 | 2.666 | 0.399 | 12/12 |
+| WebGL 2 | 10 | 10 | 0.230 | 0.232 | 0.015 | 7/12 |
+| WebGL 2 | 100 | 10 | 1.369 | 1.754 | 0.384 | 10/12 |
+| WebGL 2 | 1000 | 10 | 2.169 | 3.144 | 0.830 | 11/12 |
+| WebGL 2 | 1000 | 1000 | 2.742 | 3.236 | 0.497 | 11/12 |
+
+The test used identical boxes on a 40 × 25 grid, a fixed 64 × 32 HDR map
+and a moving camera at 1022 × 768 in offline headless Chrome 159 on an M4 Pro.
+Each configuration ran in three fresh browsers. After 90 warmup frames,
+each browser ran four blocks per variant in varying order, discarding six
+frames and timing 30 per block. Each column reports the median of the 12
+block medians. Differences pair the same camera poses within a block.
+The CSV includes a repeat of the standard renderer and a node material
+with ordinary scene lighting as controls. The 100-mesh WebGL 2 differences
+ranged from −1.03 to +0.97 ms, so the exact magnitude is uncertain.
+
+With Three.js 0.188.0, full refreshes rose from one per frame to one plus
+the mesh count only when the material held the environment node. Buffer
+uploads stayed at two per frame. All variants drew once per mesh plus one
+extra draw. All 216 RGB comparisons matched across three camera poses.
+Moving the camera and removing the environment each changed the image.
+
+This test excludes the Kern frame step, GPU timing and palette switches.
+It covers separate meshes. Instanced scenes need their own measurement.
+
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.
