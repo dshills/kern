@@ -1,0 +1,85 @@
+// The surface the animal walks on. Height depends on z only. Forward is -z,
+// so the distance forward of the origin is -z.
+module gait
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+
+// MaxGrade is the steepest ground that a plan accepts, as rise over run.
+const MaxGrade: f64 = 0.3f64
+
+// corner is the length in metres over which a hill changes slope. It is long
+// beside a hoof, so a flat sole stays within a millimetre of the surface.
+const corner: f64 = 1.2f64
+
+// Ground is level, one endless plane, or a hill: level up to start metres
+// forward, climbing until start + run, then level. Make one with the
+// functions below. All of them pass through the origin.
+struct Ground { grade: f64; start: f64; run: f64; endless: bool }
+
+// Flat is level ground.
+func Flat() -> Ground { return Ramp(0.0f64) }
+
+// Ramp is a plane that climbs grade metres for each metre forward.
+func Ramp(grade: f64) -> Ground {
+    return Ground { grade: grade, start: 0.0f64, run: 0.0f64, endless: true }
+}
+
+// Hill climbs grade * run metres in all. Its corners are rounded: the first
+// takes up start to start + corner, the second as much after start + run.
+func Hill(grade: f64, start: f64, run: f64) -> Ground {
+    return Ground { grade: grade, start: start, run: run, endless: false }
+}
+
+// ease goes from 0 at x = 0 to 1 at x = width with level ends.
+func ease(x: f64, width: f64) -> f64 {
+    u := math.clamp(x / width, 0.0f64, 1.0f64)
+    return u * u * (3.0f64 - 2.0f64 * u)
+}
+
+// eased is the integral of ease from 0 to x.
+func eased(x: f64, width: f64) -> f64 {
+    u := math.clamp(x / width, 0.0f64, 1.0f64)
+    return width * u * u * u * (1.0f64 - 0.5f64 * u) + math.max(x - width, 0.0f64)
+}
+
+impl Ground {
+    func valid(view self) -> bool {
+        return math.abs(self.grade) <= MaxGrade && math.is_finite(self.start) && math.is_finite(self.run) && self.run >= 0.0f64
+    }
+
+    // height is the y of the surface at z.
+    func height(view self, z: f64) -> f64 {
+        if self.endless { return -z * self.grade }
+        d := -z - self.start
+        return self.grade * (eased(d, corner) - eased(d - self.run, corner))
+    }
+
+    // grade_at is the rise over run at z, positive uphill.
+    func grade_at(view self, z: f64) -> f64 {
+        if self.endless { return self.grade }
+        d := -z - self.start
+        return self.grade * (ease(d, corner) - ease(d - self.run, corner))
+    }
+
+    // normal is the unit vector out of the surface at z.
+    func normal(view self, z: f64) -> geometry.Vec3 {
+        return about_x(linalg.atan2_f64(self.grade_at(z), 1.0f64)).rotate(geometry.vec3(0.0f64, 1.0f64, 0.0f64))
+    }
+}
+
+func about_x(angle: f64) -> linalg.Quat {
+    sc := linalg.sin_cos(0.5f64 * angle)
+    return linalg.quat(sc.sin, 0.0f64, 0.0f64, sc.cos)
+}
+
+func about_y(angle: f64) -> linalg.Quat {
+    sc := linalg.sin_cos(0.5f64 * angle)
+    return linalg.quat(0.0f64, sc.sin, 0.0f64, sc.cos)
+}
+
+func about_z(angle: f64) -> linalg.Quat {
+    sc := linalg.sin_cos(0.5f64 * angle)
+    return linalg.quat(0.0f64, 0.0f64, sc.sin, sc.cos)
+}

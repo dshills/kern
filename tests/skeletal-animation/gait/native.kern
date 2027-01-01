@@ -1,0 +1,48 @@
+// The native side of gait.test.mjs: requests of REQUEST f64s on
+// standard input, replies of REPLY f64s on standard output.
+module gaitcheck
+
+extern "C" func calloc(n: usize, size: usize) -> RawPtr[u8]
+extern "C" func read(fd: i32, p: RawPtr[u8], n: usize) -> isize
+extern "C" func write(fd: i32, p: RawPtr[u8], n: usize) -> isize
+
+// fill reads n bytes. It is false at the end of the input.
+contract { requires "p addresses n writable bytes" }
+func fill(p: RawPtr[u8], n: usize) -> bool {
+    done := 0usize
+    while done < n {
+        unsafe {
+            got := read(0i32, ptr_offset(p, isize(done)), n - done)
+            if got <= 0isize { return false }
+            done = done + usize(got)
+        }
+    }
+    return true
+}
+
+contract { requires "p addresses n initialized bytes" }
+func send(p: RawPtr[u8], n: usize) -> bool {
+    done := 0usize
+    while done < n {
+        unsafe {
+            put := write(1i32, ptr_offset(p, isize(done)), n - done)
+            if put <= 0isize { return false }
+            done = done + usize(put)
+        }
+    }
+    return true
+}
+
+contract { requires "the libc calls above have their usual meaning" }
+func main() -> i32 {
+    unsafe {
+        request := calloc(REQUEST, 8usize)
+        reply := calloc(REPLY, 8usize)
+        if ptr_addr(request) == 0usize || ptr_addr(reply) == 0usize { return 2i32 }
+        while fill(request, REQUEST * 8usize) {
+            run_raw(ptr_cast[f64, u8](request), ptr_cast[f64, u8](reply))
+            if !send(reply, REPLY * 8usize) { return 3i32 }
+        }
+    }
+    return 0i32
+}

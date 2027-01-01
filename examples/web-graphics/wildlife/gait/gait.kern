@@ -1,0 +1,271 @@
+// A walk for a 29-joint deer, as local poses and a movement along -z.
+//
+//     walk := gait.Walk(gait.Ramp(0.2f64), 7u64, 4u32, 3.0f64, 4u32)
+//     now := gait.PoseInto(walk, joints, seconds, locals)?
+//
+// Draw the animal at now.Actor with no rotation. Joints 3 to 7, the neck,
+// head and ears, are at their bind transforms for the caller to animate.
+// README.md describes the interface and the order of the joints.
+//
+// The pose depends on the arguments alone. Nothing allocates, recurses or
+// keeps state, and on an error the destination is as it was.
+module gait
+
+import "std/geometry"
+import "std/ik"
+import "std/linalg"
+import "std/math"
+import "std/pose"
+import "std/skeleton"
+
+const JointCount: usize = 29usize
+
+// The parent of each joint. Each leg is five joints from the top down.
+const Parents: [29]i32 = [-1i32, 0i32, 1i32, 2i32, 3i32, 4i32, 4i32, 4i32, 0i32, 2i32, 9i32, 10i32, 11i32, 12i32, 2i32, 14i32, 15i32, 16i32, 17i32, 0i32, 19i32, 20i32, 21i32, 22i32, 0i32, 24i32, 25i32, 26i32, 27i32]
+
+// The first joint of each leg, by hoof number.
+const legs: [4]usize = [9usize, 14usize, 19usize, 24usize]
+
+union Error {
+    BadPlan  // a field is outside the limits given at Plan or Ground
+    BadTime  // the time is not finite
+    BadJoints  // not a skeleton of 29 joints
+    BadJoint(usize)  // the wrong parent, a turned bind, or a leg bone of no length
+    Short  // the destination has room for fewer than 29 locals
+    Arithmetic  // the joints are too far apart to compute with
+}
+
+// Hoof is one hoof at one moment, in world space.
+struct Hoof {
+    Joint: usize  // the joint at its tip
+    Planted: bool  // down: target has not moved since it landed
+    Target: geometry.Vec3  // where the gait wants the tip
+    Normal: geometry.Vec3  // out of the ground below it, and of the sole when planted
+    Reached: bool  // false if the leg is too short or too folded
+    Residual: f64  // metres from the tip to target, 0 when reached
+}
+
+// Moment describes the whole animal at one time.
+struct Moment {
+    Actor: geometry.Vec3  // world position of model space, on the ground
+    Distance: f64  // metres walked since the plan began
+    Phase: f64  // strides since this bout began
+    Activity: f64  // 0 standing, 1 walking at full speed
+    Hooves: [4]Hoof  // fore left, fore right, hind left, hind right
+}
+
+func wave(strides: f64) -> f64 { return linalg.sin_cos(2.0f64 * math.pi * strides).cos }
+
+// bump rises from 0 to 1 and returns over 0..1 with level ends, sooner than
+// it falls: a hoof snaps up and is then carried forward.
+func bump(u: f64) -> f64 {
+    x := u * (1.35f64 - 0.35f64 * u)
+    y := 4.0f64 * x * (1.0f64 - x)
+    return y * y
+}
+
+// under places a joint with its parent.
+func under(parent: skeleton.Local, local: skeleton.Local) -> skeleton.Local {
+    return skeleton.Local {
+        translation: parent.translation.add(parent.rotation.rotate(local.translation)),
+        rotation: parent.rotation.mul(local.rotation),
+    }
+}
+
+func check_joints(joints: view[]skeleton.Joint) -> Result[(), Error] {
+    if len(joints) != JointCount { return Err(BadJoints) }
+    match skeleton.validate(joints) {
+        Ok(done) => { }
+        Err(e) => return Err(BadJoints)
+    }
+    for j in 0usize..JointCount {
+        bind := joints[j].bind
+        if joints[j].parent != Parents[j] || bind.rotation != linalg.Quat.identity() { return Err(BadJoint(j)) }
+    }
+    for top in legs {
+        for j in top + 1usize..top + 5usize {
+            if joints[j].bind.translation.length() == 0.0f64 { return Err(BadJoint(j)) }
+        }
+    }
+    return Ok(())
+}
+
+// Wanted is a hoof in model space with the turn of the driven lower bones.
+struct Wanted {
+    tip: geometry.Vec3
+    cannon: linalg.Quat  // knee or hock to fetlock. Only hind legs use it.
+    pastern: linalg.Quat  // fetlock to tip
+    sole: linalg.Quat
+    fold: f64  // 0 to 1 while the hoof is carried forward
+}
+
+// elbow puts the joint between an upper arm of length a and a reach of
+// length b that ends at goal, behind the line between them.
+func elbow(shoulder: geometry.Vec3, goal: geometry.Vec3, a: f64, b: f64) -> geometry.Vec3 {
+    ray := goal.subtract(shoulder)
+    axis := ik.unit(ray)
+    back := ik.project(axis, geometry.vec3(0.0f64, 0.0f64, 1.0f64))
+    d := math.clamp(ray.length(), math.abs(a - b), a + b)
+    along := (d * d + a * a - b * b) / (2.0f64 * d)
+    aside := sqrt(math.max(a * a - along * along, 0.0f64))
+    return shoulder.add(axis.scale(along)).add(back.scale(aside))
+}
+
+// place_leg writes the five joints below body and returns the error of the
+// hoof. Fore legs fold at the elbow and knee over a driven pastern. Hind legs
+// fold at the stifle and hock over a driven cannon bone and pastern.
+func place_leg(joints: view[]skeleton.Joint, locals: edit[]skeleton.Local, top: usize, fore: bool, body: skeleton.Local, want: Wanted) -> Result[ik.Solution, ik.Error] {
+    b1 := joints[top + 1usize].bind.translation
+    b2 := joints[top + 2usize].bind.translation
+    b3 := joints[top + 3usize].bind.translation
+    b4 := joints[top + 4usize].bind.translation
+    forward := geometry.vec3(0.0f64, 0.0f64, -1.0f64)
+    fetlock := want.tip.subtract(want.pastern.rotate(b4))
+
+    var above: skeleton.Local = body
+    var chain: ik.Chain = ik.Chain { root: top, mid: top + 1usize, tip: top + 2usize }
+    var goal: geometry.Vec3 = fetlock.subtract(want.cannon.rotate(b3))
+    if fore {
+        // A nearly straight forearm and cannon share the work with the
+        // shoulder, which would otherwise have to hold still.
+        shoulder := under(body, locals[top])
+        reach := b2.add(b3).length() * (1.0f64 - 0.24f64 * want.fold)
+        bend := elbow(shoulder.translation, fetlock, b1.length(), reach)
+        locals[top].rotation = ik.swing(linalg.Quat.identity(), b1, ik.unit(body.rotation.conjugate().rotate(bend.subtract(shoulder.translation))))?
+        above = under(body, locals[top])
+        chain = ik.Chain { root: top + 1usize, mid: top + 2usize, tip: top + 3usize }
+        goal = fetlock
+    }
+    match linalg.transform_from_quat(above.rotation, above.translation) {
+        Err(e) => return Err(ik.Error.InvalidNumber)
+        Ok(parent) => {
+            pole := under(above, locals[chain.root]).translation.add(forward)
+            solved := ik.solve_two_bone(joints, locals, chain, parent, goal, pole, zero())?
+            var bone: linalg.Quat = above.rotation.mul(locals[chain.root].rotation).mul(locals[chain.mid].rotation)
+            if !fore {
+                locals[chain.tip].rotation = bone.conjugate().mul(want.cannon)
+                bone = want.cannon
+            }
+            locals[top + 3usize].rotation = bone.conjugate().mul(want.pastern)
+            locals[top + 4usize].rotation = want.pastern.conjugate().mul(want.sole)
+            return Ok(solved)
+        }
+    }
+}
+
+// Body is the root and the slope that it stands on.
+struct Body { root: skeleton.Local; chest: linalg.Quat; slope: f64 }
+
+// carry places the trunk over the ground below the four legs. Each end rises
+// over its supporting leg, twice in a stride, and the trunk sways and rolls
+// over the side that carries it. Breathing goes on at rest.
+func carry(p: Plan, b: Bout, t: f64, activity: f64, joints: view[]skeleton.Joint, actor: geometry.Vec3, fore_z: f64, hind_z: f64) -> Body {
+    low := p.Ground.height(actor.z + hind_z) - actor.y
+    high := p.Ground.height(actor.z + fore_z) - actor.y
+    climb := (high - low) / (hind_z - fore_z)
+    slope := linalg.atan2_f64(climb, 1.0f64)
+    chest_rise := 0.009f64 * wave(2.0f64 * (b.at - lead[ForeLeft] - 0.69f64))
+    hip_rise := 0.009f64 * wave(2.0f64 * (b.at - lead[HindLeft] - 0.69f64))
+    breath := 0.002f64 * wave(0.28f64 * t + p.chance(0usize, 0u32, 3i64))
+    sway := -wave(b.at - 0.79f64) * activity
+    rise := activity * (0.5f64 * (chest_rise + hip_rise) - 0.03f64) + breath
+    nod := activity * (chest_rise - hip_rise) / (hind_z - fore_z)
+    hips := -0.035f64 * activity * wave(b.at - lead[HindLeft] - swing)
+    chest := -0.03f64 * activity * wave(b.at - lead[ForeLeft] - swing)
+
+    tilt := about_x(slope)
+    at := joints[0usize].bind.translation.add(geometry.vec3(0.010f64 * sway, rise, 0.0f64))
+    // The line through the ground under both ends, where it passes the actor.
+    base := geometry.vec3(0.0f64, low + climb * hind_z, 0.0f64)
+    root := skeleton.Local {
+        translation: base.add(tilt.rotate(at)),
+        rotation: about_x(slope + nod).mul(about_y(hips)).mul(about_z(-0.022f64 * sway)),
+    }
+    return Body { root: root, chest: about_y(chest - hips), slope: slope }
+}
+
+// PoseInto writes the local transform of every joint at time t, in seconds,
+// and returns where the animal is. Only the root translation differs from the
+// bind: bones keep their lengths. dst needs room for 29 locals.
+func PoseInto(p: Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skeleton.Local) -> Result[Moment, Error] {
+    if !p.valid() { return Err(BadPlan) }
+    if !math.is_finite(t) { return Err(BadTime) }
+    if len(dst) < JointCount { return Err(Short) }
+    check_joints(joints)?
+    var locals: [29]skeleton.Local = zero()
+    match pose.rest_into(joints, locals) {
+        Ok(done) => { }
+        Err(e) => return Err(BadJoints)
+    }
+    // Hooves rest where the bind pose has them.
+    var tips: [4]geometry.Vec3 = zero()
+    for foot in 0usize..4usize {
+        var j: i32 = i32(legs[foot] + 4usize)
+        while j >= 0i32 {
+            tips[foot] = tips[foot].add(joints[usize(j)].bind.translation)
+            j = joints[usize(j)].parent
+        }
+    }
+    fore_z := 0.5f64 * (tips[ForeLeft].z + tips[ForeRight].z)
+    hind_z := 0.5f64 * (tips[HindLeft].z + tips[HindRight].z)
+    if !(hind_z - fore_z > 0.1f64) { return Err(BadJoint(legs[ForeLeft] + 4usize)) }
+
+    b := p.bout(t)
+    distance := p.travelled(b, b.at)
+    activity := ease(b.at, settle) * ease(length(b.strides) - b.at, settle)
+    actor := geometry.vec3(0.0f64, p.Ground.height(-distance), -distance)
+    body := carry(p, b, t, activity, joints, actor, fore_z, hind_z)
+    locals[0usize] = body.root
+    locals[2usize].rotation = body.chest
+    locals[8usize].rotation = about_z(0.06f64 * wave(0.21f64 * t + p.chance(1usize, 0u32, 3i64)))
+    loin := under(body.root, locals[1usize])
+    withers := under(loin, locals[2usize])
+
+    var hooves: [4]Hoof = zero()
+    for foot in 0usize..4usize {
+        fore := foot < HindLeft
+        now := p.step(b, foot)
+        planted := now.progress >= 1.0f64
+        var u: f64 = ease(now.progress, 1.0f64)
+        var air: f64 = 0.0f64
+        if !planted { air = bump(now.progress) }
+        where := now.from.lerp(now.to, u)
+        z := tips[foot].z - where.y
+        var clearance: f64 = 0.05f64
+        if fore { clearance = 0.1f64 }
+        target := geometry.vec3(tips[foot].x + where.x, p.Ground.height(z) + clearance * now.lift * air, z)
+
+        // behind is how far the hoof trails the place it stands at rest. As
+        // the body passes over it the cannon and pastern lean forward. In the
+        // air the hock folds the other way, which also keeps the thigh low.
+        ground := linalg.atan2_f64(p.Ground.grade_at(z), 1.0f64)
+        behind := target.z - actor.z - tips[foot].z
+        roll := -0.8f64 * ease(behind - 0.03f64, 0.25f64)
+        want := Wanted {
+            tip: target.subtract(actor),
+            cannon: about_x(ground - 1.3f64 * behind + 0.25f64 * air),
+            pastern: about_x(ground + roll - 0.5f64 * air),
+            sole: about_x(ground - 0.9f64 * air),
+            fold: air,
+        }
+        var above: skeleton.Local = body.root
+        if fore { above = withers }
+        match place_leg(joints, locals, legs[foot], fore, above, want) {
+            Err(e) => return Err(Arithmetic)
+            Ok(s) => hooves[foot] = Hoof {
+                Joint: legs[foot] + 4usize,
+                Planted: planted,
+                Target: target,
+                Normal: p.Ground.normal(z),
+                Reached: !s.clamped,
+                Residual: s.residual,
+            }
+        }
+    }
+    match skeleton.validate_locals(locals) {
+        Ok(done) => { }
+        Err(e) => return Err(Arithmetic)
+    }
+    for j in 0usize..JointCount { dst[j] = locals[j] }
+    return Ok(Moment { Actor: actor, Distance: distance, Phase: b.at, Activity: activity, Hooves: hooves })
+}

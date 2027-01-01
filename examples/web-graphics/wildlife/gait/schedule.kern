@@ -1,0 +1,159 @@
+// When each hoof is down and where. Everything is a function of the plan and
+// the time, so there is no state to keep or to rebuild after a seek.
+//
+// Time is measured in strides. In a bout of n strides every hoof takes n
+// steps. Hoof f swings during [k + lead[f], k + lead[f] + swing] for k in
+// 0..n and is down for the rest, so the bout begins and ends standing square.
+// A print goes where the body will be halfway through the stance on it.
+module gait
+
+import "std/linalg"
+import "std/math"
+import "std/noise"
+
+const ForeLeft: usize = 0usize
+const ForeRight: usize = 1usize
+const HindLeft: usize = 2usize
+const HindRight: usize = 3usize
+
+// A lateral-sequence walk: hind left, fore left, hind right, fore right.
+// The fore hoof leaves shortly before the hind hoof of its side lands.
+const lead: [4]f64 = [0.2f64, 0.7f64, 0.0f64, 0.5f64]
+
+// swing is the part of a stride that a hoof is off the ground.
+const swing: f64 = 0.38f64
+
+// settle is the strides a body takes to reach full speed, or to stop.
+const settle: f64 = 0.8f64
+
+// max_strides bounds each bout, which keeps distances exact to well under
+// a micrometre.
+const max_strides: u32 = 10000u32
+
+// Plan is one walk, a rest and another walk. Make one with Walk and change
+// fields freely: PoseInto checks them.
+struct Plan {
+    Ground: Ground
+    Seed: u64  // varies prints, lift, breath and tail. Nothing else is random.
+    Start: f64  // seconds at which the first hoof lifts
+    Period: f64  // seconds for each stride, 0.5 to 4
+    Stride: f64  // metres for each stride at full speed, above 0 up to 0.9
+    First: u32  // strides in the first bout, at least 2
+    Rest: f64  // seconds of standing between the bouts
+    Second: u32  // strides in the second bout: 0 for none, or at least 2
+}
+
+// Walk takes first strides from time 0, stands for rest seconds and walks
+// second strides more. On a slope it takes shorter and slower strides.
+func Walk(ground: Ground, seed: u64, first: u32, rest: f64, second: u32) -> Plan {
+    steep := math.abs(ground.grade)
+    return Plan {
+        Ground: ground,
+        Seed: seed,
+        Start: 0.0f64,
+        Period: 1.1f64 + 0.5f64 * steep,
+        Stride: 0.9f64 * (1.0f64 - 0.7f64 * steep),
+        First: first,
+        Rest: rest,
+        Second: second,
+    }
+}
+
+// length is the strides from the first lift of a bout to its last landing.
+func length(strides: u32) -> f64 {
+    if strides == 0u32 { return 0.0f64 }
+    return f64(strides) - 1.0f64 + lead[ForeRight] + swing
+}
+
+// Bout is a walk of the plan with a moment in it.
+struct Bout {
+    steps: u32  // steps each hoof took in earlier bouts
+    strides: u32
+    origin: f64  // metres walked in earlier bouts
+    at: f64  // strides since the first lift, held to 0..length
+}
+
+impl Plan {
+    func valid(view self) -> bool {
+        return self.Ground.valid() && math.is_finite(self.Start) && math.is_finite(self.Rest) && self.Rest >= 0.0f64 && self.Period >= 0.5f64 && self.Period <= 4.0f64 && self.Stride > 0.0f64 && self.Stride <= 0.9f64 && self.First >= 2u32 && self.First <= max_strides && self.Second != 1u32 && self.Second <= max_strides
+    }
+
+    // stops is the time at which the first bout ends.
+    func stops(view self) -> f64 { return self.Start + self.Period * length(self.First) }
+
+    // resumes is the time at which the second bout begins.
+    func resumes(view self) -> f64 { return self.stops() + self.Rest }
+
+    // ends is the time of the last landing. The animal then stands still.
+    func ends(view self) -> f64 { return self.resumes() + self.Period * length(self.Second) }
+
+    // total is the metres covered by a bout of this many strides.
+    func total(view self, strides: u32) -> f64 {
+        if strides == 0u32 { return 0.0f64 }
+        return self.Stride * (length(strides) - settle)
+    }
+
+    // bout finds the walk that decides the pose at t. During a rest that is
+    // the walk before it, at its end.
+    func bout(view self, t: f64) -> Bout {
+        var b: Bout = Bout { steps: 0u32, strides: self.First, origin: 0.0f64, at: 0.0f64 }
+        var begins: f64 = self.Start
+        if self.Second > 0u32 && t >= self.resumes() {
+            b = Bout { steps: self.First, strides: self.Second, origin: self.total(self.First), at: 0.0f64 }
+            begins = self.resumes()
+        }
+        b.at = math.clamp((t - begins) / self.Period, 0.0f64, length(b.strides))
+        return b
+    }
+
+    // travelled is the metres walked when a bout is at strides old.
+    func travelled(view self, b: Bout, at: f64) -> f64 {
+        return b.origin + self.Stride * (eased(at, settle) - eased(at - length(b.strides) + settle, settle))
+    }
+
+    // distance is the metres walked at time t. It never decreases.
+    func distance(view self, t: f64) -> f64 {
+        b := self.bout(t)
+        return self.travelled(b, b.at)
+    }
+
+    // chance is a fixed random number in -1..1 for a step of one hoof.
+    func chance(view self, foot: usize, step: u32, use: i64) -> f64 {
+        return 2.0f64 * noise.lattice_2d(self.Seed, i64(step), i64(foot) * 8i64 + use) - 1.0f64
+    }
+
+    // print is where hoof foot stands after k steps of bout b, relative to
+    // its bind position under an animal at the origin.
+    func print(view self, b: Bout, foot: usize, k: u32) -> linalg.Vec2 {
+        var middle: f64 = 0.0f64
+        if k >= b.strides { middle = length(b.strides) } else if k > 0u32 {
+            middle = f64(k) - 1.0f64 + lead[foot] + 0.5f64 * (1.0f64 + swing)
+        }
+        // The side and the forward distance, with the scatter of real steps.
+        step := b.steps + k
+        return linalg.vec2(0.006f64 * self.chance(foot, step, 0i64), self.travelled(b, middle) + 0.01f64 * self.chance(foot, step, 1i64))
+    }
+
+    // step says what hoof foot is doing in bout b.
+    func step(view self, b: Bout, foot: usize) -> Step {
+        since := b.at - lead[foot]
+        if since < 0.0f64 {
+            here := self.print(b, foot, 0u32)
+            return Step { from: here, to: here, progress: 1.0f64, lift: 0.0f64 }
+        }
+        k := u32(math.min(math.floor(since), f64(b.strides) - 1.0f64))
+        progress := (since - f64(k)) / swing
+        to := self.print(b, foot, k + 1u32)
+        // The last landing ends the bout. Rounding must not leave it in the air.
+        if progress >= 1.0f64 || b.at >= length(b.strides) { return Step { from: to, to: to, progress: 1.0f64, lift: 0.0f64 } }
+        return Step {
+            from: self.print(b, foot, k),
+            to: to,
+            progress: progress,
+            lift: 1.0f64 + 0.15f64 * self.chance(foot, b.steps + k, 2i64),
+        }
+    }
+}
+
+// Step is a swing between two prints. Progress 1 means the hoof is down.
+struct Step { from: linalg.Vec2; to: linalg.Vec2; progress: f64; lift: f64 }

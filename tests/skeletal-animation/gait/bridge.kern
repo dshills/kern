@@ -1,0 +1,122 @@
+// Runs gait.PoseInto on plain f64 numbers, so that gait.test.mjs can send
+// the same bytes to a native program and to a wasm32 library.
+//
+// A request is the header
+//
+//     kind (0 flat, 1 ramp, 2 hill), grade, hill start, hill run, seed,
+//     first, rest, second, start, period or 0, stride or 0, time, joints, room
+//
+// and then the joints (parent, translation, rotation). A reply is a status,
+// the joint at fault or -1, the moment, and all STORAGE locals. The gait gets
+// the first `room` of them. The rest show a write past the end.
+module gaitcheck
+
+import "gait"
+import "std/geometry"
+import "std/linalg"
+import "std/skeleton"
+
+// Array lengths must be literals, so 30 appears again below.
+const HEADER: usize = 14usize
+const STORAGE: usize = 30usize
+const SENTINEL: f64 = -12345.5f64
+
+// 14 + 30 * 8 and 8 + 4 * 10 + 30 * 7
+const REQUEST: usize = 254usize
+const REPLY: usize = 258usize
+
+func vector(n: view[]f64, at: usize) -> geometry.Vec3 { return geometry.vec3(n[at], n[at + 1usize], n[at + 2usize]) }
+
+func put(reply: edit[]f64, at: usize, v: geometry.Vec3) {
+    reply[at] = v.x
+    reply[at + 1usize] = v.y
+    reply[at + 2usize] = v.z
+}
+
+func truth(b: bool) -> f64 {
+    if b { return 1.0f64 }
+    return 0.0f64
+}
+
+func fail(reply: edit[]f64, e: gait.Error) {
+    match e {
+        BadPlan => reply[0] = 1.0f64
+        BadTime => reply[0] = 2.0f64
+        BadJoints => reply[0] = 3.0f64
+        BadJoint(j) => {
+            reply[0] = 4.0f64
+            reply[1] = f64(j)
+        }
+        Short => reply[0] = 5.0f64
+        Arithmetic => reply[0] = 6.0f64
+    }
+}
+
+func evaluate(n: view[]f64, reply: edit[]f64) {
+    for i in 0usize..REPLY { reply[i] = SENTINEL }
+    var ground: gait.Ground = gait.Flat()
+    if n[0] == 1.0f64 { ground = gait.Ramp(n[1]) }
+    if n[0] == 2.0f64 { ground = gait.Hill(n[1], n[2], n[3]) }
+    var walk: gait.Plan = gait.Walk(ground, u64(n[4]), u32(n[5]), n[6], u32(n[7]))
+    walk.Start = n[8]
+    if n[9] != 0.0f64 { walk.Period = n[9] }
+    if n[10] != 0.0f64 { walk.Stride = n[10] }
+    count := usize(n[12])
+    room := usize(n[13])
+    var joints: [30]skeleton.Joint = zero()
+    for j in 0usize..count {
+        at := HEADER + 8usize * j
+        joints[j] = skeleton.Joint {
+            parent: i32(n[at]),
+            bind: skeleton.Local {
+                translation: vector(n, at + 1usize),
+                rotation: linalg.quat(n[at + 4usize], n[at + 5usize], n[at + 6usize], n[at + 7usize]),
+            },
+        }
+    }
+    var dst: [30]skeleton.Local = zero()
+    for j in 0usize..STORAGE {
+        dst[j] = skeleton.Local {
+            translation: geometry.vec3(SENTINEL, SENTINEL, SENTINEL),
+            rotation: linalg.quat(SENTINEL, SENTINEL, SENTINEL, SENTINEL),
+        }
+    }
+    reply[1] = -1.0f64
+    match gait.PoseInto(walk, joints[0usize:count], n[11], dst[0usize:room]) {
+        Err(e) => fail(reply, e)
+        Ok(now) => {
+            reply[0] = 0.0f64
+            put(reply, 2usize, now.Actor)
+            reply[5] = now.Distance
+            reply[6] = now.Phase
+            reply[7] = now.Activity
+            for i in 0usize..4usize {
+                hoof := now.Hooves[i]
+                at := 8usize + 10usize * i
+                reply[at] = f64(hoof.Joint)
+                reply[at + 1usize] = truth(hoof.Planted)
+                put(reply, at + 2usize, hoof.Target)
+                put(reply, at + 5usize, hoof.Normal)
+                reply[at + 8usize] = truth(hoof.Reached)
+                reply[at + 9usize] = hoof.Residual
+            }
+        }
+    }
+    for j in 0usize..STORAGE {
+        at := 48usize + 7usize * j
+        put(reply, at, dst[j].translation)
+        reply[at + 3usize] = dst[j].rotation.x
+        reply[at + 4usize] = dst[j].rotation.y
+        reply[at + 5usize] = dst[j].rotation.z
+        reply[at + 6usize] = dst[j].rotation.w
+    }
+}
+
+contract { requires "request and reply address REQUEST and REPLY aligned f64s that do not overlap, and nothing else uses them during the call" }
+func run_raw(request: RawPtr[f64], reply: RawPtr[f64]) {
+    unsafe {
+        with n := ptr_view_seq(request, REQUEST) {
+            with answer := ptr_edit_seq(reply, REPLY) { evaluate(n, answer) }
+        }
+    }
+}
