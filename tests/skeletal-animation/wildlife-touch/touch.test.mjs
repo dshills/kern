@@ -1,9 +1,8 @@
 // Desktop Chrome device emulation, not a physical phone.
 // node --test tests/skeletal-animation/wildlife-touch/touch.test.mjs
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {buildScratch} from '../wildlife-demo/scratch.mjs';
+import {readFileSync,rmSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {after, before, test} from 'node:test';
 import {pathToFileURL} from 'node:url';
@@ -12,16 +11,9 @@ import {openScene} from '../../../examples/web-graphics/scene-session.mjs';
 import {instrument} from '../wildlife-demo/instrument.mjs';
 import {changed, find, pictures} from '../wildlife-demo/pixels.mjs';
 
-const root = resolve(import.meta.dirname,'../../..');
-// The desktop suite builds its own pair concurrently.
-const dist = mkdtempSync(resolve(tmpdir(),'kern-wildlife-touch-'));
-let browser, decode, bodyIndices;
+let browser, decode, bodyIndices, dist;
 before(async () => {
-  // --out isolates the page and modules, but build-scenes defaults to dist/kern-scenes.
-  const kern = process.env.KERN || resolve(dist,'kern-scenes');
-  if (!process.env.KERN) execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
-  execFileSync(process.execPath,[resolve(root,'examples/web-graphics/direct/wildlife-demo/build.mjs'),'--out',dist],
-    {stdio:'inherit',env:{...process.env,KERN:kern}});
+  dist = buildScratch('kern-wildlife-touch-');
   const {cpu} = JSON.parse(readFileSync(resolve(dist,'wildlife/wildlife-pair.json'),'utf8'));
   const scene = openScene(readFileSync(resolve(dist,'wildlife',cpu.path)));
   scene.step({width:780,height:946}).commit();
@@ -35,7 +27,7 @@ before(async () => {
 });
 after(async () => {
   try { await browser?.close(); }
-  finally { rmSync(dist,{recursive:true,force:true}); }
+  finally { if (dist) rmSync(dist,{recursive:true,force:true}); }
 });
 
 // Chrome performs hit testing, pointer capture and gesture arbitration. Each

@@ -330,9 +330,12 @@ available. The browser settings were left unchanged.
 ### Offline direct viewer
 
 The [Chrome suite](../../tests/skeletal-animation/wildlife-demo/README.md)
-passed 33 tests with the revised mesh. The click test identifies body parts
+passed 47 desktop tests with the revised mesh. The click test identifies body parts
 by omitting individual draws and comparing pixels after orbiting. Loss
-tests used simulated failures while paused.
+tests simulated failures while paused and during playback. Across both APIs,
+CPU and PAL1 resumed the last committed step after a loss between frames
+or after commit. PAL1 restarted when interrupted before commit. All ten
+mid-walk cases matched reference pixels at recovery and 20 steps later.
 
 Headless Firefox 148.0.2 passed the [offline checks](../../tests/skeletal-animation/direct-firefox/run.mjs)
 at 960 × 640 in both CPU and PAL1 modes. Auto chose WebGPU and both

@@ -5,7 +5,7 @@ From the repository root, with Chrome, Go, Clang with a WebAssembly backend,
 [web graphics](../../../examples/web-graphics/package.json) dependencies installed:
 
 ```sh
-node --test tests/skeletal-animation/wildlife-demo/demo.test.mjs
+node --test tests/skeletal-animation/wildlife-demo/*.test.mjs
 ```
 
 The test builds the [demo](../../../examples/web-graphics/direct/wildlife-demo/README.md)
@@ -30,6 +30,11 @@ WebGPU and WebGL 2 that qualifies for PAL1.
   the orbit would give the wrong answer.
 - **Loss while paused.** The page recovers without input, keeps the pose and the
   orbit, stays paused, and then takes taps, drags and Play on its new canvas.
+- **Loss while walking.** [walk-loss.test.mjs](walk-loss.test.mjs) builds in a
+  temporary directory and steps the animation clock. A loss between frames or
+  after commit resumes the last committed pose. PAL1 restarts when interrupted
+  before commit. CPU commits before its first GPU call. Screenshots must match
+  an uninterrupted walk at recovery and 20 steps later.
 - **Fallback.** Auto moves to WebGL 2 without WebGPU, or after a second loss, and the
   third loss stops the page. A forced renderer never switches. PAL1 falls back to
   the CPU build if the GPU lacks its limits.
@@ -43,8 +48,6 @@ WebGPU and WebGL 2 that qualifies for PAL1.
   pinch and other browsers are not covered.
 - Losses come from `GPUDevice.destroy()` and `WEBGL_lose_context`, and missing
   features are simulated. A real driver reset may behave differently.
-- A loss while the doe walks, and the restart of a PAL1 session that it can cause,
-  are not covered.
 - Pictures count as equal if fewer than 20 pixels differ by more than 8 of 255.
   Picks within a pixel or more of an edge are skipped, and so are parts that
   do not show a large enough area.

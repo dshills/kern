@@ -97,9 +97,9 @@ node "$s/wildlife.mjs"
 
 Run the shared pages and direct renderer in Chrome with both backends.
 The [offline demo](wildlife-demo/README.md) suite builds
-`dist/web-graphics/direct/wildlife.html` itself. The touch suite uses desktop emulation and
-builds its compiler and page in a temporary directory, so these two
-suites can run together. Both honor an explicit `KERN` path.
+`dist/web-graphics/direct/wildlife.html` itself. The mid-walk loss and emulated
+touch tests each build their compiler and page in a private temporary
+directory. All three files can run together and honor an explicit `KERN` path.
 
 ```sh
 node tests/web-graphics/articulation.browser.mjs

@@ -74,7 +74,7 @@ or the optional [Firefox runner](../../../../tests/skeletal-animation/direct-fir
 from the repository root with the matching Playwright browser installed.
 
 ```sh
-node --test tests/skeletal-animation/wildlife-demo/demo.test.mjs
+node --test tests/skeletal-animation/wildlife-demo/*.test.mjs
 node --test tests/skeletal-animation/wildlife-touch/touch.test.mjs
 node tests/skeletal-animation/direct-firefox/run.mjs
 ```
