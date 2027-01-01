@@ -60,7 +60,7 @@ Without a hole in the image:
 
 | Gap | Spheres | Level 4: bound | off | wrong pixels | Level 5: bound | off | wrong pixels | Level 6: bound | off | wrong pixels | Level 7: bound | off | wrong pixels | Level 8: bound | off | wrong pixels |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.000 | 35 | 4.36 px | 3.92 px | 2,088 | 1.09 px | 0.63 px | 524 | 0.27 px | 0.18 px | 160 | 0.07 px | 0.04 px | 52 | 0.02 px | 0.01 px | 9 |
+| 1.000 | 35 | 4.36 px | 2.79 px | 2,088 | 1.09 px | 0.63 px | 524 | 0.27 px | 0.16 px | 160 | 0.07 px | 0.04 px | 52 | 0.02 px | 0.01 px | 9 |
 | 0.300 | 41 | 8.16 px | 5.12 px | 3,754 | 2.04 px | 1.01 px | 779 | 0.51 px | 0.30 px | 238 | 0.13 px | 0.06 px | 59 | 0.03 px | 0.02 px | 20 |
 | 0.160 | 45 | 11.20 px | 6.59 px | 4,890 | 2.81 px | 1.57 px | 1,124 | 0.70 px | 0.40 px | 294 | 0.18 px | 0.10 px | 100 | 0.05 px | 0.02 px | 26 |
 | 0.150 | 42 | 11.57 px | 5.98 px | 5,109 | 2.90 px | 1.75 px | 1,296 | 0.73 px | 0.38 px | 312 | 0.18 px | 0.10 px | 82 | 0.05 px | 0.02 px | 22 |

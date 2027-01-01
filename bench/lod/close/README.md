@@ -24,7 +24,8 @@ Every run prints the same numbers. [`results.txt`](results.txt) has all of them.
 
 ## Recommendations
 
-None of these is made yet: `std/lod` is as it was.
+The first recommendation is now implemented in `std/lod`. See the
+[image benchmark](../image/README.md) for results across six viewports.
 
 1. **Give `std/lod` the size of the image**, and bound only the error that it
    can show. With levels up to 6, close spheres then take 47% fewer triangles and
@@ -184,6 +185,10 @@ in the image, and there is no bound.
 - **Measured** is without rounding to pixels: planes through the eye and the center
   cut the edges of the mesh, in up to 32 directions. No error may be above its
   bound. The true worst case may lie between the directions.
+  All three edges of each triangle are tested. An earlier version tested two and
+  missed the edges that come third in both of their triangles: at level 2, 20 of
+  480. That made two numbers in `results.txt` too large, both at a gap of 1.000:
+  3.92 instead of 2.79 px at level 4, and 0.18 instead of 0.16 px at level 6.
 - **Patches.** No triangle that is in the view may be in a patch left out.
 - All close spheres are drawn at levels 4 to 8. Of the 584 others that get
   a coarser level than today, every tenth is drawn.

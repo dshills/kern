@@ -206,6 +206,30 @@ func test_outline_error() {
     }
 }
 
+// It is the same mesh whichever corner of a triangle comes first, so the same
+// edges cross each plane and the measure is the same to the last bit. An edge
+// can come third in both of its triangles: all three must be tested.
+func test_outline_error_uses_every_edge() {
+    lens := lens_of()
+    for level in 1usize..3usize {
+        match make_mesh(level) {
+            Some(m) => {
+                for b in [ball(0.5f64, 0.0f64, -10.0f64, 1.0f64), ball(6.0f64, 1.0f64, -5.0f64, 4.8f64), ball(2.0f64, 1.0f64, -1.5f64, 2.3f64)] {
+                    var points: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+                    for v in m.vertices.as_view() { points.push(to_point(b, v.position)) }
+                    off := outline_error(lens, b, points.as_view(), m.indices.as_view())
+                    for first in 1usize..3usize {
+                        var turned: Vec[u32] = Vec[u32].new()
+                        for i in 0usize..m.indices.len() { turned.push(m.indices.as_view()[i - i % 3usize + (i + first) % 3usize]) }
+                        expect(outline_error(lens, b, points.as_view(), turned.as_view()) == off)
+                    }
+                }
+            }
+            None => expect(false)
+        }
+    }
+}
+
 func test_budget() {
     lens := lens_of()
     var seen: Vec[Seen] = Vec[Seen].new()

@@ -494,13 +494,14 @@ func outline_error(lens: Lens, b: Ball, points: view[]geometry.Vec3, indices: vi
             p := points[usize(indices[3usize * t])]
             q := points[usize(indices[3usize * t + 1usize])]
             r := points[usize(indices[3usize * t + 2usize])]
-            // each edge that crosses has a triangle where it comes first or second
             sp := normal.dot(p)
             sq := normal.dot(q)
             sr := normal.dot(r)
             if (sp < 0.0f64) == (sq < 0.0f64) && (sq < 0.0f64) == (sr < 0.0f64) { continue }
             if (sp < 0.0f64) != (sq < 0.0f64) { best = math.max(best, slope(p, q, sp / (sp - sq), axis, w)) }
             if (sq < 0.0f64) != (sr < 0.0f64) { best = math.max(best, slope(q, r, sq / (sq - sr), axis, w)) }
+            // an edge can come third in both of its triangles
+            if (sr < 0.0f64) != (sp < 0.0f64) { best = math.max(best, slope(r, p, sr / (sr - sp), axis, w)) }
         }
         reached := axis.add(w.scale(best))
         if reached.z <= 0.0f64 { return infinity }

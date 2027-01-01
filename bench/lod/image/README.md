@@ -183,6 +183,3 @@ height and two updates that leave the level before when near a cut.
 - Level 4 for the second step fits this tolerance and these sizes. For others, count
   which levels have most of the triangles.
 - The errors are about outlines, and a mesh has one orientation.
-- `outline_error` here tests all three edges of a triangle. The one in `../close` tests
-  two, and misses edges that come third in both of their triangles: 20 of 480 at
-  level 2. That can only make its measured errors too large, never its bounds wrong.
