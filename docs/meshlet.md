@@ -29,6 +29,13 @@ func main() -> i32 {
         Err(e) => return 1i32
         Ok(n) => {
             if n.clusters != 1usize || n.vertices != 4usize { return 2i32 }
+            vertices[2usize].position.z = 0.5f32
+            match meshlet.refit(vertices, remap[0usize:n.vertices], clusters[0usize:n.clusters]) {
+                Err(e) => return 7i32
+                Ok(done) => {
+                    if clusters[0usize].bounds.max.z != 0.5f64 { return 8i32 }
+                }
+            }
             var ranges: [1]meshlet.IndexRange = zero()
             match frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()) {
                 Err(e) => return 4i32
@@ -74,8 +81,7 @@ zero clusters and zero remap entries.
 `bounds` is a closed mesh-space `spatial.Aabb`. Its extrema are exact
 widenings of the referenced f32 positions, including for flat or point
 clusters. Use `frustum.intersects_aabb(c.bounds)` on a Frustum expressed
-in the same coordinate system. Rebuild or enlarge the boxes if animation
-moves positions outside them.
+in the same coordinate system.
 
 ## Build errors and cost
 
@@ -92,6 +98,30 @@ sizes before emission. Each pass clears the vertex table once and records
 one-based remap offsets. An offset at or below the current cluster's base
 is stale. This keeps total work O(V + I), even with one triangle per
 cluster, with no allocation or host calls.
+
+## Updating bounds after animation
+
+After changing positions, call `meshlet.refit(vertices, remap, clusters)`
+before culling. It recomputes tight boxes from scratch, so they can shrink
+as well as grow. Only `bounds` changes. Rebuild if triangle connectivity or
+source numbering changes.
+
+Pass the initialized prefixes from `build`. To update a subset of clusters,
+keep the remap based at entry zero and include every cluster that shares a
+moved vertex. Each span is checked independently. Unreferenced vertices and
+remap entries, old bounds and triangle fields are ignored. The caller is
+responsible for matching the remap to the partition.
+
+The result is `Result[(), meshlet.RefitError]`. An empty cluster slice
+succeeds. Any error leaves all clusters unchanged.
+
+- `InvalidSpan` means a vertex count outside 1 through 256 or a span
+  extending beyond the remap.
+- `Index` means a referenced source index is outside the vertex slice.
+- `NonFinite` means a referenced position contains infinity or NaN.
+
+Validation and refitting take two passes over the referenced remap entries,
+with constant extra space and no allocation.
 
 ## Culling into indexed draws
 

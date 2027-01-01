@@ -103,6 +103,37 @@ func build(vertices: view[]scene.Vertex, indices: view[]u32, limits: Limits,
     return Ok(used)
 }
 
+union RefitError { InvalidSpan; Index; NonFinite }
+
+// refit replaces only bounds. Offsets are relative to the full remap,
+// so callers can pass a subset of clusters without rebasing it.
+func refit(vertices: view[]scene.Vertex, remap: view[]u32,
+           clusters: edit[]Cluster) -> Result[(), RefitError] {
+    // Validate every span and source before changing even the first box.
+    for c in clusters {
+        if c.vertex_count == 0usize || c.vertex_count > 256usize ||
+           c.vertex_offset > len(remap) || c.vertex_count > len(remap) - c.vertex_offset {
+            return Err(RefitError.InvalidSpan)
+        }
+        for j in c.vertex_offset..(c.vertex_offset + c.vertex_count) {
+            v := usize(remap[j])
+            if v >= len(vertices) { return Err(RefitError.Index) }
+            if !scene.finite3(vertices[v].position) { return Err(RefitError.NonFinite) }
+        }
+    }
+    for i in 0usize..len(clusters) {
+        first := clusters[i].vertex_offset
+        end := first + clusters[i].vertex_count
+        p := point(vertices[usize(remap[first])].position)
+        box := spatial.Aabb { min: p, max: p }
+        for j in (first + 1usize)..end {
+            box = include_point(box, point(vertices[usize(remap[j])].position))
+        }
+        clusters[i].bounds = box
+    }
+    return Ok(())
+}
+
 struct IndexRange { first: usize; count: usize }
 union RangeError { InvalidFrustum; InvalidPartition; InvalidBounds; Capacity }
 
