@@ -11,6 +11,13 @@ func elapsed_since(start: u64) -> u64 needs { time.clock } {
     return clock.now_ns() - start
 }
 
+func readings() needs { time.clock } {
+    print_u64(clock.now_ns())
+    print_str(" ")
+    print_u64(clock.wall_nanos())
+    println()
+}
+
 func save_stamp(path: view[]u8, prefix: view[]u8) -> Result[(), io.IoErr] needs { time.clock, io.fs } {
     buf := str.String.from(prefix)
     buf.push_str(":")
@@ -64,6 +71,16 @@ func main() -> i32 {
                 }
             }
         }
+    }
+
+    // Step wall time backwards without changing monotonic time.
+    pair := time.FakeClock.with_wall(17u64, 900u64)
+    provide { time.clock = pair } {
+        readings()
+        pair.set(17u64, 400u64)
+        readings()
+        pair.advance(3u64)
+        readings()
     }
 
     // Also verify SystemClock satisfies time.clock without allocation.

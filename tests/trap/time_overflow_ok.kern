@@ -12,5 +12,9 @@ func main() -> i32 {
     print_u64(time.nanos(1u64).plus(rest).ns); println()
     base := time.Instant { ns: 1u64 }
     print_u64(base.plus(rest).ns); println()
+    fc := time.FakeClock.new(18446744073709551614u64)
+    fc.advance(1u64)
+    print_u64(fc.now_ns()); println()
+    print_u64(fc.wall_nanos()); println()
     return 0i32
 }
