@@ -31,7 +31,11 @@ func main() -> i32 {
 	}
 	for name, bin := range map[string]string{"go": kernBinary(t), "selfhost": frontBinary(t)} {
 		t.Run(name, func(t *testing.T) {
-			cmd := exec.Command(bin, "run", source)
+			exe := filepath.Join(t.TempDir(), "demo")
+			if out, err := exec.Command(bin, "build", "-o", exe, source).CombinedOutput(); err != nil {
+				t.Fatalf("build: %v, output %q", err, out)
+			}
+			cmd := exec.Command(exe)
 			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "777\n" {
 				t.Fatalf("run: %v, output %q", err, out)
 			}
