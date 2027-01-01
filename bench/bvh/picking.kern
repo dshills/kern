@@ -1,0 +1,605 @@
+// Times std/bvh against testing every triangle, on one generated mesh.
+// run.py builds and runs it; README.md explains the measurement.
+//
+//     picking SHAPE TRIANGLES RAYS ROUNDS BUILDS CLOCK
+//
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times are the
+// thread's processor time, in nanoseconds: on a busy host a long scan is
+// interrupted more often than a short search, and wall time would count
+// that in the tree's favour. It prints one record a line:
+//
+//     mesh SHAPE TRIANGLES POSITIONS BYTES
+//     build ROUND NS
+//     rays PATTERN RAYS HITS
+//     pair PATTERN ROUND FIRST SCAN_NS TREE_NS REPEAT_NS
+//     done
+//
+// TREE_NS is one pass over the rays, as SCAN_NS is, and REPEAT_NS is
+// repeats more passes of the tree straight after. A wrong answer, or a set
+// of rays that is not what it claims to be, prints an error line and
+// exits 1.
+module picking
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/rand"
+import "std/spatial"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+const two_pi: f64 = 6.283185307179586f64
+const repeats: usize = 8usize
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func fail(why: view[]u8) -> i32 {
+    print_str("error ")
+    print_str(why)
+    println()
+    return 1i32
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- numbers ----
+
+// unit is a number from -1 up to 1.
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.next_u64() >> 11u32) / 4503599627370496.0f64 - 1.0f64 }
+
+func point(r: edit[rand.Rng]) -> geometry.Vec3 {
+    x := unit(r)
+    y := unit(r)
+    return v(x, y, unit(r))
+}
+
+// outward is a direction of length 1, each as likely as any other.
+func outward(r: edit[rand.Rng]) -> geometry.Vec3 {
+    while true {
+        p := point(r)
+        d := p.length()
+        if d > 0.1f64 && d <= 1.0f64 { return p.over(d) }
+    }
+}
+
+func unit_length(a: geometry.Vec3) -> geometry.Vec3 {
+    match a.normalized() {
+        Some(n) => return n
+        None => trap_kind(explicit)
+    }
+}
+
+// root is the whole part of a square root.
+func root(n: usize) -> usize {
+    var r: usize = usize(sqrt(f64(n)))
+    while r * r > n { r = r - 1usize }
+    while (r + 1usize) * (r + 1usize) <= n { r = r + 1usize }
+    return r
+}
+
+// ---- meshes ----
+
+struct Mesh nocopy {
+    positions: Vec[geometry.Vec3]
+    indices: Vec[u32]
+    // subject is the triangle that the coherent rays look at, from this far.
+    subject: usize
+    distance: f64
+}
+
+impl Mesh {
+    func new() -> Mesh {
+        return Mesh { positions: Vec[geometry.Vec3].new(), indices: Vec[u32].new(), subject: 0usize, distance: 4.0f64 }
+    }
+
+    func len(view self) -> usize { return self.indices.len() / 3usize }
+
+    func corner(view self, at: usize) -> geometry.Vec3 { return self.positions.as_view()[usize(self.indices.as_view()[at])] }
+
+    func triangle(view self, i: usize) -> bvh.Triangle {
+        at := 3usize * i
+        return bvh.Triangle { a: self.corner(at), b: self.corner(at + 1usize), c: self.corner(at + 2usize), index: u32(i) }
+    }
+
+    func middle(view self, i: usize) -> geometry.Vec3 {
+        t := self.triangle(i)
+        return t.a.add(t.b).add(t.c).over(3.0f64)
+    }
+
+    func loose(edit self, a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) {
+        for p in [a, b, c] {
+            self.indices.push(u32(self.positions.len()))
+            self.positions.push(p)
+        }
+    }
+
+    // quads joins a grid of corners, rows x columns, starting at position
+    // first. With wrap the last row joins the first, and likewise columns.
+    func quads(edit self, first: usize, rows: usize, columns: usize, wrap: bool) {
+        var last_row: usize = rows
+        var last_column: usize = columns
+        if !wrap { last_row = rows - 1usize; last_column = columns - 1usize }
+        for i in 0usize..last_row {
+            for j in 0usize..last_column {
+                i1 := (i + 1usize) % rows
+                j1 := (j + 1usize) % columns
+                a := u32(first + i * columns + j)
+                b := u32(first + i1 * columns + j)
+                c := u32(first + i1 * columns + j1)
+                d := u32(first + i * columns + j1)
+                for k in [a, d, c, a, c, b] { self.indices.push(k) }
+            }
+        }
+    }
+}
+
+// torus is a smooth closed surface of even triangles.
+func torus(mesh: edit[Mesh], n: usize) {
+    sides := root(n / 4usize)
+    rings := n / 2usize / sides
+    for i in 0usize..rings {
+        turn := f64(i) * two_pi / f64(rings)
+        p := linalg.sin_cos(turn)
+        for j in 0usize..sides {
+            angle := f64(j) * two_pi / f64(sides)
+            q := linalg.sin_cos(angle)
+            radius := 0.8f64 + 0.064f64 * linalg.sin_cos(angle * 7.0f64).sin * linalg.sin_cos(turn * 11.0f64).sin
+            far := 2.0f64 + radius * q.cos
+            mesh.positions.push(v(far * p.cos, radius * q.sin, far * p.sin))
+        }
+    }
+    mesh.quads(0usize, rings, sides, true)
+    mesh.subject = mesh.len() / 3usize
+    mesh.distance = 6.0f64
+}
+
+// terrain is an open, nearly flat height field with rough ground.
+func terrain(mesh: edit[Mesh], n: usize, r: edit[rand.Rng]) {
+    side := root(n / 2usize) + 1usize
+    step := 4.0f64 / f64(side - 1usize)
+    for i in 0usize..side {
+        z := f64(i) * step - 2.0f64
+        for j in 0usize..side {
+            x := f64(j) * step - 2.0f64
+            hills := 0.2f64 * linalg.sin_cos(3.0f64 * x + z).sin * linalg.sin_cos(2.0f64 * z - x).cos
+            ridges := 0.05f64 * linalg.sin_cos(17.0f64 * x).sin * linalg.sin_cos(13.0f64 * z).sin
+            mesh.positions.push(v(x, hills + ridges + 0.3f64 * step * unit(r), z))
+        }
+    }
+    mesh.quads(0usize, side, side, false)
+    mesh.subject = mesh.len() / 2usize + side
+    mesh.distance = 3.0f64
+}
+
+// stadium is a small detailed ball on a floor of two huge triangles.
+func stadium(mesh: edit[Mesh], n: usize) {
+    size := 0.05f64
+    columns := root(n)
+    rows := (n - 2usize) / 2usize / columns + 1usize
+    // the ball stops just short of its poles, where triangles have no area
+    for i in 0usize..rows {
+        p := linalg.sin_cos(0.01f64 + (two_pi / 2.0f64 - 0.02f64) * f64(i) / f64(rows - 1usize))
+        for j in 0usize..columns {
+            q := linalg.sin_cos(f64(j) * two_pi / f64(columns))
+            mesh.positions.push(v(size * p.sin * q.cos, size * p.cos, size * p.sin * q.sin))
+        }
+    }
+    for i in 0usize..rows - 1usize {
+        for j in 0usize..columns {
+            a := u32(i * columns + j)
+            b := a + u32(columns)
+            d := u32(i * columns + (j + 1usize) % columns)
+            c := d + u32(columns)
+            for k in [a, d, c, a, c, b] { mesh.indices.push(k) }
+        }
+    }
+    mesh.subject = mesh.len() / 4usize
+    mesh.distance = 0.3f64
+    far := 10.0f64
+    mesh.loose(v(-far, -size, -far), v(-far, -size, far), v(far, -size, far))
+    mesh.loose(v(-far, -size, -far), v(far, -size, far), v(far, -size, -far))
+}
+
+// soup is loose triangles throughout a cube. They shrink as n grows, so
+// that a ray through the cube meets about as many at any n.
+func soup(mesh: edit[Mesh], n: usize, r: edit[rand.Rng]) {
+    size := 4.5f64 / sqrt(f64(n))
+    for i in 0usize..n {
+        p := point(r)
+        a := p.add(point(r).scale(size))
+        b := p.add(point(r).scale(size))
+        mesh.loose(a, b, p.add(point(r).scale(size)))
+    }
+}
+
+// needles is long thin triangles in all directions, whose boxes overlap
+// whatever the grouping: the kind of mesh a tree of boxes is worst at.
+func needles(mesh: edit[Mesh], n: usize, r: edit[rand.Rng]) {
+    width := 40.0f64 / f64(n)
+    for i in 0usize..n {
+        p := point(r)
+        d := outward(r).scale(0.25f64)
+        mesh.loose(p.subtract(d), p.add(d), p.add(outward(r).scale(width)))
+    }
+}
+
+func generate(shape: view[]u8, n: usize) -> Option[Mesh] {
+    mesh := Mesh.new()
+    var r: rand.Rng = rand.Rng.seeded(1u64)
+    if str.equal(shape, "torus") { torus(mesh, n) }
+    if str.equal(shape, "terrain") { terrain(mesh, n, r) }
+    if str.equal(shape, "stadium") { stadium(mesh, n) }
+    if str.equal(shape, "soup") { soup(mesh, n, r) }
+    if str.equal(shape, "needles") { needles(mesh, n, r) }
+    if mesh.len() == 0usize { return None }
+    return Some(mesh)
+}
+
+// ---- rays ----
+
+// coherent is a square of neighbouring pixels, row by row, of a picture
+// 1000 pixels high: what a pointer moving over one place asks. One pixel
+// looks straight at the middle of the subject.
+func coherent(mesh: view[Mesh], count: usize) -> Vec[spatial.Ray] {
+    rays := Vec[spatial.Ray].new()
+    target := mesh.middle(mesh.subject)
+    forward := unit_length(v(-0.5f64, -0.6f64, -0.62f64))
+    right := unit_length(forward.cross(v(0.0f64, 1.0f64, 0.0f64)))
+    up := right.cross(forward)
+    eye := target.subtract(forward.scale(mesh.distance))
+    side := root(count)
+    pixel := 0.0008f64
+    for y in 0usize..side {
+        for x in 0usize..side {
+            across := (f64(x) - f64(side / 2usize)) * pixel
+            above := (f64(side / 2usize) - f64(y)) * pixel
+            rays.push(spatial.Ray { origin: eye, direction: forward.add(right.scale(across)).add(up.scale(above)) })
+        }
+    }
+    return rays
+}
+
+// Around draws origins on a sphere well outside a box.
+struct Around { box: spatial.Aabb; middle: geometry.Vec3; radius: f64 }
+
+impl Around {
+    func of(box: spatial.Aabb) -> Around {
+        return Around { box: box, middle: bvh.centre(box), radius: box.max.subtract(box.min).length() }
+    }
+
+    func origin(view self, r: edit[rand.Rng]) -> geometry.Vec3 { return self.middle.add(outward(r).scale(self.radius)) }
+
+    // inside is a place in the box.
+    func inside(view self, r: edit[rand.Rng]) -> geometry.Vec3 {
+        half := self.box.max.subtract(self.box.min).scale(0.5f64)
+        p := point(r)
+        return self.middle.add(v(p.x * half.x, p.y * half.y, p.z * half.z))
+    }
+
+    func reaches(view self, ray: spatial.Ray) -> bool {
+        match self.box.intersect(ray, spatial.forward()) {
+            Some(part) => return true
+            None => return false
+        }
+    }
+}
+
+// scattered has nothing in common from one ray to the next. Half aim at the
+// middle of some triangle and half anywhere in the box.
+func scattered(mesh: view[Mesh], around: Around, count: usize, r: edit[rand.Rng]) -> Vec[spatial.Ray] {
+    rays := Vec[spatial.Ray].new()
+    for i in 0usize..count {
+        origin := around.origin(r)
+        var target: geometry.Vec3 = around.inside(r)
+        if i % 2usize == 0usize { target = mesh.middle(usize(r.below(u64(mesh.len())))) }
+        rays.push(spatial.Ray { origin: origin, direction: target.subtract(origin) })
+    }
+    return rays
+}
+
+// misses go through the mesh's box and hit nothing. The tree chooses them,
+// and verified then holds it to that.
+func misses(tree: view[bvh.Bvh], around: Around, count: usize, r: edit[rand.Rng]) -> Vec[spatial.Ray] {
+    rays := Vec[spatial.Ray].new()
+    for i in 0usize..count * 1000usize {
+        if rays.len() == count { break }
+        origin := around.origin(r)
+        ray := spatial.Ray { origin: origin, direction: around.inside(r).subtract(origin) }
+        if around.reaches(ray) {
+            match tree.nearest(ray, spatial.forward()) {
+                Some(hit) => { }
+                None => rays.push(ray)
+            }
+        }
+    }
+    return rays
+}
+
+// outside never meets the mesh's box: the cheapest answer a tree can give.
+func outside(around: Around, count: usize, r: edit[rand.Rng]) -> Vec[spatial.Ray] {
+    rays := Vec[spatial.Ray].new()
+    while rays.len() < count {
+        ray := spatial.Ray { origin: around.origin(r), direction: outward(r) }
+        if !around.reaches(ray) { rays.push(ray) }
+    }
+    return rays
+}
+
+// ---- answering ----
+
+// scan is Bvh.nearest by testing every triangle, in the order of the mesh
+// and from a copy of its own. It uses the tree's own triangle test, so the
+// difference in time is the tree's doing and the answers must be equal.
+func scan(triangles: view[]bvh.Triangle, box: spatial.Aabb, ray: spatial.Ray) -> Option[bvh.Hit] {
+    probe := bvh.Probe.aim(ray, box)
+    var best: bvh.Hit = bvh.Hit { triangle: 0usize, t: bvh.infinity, a: 0.0f64, b: 0.0f64, c: 0.0f64, front: false }
+    for triangle in triangles {
+        match probe.meet(triangle) {
+            // later triangles have higher numbers, so < keeps the lowest
+            Some(hit) => { if hit.t >= 0.0f64 && hit.t < best.t { best = hit } }
+            None => { }
+        }
+    }
+    if best.t == bvh.infinity { return None }
+    return Some(best)
+}
+
+// Tally is what a timed pass found. Both sides must agree on it, which also
+// keeps the optimizer from dropping the work.
+struct Tally { hits: usize; triangles: u64; t: f64 }
+
+impl Tally {
+    func add(edit self, found: Option[bvh.Hit]) {
+        match found {
+            Some(hit) => {
+                self.hits = self.hits + 1usize
+                self.triangles = self.triangles + u64(hit.triangle)
+                self.t = self.t + hit.t
+            }
+            None => { }
+        }
+    }
+}
+
+func scan_all(triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) -> Tally {
+    var tally: Tally = zero()
+    for ray in rays { tally.add(scan(triangles, box, ray)) }
+    return tally
+}
+
+func tree_all(tree: view[bvh.Bvh], rays: view[]spatial.Ray) -> Tally {
+    var tally: Tally = zero()
+    for ray in rays { tally.add(tree.nearest(ray, spatial.forward())) }
+    return tally
+}
+
+// verified compares the whole answer for every ray, to the last bit, and
+// returns the number of hits. None means that they differ.
+func verified(tree: view[bvh.Bvh], triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) -> Option[usize] {
+    var hits: usize = 0usize
+    for ray in rays {
+        match scan(triangles, box, ray) {
+            Some(want) => {
+                match tree.nearest(ray, spatial.forward()) {
+                    Some(got) => { if got != want { return None } }
+                    None => return None
+                }
+                hits = hits + 1usize
+            }
+            None => {
+                match tree.nearest(ray, spatial.forward()) {
+                    Some(got) => return None
+                    None => { }
+                }
+            }
+        }
+    }
+    return Some(hits)
+}
+
+// Pattern is a named set of rays.
+struct Pattern nocopy { name: str.String; rays: Vec[spatial.Ray] }
+
+func named(name: view[]u8, rays: own Vec[spatial.Ray]) -> Pattern { return Pattern { name: str.String.from(name), rays: rays } }
+
+func measure(shape: view[]u8, n: usize, count: usize, rounds: usize, builds: usize, clock: Clock) -> i32 {
+    var mesh: Mesh = Mesh.new()
+    match generate(shape, n) {
+        Some(made) => { mesh = made }
+        None => return fail("no such shape")
+    }
+    triangles := Vec[bvh.Triangle].new()
+    var box: spatial.Aabb = bvh.nothing()
+    for i in 0usize..mesh.len() {
+        triangle := mesh.triangle(i)
+        triangles.push(triangle)
+        box = bvh.union_of(box, triangle.bounds())
+    }
+
+    // builds, all before any query; the last tree is the one searched
+    var built: Option[bvh.Bvh] = None
+    for round in 0usize..builds {
+        built = None
+        begun := clock.now()
+        var spent: u64 = 0u64
+        match bvh.Bvh.build(mesh.positions.as_view(), mesh.indices.as_view()) {
+            Ok(tree) => {
+                spent = clock.now() - begun
+                built = Some(tree)
+            }
+            Err(e) => return fail("the build failed")
+        }
+        print_str("build")
+        field(u64(round))
+        field(spent)
+        println()
+    }
+    match built {
+        Some(tree) => return query(shape, mesh, tree, triangles.as_view(), box, count, rounds, clock)
+        None => return fail("no builds")
+    }
+}
+
+// Timed is one pair: the same rays asked of the scan and of the tree.
+struct Timed { scan_ns: u64; tree_ns: u64; repeat_ns: u64; scanned: Tally; found: Tally; first: Tally; leveled: bool; differs: bool }
+
+impl Timed {
+    // level leaves the caches as a scan leaves them, whoever is timed next.
+    // Its answer is kept and compared, so that it cannot be optimized away.
+    func level(edit self, triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) {
+        first := scan_all(triangles, box, rays[0usize:1usize])
+        if self.leveled && first != self.first { self.differs = true }
+        self.first = first
+        self.leveled = true
+    }
+
+    func scan(edit self, clock: Clock, triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) {
+        self.level(triangles, box, rays)
+        begun := clock.now()
+        self.scanned = scan_all(triangles, box, rays)
+        self.scan_ns = clock.now() - begun
+    }
+
+    func tree(edit self, clock: Clock, tree: view[bvh.Bvh], triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) {
+        self.level(triangles, box, rays)
+        begun := clock.now()
+        self.found = tree_all(tree, rays)
+        self.tree_ns = clock.now() - begun
+        again := clock.now()
+        for k in 0usize..repeats {
+            if tree_all(tree, rays) != self.found { self.differs = true }
+        }
+        self.repeat_ns = clock.now() - again
+    }
+}
+
+// pair times one pair and prints it. False means that an answer changed.
+func pair(name: view[]u8, round: usize, tree_first: bool, clock: Clock, tree: view[bvh.Bvh], triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray) -> bool {
+    var timed: Timed = zero()
+    if tree_first {
+        timed.tree(clock, tree, triangles, box, rays)
+        timed.scan(clock, triangles, box, rays)
+    } else {
+        timed.scan(clock, triangles, box, rays)
+        timed.tree(clock, tree, triangles, box, rays)
+    }
+    if timed.differs || timed.found != timed.scanned {
+        fail("a timed pass differs")
+        return false
+    }
+    print_str("pair ")
+    print_str(name)
+    field(u64(round))
+    if tree_first { print_str(" tree") } else { print_str(" scan") }
+    field(timed.scan_ns)
+    field(timed.tree_ns)
+    field(timed.repeat_ns)
+    println()
+    return true
+}
+
+// verify holds a set of rays to its size, its claim and the scan, and
+// prints it. False means that something was wrong.
+func verify(name: view[]u8, tree: view[bvh.Bvh], triangles: view[]bvh.Triangle, box: spatial.Aabb, rays: view[]spatial.Ray, count: usize, hitting: bool) -> bool {
+    if len(rays) != count {
+        fail("too few rays")
+        return false
+    }
+    match verified(tree, triangles, box, rays) {
+        Some(hits) => {
+            if (hits > 0usize) != hitting {
+                fail("rays that are not what they claim")
+                return false
+            }
+            print_str("rays ")
+            print_str(name)
+            field(u64(count))
+            field(u64(hits))
+            println()
+            return true
+        }
+        None => {
+            fail("the tree and the scan differ")
+            return false
+        }
+    }
+}
+
+func query(shape: view[]u8, mesh: view[Mesh], tree: view[bvh.Bvh], triangles: view[]bvh.Triangle, box: spatial.Aabb, count: usize, rounds: usize, clock: Clock) -> i32 {
+    print_str("mesh ")
+    print_str(shape)
+    field(u64(mesh.len()))
+    field(u64(mesh.positions.len()))
+    field(u64(tree.bytes()))
+    println()
+
+    var r: rand.Rng = rand.Rng.seeded(2u64)
+    around := Around.of(box)
+    patterns := Vec[Pattern].new()
+    patterns.push(named("coherent", coherent(mesh, count)))
+    patterns.push(named("scattered", scattered(mesh, around, count, r)))
+    patterns.push(named("miss", misses(tree, around, count, r)))
+    patterns.push(named("outside", outside(around, count, r)))
+
+    var at: usize = 0usize
+    for pattern in patterns.as_view() {
+        // the first two are of use only if they hit something, and the
+        // others claim not to
+        if !verify(pattern.name.as_view(), tree, triangles, box, pattern.rays.as_view(), count, at < 2usize) { return 1i32 }
+        at = at + 1usize
+    }
+    for round in 0usize..rounds {
+        // the order within a pair alternates from pattern to pattern and
+        // from round to round
+        at = round
+        for pattern in patterns.as_view() {
+            if !pair(pattern.name.as_view(), round, at % 2usize == 1usize, clock, tree, triangles, box, pattern.rays.as_view()) { return 1i32 }
+            at = at + 1usize
+        }
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 7usize { return fail("usage: picking SHAPE TRIANGLES RAYS ROUNDS BUILDS CLOCK") }
+    n := number(args, 2usize)
+    count := number(args, 3usize)
+    rounds := number(args, 4usize)
+    builds := number(args, 5usize)
+    if n < 100usize || n > 100000000usize { return fail("TRIANGLES must be from 100 to 100000000") }
+    if count == 0usize || root(count) * root(count) != count { return fail("RAYS must be a square number") }
+    if rounds == 0usize || builds == 0usize { return fail("ROUNDS and BUILDS must be 1 or more") }
+    return measure(args.as_view()[1usize].as_view(), n, count, rounds, builds, Clock.new(i32(number(args, 6usize))))
+}
