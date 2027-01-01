@@ -457,13 +457,20 @@ assert.equal(lib.call("spatial_check", 1e308, Number.MIN_VALUE, Infinity, NaN), 
 // The native fixture's pinned samples, printed in shortest round-trip form,
 // must match bit for bit. Keep the points in step with run/noise_2d.kern.
 const golden = readFileSync("run/noise_2d.out", "utf8");
-const points = [[-2.75, 1.5], [-1, -3.5], [-0.25, -0.75], [0, 0], [0.5, 0.5], [3.25, -2.125]];
+const edge = 2 ** 52;
+const points = [[-2.75, 1.5], [-1, -3.5], [-0.25, -0.75], [0, 0], [0.5, 0.5], [3.25, -2.125],
+                [-0.1, 0.3], [edge - 0.5, -edge + 0.5]];
 for (const [name, label] of [["noise_value", "samples_s42"], ["noise_signed", "signed_s42"]]) {
   const want = golden.split("\n").find(l => l.startsWith(label + " ")).split(" ").slice(1).map(Number);
   assert.deepEqual(points.map(([x, y]) => lib.call(name, 42n, x, y)), want, name);
+  assert.equal(lib.call(name, 42n, -Number.MIN_VALUE, -0), want[3], name + " near zero");
+  // Reject invalid coordinates before any trapping float-to-integer conversion.
+  for (const bad of [-edge - 1, edge + 1, -Infinity, Infinity, NaN]) {
+    assert.ok(Number.isNaN(lib.call(name, 42n, bad, 0)), name + " x=" + bad);
+    assert.ok(Number.isNaN(lib.call(name, 42n, 0, bad)), name + " y=" + bad);
+  }
 }
 // Lattice values at the ends of the continuous range and of i64.
-const edge = 2 ** 52;
 for (const [x, y, want] of [[edge, -edge, 0.3394749490829666], [-edge, edge, 0.8129894090534254]]) {
   assert.equal(lib.call("noise_lattice", 42n, BigInt(x), BigInt(y)), want, "noise_lattice " + x);
   assert.equal(lib.call("noise_value", 42n, x, y), want, "noise_value " + x);
@@ -481,9 +488,8 @@ for (const [hi, lo] of [
 }
 `
 
-// std/math, std/geometry, std/noise, std/spatial and std/uuid allocate nothing
-// and have no host dependency, so all five must compile and pass on wasm32 and
-// wasm64 in both debug and release builds.
+// These allocation-free modules have no host dependency and must pass
+// on wasm32 and wasm64 in both debug and release builds.
 func TestWasmStdScalars(t *testing.T) {
 	testWasmStdLibrary(t, wasmStdScalarsLibrary, wasmStdScalarsHost)
 }

@@ -482,6 +482,9 @@ of extreme deviations can overflow.
   fine detail matters. At 2⁵⁰, an `f64` has only four positions per cell.
   When combining octaves, use a different seed for each one so they do
   not all sample the same lattice value at the origin.
+  For seamless tiling, wrap the integer coordinates of all four corners
+  before calling `noise.lattice_2d`, then interpolate using the original
+  fractional offsets. Wrapping only the sample position can leave a seam.
 - `std/ppm` writes binary P6 pixmaps. Pass `ppm.encode` the width, height,
   packed RGB bytes in row order and a destination sized by `ppm.encoded_len`.
   For streaming output, write just `ppm.encode_header` followed by RGB rows.

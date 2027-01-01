@@ -37,16 +37,16 @@ func check_determinism() {
 
     // Pinned samples across seeds and positive/zero/negative coordinates.
     print_str("samples_s42")
-    xs := [-2.75f64, -1.0f64, -0.25f64, 0.0f64, 0.5f64, 3.25f64]
-    ys := [1.5f64, -3.5f64, -0.75f64, 0.0f64, 0.5f64, -2.125f64]
-    for i in 0usize..6usize {
+    xs := [-2.75f64, -1.0f64, -0.25f64, 0.0f64, 0.5f64, 3.25f64, -0.1f64, 4503599627370495.5f64]
+    ys := [1.5f64, -3.5f64, -0.75f64, 0.0f64, 0.5f64, -2.125f64, 0.3f64, -4503599627370495.5f64]
+    for i in 0usize..len(xs) {
         print_str(" ")
         show_f64(noise.value_2d(42u64, xs[i], ys[i]))
     }
     println()
 
     print_str("signed_s42")
-    for i in 0usize..6usize {
+    for i in 0usize..len(xs) {
         print_str(" ")
         show_f64(noise.signed_2d(42u64, xs[i], ys[i]))
     }
