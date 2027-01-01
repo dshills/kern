@@ -6600,3 +6600,48 @@ calls with their original tag width and value. The first comparison
 script confused eight zero-size payload cases with fieldless unions.
 Checked for actual constructor parameters to distinguish them. Seed
 check and input hash passed locally. No M1 measurement.
+
+## 2027-01-01 · Dense enum decoder experiment
+
+Tried replacing 31 consecutive equalities and a default returning
+fieldless tags in all split copies with either a range select or a
+switch. Similar patterns occur in std/io and std/signal. Scratch LLVM
+only. Twelve rotating rounds after two warmups, including wrapper cost,
+keeping the M4 SLP phi budget at 128. Scale-one checksum
+12749891652333117353 and 2,000 varying-seed chain checksum
+2668303414855674890 matched.
+
+Median ms, baseline / select / switch, with pair wins in parentheses.
+
+| Host | Generated release | Chain release | Chain execution |
+| --- | --- | --- | --- |
+| Linux | 283.00 / 285.74 (8) / 281.22 (8) | 285.27 / 281.06 (7) / 282.52 (8) | 126.08 / 126.35 (4) / 125.65 (10) |
+| M4 | 361.47 / 360.89 (6) / 360.83 (6) | 478.89 / 494.29 (9) / 459.67 (7) | 166.44 / 165.91 (6) / 163.77 (7) |
+
+Dropped both. Build improvements were inconsistent, especially on the
+busy Mac. Even the most repeatable runtime gain was under half a ms.
+
+## 2027-01-01 · First child lookup in the parser
+
+P.kid accounted for about 68 of 3,500 samples across 44 Linux compiler
+edits. An empty node already has a zero first child, and the parser only
+appends children. Return that slot directly for index zero. Keep the
+count check for other indices. Also tried moving child fields earlier
+in Node and specializing File.child separately. Neither did as well on
+both hosts. Over 12 rotating rounds, release LLVM emission for the
+compiler fell from 211.83 to 209.19 ms on Linux and 192.55 to 191.41 ms
+on M4, with identical output.
+
+Twelve paired structural edits with clean comparisons, Linux native LLD
+and Mac JIT. Linux self-live apply/revert medians went from 77.69/78.12
+to 77.46/77.35 ms and self-body from 78.60/78.59 to 77.43/77.48.
+M4 self-live went from 63.66/62.80 to 62.92/62.39 and self-body from
+64.18/63.01 to 63.32/62.84. Cache hits and test counts matched.
+Small edits were mixed. M4 kload-add revert rose from 8.09 to 8.22 ms
+(3/12 faster), helper revert fell from 12.42 to 12.25 (10/12).
+
+Both machines produced byte-identical successive release stages in
+isolated snapshots. Each passed 233 debug and 233 release tests plus
+26 focused Go tests. All 595 LLVM results and 19 diagnostics matched
+the previous compiler byte for byte. Local Go seed check and bootstrap
+hash passed. No new M1 run.

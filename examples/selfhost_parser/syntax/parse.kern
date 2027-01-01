@@ -242,19 +242,13 @@ impl P {
     }
     // kid is child i of n, or the nil node.
     func kid(view self, n: usize, i: usize) -> usize {
-        var r: usize = 0usize
         with x := self.nodes.get(n) {
-            if i < x.count {
-                if i == 0usize {
-                    r = x.first
-                } else if x.count == 2usize {
-                    r = x.second_or_tail
-                } else {
-                    with c := self.tails.get(x.second_or_tail).get(i - 1usize) { r = c }
-                }
-            }
+            // Empty nodes start with first == 0. Children are only appended.
+            if i == 0usize { return x.first }
+            if i >= x.count { return 0usize }
+            if x.count == 2usize { return x.second_or_tail }
+            return self.tails.get(x.second_or_tail).as_view()[i - 1usize]
         }
-        return r
     }
     // upper reports whether a node's name starts with an upper-case letter.
     func upper(view self, n: usize) -> bool {
