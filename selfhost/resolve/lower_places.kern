@@ -26,7 +26,7 @@ impl Typing {
         if ty == ir.Void { return 0usize }
         // Option[T].None constructs a value even though its syntax looks
         // like a field access. Give the entire variant a temporary slot.
-        if self.call_modes.as_view()[self.offset + n].variant {
+        if self.call_modes.read(self.offset + n).variant {
             return self.temporary_place(f, n, ty, ctx, fn, errors)
         }
         seq := self.shape(self.value(actual)).tag == SLICE

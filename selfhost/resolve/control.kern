@@ -89,7 +89,7 @@ impl Typing {
             // Only the core Result constructor guarantees failure. A
             // function or method named Err could return a successful value.
             call := ungroup(f, a)
-            failure := f.ast.kind(call) == syntax.N_CALL && self.call_modes.as_view()[self.offset + call].variant &&
+            failure := f.ast.kind(call) == syntax.N_CALL && self.call_modes.read(self.offset + call).variant &&
                 self.result_call(call) && str.equal(f.ast.spelling(f.ast.child(call, 0usize)), "Err")
             if !failure { st.normal_exit(f, self.symbols.as_view(), n, errors) }
             if st.callback { self.callback_exits.extend(st.loans.as_view()) }

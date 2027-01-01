@@ -13,7 +13,7 @@ impl Typing {
         if n == 0usize { return }
         k := f.ast.kind(n)
         if k == syntax.N_CALL {
-            call := self.call_modes.as_view()[self.offset + n]
+            call := self.call_modes.read(self.offset + n)
             for i in 0usize..call.provider_count {
                 ref := self.provider_node(call, i)
                 self.capture_sites(f, ref, ctx, fn, sites)

@@ -1,0 +1,42 @@
+module resolve
+
+// Most syntax nodes have no call metadata. Row zero is the read-only
+// default. A first write assigns a private row, including for references
+// to variants and methods outside a call expression.
+struct CallModes nocopy {
+    ids: Vec[usize]
+    rows: Vec[CallMode]
+}
+
+impl CallModes {
+    func new() -> CallModes {
+        rows := Vec[CallMode].new()
+        rows.push(zero[CallMode]())
+        return CallModes { ids: Vec[usize].new(), rows: rows }
+    }
+
+    func grow(edit self, nodes: usize) {
+        self.ids.resize(nodes, 0usize)
+    }
+
+    // Partial checks append nodes beyond the stable file offsets. Drop
+    // their rows and indices together before reusing the scratch offsets.
+    func rollback(edit self, nodes: usize, count: usize) {
+        self.ids.resize(nodes, 0usize)
+        self.rows.resize(count, zero[CallMode]())
+    }
+
+    func read(view self, i: usize) -> CallMode {
+        return self.rows.as_view()[self.ids.as_view()[i]]
+    }
+
+    func at(edit self, i: usize) -> edit[CallMode] {
+        id := self.ids.as_view()[i]
+        if id == 0usize {
+            id = self.rows.len()
+            self.rows.push(zero[CallMode]())
+            with cell := self.ids.at(i) { cell = id }
+        }
+        return self.rows.at(id)
+    }
+}

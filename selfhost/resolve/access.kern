@@ -40,7 +40,7 @@ impl Typing {
             x := ungroup(f, subject)
             // A value constant is constructed at each use. A variant
             // name can also construct an owner without a call.
-            if self.symbol(x).kind == syntax.N_CONST || self.call_modes.as_view()[self.offset + x].variant {
+            if self.symbol(x).kind == syntax.N_CONST || self.call_modes.read(self.offset + x).variant {
                 origin = 0usize
             }
             if self.has_marker(t, COPY_BOUND) || self.member_projection(f, x) ||
@@ -96,7 +96,7 @@ impl Typing {
             i = i + 1usize
             p = param.b
         }
-        if self.call_modes.as_view()[self.offset + n].receiver != 0u8 { callee = applied_name(f, callee) }
+        if self.call_modes.read(self.offset + n).receiver != 0u8 { callee = applied_name(f, callee) }
         if f.ast.kind(callee) == syntax.N_FIELDX && self.id(callee) == 0usize {
             return f.ast.child(callee, 0usize)
         }
@@ -134,7 +134,7 @@ impl Typing {
         while n != 0usize {
             k := f.ast.kind(n)
             if k == syntax.N_CALL && self.access_result(self.fact(n)) {
-                if self.call_modes.as_view()[self.offset + n].releases { return true }
+                if self.call_modes.read(self.offset + n).releases { return true }
                 n = self.projection_source(f, n)
             } else if k == syntax.N_IDENT {
                 sym := self.symbol(n)
@@ -198,7 +198,7 @@ impl Typing {
     func member_projection(view self, f: view[Unit], n: usize) -> bool {
         k := f.ast.kind(n)
         if k != syntax.N_FIELDX && k != syntax.N_INDEX { return false }
-        if self.call_modes.as_view()[self.offset + n].variant || self.qualified_place(f, n) { return false }
+        if self.call_modes.read(self.offset + n).variant || self.qualified_place(f, n) { return false }
         base := self.shape(self.value(self.fact(f.ast.child(n, 0usize))))
         if k == syntax.N_INDEX { return base.tag == ARRAY || base.tag == SLICE }
         return base.tag == NAMED
@@ -212,7 +212,7 @@ impl Typing {
         while f.ast.kind(n) == syntax.N_PAREN { n = f.ast.child(n, 0usize) }
         k := f.ast.kind(n)
         if (k == syntax.N_IDENT || k == syntax.N_FIELDX) && self.symbol(n).kind == syntax.N_CONST { return false }
-        if (k == syntax.N_FIELDX || k == syntax.N_INDEX) && !self.call_modes.as_view()[self.offset + n].variant { return false }
+        if (k == syntax.N_FIELDX || k == syntax.N_INDEX) && !self.call_modes.read(self.offset + n).variant { return false }
         return !self.is_place(f, n)
     }
 

@@ -28,7 +28,7 @@ impl Typing {
 
     func emit_call(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], fn: edit[ir.Function], errors: edit[Diagnostics]) -> usize {
         callee := f.ast.child(n, 0usize)
-        mode_info := self.call_modes.as_view()[self.offset + n]
+        mode_info := self.call_modes.read(self.offset + n)
         a := callee
         if mode_info.owner != 0usize { a = applied_name(f, callee) }
         b := f.ast.child(n, 1usize)
@@ -81,7 +81,7 @@ impl Typing {
             }
         }
         dynamic := !mode_info.spawn && owner == 0usize && target == 0usize && host == 0usize && self.symbol(a).kind != syntax.N_FUNC &&
-            self.call_modes.as_view()[self.offset + n].method == 0usize &&
+            self.call_modes.read(self.offset + n).method == 0usize &&
             (self.symbol(a).kind != 0u32 || f.ast.kind(a) != syntax.N_IDENT) &&
             !(f.ast.kind(a) == syntax.N_INDEX && self.symbol(f.ast.child(a, 0usize)).kind == syntax.N_FUNC)
         if target != 0usize || host != 0usize || dynamic || mode_info.spawn {
@@ -101,7 +101,7 @@ impl Typing {
             }
             params := self.shape(signature).a
             args := Vec[ir.Operand].new()
-            mode := self.call_modes.as_view()[self.offset + n].receiver
+            mode := self.call_modes.read(self.offset + n).receiver
             receiver := 0usize
             if mode != 0u8 {
                 base := f.ast.child(a, 0usize)
@@ -225,7 +225,7 @@ impl Typing {
             raw := raw_op(f.ast.spelling(name))
             if raw != 0usize { return self.lower_raw(f, n, raw, actual, ctx, fn, errors) }
             if str.equal(f.ast.spelling(name), "size_of") || str.equal(f.ast.spelling(name), "align_of") || str.equal(f.ast.spelling(name), "needs_drop") {
-                args := self.call_modes.as_view()[self.offset + n].arguments
+                args := self.call_modes.read(self.offset + n).arguments
                 concrete := self.substitute(self.shape(args).a, ctx.bindings)
                 queried := self.lower_type(f, n, concrete, ctx, errors)
                 if str.equal(f.ast.spelling(name), "needs_drop") {
@@ -315,7 +315,7 @@ impl Typing {
             if self.system_allocator(owner) {
                 return self.lower_system(f, n, actual, ctx, fn, errors)
             }
-            if self.is_vec(receiver_type) || (self.is_vec(actual) && self.call_modes.as_view()[self.offset + n].receiver == 0u8 && self.is_vec(self.call_modes.as_view()[self.offset + n].owner)) {
+            if self.is_vec(receiver_type) || (self.is_vec(actual) && self.call_modes.read(self.offset + n).receiver == 0u8 && self.is_vec(self.call_modes.read(self.offset + n).owner)) {
                 return self.lower_vec(f, n, actual, receiver_type, ctx, fn, errors)
             }
             box_name := receiver

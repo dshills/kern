@@ -124,7 +124,7 @@ impl Typing {
                 if sym.source == 0usize || !self.access_result(self.fact(sym.source)) { return false }
                 n = sym.source
             } else if k == syntax.N_CALL && self.access_result(self.fact(n)) {
-                if self.call_modes.as_view()[self.offset + n].releases { return false }
+                if self.call_modes.read(self.offset + n).releases { return false }
                 n = self.projection_source(f, n)
             } else if k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX || k == syntax.N_PAREN {
                 n = f.ast.child(n, 0usize)

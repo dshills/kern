@@ -142,7 +142,7 @@ struct Typing nocopy {
     symbols: Vec[SymbolType]
     offsets: Vec[usize]
     ids: Vec[usize]
-    call_modes: Vec[CallMode]
+    call_modes: CallModes
     facts: Vec[usize]
     offset: usize
     check_instances: bool; has_budgets: bool
@@ -164,7 +164,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_heads: Vec[usize].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,
         arena: Vec[Ty].new(), type_slots: Vec[usize].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
-        ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
+        ids: Vec[usize].new(), call_modes: CallModes.new(), facts: Vec[usize].new(), offset: 0usize,
         check_instances: false, has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
     }
     if g.files.len() != 0usize && g.files.get(0usize).standard {
@@ -182,7 +182,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
     }
     c.ids.resize(size, 0usize)
     c.facts.resize(size, 0usize)
-    c.call_modes.resize(size, zero[CallMode]())
+    c.call_modes.grow(size)
     c.symbols.push(zero[SymbolType]())
     c.labels.push(str.String.new())
     for d in idx.decls.as_view() {

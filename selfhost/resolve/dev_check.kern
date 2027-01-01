@@ -105,6 +105,7 @@ struct DevCheckCache nocopy {
     base_decls: usize
     base_symbols: usize
     base_arena: usize
+    base_modes: usize
     base_nodes: usize
     base_second: usize
     base_loans: usize
@@ -168,6 +169,7 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
     base_decls := idx.decls.len()
     base_symbols := typing.symbols.len()
     base_arena := typing.arena.len()
+    base_modes := typing.call_modes.rows.len()
     base_nodes := typing.ids.len()
     base_second := typing.second.len()
     base_loans := typing.constant_loans.len()
@@ -177,6 +179,7 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
         base_decls: base_decls,
         base_symbols: base_symbols,
         base_arena: base_arena,
+        base_modes: base_modes,
         base_nodes: base_nodes,
         base_second: base_second,
         base_loans: base_loans,
@@ -428,7 +431,7 @@ impl DevCheckCache {
         }
         self.typing.ids.resize(self.base_nodes, 0usize)
         self.typing.facts.resize(self.base_nodes, 0usize)
-        self.typing.call_modes.resize(self.base_nodes, zero[CallMode]())
+        self.typing.call_modes.rollback(self.base_nodes, self.base_modes)
         self.typing.second.resize(self.base_second, zero[SecondBinding]())
         self.typing.cap_uses.clear()
         self.typing.callback_exits.clear()
@@ -607,7 +610,7 @@ impl DevCheckCache {
                 count := f.ast.node_count()
                 self.typing.ids.resize(new_off + count, 0usize)
                 self.typing.facts.resize(new_off + count, 0usize)
-                self.typing.call_modes.resize(new_off + count, zero[CallMode]())
+                self.typing.call_modes.grow(new_off + count)
                 self.idx.file = file
                 pos := 0usize
                 headers := take(self.file_headers.at(file))
@@ -654,7 +657,7 @@ impl DevCheckCache {
                 count := f.ast.node_count()
                 self.typing.ids.resize(new_off + count, 0usize)
                 self.typing.facts.resize(new_off + count, 0usize)
-                self.typing.call_modes.resize(new_off + count, zero[CallMode]())
+                self.typing.call_modes.grow(new_off + count)
                 self.idx.file = i
                 pos := 0usize
                 headers := take(self.file_headers.at(i))

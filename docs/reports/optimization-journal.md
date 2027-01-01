@@ -6312,3 +6312,44 @@ switches from view to own, invalidating an unchanged caller. Both hosts
 passed 39 focused Go tests, 232 internal tests each in debug and release,
 successive stage byte comparison and 614 LLVM or diagnostic comparisons.
 Go seed check passed locally. No M1 run in this batch.
+
+### Allocate call metadata on first use
+
+Reserving the exact symbol and label counts was inconclusive. Twelve
+pairs of compiler LLVM emission gave 204.73 → 199.99 ms on M4 (6 wins)
+and 215.93 → 217.15 on Linux (2 wins). Linux self-live was effectively
+flat at 82.64 → 82.59. Dropped this change.
+
+Instead replace the full CallMode record per syntax node with a row
+index. A read of an untouched node returns the shared zero row. The
+first write gets a distinct row. Check-only edits roll back the node
+and row counts together. The new regression covers sparse updates,
+growth, repeated writes and reusing offsets after three rollbacks.
+
+Against 37b24a66, 12 alternating pairs after two warmups compiling the
+same selfhost tree. Median peak RSS from wait4 in MiB and wall ms,
+stdout discarded.
+
+| Operation | M4 Pro MiB | M4 ms | Linux 9800X3D MiB | Linux ms |
+| --- | ---: | ---: | ---: | ---: |
+| check | 131.48 → 112.56 | 75.76 → 73.18 | 127.57 → 108.11 | 86.91 → 79.13 |
+| release LLVM | 208.24 → 190.93 | 204.34 → 200.66 | 184.48 → 167.29 | 207.61 → 201.88 |
+
+The same 12-pair structural edit protocol with fresh verdict checks
+gave Linux self-live 82.80 → 78.18 ms (12 wins), krg body 11.19 →
+11.30, helper 13.41 → 13.60, stream-log 9.58 → 9.66 and kload 8.91 →
+8.98. M4 self-live was 70.60 → 69.58, but self-body swung from
+186.36 → 148.01 on apply to 69.23 → 82.42 on revert. A separate
+20-pair M4 repeat gave self-live 76.66 → 76.34 (10 wins), self-body
+72.29 → 73.06 (9 wins) and krg body 10.92 → 10.90 (9 wins).
+No reliable M4 edit win. The memory reduction is the main reason to
+retain the change.
+
+Both hosts passed the independent, helper and split-helper check
+sequences over 12 rounds. Selfhost split-helper total rose 2.989 →
+3.137 ms on Linux and 12.836 → 13.406 on Mac across six requests.
+Each individual selfhost request median stayed under 3 ms. Both
+hosts passed 57 focused Go tests including language server, dev,
+ownership and type checking, all 233 internal tests in each mode,
+byte-identical stage rebuilds and 614 output comparisons. Local Go
+seed check passed. No M1 run.

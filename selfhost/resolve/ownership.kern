@@ -308,7 +308,7 @@ impl Typing {
         callee := f.ast.child(n, 0usize)
         args := f.ast.child(n, 1usize)
         mark := st.active.len()
-        call := self.call_modes.as_view()[self.offset + n]
+        call := self.call_modes.read(self.offset + n)
         recv := call.receiver
         if recv != 0u8 {
             use := READ

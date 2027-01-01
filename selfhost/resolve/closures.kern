@@ -206,7 +206,7 @@ impl Typing {
         }
         a := f.ast.child(n, 0usize)
         if k == syntax.N_CALL {
-            call := self.call_modes.as_view()[self.offset + n]
+            call := self.call_modes.read(self.offset + n)
             for j in 0usize..call.provider_count {
                 use := self.cap_uses.as_view()[call.provider_start + j]
                 self.capture_name(f, literal, n, use.binding, use.mode, live, errors)

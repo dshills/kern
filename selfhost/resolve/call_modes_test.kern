@@ -1,0 +1,24 @@
+module resolve
+
+func test_call_modes_rollback() {
+    modes := CallModes.new()
+    modes.grow(64usize)
+    with m := modes.at(12usize) { m.owner = 4usize }
+    with m := modes.at(12usize) { m.receiver = 2u8 }
+    expect(modes.rows.len() == 2usize)
+    base := modes.rows.len()
+    for round in 0usize..3usize {
+        modes.grow(256usize)
+        expect(modes.read(99usize) == zero[CallMode]())
+        with m := modes.at(99usize) { m.variant = true; m.method = round + 1usize }
+        for i in 100usize..256usize {
+            with m := modes.at(i) { m.owner = i }
+        }
+        expect(modes.read(99usize).variant && modes.read(99usize).method == round + 1usize)
+        expect(modes.read(98usize) == zero[CallMode]())
+        modes.rollback(64usize, base)
+        expect(modes.rows.len() == base)
+        expect(modes.read(12usize).owner == 4usize && modes.read(12usize).receiver == 2u8)
+        expect(modes.read(13usize) == zero[CallMode]())
+    }
+}

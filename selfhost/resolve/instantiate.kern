@@ -180,7 +180,7 @@ impl Typing {
             }
         }
         if !self.inside_unsafe || self.reach_file != 0usize {
-            owner := self.call_modes.as_view()[self.offset + n].owner
+            owner := self.call_modes.read(self.offset + n).owner
             if sym.foreign || sym.unsafe_op || self.unsafe_method(owner, f.ast.spelling(name)) {
                 self.record_unsafe(n, sym.foreign)
                 if !self.inside_unsafe { f.error(n, "UNSAFE_OP_OUTSIDE_UNSAFE", "operation requires an unsafe block", errors) }
@@ -331,7 +331,7 @@ impl Typing {
             self.instances = self.instances + 1usize
             fn = self.substitute(fn, subst)
         }
-        owner := self.call_modes.as_view()[self.offset + n].owner
+        owner := self.call_modes.read(self.offset + n).owner
         if owner != 0usize && errors.len() == before && self.copies_element(owner, f.ast.spelling(name)) {
             self.check_copy(f, n, owner, errors)
         }

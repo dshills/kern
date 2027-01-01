@@ -68,7 +68,7 @@ impl Typing {
     // already known. Keep that name for diagnostics only. Never bind an
     // enclosing generic parameter to an incomplete specialization.
     func check_variant_owner(view self, f: view[Unit], n: usize, want: usize, errors: edit[Diagnostics]) {
-        mode := self.call_modes.as_view()[self.offset + ungroup(f, n)]
+        mode := self.call_modes.read(self.offset + ungroup(f, n))
         if !mode.variant || mode.owner == 0usize { return }
         expected := self.value(want)
         owner := self.shape(mode.owner).key

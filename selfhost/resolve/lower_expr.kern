@@ -37,7 +37,7 @@ impl Typing {
             unit := self.lower_type(f, n, UNIT, ctx, errors)
             return fn.emit(ir.Op(ir.Zero, unit, 0usize, 0usize, 0usize, at))
         }
-        if self.call_modes.as_view()[self.offset + n].variant {
+        if self.call_modes.read(self.offset + n).variant {
             return self.lower_variant(f, n, actual, ctx, fn, errors)
         }
         if k == syntax.N_PAREN { return self.lower_expr(f, a, ctx, fn, errors) }

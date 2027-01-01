@@ -152,7 +152,7 @@ impl Typing {
     func explain_call(view self, f: view[Unit], n: usize, late: bool, report: edit[OwnershipReport]) {
         callee := f.ast.child(n, 0usize)
         args := f.ast.child(n, 1usize)
-        call := self.call_modes.as_view()[self.offset + n]
+        call := self.call_modes.read(self.offset + n)
         if f.ast.kind(callee) == syntax.N_IDENT && self.symbol(callee).kind == 0u32 && str.equal(f.ast.spelling(callee), "len") { return }
         if call.receiver == 1u8 || call.receiver == 2u8 {
             base := f.ast.child(applied_name(f, callee), 0usize)

@@ -7,7 +7,7 @@ import "std/str"
 
 impl Typing {
     func core_owner(view self, call: usize, name: view[]u8) -> bool {
-        owner := self.shape(self.call_modes.as_view()[self.offset + call].owner)
+        owner := self.shape(self.call_modes.read(self.offset + call).owner)
         return owner.tag == NAMED && self.symbols.as_view()[owner.key].prelude && self.labels.get(owner.key).equals(name)
     }
 
@@ -30,7 +30,7 @@ impl Typing {
     // lock by view and serializes exclusive access to the guarded data.
     func guard_call(view self, f: view[Unit], call: usize) -> bool {
         if f.ast.kind(call) != syntax.N_CALL { return false }
-        mode := self.call_modes.as_view()[self.offset + call]
+        mode := self.call_modes.read(self.offset + call)
         if !mode.releases || mode.receiver != 1u8 { return false }
         if self.shape(self.fact(call)).tag != EDIT { return false }
         owner := self.shape(mode.owner)
@@ -64,7 +64,7 @@ impl Typing {
     func ordering(view self, f: view[Unit], arg: usize) -> usize {
         x := f.ast.child(arg, 0usize)
         while f.ast.kind(x) == syntax.N_PAREN { x = f.ast.child(x, 0usize) }
-        if !self.call_modes.as_view()[self.offset + x].variant { return 0usize }
+        if !self.call_modes.read(self.offset + x).variant { return 0usize }
         with name := f.ast.spelling(x) {
             if str.equal(name, "relaxed") { return ir.RELAXED }
             if str.equal(name, "acquire") { return ir.ACQUIRE }
@@ -85,7 +85,7 @@ impl Typing {
         op := ir.Fence
         if !is_fence {
             op = ir.AtomicMethod(name)
-            owner := self.shape(self.call_modes.as_view()[self.offset + n].owner)
+            owner := self.shape(self.call_modes.read(self.offset + n).owner)
             elem := self.shape(owner.a).a
             if elem != 0usize && self.shape(elem).tag != PARAM && !integer(elem) && (elem != BOOL || ir.IntegerFetch(op)) {
                 f.error(n, "TYPE_MISMATCH", "invalid element type for this atomic operation", errors)
