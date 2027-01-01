@@ -127,6 +127,8 @@ esac
 // A successful build alone could be a silent Clang retry. Use a marker
 // symbol to prove the worker's objects reached the final executable.
 func TestSelfhostReleaseBatch(t *testing.T) {
+	linker := os.Getenv("KERN_RELEASE_LINKER")
+	t.Setenv("KERN_RELEASE_LINKER", "")
 	if runtime.NumCPU() < 2 {
 		t.Skip("needs parallel codegen")
 	}
@@ -220,4 +222,67 @@ if [ "$MODE" = noise ]; then echo warning >&2; fi
 	build("disabled", "1", "--opt=release")
 	build("disabled", "4", "--opt=debug")
 	build("disabled", "4", "--opt=release", "--cache=cache")
+	if runtime.GOOS != "linux" {
+		return
+	}
+	// A malformed output must be discarded before retrying the validated
+	// system job. An ineligible batch must never launch the release linker.
+	bad := filepath.Join(dir, "bad release linker")
+	const fake = `#!/bin/sh
+set -eu
+echo started >> "$0.calls"
+read -r magic
+test "$magic" = KERNLLD1
+read -r size
+file=$(dd bs=1 count="$size" 2>/dev/null)
+tr '\000' '\n' < "$file" > "$0.args"
+out=$(awk '$0 == "-o" {getline; print; exit}' "$0.args")
+if [ "$MODE" = marker ]; then
+    mkdir "$out"
+else
+    head -c 64 /bin/sh > "$out"
+    chmod +x "$out"
+fi
+printf 1
+`
+	if err := os.WriteFile(bad, []byte(fake), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KERN_RELEASE_LINKER", bad)
+	build("disabled", "1", "--opt=release")
+	build("disabled", "4", "--opt=debug")
+	build("baseline", "4", "--opt=release")
+	if !bytes.Equal(baseline, build("real", "4", "--opt=release")) {
+		t.Fatal("invalid LLD output did not fall back to the system linker")
+	}
+	build("marker", "4", "--opt=release")
+	if calls, err := os.ReadFile(bad + ".calls"); err != nil || string(calls) != "started\nstarted\n" {
+		t.Fatalf("release linker launches %q (%v)", calls, err)
+	}
+	if args, err := os.ReadFile(bad + ".args"); err != nil || !bytes.HasPrefix(args, []byte("--fatal-warnings\n")) {
+		t.Fatalf("expected fatal warnings in release link arguments %q (%v)", args, err)
+	}
+	if filepath.IsAbs(linker) {
+		// Identify the accepted link independently of the system ld version.
+		probe := filepath.Join(dir, "release probe")
+		const forward = `#!/bin/sh
+set -eu
+read -r magic
+read -r size
+file=$(dd bs=1 count="$size" 2>/dev/null)
+printf '%s\000' '--defsym=kern_release_lld_marker=1' >> "$file"
+printf '%s\n%s\n%s' "$magic" "$size" "$file" | "$REAL_LINKER" "$@"
+`
+		if err := os.WriteFile(probe, []byte(forward), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REAL_LINKER", linker)
+		t.Setenv("KERN_RELEASE_LINKER", probe)
+		if !bytes.Contains(build("real", "4", "--opt=release"), []byte("kern_release_lld_marker")) {
+			t.Fatal("release linker output was not retained")
+		}
+		if out, err := exec.Command(app, "1", "1", "1", "3").CombinedOutput(); err != nil || !bytes.HasSuffix(out, []byte("done\n")) {
+			t.Fatalf("LLD welding smoke: %v %s", err, out)
+		}
+	}
 }

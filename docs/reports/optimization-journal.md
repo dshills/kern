@@ -7339,3 +7339,44 @@ the old element retained 12 and a successful retry appended zero.
 Allocation hooks require debug mode. Both release self-tests passed
 239/239, including negative IR controls for the transformation. Current
 Flange already uses boxed storage, so this change does not alter its IR.
+
+### Linux release linker overlap
+
+Ubuntu 18.1.3 toolchain on Ryzen 9800X3D. An isolated standalone LLD
+replacement saved only 1.28 ms on generated code (16 pairs). Starting
+the LLD helper before batch compilation hides most of its startup.
+KERN_RELEASE_LINKER is opt-in, separate from KERN_DEV_LINKER. LLD
+changes executable layout. Keep the default system linker unchanged.
+
+Preliminary 24 alternating pairs on the same compiler with static LLVM
+and jemalloc, warm runtime cache, no application cache. System to LLD
+medians in ms were generated 254.08 to 248.00 (22 wins), kawk 265.95 to
+260.00 (23), krg 198.28 to 192.54 (19). Verified generated checksum,
+field extraction and search. An independent 15-round run measured
+97.80/246.98 debug/release. A mislocated dev helper in that run gave
+12.31/12.29 fail/repair. Correcting its path restored 9.15/9.16 ms.
+
+Final code with private staging and ELF segment checks, 15 realworld.py
+rounds after a warmup, same cache policy. Generated debug/release
+98.30/248.31 ms vs Go 211.15/409.41. krg clean release 195.24 ms and
+shifted fail/repair 9.15/9.12 ms, 30/32 hits. The 250 ms result has
+little margin and depends on all three opt-ins. The default and
+cold-runtime builds are separate measurements.
+
+Linux release tests verified an LLD-only marker in a working welding
+binary, truncated ELF and directory output recovery, reuse of accepted
+batch objects on retry and launch exclusions. Linux and M4 self-hosted
+suites passed 239/239. M1 Pro verified the preceding two milestones
+through 14800954 with nine Flange tests, smoke and worker tests.
+
+### Held out of main
+
+Inline Linux acquisition improved thread pool 13.49 to 13.03 ms and
+locked map 42.13 to 39.72 ms, winning all 60 alternating pairs each.
+Pool median p99 worsened 1980 to 2225 ns, repeated 2285 to 2530 ns
+over 100 reversed pairs. Map p99 was within 10 ns in both runs.
+
+On M4 an archive of cached objects produced identical krg executables
+in four captures. Body preparation through cleanup fell from 15.12 to
+13.80 ms. Fresh apply times won just 4/8 pairs per edit type. Defer
+the added format and fallback until a broader benefit is established.

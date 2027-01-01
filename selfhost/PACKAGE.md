@@ -251,6 +251,22 @@ link plan before accepting the objects. Unsupported jobs, explicit
 object caches, DWARF, profiling and worker failures use Clang.
 Unset `KERN_LLVM_RELEASE_BATCH` to return to the default.
 
+For an eligible Ubuntu release batch, you can also start LLD while LLVM
+compiles the objects. Build the helper with matching LLD development files
+and set `KERN_RELEASE_LINKER` to its absolute path for the build.
+
+```sh
+LLVM_CONFIG=llvm-config-18 tools/kern-lld-worker/build.sh "$PWD/bin/kern-lld-worker"
+KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" \
+KERN_RELEASE_LINKER="$PWD/bin/kern-lld-worker" \
+bin/kern build --opt=release -o ./kern-release selfhost/main.kern
+```
+
+LLD can change executable layout. This option is independent of
+`KERN_DEV_LINKER`. Only a validated native x86-64 ELF batch with a
+`/usr/bin/ld` job can use it. The driver retries the system linker on
+LLD warnings, failure or an invalid executable header.
+
 ## Faster edit and test sessions
 
 From the verified kit directory, run one setup command for the launcher

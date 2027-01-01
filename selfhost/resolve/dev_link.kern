@@ -298,7 +298,7 @@ impl DevObjects {
                binary: view[]u8, dir: view[]u8) -> Result[i32, io.IoErr] {
         if next.jit { return self.compile_objects(cfg, next, paths) }
         if !next.release && cfg.companions.len() == 0usize && direct_clang() {
-            next.start_linker(cfg.target.as_view())
+            next.start_linker(cfg.target.as_view(), "KERN_DEV_LINKER")
             key := dev_link_key(cfg)
             mac := str.ends_with(cfg.target.as_view(), "-apple-macosx")
             check := str.String.from(key.as_view())

@@ -108,6 +108,13 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
     paths := Vec[str.String].new()
     elf := cfg.target.equals("x86_64-unknown-linux-gnu")
     batch := no_backend()
+    // Load LLD while the release worker compiles. Keep the opt-in separate
+    // from dev sessions because a different linker can change binary layout.
+    warm := empty_objects()
+    if elf && release && str.starts_with(start.dir.as_view(), "/") && batch_path(cfg, release, units.len()).len() != 0usize {
+        warm.release = true
+        warm.start_linker(cfg.target.as_view(), "KERN_RELEASE_LINKER")
+    }
     if batch_objects(cfg, release, batch, units, input, paths) && native_objects(paths, elf) {
         // Only accept the batch through the validated direct link.
         // A missing object, failed link or unfamiliar plan retries with
@@ -126,12 +133,21 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
                 }
                 if tools.support.len() != 0usize && qualified {
                     for path in tools.support.as_view() { paths.push(str.String.from(path.as_view())) }
+                    if warm.linker.len() != 0usize && tools.plan.link.args.len() != 0usize &&
+                        tools.plan.link.args.get(0usize).equals("/usr/bin/ld") && native_objects(paths, elf) {
+                        // A broken worker must not block the system linker's output.
+                        tmp := io.join(start.dir.as_view(), "program.lld")
+                        if warm.try_lld(tools.plan.link.args, tools.plan.object.as_view(), tmp.as_view(), paths, start.dir.as_view(), false) {
+                            match io.rename(tmp.as_view(), binary) { Ok(u) => return Ok(0i32); Err(e) => {} }
+                        }
+                    }
                     if run_linker(tools.plan.link, tools.plan.object.as_view(), binary, paths, release, elf) { return Ok(0i32) }
                     discard_file(binary)
                 }
             }
         }
     }
+    warm.linker.clear()
     paths.clear()
     code := compile_program(cfg, release, tool, units, input, paths)?
     if code != 0i32 { return Ok(code) }

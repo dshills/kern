@@ -1,4 +1,4 @@
-// The optional LLD process runs only validated native debug jobs. It has
+// The optional LLD process runs validated dev jobs and ELF release batches. It has
 // no project state. A failed request retires it and retries the original ld.
 module resolve
 import "std/io"
@@ -6,7 +6,7 @@ import "std/process"
 import "std/str"
 
 impl DevObjects {
-    func start_linker(edit self, target: view[]u8) {
+    func start_linker(edit self, target: view[]u8, key: view[]u8) {
         if !str.equal(target, "aarch64-apple-macosx") && !str.equal(target, "x86_64-unknown-linux-gnu") { return }
         // LLD 18 retains allocations across links. Bound their lifetime
         // without restarting a failed worker on each following edit.
@@ -16,7 +16,7 @@ impl DevObjects {
             }
             self.linker.clear()
         }
-        match process.env("KERN_DEV_LINKER") {
+        match process.env(key) {
             None => return
             Some(path) => {
                 if !str.starts_with(path.as_view(), "/") { return }
@@ -35,6 +35,12 @@ impl DevObjects {
         with lane := self.linker.get(0usize).lock() {
             if lane.live.len() == 0usize { return false }
             argv := str.String.new()
+            // Worker diagnostics are private. On a release warning let the
+            // original linker handle the job and report its diagnostics.
+            if self.release {
+                argv.push_str("--fatal-warnings")
+                argv.push(0u8)
+            }
             for i in 1usize..args.len() {
                 if args.get(i - 1usize).equals("-o") {
                     argv.push_str(binary)
@@ -87,11 +93,41 @@ func linked_program(path: view[]u8, mac: bool) -> bool {
             kind := load_le[u16](h[:], 16usize)
             if kind != 2u16 && kind != 3u16 { return false }
             match elf_target(h[:]) {
-                Some(target) => return target.equals("x86_64-unknown-linux-gnu")
+                Some(target) => return target.equals("x86_64-unknown-linux-gnu") && elf_entry(file, h[:])
                 None => return false
             }
         }
     }
+}
+
+// Expect the ELF64 program table immediately after the header, as emitted
+// by LLD. A truncated executable may still have a complete file header.
+func elf_entry(file: edit[io.File], h: view[]u8) -> bool {
+    entry := load_le[u64](h, 24usize)
+    count := usize(load_le[u16](h, 56usize))
+    if entry == 0u64 || load_le[u64](h, 32usize) != 64u64 || load_le[u16](h, 54usize) != 56u16 ||
+        count == 0usize || count > 64usize { return false }
+    size := 0u64
+    match file.metadata() {
+        Err(e) => return false
+        Ok(info) => size = info.size
+    }
+    var table: [3584]u8 = zero()
+    match file.read(table[:count * 56usize]) {
+        Err(e) => return false
+        Ok(n) => { if n != count * 56usize { return false } }
+    }
+    found := false
+    for i in 0usize..count {
+        pos := i * 56usize
+        if load_le[u32](table[:], pos) != 1u32 { continue }
+        off := load_le[u64](table[:], pos + 8usize)
+        addr := load_le[u64](table[:], pos + 16usize)
+        bytes := load_le[u64](table[:], pos + 32usize)
+        if off > size || bytes > size - off || bytes > load_le[u64](table[:], pos + 40usize) { return false }
+        if (load_le[u32](table[:], pos + 4usize) & 1u32) != 0u32 && entry >= addr && entry - addr < bytes { found = true }
+    }
+    return found
 }
 
 func skip_apple_option(args: view[Vec[str.String]], i: usize) -> bool {
