@@ -25,7 +25,8 @@ type varState struct {
 	st      initState
 	fields  map[string]bool // initialized fields while stPartial (out storage)
 	movedAt ast.Pos
-	invalid bool // a failed operation already diagnosed this binding on this path
+	outputs *outputPaths // possible output cleanup at a join, immutable
+	invalid bool         // a failed operation already diagnosed this binding on this path
 }
 
 // flow tracks both owned variables and workers that may still be running
@@ -42,14 +43,14 @@ func (f *flow) clone() *flow {
 	n := &flow{vars: make(map[*resolve.Symbol]*varState, len(f.vars)), dead: f.dead}
 	n.workers = append(n.workers, f.workers...)
 	for k, v := range f.vars {
-		vs := &varState{st: v.st, movedAt: v.movedAt, invalid: v.invalid}
+		vs := *v
 		if v.fields != nil {
 			vs.fields = map[string]bool{}
 			for fk, fv := range v.fields {
 				vs.fields[fk] = fv
 			}
 		}
-		n.vars[k] = vs
+		n.vars[k] = &vs
 	}
 	return n
 }

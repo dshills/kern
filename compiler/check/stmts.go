@@ -93,6 +93,8 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		r := f.exprUse(st, s.X, outDiscarded)
 		if r != nil && r.isAccess {
 			f.closeAccess(r)
+		} else if r != nil && r.owned {
+			f.dropAccess(r.t, s.X.Span())
 		}
 		f.finish(st, s)
 		if f.c.info.Terminates(s.X) {
@@ -268,6 +270,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			}
 			// the projected place holds a value, which the store replaces
 			f.c.info.AssignDrop[s] = true
+			f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
 		}
 		f.finish(st, s)
 		return st
@@ -280,6 +283,9 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 			vs.invalid = false
 		}
 		if vs != nil && (vs.st == stUninit || vs.st == stMoved || vs.st == stPartial) {
+			if root.Conv == ast.ConvOut {
+				f.dropOutput(root, vs, s.Target.Span())
+			}
 			if vs.st == stPartial {
 				t := f.tick()
 				f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
@@ -294,8 +300,10 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 		_, captured := f.captureConv[root]
 		if captured || root.Kind == resolve.SymAccess || root.Kind == resolve.SymParam && (root.Conv == ast.ConvView || root.Conv == ast.ConvEdit) {
 			f.c.info.AssignDrop[s] = true
+			f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
 		} else if (vs == nil || vs.st == stInit) && !resolve.IsCopy(root.Type) && (root.Kind == resolve.SymLocal || root.Kind == resolve.SymParam) {
 			f.c.info.Drops[s] = []*resolve.Symbol{root}
+			f.dropAccess(root.Type, s.Target.Span())
 		}
 	} else if vs != nil && vs.st != stInit {
 		// field assignment on uninitialized or moved storage
@@ -309,16 +317,20 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 				vs.fields = map[string]bool{}
 			}
 			if vs.fields[target.path[0].name] {
-				// the field was initialized by an earlier store: this
-				// one replaces its value
+				// Only definite replacements are unconditional drops.
 				f.c.info.AssignDrop[s] = true
+			}
+			if vs.ownsField(target.path[0].name) {
+				f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
 			}
 			t := f.tick()
 			f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
 			vs.fields[target.path[0].name] = true
+			vs.storeOutputField(root, target.path[0].name)
 			vs.st = stPartial
 			if f.allFieldsInit(root, vs) {
 				vs.st = stInit
+				vs.outputs = nil
 				vs.fields = nil
 				vs.invalid = false
 			}
@@ -337,6 +349,7 @@ func (f *fn) assign(st *flow, s *ast.Assign) *flow {
 		// a field or an element of an initialized value: the store
 		// replaces the value it holds
 		f.c.info.AssignDrop[s] = true
+		f.dropAccess(valueType(f.c.info.Types[s.Target]), s.Target.Span())
 	}
 	t := f.tick()
 	f.accs = append(f.accs, &access{pl: *target, kind: accEdit, start: t, end: t, pos: s.Target.Span()})
@@ -473,6 +486,14 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 	if r != nil && r.isAccess {
 		f.closeAccess(r)
 	}
+	if r != nil && (r.owned || s.Move) {
+		for _, arm := range s.Arms {
+			if arm.Wild {
+				f.dropAccess(r.t, arm.Pos)
+				break
+			}
+		}
+	}
 	f.finish(st, s)
 	f.noteMatch(s, r)
 	sc := f.pushScope(s)
@@ -497,6 +518,7 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 			for _, sym := range outputs {
 				v := armSt.get(sym)
 				v.fields = nil
+				v.outputs = nil
 				v.st = stUninit
 				if success {
 					v.st = stInit
@@ -578,7 +600,7 @@ func (f *fn) forStmt(st *flow, s *ast.For) *flow {
 		f.consumeValue(st, rg.Lo)
 		f.consumeValue(st, rg.Hi)
 	} else {
-		r = f.expr(st, s.Iter)
+		r = f.temporary(st, s.Iter)
 	}
 	sym := f.c.info.Decls[s]
 	view := false
@@ -693,6 +715,9 @@ func (f *fn) loopBodyWith(entry *flow, body func(*flow) *flow, backEdge func(*fl
 			bv, ok := be.vars[sym]
 			if !ok || bv.invalid || out.vars[sym].invalid {
 				continue
+			}
+			if sym.Conv == ast.ConvOut && (v.st == stPartial || v.st == stUninit) && f.tracksDrops() {
+				out.vars[sym].outputs = mergeOutputPaths(out.vars[sym], bv)
 			}
 			if bv.st != v.st {
 				// The loop has no consistent entry state for this binding.
@@ -867,7 +892,7 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 		f.normalReturn(st, s.Pos)
 		return out
 	}
-	isErr := f.isErrReturn(s.Value)
+	isErr := f.resultConstructor(s.Value, "Err")
 	if len(f.fd.Ret) >= 1 {
 		if _, isAcc := f.fd.Ret[0].(*resolve.Access); isAcc || len(f.fd.Ret) > 1 {
 			f.returnAccess(st, s)
@@ -878,15 +903,20 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 	}
 	f.consumeValue(st, s.Value)
 	f.finish(st, s)
+	if len(f.outParams) > 0 {
+		if t, ok := f.c.info.Types[s.Value].(*resolve.Named); ok && t.Decl.Name == "Result" && t.Decl.Module == "core" && !f.resultConstructor(s.Value, "Ok") {
+			f.failedOutputs(st, s.Pos)
+		}
+	}
 	if !isErr {
 		f.normalReturn(st, s.Pos)
 	}
 	return out
 }
 
-// isErrReturn reports whether e constructs the Err variant of core.Result,
+// resultConstructor reports whether e constructs a given variant of core.Result,
 // using the resolver's symbol for the constructor rather than its spelling.
-func (f *fn) isErrReturn(e ast.Expr) bool {
+func (f *fn) resultConstructor(e ast.Expr, variant string) bool {
 	call := unwrapCall(e)
 	if call == nil {
 		return false
@@ -896,9 +926,9 @@ func (f *fn) isErrReturn(e ast.Expr) bool {
 	}
 	switch fn := call.Fn.(type) {
 	case *ast.Ident:
-		return fn.Name == "Err" && isResult(f.c.info.Idents[fn])
+		return fn.Name == variant && isResult(f.c.info.Idents[fn])
 	case *ast.FieldExpr:
-		if fn.Name != "Err" {
+		if fn.Name != variant {
 			return false
 		}
 		switch base := fn.X.(type) {
@@ -1018,6 +1048,9 @@ func (f *fn) mergeOut(sym *resolve.Symbol, v, w *varState) *varState {
 	}
 	if len(merged.fields) == 0 {
 		merged.st = stUninit
+	}
+	if f.tracksDrops() {
+		merged.outputs = mergeOutputPaths(v, w)
 	}
 	return merged
 }

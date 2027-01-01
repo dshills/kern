@@ -1,0 +1,181 @@
+package check
+
+import (
+	"slices"
+
+	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/resolve"
+)
+
+func (f *fn) tracksDrops() bool {
+	return len(f.c.effects.destructors) != 0 || f.c.graph != nil && len(f.c.graph.destructors) != 0
+}
+
+// Dropping an owned value is an implicit call. Borrowed projections and
+// pointers do not own their referents. Include every possible union arm.
+func (f *fn) dropAccess(t resolve.Type, pos ast.Pos) {
+	if !f.tracksDrops() {
+		return
+	}
+	f.dropFields(t, pos, map[*resolve.TypeDecl]int{})
+}
+
+func (f *fn) dropFields(t resolve.Type, pos ast.Pos, depth map[*resolve.TypeDecl]int) {
+	g := f.c.graph
+	switch v := t.(type) {
+	case *resolve.TypeParamType:
+		if g == nil {
+			f.destructorAccess(f.c.effects.paramDrops[v], pos)
+			return
+		}
+		if n := f.graphNode; n != nil && !slices.Contains(n.drops, v) {
+			n.drops = append(n.drops, v)
+		}
+	case *resolve.Array:
+		if v.Len > 0 {
+			f.dropFields(v.Elem, pos, depth)
+		}
+	case *resolve.Tuple:
+		for _, elem := range v.Elems {
+			f.dropFields(elem, pos, depth)
+		}
+	case *resolve.Named:
+		// Match the recursive instantiation bound used by requestDestructors.
+		if depth[v.Decl] > 8 || (!open(v) && !resolve.HasDestructor(v)) {
+			return
+		}
+		depth[v.Decl]++
+		defer func() { depth[v.Decl]-- }()
+		if d := v.Decl.Destructor; d != nil {
+			// A generic destructor can own elements through raw storage.
+			for _, arg := range v.Args {
+				f.dropFields(arg, pos, depth)
+			}
+
+			if g != nil {
+				if f.graphNode != nil {
+					f.graphNode.calls(g.destructors[d])
+				}
+			} else {
+				f.destructorAccess(f.c.effects.destructors[d], pos)
+			}
+		}
+		for _, field := range v.Decl.Fields {
+			_, ft := resolve.FieldType(v, field.Name)
+			f.dropFields(ft, pos, depth)
+		}
+		for _, variant := range v.Decl.Variants {
+			for _, ft := range resolve.VariantFieldTypes(v, variant) {
+				f.dropFields(ft, pos, depth)
+			}
+		}
+	}
+}
+
+func (f *fn) destructorAccess(accs []*access, pos ast.Pos) {
+	for _, a := range accs {
+		now := f.tick()
+		f.accs = append(f.accs, &access{pl: a.pl, kind: a.kind, start: now, end: now, pos: pos, callee: "destructor"})
+	}
+}
+
+// A return can cross several scopes. Only workers whose scope still
+// encloses the drop are live. Keep the expression's pending accesses
+// intact on conditional exits such as error propagation.
+func (f *fn) exitDrop(st *flow, level int, sym *resolve.Symbol) {
+	if !f.tracksDrops() {
+		return
+	}
+	saved := f.accs
+	f.accs = nil
+	f.dropAccess(sym.Type, sym.Pos)
+	if len(f.accs) > 0 {
+		at := flow{}
+		for _, w := range st.workers {
+			for _, sc := range f.scopes[:level] {
+				if sc.scopeSym == w.scope {
+					at.workers = append(at.workers, f.underlying(w))
+					break
+				}
+			}
+		}
+		encl := f.encl
+		f.encl = encl[:f.scopes[level].encl]
+		f.finish(&at, f.scopes[level].node)
+		f.encl = encl
+	}
+	f.accs = saved
+}
+
+// A generic callee may drop its argument, pass it on, or move it into
+// the return value. Propagate only actual drops, substituting at the
+// call site rather than merging unrelated instantiations into the body.
+func (g *callGraph) linkDrops() map[*resolve.TypeParamType]*callNode {
+	if len(g.destructors) == 0 {
+		return nil
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, n := range g.nodes {
+			prior := len(n.drops) + len(n.succs)
+			for _, target := range n.succs {
+				for _, tp := range target.drops {
+					if actual := n.actuals[tp.Name]; actual != nil {
+						f := fn{c: g.c, graphNode: n}
+						f.dropAccess(actual, ast.Pos{})
+					} else if !slices.Contains(n.drops, tp) {
+						n.drops = append(n.drops, tp)
+					}
+				}
+			}
+			if prior != len(n.drops)+len(n.succs) {
+				changed = true
+			}
+		}
+	}
+
+	// Within a generic body a worker may be live at the drop itself.
+	// Combine actuals only for this internal check, keeping call sites
+	// independent. Forwarded parameters form edges in the same solver.
+	params := map[*resolve.TypeParamType]*callNode{}
+	for _, n := range g.nodes {
+		if len(n.actuals) == 0 {
+			continue
+		}
+		for _, target := range n.succs {
+			for _, tp := range target.drops {
+				if actual := n.actuals[tp.Name]; actual != nil {
+					if params[tp] == nil {
+						params[tp] = g.node()
+					}
+					f := fn{c: g.c, graphNode: params[tp]}
+					f.dropAccess(actual, ast.Pos{})
+				}
+			}
+		}
+	}
+	for _, n := range params {
+		for _, tp := range n.drops {
+			if other := params[tp]; other != nil {
+				n.calls(other)
+			}
+		}
+	}
+	return params
+}
+
+// A projection or borrowed argument leaves its temporary owner behind.
+func (f *fn) temporary(st *flow, e ast.Expr) *result {
+	r := f.expr(st, e)
+	if r != nil && r.owned {
+		f.dropAccess(r.t, e.Span())
+	}
+	return r
+}
+
+func (f *fn) stageValue(st *flow, e ast.Expr) {
+	f.consumeValue(st, e)
+	if f.tracksDrops() {
+		f.heldValues = append(f.heldValues, e)
+	}
+}

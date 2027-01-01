@@ -289,6 +289,7 @@ type fn struct {
 	parent       *fn          // enclosing function for a closure body
 	returned     []workerLoan // borrows surviving a callback invocation
 	globals      []*access    // what a closure body does to thread_locals
+	heldValues   []ast.Expr   // consumed operands awaiting transfer if a later operand propagates an error
 	graphNode    *callNode    // the body's node while the call graph is built
 	outParams    []*resolve.Symbol
 	isDestructor bool
@@ -325,12 +326,17 @@ func (f *fn) exitSyms(st *flow, stop int) []*resolve.Symbol {
 	for i := len(f.scopes) - 1; i >= stop; i-- {
 		s := f.scopes[i]
 		for j := len(s.bindings) - 1; j >= 0; j-- {
-			out = append(out, s.bindings[j])
+			sym := s.bindings[j]
+			out = append(out, sym)
+			if w, ok := s.node.(*ast.With); ok && f.c.info.OwnedSubject[w] && f.c.info.Decls[w] == sym {
+				f.exitDrop(st, i, sym)
+			}
 		}
 		for j := len(s.owned) - 1; j >= 0; j-- {
 			sym := s.owned[j]
 			if vs, ok := st.vars[sym]; ok && vs.st == stInit {
 				out = append(out, sym)
+				f.exitDrop(st, i, sym)
 			}
 		}
 	}
@@ -409,6 +415,9 @@ func (c *checker) checkDestructor(file string, d *ast.ImplDecl) {
 	fd := &resolve.FuncDecl{Name: "destructor", Pos: d.Destructor.Pos, Type: &resolve.Func{}}
 	self := c.info.Decls[d.Destructor]
 	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: true}
+	if c.graph != nil {
+		f.graphNode = c.graph.destructors[d.Destructor]
+	}
 	if self != nil {
 		f.params["self"] = self
 		f.accessParams = append(f.accessParams, self)

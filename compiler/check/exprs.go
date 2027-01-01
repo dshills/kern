@@ -308,7 +308,7 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 			return r
 		}
 		if fx, ok := e.(*ast.FieldExpr); ok {
-			base := f.expr(st, fx.X)
+			base := f.temporary(st, fx.X)
 			if base != nil && base.isAccess {
 				np := base.pl
 				np.path = append(append([]pathElem{}, base.pl.path...), pathElem{kind: peField, name: fx.Name})
@@ -316,7 +316,7 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 			}
 		}
 		if sx, ok := e.(*ast.SliceExpr); ok {
-			base := f.expr(st, sx.X)
+			base := f.temporary(st, sx.X)
 			if sx.Lo != nil {
 				f.consumeValue(st, sx.Lo)
 			}
@@ -330,7 +330,7 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 			return &result{t: t}
 		}
 		if ix, ok := e.(*ast.IndexExpr); ok {
-			base := f.expr(st, ix.X)
+			base := f.temporary(st, ix.X)
 			for _, a := range ix.Args {
 				f.consumeValue(st, a)
 			}
@@ -366,7 +366,11 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		f.consumeResult(st, x.X, f.exprUse(st, x.X, outHandled))
 		// the error path exits every scope (spec §4.1 error propagation),
 		// after the operand's own moves have taken effect
+		for _, held := range f.heldValues {
+			f.dropAccess(f.c.info.Types[held], held.Span())
+		}
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
+		f.failedOutputs(st, x.Pos)
 		f.callbackExit(st)
 		f.endBindings(st, f.scopes)
 		for _, sym := range f.c.info.OutputArgs(x.X) {
@@ -384,7 +388,7 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		f.consumePlace(st, r, x.Pos)
 		return &result{t: t, owned: true}
 	case *ast.Copy:
-		r := f.expr(st, x.X)
+		r := f.temporary(st, x.X)
 		if r != nil {
 			if r.isAccess {
 				f.closeAccess(r)
@@ -398,11 +402,14 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		f.exchange(st, x.Place, x.Pos, "take")
 		return &result{t: t, owned: true}
 	case *ast.Replace:
-		f.consumeValue(st, x.Value)
+		mark := len(f.heldValues)
+		f.stageValue(st, x.Value)
 		f.exchange(st, x.Place, x.Pos, "replace")
+		f.heldValues = f.heldValues[:mark]
 		return &result{t: t, owned: true}
 	case *ast.Drop:
 		if sym := f.consumed(x); sym != nil {
+			f.dropAccess(sym.Type, x.Pos)
 			r := &result{pl: place{root: sym, perm: ast.ConvEdit}, t: sym.Type}
 			f.checkReadable(st, sym, x.Pos, nil)
 			f.consumePlace(st, r, x.Pos)
@@ -412,19 +419,23 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		f.consumeValue(st, x.X)
 		return &result{t: t}
 	case *ast.ArrayLit:
+		mark := len(f.heldValues)
 		for _, el := range x.Elems {
-			f.consumeValue(st, el)
+			f.stageValue(st, el)
 		}
+		f.heldValues = f.heldValues[:mark]
 		return &result{t: t, owned: true}
 	case *ast.StructLit:
+		mark := len(f.heldValues)
 		for _, fi := range x.Fields {
 			if ft := f.c.info.Types[fi.Value]; ft != nil {
 				if _, isAcc := ft.(*resolve.Access); isAcc && !resolve.IsCopy(valueType(ft)) {
 					f.errorf("ACC_ESCAPE_STORE", fi.Pos, "field %s stores a second-class access", fi.Name)
 				}
 			}
-			f.consumeValue(st, fi.Value)
+			f.stageValue(st, fi.Value)
 		}
+		f.heldValues = f.heldValues[:mark]
 		return &result{t: t, owned: true}
 	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.UnitLit, *ast.TrapExpr:
 		return &result{t: t}
@@ -508,15 +519,16 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 		recv := x.Selector().X
 		args = append([]*ast.Arg{{Pos: recv.Span(), X: recv}}, args...)
 	}
+	mark := len(f.heldValues)
 	for i, a := range args {
 		if i >= len(params) {
-			f.consumeValue(st, a.X)
+			f.stageValue(st, a.X)
 			continue
 		}
 		p := params[i]
 		switch p.Conv {
 		case ast.ConvView, ast.ConvEdit:
-			r := f.expr(st, a.X)
+			r := f.temporary(st, a.X)
 			if r == nil {
 				continue
 			}
@@ -569,6 +581,9 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 			argAccs = append(argAccs, acc)
 			// infallible out call initializes unconditionally; fallible ones are
 			// resolved by ? or match (stmts.go)
+			if sym.Conv == ast.ConvOut {
+				continue
+			}
 			if n, ok := t.(*resolve.Named); !ok || n.Decl.Name != "Result" || n.Decl.Module != "core" {
 				vs.st = stInit
 				vs.fields = nil
@@ -578,8 +593,12 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 				argAccs = append(argAccs, f.closureArg(st, cl)...)
 				continue
 			}
-			f.consumeValue(st, a.X)
+			f.stageValue(st, a.X)
 		}
+	}
+	f.heldValues = f.heldValues[:mark]
+	if len(f.outParams) != 0 {
+		f.forwardOutputs(st, argAccs, t)
 	}
 	end := f.tick()
 	f.calleeAccs(x, info, args, end)
@@ -664,9 +683,18 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 	}
 	f.consumeValue(st, x.Args[0].X)
 	if g := f.c.graph; g != nil {
-		fd, _ := g.named(x.Args[0].X)
+		fd, actuals := g.named(x.Args[0].X)
+		if fd != nil && len(actuals) != 0 && len(g.destructors) != 0 {
+			// A drop inside the worker can conflict with its own loans.
+			// Record its specialization without connecting its thread-local
+			// accesses to the spawning function.
+			g.instance(fd, actuals, true)
+		}
 		g.flow(fd, x.Args[1:])
 	}
+	// If startup fails, owned arguments drop on the parent. Only loans
+	// from earlier spawns exist on that path.
+	failure := f.tick()
 	for i, a := range x.Args[1:] {
 		if i+1 >= len(info.Params) {
 			f.consumeValue(st, a.X)
@@ -675,7 +703,7 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 		p := info.Params[i+1]
 		switch p.Conv {
 		case ast.ConvView, ast.ConvEdit:
-			r := f.expr(st, a.X)
+			r := f.temporary(st, a.X)
 			if r == nil {
 				continue
 			}
@@ -726,6 +754,11 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 			st.workers = append(st.workers, workerLoan{scope: scopeSym, acc: acc})
 		default:
 			f.consumeValue(st, a.X)
+			first := len(f.accs)
+			f.dropAccess(p.Type, a.Pos)
+			for _, acc := range f.accs[first:] {
+				acc.start, acc.end = failure, failure
+			}
 		}
 	}
 	return &result{t: t, owned: true}

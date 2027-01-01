@@ -15,17 +15,20 @@ import (
 //
 // The graph covers every user module at once. An exported access constant
 // lends a thread_local to other modules, and a function passed to one can
-// lead back. A library body is not read: what it can call is in its types.
+// lead back. Library callbacks are tracked by type. Generic library bodies
+// can also destroy their arguments.
 //
 // Workers are not callees: another thread has its own instance.
 
 // callNode is a function, a closure, a function-valued parameter, a set of
 // values of one function type, or a call.
 type callNode struct {
-	accs  []*access // accesses to thread_locals, by place
-	succs []*callNode
-	preds []*callNode
-	queue bool
+	accs    []*access // accesses to thread_locals, by place
+	succs   []*callNode
+	preds   []*callNode
+	queue   bool
+	drops   []*resolve.TypeParamType // generic values destroyed by this body
+	actuals map[string]resolve.Type  // substitution at a generic call
 }
 
 func (n *callNode) calls(targets ...*callNode) {
@@ -64,17 +67,19 @@ type implKey struct {
 
 // callGraph is the graph while it is built.
 type callGraph struct {
-	c        *checker
-	nodes    []*callNode
-	order    []*resolve.FuncDecl // functions with a body, in source order
-	funcs    map[*resolve.FuncDecl]*callNode
-	closures map[*ast.ClosureExpr]*callNode
-	params   map[*resolve.Symbol]*callNode // by-value function parameters
-	sites    map[*ast.CallExpr]*callNode
-	releases map[*ast.CallExpr]*callNode // what runs when the result's access ends
-	sets     []*typeSet
-	members  []typeSet // the values that flow into sets
-	impls    map[implKey]*callNode
+	c           *checker
+	nodes       []*callNode
+	library     []*resolve.FuncDecl
+	order       []*resolve.FuncDecl // functions with a body, in source order
+	funcs       map[*resolve.FuncDecl]*callNode
+	closures    map[*ast.ClosureExpr]*callNode
+	destructors map[*ast.Destructor]*callNode
+	params      map[*resolve.Symbol]*callNode // by-value function parameters
+	sites       map[*ast.CallExpr]*callNode
+	releases    map[*ast.CallExpr]*callNode // what runs when the result's access ends
+	sets        []*typeSet
+	members     []typeSet // the values that flow into sets
+	impls       map[implKey]*callNode
 }
 
 func (g *callGraph) node() *callNode {
@@ -87,6 +92,8 @@ func (g *callGraph) node() *callNode {
 // can make, and those of the release function its result carries.
 type callEffects struct {
 	calls, releases map[*ast.CallExpr][]*access
+	destructors     map[*ast.Destructor][]*access
+	paramDrops      map[*resolve.TypeParamType][]*access
 }
 
 func programEffects(prog *resolve.Program) callEffects {
@@ -114,13 +121,14 @@ func programEffects(prog *resolve.Program) callEffects {
 	info.TwoPhase = map[resolve.TwoPhaseArg]bool{}
 	info.OwnedSubject = map[any]bool{}
 	g := &callGraph{
-		c:        &checker{prog: prog, info: &info},
-		funcs:    map[*resolve.FuncDecl]*callNode{},
-		closures: map[*ast.ClosureExpr]*callNode{},
-		params:   map[*resolve.Symbol]*callNode{},
-		sites:    map[*ast.CallExpr]*callNode{},
-		releases: map[*ast.CallExpr]*callNode{},
-		impls:    map[implKey]*callNode{},
+		c:           &checker{prog: prog, info: &info},
+		funcs:       map[*resolve.FuncDecl]*callNode{},
+		closures:    map[*ast.ClosureExpr]*callNode{},
+		destructors: map[*ast.Destructor]*callNode{},
+		params:      map[*resolve.Symbol]*callNode{},
+		sites:       map[*ast.CallExpr]*callNode{},
+		releases:    map[*ast.CallExpr]*callNode{},
+		impls:       map[implKey]*callNode{},
 	}
 	g.c.graph = g
 
@@ -145,6 +153,7 @@ func programEffects(prog *resolve.Program) callEffects {
 					declare(fn)
 				}
 				if d.Destructor != nil {
+					g.destructors[d.Destructor] = g.node()
 					destructors = append(destructors, destructor{f.Name, d})
 				}
 			}
@@ -170,6 +179,13 @@ func programEffects(prog *resolve.Program) callEffects {
 	for _, d := range destructors {
 		g.c.checkDestructor(d.file, d.impl)
 	}
+	// A generic library body can drop a caller's type even though
+	// it cannot name the caller's thread-local. Visit only bodies
+	// reached through specializations, including their callees.
+	for i := 0; i < len(g.library); i++ {
+		fd := g.library[i]
+		g.c.checkFunc(fd.File, fd, fd.AST.Body, false)
+	}
 	return g.solve()
 }
 
@@ -184,6 +200,7 @@ func (g *callGraph) solve() callEffects {
 			}
 		}
 	}
+	paramDrops := g.linkDrops()
 	for _, n := range g.nodes {
 		for _, t := range n.succs {
 			t.preds = append(t.preds, n)
@@ -217,7 +234,24 @@ func (g *callGraph) solve() callEffects {
 		}
 		return out
 	}
-	return callEffects{found(g.sites), found(g.releases)}
+	out := callEffects{calls: found(g.sites), releases: found(g.releases)}
+	for tp, n := range paramDrops {
+		if len(n.accs) != 0 {
+			if out.paramDrops == nil {
+				out.paramDrops = map[*resolve.TypeParamType][]*access{}
+			}
+			out.paramDrops[tp] = n.accs
+		}
+	}
+	for d, n := range g.destructors {
+		if len(n.accs) > 0 {
+			if out.destructors == nil {
+				out.destructors = map[*ast.Destructor][]*access{}
+			}
+			out.destructors[d] = n.accs
+		}
+	}
+	return out
 }
 
 // findValues collects the functions a file names as values: these may be
@@ -339,8 +373,18 @@ func open(t resolve.Type) bool {
 
 // instance is a declared function with its type arguments.
 func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type, inside bool) []*callNode {
+	if len(g.destructors) != 0 && len(args) != 0 && g.funcs[fd] == nil && fd.AST != nil && fd.AST.Body != nil && g.c.prog.IsStd(fd.Module) {
+		g.funcs[fd] = g.node()
+		g.library = append(g.library, fd)
+	}
 	var out []*callNode
 	if n := g.funcs[fd]; n != nil {
+		if len(args) > 0 && len(g.destructors) > 0 {
+			site := g.node()
+			site.calls(n)
+			site.actuals = args
+			n = site
+		}
 		out = append(out, n)
 	}
 	for _, tps := range [][]*resolve.TypeParamType{fd.TypeParams, fd.OwnerParams, fd.Where} {
@@ -488,7 +532,7 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 			n = f.graphNode
 		}
 		if n == nil {
-			continue // a destructor's body is not called by name
+			continue
 		}
 		if fd := info.Fn; fd == nil {
 			n.calls(g.value(x.Fn, inside)...)
@@ -512,9 +556,9 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 				if unwrapClosure(a.X) == nil || !inside {
 					n.calls(g.value(a.X, inside)...)
 				}
-			} else if info.Fn != nil && g.funcs[info.Fn] == nil && i < len(info.Fn.Params) {
-				// A library body is not seen, but it can call only the
-				// functions its declared parameter types hold.
+			} else if info.Fn != nil && (g.funcs[info.Fn] == nil || g.c.prog.IsStd(info.Fn.Module)) && i < len(info.Fn.Params) {
+				// Include callbacks stored in library arguments, even when
+				// no library body was needed to track drops.
 				g.held(n, info.Fn.Params[i].Type, map[*resolve.TypeDecl]bool{})
 			}
 		}
