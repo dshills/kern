@@ -259,19 +259,19 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     debug_native := !g.release && executable && !g.interp_tests
     if debug_native || (emit == EMIT_TESTS && g.guided) {
         omit_dead := debug_native && split && !g.debugger && !g.profile && !g.guided && !wasm && !g.freestanding
-        // Even an unused caller can expose an unresolved C import
-        // at link time. Preserve the clean debug build's diagnostics.
+        imports := false
         if omit_dead {
             for fn in program.Funcs.as_view() {
-                if fn.Imported { omit_dead = false; break }
+                if fn.Imported { imports = true; break }
             }
         }
-        // For dev, follow calls into standard modules just like user code.
+        // Without C imports, dev follows calls into standard modules like
+        // user code. For foreign builds preserve the full library roots.
         // Rooting every library function would keep specializations called
         // only by dead helpers. Keep the final core slot and use the full
         // library mask below when assigning caller locations.
         libraries := Vec[bool].new()
-        for file in 1usize..g.files.len() { libraries.push(!omit_dead && g.files.get(file).standard) }
+        for file in 1usize..g.files.len() { libraries.push((!omit_dead || imports) && g.files.get(file).standard) }
         libraries.push(true)
         // Keep unreachable helpers out of the location table. In dev,
         // also skip emitting their bodies so absolute trap offsets in
@@ -282,7 +282,15 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
                 if !live.as_view()[i] {
                     with fn := program.Funcs.at(i) {
                         fn.Declaration = zero[ir.Span]()
-                        if omit_dead { fn.Omitted = true }
+                    }
+                }
+            }
+            if omit_dead {
+                // Link-only dependencies must not change frame numbering.
+                if imports { program.keep_import_callers(live) }
+                for i in 0usize..live.len() {
+                    if !live.as_view()[i] {
+                        with fn := program.Funcs.at(i) { fn.Omitted = true }
                     }
                 }
             }

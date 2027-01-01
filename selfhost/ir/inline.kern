@@ -635,6 +635,29 @@ impl Program {
         for layout in self.Layouts.as_view() {
             if layout.Destructor != 0usize { keep_function(live, queue, layout.Destructor - 1usize) }
         }
+        self.follow_references(live, queue)
+        return live
+    }
+
+    // A dead caller can still cause an unresolved C symbol at link time.
+    // Retain those callers and their dependencies without making unrelated
+    // functions live or adding frames to the user location table.
+    func keep_import_callers(view self, live: edit[Vec[bool]]) {
+        queue := Vec[usize].new()
+        for i in 0usize..self.Funcs.len() {
+            if live.as_view()[i] { continue }
+            for j in 0usize..self.Funcs.get(i).code.len() {
+                s := self.Funcs.get(i).code.as_view()[j]
+                if function_reference(s.op) && self.Funcs.get(s.x).Imported {
+                    keep_function(live, queue, i)
+                    break
+                }
+            }
+        }
+        self.follow_references(live, queue)
+    }
+
+    func follow_references(view self, live: edit[Vec[bool]], queue: edit[Vec[usize]]) {
         next := 0usize
         while next < queue.len() {
             id := queue.as_view()[next]
@@ -643,7 +666,6 @@ impl Program {
                 if function_reference(s.op) { keep_function(live, queue, s.x) }
             }
         }
-        return live
     }
 }
 

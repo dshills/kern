@@ -403,6 +403,32 @@ func helper() -> u64 { return %s }
 	run("45u64", "1u64", "1", true)
 }
 
+// Keep the unused C caller and its argument helper linkable, but allow
+// independent dead code to change without invalidating the executable.
+func TestSelfhostDevDeadHelperWithImport(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	run := func(value, expr, want string, reused bool) {
+		t.Helper()
+		write("app.kern", fmt.Sprintf(`module app
+extern "C" func abs(x: i32) -> i32
+func argument() -> i32 { return -7i32 }
+contract { requires "input fits in an absolute i32" }
+func foreign_value() -> u64 { unsafe { return u64(abs(argument())) } }
+func main() { print_u64(%s) }
+func helper() -> u64 { return %s }
+`, expr, value))
+		r := dev("run")
+		if !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != want || r.Result.Reused != reused {
+			t.Fatalf("%s %s: %+v %+v", value, expr, r.Result, r.Diagnostics)
+		}
+	}
+	run("42u64", "1u64", "1", false)
+	run("43u64", "1u64", "1", true)
+	run("43u64", "foreign_value() + helper()", "50", false)
+	run("44u64", "foreign_value() + helper()", "51", false)
+}
+
 func TestSelfhostDevUnusedImportCaller(t *testing.T) {
 	dir, write, _ := selfhostJSONProject(t)
 	write("app.kern", `module app

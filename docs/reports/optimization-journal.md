@@ -5233,3 +5233,54 @@ the seed with a stdlib-only Go cache. Linux took 2326.65 vs 1323.38 ms
 rebuild target. The two compilers implement different workloads. This
 does not establish parity for matched programs or the 250 ms clean
 application target. No M1 Pro rerun for this change.
+
+## 2027-01-01 · Incremental native builds with C imports
+
+On `0227086b`, temporary phase timers put about 126 ms of a 247 ms
+Linux compiler test edit in object compilation and linking. A diff
+of the five changed LLVM units showed that three just moved absolute
+trap offsets in unreachable functions. The compiler imports setpgid
+and kill. Even a single C import disabled dead function omission across
+the entire application to preserve unresolved symbol diagnostics.
+
+Keep the existing standard library roots in foreign builds. Determine
+user frames first, then retain every otherwise unused body directly
+referencing a C import and transitively follow its dependencies. Keep
+omitting unrelated dead functions in ordinary native debug dev sessions.
+Full type checking and IR validation still precede omission. This leaves
+some dead code in linked programs deliberately. It also adds a walk of
+unreachable code for foreign builds.
+
+Six alternating pairs after warmup using structural_edits.py --clean,
+the same candidate source tree for both compilers, persistent LLVM workers,
+Linux 9800X3D with LLD and M4 Pro with prewarmed JIT. Wall medians in
+milliseconds for the single selected front.test_bad_lexeme test.
+
+| Edit | Linux | M4 Pro | Objects reused on both |
+| --- | ---: | ---: | ---: |
+| Selected test body | 235.50 → 122.68 | 171.30 → 119.19 | 29 → 30 of 32 |
+| Unselected helper body | 246.28 → 123.16 | 176.14 → 119.50 | 27 → 31 |
+| Add helper | 236.67 → 123.63 | 169.90 → 119.01 | 30 → 31 |
+| Add generic use | 239.30 → 123.98 | 169.96 → 120.47 | 30 → 31 |
+
+All measured applications and reverts won on both hosts. The new
+self-live case adds an assertion to the selected test. A separate
+intentional failure reported front.test_bad_lexeme at 606..902 in
+main_test.kern on both versions and both hosts, and passed on revert.
+With the filter removed, all 220 tests passed through both dev engines.
+
+Twelve additional pairs with the same harness showed no consistent
+improvement on smaller applications. Applied edits on Linux and M4
+respectively measured 10.14 → 10.16 and 9.13 → 9.11 ms for kload,
+10.84 → 10.87 and 10.11 → 10.18 for stream-log, 13.36 → 13.39 and
+11.98 → 12.05 for krg body, 13.98 → 14.16 and 12.66 → 12.65 for krg
+helper. All object hit counts stayed equal. The 10 ms goal remains open.
+
+The new dead helper regression failed on the previous compiler and
+passed on both hosts with the change. It also calls the foreign function
+and the previously unused helper after an edit. The missing-symbol
+regression still failed to link as expected. Both hosts reproduced
+the compiler byte for byte, passed 220 internal tests in each mode
+and reported no live debug allocations. The focused Go suite passed
+59 top-level tests on M4 and 39 on Linux, where 20 JIT tests skipped.
+Go seed check, bootstrap input hash and tests lint passed. No M1 rerun.
