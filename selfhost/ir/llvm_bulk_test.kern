@@ -204,3 +204,12 @@ func test_bulk_builder_effects() {
     expect(!p.Funcs.get(1usize).bulk_builder)
     expect(bulk_has(text, "call void @f.1(ptr noalias sret(%t13) %bulk1)"))
 }
+
+func test_vec_reserve_entry_alloca() {
+    for mode in 0usize..4usize {
+        buf := str.String.new()
+        vector_helpers(buf, false, mode % 2usize == 1usize, mode >= 2usize)
+        expect(bulk_has(buf, "entry:\n  %out = alloca { i8, ptr }\n"))
+        expect(!bulk_has(buf, "allocate:\n  %out = alloca"))
+    }
+}

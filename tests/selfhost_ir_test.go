@@ -471,11 +471,14 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 			// Inlining the reserve call on a loop back edge must preserve
 			// the user's push location on allocation failure.
 			const push = "v.push(i)"
-			const vec = "module demo\nfunc main() { v := Vec[u64].new(); for i in 0u64..42u64 { " + push + " } }\n"
+			const vec = "module demo\nfunc main() { v := Vec[u64].new(); for i in 0u64..42u64 { " + push + " }; v.push(42u64) }\n"
 			write(t, path, vec)
 			ir := emit(t, dir, "emit-llvm", "", "--release", path)
 			if !regexp.MustCompile(`call ptr @vec\.reserve\(.*\) alwaysinline`).MatchString(ir) {
 				t.Fatal("release loop push did not request inlining")
+			}
+			if !regexp.MustCompile(`call ptr @vec\.reserve\(.*\) noinline`).MatchString(ir) {
+				t.Fatal("one-off push did not keep growth out of line")
 			}
 			write(t, ll, ir)
 			if log, err := exec.Command("clang", "-Wno-override-module", "-DKERN_TEST_HOOKS", "-O2", ll, hook, "../runtime/hosted/src/kern_rt.c", "-lpthread", "-lm", "-o", exe).CombinedOutput(); err != nil {

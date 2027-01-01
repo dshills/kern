@@ -24,6 +24,9 @@ func vector_helpers(o: edit[str.String], unaligned: bool, rel_unit: bool, zero_r
         o.push_str(", i64 %slot) \"frame-pointer\"=\"all\" {\n")
     } else { o.push_str(") {\n") }
     o.push_str("entry:\n")
+    // Keep this fixed-size result in entry. After inlining a push into a
+    // loop, a conditional alloca otherwise needs dynamic stack management.
+    o.push_str("  %out = alloca { i8, ptr }\n")
     o.push_str("  %capaddr = getelementptr { ptr, i64, i64 }, ptr %v, i32 0, i32 2\n")
     header_op(o, "  %cap = load i64, ptr %capaddr", unaligned)
     header_op(o, "  %data = load ptr, ptr %v", unaligned)
@@ -51,7 +54,6 @@ func vector_helpers(o: edit[str.String], unaligned: bool, rel_unit: bool, zero_r
     o.push_str("  %failed = or i1 %overflow, %wrap\n")
     o.push_str("  br i1 %failed, label %oom, label %allocate\n")
     o.push_str("allocate:\n")
-    o.push_str("  %out = alloca { i8, ptr }\n")
     o.push_str("  %a = call ptr @kern_sysalloc_new()\n")
     o.push_str("  br i1 %empty, label %fresh, label %resize\n")
     o.push_str("fresh:\n")
@@ -314,10 +316,15 @@ impl Function {
         o.push(41u8)
         // A push immediately before a back edge runs on every trip through
         // that latch. Expose the capacity check to LLVM in this hot path.
-        // Leave conditional pushes and one-off reservations to its inliner.
-        if op == VecPush && options.Optimized && !options.Wasm && i + 1usize < self.code.len() {
-            next := self.code.as_view()[i + 1usize]
-            if next.op == Jump && self.labels.as_view()[next.x] < i { o.push_str(" alwaysinline") }
+        // Keep the rest out of line. Inlining the whole growth path into
+        // a conditional append can increase register pressure in its caller.
+        if options.Optimized && !options.Wasm {
+            hot := false
+            if op == VecPush && i + 1usize < self.code.len() {
+                next := self.code.as_view()[i + 1usize]
+                hot = next.op == Jump && self.labels.as_view()[next.x] < i
+            }
+            if hot { o.push_str(" alwaysinline") } else { o.push_str(" noinline") }
         }
         o.push(10u8)
         if op == VecReserve { return }

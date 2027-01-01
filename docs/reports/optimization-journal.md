@@ -3174,3 +3174,33 @@ including nested work and reused waits, plus both explicit trap checks.
 Mac also passed ThreadSanitizer, interpreter checks, krg CLI checks,
 bootstrap and hosted inventory. A separate test correction builds the
 Go driver's native executable explicitly because its run command interprets.
+
+M1 Pro follow-up on the earlier WaitGroup prototype, before restoring
+the first load to seq_cst. It took 128.85 → 92.13 ms with 12/12 wins.
+Both native modes and explicit traps passed. This timing does not cover
+the final ordering change.
+
+### Keep vector growth scratch space static
+
+Isolated Neon's entry-block alloca from 04ccc443 on 6bbbfd23. This removed
+the optimized vector loop's stacksave/restore pair. Moving it alone also
+made LLVM inline both cold reservations in the Linux ring buffer. That
+regressed 50.49 → 65.60 ms (0/12 wins). Keep the existing alwaysinline
+rule at push back edges and request noinline elsewhere in optimized native
+code. This restored Linux ring performance to 50.59 → 50.56 ms (6/12).
+M4 Pro ring took 53.33 → 54.30 ms (6/12).
+
+For eight rounds of clearing a preallocated Vec[u64], pushing four
+million consecutive values offset by the round, then summing through
+as_view, checksum 64000096000000, M4 Pro took 13.96 → 13.22 ms (11/12)
+and Linux 13.57 → 12.35 ms (12/12). The full vector benchmark with growth
+and latency sampling was mixed. M4 Pro took 16.33 → 15.79 ms (13/21)
+and Linux 11.21 → 11.47 ms (12/21). kzip compressed the selfhost sources
+to identical bytes and passed external gzip and corruption tests on both
+hosts. Mac took 55.08 → 53.48 ms (8/12), Linux 23.88 → 23.53 ms (6/12).
+
+Four exploratory release rebuild pairs took 1.80 → 1.71 s on M4 Pro
+and 2.32 → 2.34 s on Linux. Shared load and coarse subprocess timing
+limit interpretation. Both hosts passed 195 compiler tests with empty
+allocation reports, debug and optimized allocation failure fixtures and
+the exact out-of-memory trap location check. Checked SIMD remains separate.
