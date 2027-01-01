@@ -35,7 +35,7 @@ impl Typing {
     func lsp_selection(view self, g: view[Graph], idx: view[Index], file: usize, f: view[Unit], n: usize, site: usize, context: usize) -> Ref {
         offset := self.offsets.as_view()[file]
         call := self.call_modes.read(offset + site)
-        if call.method != 0usize { return self.lsp_method_ref(call.method) }
+        if call.method != 0usize { return self.lsp_method_ref(self.members.get(call.method - 1usize).scope) }
         if call.variant || call.spawn { return zero[Ref]() }
         if self.shape(call.owner).tag == PARAM {
             // As in bound_method, use the first applicable bound in

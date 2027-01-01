@@ -6659,3 +6659,60 @@ and M4 kload-add 7.93 → 8.04. Dropped the extra bit manipulation.
 The larger opportunity is to stop rebuilding unchanged information
 on every test edit. The check-only cache lacks the complete body
 facts needed by lowering, so enabling it unmodified would be wrong.
+
+## 2027-01-01 · Reuse complete body types in native debug test edits
+
+The check-only snapshot lacks the complete facts needed by lowering.
+Retain the previous successful test typing with the declaration spans
+instead. Rebuild signatures, compare the interned type prefix and
+per-file declaration boundaries, then copy facts only for syntax trees
+moved intact by the loader. Changed files still undergo body and flow
+checks. Keep the existing exact interface and configuration comparison.
+Drop the snapshot after 16 reuses to bound obsolete type and call rows.
+
+The first trial broke krg on both hosts. An inserted statement moved a
+later method's absolute node offset, so an unchanged call to String.new
+could no longer find its target. Storing a one-based member index lets
+lowering and editor queries resolve the current scope. A second trial
+excluded constant loans and missed both stream-log and the compiler
+(two and 17 loans respectively). Preserve the loan paths keyed by
+global declaration and field ordinal. Recheck changed initializers.
+
+Compared with 27ee64a0 on fixed inputs, 12 alternating apply/revert
+pairs with clean verdicts, same test counts and object hits. Medians
+in milliseconds for applying an edit, wins out of 12 in parentheses.
+Linux used native LLD and M4 Pro used JIT, both with LLVM workers.
+
+| Edit | Linux | M4 Pro |
+| --- | --- | --- |
+| Compiler selected test | 78.18 → 63.04 (12) | 63.24 → 52.32 (10) |
+| Compiler function | 78.08 → 63.42 (12) | 63.18 → 52.62 (11) |
+| krg body | 11.19 → 10.19 (12) | 10.17 → 9.15 (12) |
+| krg helper declaration | 13.45 → 13.75 (5) | 12.38 → 12.36 (4) |
+| stream-log limit | 9.67 → 9.03 (11) | 9.19 → 8.68 (12) |
+| kload | 8.92 → 8.23 (12) | 8.15 → 7.53 (11) |
+
+Declaration changes still fall back. The Linux helper slowdown and
+the cost of retaining a full typing snapshot deserve monitoring.
+No M1 repeat. The next large remaining cost is lowering unchanged
+callers even when the object worker can reuse their code.
+
+In a separate self-live run, sampled compiler process RSS after 100
+apply/revert requests rose 574 → 659 MiB on M4 and changed 297 → 294
+on Linux. Reversing process order for 200 requests ended at 558 → 636
+on M4 and 296 → 310 on Linux. The M4 candidate reached 652 by request
+100 and stayed near that level through 150. These are resident pages,
+not live allocation totals. The extra M4 memory is a real tradeoff.
+Normalized replies agreed throughout.
+
+Successive compiler builds matched byte for byte on each machine.
+Both passed 233 internal tests per mode, 26 focused Go tests and
+614 release output comparisons (595 LLVM, 19 diagnostics). The wider
+dev suite passed 81 top-level cases on M4 and 80 on Linux, with one
+and three skips respectively. The new repeated-edit regression passed
+separately on both. Linux's older outer scratch test package lacked
+object-count fields, so used the same consistent snapshot as the other
+Linux tests. Two further paired rounds on 13 structural edit cases
+matched, including a failed test and an invalid program. Clean checks
+cover the first measured apply and revert of each case. Local seed
+and input hash checks passed.

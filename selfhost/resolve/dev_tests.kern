@@ -117,6 +117,7 @@ impl DevSession {
                 if testing || application { emit = cfg.emit }
                 split := incremental && !c.graph.release
                 if c.graph.interp_tests || self.interpret {
+                    self.names.bodies = None
                     program := ir.New()
                     gate := new_gate_baseline()
                     typing := new_typing(c.graph, idx, c.errors)
@@ -135,7 +136,12 @@ impl DevSession {
                     }
                 } else {
                     c.graph.numbering = Mutex[ir.Numbering].new(replace(self.numbering, ir.NewNumbering()))
-                    check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
+                    if testing && split && c.graph.allowed.len() == 0usize {
+                        self.names.check_test_bodies(c, idx, llvm, tests, cfg.filter, units)
+                    } else {
+                        self.names.bodies = None
+                        check_with_units(c.graph, idx, false, emit, llvm, tests, cfg.filter, c.errors, split, units)
+                    }
                     // Keep the numbers even if this build fails later. They
                     // still match every object of an unchanged function.
                     with used := c.graph.numbering.lock() { self.numbering = replace(used, ir.NewNumbering()) }

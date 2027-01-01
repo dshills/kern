@@ -76,7 +76,8 @@ impl Typing {
 
     func target(edit self, f: view[Unit], n: usize, ctx: edit[Lowering], errors: edit[Diagnostics]) -> usize {
         call := self.call_modes.read(self.offset + n)
-        scope := call.method
+        scope := 0usize
+        if call.method != 0usize { scope = self.members.get(call.method - 1usize).scope }
         owner := self.substitute(call.owner, ctx.bindings)
         if self.shape(call.owner).tag == PARAM {
             method := applied_name(f, f.ast.child(n, 0usize))

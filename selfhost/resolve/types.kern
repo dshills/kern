@@ -105,7 +105,7 @@ struct CallMode {
     releases: bool
     spawn: bool
     scoped: bool
-    method: usize
+    method: usize // one-based member index, independent of file offsets
     owner: usize
     arguments: usize
 }
@@ -349,6 +349,11 @@ func check_with_units(g: view[Graph], idx: view[Index], show: bool, emit: usize,
 // Editor queries need the same type and ownership facts without
 // emitting code, checking budgets or building a test inventory.
 func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], errors: edit[Diagnostics]) {
+    check_headers(g, idx, c, errors)
+    check_bodies(g, idx, c, show, emit, report, errors, false)
+}
+
+func check_headers(g: view[Graph], idx: view[Index], c: edit[Typing], errors: edit[Diagnostics]) {
     i := 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
@@ -365,10 +370,13 @@ func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bo
         c.resolve_releases(f, idx, f.ast.declarations(), 0usize, errors)
         i = i + 1usize
     }
+}
+
+func check_bodies(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], errors: edit[Diagnostics], replay: bool) {
     if errors.len() != 0usize { return }
     // Preserve the project call counts and keep library work visible.
     // Standard files can be interleaved with project files in load order.
-    i = 0usize
+    i := 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
         c.pending.clear()
@@ -377,6 +385,12 @@ func check_semantics(g: view[Graph], idx: view[Index], c: edit[Typing], show: bo
         instances := c.instances
         first_error := errors.len()
         if (emit == SHOW_REACH || emit == GATE || g.allowed.len() != 0usize) && !f.standard { c.reach_file = i }
+        if replay {
+            match g.prior.get(i) {
+                None => { i = i + 1usize; continue }
+                Some(old) => {}
+            }
+        }
         c.bodies(f, f.ast.declarations(), errors)
         c.reach_file = 0usize
         for j in first_error..errors.len() {

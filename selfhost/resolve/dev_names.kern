@@ -5,6 +5,7 @@ module resolve
 // always collected again, including their current syntax node IDs.
 struct NameSpan { mid: usize; standard: bool; decl: usize; bind: usize }
 struct DevNames nocopy {
+    bodies: Option[BodySnapshot]
     flow_checked: bool
     files: Vec[NameSpan]
     edges: Vec[Edge]
@@ -13,7 +14,7 @@ struct DevNames nocopy {
 }
 
 func new_dev_names() -> DevNames {
-    return DevNames { flow_checked: false, files: Vec[NameSpan].new(), edges: Vec[Edge].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new() }
+    return DevNames { bodies: None, flow_checked: false, files: Vec[NameSpan].new(), edges: Vec[Edge].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new() }
 }
 
 impl DevNames {

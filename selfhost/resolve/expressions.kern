@@ -162,7 +162,7 @@ impl Typing {
                 result := self.select_member(f, site, recv, method, errors)
                 if kind == syntax.N_FUNC || static_call {
                     with call := self.call_modes.at(self.offset + site) {
-                        call.method = self.members.get(method).scope
+                        call.method = method + 1usize
                         call.owner = recv
                     }
                 }
