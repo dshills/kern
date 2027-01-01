@@ -200,8 +200,9 @@ define internal i32 @unused() {
 }
 define void @f() { ret void }
 `, "invalid module"},
-		// Reported by the code generator, after the machine has been used.
-		"asm": {header + "define void @f() { call void asm \"not an instruction\", \"\"()\n ret void }\n", "error"},
+		// Force the assembler to see the bad instruction. AArch64 GlobalISel
+		// can discard unused inline asm without side effects even at -O0.
+		"asm": {header + "define void @f() { call void asm sideeffect \"not an instruction\", \"\"()\n ret void }\n", "error"},
 	}
 
 	order := []string{"trap", "aggregate", "features", "empty"}
