@@ -13,6 +13,9 @@ func DebugObjectCount(functions: usize, worker_jobs: usize) -> usize {
     if functions < 32usize { return 1usize }
     if worker_jobs != 0usize {
         if functions < 192usize { return 16usize }
+        // Limit unrelated code rebuilt by a local edit in large projects.
+        // The destructor mask shifts by count, so leave one bit spare.
+        if functions >= 1024usize && size_of[usize]() >= 8usize { return 63usize }
         return 32usize
     }
     if functions < 128usize { return 2usize }

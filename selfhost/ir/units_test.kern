@@ -240,6 +240,16 @@ func test_unit_declarations() {
     expect(part.files.as_view()[1usize] == 3usize && part.files.as_view()[2usize] == 3usize)
     expect(part.tables.as_view()[0usize] == 3usize)
     expect(part.hosts.as_view()[NowNs] == 4usize)
+    if size_of[usize]() >= 8usize {
+        wide := partition(DebugObjectCount(1024usize, 8usize))
+        wide.copies.resize(4usize, 0usize)
+        wide.copies.as_edit()[1usize] = 1usize << u32(wide.count - 1usize)
+        wide_sites := p.plan_declarations(wide, false)
+        expect(wide_sites.refs.len() == 0usize)
+        expect(wide.needs(wide.count - 1usize, wide.targets, 3usize))
+        expect(wide.needs(wide.count - 1usize, wide.targets, 2usize))
+        expect(!wide.needs(wide.count - 2usize, wide.targets, 2usize))
+    }
 }
 
 // Merely loading a union does not need a constructor. Both the owner
@@ -717,6 +727,11 @@ func test_debug_object_count() {
     expect(DebugObjectCount(128usize, 8usize) == 16usize)
     expect(DebugObjectCount(191usize, 8usize) == 16usize)
     expect(DebugObjectCount(192usize, 8usize) == 32usize)
+    expect(DebugObjectCount(1023usize, 8usize) == 32usize)
+    expect(DebugObjectCount(1024usize, 0usize) == 8usize)
+    if size_of[usize]() >= 8usize {
+        expect(DebugObjectCount(1024usize, 8usize) == 63usize)
+    }
 }
 
 func test_medium_library_partition() {

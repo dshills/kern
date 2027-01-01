@@ -6874,3 +6874,27 @@ one affected test costs substantially more than a prefiltered one. A Mac
 trace showed 18.99 MB of LLVM versus 3.18 MB, with 1.56 MB in the first
 changed unit alone. Investigate unit partitioning before narrowing the
 image, since failures and retries can require additional tests.
+
+## 2027-01-01 · Smaller debug objects for large worker sessions
+
+On 64-bit hosts with a persistent worker and at least 1024 functions,
+use 63 objects instead of 32 in the general debug partition. Keep the
+highest bit spare for the destructor mask shift. Separate library plans
+retain their existing 32 objects. Worker parallelism stays capped.
+
+Against 47beb023 on Linux, first request in six alternating fresh sessions
+464.04 → 474.50 ms. Sampled every ninth test from sorted compiler test
+sources (26 functions), inserting expect(true) and reverting each one.
+With automatic selection and matching normalized replies, median 114.07
+→ 82.89 ms, 52/52 faster. On the two standard edits, six paired Linux
+affected apply medians 121.46 → 75.69 and 103.94 → 75.84 ms. Running all
+233 tests took 80.88 and 80.69 ms after edits. Focused runs stayed on the
+32-object path. M4 JIT under load gave mixed affected applies (137.35 →
+91.99 and 142.09 → 186.67) and faster full-suite medians. Worker, object,
+affected, replay and backtrace tests passed on both hosts, along with 235
+internal tests in each mode. Accept the small first-request cost for the
+repeatable warm Linux gain.
+
+Rejected a separate 33rd object for line and call-site data. It missed
+three objects per edit instead of two and slowed both Linux affected
+workloads in all six pairs, 122.27 → 123.65 and 103.11 → 105.19 ms.
