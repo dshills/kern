@@ -1470,24 +1470,64 @@ func statehouse(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
     return Ok(())
 }
 
-// Cross-sections follow the dam crest. The downstream hydraulic jump
-// breaks into ridges before it merges with the reflective river sheet.
+// A smooth step between two distances from the dam, with its derivative.
+func ramp(d: f32, a: f32, b: f32) -> [2]f32 {
+    if d <= a { return [0.0f32, 0.0f32] }
+    if d >= b { return [1.0f32, 0.0f32] }
+    u := (d - a) / (b - a)
+    return [u * u * (3.0f32 - 2.0f32 * u), 6.0f32 * u * (1.0f32 - u) / (b - a)]
+}
+
+// Cross-sections follow the dam crest. The sheet rises out of the river,
+// covers the full width of the slab, falls to the toe and breaks into a
+// hydraulic jump before it merges with the reflective river. Every ramp is
+// level at both ends, so the profile and its slope are continuous.
 func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error] {
     var verts: [8481]scene.Vertex = zero()
     var faces: [49152]u32 = zero()
     var n: usize = 0usize
+    // First and last distance, then the change in height and in ridge size.
+    // The ridge column must match the swell table in film.mjs.
+    reaches := [[-3.6f32, -2.1f32, 1.37f32, 0.12f32], [-2.1f32, 2.1f32, -0.06f32, 0.0f32], [2.1f32, 3.7f32, -0.96f32, 0.33f32], [3.7f32, 5.3f32, 0.24f32, 0.55f32], [5.3f32, 12.6f32, -0.59f32, -1.0f32]]
+    // Rows of quads in each reach. The steep reaches need the finest rows.
+    spans := [6usize, 4usize, 7usize, 6usize, 9usize]
     for i in 0usize..257usize {
-        x := 82.0f32 + f32(i) * (99.0f32 / 256.0f32)
+        spacing := 99.0f32 / 256.0f32
+        x := 82.0f32 + f32(i) * spacing
         z := damZ(x)
+        bend := (damZ(x + spacing) - damZ(x - spacing)) / (2.0f32 * spacing)
+        reach := 0usize
+        row := 0usize
         for j in 0usize..33usize {
-            v := f32(j) / 32.0f32
-            d := 15.0f32 * v - 2.4f32
-            noise := wave(0.393f32 * f32(i) + 0.29f32 * f32(j)) + wave(0.102f32 * f32(i) + 0.16f32 * f32(j))
-            y := (1.0f32 - v) * (0.48f32 + 0.175f32 * noise) - 0.13f32
-            if d < 2.0f32 { y = 1.1f32 - 0.11f32 * d * d + 0.04f32 * noise }
-            if j == 0usize { y = -0.13f32 }
+            if row == spans[reach] && reach < 4usize {
+                reach = reach + 1usize
+                row = 0usize
+            }
+            from := reaches[reach][0]
+            d := from + (reaches[reach][1] - from) * f32(row) / f32(spans[reach])
+            row = row + 1usize
+            y := -0.13f32
+            fall := 0.0f32
+            swell := 0.0f32
+            grow := 0.0f32
+            for part in reaches {
+                r := ramp(d, part[0], part[1])
+                y = y + part[2] * r[0]
+                fall = fall + part[2] * r[1]
+                swell = swell + part[3] * r[0]
+                grow = grow + part[3] * r[1]
+            }
+            // Ridges stay several samples long in both directions.
+            p := 0.26f32 * (x - 59.0f32) + 0.24f32 * (d + 3.6f32)
+            q := 0.094f32 * (x - 59.0f32) + 0.25f32 * (d + 3.6f32)
+            noise := 0.065f32 * (wave(p) + wave(q))
+            cp := 0.408407f32 * wave(p + 0.25f32)
+            cq := 0.408407f32 * wave(q + 0.25f32)
+            along := swell * (0.26f32 * cp + 0.094f32 * cq)
+            down := fall + grow * noise + swell * (0.24f32 * cp + 0.25f32 * cq)
             m := i * 33usize + j
-            verts[m] = scene.vertex(scene.xyz(x, y, z + d), scene.xyz(0.0f32, 1.0f32, 0.0f32))
+            normal := scene.normalized(scene.xyz(down * bend - along, 1.0f32, -down))
+            verts[m] = scene.vertex(scene.xyz(x, y + swell * noise, z + d), normal)
             if i < 256usize && j < 32usize {
                 for offset in [0u32, 1u32, 33u32, 1u32, 34u32, 33u32] {
                     faces[n] = u32(m) + offset

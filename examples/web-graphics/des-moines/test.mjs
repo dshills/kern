@@ -99,6 +99,9 @@ const skywalk = boxes(37, 12);
 for (const x of [52.5, 57.5]) assert.equal(skywalk.filter((m) => m[12] === x && m[0] < 0.06).length, 23);
 // The Center Street Dam uses world coordinates and must flush under root
 // before embankment() switches to the events arena site (node 34).
+const damAt = (u) => -443 - Math.min(u - 82, 16) * 11/16
+    - Math.max(0, Math.min(u - 98, 17)) * 7/17
+    - Math.max(0, Math.min(u - 115, 30)) * 4/30 - Math.max(0, u - 145)/9;
 const damBody = boxes(0, 16).filter((m) => Math.abs(m[13] - 0.35) < 0.01 && Math.abs(m[5] - 1.27) < 0.01);
 const damCrest = boxes(0, 18);
 assert.equal(damBody.length, 24);
@@ -107,14 +110,98 @@ for (let i = 0; i < 24; i++) {
   const body = damBody[i],
     crest = damCrest[i];
   const x = 82 + 4.125 * (i + 0.5);
-  const zAt = (u) => -443 - Math.min(u - 82, 16) * 11/16
-    - Math.max(0, Math.min(u - 98, 17)) * 7/17
-    - Math.max(0, Math.min(u - 115, 30)) * 4/30 - Math.max(0, u - 145)/9;
-  const z = (zAt(x - 2.0625) + zAt(x + 2.0625)) / 2;
+  const z = (damAt(x - 2.0625) + damAt(x + 2.0625)) / 2;
   assert.ok(Math.abs(body[12] - x) < 0.01 && Math.abs(body[14] - z) < 0.01, 'Dam body position');
   assert.ok(Math.abs(crest[12] - x) < 0.01 && Math.abs(crest[14] - z) < 0.01, 'Dam crest position');
   assert.ok(Math.abs(crest[13] - 0.94) < 0.01 && Math.abs(crest[5] - 0.15) < 0.01, 'Dam crest height');
 }
+// The animated spillway has to cover that crest, including the largest heave
+// the shader can add. Read its swell table so the two cannot drift apart.
+const film = readFileSync(new URL('film.mjs', import.meta.url)).toString();
+const swell = Array.from(
+  film.match(/const swell = \[([^;]*)\];/)[1].matchAll(/\[([^\]]+)\]/g),
+  (row) => row[1].split(',').map(Number),
+);
+const heave = Number(film.match(/const heave = ([\d.]+);/)[1]);
+assert.ok(swell.length === 4 && swell.flat().every(Number.isFinite) && heave > 0);
+const ease = (a, b, d) => {
+  const u = Math.min(1, Math.max(0, (d - a) / (b - a)));
+  return u * u * (3 - 2 * u);
+};
+const reachOf = (d) => (swell.reduce((sum, [a, b, k]) => sum + k * ease(a, b, d), 0) * heave) / 2;
+
+const sheet = first.find((r) => r.op === 2 && r.id === 94);
+const sheetRows = 33,
+  sheetColumns = 257;
+assert.equal(sheet.vertices.length, sheetRows * sheetColumns * 6);
+assert.equal(sheet.indices.length, (sheetRows - 1) * (sheetColumns - 1) * 6);
+const sheetPoint = (i, j) => {
+  const [x, y, z, ...normal] = sheet.vertices.subarray(
+    (i * sheetRows + j) * 6,
+    (i * sheetRows + j + 1) * 6,
+  );
+  return {x, y, z, normal, d: z - damAt(x)};
+};
+for (let i = 0; i < sheetColumns; i++) {
+  const column = Array.from({length: sheetRows}, (_, j) => sheetPoint(i, j));
+  // The horizontal footprint stays fixed and both edges stay submerged.
+  assert.ok(Math.abs(column[0].x - 82 - i * (99 / 256)) < 0.001, 'Spillway column');
+  for (const [end, d] of [
+    [column[0], -3.6],
+    [column.at(-1), 12.6],
+  ]) {
+    assert.ok(Math.abs(end.d - d) < 0.001, 'Spillway footprint');
+    assert.ok(end.y + Math.abs(reachOf(end.d)) < -0.1, 'Spillway edge above the river');
+  }
+  for (const [j, p] of column.entries()) {
+    assert.ok(Math.abs(Math.hypot(...p.normal) - 1) < 0.001 && p.normal[1] > 0, 'Spillway normal');
+    if (p.d > -2.1 && p.d < 8) assert.ok(p.y - reachOf(p.d) > 0.02, 'River shows through the spillway');
+    if (!j) continue;
+    const q = column[j - 1];
+    assert.ok(p.z > q.z, 'Folded spillway');
+    // A cliff inside the sheet was the old defect. Only the approach is steep.
+    const grade = (p.y - q.y) / (p.z - q.z);
+    assert.ok(grade < 3.2 && grade > -1.1, 'Spillway discontinuity at ' + p.d);
+    if (i === 0 || i === sheetColumns - 1) continue;
+    // Integrating the slopes from the normals must reproduce the surface.
+    const slope = (v) => -v.normal[2] / v.normal[1];
+    assert.ok(
+      Math.abs(p.y - q.y - ((slope(p) + slope(q)) / 2) * (p.z - q.z)) < 0.03,
+      'Normal down the spillway',
+    );
+    const u = sheetPoint(i + 1, j);
+    const rise = (v) => (-v.normal[0] * (u.x - p.x) - v.normal[2] * (u.z - p.z)) / v.normal[1];
+    assert.ok(Math.abs(u.y - p.y - (rise(p) + rise(u)) / 2) < 0.03, 'Normal across the spillway');
+  }
+}
+// Sample the tops of the actual slabs against the triangles of the sheet.
+function sheetHeight(x, z) {
+  const i = Math.floor((x - 82) / (99 / 256));
+  if (i < 0 || i >= sheetColumns - 1) return;
+  for (let k = i * (sheetRows - 1) * 6; k < (i + 1) * (sheetRows - 1) * 6; k += 3) {
+    const [a, b, c] = Array.from(sheet.indices.subarray(k, k + 3), (v) =>
+      sheetPoint(Math.floor(v / sheetRows), v % sheetRows),
+    );
+    const area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+    const v = ((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / area;
+    const w = ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / area;
+    if (v < -1e-4 || w < -1e-4 || v + w > 1.0001) continue;
+    const low = (p) => p.y - Math.abs(reachOf(p.d));
+    return low(a) * (1 - v - w) + low(b) * v + low(c) * w;
+  }
+  assert.fail('Spillway does not cover ' + x + ',' + z);
+}
+let covered = 0;
+for (const m of damCrest)
+  for (let a = -10; a <= 10; a++)
+    for (let b = -10; b <= 10; b++) {
+      const at = (k) => m[12 + k] + (m[k] * a) / 20 + m[4 + k] / 2 + (m[8 + k] * b) / 20;
+      const water = sheetHeight(at(0), at(2));
+      if (water === undefined) continue;
+      covered++;
+      assert.ok(water - at(1) > 0.08, 'Dam crest through the spillway at ' + at(0) + ',' + at(2));
+    }
+assert.ok(covered > 10000);
 const arena = first.filter((r) => r.op === 5 && r.parent === 34);
 assert.deepEqual(
   arena.map((r) => [r.material, r.matrices.length / 16]),

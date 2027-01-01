@@ -101,7 +101,7 @@ a staging copy before compilation.
 Three.js scene view and shades the façades, grass, water, glass and sky.
 The fourth aerial band distinguishes vegetation from pavement. The river
 reflects the city through a moving ripple field. The spillway has a
-separate raised mesh. Contact shadows, height-dependent haze and a
+separate raised mesh that stays clear of the dam crest as it moves. Contact shadows, height-dependent haze and a
 subtle bloom pass tie the layers together.
 
 The camera interpolates position, heading, pitch, bank and field of view

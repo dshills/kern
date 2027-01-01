@@ -9,6 +9,7 @@ import {
   equirectUV,
   float,
   fog,
+  normalLocal,
   normalViewGeometry,
   normalWorldGeometry,
   normalWorld,
@@ -1574,12 +1575,12 @@ function river(view, grain) {
   const body = vec3(0.027, 0.061, 0.064).mul(waves.x.mul(0.48).add(0.94));
   // Whitewater immediately downstream from the Center Street spillway.
   // Same aerial control points as damZ in main.kern.
-  const crest = p.y.add(443)
-    .add(p.x.sub(82).clamp(0, 16).mul(11 / 16))
-    .add(p.x.sub(98).clamp(0, 17).mul(7 / 17))
-    .add(p.x.sub(115).clamp(0, 30).mul(4 / 30))
-    .add(p.x.sub(145).clamp(0, 36).div(9))
-    .add(wind.x.mul(2.2));
+  const damDistance = (at) => at.y.add(443)
+    .add(at.x.sub(82).clamp(0, 16).mul(11 / 16))
+    .add(at.x.sub(98).clamp(0, 17).mul(7 / 17))
+    .add(at.x.sub(115).clamp(0, 30).mul(4 / 30))
+    .add(at.x.sub(145).clamp(0, 36).div(9));
+  const crest = damDistance(p).add(wind.x.mul(2.2));
   const foam = smoothstep(-2.2, 0.5, crest)
     .mul(smoothstep(1, 21, crest).oneMinus())
     .mul(waves.y.add(0.62).clamp())
@@ -1604,8 +1605,31 @@ function river(view, grain) {
   surge.colorNode = mix(vec3(0.03, 0.095, 0.085), vec3(0.87, 0.93, 0.92), white);
   surge.emissiveNode = vec3(0.14, 0.17, 0.17).mul(white);
   surge.roughness = 0.38;
-  const lift = texture(grain, positionLocal.xz.mul(0.009).add(drift.mul(19))).x.sub(0.5);
-  surge.positionNode = positionLocal.add(vec3(0, lift.mul(0.34), 0));
+  // Heave grows with the ridges in Kern's spillway mesh: a thin skin over the
+  // slab, none at the submerged edges. Each row is a smooth step from one
+  // distance to another and the change in size. test.mjs reads both values.
+  const swell = [
+    [-3.6, -2.1, 0.12],
+    [2.1, 3.7, 0.33],
+    [3.7, 5.3, 0.55],
+    [5.3, 12.6, -1],
+  ];
+  const heave = 0.34;
+  const lift = (at) => {
+    const d = damDistance(at);
+    const size = swell.map(([a, b, k]) => smoothstep(a, b, d).mul(k)).reduce((a, b) => a.add(b));
+    return texture(grain, at.mul(0.009).add(drift.mul(19)))
+      .x.sub(0.5)
+      .mul(size)
+      .mul(heave);
+  };
+  const at = positionLocal.xz;
+  surge.positionNode = positionLocal.add(vec3(0, lift(at), 0));
+  // Tilt the mesh normal by the slope of the heave, about one quad across.
+  const slopeAt = (step) => lift(at.add(step)).sub(lift(at.sub(step)));
+  const tilt = vec3(slopeAt(vec2(0.5, 0)), 0, slopeAt(vec2(0, 0.5)));
+  const facing = varying(normalLocal.sub(tilt.mul(normalLocal.y)).normalize());
+  surge.normalNode = transformNormalToView(facing).normalize();
   view.get(95).material = surge;
 }
 
