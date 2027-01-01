@@ -1,0 +1,357 @@
+//! phase: 6
+//! expect: output zip_errors
+// std/zip: explicit error handling for corrupt archives, CRC/size mismatches,
+// DEFLATE corruption and zip-bomb length spoofing (using spec-compliant
+// RFC 1951 BTYPE=00 stored blocks and illegal BTYPE=11 blocks so tests remain
+// identical under any RFC 1951 std/compress), and unsupported formats
+// (ZIP64, multi-disk, encryption, unsupported methods and flags).
+module t
+import "std/checksum"
+import "std/zip"
+
+func push_u16_le(buf: edit[Vec[u8]], v: u16) {
+    var tmp: [2]u8 = zero()
+    store_le[u16](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func push_u32_le(buf: edit[Vec[u8]], v: u32) {
+    var tmp: [4]u8 = zero()
+    store_le[u32](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+// make_rfc1951_stored_block creates a valid single-block RFC 1951 raw DEFLATE
+// stream (BFINAL=1, BTYPE=00) encoding data (len <= 65535).
+func make_rfc1951_stored_block(data: view[]u8) -> Vec[u8] {
+    buf := Vec[u8].new()
+    n := truncate[u16](len(data))
+    buf.push(1u8)
+    push_u16_le(buf, n)
+    push_u16_le(buf, n ^ 65535u16)
+    buf.extend(data)
+    return buf
+}
+
+// build_custom_entry builds a 1-entry archive with full control over raw header
+// fields so every error path can be exercised deterministically.
+func build_custom_entry(
+    name: view[]u8,
+    lfh_name: view[]u8,
+    payload: view[]u8,
+    method: u16,
+    lfh_method: u16,
+    flags: u16,
+    lfh_flags: u16,
+    crc: u32,
+    lfh_crc: u32,
+    comp_size: u32,
+    lfh_comp: u32,
+    uncomp_size: u32,
+    lfh_uncomp: u32,
+    lfh_extra: view[]u8,
+    cd_extra: view[]u8,
+    disk_start: u16,
+) -> Vec[u8] {
+    buf := Vec[u8].new()
+    push_u32_le(buf, 67324752u32) // PK\x03\x04
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, lfh_flags)
+    push_u16_le(buf, lfh_method)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, lfh_crc)
+    push_u32_le(buf, lfh_comp)
+    push_u32_le(buf, lfh_uncomp)
+    push_u16_le(buf, truncate[u16](len(lfh_name)))
+    push_u16_le(buf, truncate[u16](len(lfh_extra)))
+    buf.extend(lfh_name)
+    buf.extend(lfh_extra)
+    buf.extend(payload)
+
+    cd_off := truncate[u32](u64(buf.len()))
+    push_u32_le(buf, 33639248u32) // PK\x01\x02
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, flags)
+    push_u16_le(buf, method)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, crc)
+    push_u32_le(buf, comp_size)
+    push_u32_le(buf, uncomp_size)
+    push_u16_le(buf, truncate[u16](len(name)))
+    push_u16_le(buf, truncate[u16](len(cd_extra)))
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, disk_start)
+    push_u16_le(buf, 0u16)
+    push_u32_le(buf, 0u32)
+    push_u32_le(buf, 0u32)
+    buf.extend(name)
+    buf.extend(cd_extra)
+
+    cd_size := truncate[u32](u64(buf.len())) - cd_off
+    push_u32_le(buf, 101010256u32) // PK\x05\x06
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 1u16)
+    push_u16_le(buf, 1u16)
+    push_u32_le(buf, cd_size)
+    push_u32_le(buf, cd_off)
+    push_u16_le(buf, 0u16)
+    return buf
+}
+
+func make_eocd(disk_num: u16, cd_disk: u16, disk_entries: u16, total_entries: u16, cd_size: u32, cd_off: u32) -> Vec[u8] {
+    buf := Vec[u8].new()
+    push_u32_le(buf, 101010256u32)
+    push_u16_le(buf, disk_num)
+    push_u16_le(buf, cd_disk)
+    push_u16_le(buf, disk_entries)
+    push_u16_le(buf, total_entries)
+    push_u32_le(buf, cd_size)
+    push_u32_le(buf, cd_off)
+    push_u16_le(buf, 0u16)
+    return buf
+}
+
+func err_code(e: zip.Error) -> u64 {
+    match e {
+        InvalidArchive => return 1u64
+        InvalidCentralDirectory => return 2u64
+        InvalidLocalHeader => return 3u64
+        Truncated => return 4u64
+        SizeMismatch => return 5u64
+        CrcMismatch(exp, act) => return 6u64
+        LimitExceeded => return 7u64
+        InvalidName => return 8u64
+        EntryNotFound => return 9u64
+        IndexOutOfBounds => return 10u64
+        CompressFailed => return 11u64
+        DecompressFailed => return 12u64
+        UnsupportedZip64 => return 13u64
+        UnsupportedMultiDisk => return 14u64
+        UnsupportedEncrypted => return 15u64
+        UnsupportedMethod(c) => return 100u64 + u64(c)
+        UnsupportedFeature(f) => return 1000u64 + u64(f)
+    }
+}
+
+func expect_open_err(archive: view[]u8, want: u64) -> u64 {
+    match zip.open(archive) {
+        Ok(r) => return 1u64
+        Err(e) => {
+            if err_code(e) == want { return 0u64 }
+            return 1u64
+        }
+    }
+}
+
+func expect_read_err(archive: view[]u8, want: u64) -> u64 {
+    match zip.open(archive) {
+        Ok(r) => {
+            match r.read(archive, 0usize) {
+                Ok(v) => return 1u64
+                Err(e) => {
+                    if err_code(e) == want { return 0u64 }
+                    return 1u64
+                }
+            }
+        }
+        Err(e) => return 1u64
+    }
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func main() -> i32 {
+    // 1. Corrupt archive structure.
+    var struct_bad: u64 = 0u64
+    struct_bad = struct_bad + expect_open_err("", 1u64)
+    struct_bad = struct_bad + expect_open_err("not a zip archive at all!!", 1u64)
+
+    // Trailing garbage after valid EOCD -> InvalidArchive (1)
+    trailing := make_eocd(0u16, 0u16, 0u16, 0u16, 0u32, 0u32)
+    trailing.push(0u8)
+    struct_bad = struct_bad + expect_open_err(trailing.as_view(), 1u64)
+
+    // EOCD claiming 1 entry with cd_size=0 -> InvalidCentralDirectory (2)
+    bad_cd1 := make_eocd(0u16, 0u16, 1u16, 1u16, 0u32, 0u32)
+    struct_bad = struct_bad + expect_open_err(bad_cd1.as_view(), 2u64)
+
+    // EOCD claiming 0 entries with non-zero cd_size -> InvalidCentralDirectory (2)
+    bad_cd2 := Vec[u8].new()
+    push_u32_le(bad_cd2, 0u32)
+    eocd2 := make_eocd(0u16, 0u16, 0u16, 0u16, 4u32, 0u32)
+    bad_cd2.extend(eocd2.as_view())
+    struct_bad = struct_bad + expect_open_err(bad_cd2.as_view(), 2u64)
+
+    // Stored entry with compressed_size != uncompressed_size -> InvalidCentralDirectory (2)
+    bad_stored := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, checksum.crc32("hello"), checksum.crc32("hello"), 5u32, 5u32, 6u32, 6u32, "", "", 0u16)
+    struct_bad = struct_bad + expect_open_err(bad_stored.as_view(), 2u64)
+
+    // Corrupt LFH signature -> InvalidLocalHeader (3)
+    w_sig := zip.Writer.new()
+    match w_sig.add_stored("a.txt", "hello") { Ok(u) => {}; Err(e) => { struct_bad = struct_bad + 1u64 } }
+    match w_sig.finish() {
+        Ok(arch) => {
+            mutated := copy(arch)
+            with m := mutated.as_edit() { m[0usize] = 0u8 }
+            struct_bad = struct_bad + expect_read_err(mutated.as_view(), 3u64)
+
+            // Truncated slice passed to read -> Truncated (4)
+            match zip.open(arch.as_view()) {
+                Ok(r) => {
+                    match r.read(arch.as_view()[0usize:10usize], 0usize) {
+                        Ok(v) => { struct_bad = struct_bad + 1u64 }
+                        Err(e) => { if err_code(e) != 4u64 { struct_bad = struct_bad + 1u64 } }
+                    }
+                }
+                Err(e) => { struct_bad = struct_bad + 1u64 }
+            }
+        }
+        Err(e) => { struct_bad = struct_bad + 1u64 }
+    }
+
+    // LFH name mismatch, LFH CRC mismatch, LFH method mismatch, bit-3 non-zero mismatch -> InvalidLocalHeader (3)
+    c_hi := checksum.crc32("hello")
+    bad_lfh_name := build_custom_entry("a.txt", "b.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    struct_bad = struct_bad + expect_read_err(bad_lfh_name.as_view(), 3u64)
+
+    bad_lfh_crc := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi ^ 1u32, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    struct_bad = struct_bad + expect_read_err(bad_lfh_crc.as_view(), 3u64)
+
+    bad_lfh_meth := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 8u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    struct_bad = struct_bad + expect_read_err(bad_lfh_meth.as_view(), 3u64)
+
+    bad_dd_lfh := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 8u16, 8u16, c_hi, c_hi ^ 1u32, 5u32, 0u32, 5u32, 0u32, "", "", 0u16)
+    struct_bad = struct_bad + expect_read_err(bad_dd_lfh.as_view(), 3u64)
+    report("structure", struct_bad)
+
+    // 2. Integrity: CRC mismatch (Stored & Deflate), Deflate corrupt stream, size mismatch, zip bomb.
+    var integ_bad: u64 = 0u64
+
+    // Stored CRC mismatch with exact expected/actual check
+    bad_crc_stored := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi ^ 255u32, c_hi ^ 255u32, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    match zip.open(bad_crc_stored.as_view()) {
+        Ok(r) => {
+            match r.read(bad_crc_stored.as_view(), 0usize) {
+                Ok(v) => { integ_bad = integ_bad + 1u64 }
+                Err(e) => {
+                    match e {
+                        CrcMismatch(exp, act) => {
+                            if exp != (c_hi ^ 255u32) || act != c_hi { integ_bad = integ_bad + 1u64 }
+                        }
+                        _ => { integ_bad = integ_bad + 1u64 }
+                    }
+                }
+            }
+        }
+        Err(e) => { integ_bad = integ_bad + 1u64 }
+    }
+
+    // Deflate CRC mismatch using valid RFC 1951 BTYPE=00 block
+    def_hello := make_rfc1951_stored_block("hello")
+    dl := truncate[u32](u64(def_hello.len()))
+    bad_crc_def := build_custom_entry("d.txt", "d.txt", def_hello.as_view(), 8u16, 8u16, 0u16, 0u16, c_hi ^ 1u32, c_hi ^ 1u32, dl, dl, 5u32, 5u32, "", "", 0u16)
+    integ_bad = integ_bad + expect_read_err(bad_crc_def.as_view(), 6u64)
+
+    // Corrupt DEFLATE stream (illegal RFC 1951 BTYPE=11 -> byte 0x07) -> DecompressFailed (12)
+    var bad_stream: [1]u8 = [7u8]
+    corrupt_def := build_custom_entry("bad.bin", "bad.bin", bad_stream, 8u16, 8u16, 0u16, 0u16, 0u32, 0u32, 1u32, 1u32, 5u32, 5u32, "", "", 0u16)
+    integ_bad = integ_bad + expect_read_err(corrupt_def.as_view(), 12u64)
+
+    // DEFLATE size mismatch: stream decodes to 5 bytes, header claims 10 -> SizeMismatch (5)
+    short_def := build_custom_entry("short.txt", "short.txt", def_hello.as_view(), 8u16, 8u16, 0u16, 0u16, c_hi, c_hi, dl, dl, 10u32, 10u32, "", "", 0u16)
+    integ_bad = integ_bad + expect_read_err(short_def.as_view(), 5u64)
+
+    // DEFLATE zip bomb: stream decodes to 10 bytes, header lies and claims 2 -> DecompressFailed (12)
+    def_ten := make_rfc1951_stored_block("0123456789")
+    dtl := truncate[u32](u64(def_ten.len()))
+    bomb_def := build_custom_entry("bomb.txt", "bomb.txt", def_ten.as_view(), 8u16, 8u16, 0u16, 0u16, 0u32, 0u32, dtl, dtl, 2u32, 2u32, "", "", 0u16)
+    integ_bad = integ_bad + expect_read_err(bomb_def.as_view(), 12u64)
+
+    // DEFLATE 0-byte lying bomb: stream decodes to 10 bytes, header claims 0 -> DecompressFailed (12)
+    bomb_zero := build_custom_entry("bomb0.txt", "bomb0.txt", def_ten.as_view(), 8u16, 8u16, 0u16, 0u16, 0u32, 0u32, dtl, dtl, 0u32, 0u32, "", "", 0u16)
+    integ_bad = integ_bad + expect_read_err(bomb_zero.as_view(), 12u64)
+    report("integrity", integ_bad)
+
+    // 3. Explicit errors for unsupported formats.
+    var unsup_bad: u64 = 0u64
+
+    // ZIP64 EOCD locator (PK\x06\x07) immediately before EOCD -> UnsupportedZip64 (13)
+    z64_loc := Vec[u8].new()
+    push_u32_le(z64_loc, 117853008u32) // PK\x06\x07
+    var zi: usize = 0usize
+    while zi < 16usize { z64_loc.push(0u8); zi = zi + 1usize }
+    e0 := make_eocd(0u16, 0u16, 0u16, 0u16, 0u32, 0u32)
+    z64_loc.extend(e0.as_view())
+    unsup_bad = unsup_bad + expect_open_err(z64_loc.as_view(), 13u64)
+
+    // ZIP64 EOCD sentinels -> UnsupportedZip64 (13)
+    z64_eocd1 := make_eocd(0u16, 0u16, 65535u16, 65535u16, 0u32, 0u32)
+    unsup_bad = unsup_bad + expect_open_err(z64_eocd1.as_view(), 13u64)
+    z64_eocd2 := make_eocd(0u16, 0u16, 0u16, 0u16, 4294967295u32, 0u32)
+    unsup_bad = unsup_bad + expect_open_err(z64_eocd2.as_view(), 13u64)
+    z64_eocd3 := make_eocd(0u16, 0u16, 0u16, 0u16, 0u32, 4294967295u32)
+    unsup_bad = unsup_bad + expect_open_err(z64_eocd3.as_view(), 13u64)
+
+    // ZIP64 CDFH sentinel & extra field 0x0001 -> UnsupportedZip64 (13)
+    z64_cd := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 4294967295u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(z64_cd.as_view(), 13u64)
+
+    z64_extra := Vec[u8].new()
+    push_u16_le(z64_extra, 1u16) // 0x0001 ZIP64 extra
+    push_u16_le(z64_extra, 0u16)
+    z64_cd_extra := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", z64_extra.as_view(), 0u16)
+    unsup_bad = unsup_bad + expect_open_err(z64_cd_extra.as_view(), 13u64)
+    z64_lfh_extra := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, z64_extra.as_view(), "", 0u16)
+    unsup_bad = unsup_bad + expect_read_err(z64_lfh_extra.as_view(), 13u64)
+
+    // Multi-disk EOCD and CDFH -> UnsupportedMultiDisk (14)
+    md1 := make_eocd(1u16, 0u16, 0u16, 0u16, 0u32, 0u32)
+    unsup_bad = unsup_bad + expect_open_err(md1.as_view(), 14u64)
+    md2 := make_eocd(0u16, 1u16, 0u16, 0u16, 0u32, 0u32)
+    unsup_bad = unsup_bad + expect_open_err(md2.as_view(), 14u64)
+    md3 := make_eocd(0u16, 0u16, 0u16, 1u16, 0u32, 0u32)
+    unsup_bad = unsup_bad + expect_open_err(md3.as_view(), 14u64)
+    md_cd := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 1u16)
+    unsup_bad = unsup_bad + expect_open_err(md_cd.as_view(), 14u64)
+
+    // Encrypted archives (bit 0, bit 6, bit 13, WinZip AES method 99, AES extra 0x9901) -> UnsupportedEncrypted (15)
+    enc0 := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 1u16, 1u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(enc0.as_view(), 15u64)
+    enc6 := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 64u16, 64u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(enc6.as_view(), 15u64)
+    enc13 := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 8192u16, 8192u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(enc13.as_view(), 15u64)
+    enc_aes_m := build_custom_entry("a.txt", "a.txt", "hello", 99u16, 99u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(enc_aes_m.as_view(), 15u64)
+    aes_extra := Vec[u8].new()
+    push_u16_le(aes_extra, 39169u16) // 0x9901
+    push_u16_le(aes_extra, 0u16)
+    enc_aes_e := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", aes_extra.as_view(), 0u16)
+    unsup_bad = unsup_bad + expect_open_err(enc_aes_e.as_view(), 15u64)
+
+    // Unsupported compression methods -> UnsupportedMethod(code) (100 + code)
+    m_bzip2 := build_custom_entry("a.txt", "a.txt", "hello", 12u16, 12u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(m_bzip2.as_view(), 112u64)
+    m_lzma := build_custom_entry("a.txt", "a.txt", "hello", 14u16, 14u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(m_lzma.as_view(), 114u64)
+    m_zstd := build_custom_entry("a.txt", "a.txt", "hello", 93u16, 93u16, 0u16, 0u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(m_zstd.as_view(), 193u64)
+
+    // Unsupported flags (bit 4 enhanced deflate = 16, bit 5 patched data = 32) -> UnsupportedFeature(flags)
+    f_enh := build_custom_entry("a.txt", "a.txt", "hello", 8u16, 8u16, 16u16, 16u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(f_enh.as_view(), 1016u64)
+    f_patch := build_custom_entry("a.txt", "a.txt", "hello", 0u16, 0u16, 32u16, 32u16, c_hi, c_hi, 5u32, 5u32, 5u32, 5u32, "", "", 0u16)
+    unsup_bad = unsup_bad + expect_open_err(f_patch.as_view(), 1032u64)
+
+    report("unsupported", unsup_bad)
+    return 0i32
+}

@@ -1,0 +1,1088 @@
+// std/zip: pure-Kern in-memory reader and writer for classic (32-bit) ZIP
+// archives (PKWARE APPNOTE). Imported with `import "std/zip"`; every
+// declaration is exported (spec/types.md §1).
+//
+// Supports multi-file archives with Stored (method 0) and DEFLATE (method 8)
+// compression, IEEE CRC-32 verification via `std/checksum`, raw DEFLATE via
+// `std/compress`, configurable safety limits, and explicit errors for
+// unsupported formats (ZIP64, multi-disk, encryption, unsupported methods and
+// flags). Nothing here touches the filesystem or uses `unsafe`.
+//
+//     w := zip.Writer.new()
+//     w.add_stored("hello.txt", "hello world\n")?
+//     w.add_deflate("notes.txt", "repeated repeated repeated")?
+//     archive := w.finish()?
+//
+//     r := zip.open(archive.as_view())?
+//     for e in r.entries() {
+//         // inspect e.name(), e.uncompressed_size(), e.crc32(), ...
+//     }
+//     bytes := r.read_name(archive.as_view(), "hello.txt")?
+module zip
+
+import "std/checksum"
+import "std/compress"
+import "std/str"
+
+// Classic ZIP record signatures (little-endian u32).
+const sig_lfh: u32 = 67324752u32            // 0x04034b50 "PK\x03\x04" Local File Header
+const sig_cdfh: u32 = 33639248u32           // 0x02014b50 "PK\x01\x02" Central Directory File Header
+const sig_eocd: u32 = 101010256u32          // 0x06054b50 "PK\x05\x06" End of Central Directory
+const sig_zip64_locator: u32 = 117853008u32 // 0x07064b50 "PK\x06\x07" ZIP64 EOCD Locator
+
+// Fixed header byte lengths.
+const lfh_fixed_len: usize = 30usize
+const cdfh_fixed_len: usize = 46usize
+const eocd_fixed_len: usize = 22usize
+const zip64_locator_len: usize = 20usize
+
+// Classic 32-bit ZIP format bounds (0xFFFF and 0xFFFFFFFF are ZIP64 sentinels).
+const max_classic_entries: usize = 65534usize
+const max_classic_u16: usize = 65535usize
+const max_classic_u32: u32 = 4294967294u32 // 0xFFFFFFFE
+const zip64_u16_sentinel: u16 = 65535u16   // 0xFFFF
+const zip64_u32_sentinel: u32 = 4294967295u32 // 0xFFFFFFFF
+
+// Compression method codes.
+const method_stored: u16 = 0u16
+const method_deflate: u16 = 8u16
+const method_winzip_aes: u16 = 99u16
+
+// General-purpose bit flags.
+const flag_encrypted: u16 = 1u16          // 0x0001 traditional PKWARE encryption
+const flag_data_descriptor: u16 = 8u16    // 0x0008 CRC and sizes in trailing descriptor
+const flag_enhanced_deflate: u16 = 16u16  // 0x0010 reserved for enhanced deflating
+const flag_patched_data: u16 = 32u16      // 0x0020 compressed patched data
+const flag_strong_encrypted: u16 = 64u16  // 0x0040 strong encryption
+const flag_utf8: u16 = 2048u16            // 0x0800 UTF-8 filename and comment (EFS)
+const flag_cd_encrypted: u16 = 8192u16    // 0x2000 central directory encrypted
+
+const flag_any_encrypted: u16 = 8257u16   // 0x2041 = bit 0 | bit 6 | bit 13
+const flag_unsupported_feat: u16 = 48u16  // 0x0030 = bit 4 | bit 5
+
+// Extra field header IDs checked for unsupported formats.
+const extra_id_zip64: u16 = 1u16          // 0x0001 ZIP64 extended information
+const extra_id_winzip_aes: u16 = 39169u16 // 0x9901 WinZip AE-x encryption
+
+// Version constants written by Writer.
+const version_made_by_dos: u16 = 20u16    // ZIP 2.0, MS-DOS/FAT compatible
+const version_needed_stored: u16 = 10u16  // 1.0
+const version_needed_deflate: u16 = 20u16 // 2.0
+
+// Default MS-DOS timestamp: 1980-01-01 00:00:00 (minimum valid DOS date).
+const default_dos_time: u16 = 0u16
+const default_dos_date: u16 = 33u16       // 0x0021
+const dos_attr_dir: u32 = 16u32           // 0x10 MS-DOS directory attribute
+
+// Default Reader safety limits to protect against untrusted archives.
+const default_max_entries: usize = 10000usize
+const default_max_entry_size: usize = 67108864usize   // 64 MiB
+const default_max_total_size: usize = 268435456usize  // 256 MiB
+const default_max_name_len: usize = 4096usize
+const default_max_comment_len: usize = 65535usize
+const default_max_extra_len: usize = 65535usize
+
+// Method selects how an entry's payload is stored in the archive.
+union Method {
+    Stored   // method 0: uncompressed bytes
+    Deflate  // method 8: raw RFC 1951 DEFLATE stream
+}
+
+impl Method {
+    // code returns the 16-bit ZIP compression method identifier.
+    func code(view self) -> u16 {
+        match self {
+            Stored => return method_stored
+            Deflate => return method_deflate
+        }
+    }
+
+    // from_code converts a 16-bit ZIP compression method code into a Method,
+    // returning None for methods other than Stored (0) and Deflate (8).
+    func from_code(code: u16) -> Option[Method] {
+        if code == method_stored { return Some(Method.Stored) }
+        if code == method_deflate { return Some(Method.Deflate) }
+        return None
+    }
+}
+
+// Error describes why reading, validating, or writing a ZIP archive failed.
+union Error {
+    InvalidArchive
+    InvalidCentralDirectory
+    InvalidLocalHeader
+    Truncated
+    SizeMismatch
+    CrcMismatch(expected: u32, actual: u32)
+    LimitExceeded
+    InvalidName
+    EntryNotFound
+    IndexOutOfBounds
+    CompressFailed
+    DecompressFailed
+    UnsupportedZip64
+    UnsupportedMultiDisk
+    UnsupportedEncrypted
+    UnsupportedMethod(code: u16)
+    UnsupportedFeature(flags: u16)
+}
+
+// Limits bounds the entry count, metadata sizes, and uncompressed byte totals
+// accepted by Reader or enforced by Writer.with_limits.
+struct Limits {
+    max_entries: usize
+    max_entry_size: usize
+    max_total_size: usize
+    max_name_len: usize
+    max_comment_len: usize
+    max_extra_len: usize
+}
+
+impl Limits {
+    // default returns conservative limits suitable for untrusted archives:
+    // up to 10,000 entries, 64 MiB per entry, 256 MiB total uncompressed,
+    // 4,096-byte names, and 65,535-byte comments and extra fields.
+    func default() -> Limits {
+        return Limits {
+            max_entries: default_max_entries,
+            max_entry_size: default_max_entry_size,
+            max_total_size: default_max_total_size,
+            max_name_len: default_max_name_len,
+            max_comment_len: default_max_comment_len,
+            max_extra_len: default_max_extra_len,
+        }
+    }
+
+    // classic returns limits equal to the maximum values representable by
+    // the classic 32-bit ZIP format.
+    func classic() -> Limits {
+        max_usize := wrapping_sub(0usize, 1usize)
+        var max_entry: usize = max_usize
+        if u64(max_usize) > u64(max_classic_u32) {
+            max_entry = usize(max_classic_u32)
+        }
+        return Limits {
+            max_entries: max_classic_entries,
+            max_entry_size: max_entry,
+            max_total_size: max_usize,
+            max_name_len: max_classic_u16,
+            max_comment_len: max_classic_u16,
+            max_extra_len: max_classic_u16,
+        }
+    }
+}
+
+// default_limits returns Limits.default().
+func default_limits() -> Limits { return Limits.default() }
+
+// dos_date encodes a calendar date (year 1980..=2107, month 1..=12, day 1..=31)
+// into a packed 16-bit MS-DOS date field, or returns None if out of range.
+func dos_date(year: u16, month: u8, day: u8) -> Option[u16] {
+    if year < 1980u16 || year > 2107u16 { return None }
+    if month < 1u8 || month > 12u8 { return None }
+    if day < 1u8 || day > 31u8 { return None }
+    y := (year - 1980u16) << 9u32
+    m := u16(month) << 5u32
+    return Some(y | m | u16(day))
+}
+
+// dos_time encodes a wall-clock time (hour 0..=23, minute 0..=59, second 0..=59)
+// into a packed 16-bit MS-DOS time field (2-second resolution), or returns None
+// if out of range.
+func dos_time(hour: u8, minute: u8, second: u8) -> Option[u16] {
+    if hour > 23u8 || minute > 59u8 || second > 59u8 { return None }
+    h := u16(hour) << 11u32
+    m := u16(minute) << 5u32
+    s := u16(second >> 1u32)
+    return Some(h | m | s)
+}
+
+// EntryOptions configures compression and metadata for an entry added to Writer.
+struct EntryOptions {
+    method: Method
+    mod_time: u16
+    mod_date: u16
+    external_attrs: u32
+}
+
+impl EntryOptions {
+    func stored() -> EntryOptions {
+        return EntryOptions {
+            method: Method.Stored,
+            mod_time: default_dos_time,
+            mod_date: default_dos_date,
+            external_attrs: 0u32,
+        }
+    }
+
+    func deflate() -> EntryOptions {
+        return EntryOptions {
+            method: Method.Deflate,
+            mod_time: default_dos_time,
+            mod_date: default_dos_date,
+            external_attrs: 0u32,
+        }
+    }
+}
+
+// Entry describes one member in a classic ZIP archive's Central Directory.
+struct Entry nocopy {
+    name_str: str.String
+    comment_str: str.String
+    entry_method: Method
+    entry_flags: u16
+    entry_mod_time: u16
+    entry_mod_date: u16
+    entry_crc32: u32
+    entry_compressed_size: u32
+    entry_uncompressed_size: u32
+    entry_external_attrs: u32
+    entry_local_header_offset: u32
+}
+
+impl Entry {
+    // name borrows the entry's raw filename bytes.
+    func name(view self) -> view[]u8 { return self.name_str.as_view() }
+
+    // comment borrows the entry's raw comment bytes.
+    func comment(view self) -> view[]u8 { return self.comment_str.as_view() }
+
+    // method returns the entry's compression method (Stored or Deflate).
+    func method(view self) -> Method { return self.entry_method }
+
+    // flags returns the entry's general-purpose bit flag from the Central Directory.
+    func flags(view self) -> u16 { return self.entry_flags }
+
+    // mod_time returns the packed MS-DOS modification time.
+    func mod_time(view self) -> u16 { return self.entry_mod_time }
+
+    // mod_date returns the packed MS-DOS modification date.
+    func mod_date(view self) -> u16 { return self.entry_mod_date }
+
+    // crc32 returns the entry's declared IEEE CRC-32 checksum.
+    func crc32(view self) -> u32 { return self.entry_crc32 }
+
+    // compressed_size returns the entry's compressed byte count.
+    func compressed_size(view self) -> u32 { return self.entry_compressed_size }
+
+    // uncompressed_size returns the entry's uncompressed byte count.
+    func uncompressed_size(view self) -> u32 { return self.entry_uncompressed_size }
+
+    // external_attrs returns the entry's external file attributes.
+    func external_attrs(view self) -> u32 { return self.entry_external_attrs }
+
+    // local_header_offset returns the byte offset of the entry's Local File Header.
+    func local_header_offset(view self) -> u32 { return self.entry_local_header_offset }
+
+    // is_dir reports whether the entry name ends with '/'.
+    func is_dir(view self) -> bool {
+        with n := self.name_str.as_view() {
+            return len(n) > 0usize && n[len(n) - 1usize] == 47u8
+        }
+    }
+
+    // is_utf8 reports whether the UTF-8 language encoding flag (bit 11) is set.
+    func is_utf8(view self) -> bool { return (self.entry_flags & flag_utf8) != 0u16 }
+}
+
+// ---- Checked arithmetic & binary helpers ----
+
+func add_checked(a: usize, b: usize) -> Result[usize, Error] {
+    match checked_add(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.LimitExceeded)
+    }
+}
+
+func push_u16_le(buf: edit[Vec[u8]], v: u16) {
+    var tmp: [2]u8 = zero()
+    store_le[u16](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func push_u32_le(buf: edit[Vec[u8]], v: u32) {
+    var tmp: [4]u8 = zero()
+    store_le[u32](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func has_non_ascii(s: view[]u8) -> bool {
+    for b in s {
+        if b >= 128u8 { return true }
+    }
+    return false
+}
+
+func has_nul(s: view[]u8) -> bool {
+    for b in s {
+        if b == 0u8 { return true }
+    }
+    return false
+}
+
+func check_flags(flags: u16) -> Result[(), Error] {
+    if (flags & flag_any_encrypted) != 0u16 {
+        return Err(Error.UnsupportedEncrypted)
+    }
+    if (flags & flag_unsupported_feat) != 0u16 {
+        return Err(Error.UnsupportedFeature(flags))
+    }
+    return Ok(())
+}
+
+func decode_method(code: u16) -> Result[Method, Error] {
+    if code == method_stored { return Ok(Method.Stored) }
+    if code == method_deflate { return Ok(Method.Deflate) }
+    if code == method_winzip_aes { return Err(Error.UnsupportedEncrypted) }
+    return Err(Error.UnsupportedMethod(code))
+}
+
+// scan_extra_unsupported checks extra-field sub-blocks for ZIP64 (0x0001) and
+// WinZip AES (0x9901) tags so those formats report explicit unsupported errors.
+func scan_extra_unsupported(extra: view[]u8) -> Result[(), Error] {
+    var p: usize = 0usize
+    n := len(extra)
+    while n - p >= 4usize {
+        tag := load_le[u16](extra, p)
+        sz := usize(load_le[u16](extra, p + 2usize))
+        p = p + 4usize
+        if tag == extra_id_zip64 { return Err(Error.UnsupportedZip64) }
+        if tag == extra_id_winzip_aes { return Err(Error.UnsupportedEncrypted) }
+        if sz > n - p { break }
+        p = p + sz
+    }
+    return Ok(())
+}
+
+// ---- Reader ----
+
+// Reader holds the parsed Central Directory index of a classic ZIP archive.
+// Because Kern structs cannot hold byte views, read methods take the same
+// archive slice that was passed to open; every read re-validates bounds, local
+// header consistency, size limits, and CRC-32 against that slice.
+struct Reader nocopy {
+    entry_list: Vec[Entry]
+    archive_comment: str.String
+    cd_offset: usize
+    limits: Limits
+}
+
+// find_eocd locates the End of Central Directory record at the end of archive.
+// It scans backwards up to 22 + 65535 bytes so archive comments are handled,
+// prefers a candidate whose Central Directory pointer or ZIP64/multi-disk
+// markers validate, and rejects trailing garbage after the EOCD comment.
+func find_eocd(archive: view[]u8) -> Result[usize, Error] {
+    n := len(archive)
+    if n < eocd_fixed_len { return Err(Error.InvalidArchive) }
+
+    max_window := eocd_fixed_len + max_classic_u16
+    var min_pos: usize = 0usize
+    if n > max_window { min_pos = n - max_window }
+
+    var pos: usize = n - eocd_fixed_len
+    var found_any: bool = false
+    var first_pos: usize = 0usize
+    var found_special: bool = false
+    var special_pos: usize = 0usize
+
+    while true {
+        if pos + 4usize <= n && load_le[u32](archive, pos) == sig_eocd {
+            if pos + eocd_fixed_len <= n {
+                comment_len := usize(load_le[u16](archive, pos + 20usize))
+                if comment_len == n - pos - eocd_fixed_len {
+                    if !found_any {
+                        found_any = true
+                        first_pos = pos
+                    }
+                    // Check for ZIP64 locator immediately before this EOCD.
+                    if pos >= zip64_locator_len && load_le[u32](archive, pos - zip64_locator_len) == sig_zip64_locator {
+                        if !found_special {
+                            found_special = true
+                            special_pos = pos
+                        }
+                    } else {
+                        disk_num := load_le[u16](archive, pos + 4usize)
+                        cd_disk := load_le[u16](archive, pos + 6usize)
+                        disk_entries := load_le[u16](archive, pos + 8usize)
+                        total_entries := load_le[u16](archive, pos + 10usize)
+                        cd_size := load_le[u32](archive, pos + 12usize)
+                        cd_offset := load_le[u32](archive, pos + 16usize)
+
+                        if disk_num == zip64_u16_sentinel || cd_disk == zip64_u16_sentinel || disk_entries == zip64_u16_sentinel || total_entries == zip64_u16_sentinel || cd_size == zip64_u32_sentinel || cd_offset == zip64_u32_sentinel || disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+                            if !found_special {
+                                found_special = true
+                                special_pos = pos
+                            }
+                        } else {
+                            // Confirm the Central Directory sits right before this EOCD.
+                            cd_off := usize(cd_offset)
+                            cd_sz := usize(cd_size)
+                            if cd_off <= pos && cd_sz == pos - cd_off {
+                                if total_entries == 0u16 {
+                                    if cd_sz == 0usize { return Ok(pos) }
+                                } else if cd_sz >= cdfh_fixed_len && cd_off + 4usize <= n && load_le[u32](archive, cd_off) == sig_cdfh {
+                                    return Ok(pos)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pos == min_pos { break }
+        pos = pos - 1usize
+    }
+
+    if found_special { return Ok(special_pos) }
+    if found_any { return Ok(first_pos) }
+    return Err(Error.InvalidArchive)
+}
+
+impl Reader {
+    // open parses and validates a classic ZIP archive's Central Directory using
+    // Limits.default().
+    func open(archive: view[]u8) -> Result[Reader, Error] {
+        return Reader.open_with_limits(archive, Limits.default())
+    }
+
+    // open_with_limits parses and validates a classic ZIP archive's Central
+    // Directory enforcing limits on entry count, sizes, and metadata lengths.
+    func open_with_limits(archive: view[]u8, limits: Limits) -> Result[Reader, Error] {
+        n := len(archive)
+        eocd_pos := find_eocd(archive)?
+        if eocd_pos + eocd_fixed_len > n { return Err(Error.InvalidArchive) }
+
+        // Reject ZIP64 archives explicitly via locator immediately before EOCD.
+        if eocd_pos >= zip64_locator_len && load_le[u32](archive, eocd_pos - zip64_locator_len) == sig_zip64_locator {
+            return Err(Error.UnsupportedZip64)
+        }
+
+        disk_num := load_le[u16](archive, eocd_pos + 4usize)
+        cd_disk := load_le[u16](archive, eocd_pos + 6usize)
+        disk_entries := load_le[u16](archive, eocd_pos + 8usize)
+        total_entries := load_le[u16](archive, eocd_pos + 10usize)
+        cd_size_u32 := load_le[u32](archive, eocd_pos + 12usize)
+        cd_offset_u32 := load_le[u32](archive, eocd_pos + 16usize)
+        comment_len := usize(load_le[u16](archive, eocd_pos + 20usize))
+
+        // Check ZIP64 sentinels first so ZIP64 archives never masquerade as multi-disk or corrupt.
+        if disk_num == zip64_u16_sentinel || cd_disk == zip64_u16_sentinel || disk_entries == zip64_u16_sentinel || total_entries == zip64_u16_sentinel || cd_size_u32 == zip64_u32_sentinel || cd_offset_u32 == zip64_u32_sentinel {
+            return Err(Error.UnsupportedZip64)
+        }
+        if disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+            return Err(Error.UnsupportedMultiDisk)
+        }
+
+        comment_start := eocd_pos + eocd_fixed_len
+        if comment_len != n - comment_start {
+            return Err(Error.InvalidArchive)
+        }
+        if comment_len > limits.max_comment_len {
+            return Err(Error.LimitExceeded)
+        }
+
+        count := usize(total_entries)
+        var max_entries: usize = limits.max_entries
+        if max_entries > max_classic_entries { max_entries = max_classic_entries }
+        if count > max_entries {
+            return Err(Error.LimitExceeded)
+        }
+
+        cd_offset := usize(cd_offset_u32)
+        cd_size := usize(cd_size_u32)
+        cd_end := add_checked(cd_offset, cd_size)?
+        if cd_end != eocd_pos {
+            return Err(Error.InvalidCentralDirectory)
+        }
+        match checked_mul(count, cdfh_fixed_len) {
+            Some(min_cd_size) => {
+                if cd_size < min_cd_size {
+                    return Err(Error.InvalidCentralDirectory)
+                }
+            }
+            None => return Err(Error.InvalidCentralDirectory)
+        }
+
+        entries := Vec[Entry].with_capacity(count)
+        var pos: usize = cd_offset
+        var total_uncompressed: usize = 0usize
+        var idx: usize = 0usize
+
+        while idx < count {
+            if cd_end - pos < cdfh_fixed_len {
+                return Err(Error.InvalidCentralDirectory)
+            }
+            if load_le[u32](archive, pos) != sig_cdfh {
+                return Err(Error.InvalidCentralDirectory)
+            }
+
+            ver_needed := load_le[u16](archive, pos + 6usize)
+            flags := load_le[u16](archive, pos + 8usize)
+            method_code := load_le[u16](archive, pos + 10usize)
+            mod_time := load_le[u16](archive, pos + 12usize)
+            mod_date := load_le[u16](archive, pos + 14usize)
+            crc := load_le[u32](archive, pos + 16usize)
+            comp_size := load_le[u32](archive, pos + 20usize)
+            uncomp_size := load_le[u32](archive, pos + 24usize)
+            name_len := usize(load_le[u16](archive, pos + 28usize))
+            extra_len := usize(load_le[u16](archive, pos + 30usize))
+            entry_comment_len := usize(load_le[u16](archive, pos + 32usize))
+            disk_start := load_le[u16](archive, pos + 34usize)
+            external_attrs := load_le[u32](archive, pos + 38usize)
+            lfh_offset := load_le[u32](archive, pos + 42usize)
+
+            // Check ZIP64 markers (sentinels or version needed 4.5) and multi-disk first.
+            if (ver_needed & 255u16) == 45u16 || comp_size == zip64_u32_sentinel || uncomp_size == zip64_u32_sentinel || lfh_offset == zip64_u32_sentinel || disk_start == zip64_u16_sentinel {
+                return Err(Error.UnsupportedZip64)
+            }
+            if disk_start != 0u16 {
+                return Err(Error.UnsupportedMultiDisk)
+            }
+
+            check_flags(flags)?
+            method := decode_method(method_code)?
+
+            var_pos := pos + cdfh_fixed_len
+            name_end := add_checked(var_pos, name_len)?
+            extra_end := add_checked(name_end, extra_len)?
+            rec_end := add_checked(extra_end, entry_comment_len)?
+            if rec_end > cd_end {
+                return Err(Error.InvalidCentralDirectory)
+            }
+
+            // Scan extra fields for ZIP64 or WinZip AES even when sizes are small.
+            if extra_len > 0usize {
+                scan_extra_unsupported(archive[name_end:extra_end])?
+            }
+
+            // Enforce configured limits.
+            if name_len > limits.max_name_len || extra_len > limits.max_extra_len || entry_comment_len > limits.max_comment_len {
+                return Err(Error.LimitExceeded)
+            }
+            uncomp_usize := usize(uncomp_size)
+            if uncomp_usize > limits.max_entry_size {
+                return Err(Error.LimitExceeded)
+            }
+            next_total := add_checked(total_uncompressed, uncomp_usize)?
+            if next_total > limits.max_total_size {
+                return Err(Error.LimitExceeded)
+            }
+            total_uncompressed = next_total
+
+            // Stored entries must have identical compressed and uncompressed sizes.
+            match method {
+                Stored => {
+                    if comp_size != uncomp_size {
+                        return Err(Error.InvalidCentralDirectory)
+                    }
+                }
+                Deflate => { }
+            }
+
+            // Verify local header and payload bounds lie strictly before the Central Directory.
+            lfh_off_usize := usize(lfh_offset)
+            min_lfh_end := add_checked(lfh_off_usize, lfh_fixed_len)?
+            min_payload_end := add_checked(min_lfh_end, usize(comp_size))?
+            if min_payload_end > cd_offset {
+                return Err(Error.InvalidCentralDirectory)
+            }
+
+            entry := Entry {
+                name_str: str.String.from(archive[var_pos:name_end]),
+                comment_str: str.String.from(archive[extra_end:rec_end]),
+                entry_method: method,
+                entry_flags: flags,
+                entry_mod_time: mod_time,
+                entry_mod_date: mod_date,
+                entry_crc32: crc,
+                entry_compressed_size: comp_size,
+                entry_uncompressed_size: uncomp_size,
+                entry_external_attrs: external_attrs,
+                entry_local_header_offset: lfh_offset,
+            }
+            entries.push(entry)
+            pos = rec_end
+            idx = idx + 1usize
+        }
+
+        if pos != cd_end {
+            return Err(Error.InvalidCentralDirectory)
+        }
+
+        return Ok(Reader {
+            entry_list: entries,
+            archive_comment: str.String.from(archive[comment_start:n]),
+            cd_offset: cd_offset,
+            limits: limits,
+        })
+    }
+
+    // len returns the number of entries in the archive.
+    func len(view self) -> usize { return self.entry_list.len() }
+
+    // is_empty reports whether the archive has zero entries.
+    func is_empty(view self) -> bool { return self.entry_list.len() == 0usize }
+
+    // comment borrows the archive-level comment bytes.
+    func comment(view self) -> view[]u8 { return self.archive_comment.as_view() }
+
+    // entries borrows a slice view of all entries in Central Directory order.
+    func entries(view self) -> view[]Entry { return self.entry_list.as_view() }
+
+    // entry borrows entry at index (traps bounds if index >= self.len(),
+    // matching Vec.get). Check index < self.len() or iterate self.entries().
+    func entry(view self, index: usize) -> view[Entry] {
+        return self.entry_list.get(index)
+    }
+
+    // find returns the index of the first entry whose name equals name.
+    func find(view self, name: view[]u8) -> Option[usize] {
+        var i: usize = 0usize
+        n := self.entry_list.len()
+        while i < n {
+            with e := self.entry_list.get(i) {
+                if str.equal(e.name(), name) { return Some(i) }
+            }
+            i = i + 1usize
+        }
+        return None
+    }
+
+    // read extracts and CRC-verifies entry index from archive, enforcing the
+    // Reader's configured max_entry_size limit.
+    func read(view self, archive: view[]u8, index: usize) -> Result[Vec[u8], Error] {
+        return self.read_with_limit(archive, index, self.limits.max_entry_size)
+    }
+
+    // read_with_limit extracts and CRC-verifies entry index from archive,
+    // enforcing max_size as the uncompressed byte limit for this read.
+    func read_with_limit(view self, archive: view[]u8, index: usize, max_size: usize) -> Result[Vec[u8], Error] {
+        if index >= self.entry_list.len() {
+            return Err(Error.IndexOutOfBounds)
+        }
+        with e := self.entry_list.get(index) {
+            return read_entry_bytes(archive, self.cd_offset, self.limits.max_extra_len, e, max_size)
+        }
+    }
+
+    // read_name finds the first entry named name and extracts its bytes using
+    // the Reader's configured max_entry_size limit.
+    func read_name(view self, archive: view[]u8, name: view[]u8) -> Result[Vec[u8], Error] {
+        return self.read_name_with_limit(archive, name, self.limits.max_entry_size)
+    }
+
+    // read_name_with_limit finds the first entry named name and extracts its
+    // bytes enforcing max_size as the uncompressed byte limit for this read.
+    func read_name_with_limit(view self, archive: view[]u8, name: view[]u8, max_size: usize) -> Result[Vec[u8], Error] {
+        match self.find(name) {
+            Some(idx) => return self.read_with_limit(archive, idx, max_size)
+            None => return Err(Error.EntryNotFound)
+        }
+    }
+}
+
+// read_entry_bytes validates the Local File Header for e inside archive,
+// extracts or inflates its payload within max_size, checks the exact
+// uncompressed length, and verifies IEEE CRC-32.
+func read_entry_bytes(archive: view[]u8, cd_offset: usize, max_extra_len: usize, e: view[Entry], max_size: usize) -> Result[Vec[u8], Error] {
+    n := len(archive)
+    lfh_off := usize(e.entry_local_header_offset)
+    lfh_var := add_checked(lfh_off, lfh_fixed_len)?
+    if lfh_var > n { return Err(Error.Truncated) }
+    if lfh_var > cd_offset { return Err(Error.InvalidLocalHeader) }
+
+    if load_le[u32](archive, lfh_off) != sig_lfh {
+        return Err(Error.InvalidLocalHeader)
+    }
+
+    lfh_ver := load_le[u16](archive, lfh_off + 4usize)
+    lfh_flags := load_le[u16](archive, lfh_off + 6usize)
+    lfh_method := load_le[u16](archive, lfh_off + 8usize)
+    lfh_crc := load_le[u32](archive, lfh_off + 14usize)
+    lfh_comp := load_le[u32](archive, lfh_off + 18usize)
+    lfh_uncomp := load_le[u32](archive, lfh_off + 22usize)
+    lfh_name_len := usize(load_le[u16](archive, lfh_off + 26usize))
+    lfh_extra_len := usize(load_le[u16](archive, lfh_off + 28usize))
+
+    if (lfh_ver & 255u16) == 45u16 || lfh_comp == zip64_u32_sentinel || lfh_uncomp == zip64_u32_sentinel {
+        return Err(Error.UnsupportedZip64)
+    }
+    check_flags(lfh_flags)?
+    if lfh_method != e.entry_method.code() {
+        return Err(Error.InvalidLocalHeader)
+    }
+    if (lfh_flags & flag_data_descriptor) != (e.entry_flags & flag_data_descriptor) {
+        return Err(Error.InvalidLocalHeader)
+    }
+
+    has_dd := (lfh_flags & flag_data_descriptor) != 0u16
+    if !has_dd {
+        if lfh_crc != e.entry_crc32 || lfh_comp != e.entry_compressed_size || lfh_uncomp != e.entry_uncompressed_size {
+            return Err(Error.InvalidLocalHeader)
+        }
+    } else {
+        if (lfh_crc != 0u32 && lfh_crc != e.entry_crc32) || (lfh_comp != 0u32 && lfh_comp != e.entry_compressed_size) || (lfh_uncomp != 0u32 && lfh_uncomp != e.entry_uncompressed_size) {
+            return Err(Error.InvalidLocalHeader)
+        }
+    }
+
+    name_end := add_checked(lfh_var, lfh_name_len)?
+    data_start := add_checked(name_end, lfh_extra_len)?
+    if data_start > n { return Err(Error.Truncated) }
+    if data_start > cd_offset { return Err(Error.InvalidLocalHeader) }
+
+    if lfh_extra_len > 0usize {
+        scan_extra_unsupported(archive[name_end:data_start])?
+    }
+    if lfh_extra_len > max_extra_len {
+        return Err(Error.LimitExceeded)
+    }
+    if !str.equal(archive[lfh_var:name_end], e.name()) {
+        return Err(Error.InvalidLocalHeader)
+    }
+
+    comp_len := usize(e.entry_compressed_size)
+    uncomp_len := usize(e.entry_uncompressed_size)
+    data_end := add_checked(data_start, comp_len)?
+    if data_end > n { return Err(Error.Truncated) }
+    if data_end > cd_offset { return Err(Error.InvalidLocalHeader) }
+
+    if uncomp_len > max_size {
+        return Err(Error.LimitExceeded)
+    }
+
+    var decoded_buf: Vec[u8] = Vec[u8].new()
+
+    match e.entry_method {
+        Stored => {
+            if comp_len != uncomp_len {
+                return Err(Error.InvalidLocalHeader)
+            }
+            decoded_buf = Vec[u8].with_capacity(uncomp_len)
+            decoded_buf.extend(archive[data_start:data_end])
+        }
+        Deflate => {
+            // Bound inflation tightly to the declared uncompressed size (already <= max_size).
+            match compress.inflate(archive[data_start:data_end], uncomp_len) {
+                Ok(decoded) => { decoded_buf = decoded }
+                Err(err) => { return Err(Error.DecompressFailed) }
+            }
+            if decoded_buf.len() != uncomp_len {
+                return Err(Error.SizeMismatch)
+            }
+        }
+    }
+
+    actual_crc := checksum.crc32(decoded_buf.as_view())
+    if actual_crc != e.entry_crc32 {
+        return Err(Error.CrcMismatch(e.entry_crc32, actual_crc))
+    }
+    return Ok(decoded_buf)
+}
+
+// open is a convenience wrapper for Reader.open(archive).
+func open(archive: view[]u8) -> Result[Reader, Error] {
+    return Reader.open(archive)
+}
+
+// open_with_limits is a convenience wrapper for Reader.open_with_limits.
+func open_with_limits(archive: view[]u8, limits: Limits) -> Result[Reader, Error] {
+    return Reader.open_with_limits(archive, limits)
+}
+
+// ---- Writer ----
+
+struct WriterEntry nocopy {
+    name: str.String
+    entry_comment: str.String
+    method: Method
+    flags: u16
+    mod_time: u16
+    mod_date: u16
+    crc32: u32
+    compressed_size: u32
+    uncompressed_size: u32
+    external_attrs: u32
+    local_header_offset: u32
+}
+
+// Writer builds a classic (32-bit) ZIP archive in memory. Every add method
+// validates names, comments, compression, and classic 32-bit offset/size limits
+// before mutating the buffer, so a failed call leaves the Writer unchanged.
+struct Writer nocopy {
+    buf: Vec[u8]
+    entries: Vec[WriterEntry]
+    archive_comment: str.String
+    limits: Limits
+    total_uncompressed: usize
+    cd_size: usize
+}
+
+impl Writer {
+    // new creates a Writer enforcing classic 32-bit ZIP limits.
+    func new() -> Writer {
+        return Writer.with_limits(Limits.classic())
+    }
+
+    // with_limits creates a Writer enforcing limits (always capped by classic
+    // 32-bit ZIP bounds).
+    func with_limits(limits: Limits) -> Writer {
+        return Writer {
+            buf: Vec[u8].new(),
+            entries: Vec[WriterEntry].new(),
+            archive_comment: str.String.new(),
+            limits: limits,
+            total_uncompressed: 0usize,
+            cd_size: 0usize,
+        }
+    }
+
+    // len returns the number of entries added so far.
+    func len(view self) -> usize { return self.entries.len() }
+
+    // set_comment sets the archive-level comment written into the EOCD record.
+    func set_comment(edit self, comment: view[]u8) -> Result[(), Error] {
+        if len(comment) > max_classic_u16 || len(comment) > self.limits.max_comment_len {
+            return Err(Error.LimitExceeded)
+        }
+        self.archive_comment = str.String.from(comment)
+        return Ok(())
+    }
+
+    // add_stored appends an uncompressed (Method.Stored) entry.
+    func add_stored(edit self, name: view[]u8, data: view[]u8) -> Result[(), Error] {
+        return self.add_with_options(name, data, EntryOptions.stored(), "")
+    }
+
+    // add_deflate appends a DEFLATE-compressed (Method.Deflate) entry.
+    func add_deflate(edit self, name: view[]u8, data: view[]u8) -> Result[(), Error] {
+        return self.add_with_options(name, data, EntryOptions.deflate(), "")
+    }
+
+    // add appends an entry with the given compression method and default metadata.
+    func add(edit self, name: view[]u8, data: view[]u8, method: Method) -> Result[(), Error] {
+        var opts: EntryOptions = EntryOptions.stored()
+        match method {
+            Stored => { opts = EntryOptions.stored() }
+            Deflate => { opts = EntryOptions.deflate() }
+        }
+        return self.add_with_options(name, data, opts, "")
+    }
+
+    // add_dir appends a zero-byte stored directory entry, adding a trailing '/'
+    // if name does not already end with one.
+    func add_dir(edit self, name: view[]u8) -> Result[(), Error] {
+        if len(name) == 0usize || has_nul(name) {
+            return Err(Error.InvalidName)
+        }
+        opts := EntryOptions {
+            method: Method.Stored,
+            mod_time: default_dos_time,
+            mod_date: default_dos_date,
+            external_attrs: dos_attr_dir,
+        }
+        if name[len(name) - 1usize] == 47u8 {
+            return self.add_with_options(name, "", opts, "")
+        }
+        full := str.String.from(name)
+        full.push(47u8)
+        return self.add_with_options(full.as_view(), "", opts, "")
+    }
+
+    // add_with_options appends an entry with explicit metadata and comment.
+    // On any error, the Writer state and output buffer remain unchanged.
+    func add_with_options(edit self, name: view[]u8, data: view[]u8, opts: EntryOptions, comment: view[]u8) -> Result[(), Error] {
+        name_len := len(name)
+        if name_len == 0usize || has_nul(name) {
+            return Err(Error.InvalidName)
+        }
+        if name_len > max_classic_u16 {
+            return Err(Error.InvalidName)
+        }
+        if name_len > self.limits.max_name_len {
+            return Err(Error.LimitExceeded)
+        }
+
+        comment_len := len(comment)
+        if comment_len > max_classic_u16 || comment_len > self.limits.max_comment_len {
+            return Err(Error.LimitExceeded)
+        }
+
+        var max_entries: usize = self.limits.max_entries
+        if max_entries > max_classic_entries { max_entries = max_classic_entries }
+        if self.entries.len() >= max_entries {
+            return Err(Error.LimitExceeded)
+        }
+
+        uncomp_len := len(data)
+        if u64(uncomp_len) > u64(max_classic_u32) || uncomp_len > self.limits.max_entry_size {
+            return Err(Error.LimitExceeded)
+        }
+        next_total := add_checked(self.total_uncompressed, uncomp_len)?
+        if next_total > self.limits.max_total_size {
+            return Err(Error.LimitExceeded)
+        }
+
+        lfh_off := self.buf.len()
+        if u64(lfh_off) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+
+        // Compute payload bytes before mutating self.buf.
+        var deflated: Vec[u8] = Vec[u8].new()
+        var comp_len: usize = uncomp_len
+        var ver_needed: u16 = version_needed_stored
+        match opts.method {
+            Stored => {
+                comp_len = uncomp_len
+                ver_needed = version_needed_stored
+            }
+            Deflate => {
+                match compress.deflate(data) {
+                    Ok(c) => {
+                        comp_len = c.len()
+                        deflated = c
+                    }
+                    Err(err) => { return Err(Error.CompressFailed) }
+                }
+                ver_needed = version_needed_deflate
+            }
+        }
+
+        if u64(comp_len) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+
+        // Verify post-entry offset (future CD offset) and projected CD size stay within classic 32-bit ZIP.
+        lfh_total := add_checked(lfh_fixed_len, name_len)?
+        entry_span := add_checked(lfh_total, comp_len)?
+        next_cd_off := add_checked(lfh_off, entry_span)?
+        if u64(next_cd_off) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+
+        cdfh_len := add_checked(add_checked(cdfh_fixed_len, name_len)?, comment_len)?
+        next_cd_size := add_checked(self.cd_size, cdfh_len)?
+        if u64(next_cd_size) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+        // Also ensure total archive size (local entries + CD + EOCD) will not overflow usize.
+        eocd_total := add_checked(eocd_fixed_len, self.archive_comment.len())?
+        total_archive := add_checked(add_checked(next_cd_off, next_cd_size)?, eocd_total)?
+
+        crc := checksum.crc32(data)
+        var flags: u16 = 0u16
+        if (has_non_ascii(name) || has_non_ascii(comment)) && str.utf8_valid(name) && str.utf8_valid(comment) {
+            flags = flag_utf8
+        }
+
+        comp_u32 := truncate[u32](u64(comp_len))
+        uncomp_u32 := truncate[u32](u64(uncomp_len))
+        lfh_off_u32 := truncate[u32](u64(lfh_off))
+
+        // Write Local File Header + filename + payload.
+        self.buf.reserve(next_cd_off)
+        push_u32_le(self.buf, sig_lfh)
+        push_u16_le(self.buf, ver_needed)
+        push_u16_le(self.buf, flags)
+        push_u16_le(self.buf, opts.method.code())
+        push_u16_le(self.buf, opts.mod_time)
+        push_u16_le(self.buf, opts.mod_date)
+        push_u32_le(self.buf, crc)
+        push_u32_le(self.buf, comp_u32)
+        push_u32_le(self.buf, uncomp_u32)
+        push_u16_le(self.buf, truncate[u16](name_len))
+        push_u16_le(self.buf, 0u16) // extra field length
+        self.buf.extend(name)
+        match opts.method {
+            Stored => { self.buf.extend(data) }
+            Deflate => { self.buf.extend(deflated.as_view()) }
+        }
+
+        self.entries.push(WriterEntry {
+            name: str.String.from(name),
+            entry_comment: str.String.from(comment),
+            method: opts.method,
+            flags: flags,
+            mod_time: opts.mod_time,
+            mod_date: opts.mod_date,
+            crc32: crc,
+            compressed_size: comp_u32,
+            uncompressed_size: uncomp_u32,
+            external_attrs: opts.external_attrs,
+            local_header_offset: lfh_off_u32,
+        })
+        self.total_uncompressed = next_total
+        self.cd_size = next_cd_size
+        return Ok(())
+    }
+
+    // finish writes the Central Directory and End of Central Directory record,
+    // consuming the Writer and returning the complete archive bytes.
+    func finish(own self) -> Result[Vec[u8], Error] {
+        count := self.entries.len()
+        if count > max_classic_entries {
+            return Err(Error.LimitExceeded)
+        }
+        cd_off := self.buf.len()
+        if u64(cd_off) > u64(max_classic_u32) || u64(self.cd_size) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+        comment_len := self.archive_comment.len()
+        if comment_len > max_classic_u16 {
+            return Err(Error.LimitExceeded)
+        }
+
+        final_len := add_checked(add_checked(cd_off, self.cd_size)?, add_checked(eocd_fixed_len, comment_len)?)?
+        self.buf.reserve(final_len)
+
+        var i: usize = 0usize
+        while i < count {
+            with e := self.entries.get(i) {
+                var ver_needed: u16 = version_needed_stored
+                match e.method {
+                    Stored => { ver_needed = version_needed_stored }
+                    Deflate => { ver_needed = version_needed_deflate }
+                }
+                push_u32_le(self.buf, sig_cdfh)
+                push_u16_le(self.buf, version_made_by_dos)
+                push_u16_le(self.buf, ver_needed)
+                push_u16_le(self.buf, e.flags)
+                push_u16_le(self.buf, e.method.code())
+                push_u16_le(self.buf, e.mod_time)
+                push_u16_le(self.buf, e.mod_date)
+                push_u32_le(self.buf, e.crc32)
+                push_u32_le(self.buf, e.compressed_size)
+                push_u32_le(self.buf, e.uncompressed_size)
+                push_u16_le(self.buf, truncate[u16](e.name.len()))
+                push_u16_le(self.buf, 0u16) // extra field length
+                push_u16_le(self.buf, truncate[u16](e.entry_comment.len()))
+                push_u16_le(self.buf, 0u16) // disk number start
+                push_u16_le(self.buf, 0u16) // internal file attributes
+                push_u32_le(self.buf, e.external_attrs)
+                push_u32_le(self.buf, e.local_header_offset)
+                self.buf.extend(e.name.as_view())
+                self.buf.extend(e.entry_comment.as_view())
+            }
+            i = i + 1usize
+        }
+
+        cd_written := self.buf.len() - cd_off
+        if u64(cd_written) > u64(max_classic_u32) {
+            return Err(Error.LimitExceeded)
+        }
+
+        count_u16 := truncate[u16](count)
+        push_u32_le(self.buf, sig_eocd)
+        push_u16_le(self.buf, 0u16) // number of this disk
+        push_u16_le(self.buf, 0u16) // disk where central directory starts
+        push_u16_le(self.buf, count_u16)
+        push_u16_le(self.buf, count_u16)
+        push_u32_le(self.buf, truncate[u32](u64(cd_written)))
+        push_u32_le(self.buf, truncate[u32](u64(cd_off)))
+        push_u16_le(self.buf, truncate[u16](comment_len))
+        self.buf.extend(self.archive_comment.as_view())
+
+        return Ok(replace(self.buf, Vec[u8].new()))
+    }
+}

@@ -1,0 +1,350 @@
+//! phase: 6
+//! expect: output zip_roundtrip
+// std/zip: multi-file writer and reader round-trip covering empty archives,
+// stored & deflate entries, binary payloads (0x00..0xFF), >64KiB multi-block
+// deflate, directory entries, UTF-8 names & comments, DOS timestamps,
+// archive comments containing a false EOCD signature, duplicate names,
+// and bit-3 data descriptor archives.
+module t
+import "std/checksum"
+import "std/str"
+import "std/zip"
+
+func push_u16_le(buf: edit[Vec[u8]], v: u16) {
+    var tmp: [2]u8 = zero()
+    store_le[u16](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func push_u32_le(buf: edit[Vec[u8]], v: u32) {
+    var tmp: [4]u8 = zero()
+    store_le[u32](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+// build_dd_stored_archive constructs a valid single-file Stored archive using
+// general-purpose bit 3 (data descriptor): LFH CRC/sizes are zero, followed by
+// payload and a 16-byte PK\x07\x08 data descriptor, with real metadata in CD.
+func build_dd_stored_archive(name: view[]u8, payload: view[]u8) -> Vec[u8] {
+    crc := checksum.crc32(payload)
+    sz := truncate[u32](u64(len(payload)))
+    nlen := truncate[u16](len(name))
+    buf := Vec[u8].new()
+
+    // Local File Header with bit 3 set and zeroed CRC/sizes.
+    push_u32_le(buf, 67324752u32) // PK\x03\x04
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, 8u16)        // bit 3: data descriptor
+    push_u16_le(buf, 0u16)        // Stored
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, 0u32)        // crc32 = 0
+    push_u32_le(buf, 0u32)        // comp_size = 0
+    push_u32_le(buf, 0u32)        // uncomp_size = 0
+    push_u16_le(buf, nlen)
+    push_u16_le(buf, 0u16)
+    buf.extend(name)
+    buf.extend(payload)
+
+    // 16-byte trailing data descriptor (PK\x07\x08 + crc + comp + uncomp).
+    push_u32_le(buf, 134695760u32) // 0x08074b50
+    push_u32_le(buf, crc)
+    push_u32_le(buf, sz)
+    push_u32_le(buf, sz)
+
+    cd_off := truncate[u32](u64(buf.len()))
+    // Central Directory File Header with authoritative CRC and sizes.
+    push_u32_le(buf, 33639248u32) // PK\x01\x02
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, 8u16)        // bit 3
+    push_u16_le(buf, 0u16)        // Stored
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, crc)
+    push_u32_le(buf, sz)
+    push_u32_le(buf, sz)
+    push_u16_le(buf, nlen)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u32_le(buf, 0u32)
+    push_u32_le(buf, 0u32)
+    buf.extend(name)
+
+    cd_size := truncate[u32](u64(buf.len())) - cd_off
+    push_u32_le(buf, 101010256u32) // PK\x05\x06
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 1u16)
+    push_u16_le(buf, 1u16)
+    push_u32_le(buf, cd_size)
+    push_u32_le(buf, cd_off)
+    push_u16_le(buf, 0u16)
+    return buf
+}
+
+func check_ok_u(r: Result[(), zip.Error], label: view[]u8) -> u64 {
+    match r {
+        Ok(u) => return 0u64
+        Err(e) => {
+            print_str("FAIL ")
+            print_str(label)
+            println()
+            return 1u64
+        }
+    }
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func main() -> i32 {
+    // 1. Method and DOS date/time helpers.
+    var helper_bad: u64 = 0u64
+    if zip.Method.Stored.code() != 0u16 { helper_bad = helper_bad + 1u64 }
+    if zip.Method.Deflate.code() != 8u16 { helper_bad = helper_bad + 1u64 }
+    match zip.Method.from_code(0u16) {
+        Some(m) => { match m { Stored => {}; Deflate => { helper_bad = helper_bad + 1u64 } } }
+        None => { helper_bad = helper_bad + 1u64 }
+    }
+    match zip.Method.from_code(8u16) {
+        Some(m) => { match m { Stored => { helper_bad = helper_bad + 1u64 }; Deflate => {} } }
+        None => { helper_bad = helper_bad + 1u64 }
+    }
+    match zip.Method.from_code(12u16) {
+        Some(m) => { helper_bad = helper_bad + 1u64 }
+        None => {}
+    }
+    // 1980-01-01 -> 0x0021 (33), 2026-12-31 -> ((46<<9)|(12<<5)|31) = 23967
+    match zip.dos_date(1980u16, 1u8, 1u8) {
+        Some(d) => { if d != 33u16 { helper_bad = helper_bad + 1u64 } }
+        None => { helper_bad = helper_bad + 1u64 }
+    }
+    match zip.dos_date(2026u16, 12u8, 31u8) {
+        Some(d) => { if d != 23967u16 { helper_bad = helper_bad + 1u64 } }
+        None => { helper_bad = helper_bad + 1u64 }
+    }
+    match zip.dos_date(1979u16, 12u8, 31u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_date(2108u16, 1u8, 1u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_date(2026u16, 0u8, 1u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_date(2026u16, 13u8, 1u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_date(2026u16, 1u8, 0u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_date(2026u16, 1u8, 32u8) { Some(d) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_time(23u8, 59u8, 58u8) {
+        Some(t) => { if t != ((23u16 << 11u32) | (59u16 << 5u32) | 29u16) { helper_bad = helper_bad + 1u64 } }
+        None => { helper_bad = helper_bad + 1u64 }
+    }
+    match zip.dos_time(24u8, 0u8, 0u8) { Some(t) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_time(0u8, 60u8, 0u8) { Some(t) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    match zip.dos_time(0u8, 0u8, 60u8) { Some(t) => { helper_bad = helper_bad + 1u64 }; None => {} }
+    report("helpers", helper_bad)
+
+    // 2. Empty archive (no entries) and empty archive with comment containing false EOCD signature.
+    var empty_bad: u64 = 0u64
+    w0 := zip.Writer.new()
+    match w0.finish() {
+        Ok(buf) => {
+            if buf.len() != 22usize { empty_bad = empty_bad + 1u64 }
+            match zip.open(buf.as_view()) {
+                Ok(r) => {
+                    if r.len() != 0usize || !r.is_empty() { empty_bad = empty_bad + 1u64 }
+                    if len(r.comment()) != 0usize { empty_bad = empty_bad + 1u64 }
+                    if len(r.entries()) != 0usize { empty_bad = empty_bad + 1u64 }
+                    match r.find("missing") { Some(i) => { empty_bad = empty_bad + 1u64 }; None => {} }
+                }
+                Err(e) => { empty_bad = empty_bad + 1u64 }
+            }
+        }
+        Err(e) => { empty_bad = empty_bad + 1u64 }
+    }
+
+    // Comment containing literal "PK\x05\x06" + 18 bytes where last 2 bytes are 0x0000 (tricky false EOCD!).
+    fake_comment := Vec[u8].new()
+    fake_comment.extend("prefix ")
+    push_u32_le(fake_comment, 101010256u32) // PK\x05\x06
+    var z: usize = 0usize
+    while z < 18usize {
+        fake_comment.push(0u8)
+        z = z + 1usize
+    }
+    w0c := zip.Writer.new()
+    empty_bad = empty_bad + check_ok_u(w0c.set_comment(fake_comment.as_view()), "set_comment")
+    match w0c.finish() {
+        Ok(buf) => {
+            match zip.open(buf.as_view()) {
+                Ok(r) => {
+                    if !r.is_empty() { empty_bad = empty_bad + 1u64 }
+                    if !str.equal(r.comment(), fake_comment.as_view()) { empty_bad = empty_bad + 1u64 }
+                }
+                Err(e) => { empty_bad = empty_bad + 1u64 }
+            }
+        }
+        Err(e) => { empty_bad = empty_bad + 1u64 }
+    }
+    report("empty_archive", empty_bad)
+
+    // 3. Multi-file archive with stored, deflate, binary, empty, dir, UTF-8, metadata, large deflate (>65535 bytes).
+    var multi_bad: u64 = 0u64
+    all_bytes := Vec[u8].with_capacity(256usize)
+    var b: usize = 0usize
+    while b < 256usize {
+        all_bytes.push(truncate[u8](b))
+        b = b + 1usize
+    }
+
+    large_data := Vec[u8].with_capacity(70000usize)
+    var k: usize = 0usize
+    while k < 70000usize {
+        large_data.push(truncate[u8]((k * 31usize + 7usize) & 255usize))
+        k = k + 1usize
+    }
+
+    w := zip.Writer.new()
+    multi_bad = multi_bad + check_ok_u(w.add_stored("hello.txt", "hello world\n"), "add_stored")
+    multi_bad = multi_bad + check_ok_u(w.add_stored("bin/all256.bin", all_bytes.as_view()), "add_bin")
+    multi_bad = multi_bad + check_ok_u(w.add_stored("empty_stored.txt", ""), "add_empty_stored")
+    multi_bad = multi_bad + check_ok_u(w.add_dir("docs"), "add_dir1")
+    multi_bad = multi_bad + check_ok_u(w.add_dir("assets/"), "add_dir2")
+    multi_bad = multi_bad + check_ok_u(w.add_deflate("deflate.txt", "the quick brown fox jumps over the lazy dog"), "add_deflate")
+    multi_bad = multi_bad + check_ok_u(w.add_deflate("empty_deflate.txt", ""), "add_empty_deflate")
+    multi_bad = multi_bad + check_ok_u(w.add_deflate("big.bin", large_data.as_view()), "add_big_deflate")
+
+    var utf8_opts: zip.EntryOptions = zip.EntryOptions.stored()
+    match zip.dos_date(2026u16, 12u8, 31u8) { Some(d) => { utf8_opts.mod_date = d }; None => {} }
+    match zip.dos_time(14u8, 30u8, 20u8) { Some(t) => { utf8_opts.mod_time = t }; None => {} }
+    utf8_opts.external_attrs = 2175008768u32 // 0x81a40000
+    // UTF-8 name: "café/日本語.txt", comment: "note — ok"
+    multi_bad = multi_bad + check_ok_u(w.add_with_options("café/日本語.txt", "utf8 payload", utf8_opts, "note — ok"), "add_utf8")
+    multi_bad = multi_bad + check_ok_u(w.add("dup.txt", "first copy", zip.Method.Stored), "add_dup1")
+    multi_bad = multi_bad + check_ok_u(w.add("dup.txt", "second copy", zip.Method.Deflate), "add_dup2")
+    multi_bad = multi_bad + check_ok_u(w.set_comment("kern zip archive comment"), "set_arch_comment")
+    if w.len() != 11usize { multi_bad = multi_bad + 1u64 }
+
+    match w.finish() {
+        Ok(arch) => {
+            match zip.open(arch.as_view()) {
+                Ok(r) => {
+                    if r.len() != 11usize || r.is_empty() { multi_bad = multi_bad + 1u64 }
+                    if !str.equal(r.comment(), "kern zip archive comment") { multi_bad = multi_bad + 1u64 }
+
+                    // Verify listing order via r.entries()
+                    var count_iter: usize = 0usize
+                    for e in r.entries() {
+                        count_iter = count_iter + 1usize
+                    }
+                    if count_iter != 11usize { multi_bad = multi_bad + 1u64 }
+
+                    // Check entry metadata
+                    with e0 := r.entry(0usize) {
+                        if !str.equal(e0.name(), "hello.txt") { multi_bad = multi_bad + 1u64 }
+                        if e0.is_dir() || e0.is_utf8() { multi_bad = multi_bad + 1u64 }
+                        if e0.uncompressed_size() != 12u32 || e0.compressed_size() != 12u32 { multi_bad = multi_bad + 1u64 }
+                        if e0.crc32() != checksum.crc32("hello world\n") { multi_bad = multi_bad + 1u64 }
+                        match e0.method() { Stored => {}; Deflate => { multi_bad = multi_bad + 1u64 } }
+                    }
+                    with e3 := r.entry(3usize) {
+                        if !str.equal(e3.name(), "docs/") || !e3.is_dir() { multi_bad = multi_bad + 1u64 }
+                        if e3.external_attrs() != 16u32 { multi_bad = multi_bad + 1u64 }
+                    }
+                    with e4 := r.entry(4usize) {
+                        if !str.equal(e4.name(), "assets/") || !e4.is_dir() { multi_bad = multi_bad + 1u64 }
+                    }
+                    with e5 := r.entry(5usize) {
+                        match e5.method() { Stored => { multi_bad = multi_bad + 1u64 }; Deflate => {} }
+                    }
+                    with e8 := r.entry(8usize) {
+                        if !str.equal(e8.name(), "café/日本語.txt") { multi_bad = multi_bad + 1u64 }
+                        if !str.equal(e8.comment(), "note — ok") { multi_bad = multi_bad + 1u64 }
+                        if !e8.is_utf8() { multi_bad = multi_bad + 1u64 }
+                        if e8.mod_date() != 23967u16 { multi_bad = multi_bad + 1u64 }
+                        if e8.external_attrs() != 2175008768u32 { multi_bad = multi_bad + 1u64 }
+                    }
+
+                    // Verify reading every entry back
+                    match r.read_name(arch.as_view(), "hello.txt") {
+                        Ok(v) => { if !str.equal(v.as_view(), "hello world\n") { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "bin/all256.bin") {
+                        Ok(v) => { if !str.equal(v.as_view(), all_bytes.as_view()) { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "empty_stored.txt") {
+                        Ok(v) => { if v.len() != 0usize { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "docs/") {
+                        Ok(v) => { if v.len() != 0usize { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "deflate.txt") {
+                        Ok(v) => { if !str.equal(v.as_view(), "the quick brown fox jumps over the lazy dog") { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "empty_deflate.txt") {
+                        Ok(v) => { if v.len() != 0usize { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "big.bin") {
+                        Ok(v) => { if !str.equal(v.as_view(), large_data.as_view()) { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "café/日本語.txt") {
+                        Ok(v) => { if !str.equal(v.as_view(), "utf8 payload") { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+
+                    // Duplicate names: find returns first (9), read(9) & read(10) return distinct data
+                    match r.find("dup.txt") {
+                        Some(idx) => { if idx != 9usize { multi_bad = multi_bad + 1u64 } }
+                        None => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read(arch.as_view(), 9usize) {
+                        Ok(v) => { if !str.equal(v.as_view(), "first copy") { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+                    match r.read(arch.as_view(), 10usize) {
+                        Ok(v) => { if !str.equal(v.as_view(), "second copy") { multi_bad = multi_bad + 1u64 } }
+                        Err(e) => { multi_bad = multi_bad + 1u64 }
+                    }
+
+                    // Missing name and out-of-bounds index
+                    match r.read_name(arch.as_view(), "nope.txt") {
+                        Ok(v) => { multi_bad = multi_bad + 1u64 }
+                        Err(e) => { match e { EntryNotFound => {}; _ => { multi_bad = multi_bad + 1u64 } } }
+                    }
+                    match r.read(arch.as_view(), 11usize) {
+                        Ok(v) => { multi_bad = multi_bad + 1u64 }
+                        Err(e) => { match e { IndexOutOfBounds => {}; _ => { multi_bad = multi_bad + 1u64 } } }
+                    }
+                }
+                Err(e) => { multi_bad = multi_bad + 1u64 }
+            }
+        }
+        Err(e) => { multi_bad = multi_bad + 1u64 }
+    }
+    report("multi_file", multi_bad)
+
+    // 4. Streaming-style bit-3 data descriptor entry.
+    var dd_bad: u64 = 0u64
+    dd_arch := build_dd_stored_archive("streamed.txt", "data descriptor payload")
+    match zip.open(dd_arch.as_view()) {
+        Ok(r) => {
+            if r.len() != 1usize { dd_bad = dd_bad + 1u64 }
+            match r.read_name(dd_arch.as_view(), "streamed.txt") {
+                Ok(v) => { if !str.equal(v.as_view(), "data descriptor payload") { dd_bad = dd_bad + 1u64 } }
+                Err(e) => { dd_bad = dd_bad + 1u64 }
+            }
+        }
+        Err(e) => { dd_bad = dd_bad + 1u64 }
+    }
+    report("data_descriptor", dd_bad)
+
+    return 0i32
+}

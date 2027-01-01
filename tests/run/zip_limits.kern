@@ -1,0 +1,360 @@
+//! phase: 6
+//! expect: output zip_limits
+// std/zip: checked limits on Reader and Writer, overlapping-entry total-size
+// enforcement, per-read limits, invalid names, and Writer error atomicity.
+module t
+import "std/checksum"
+import "std/str"
+import "std/zip"
+
+func push_u16_le(buf: edit[Vec[u8]], v: u16) {
+    var tmp: [2]u8 = zero()
+    store_le[u16](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func push_u32_le(buf: edit[Vec[u8]], v: u32) {
+    var tmp: [4]u8 = zero()
+    store_le[u32](tmp, 0usize, v)
+    buf.extend(tmp)
+}
+
+func is_limit_err(e: zip.Error) -> bool {
+    match e {
+        LimitExceeded => return true
+        _ => return false
+    }
+}
+
+func is_invalid_name(e: zip.Error) -> bool {
+    match e {
+        InvalidName => return true
+        _ => return false
+    }
+}
+
+// build_overlap_archive builds an archive with `copies` Central Directory
+// entries all pointing to the same 100-byte Stored Local File Header, testing
+// that Reader.open_with_limits caps cumulative uncompressed size.
+func build_overlap_archive(copies: u16) -> Vec[u8] {
+    payload := Vec[u8].new()
+    var i: usize = 0usize
+    while i < 100usize {
+        payload.push(65u8)
+        i = i + 1usize
+    }
+    crc := checksum.crc32(payload.as_view())
+
+    buf := Vec[u8].new()
+    push_u32_le(buf, 67324752u32)
+    push_u16_le(buf, 10u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, crc)
+    push_u32_le(buf, 100u32)
+    push_u32_le(buf, 100u32)
+    push_u16_le(buf, 10u16)
+    push_u16_le(buf, 0u16)
+    buf.extend("shared.bin")
+    buf.extend(payload.as_view())
+
+    cd_off := truncate[u32](u64(buf.len()))
+    var c: u16 = 0u16
+    while c < copies {
+        push_u32_le(buf, 33639248u32)
+        push_u16_le(buf, 20u16)
+        push_u16_le(buf, 10u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 33u16)
+        push_u32_le(buf, crc)
+        push_u32_le(buf, 100u32)
+        push_u32_le(buf, 100u32)
+        push_u16_le(buf, 10u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 0u16)
+        push_u16_le(buf, 0u16)
+        push_u32_le(buf, 0u32)
+        push_u32_le(buf, 0u32) // all point to offset 0
+        buf.extend("shared.bin")
+        c = c + 1u16
+    }
+
+    cd_size := truncate[u32](u64(buf.len())) - cd_off
+    push_u32_le(buf, 101010256u32)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, copies)
+    push_u16_le(buf, copies)
+    push_u32_le(buf, cd_size)
+    push_u32_le(buf, cd_off)
+    push_u16_le(buf, 0u16)
+    return buf
+}
+
+// build_extra_archive builds a 1-entry archive with non-special extra fields
+// in LFH and CD so max_extra_len enforcement can be verified.
+func build_extra_archive(lfh_extra_len: usize, cd_extra_len: usize) -> Vec[u8] {
+    crc := checksum.crc32("hi")
+
+    buf := Vec[u8].new()
+    push_u32_le(buf, 67324752u32)
+    push_u16_le(buf, 10u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, crc)
+    push_u32_le(buf, 2u32)
+    push_u32_le(buf, 2u32)
+    push_u16_le(buf, 5u16)
+    push_u16_le(buf, truncate[u16](lfh_extra_len))
+    buf.extend("x.txt")
+    var i: usize = 0usize
+    while i < lfh_extra_len { buf.push(0u8); i = i + 1usize }
+    buf.extend("hi")
+
+    cd_off := truncate[u32](u64(buf.len()))
+    push_u32_le(buf, 33639248u32)
+    push_u16_le(buf, 20u16)
+    push_u16_le(buf, 10u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 33u16)
+    push_u32_le(buf, crc)
+    push_u32_le(buf, 2u32)
+    push_u32_le(buf, 2u32)
+    push_u16_le(buf, 5u16)
+    push_u16_le(buf, truncate[u16](cd_extra_len))
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u32_le(buf, 0u32)
+    push_u32_le(buf, 0u32)
+    buf.extend("x.txt")
+    i = 0usize
+    while i < cd_extra_len { buf.push(0u8); i = i + 1usize }
+
+    cd_size := truncate[u32](u64(buf.len())) - cd_off
+    push_u32_le(buf, 101010256u32)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 0u16)
+    push_u16_le(buf, 1u16)
+    push_u16_le(buf, 1u16)
+    push_u32_le(buf, cd_size)
+    push_u32_le(buf, cd_off)
+    push_u16_le(buf, 0u16)
+    return buf
+}
+
+func report(label: view[]u8, bad: u64) {
+    print_str(label)
+    print_str(" bad=")
+    print_u64(bad)
+    println()
+}
+
+func main() -> i32 {
+    // 1. Reader limits.
+    var rlim_bad: u64 = 0u64
+    w := zip.Writer.new()
+    match w.add_with_options("long_name_entry.txt", "01234567890123456789", zip.EntryOptions.stored(), "entry comment") { Ok(u) => {}; Err(e) => { rlim_bad = rlim_bad + 1u64 } }
+    match w.add_stored("second.txt", "0123456789") { Ok(u) => {}; Err(e) => { rlim_bad = rlim_bad + 1u64 } }
+    match w.set_comment("archive comment text") { Ok(u) => {}; Err(e) => { rlim_bad = rlim_bad + 1u64 } }
+    match w.finish() {
+        Ok(arch) => {
+            // max_entries = 1 rejects 2-entry archive
+            lim := zip.default_limits()
+            lim.max_entries = 1usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+
+            // max_entry_size = 19 rejects 20-byte entry
+            lim = zip.default_limits()
+            lim.max_entry_size = 19usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+
+            // max_total_size = 29 rejects 20 + 10 = 30 total
+            lim = zip.default_limits()
+            lim.max_total_size = 29usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+
+            // max_total_size = 30 accepts
+            lim.max_total_size = 30usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => {
+                    // Per-read limit tighter than open limit
+                    match r.read_with_limit(arch.as_view(), 0usize, 10usize) {
+                        Ok(v) => { rlim_bad = rlim_bad + 1u64 }
+                        Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+                    }
+                    match r.read_name_with_limit(arch.as_view(), "long_name_entry.txt", 20usize) {
+                        Ok(v) => { if v.len() != 20usize { rlim_bad = rlim_bad + 1u64 } }
+                        Err(e) => { rlim_bad = rlim_bad + 1u64 }
+                    }
+                }
+                Err(e) => { rlim_bad = rlim_bad + 1u64 }
+            }
+
+            // max_name_len = 10 rejects 19-byte name
+            lim = zip.default_limits()
+            lim.max_name_len = 10usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+
+            // max_comment_len = 10 rejects 20-byte archive comment
+            lim = zip.default_limits()
+            lim.max_comment_len = 10usize
+            match zip.open_with_limits(arch.as_view(), lim) {
+                Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+        }
+        Err(e) => { rlim_bad = rlim_bad + 1u64 }
+    }
+
+    // Overlapping entries bomb (10 entries x 100 bytes = 1000 uncompressed from ~100-byte payload)
+    overlap := build_overlap_archive(10u16)
+    lim_ov := zip.default_limits()
+    lim_ov.max_total_size = 999usize
+    match zip.open_with_limits(overlap.as_view(), lim_ov) {
+        Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+    }
+    lim_ov.max_total_size = 1000usize
+    match zip.open_with_limits(overlap.as_view(), lim_ov) {
+        Ok(r) => { if r.len() != 10usize { rlim_bad = rlim_bad + 1u64 } }
+        Err(e) => { rlim_bad = rlim_bad + 1u64 }
+    }
+
+    // max_extra_len checked on both CD and LFH
+    extra_cd := build_extra_archive(0usize, 12usize)
+    lim_ex := zip.default_limits()
+    lim_ex.max_extra_len = 8usize
+    match zip.open_with_limits(extra_cd.as_view(), lim_ex) {
+        Ok(r) => { rlim_bad = rlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+    }
+    extra_lfh := build_extra_archive(12usize, 0usize)
+    match zip.open_with_limits(extra_lfh.as_view(), lim_ex) {
+        Ok(r) => {
+            match r.read(extra_lfh.as_view(), 0usize) {
+                Ok(v) => { rlim_bad = rlim_bad + 1u64 }
+                Err(e) => { if !is_limit_err(e) { rlim_bad = rlim_bad + 1u64 } }
+            }
+        }
+        Err(e) => { rlim_bad = rlim_bad + 1u64 }
+    }
+    report("reader_limits", rlim_bad)
+
+    // 2. Writer limits, invalid names, and atomicity on error.
+    var wlim_bad: u64 = 0u64
+    wlim := zip.Limits {
+        max_entries: 2usize,
+        max_entry_size: 8usize,
+        max_total_size: 12usize,
+        max_name_len: 10usize,
+        max_comment_len: 6usize,
+        max_extra_len: 0usize,
+    }
+    ww := zip.Writer.with_limits(wlim)
+
+    // Empty name and NUL in name -> InvalidName
+    match ww.add_stored("", "abc") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_invalid_name(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    var nul_name: [3]u8 = [97u8, 0u8, 98u8]
+    match ww.add_stored(nul_name, "abc") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_invalid_name(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    match ww.add_dir("") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_invalid_name(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+
+    // Valid first entry (6 bytes)
+    match ww.add_stored("one.txt", "123456") {
+        Ok(u) => {}
+        Err(e) => { wlim_bad = wlim_bad + 1u64 }
+    }
+
+    // Failing additions must not corrupt writer state:
+    // - name too long
+    match ww.add_stored("12345678901", "a") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    // - entry too large (9 > 8)
+    match ww.add_stored("big.txt", "123456789") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    // - total uncompressed exceeded (6 + 7 = 13 > 12)
+    match ww.add_stored("sum.txt", "1234567") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    // - entry comment too long (7 > 6)
+    match ww.add_with_options("c.txt", "ab", zip.EntryOptions.stored(), "1234567") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+    // - archive comment too long
+    match ww.set_comment("1234567") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+
+    // Second valid entry (6 bytes -> total 12 == max_total_size)
+    match ww.add_deflate("two.txt", "abcdef") {
+        Ok(u) => {}
+        Err(e) => { wlim_bad = wlim_bad + 1u64 }
+    }
+    // Third entry exceeds max_entries (2)
+    match ww.add_stored("three.txt", "") {
+        Ok(u) => { wlim_bad = wlim_bad + 1u64 }
+        Err(e) => { if !is_limit_err(e) { wlim_bad = wlim_bad + 1u64 } }
+    }
+
+    // Finish must produce a clean 2-entry archive containing only one.txt and two.txt
+    if ww.len() != 2usize { wlim_bad = wlim_bad + 1u64 }
+    match ww.finish() {
+        Ok(arch) => {
+            match zip.open(arch.as_view()) {
+                Ok(r) => {
+                    if r.len() != 2usize { wlim_bad = wlim_bad + 1u64 }
+                    match r.read_name(arch.as_view(), "one.txt") {
+                        Ok(v) => { if !str.equal(v.as_view(), "123456") { wlim_bad = wlim_bad + 1u64 } }
+                        Err(e) => { wlim_bad = wlim_bad + 1u64 }
+                    }
+                    match r.read_name(arch.as_view(), "two.txt") {
+                        Ok(v) => { if !str.equal(v.as_view(), "abcdef") { wlim_bad = wlim_bad + 1u64 } }
+                        Err(e) => { wlim_bad = wlim_bad + 1u64 }
+                    }
+                }
+                Err(e) => { wlim_bad = wlim_bad + 1u64 }
+            }
+        }
+        Err(e) => { wlim_bad = wlim_bad + 1u64 }
+    }
+    report("writer_limits", wlim_bad)
+
+    return 0i32
+}

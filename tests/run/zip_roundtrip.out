@@ -1,0 +1,4 @@
+helpers bad=0
+empty_archive bad=0
+multi_file bad=0
+data_descriptor bad=0
