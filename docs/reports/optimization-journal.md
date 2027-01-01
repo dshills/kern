@@ -3672,3 +3672,48 @@ A tiny check took 2.66 → 2.80 ms, then 2.58 → 2.51 over 100 pairs.
 Five clean compiler_rebuild.py rounds using the fixed point gave
 2265.57 ms Kern and 1318.02 ms Go (1.72×). These are different
 implementations. The generated release workload still exceeds 250 ms.
+
+### Link once per worker for Apple silicon JIT tests
+
+Integrated the linked worker and the isolation fixes together. Each KJS1
+worker remains single-threaded, links once and forks a fresh process for
+each test. No verdict without the child marking entry. Closing the driver,
+losing a worker, a deadline or a failed handshake each have separate tests.
+Reject the original worker alone. It could report an unstarted test as a
+result and leave a child running after its worker died. Older runners can
+decline before dispatch. Never retry an entered test.
+
+Compared with f8273dde on the M4 Pro using bench/dev/jit_standby.py
+with both compiler/runner pairs prewarmed, the same KERNLLVM2 helper,
+four alternating blocks of three measured requests and two warmups per
+session. Normalized replies and property counts matched. The Mac was
+busy (one-minute load roughly 33–46). Medians in ms and faster pairs.
+
+| Workload | Previous | Linked worker | Wins |
+| --- | ---: | ---: | ---: |
+| properties, 100 cases, rerun | 80.11 | 36.84 | 12/12 |
+| property_lab, 400 cases, rerun | 602.78 | 228.59 | 12/12 |
+| Four properties, 25 cases each, edit | 72.90 | 52.92 | 8/12 |
+| Same, rerun | 67.29 | 45.14 | 12/12 |
+| 64 ordinary tests, edit | 22.61 | 14.74 | 12/12 |
+| Same, rerun | 19.95 | 12.79 | 12/12 |
+| krg fail | 20.18 | 21.93 | 6/12 |
+| krg repair | 18.40 | 21.83 | 7/12 |
+| krg rerun | 6.95 | 9.17 | 7/12 |
+
+Small suites remain uncertain. A repeat with 32 pairs put krg fail and
+repair at 20.22 and 20.82 ms. Four tests regressed on reruns (3.58 →
+4.72 ms, 9/32 wins). A further 72 pairs gave four-test edits 9.25 →
+8.95 and reruns 7.34 → 7.33 ms (38/72 each). krg fail, repair and
+rerun took 27.58 → 28.26, 27.26 → 29.12 and 11.01 → 11.50 ms
+(37, 32 and 34 wins). No reliable small-suite improvement. The 3 ms
+rerun and 25 ms krg goals remain open under load. Recheck thresholds
+on a quiet Apple silicon host. The M1 Pro was not measured in this round.
+
+Mac and Linux stages two and three matched on their respective hosts,
+201 compiler tests passed on each and the Mac debug allocation check
+was clean. The dev/JIT filter passed 86 top-level tests on Mac and
+64 on Linux with platform skips. The linked runner is Mac-only. Also
+checked the series protocol, repeated the worker tests twice, ran
+golangci-lint on tests, and verified 100 cases twice through the refreshed
+local kern-dev-jit launcher with reuse only on the second request.

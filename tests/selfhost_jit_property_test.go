@@ -114,6 +114,8 @@ if [ "$1" = --kern-standby ]; then
     echo "$KERN_PROP_TAPE" >> standbys
     ` + tc.standby + `
 fi
+# The program rejects an argument that is not a test, without running one.
+if [ "$1" = --kern-jit-supervisor ]; then exit 2; fi
 echo "$KERN_PROP_TAPE" >> cases
 echo kern-test-ready >&2
 exit 0

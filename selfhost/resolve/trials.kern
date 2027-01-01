@@ -7,6 +7,7 @@ import "std/str"
 
 struct Trials nocopy {
     series: Vec[CompilerChild]
+    jit_armed: Vec[u8]; jit_cursor: usize; jit_sup: bool; jit_rearm: bool
     modes: Vec[TestMode]; debug: str.String; release: str.String; paths: Vec[str.String]; active: usize; timeout: str.String
     ordinal: usize; expected: str.String; skip_release: bool
     remaining: usize; runs: Vec[Observation]
@@ -30,6 +31,24 @@ func same_failure(a: view[Observation], b: view[Observation]) -> bool {
 
 impl Trials {
     func run_mode(edit self, cfg: view[Driver], text: view[]u8, slot: usize, mode: TestMode, guided: bool) -> Result[Observation, io.IoErr] {
+        if self.jit_sup && self.series.len() != 0usize && len(text) <= 65536usize {
+            w := self.jit_cursor % self.series.len()
+            self.jit_cursor = self.jit_cursor + 1usize
+            state := self.jit_armed.as_view()[w]
+            if state == 0u8 {
+                jit_worker_arm(self.series.at(w), self.debug.as_view(), self.ordinal)?
+                state = 1u8
+            }
+            if state == 1u8 {
+                jit_worker_wait_arm(self.series.at(w), cfg.timeout)?
+                with st := self.jit_armed.as_edit() { st[w] = 2u8 }
+            }
+            run := jit_worker_go(self.series.at(w), cfg, self.jit_rearm, text)?
+            with st := self.jit_armed.as_edit() {
+                if self.jit_rearm { st[w] = 1u8 } else { st[w] = 0u8 }
+            }
+            return Ok(run)
+        }
         if self.series.len() != 0usize && len(text) < 4086usize {
             return series_trial(self.series.at(0usize), cfg, text, mode.release)
         }
@@ -39,6 +58,29 @@ impl Trials {
         }
         return run_observed(cfg, self.debug.as_view(), self.paths.get(slot).as_view(), self.ordinal,
             self.timeout.as_view(), mode, true, text, guided)
+    }
+
+    func finish_jit_prop(edit self, timeout: u64, jit_sup: edit[JitSupervisor]) -> Result[(), io.IoErr] {
+        if !self.jit_sup { return Ok(()) }
+        for w in 0usize..self.series.len() {
+            state := self.jit_armed.as_view()[w]
+            if state == 1u8 {
+                jit_worker_wait_arm(self.series.at(w), timeout)?
+                state = 2u8
+            }
+            if state == 2u8 {
+                jit_worker_cancel(self.series.at(w))?
+            }
+        }
+        while self.series.len() != 0usize {
+            match self.series.pop() {
+                Some(proc) => { if jit_sup.workers.len() < 16usize { jit_sup.workers.push(proc) } else { drop(proc) } }
+                None => break
+            }
+        }
+        self.jit_armed.clear()
+        self.jit_sup = false
+        return Ok(())
     }
 
     func observe_case(edit self, cfg: view[Driver], tape: view[]u64, slot: usize, exact: bool, guided: bool) -> Result[Vec[Observation], io.IoErr] {
@@ -237,7 +279,7 @@ func native_property_depth(cfg: view[Driver]) -> usize {
     return jobs
 }
 
-func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8, spares: edit[TrialSpares]) -> Result[Vec[Observation], io.IoErr] {
+func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8, spares: edit[TrialSpares], jit_sup: edit[JitSupervisor]) -> Result[Vec[Observation], io.IoErr] {
     kinds := trap_kinds()
     timeout := str.String.new()
     timeout.push_u64(cfg.timeout)
@@ -246,12 +288,79 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     spare := str.String.from(path)
     spare.push_str(".probe")
     paths.push(spare)
-    trials := Trials { series: Vec[CompilerChild].new(), modes: cfg.test_modes(), debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
+    trials := Trials { series: Vec[CompilerChild].new(), jit_armed: Vec[u8].new(), jit_cursor: 0usize, jit_sup: false, jit_rearm: true,
+        modes: cfg.test_modes(), debug: str.String.from(debug), release: str.String.from(release), paths: paths, active: 0usize,
         timeout: timeout, ordinal: test.ordinal, expected: trap_name(test.expected, kinds.as_view()),
         skip_release: test.expected == 8usize, remaining: 256usize, runs: Vec[Observation].new() }
     if cfg.cases != 0usize { test.property.cases = cfg.cases }
     if cfg.replay { test.property.cases = 1usize }
     match cfg.seed { Some(seed) => test.property.seed = seed; None => {} }
+    if cfg.jit_tests && cfg.stdio && !cfg.guided && trials.modes.len() == 1usize {
+        runner := jit_runner()
+        key := str.String.new()
+        if stamp_tool(runner.as_view(), key) && !jit_sup.unsupported.equals(key.as_view()) {
+            jobs := cfg.jobs
+            if jobs == 0usize { jobs = thread.available_parallelism() }
+            pdepth := jobs
+            if pdepth < 1usize { pdepth = 1usize }
+            if pdepth > 4usize { pdepth = 4usize }
+            if test.property.cases == 1usize && test.property.saved.len() == 0usize { pdepth = 1usize }
+            // Reuse already-linked KJS1 workers first.
+            while trials.series.len() < pdepth && jit_sup.workers.len() != 0usize {
+                match jit_sup.workers.pop() {
+                    Some(proc) => {
+                        alive := false
+                        match proc.child.try_wait() {
+                            Ok(status) => { match status { None => alive = true; Some(st) => {} } }
+                            Err(e) => {}
+                        }
+                        if alive { trials.series.push(proc) } else { drop(proc) }
+                    }
+                    None => break
+                }
+            }
+            if trials.series.len() < pdepth {
+                missing := pdepth - trials.series.len()
+                // Open the first missing worker; if legacy, stop immediately.
+                first_spare := spares.waiting.pop()
+                match open_jit_worker(debug, move first_spare, cfg.timeout)? {
+                    Some(proc) => {
+                        trials.series.push(proc)
+                        missing = missing - 1usize
+                        if missing != 0usize {
+                            pool := Mutex[JitWorkerPool].new(JitWorkerPool { opened: Vec[CompilerChild].new(), failure: None })
+                            with scope := thread.scope() {
+                                for m in 0usize..missing {
+                                    sp := spares.waiting.pop()
+                                    match scope.spawn(open_jit_worker_into, debug, move sp, cfg.timeout, pool) {
+                                        Ok(h) => drop(h)
+                                        Err(e) => break
+                                    }
+                                }
+                            }
+                            with p := pool.lock() {
+                                match p.failure { Some(err) => return Err(err); None => {} }
+                                while p.opened.len() != 0usize {
+                                    match p.opened.pop() { Some(w) => trials.series.push(w); None => break }
+                                }
+                            }
+                        }
+                    }
+                    None => { jit_sup.unsupported = str.String.from(key.as_view()) }
+                }
+            }
+            if trials.series.len() != 0usize {
+                jit_sup.stamp = str.String.from(key.as_view())
+                jit_sup.used = true
+                trials.jit_sup = true
+                trials.jit_rearm = trials.series.len() > 1usize || test.property.cases > 1usize
+                for w in 0usize..trials.series.len() {
+                    jit_worker_arm(trials.series.at(w), debug, test.ordinal)?
+                    trials.jit_armed.push(1u8)
+                }
+            }
+        }
+    }
     // Older runner sources and other configurations keep the one-shot
     // path. The handshake occurs before a test can start.
     // A session with --engine=jit has no native supervisor to reuse.
@@ -281,6 +390,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         test.property.failed = true
         test.property.regression = str.String.from(test.property.saved.get(i).file.as_view())
         test.property.tape = take(test.property.saved.at(i).tape)
+        if trials.jit_sup { trials.finish_jit_prop(cfg.timeout, jit_sup)? }
         return Ok(rows)
     }
     // A compatible prior failure runs after the saved corpus. A passing
@@ -293,20 +403,21 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     // Count ordinary standbys against the session limit. Neither retries
     // nor saved, guided, replayed or shrink inputs use speculative starts.
     if native_depth != 0usize { depth = native_depth; runner = str.String.from(debug) }
-    if cfg.jit_tests && !cfg.guided && !cfg.replay && trials.modes.len() == 1usize &&
+    if !trials.jit_sup && cfg.jit_tests && !cfg.guided && !cfg.replay && trials.modes.len() == 1usize &&
        test.property.cases > 1usize && spares.limit > spares.waiting.len() + 1usize {
         depth = spares.limit - spares.waiting.len()
         if depth > 4usize { depth = 4usize }
         runner = jit_runner()
     }
     frame := Vec[u8].new()
-    if cfg.jit_tests && depth != 0usize && len(debug) <= 4080usize {
+    if !trials.jit_sup && cfg.jit_tests && depth != 0usize && len(debug) <= 4080usize {
         frame = trial_frame(debug, test.ordinal, true, true)
     }
     for k in 0usize..(test.property.cases + extra) {
         tape := Vec[u64].new()
         rows := Vec[Observation].new()
         retry := k < extra
+        if trials.jit_sup { trials.jit_rearm = k + 1usize < test.property.cases + extra }
         if retry { tape = take(test.property.retry) } else if cfg.replay {
             tape.extend(cfg.tape.as_view())
         } else if cfg.guided {
@@ -347,6 +458,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         test.property.tape = tape
         if cfg.replay { break }
         if result.equals("timeout") { trials.remaining = 0usize }
+        if trials.jit_sup { trials.jit_rearm = true }
         if test.property.inputs.len() == 0usize {
             trials.shrink_tape(cfg, test.property)?
         } else {
@@ -354,6 +466,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         }
         break
     }
+    if trials.jit_sup { trials.finish_jit_prop(cfg.timeout, jit_sup)? }
     if trials.runs.len() == 1usize && trials.modes.len() > 1usize {
         text := format_tape(test.property.tape.as_view())
         for i in 1usize..trials.modes.len() {

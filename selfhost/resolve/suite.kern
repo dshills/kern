@@ -176,26 +176,61 @@ func prepare_suite(cfg: view[Driver], root: view[]u8, tests: edit[Vec[TestSpec]]
 func observe_suite(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: view[]u8,
                    tests: edit[Vec[TestSpec]], errors: edit[Diagnostics]) -> Result[Vec[Vec[Observation]], io.IoErr] {
     spares := empty_spares()
+    jit_sup := empty_jit_sup()
     idle := Vec[CompilerChild].new()
-    return observe_suite_at(cfg, root, debug, release, debug, tests, errors, spares, false, idle)
+    return observe_suite_at(cfg, root, debug, release, debug, tests, errors, spares, jit_sup, false, idle)
 }
 
 func observe_suite_at(cfg: view[Driver], root: view[]u8, debug: view[]u8, release: view[]u8,
-                      probes: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics], spares: edit[TrialSpares],
+                      probes: view[]u8, tests: edit[Vec[TestSpec]], errors: edit[Diagnostics],
+                      spares: edit[TrialSpares], jit_sup: edit[JitSupervisor],
                       keep: bool, idle: edit[Vec[CompilerChild]]) -> Result[Vec[Vec[Observation]], io.IoErr] {
     rows := Vec[Vec[Observation]].new()
     for i in 0usize..tests.len() { rows.push(Vec[Observation].new()) }
+    ordinary := 0usize
+    for test in tests.as_view() {
+        if test.schedule.runs == 0usize && test.property.cases == 0usize { ordinary = ordinary + 1usize }
+    }
+    runner_key := str.String.new()
+    jit_use := false
+    if cfg.jit_tests && cfg.stdio && !cfg.interp_tests && !cfg.dual_tests &&
+       cfg.opt == DEBUG_BUILD && cfg.companions.len() == 0usize {
+        runner := jit_runner()
+        if stamp_tool(runner.as_view(), runner_key) && !jit_sup.unsupported.equals(runner_key.as_view()) {
+            // Amortize linked-fork workers when every worker runs at least two
+            // tests on average (ordinary >= 2 * spares.limit), or in cold
+            // sessions without prewarmed standbys (ordinary >= 2), or when
+            // validated workers are already warm.
+            if jit_sup.workers.len() != 0usize && ordinary != 0usize {
+                jit_use = true
+            } else if spares.limit == 0usize {
+                jit_use = ordinary >= 2usize
+            } else {
+                jit_use = ordinary >= 2usize * spares.limit
+            }
+        }
+    }
     if tests.len() != 0usize {
         // Every subsequent run compares overflow with the first run.
         // The scope boundary is the barrier between configurations.
-        pool := Mutex[SuiteQueue].new(SuiteQueue { keep: keep, idle: take(idle), unavailable: false, waiting: take(spares.waiting), next: 0usize, failure: None, rows: take(rows) })
+        pool_idle := Vec[CompilerChild].new()
+        if jit_use { pool_idle = take(jit_sup.workers) } else { pool_idle = take(idle) }
+        pool := Mutex[SuiteQueue].new(SuiteQueue { keep: keep, jit_use: jit_use, jit_prewarm: spares.limit != 0usize,
+            jit_unsupported: false, jit_used: false, idle: take(pool_idle), unavailable: false,
+            waiting: take(spares.waiting), next: 0usize, failure: None, rows: take(rows) })
         modes := cfg.test_modes()
         for mode in modes.as_view() {
             if mode.release { execute_tests(cfg, release, probes, mode, tests, pool)? } else { execute_tests(cfg, debug, probes, mode, tests, pool)? }
         }
         with q := pool.lock() {
             rows = take(q.rows)
-            idle = take(q.idle)
+            if jit_use {
+                jit_sup.workers = take(q.idle)
+                if q.jit_used { jit_sup.stamp = str.String.from(runner_key.as_view()); jit_sup.used = true }
+                if q.jit_unsupported { jit_sup.unsupported = str.String.from(runner_key.as_view()) }
+            } else {
+                idle = take(q.idle)
+            }
             if q.unavailable { spares.limit = 0usize } else { spares.waiting = take(q.waiting) }
         }
     }
@@ -211,8 +246,10 @@ func observe_suite_at(cfg: view[Driver], root: view[]u8, debug: view[]u8, releas
         }
         if tests.get(i).property.cases == 0usize { continue }
         path := overflow_path(probes, i)
-        runs := run_property(cfg, tests.at(i), debug, release, path.as_view(), spares)?
-        with row := rows.at(i) { row = runs }
+        match run_property(cfg, tests.at(i), debug, release, path.as_view(), spares, jit_sup) {
+            Ok(runs) => { with row := rows.at(i) { row = runs } }
+            Err(err) => { if jit_sup.used { jit_worker_lost(debug) }; return Err(err) }
+        }
     }
     // A program that never linked is no evidence against a property.
     if cfg.jit_tests && jit_reason(probes).len() != 0usize { return Ok(rows) }
@@ -241,7 +278,11 @@ func same_tests(a: view[Vec[TestSpec]], b: view[Vec[TestSpec]]) -> bool {
 
 // Claim and publish under the lock. Running the supervisor and decoding
 // its output are independent, and never hold up another worker's claim.
-struct SuiteQueue nocopy { keep: bool; idle: Vec[CompilerChild]; unavailable: bool; waiting: Vec[CompilerChild]; next: usize; failure: Option[io.IoErr]; rows: Vec[Vec[Observation]] }
+struct SuiteQueue nocopy {
+    keep: bool; jit_use: bool; jit_prewarm: bool; jit_unsupported: bool; jit_used: bool
+    idle: Vec[CompilerChild]; unavailable: bool; waiting: Vec[CompilerChild]
+    next: usize; failure: Option[io.IoErr]; rows: Vec[Vec[Observation]]
+}
 
 func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: TestMode,
                    tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]]) -> Result[(), io.IoErr] {
@@ -250,7 +291,15 @@ func execute_tests(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: T
     if jobs > tests.len() { jobs = tests.len() }
     batch := cfg.dev && !cfg.jit_tests && !mode.interpreted && !cfg.dual_tests && cfg.opt != 0usize &&
         cfg.companions.len() == 0usize && tests.len() > jobs
-    with q := pool.lock() { q.next = 0usize; if q.keep { batch = true } }
+    with q := pool.lock() {
+        q.next = 0usize
+        if q.keep { batch = true }
+        if q.jit_use {
+            cap := 16usize
+            if !q.jit_prewarm && q.idle.len() == 0usize { cap = 8usize }
+            if jobs > cap { jobs = cap }
+        }
+    }
     with scope := thread.scope() {
         // The caller participates. If a worker cannot start, the remaining
         // threads can still drain the queue without losing a test.
@@ -272,25 +321,73 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: Tes
                  tests: view[Vec[TestSpec]], pool: view[Mutex[SuiteQueue]], batch: bool) {
     supervisors := Vec[CompilerChild].new()
     attempted := false
+    jit_sup_mode := false
     timeout := str.String.new()
     timeout.push_u64(cfg.timeout)
     while true {
         i := 0usize
         var worker: Option[CompilerChild] = None
+        want_jit_sup := false
         with q := pool.lock() {
             i = q.next
             if i >= tests.len() {
-                if q.keep && q.idle.len() < 16usize {
+                if (q.keep || jit_sup_mode) && q.idle.len() < 16usize {
                     match supervisors.pop() { Some(proc) => q.idle.push(proc); None => {} }
                 }
                 return
             }
             q.next = i + 1usize
             if tests.get(i).schedule.runs != 0usize || tests.get(i).property.cases != 0usize || (mode.release && tests.get(i).expected == 8usize) { continue }
-            if cfg.jit_tests && !q.unavailable { worker = q.waiting.pop() }
+            if q.jit_use && !q.jit_unsupported {
+                want_jit_sup = true
+                if !attempted {
+                    match q.idle.pop() { Some(proc) => supervisors.push(proc); None => {} }
+                }
+                if supervisors.len() == 0usize && !attempted && !q.unavailable {
+                    worker = q.waiting.pop()
+                }
+            } else if cfg.jit_tests && !q.unavailable {
+                worker = q.waiting.pop()
+            }
             if q.keep && !attempted {
                 match q.idle.pop() { Some(proc) => supervisors.push(proc); None => {} }
             }
+        }
+        if want_jit_sup && !attempted {
+            attempted = true
+            if supervisors.len() != 0usize {
+                alive := false
+                match supervisors.at(0usize).child.try_wait() {
+                    Ok(status) => { match status { None => alive = true; Some(st) => {} } }
+                    Err(e) => {}
+                }
+                if !alive { supervisors.clear() }
+            }
+            if supervisors.len() == 0usize {
+                match open_jit_worker(debug, take(worker), cfg.timeout) {
+                    Ok(opened) => {
+                        match move opened {
+                            Some(proc) => {
+                                supervisors.push(proc)
+                                jit_sup_mode = true
+                                with q := pool.lock() { q.jit_used = true }
+                            }
+                            None => { with q := pool.lock() { q.jit_unsupported = true } }
+                        }
+                    }
+                    Err(err) => { stop_suite(pool, err); return }
+                }
+            } else {
+                jit_sup_mode = true
+                with q := pool.lock() { q.jit_used = true }
+            }
+        }
+        if jit_sup_mode && supervisors.len() != 0usize {
+            match jit_worker_run(supervisors.at(0usize), cfg, debug, tests.get(i).ordinal) {
+                Ok(run) => { with q := pool.lock() { q.rows.at(i).push(run) } }
+                Err(err) => { jit_worker_lost(debug); supervisors.clear(); stop_suite(pool, err); return }
+            }
+            continue
         }
         if batch && !attempted {
             attempted = true

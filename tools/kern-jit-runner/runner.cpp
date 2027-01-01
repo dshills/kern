@@ -21,7 +21,8 @@
 // itself through argv[0]. If that process cannot link, PATH.failed
 // keeps the failure from being mistaken for a test result.
 //
-// Every process runs one program and exits with it. The linked memory is
+// A test worker (KJS1 below) links once and forks a process for each test.
+// Every other process runs one program and exits with it. Linked memory is
 // never released, since detached threads and atexit handlers may use it.
 //
 // It links the objects itself. They hold a handful of section and
@@ -44,9 +45,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <initializer_list>
 #include <new>
 
 #if !defined(__APPLE__) || !defined(__aarch64__)
@@ -280,7 +286,7 @@ struct Section {
 struct Object {
     Bytes bytes;
     symtab_command symtab;
-    Section *sections;
+    uint32_t section_base;
     unsigned section_count;
     uint32_t *symbols; // Index into the program's symbols.
 };
@@ -289,9 +295,10 @@ enum State : uint8_t { Undefined, Defined, Ignored, Common };
 struct Symbol {
     const char *name;
     uint64_t value; // An offset in the image, or an address once resolved.
-    uint64_t size;  // Common storage only.
+    uint64_t size;  // Common storage only, then stub address once resolved.
     uint32_t next;  // Hash chain.
     uint32_t slot;  // One past its place in the pointer table.
+    uint32_t section; // Index into Program::all_sections for Defined symbols.
     uint8_t align;
     State state;
     bool weak, stub, external;
@@ -326,11 +333,19 @@ public:
         // Reserve every table at once. A pointer to a symbol stays valid.
         size_t names = 1;
         for (unsigned i = 0; i < count; i++) names += objects[i].symtab.nsyms;
-        symbols = allocate<Symbol>(names);
+        symbols = static_cast<Symbol *>(malloc(names * sizeof(Symbol)));
+        if (!symbols) fail("out of memory");
+        symbols[0] = {};
+        uint32_t *sym_slab = allocate<uint32_t>(names);
+        size_t sym_pos = 0;
         symbol_count = 1; // Zero ends a hash chain.
-        while (buckets < names * 2) buckets *= 2;
+        while (buckets < names) buckets *= 2;
         table = allocate<uint32_t>(buckets);
-        for (unsigned i = 0; i < count; i++) read_symbols(objects[i]);
+        for (unsigned i = 0; i < count; i++) {
+            objects[i].symbols = sym_slab + sym_pos;
+            sym_pos += objects[i].symtab.nsyms;
+            read_symbols(objects[i]);
+        }
         mark_phase(Slots);
         for (unsigned i = 0; i < count; i++) reserve_slots(objects[i]);
         mark_phase(Place);
@@ -350,6 +365,8 @@ public:
 private:
     Object *objects = nullptr;
     unsigned count = 0, capacity = 0;
+    Section *all_sections = nullptr;
+    uint32_t section_total = 0, section_cap = 0;
     Symbol *symbols = nullptr;
     uint32_t symbol_count = 0, *table = nullptr;
     size_t buckets = 64;
@@ -368,13 +385,11 @@ private:
     // difference. Unwind tables and debug information have no reader here.
     // Kern traps end the process, and its backtrace follows frame pointers.
     static int choose(const section_64 &h) {
-        char segment[17] = {}, name[17] = {};
-        memcpy(segment, h.segname, 16);
-        memcpy(name, h.sectname, 16);
-        if (!strcmp(segment, "__DWARF") || (!strcmp(segment, "__TEXT") && !strcmp(name, "__eh_frame")) ||
-            (!strcmp(segment, "__LD") && !strcmp(name, "__compact_unwind"))) return -1;
+        if (!strncmp(h.segname, "__DWARF", 16) ||
+            (!strncmp(h.segname, "__TEXT", 16) && !strncmp(h.sectname, "__eh_frame", 16)) ||
+            (!strncmp(h.segname, "__LD", 16) && !strncmp(h.sectname, "__compact_unwind", 16))) return -1;
         for (int i = 0; i < output_count; i++) {
-            if (strcmp(segment, outputs[i].segment) || strcmp(name, outputs[i].name)) continue;
+            if (strncmp(h.segname, outputs[i].segment, 16) || strncmp(h.sectname, outputs[i].name, 16)) continue;
             uint32_t type = h.flags & SECTION_TYPE;
             bool fits = type == S_REGULAR || type == S_ZEROFILL || type == S_CSTRING_LITERALS ||
                 type == S_4BYTE_LITERALS || type == S_8BYTE_LITERALS || type == S_16BYTE_LITERALS;
@@ -384,6 +399,9 @@ private:
             if (outputs[i].region == Code) fits = type == S_REGULAR;
             if (fits) return i;
         }
+        char segment[17] = {}, name[17] = {};
+        memcpy(segment, h.segname, 16);
+        memcpy(name, h.sectname, 16);
         fail("unsupported section %s,%s", segment, name);
     }
 
@@ -393,6 +411,7 @@ private:
         if (h.magic != MH_MAGIC_64 || h.cputype != CPU_TYPE_ARM64 || h.filetype != MH_OBJECT)
             fail("unit%u is not an arm64 Mach-O object", count);
         uint64_t at = sizeof h;
+        bool has_segment = false;
         for (uint32_t i = 0; i < h.ncmds; i++) {
             auto c = o.bytes.get<load_command>(at);
             if (c.cmdsize < sizeof c) fail("malformed load command");
@@ -400,12 +419,22 @@ private:
             switch (c.cmd) {
             case LC_SEGMENT_64: {
                 auto s = o.bytes.get<segment_command_64>(at);
-                if (o.sections || s.nsects > 255 || sizeof s + s.nsects * sizeof(section_64) > c.cmdsize) fail("malformed segment");
-                o.sections = allocate<Section>(s.nsects);
+                if (has_segment || s.nsects > 255 || sizeof s + s.nsects * sizeof(section_64) > c.cmdsize) fail("malformed segment");
+                has_segment = true;
+                if (section_total + s.nsects > section_cap) {
+                    section_cap = section_cap ? section_cap * 2 : 256;
+                    while (section_cap < section_total + s.nsects) section_cap *= 2;
+                    all_sections = static_cast<Section *>(realloc(all_sections, section_cap * sizeof(Section)));
+                    if (!all_sections) fail("out of memory");
+                }
+                o.section_base = section_total;
                 o.section_count = s.nsects;
+                section_total += s.nsects;
+                const char *sp = o.bytes.data + at + sizeof s;
                 for (uint32_t k = 0; k < s.nsects; k++) {
-                    Section &d = o.sections[k];
-                    d.head = o.bytes.get<section_64>(at + sizeof s + k * sizeof(section_64));
+                    Section &d = all_sections[o.section_base + k];
+                    d.offset = 0;
+                    memcpy(&d.head, sp + k * sizeof(section_64), sizeof(section_64));
                     if (d.head.size == 0) { d.output = choose_empty(d.head); continue; }
                     d.output = choose(d.head);
                     if (d.output < 0) continue;
@@ -441,10 +470,12 @@ private:
     }
 
     void read_symbols(Object &o) {
-        o.symbols = allocate<uint32_t>(o.symtab.nsyms);
         const char *strings = o.bytes.data + o.symtab.stroff;
+        const char *sym_base = o.bytes.data + o.symtab.symoff;
+        Section *osects = all_sections + o.section_base;
         for (uint32_t i = 0; i < o.symtab.nsyms; i++) {
-            auto n = o.bytes.get<nlist_64>(o.symtab.symoff + (uint64_t)i * sizeof(nlist_64));
+            nlist_64 n;
+            memcpy(&n, sym_base + (uint64_t)i * sizeof(nlist_64), sizeof n);
             if (n.n_type & N_STAB) continue;
             if (n.n_un.n_strx >= o.symtab.strsize) fail("malformed symbol name");
             Symbol y = {};
@@ -452,11 +483,12 @@ private:
             unsigned type = n.n_type & N_TYPE;
             if (type == N_SECT) {
                 if (n.n_sect == 0 || n.n_sect > o.section_count) fail("malformed symbol %s", y.name);
-                Section &s = o.sections[n.n_sect - 1];
+                Section &s = osects[n.n_sect - 1];
                 if (n.n_value < s.head.addr || n.n_value - s.head.addr > s.head.size) fail("malformed symbol %s", y.name);
                 y.state = s.output < 0 ? Ignored : Defined;
                 // Resolved in place(), when the section has an address.
                 y.value = n.n_value - s.head.addr;
+                y.section = o.section_base + (uint32_t)(n.n_sect - 1);
             } else if (type == N_UNDF && (n.n_type & N_EXT)) {
                 y.weak = (n.n_desc & N_WEAK_REF) != 0;
                 if (n.n_value) {
@@ -492,14 +524,18 @@ private:
     // A target outside the image is reached through a pointer. Count those
     // before the layout is fixed.
     void reserve_slots(Object &o) {
+        Section *osects = all_sections + o.section_base;
         for (unsigned k = 0; k < o.section_count; k++) {
-            Section &s = o.sections[k];
-            if (s.output < 0 || !s.head.size) continue;
+            Section &s = osects[k];
+            if (s.output < 0 || !s.head.size || !s.head.nreloc) continue;
+            const char *rbase = o.bytes.data + s.head.reloff;
             for (uint32_t i = 0; i < s.head.nreloc; i++) {
-                auto r = o.bytes.get<relocation_info>(s.head.reloff + (uint64_t)i * sizeof(relocation_info));
+                relocation_info r;
+                memcpy(&r, rbase + (uint64_t)i * sizeof(relocation_info), sizeof r);
+                if (!r.r_extern) continue;
                 bool branch = r.r_type == ARM64_RELOC_BRANCH26;
-                bool table = r.r_type == ARM64_RELOC_GOT_LOAD_PAGE21 || r.r_type == ARM64_RELOC_TLVP_LOAD_PAGE21;
-                if (!r.r_extern || (!branch && !table)) continue;
+                bool got = r.r_type == ARM64_RELOC_GOT_LOAD_PAGE21 || r.r_type == ARM64_RELOC_TLVP_LOAD_PAGE21;
+                if (!branch && !got) continue;
                 Symbol &y = target(o, r);
                 if (branch && y.state != Undefined) continue;
                 if (!y.slot) y.slot = ++slots;
@@ -521,8 +557,8 @@ private:
             while (region != out.region) { at = finish_region(region, at); region++; }
             uint64_t align = 1;
             if (out.kind == Template) align = k == thread_data_output ? template_align() : 1;
-            for (unsigned i = 0; i < count; i++) for (unsigned j = 0; j < objects[i].section_count; j++) {
-                Section &s = objects[i].sections[j];
+            for (uint32_t j = 0; j < section_total; j++) {
+                Section &s = all_sections[j];
                 if (s.output != k) continue;
                 at = round_up(round_up(at, align), 1ull << s.head.align);
                 align = 1;
@@ -559,14 +595,10 @@ private:
             thread_size = (zero.used ? zero.end : filled.end) - start;
         }
         // Give each local definition its final address.
-        for (unsigned i = 0; i < count; i++) {
-            Object &o = objects[i];
-            for (uint32_t k = 0; k < o.symtab.nsyms; k++) {
-                auto n = o.bytes.get<nlist_64>(o.symtab.symoff + (uint64_t)k * sizeof(nlist_64));
-                if ((n.n_type & N_STAB) || (n.n_type & N_TYPE) != N_SECT) continue;
-                Symbol &y = symbols[o.symbols[k]];
-                if (y.state == Defined) y.value += (uint64_t)image + o.sections[n.n_sect - 1].offset;
-            }
+        const uint64_t base = (uint64_t)image;
+        for (uint32_t i = 1; i < symbol_count; i++) {
+            Symbol &y = symbols[i];
+            if (y.state == Defined) y.value += base + all_sections[y.section].offset;
         }
     }
 
@@ -578,8 +610,8 @@ private:
     }
 
     uint64_t template_align() {
-        for (unsigned i = 0; i < count; i++) for (unsigned j = 0; j < objects[i].section_count; j++) {
-            Section &s = objects[i].sections[j];
+        for (uint32_t j = 0; j < section_total; j++) {
+            Section &s = all_sections[j];
             if (s.output >= 0 && outputs[s.output].kind == Template && 1u << s.head.align > thread_align) thread_align = 1u << s.head.align;
         }
         return thread_align;
@@ -647,8 +679,9 @@ private:
     }
 
     void fill(Object &o) {
+        Section *osects = all_sections + o.section_base;
         for (unsigned k = 0; k < o.section_count; k++) {
-            Section &s = o.sections[k];
+            Section &s = osects[k];
             if (s.output < 0 || !s.head.size || s.zero()) continue;
             char *to = image + s.offset;
             memcpy(to, o.bytes.data + s.head.offset, s.head.size);
@@ -657,8 +690,10 @@ private:
             int64_t addend = 0;
             uint64_t minus = 0;
             bool paired = false, subtract = false;
+            const char *rbase = o.bytes.data + s.head.reloff;
             for (uint32_t i = 0; i < s.head.nreloc; i++) {
-                auto r = o.bytes.get<relocation_info>(s.head.reloff + (uint64_t)i * sizeof(relocation_info));
+                relocation_info r;
+                memcpy(&r, rbase + (uint64_t)i * sizeof(relocation_info), sizeof r);
                 if (r.r_address < 0) fail("unsupported scattered relocation");
                 if (r.r_type == ARM64_RELOC_ADDEND) {
                     if (paired || subtract || i + 1 == s.head.nreloc) fail("malformed relocation pair");
@@ -678,22 +713,23 @@ private:
                         if (paired) fail("unsupported relocation pair");
                         value = y.size;
                     }
-                    bool table = r.r_type == ARM64_RELOC_GOT_LOAD_PAGE21 || r.r_type == ARM64_RELOC_GOT_LOAD_PAGEOFF12 ||
+                    bool got = r.r_type == ARM64_RELOC_GOT_LOAD_PAGE21 || r.r_type == ARM64_RELOC_GOT_LOAD_PAGEOFF12 ||
                         r.r_type == ARM64_RELOC_TLVP_LOAD_PAGE21 || r.r_type == ARM64_RELOC_TLVP_LOAD_PAGEOFF12;
-                    if (table) {
+                    if (got) {
                         if (!y.slot || paired) fail("unsupported relocation pair");
                         value = slot_address(y);
                     }
                 } else {
                     if (r.r_type != ARM64_RELOC_UNSIGNED || r.r_symbolnum == 0 || r.r_symbolnum > o.section_count) fail("unsupported section relocation");
-                    Section &t = o.sections[r.r_symbolnum - 1];
+                    Section &t = osects[r.r_symbolnum - 1];
                     if (t.output < 0) fail("relocation into an ignored section from %s,%s", outputs[s.output].segment, outputs[s.output].name);
                     // The bytes hold an address in the object. Rebase it.
                     value = (uint64_t)image + t.offset - t.head.addr;
                 }
                 if (r.r_type == ARM64_RELOC_SUBTRACTOR) {
                     if (paired || subtract || !r.r_extern || r.r_pcrel || r.r_length < 2 || i + 1 == s.head.nreloc) fail("malformed relocation pair");
-                    auto next = o.bytes.get<relocation_info>(s.head.reloff + (uint64_t)(i + 1) * sizeof(relocation_info));
+                    relocation_info next;
+                    memcpy(&next, rbase + (uint64_t)(i + 1) * sizeof(relocation_info), sizeof next);
                     if (next.r_type != ARM64_RELOC_UNSIGNED || next.r_address != r.r_address ||
                         next.r_length != r.r_length) fail("mismatched subtractor pair");
                     minus = value;
@@ -832,6 +868,332 @@ static size_t receive_frame(char *frame, size_t size) {
     return used;
 }
 
+// ---- Linked test worker (KJS1) ----
+//
+// Link the bundle once, then fork one process per test or property case.
+// The worker itself has one thread and never runs application code, so
+// each fork starts from the state a fresh process has after linking: its
+// own copy of the data, no thread-locals, no threads and no libSystem
+// service already in use. It also gets its own process group, an empty
+// stdin and no descriptors beyond the standard three.
+//
+// The driver writes commands to stdin. Integers are little-endian.
+//
+//   R ordinal:8 timeout:8 path:4 0:1 0:4 bytes   Run one test.
+//   P ordinal:8 path:4 bytes      Fork a case that waits for its tape. Reply A.
+//   G timeout:8 rearm:1 tape:4 bytes   Run it. Fork the next one if asked,
+//                                 and reply A after the result.
+//   C                             Discard the waiting case. Reply X.
+//
+// A result is the two output lengths, the supervisor's five status bytes,
+// then the stdout head and the stderr tail. A process that never entered
+// the test has no result. The worker then records the reason and ends.
+// EOF ends the worker, and with it any running test.
+namespace {
+
+constexpr size_t capture_limit = 65536, path_limit = 4080, tape_limit = 65536;
+
+// A page shared with the current child. It sets the first byte and unmaps
+// the page right before the test, so application code cannot reach it.
+static unsigned char *entered;
+static pid_t worker;
+
+// False on EOF before the first byte. A partial frame is an error.
+static bool read_frame(int fd, void *buf, size_t n) {
+    for (size_t used = 0; used < n;) {
+        ssize_t r = read(fd, static_cast<char *>(buf) + used, n - used);
+        if (r < 0 && errno == EINTR) continue;
+        if (r == 0 && used == 0) return false;
+        if (r <= 0) fail("cannot receive test request");
+        used += (size_t)r;
+    }
+    return true;
+}
+
+// The rest of a command that has started.
+template <typename T> static T read_field() {
+    T value;
+    if (!read_frame(STDIN_FILENO, &value, sizeof value)) fail("cannot receive test request");
+    return value;
+}
+
+static void read_text(char *to, uint32_t n) {
+    if (n && !read_frame(STDIN_FILENO, to, n)) fail("cannot receive test request");
+    to[n] = 0;
+}
+
+static bool write_all(int fd, const void *buf, size_t n) {
+    for (size_t used = 0; used < n;) {
+        ssize_t w = write(fd, static_cast<const char *>(buf) + used, n - used);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        used += (size_t)w;
+    }
+    return true;
+}
+
+// The driver is gone if it cannot take a reply. Nobody needs a reason.
+static void reply(const void *buf, size_t n) {
+    if (!write_all(STDOUT_FILENO, buf, n)) _exit(125);
+}
+
+static int64_t monotonic_ms() {
+    return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000);
+}
+
+struct Capture {
+    char head[capture_limit], tail[capture_limit];
+    size_t out, err;
+    bool truncated;
+
+    // Chunks never exceed the limit.
+    void add(int stream, const char *buf, size_t n) {
+        if (stream) {
+            size_t at = err % capture_limit, first = capture_limit - at < n ? capture_limit - at : n;
+            memcpy(tail + at, buf, first);
+            memcpy(tail, buf + first, n - first);
+            err += n;
+            return;
+        }
+        size_t first = capture_limit - out < n ? capture_limit - out : n;
+        memcpy(head + out, buf, first);
+        out += first;
+        if (first < n) truncated = true;
+    }
+};
+
+struct Child {
+    pid_t pid = 0;
+    int go = -1, pipes[2] = {-1, -1}; // stdout and stderr.
+};
+
+// The group first: a test may have started processes of its own. A child
+// that has not made its group yet has none. Only the child makes it, since
+// two concurrent setpgid calls for one process can fail with EPERM on macOS.
+static int stop_child(pid_t pid) {
+    int status = 0;
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+// Everything that can fail happens before the test is marked as entered.
+[[noreturn]] static void enter_test(int (*program)(int, char **), uint64_t ordinal, char *path, int go) {
+    signal(SIGPIPE, SIG_DFL);
+    if (thread_source && pthread_key_create(&thread_key, free) != 0) fail("cannot create a thread key");
+    // The worker enforces the deadline. If it dies, so must the test.
+    watch_driver(worker);
+    char index[32];
+    snprintf(index, sizeof index, "%llu", (unsigned long long)ordinal);
+    char *args[4] = {path, const_cast<char *>("--kern-observed"), index, nullptr};
+    if (go >= 0) {
+        uint32_t size;
+        if (!read_frame(go, &size, sizeof size)) _exit(0); // Cancelled.
+        char *tape = allocate<char>((size_t)size + 1);
+        if (size && !read_frame(go, tape, size)) fail("cannot receive test input");
+        if (setenv("KERN_PROP_TAPE", tape, 1) != 0) fail("cannot set test input");
+        free(tape);
+        close(go);
+    }
+    __atomic_store_n(entered, 1, __ATOMIC_RELEASE);
+    munmap(entered, page);
+    errno = 0;
+    exit(program(3, args));
+}
+
+static Child fork_test(int (*program)(int, char **), uint64_t ordinal, char *path, bool gated) {
+    int in[2], out[2], err[2], go[2] = {-1, -1};
+    if (pipe(in) || pipe(out) || pipe(err) || (gated && pipe(go))) fail("cannot create a test pipe: %s", strerror(errno));
+    close(in[1]);
+    pid_t pid = fork();
+    if (pid < 0) fail("cannot fork a test: %s", strerror(errno));
+    if (!pid) {
+        if (setpgid(0, 0) != 0) fail("cannot isolate test: %s", strerror(errno));
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0) fail("cannot redirect a test: %s", strerror(errno));
+        for (int fd : {in[0], out[0], out[1], err[0], err[1]}) close(fd);
+        if (gated) close(go[1]);
+        enter_test(program, ordinal, path, go[0]);
+    }
+    for (int fd : {in[0], out[1], err[1]}) close(fd);
+    if (gated) close(go[0]);
+    return {pid, go[1], {out[0], err[0]}};
+}
+
+static void discard(Child &c) {
+    if (!c.pid) return;
+    for (int fd : {c.go, c.pipes[0], c.pipes[1]}) close(fd);
+    while (waitpid(c.pid, nullptr, 0) < 0 && errno == EINTR) {}
+    c = {};
+}
+
+// Follow one test to its exit or deadline, and send the result.
+static void observe(Child &c, uint64_t seconds, Capture &log) {
+    const int64_t end = monotonic_ms() + (int64_t)seconds * 1000;
+    log.out = log.err = 0;
+    log.truncated = false;
+    auto broken = [&](const char *what) {
+        int err = errno;
+        stop_child(c.pid);
+        fail("%s: %s", what, strerror(err));
+    };
+    // A new queue cannot deliver an event about an earlier child.
+    int queue = kqueue();
+    struct kevent change[3];
+    for (int i = 0; i < 2; i++) EV_SET(&change[i], c.pipes[i], EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    // Edge-triggered, so unread input cannot hide or repeat itself.
+    EV_SET(&change[2], STDIN_FILENO, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (queue < 0 || kevent(queue, change, 3, nullptr, 0, nullptr) != 0) broken("cannot watch a test");
+    // This fails if the child has already exited. Then poll for it.
+    EV_SET(&change[0], c.pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    bool notified = kevent(queue, change, 1, nullptr, 0, nullptr) == 0, timed_out = false;
+    static char buf[capture_limit];
+    int status = 0;
+    for (;;) {
+        pid_t done = waitpid(c.pid, &status, WNOHANG);
+        if (done == c.pid) break;
+        if (done < 0 && errno != EINTR) broken("cannot wait for a test");
+        int64_t left = end - monotonic_ms();
+        if (left <= 0) {
+            timed_out = true;
+            status = stop_child(c.pid);
+            break;
+        }
+        // The exit event can precede a waitable exit.
+        if (!notified) left = 1;
+        struct timespec wait = {left / 1000, left % 1000 * 1000000};
+        struct kevent events[4];
+        int n = kevent(queue, nullptr, 0, events, 4, &wait);
+        if (n < 0 && errno != EINTR) broken("cannot watch a test");
+        // One read per event. Endless output cannot postpone the deadline.
+        for (int i = 0; i < n; i++) {
+            if (events[i].filter == EVFILT_PROC) { notified = false; continue; }
+            int fd = (int)events[i].ident;
+            if (fd == STDIN_FILENO) {
+                if (!(events[i].flags & EV_EOF)) continue;
+                stop_child(c.pid); // The driver is gone.
+                _exit(125);
+            }
+            ssize_t got = read(fd, buf, sizeof buf);
+            if (got < 0 && errno != EINTR) broken("cannot read test output");
+            if (got > 0) log.add(fd == c.pipes[1], buf, (size_t)got);
+            if (got == 0) {
+                EV_SET(&change[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+                if (kevent(queue, change, 1, nullptr, 0, nullptr) != 0) broken("cannot watch a test");
+            }
+        }
+    }
+    close(queue);
+    // A descendant can keep writing. Take only what is in each pipe now.
+    for (int i = 0; i < 2; i++) {
+        int pending = 0;
+        if (ioctl(c.pipes[i], FIONREAD, &pending) != 0) fail("cannot read test output: %s", strerror(errno));
+        while (pending > 0) {
+            ssize_t got = read(c.pipes[i], buf, (size_t)pending < sizeof buf ? (size_t)pending : sizeof buf);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) fail("cannot read test output: %s", strerror(errno));
+            log.add(i, buf, (size_t)got);
+            pending -= (int)got;
+        }
+        close(c.pipes[i]);
+    }
+    c = {};
+    if (!__atomic_load_n(entered, __ATOMIC_ACQUIRE))
+        fail(timed_out ? "the --timeout deadline expired before the test started" : "a process ended before its test started");
+    uint32_t tail = (uint32_t)(log.err < capture_limit ? log.err : capture_limit);
+    uint32_t lengths[2] = {(uint32_t)log.out, tail};
+    unsigned char header[13] = {};
+    memcpy(header, lengths, sizeof lengths);
+    header[8] = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    header[9] = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    header[10] = timed_out;
+    header[11] = log.truncated;
+    reply(header, sizeof header);
+    reply(log.head, log.out);
+    size_t split = log.err % capture_limit;
+    if (log.err >= capture_limit) reply(log.tail + split, capture_limit - split);
+    reply(log.tail, split);
+}
+
+[[noreturn]] static void serve(int (*program)(int, char **)) {
+    signal(SIGPIPE, SIG_IGN);
+    worker = getpid();
+    void *shared = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (shared == MAP_FAILED) fail("out of memory");
+    entered = static_cast<unsigned char *>(shared);
+    Capture &log = *allocate<Capture>(1);
+    char *path = allocate<char>(path_limit + 1), *tape = allocate<char>(tape_limit + 1);
+    uint64_t ordinal = 0;
+    Child waiting;
+    // A failure belongs to the request's own path, which changes when an
+    // unchanged program runs again. Nothing is recorded between requests.
+    self = nullptr;
+    auto read_path = [&] {
+        uint32_t size = read_field<uint32_t>();
+        if (!size || size > path_limit) fail("invalid test request");
+        return size;
+    };
+    auto read_timeout = [] {
+        uint64_t seconds = read_field<uint64_t>();
+        if (seconds < 1 || seconds > 3600) fail("invalid test request");
+        return seconds;
+    };
+    reply("KJS1", 4);
+    char command;
+    while (read_frame(STDIN_FILENO, &command, 1)) {
+        switch (command) {
+        case 'R': {
+            discard(waiting);
+            ordinal = read_field<uint64_t>();
+            uint64_t seconds = read_timeout();
+            uint32_t size = read_path();
+            if (read_field<uint8_t>() || read_field<uint32_t>()) fail("invalid test request");
+            read_text(path, size);
+            self = path;
+            *entered = 0;
+            Child c = fork_test(program, ordinal, path, false);
+            observe(c, seconds, log);
+            break;
+        }
+        case 'P': {
+            discard(waiting);
+            ordinal = read_field<uint64_t>();
+            read_text(path, read_path());
+            self = path;
+            waiting = fork_test(program, ordinal, path, true);
+            reply("A", 1);
+            break;
+        }
+        case 'G': {
+            uint64_t seconds = read_timeout();
+            bool rearm = read_field<uint8_t>() != 0;
+            uint32_t size = read_field<uint32_t>();
+            if (!waiting.pid || size > tape_limit) fail("invalid test request");
+            read_text(tape, size);
+            *entered = 0;
+            if (!write_all(waiting.go, &size, sizeof size) || !write_all(waiting.go, tape, size))
+                fail("a process ended before its test started");
+            close(waiting.go);
+            observe(waiting, seconds, log);
+            if (rearm) {
+                waiting = fork_test(program, ordinal, path, true);
+                reply("A", 1);
+            }
+            break;
+        }
+        case 'C':
+            discard(waiting);
+            reply("X", 1);
+            break;
+        default: fail("invalid test request");
+        }
+    }
+    // EOF reaches a waiting case too. It exits without running.
+    _exit(0);
+}
+
+} // namespace
+
 int main(int argc, char **argv) {
     const pid_t parent = getppid();
     uint32_t size = 0;
@@ -843,12 +1205,14 @@ int main(int argc, char **argv) {
     const char *warm = getenv("KERN_DEV_JIT_PREWARM");
     bool standby = argc == 2 && !strcmp(argv[1], "--kern-standby") && warm && !strcmp(warm, "1") &&
                    runner && !strcmp(runner, argv[0]) && !strcmp(runner, path);
+    bool supervisor = argc == 2 && !strcmp(argv[1], "--kern-jit-supervisor");
     bool prepare = false;
     char *args[4] = {};
     char index[32];
     if (standby) {
         // Ordinary requests end with EOF. A high-bit length instead asks
         // for a speculative link, followed by a separate dispatch byte.
+        // Bit 62 upgrades a standby into a linked-fork test worker.
         // No guest executes until its complete request and EOF arrive.
         if (write(STDOUT_FILENO, "1", 1) != 1) return 125;
         char frame[4097];
@@ -857,12 +1221,16 @@ int main(int argc, char **argv) {
         if (used != 16) fail("invalid test request");
         uint64_t length;
         memcpy(&length, frame + 8, 8);
-        // An old runner rejects this length, including on cancellation.
+        // An old runner rejects these flags, including on cancellation.
         constexpr uint64_t speculative = UINT64_C(1) << 63;
+        constexpr uint64_t supervisor_flag = UINT64_C(1) << 62;
         prepare = (length & speculative) != 0;
-        length &= ~speculative;
+        supervisor = (length & supervisor_flag) != 0;
+        if (prepare && supervisor) fail("invalid test request");
+        length &= ~(speculative | supervisor_flag);
+        bool keep_open = prepare || supervisor;
         if (!length || length > 4080 ||
-            receive_frame(frame + 16, length + (prepare ? 0 : 1)) != length ||
+            receive_frame(frame + 16, length + (keep_open ? 0 : 1)) != length ||
             frame[16] != '/' || memchr(frame + 16, 0, length))
             fail("invalid test request");
         used += length;
@@ -878,6 +1246,10 @@ int main(int argc, char **argv) {
         argv = args;
         argc = 3;
     }
+#ifdef KERN_JIT_PROFILE
+    // Phases are measured per test process. Decline like an older helper.
+    if (supervisor) return 2;
+#endif
     // Only committed cases can publish a failure for this suite.
     // Confirm protocol support before potentially expensive linking.
     if (prepare && write(STDOUT_FILENO, "P", 1) != 1) return 125;
@@ -886,13 +1258,14 @@ int main(int argc, char **argv) {
     Bytes bundle = read_bundle(beside(path, ".objects"));
     mark_phase(Parse);
     bool testing = bundle.size >= 9 && !memcmp(bundle.data, "KERNTST1\n", 9);
-    if (standby && !testing) fail("expected a test bundle");
+    if ((standby || supervisor) && !testing) fail("expected a test bundle");
     if (!testing && (bundle.size < 9 || memcmp(bundle.data, "KERNJIT1\n", 9))) fail("not a Kern object bundle");
     Program &linker = *new (allocate<Program>(1)) Program;
     linker.read({bundle.data + 9, bundle.size - 9});
     mark_phase(Symbols);
     int (*program)(int, char **) = linker.link();
     mark_phase(Monitor);
+    if (supervisor) serve(program);
     if (thread_source && pthread_key_create(&thread_key, free) != 0) fail("cannot create a thread key");
     if (prepare) {
         if (write(STDOUT_FILENO, "2", 1) != 1) return 125;

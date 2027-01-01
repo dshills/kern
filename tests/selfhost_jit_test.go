@@ -652,7 +652,7 @@ func TestSelfhostJITTestsCaptureNothing(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "helper")
 	for _, broken := range []bool{false, true} {
-		script := "#!/bin/sh\necho kern-test-ready >&2\n"
+		script := "#!/bin/sh\nif [ \"$1\" = --kern-jit-supervisor ]; then exit 2; fi\necho kern-test-ready >&2\n"
 		if broken {
 			script += "echo 'kern-jit-runner: cannot link: y' > \"$0.failed\"\n"
 		}

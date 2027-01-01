@@ -388,3 +388,279 @@ func stage_suite(objects: view[DevObjects]) -> PendingSuite {
     }
     return PendingSuite { dir: Vec[u8].new() }
 }
+
+// Persistent linked-fork test workers (KJS1) for Apple silicon JIT sessions.
+// Each worker links the test bundle once in a single-threaded process and
+// forks isolated child processes for tests or pipelined property cases.
+struct JitSupervisor nocopy {
+    workers: Vec[CompilerChild]
+    stamp: str.String
+    unsupported: str.String
+    used: bool
+}
+
+func empty_jit_sup() -> JitSupervisor {
+    return JitSupervisor { workers: Vec[CompilerChild].new(), stamp: str.String.new(), unsupported: str.String.new(), used: false }
+}
+
+impl JitSupervisor {
+    func retire(edit self) -> Vec[CompilerChild] {
+        for i in 0usize..self.workers.len() { self.workers.at(i).pipes.clear() }
+        self.used = false
+        return take(self.workers)
+    }
+
+    func clear(edit self) {
+        self.workers.clear()
+        self.used = false
+    }
+
+    func validate(edit self, cached: bool) {
+        if !cached || self.workers.len() == 0usize {
+            self.clear()
+            return
+        }
+        runner := jit_runner()
+        key := str.String.new()
+        if !stamp_tool(runner.as_view(), key) || !self.stamp.equals(key.as_view()) {
+            self.clear()
+        }
+    }
+}
+
+func jit_sup_read_exact(pipe: edit[process.Pipe], data: edit[]u8, end: time.Deadline) -> Result[bool, io.IoErr] {
+    at := 0usize
+    while at < len(data) {
+        wait := end.remaining()
+        if wait.as_nanos() == 0u64 { return Ok(false) }
+        match pipe.read_timeout(data[at:len(data)], wait)? {
+            Some(n) => {
+                if n == 0usize { return Ok(false) }
+                at = at + n
+            }
+            None => return Ok(false)
+        }
+    }
+    return Ok(true)
+}
+
+func jit_sup_read_exact_seconds(pipe: edit[process.Pipe], data: edit[]u8, seconds: u64) -> Result[bool, io.IoErr] {
+    return jit_sup_read_exact(pipe, data, time.after(time.seconds(seconds)))
+}
+
+// Turn an idle helper into a worker. Nothing runs before its KJS1 reply, so
+// any helper that does not give one can be replaced by a direct launch.
+func upgrade_spare(worker: own CompilerChild, binary: view[]u8, end: time.Deadline) -> Result[Option[CompilerChild], io.IoErr] {
+    so := worker.child.take_stdout()?
+    var hello: [1]u8 = zero()
+    wait := end.remaining()
+    if wait.as_millis() > 50u64 { wait = time.millis(50u64) }
+    match so.read_timeout(hello, wait)? {
+        Some(n) => { if n != 1usize || hello[0usize] != 49u8 { return Ok(None) } }
+        None => return Ok(None)
+    }
+    frame := Vec[u8].new()
+    frame.resize(16usize, 0u8)
+    store_le(frame.as_edit(), 8usize, u64(len(binary)) | (1u64 << 62u32))
+    frame.extend(binary)
+    worker.pipes.at(0usize).write_all(frame.as_view())?
+    var tag: [4]u8 = zero()
+    if !jit_sup_read_exact(so, tag[:], end)? || !str.equal(tag[:], "KJS1") { return Ok(None) }
+    worker.pipes.push(so)
+    return Ok(Some(worker))
+}
+
+// Upgrade a prewarmed helper or start a worker directly. None means a
+// helper without this protocol, which still runs one test per process.
+// A failed link or launch is an error with a recorded reason.
+func open_jit_worker(binary: view[]u8, spare: own Option[CompilerChild], timeout: u64) -> Result[Option[CompilerChild], io.IoErr] {
+    if len(binary) == 0usize || len(binary) > 4080usize { return Ok(None) }
+    end := time.after(time.seconds(timeout))
+    match move spare {
+        None => {}
+        Some(idle) => {
+            match upgrade_spare(move idle, binary, end) {
+                Err(e) => {}
+                Ok(found) => { match move found { Some(worker) => return Ok(Some(worker)); None => {} } }
+            }
+            if jit_reason(binary).len() != 0usize { return Err(io.err_of(5i32)) }
+        }
+    }
+    cmd := process.Command.new(binary)
+    cmd.arg("--kern-jit-supervisor")
+    cmd.stdin(process.Stdio.Piped)
+    cmd.stdout(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Piped)
+    var spawned: Option[process.Child] = None
+    match cmd.spawn() {
+        Err(e) => {
+            record_failure(binary, "could not start or watch the helper, check KERN_DEV_JIT\n")
+            return Err(e)
+        }
+        Ok(ch) => spawned = Some(ch)
+    }
+    match move spawned {
+        None => return Ok(None)
+        Some(ch) => {
+            worker := CompilerChild { child: ch, pipes: Vec[process.Pipe].new() }
+            input := worker.child.take_stdin()?
+            so := worker.child.take_stdout()?
+            se := worker.child.take_stderr()?
+            worker.pipes.push(input)
+            var tag: [4]u8 = zero()
+            ready := false
+            match jit_sup_read_exact(so, tag[:], end) {
+                Ok(ok) => { if ok && str.equal(tag[:], "KJS1") { ready = true } }
+                Err(e) => {}
+            }
+            if ready {
+                drop(se)
+                worker.pipes.push(so)
+                return Ok(Some(worker))
+            }
+            if end.expired() {
+                record_failure(binary, "the --timeout deadline expired before the test started")
+                return Err(io.err_of(5i32))
+            }
+            worker.pipes.clear()
+            errs := Vec[u8].new()
+            var buf: [2048]u8 = zero()
+            err_end := time.after(time.millis(200u64))
+            while errs.len() < 2048usize {
+                rem := err_end.remaining()
+                if rem.as_nanos() == 0u64 { break }
+                match se.read_timeout(buf[:2048usize - errs.len()], rem) {
+                    Ok(got) => {
+                        match got {
+                            Some(n) => {
+                                if n == 0usize { break }
+                                errs.extend(buf[:n])
+                            }
+                            None => break
+                        }
+                    }
+                    Err(e) => break
+                }
+            }
+            if jit_reason(binary).len() != 0usize { return Err(io.err_of(5i32)) }
+            // An older runner links and then rejects the unknown argument with
+            // status 2. A worker never ends that way. Anything else may have
+            // entered a test, so it must not be started again.
+            match worker.child.wait_timeout(time.seconds(2u64)) {
+                Ok(st) => {
+                    match st {
+                        Some(code) => { match code { Exited(c) => { if c == 2i32 { return Ok(None) } }; Signaled(sig) => {} } }
+                        None => {}
+                    }
+                }
+                Err(e) => {}
+            }
+            record_failure(binary, errs.as_view())
+            return Err(io.err_of(5i32))
+        }
+    }
+}
+
+func jit_worker_read_obs(worker: edit[CompilerChild], cfg: view[Driver], started: time.Instant) -> Result[Observation, io.IoErr] {
+    var hdr: [13]u8 = zero()
+    if !jit_sup_read_exact_seconds(worker.pipes.at(1usize), hdr[:], cfg.timeout + 10u64)? {
+        return Err(io.err_of(5i32))
+    }
+    out_len := usize(load_le[u32](hdr[:], 0usize))
+    err_len := usize(load_le[u32](hdr[:], 4usize))
+    if out_len > 65536usize || err_len > 65536usize { return Err(io.err_of(5i32)) }
+    payload := Vec[u8].new()
+    payload.resize(5usize + out_len + err_len, 0u8)
+    with p := payload.as_edit() {
+        for j in 0usize..5usize { p[j] = hdr[8usize + j] }
+    }
+    if out_len + err_len != 0usize {
+        if !jit_sup_read_exact_seconds(worker.pipes.at(1usize), payload.as_edit()[5usize:], 10u64)? {
+            return Err(io.err_of(5i32))
+        }
+    }
+    with data := payload.as_view() {
+        run := observe(cfg, data[0usize:5usize + out_len], data[5usize + out_len:len(data)], false, started.elapsed().as_millis(), 0usize, false)
+        run.jit = true
+        return Ok(run)
+    }
+}
+
+// A worker ends without a reply when a test never started or cannot be
+// watched. That is an error, never a verdict. Keep the worker's own reason.
+func jit_worker_lost(binary: view[]u8) { record_failure(binary, "the test worker stopped before reporting a result\n") }
+
+func jit_worker_run(worker: edit[CompilerChild], cfg: view[Driver], binary: view[]u8, ordinal: usize) -> Result[Observation, io.IoErr] {
+    req := Vec[u8].new()
+    req.resize(26usize, 0u8)
+    with b := req.as_edit() { b[0usize] = 82u8 } // 'R'
+    store_le(req.as_edit(), 1usize, u64(ordinal))
+    store_le(req.as_edit(), 9usize, cfg.timeout)
+    store_le(req.as_edit(), 17usize, u32(len(binary)))
+    with b := req.as_edit() { b[21usize] = 0u8 } // has_tape = false
+    store_le(req.as_edit(), 22usize, 0u32)
+    req.extend(binary)
+    started := time.now()
+    worker.pipes.at(0usize).write_all(req.as_view())?
+    return jit_worker_read_obs(worker, cfg, started)
+}
+
+func jit_worker_arm(worker: edit[CompilerChild], binary: view[]u8, ordinal: usize) -> Result[(), io.IoErr] {
+    req := Vec[u8].new()
+    req.resize(13usize, 0u8)
+    with b := req.as_edit() { b[0usize] = 80u8 } // 'P'
+    store_le(req.as_edit(), 1usize, u64(ordinal))
+    store_le(req.as_edit(), 9usize, u32(len(binary)))
+    req.extend(binary)
+    return worker.pipes.at(0usize).write_all(req.as_view())
+}
+
+func jit_worker_wait_arm(worker: edit[CompilerChild], timeout: u64) -> Result[(), io.IoErr] {
+    var ack: [1]u8 = zero()
+    if !jit_sup_read_exact_seconds(worker.pipes.at(1usize), ack[:], timeout + 10u64)? || ack[0usize] != 65u8 {
+        return Err(io.err_of(5i32))
+    }
+    return Ok(())
+}
+
+func jit_worker_go(worker: edit[CompilerChild], cfg: view[Driver], rearm: bool, tape: view[]u8) -> Result[Observation, io.IoErr] {
+    req := Vec[u8].new()
+    req.resize(14usize, 0u8)
+    with b := req.as_edit() {
+        b[0usize] = 71u8 // 'G'
+        if rearm { b[9usize] = 1u8 } else { b[9usize] = 0u8 }
+    }
+    store_le(req.as_edit(), 1usize, cfg.timeout)
+    store_le(req.as_edit(), 10usize, u32(len(tape)))
+    req.extend(tape)
+    started := time.now()
+    worker.pipes.at(0usize).write_all(req.as_view())?
+    return jit_worker_read_obs(worker, cfg, started)
+}
+
+func jit_worker_cancel(worker: edit[CompilerChild]) -> Result[(), io.IoErr] {
+    var cmd: [1]u8 = [67u8] // 'C'
+    worker.pipes.at(0usize).write_all(cmd[:])?
+    var ack: [1]u8 = zero()
+    if !jit_sup_read_exact_seconds(worker.pipes.at(1usize), ack[:], 10u64)? || ack[0usize] != 88u8 {
+        return Err(io.err_of(5i32))
+    }
+    return Ok(())
+}
+
+struct JitWorkerPool nocopy {
+    opened: Vec[CompilerChild]
+    failure: Option[io.IoErr]
+}
+
+func open_jit_worker_into(binary: view[]u8, spare: own Option[CompilerChild], timeout: u64, pool: view[Mutex[JitWorkerPool]]) {
+    match open_jit_worker(binary, move spare, timeout) {
+        Ok(found) => {
+            match move found {
+                Some(w) => { with p := pool.lock() { p.opened.push(w) } }
+                None => {}
+            }
+        }
+        Err(e) => { with p := pool.lock() { p.failure = Some(e) } }
+    }
+}

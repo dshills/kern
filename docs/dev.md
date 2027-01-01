@@ -335,24 +335,35 @@ After a test reply the session can keep up to sixteen idle processes,
 bounded by the job count. When four or more helpers need to start,
 Kern can read the next command and check the project while they start.
 They load no project code until the next validated test request.
-Each runs at most one test or property case.
+Each then runs one test, or becomes a linked worker as described below.
 If a helper fails before dispatch, the session disables prewarming and
 starts the test normally. After dispatch it never retries. Closing the
 session reaps idle helpers. Restart the session if you replace the runner.
 
-For generated properties, Kern can start up to four runners within the
+With `--stdio`, a helper can link the program once and then fork a process
+for each test. Kern uses these workers for generated properties and for
+suites with enough tests to repay the link. That is at least two tests, or
+twice the job limit (at most 32) with prewarming. An idle worker stays for
+the next request and ends when the program or the helper changes. A worker
+has one thread and never runs project code, so every test still starts with
+its own copy of the linked program's initial data and thread-local state. A
+worker that ends without a result fails the request with a diagnostic. No
+test is repeated, and the next request starts new workers.
+
+Runners without this protocol keep one link per test. For generated
+properties, Kern can then start up to four runners within the
 same job limit, including the current case. Each can link the current program
 while earlier cases run. Only the next runner receives permission to
 execute, preserving seed order. Older runners fall back to one process
 at a time. Run `scripts/setup-dev.sh --jit` to update the helper. On the first failure, Kern discards unused runners before
-shrinking. Saved cases, retries, explicit replays and shrinking still
+shrinking. Without workers, saved cases, retries, explicit replays and shrinking
 start one process at a time. Application runs are unchanged.
 
-Each test gets a fresh process and links the program again, so a crash,
-an exit or a leaked thread stays with its test. The `--timeout` deadline
+Each test gets a fresh process, linked by itself or forked from a linked
+worker, so a crash, an exit or a leaked thread stays with its test. The `--timeout` deadline
 includes any linking still outstanding at dispatch and ends the test's
 whole process group. A monitor
-thread checks every 100 ms for driver exit so an interrupted session
+thread checks every 100 ms for the exit of the driver or worker so an interrupted session
 does not leave a running test behind. If any helper
 process fails to load the program, the request reports a diagnostic and no
 test results, even if other tests finished. Kern does not repeat them.
@@ -370,7 +381,7 @@ requests for idle helpers to start. The delay is outside the timer.
 
 To see where launch time goes on Apple silicon, run
 `python3 bench/dev/jit_phases.py --workload krg-all`. It builds a temporary
-profiling runner and measures each step from opening the object bundle
+profiling runner, which declines to be a worker, and measures each step from opening the object bundle
 to signaling test readiness. Compare `--cold` or `--gap-ms 25`. The
 last-ready row follows the last helper to become ready in each request.
 The per-request times show overlap between helpers. Use the uninstrumented

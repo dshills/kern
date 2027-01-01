@@ -13,6 +13,7 @@ struct DevSession nocopy {
     config: str.String; runtime: str.String; current: bool
     refill: Option[Thread[TrialSpares]]
     spares: TrialSpares
+    jit_sup: JitSupervisor
     baseline: TestBaseline; objects: DevObjects
     images: Vec[DevImage]; newest: usize
     watch: str.String; pending: str.String
@@ -31,7 +32,7 @@ func new_dev(opt: usize) -> DevSession {
         failed: Vec[TestSpec].new(), failure_root: str.String.new(), retries: new_retries(),
         seq: 0u64, opt: opt, valid: false, last: Vec[Option[Unit]].new(),
         config: str.String.new(), runtime: str.String.new(), current: false,
-        refill: None, spares: empty_spares(),
+        refill: None, spares: empty_spares(), jit_sup: empty_jit_sup(),
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
         watch: str.String.new(), pending: str.String.new(), check_cache: None }
 }
@@ -277,7 +278,7 @@ impl DevSession {
                 c.read_project(cfg, host, self.opt, self.interpret)
                 // Stage only when every project file matched. Runtime
                 // validation is still running and can veto this bundle.
-                if self.jit && self.spares.limit != 0usize && self.eligible(c) && c.unchanged() {
+                if self.jit && self.eligible(c) && c.unchanged() {
                     c.pending = stage_suite(self.objects)
                 }
                 match move worker {

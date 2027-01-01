@@ -195,12 +195,14 @@ impl DevSession {
                 if testing && self.images.len() != 0usize {
                     retiring = self.images.at(self.newest).retire()
                 }
+                retiring_jit := self.jit_sup.retire()
                 linked := false
                 match self.dev_link(cfg, c, units, incremental, dir, binary, staging) {
                     Ok(code) => linked = code == 0i32
                     Err(e) => {}
                 }
                 drop(retiring)
+                drop(retiring_jit)
                 if !linked {
                     c.errors.add("", 0usize, 0usize, "BUILD_LINK", "could not link native program")
                     return Ok(())
@@ -239,9 +241,16 @@ impl DevSession {
         rows := Vec[Vec[Observation]].new()
         self.finish_refill()
         if self.spares.waiting.len() != 0usize { self.spares.validate_runner() }
-        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares, keep, idle) {
+        if self.jit && cfg.stdio && !cfg.interp_tests && !cfg.dual_tests &&
+           cfg.opt == DEBUG_BUILD && cfg.companions.len() == 0usize && tests.len() != 0usize {
+            self.jit_sup.validate(c.cached)
+        } else { self.jit_sup.clear() }
+        match observe_suite_at(cfg, c.root.as_view(), supervisor.as_view(), supervisor.as_view(), binary, tests, c.errors, self.spares, self.jit_sup, keep, idle) {
             Ok(done) => rows = done
-            Err(e) => { if !self.jit || jit_reason(binary).len() == 0usize { return Err(e) } }
+            Err(e) => {
+                self.jit_sup.clear()
+                if !self.jit || jit_reason(binary).len() == 0usize { return Err(e) }
+            }
         }
         if keep { with image := self.images.at(self.newest) { image.supervisors = take(idle) } }
         if self.jit {
@@ -249,15 +258,22 @@ impl DevSession {
             // result. Discard the whole report. Nothing runs again.
             reason := jit_reason(binary)
             if reason.len() != 0usize {
+                self.jit_sup.clear()
                 c.errors.add("", 0usize, 0usize, "BUILD_LINK", reason.as_view())
                 return Ok(())
             }
         }
         if self.spares.limit != 0usize {
-            for test in tests.as_view() {
-                if test.schedule.runs != 0usize || test.property.cases != 0usize { continue }
-                self.spares.demand = self.spares.demand + 1usize
-                if self.spares.demand == self.spares.limit { break }
+            if self.jit_sup.used {
+                want := self.jit_sup.workers.len()
+                if want > self.spares.limit { want = self.spares.limit }
+                self.spares.demand = want
+            } else {
+                for test in tests.as_view() {
+                    if test.schedule.runs != 0usize || test.property.cases != 0usize { continue }
+                    self.spares.demand = self.spares.demand + 1usize
+                    if self.spares.demand == self.spares.limit { break }
+                }
             }
         }
         c.test_report(cfg, tests, rows)
