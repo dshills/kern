@@ -76,6 +76,18 @@ impl BodySnapshot {
             self.c.facts = replace(next.facts, take(self.c.facts))
             self.c.call_modes.ids = replace(next.call_modes.ids, take(self.c.call_modes.ids))
         }
+        // Past the last reparsed file every tree moved intact, so the
+        // remaining node ranges have one common displacement. Keep fresh
+        // headers through that file, then append the old suffix in bulk.
+        suffix := files.len()
+        if !aligned {
+            while suffix != 0usize {
+                match g.prior.get(suffix - 1usize) {
+                    Some(old) => break
+                    None => suffix = suffix - 1usize
+                }
+            }
+        }
         // Only trees moved intact by the loader have stable local nodes.
         // Their absolute offsets may shift when an earlier file changes.
         for i in 0usize..files.len() {
@@ -92,7 +104,7 @@ impl BodySnapshot {
             }
             // After the swap copy changed ranges back. Without it,
             // copy unchanged ranges forward to their new offsets.
-            if changed != aligned { continue }
+            if changed != aligned || i >= suffix { continue }
             a := self.c.offsets.as_view()[i]
             b := next.offsets.as_view()[i]
             for j in 0usize..g.files.get(i).ast.node_count() {
@@ -100,6 +112,16 @@ impl BodySnapshot {
                 next.facts.as_edit()[b + j] = self.c.facts.as_view()[a + j]
                 next.call_modes.ids.as_edit()[b + j] = self.c.call_modes.ids.as_view()[a + j]
             }
+        }
+        if suffix < files.len() {
+            a := self.c.offsets.as_view()[suffix]
+            b := next.offsets.as_view()[suffix]
+            next.ids.resize(b, 0usize)
+            next.ids.extend(self.c.ids.as_view()[a:])
+            next.facts.resize(b, 0usize)
+            next.facts.extend(self.c.facts.as_view()[a:])
+            next.call_modes.ids.resize(b, 0usize)
+            next.call_modes.ids.extend(self.c.call_modes.ids.as_view()[a:])
         }
         return true
     }

@@ -172,3 +172,36 @@ func TestSelfhostDevBodySameShape(t *testing.T) {
 		}
 	}
 }
+
+// An unchanged caller between edits has a different displacement from
+// the untouched test and helper following the last edit.
+func TestSelfhostDevBodyShiftedSuffix(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	args := []string{"a.kern", "b.kern", "c.kern", "d.kern", "e_test.kern"}
+	write("b.kern", "module app\nfunc middle() -> u64 { return first() * 10u64 }\n")
+	write("d.kern", "module app\nfunc last() -> u64 { return middle() + second() }\n")
+	write("e_test.kern", "module app\nfunc test_result() { print_u64(last()); expect(false) }\n")
+	edit := func(a, c string) {
+		write("a.kern", "module app\nfunc first() -> u64 { return "+a+" }\n")
+		write("c.kern", "module app\nfunc second() -> u64 { return "+c+" }\n")
+	}
+	edit("1u64", "2u64")
+	session := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+	for i, step := range [][2]string{
+		{"1u64", "2u64"},
+		{"1u64 + 2u64", "3u64 + 4u64"},
+		{"1u64", "2u64 + 4u64 + 8u64"},
+		{"1u64 + 8u64", "true"},
+		{"1u64 + 8u64", "2u64"},
+		{"1u64", "2u64"},
+	} {
+		edit(step[0], step[1])
+		want := 1
+		if step[1] == "true" {
+			want = 2
+		}
+		if got := bodyParity(t, fmt.Sprintf("step %d", i), session("test"), clean, append([]string{"test"}, args...)); got != want {
+			t.Fatalf("step %d: status %d, want %d", i, got, want)
+		}
+	}
+}

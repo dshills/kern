@@ -7471,3 +7471,22 @@ gave 38.77 → 38.74 apply and 38.72 → 39.42 revert. Literal edits still
 improved, 37.94 → 36.79 and 38.26 → 37.02, winning 26 and 30 pairs.
 The evidence supports a gain for aligned compiler edits only. Copying
 unchanged data after a shift remains a separate opportunity.
+
+### Bulk transfer after the last edited file
+
+After a change in node counts, every file following the last reparsed
+file has the same offset shift. Truncate the new tables at that boundary
+and append the retained suffix into their existing capacity. Files between
+edits keep the per-file path. A five-file regression compares incremental
+and clean results through simultaneous changes, cancelling shifts, a type
+error and repair.
+
+Against the aligned version, the M4 self-live JIT edit took 36.26 → 35.26
+ms to apply and 36.13 → 35.21 to revert in the reverse-order 20-pair run.
+Including the initial 16 pairs the change won 33/36 in both directions.
+Native Mac results were mixed (123.33 → 121.15 and 54.19 → 55.58 ms).
+Linux native with an LLVM worker and a concurrent regression suite saw
+36.34 → 36.14 and 36.46 → 35.89 ms (11/20 and 18/20 wins). The krg
+control was mixed at 12.84 → 12.93 and 12.83 → 12.74. Clean comparisons
+agreed, and self-live reused 30/32 objects throughout. The main evidence
+is the repeatable JIT gain on edits early in a large module graph.
