@@ -22,7 +22,7 @@ own standard library.
 
 ## Choosing a level
 
-Draw level 4 for a sphere up to about 440 pixels in radius, level 3 up to 110
+For a 0.5 pixel outline tolerance, draw level 4 for a sphere up to about 440 pixels in radius, level 3 up to 110
 and level 5 up to 1,750. Each level reaches four times the size of the one
 before. The table has the largest image radius, in pixels, that keeps a
 distant sphere's outline within a tolerance.
@@ -92,19 +92,19 @@ In practice:
 
 - **Build once, and share.** Build each level you need with radius 1 when the
   program starts, and give each object its own transform. Levels 0 to 5
-  together take 0.6 ms and 640 KiB. One scratch buffer of 300 KiB serves all
+  together take about 0.21 ms and 640 KiB. One scratch buffer of 300 KiB serves all
   six, and can be freed afterwards. Draw spheres of one level as instances.
 - **Stop at level 5 or 6** unless a sphere fills several screens. A
   sphere that fills the height of a 4K display has a radius of 1,080 pixels,
   and level 5 is within half a pixel up to 1,750. For a planet seen from its surface, use a mesh that is finer near
   the viewer.
-- **Switching levels does not show** at these tolerances. The finer level has
+- **Limit changes in the outline.** The finer level has
   all the vertices of the coarser one, and its outline moves by no more than
   the tolerance. To stop an object at a limit from flickering between levels,
-  go back down only when it is 10 or 20% below the limit.
+  use [`std/lod.update`](../../docs/lod.md) with 10–20% slack.
 - **Triangles stay large.** At half a pixel of error the longest edge is 9
   pixels or more from level 2 on. A higher level than needed costs four times
-  the triangles for a difference nobody can see.
+  the triangles.
 - **16-bit indices reach level 6**, which has 40,962 vertices. The library
   writes `u32`, so a renderer has to convert them.
 
@@ -113,11 +113,10 @@ table instead.
 
 ## Results
 
-Measured on an Apple M4 Pro with Homebrew Clang 23.1.8 and the Go-built release
-compiler. The one-minute load was 24.3 before and 20.9 after, on
-14 cores. See [the raw samples](m4-pro.json). They were taken with
-`std/icosphere` from `d64940ac` on top of `47beb023`, which did not
-have it yet. The file has a checksum of each library module.
+Measured on an Apple M4 Pro with Homebrew Clang 23.1.8 using the Go bootstrap
+seed and release builds at `aadb7167`. The one-minute load rose from 126.8 to
+150.2 on 14 cores. Treat the absolute times as approximate. See the
+[raw samples](m4-pro.json) for input hashes and individual timings.
 
 ### Error
 
@@ -161,22 +160,21 @@ the output from level 3 on, and has no use after the call.
 
 | Level | Triangles | Median | Fastest | Per triangle | Over the level before |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 20 | 20 ns | 19.6 ns | 1.0 ns | – |
-| 1 | 80 | 713 ns | 687 ns | 8.9 ns | 35.62x (35.03 to 36.21) |
-| 2 | 320 | 3.86 µs | 3.78 µs | 12.1 ns | 5.41x (5.33 to 5.47) |
-| 3 | 1,280 | 18.2 µs | 17.6 µs | 14.2 ns | 4.70x (4.66 to 4.83) |
-| 4 | 5,120 | 82.1 µs | 79.6 µs | 16.0 ns | 4.52x (4.43 to 4.65) |
-| 5 | 20,480 | 475 µs | 385 µs | 23.2 ns | 5.66x (5.35 to 6.00) |
-| 6 | 81,920 | 2.57 ms | 2.39 ms | 31.4 ns | 5.48x (5.06 to 5.77) |
-| 7 | 327,680 | 11.1 ms | 10.9 ms | 34.0 ns | 4.34x (4.30 to 4.41) |
-| 8 | 1,310,720 | 47.2 ms | 46 ms | 36.0 ns | 4.22x (4.19 to 4.26) |
+| 0 | 20 | 21.2 ns | 20.5 ns | 1.1 ns | – |
+| 1 | 80 | 442 ns | 407 ns | 5.5 ns | 20.86x (20.40 to 21.22) |
+| 2 | 320 | 2.22 µs | 2.06 µs | 6.9 ns | 5.04x (4.96 to 5.16) |
+| 3 | 1,280 | 9.29 µs | 8.86 µs | 7.3 ns | 4.18x (4.12 to 4.21) |
+| 4 | 5,120 | 38.3 µs | 36.4 µs | 7.5 ns | 4.13x (4.08 to 4.17) |
+| 5 | 20,480 | 158 µs | 149 µs | 7.7 ns | 4.11x (4.09 to 4.13) |
+| 6 | 81,920 | 641 µs | 588 µs | 7.8 ns | 4.03x (4.02 to 4.09) |
+| 7 | 327,680 | 2.61 ms | 2.39 ms | 8.0 ns | 4.06x (3.96 to 4.16) |
+| 8 | 1,310,720 | 11.7 ms | 10.4 ms | 8.9 ns | 4.41x (4.18 to 5.11) |
 
-- **Level 0 is a copy** of two small tables. All others divide.
-- **The cost of a triangle rises with the level**, from 9 ns to 36 ns. Sorting
-  the edges is O(n log n), but that alone would give steps of little more than
-  4x. Levels 5 and 6 cost about 5.5x the level before. Why was not studied.
-- **Building is cheap enough to do at startup**, but level 6 takes
-  a sixth of a frame at 60 Hz. Do not rebuild a sphere to change its radius.
+Level 0 copies two small tables. Subsequent levels group edges by their
+lower vertex index. At most six edges meet at each vertex, so ordering the
+edges within each group takes bounded work. Construction is linear in the
+output size. Level 6 took about 0.64 ms of processor time. Reuse a unit
+sphere and scale it with a transform when only the radius changes.
 
 ## What is measured
 
@@ -227,8 +225,7 @@ a `measure` that asks for too much.
 - Every call repeats the same input with warm caches and mapped pages. A first
   call may be slower. The cost of allocating storage is not included.
 - The machine was busy with other work. Processor time leaves out waiting, but
-  not the effects of shared caches and clock speed. Two runs beside another
-  benchmark gave medians 6 to 14% higher. Prefer ratios within a run.
+  not the effects of shared caches and clock speed. Prefer ratios within a run.
 - Nothing was drawn. The pixel limits are geometry, and the tolerances are
   advice, not the result of a test with viewers. The cost of a level on a GPU
   was not measured.
