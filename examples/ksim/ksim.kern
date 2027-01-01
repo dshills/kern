@@ -89,7 +89,13 @@ func ln(x: f64) -> f64 {
 }
 
 // unit is a number above 0 and below 1.
-func unit(rng: edit[rand.Rng]) -> f64 { return (f64(rng.next_u64() >> 11u32) + 0.5f64) / 9007199254740992.0f64 }
+func unit(rng: edit[rand.Rng]) -> f64 { return unit_from_word(rng.next_u64()) }
+
+// Use 52 bits so every bin midpoint is exact. With 53 bits the last
+// midpoint rounds up to 1, producing a zero exponential delay.
+func unit_from_word(word: u64) -> f64 {
+    return (f64(word >> 12u32) + 0.5f64) / 4503599627370496.0f64
+}
 
 // stream is a generator of its own, its state taken from another's
 // numbers.
@@ -1276,6 +1282,7 @@ func containers() -> Result[(), AllocErr] {
 }
 
 func laws() {
+    if unit_from_word(0u64) <= 0.0f64 || unit_from_word(18446744073709551615u64) >= 1.0f64 { trap() }
     say("-- a thousand draws from each law")
     master := rand.Rng.seeded(2026u64)
     a := stream(master)
