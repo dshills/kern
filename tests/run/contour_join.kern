@@ -250,12 +250,50 @@ func zeros() {
     add(l, 1.0f32, minus, 0.0f32, 1.0f32)
     add(l, minus, 0.0f32, 0.0f32, minus)
     add(l, 7.0f32, 7.0f32, 7.0f32, 7.0f32)
-    made := show("signed zeros and points", l.items[0usize:l.count])
+    show_zeros("signed zeros and points", l)
+    square(l, 2.0f32, 2.0f32, 1.0f32, false)
+    square(l, 4.0f32, minus, 1.0f32, false)
+    show_zeros("and with squares", l)
+}
+
+func show_zeros(label: view[]u8, l: view[List]) {
+    made := show(label, l.items[0usize:l.count])
     signs := true
     for s in made.results[0usize:made.report.count] {
         for x in [s.start.x, s.start.y, s.end.x, s.end.y] { if x == 0.0f32 && 1.0f32 / x < 0.0f32 { signs = false } }
     }
     check("zeros are positive", signs)
+}
+
+func times(v: scene.Vec3, by: f32) -> scene.Vec3 { return scene.xyz(v.x * by, v.y * by, v.z * by) }
+
+// extremes joins squares as large and as small as f32 allows, and large ones
+// around a small one.
+func extremes() {
+    huge := 30000000000000000000000000000000000000.0f32
+    least := 0.00000000000000000000000000000000000000000000140129846432481707f32
+    var l: List = empty()
+    square(l, -8.0f32, -8.0f32, 16.0f32, false)
+    square(l, -4.0f32, -4.0f32, 8.0f32, true)
+    square(l, 1.0f32, 1.0f32, 1.0f32, false)
+    for kind in 0usize..3usize {
+        scaled := l
+        for i in 0usize..l.count {
+            by := huge
+            if kind == 1usize || (kind == 2usize && i >= 8usize) { by = least }
+            s := l.items[i]
+            scaled.items[i] = section.Segment { start: times(s.start, by), end: times(s.end, by), triangle: s.triangle }
+        }
+        first := run(scaled.items[0usize:l.count])
+        ok := sound(scaled.items[0usize:l.count], first) && first.report.loops == 3usize && first.report.count == 12usize
+        state := 1u32
+        for i in 0usize..12usize {
+            shuffle(scaled.items[0usize:l.count], state)
+            again := run(scaled.items[0usize:l.count])
+            if again.report != first.report || again.results != first.results || again.paths != first.paths { ok = false }
+        }
+        check("extreme sizes", ok)
+    }
 }
 
 func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.xyz(0.0f32, 0.0f32, 1.0f32)) }
@@ -378,6 +416,14 @@ func rejected() {
     attempt("short paths", l.items[0usize:8usize], 6usize, 0usize, 8usize)
     attempt("short work", l.items[0usize:8usize], 6usize, 1usize, 7usize)
     attempt("nothing at all", l.items[0usize:0usize], 0usize, 0usize, 0usize)
+    // Nothing to cancel, in 2 loops.
+    l = empty()
+    square(l, 0.0f32, 0.0f32, 4.0f32, false)
+    square(l, 1.0f32, 1.0f32, 2.0f32, true)
+    attempt("exact storage for loops", l.items[0usize:8usize], 8usize, 2usize, 8usize)
+    attempt("short results for loops", l.items[0usize:8usize], 7usize, 2usize, 8usize)
+    attempt("short paths for loops", l.items[0usize:8usize], 8usize, 1usize, 8usize)
+    attempt("short work for loops", l.items[0usize:8usize], 8usize, 2usize, 7usize)
     large := 100000000000000000000000000000000000000.0f32
     infinite := large * large
     for bad in [infinite, -infinite, infinite - infinite] {
@@ -401,6 +447,7 @@ func main() -> i32 {
     opposites()
     junctions()
     zeros()
+    extremes()
     solids()
     rejected()
     return 0i32

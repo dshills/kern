@@ -565,7 +565,50 @@ func segment(kind: usize, i: usize) -> section.Segment {
         if k == corner { from = scene.uniform(-1.0f32) }
         if k == corner + 2usize { to = scene.uniform(-1.0f32) }
     }
+    if kind >= 7usize {
+        // separate triangles, in kinds 8 to 10 with one fault
+        corner := k / 3usize * 3usize
+        to = at(corner + (k + 1usize) % 3usize)
+        if kind == 8usize && k == n - 1usize { to = scene.uniform(-1.0f32) }
+        if kind == 9usize && k >= n - 3usize {
+            // two that cancel, and a point
+            from = at(corner + k % 3usize % 2usize)
+            to = at(corner + (k + 1usize) % 3usize % 2usize)
+        }
+        if kind == 10usize && k >= n - 3usize {
+            // a second copy of the first triangle
+            from = at(k % 3usize)
+            to = at((k + 1usize) % 3usize)
+        }
+    }
+    if kind == 11usize && k >= 3usize {
+        // all but one triangle are tiny, and so all near the same point
+        by := 0.000000000000000000000000000001f32
+        from = scene.xyz(from.x * by, from.y * by, 1.0f32)
+        to = scene.xyz(to.x * by, to.y * by, 1.0f32)
+    }
     return section.Segment { start: from, end: to, triangle: u32(i) }
+}
+
+func before(a: scene.Vec3, b: scene.Vec3) -> bool { return a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))) }
+
+// sound checks that the paths are joined, closed if they say so, and in
+// order, and that a loop without a junction starts at its least point.
+func sound(paths: view[]contour.Path, loops: usize, results: view[]section.Segment) -> bool {
+    next := 0usize
+    for i in 0usize..len(paths) {
+        p := paths[i]
+        if p.first != next || p.count == 0usize || p.closed != (i < loops) { return false }
+        next = next + p.count
+        first := results[p.first].start
+        for j in p.first + 1usize..next {
+            if results[j].start != results[j - 1usize].end { return false }
+            if p.start == contour.End.Joined && !before(first, results[j].start) { return false }
+        }
+        if p.closed != (results[next - 1usize].end == first) { return false }
+        if i != 0usize && i != loops && before(first, results[paths[i - 1usize].first].start) { return false }
+    }
+    return next == len(results)
 }
 
 func main() -> i32 {
@@ -579,7 +622,7 @@ func main() -> i32 {
         paths.push(zero[contour.Path]())
         work.push(zero[contour.Link]())
     }
-    for kind in 0usize..7usize {
+    for kind in 0usize..12usize {
         with s := segments.as_edit() { for i in 0usize..n { s[i] = segment(kind, i) } }
         match contour.join(segments.as_view(), results.as_edit(), paths.as_edit(), work.as_edit()) {
             Ok(r) => {
@@ -587,6 +630,7 @@ func main() -> i32 {
                     print_u64(u64(x))
                     print_str(" ")
                 }
+                if !sound(paths.as_view()[0usize:r.paths], r.loops, results.as_view()[0usize:r.count]) { print_str("unsound") }
             }
             Err(e) => return 1i32
         }
@@ -610,11 +654,18 @@ func TestContourScaling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	started := time.Now()
-	out, err := exec.CommandContext(ctx, bin).CombinedOutput()
+	cmd := exec.CommandContext(ctx, bin)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("after %s: %v\n%s", time.Since(started), err, out)
 	}
-	t.Logf("took %s", time.Since(started).Round(time.Millisecond))
+	// Processor time, which a busy host hardly changes. It is under a second,
+	// and was 20 without a limit on the points in a bucket.
+	used := cmd.ProcessState.UserTime()
+	t.Logf("took %s of processor time", used.Round(time.Millisecond))
+	if used > 10*time.Second {
+		t.Fatalf("took %s of processor time", used)
+	}
 	want := []string{
 		"300000 1 1 0 0 0",           // one loop
 		"300000 300000 0 0 1 300000", // all end at one point
@@ -623,6 +674,11 @@ func TestContourScaling(t *testing.T) {
 		"0 0 0 300000 0 0",           // half the reverse of the others
 		"0 0 0 300000 0 0",           // a chain there and back
 		"300000 100000 100000 0 1 0", // loops that share a point
+		"300000 100000 100000 0 0 0", // separate loops
+		"300000 100000 99999 0 0 2",  // and one that ends elsewhere
+		"299997 99999 99999 2 0 0",   // and two that cancel
+		"300000 100004 99998 0 3 0",  // and one loop twice
+		"300000 100000 100000 0 0 0", // separate loops, nearly all at one point
 	}
 	for i, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		if i >= len(want) || strings.TrimSpace(line) != want[i] {

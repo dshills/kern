@@ -74,6 +74,14 @@ the same square twice: 8 in 8 paths, loops 0 cancelled 0 points 0 junctions 4 ga
 signed zeros and points: 3 in 1 paths, loops 1 cancelled 0 points 2 junctions 0 gaps 0
   loop joined joined 0,0 100,0 0,100
 zeros are positive true
+and with squares: 11 in 3 paths, loops 3 cancelled 0 points 2 junctions 0 gaps 0
+  loop joined joined 0,0 100,0 0,100
+  loop joined joined 200,200 300,200 300,300 200,300
+  loop joined joined 400,0 500,0 500,100 400,100
+zeros are positive true
+extreme sizes true
+extreme sizes true
+extreme sizes true
 box: 8 in 1 paths, loops 1 cancelled 0 points 0 junctions 0 gaps 0
   loop joined joined 0,0,50 100,0,50 400,0,50 400,100,50 400,400,50 100,400,50 0,400,50 0,100,50
   areas in hundredths 1600
@@ -114,6 +122,10 @@ short results capacity
 short paths capacity
 short work capacity
 nothing at all ok
+exact storage for loops ok
+short results for loops capacity
+short paths for loops capacity
+short work for loops capacity
 not finite non-finite
 not finite non-finite
 not finite non-finite
