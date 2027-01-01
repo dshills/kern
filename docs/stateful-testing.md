@@ -109,6 +109,12 @@ the index is `(w - 1) % n` and the argument is `(w - 1) / n`. Thus the
 shrinker can delete a whole command without changing how the remaining
 words decode. Keep the operation order stable when reusing saved cases.
 
+The largest possible argument is `floor((2^64 - 2) / n)`. With two or
+more operations, every argument is below 2^63. To exercise larger values,
+map specific small arguments to boundary values in your step function.
+Changing a word can also change the operation, so a shrunk trace may
+retain nonzero arguments even when the failure does not depend on them.
+
 ## Explore every reachable state
 
 When the model is small and finite, enumerate it. The [single-track
