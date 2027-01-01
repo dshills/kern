@@ -532,3 +532,31 @@ func runUnits(t *testing.T, units []string) string {
 	}
 	return string(out)
 }
+
+func TestUnitFloatLeaf(t *testing.T) {
+	mod := lowerUnit(t, `module main
+func square(x: f64) -> f64 { return x * x }
+func wrap(x: f64) -> f64 { return square(x) }
+func main() {
+    if square(2.0f64) + square(3.0f64) == wrap(4.0f64) - 3.0f64 { println() }
+}
+`)
+	for _, tc := range []struct{ library, release, frames, want bool }{
+		{true, true, false, true}, {false, true, false, false}, {true, false, false, false}, {true, true, true, false},
+	} {
+		mod.Func("main.square").Library = tc.library
+		mod.Func("main.wrap").Library = tc.library
+		units, errs := llvm.EmitUnits(mod, llvm.Options{Triple: native.HostTriple(), Release: tc.release, KeepFrames: tc.frames}, len(mod.Funcs))
+		if len(errs) > 0 || len(units) < 2 {
+			t.Fatalf("units %d: %v", len(units), errs)
+		}
+		all := strings.Join(units, "\n")
+		const copyBody = `define available_externally hidden double @"main.square"(`
+		if strings.Count(all, `define hidden double @"main.square"(`) != 1 || strings.Contains(units[0], copyBody) != tc.want || strings.Count(units[0], copyBody) > 1 || strings.Contains(all, `define available_externally hidden double @"main.wrap"(`) {
+			t.Fatalf("unexpected float leaf linkage for %+v", tc)
+		}
+		if got := runUnits(t, units); got != "\n" {
+			t.Fatalf("output %q", got)
+		}
+	}
+}

@@ -5999,3 +5999,34 @@ Original library small weld was 31.19 and 32.36 respectively. Large
 normals still lag the original 2340 and 3910. Investigate geometry
 leaf placement separately. Both hosts passed LLVM, native, hosted
 inventory and bootstrap on the main library. Local LLVM lint passed.
+
+### Give LLVM bounded float leaf bodies across seed units
+
+The independent quiet M4 rerun of the library change found no consistent
+normals penalty (small/large ratios 0.986/0.989). Compare directly against
+merged 26f66578 instead. An initial policy grouped single-caller library
+float functions of weight up to 256 with the caller. It sped up normals
+but BVH picking builds jumped from 249 to 623 ms and 353 to 621 ms.
+Reject that policy. The timing parser also tried to sum the execution
+order label, so no BVH runtime claim for that trial.
+
+Instead import only bounded float leaf bodies as available_externally,
+excluding calls and private strings. On the pending sources the BVH
+build pairs were 249 → 250 and 306 → 302 ms. Five BVH shapes had
+aggregate CPU ratios 0.95–1.04 and three sweep shapes 0.87–1.01.
+All non-timing records matched using the benchmark parsers.
+
+On merged sources, same four alternating blocks and CPU µs as above.
+
+| Host | Small / large normals | Small / large weld | Small / large edges |
+|---|---|---|---|
+| M4 Pro | 159.74 → 150.85 / 2526 → 2366 | 32.35 → 32.12 / 1190 → 1203 | 282 → 274 / 7200 → 7118 |
+| Linux | 261.31 → 229.64 / 4170 → 3672 | 32.33 → 33.06 / 1383 → 1407 | 430 → 418 / 8080 → 7939 |
+
+Accept a 1–2% large weld cost for 6–12% faster large normals. Five
+alternating clean release build pairs after two warmups verified all
+outputs. Mesh build wall ms were 361 → 302 on a busy Mac and 238 → 240
+on Linux. The kawk, krg and generated executables stayed byte-identical
+per host. No general build speed claim. Both hosts passed backend tests,
+hosted inventory and bootstrap. Local lint passed and bootstrap and
+inventory passed again on f9c1bc7a with the updated pin.

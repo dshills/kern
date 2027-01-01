@@ -188,10 +188,19 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	}
 	var callCounts map[*ir.Func]map[*ir.Func]int
 	var sharedSmall map[*ir.Func]bool
-	var callbacks map[*ir.Func][]*ir.Func
+	var unitImports map[*ir.Func][]*ir.Func
 	var kept map[*ir.Func]*ir.Func
 	if opts.Release {
 		callCounts = make(map[*ir.Func]map[*ir.Func]int, len(emitted))
+		var floatLeaves map[*ir.Func]bool
+		if dev == nil && opts.Sources == nil && !opts.KeepFrames {
+			floatLeaves = make(map[*ir.Func]bool)
+			for _, g := range emitted {
+				if fnWeight[g] <= 256 && importableFloatLeaf(g) {
+					floatLeaves[g] = true
+				}
+			}
+		}
 		totalCalls := make(map[*ir.Func]int, len(emitted))
 		for _, f := range emitted {
 			var cm map[*ir.Func]int
@@ -200,10 +209,10 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 					if ref, ok := in.(*ir.FuncRef); ok && dev == nil && opts.Sources == nil && !opts.KeepFrames {
 						g := mod.Func(ref.Name)
 						if g != nil && fnWeight[g] > 0 && fnWeight[g] <= 64 && importableCallback(g) {
-							if callbacks == nil {
-								callbacks = make(map[*ir.Func][]*ir.Func)
+							if unitImports == nil {
+								unitImports = make(map[*ir.Func][]*ir.Func)
 							}
-							callbacks[f] = append(callbacks[f], g)
+							unitImports[f] = append(unitImports[f], g)
 						}
 					}
 					c, ok := in.(*ir.Call)
@@ -213,6 +222,12 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 					g := mod.Func(c.Callee)
 					if g == nil || g == f || g.Intrinsic || g.Inlined || g.Extern != "" || g.Cold {
 						continue
+					}
+					if floatLeaves[g] {
+						if unitImports == nil {
+							unitImports = make(map[*ir.Func][]*ir.Func)
+						}
+						unitImports[f] = append(unitImports[f], g)
 					}
 					if fnWeight[g] <= 64 {
 						if cm == nil {
@@ -351,7 +366,7 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 				}
 				return
 			}
-			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc, callbacks, kept)
+			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc, unitImports, kept)
 			if len(ue) > 0 {
 				unitErrs[idx] = ue
 				return
@@ -382,6 +397,30 @@ func importableCallback(f *ir.Func) bool {
 		for _, in := range b.Instrs {
 			switch in.(type) {
 			case *ir.Load, *ir.Binary, *ir.Unary, *ir.Copy:
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Expose small scalar math kernels to inlining without moving the owning
+// definition. Restrict copies to library bodies with no further calls or
+// private data. Bounds checks retain the library caller location arguments.
+func importableFloatLeaf(f *ir.Func) bool {
+	if !f.Library || f.Closure || f.Extern != "" || f.Cold || len(f.Rets) != 1 || !resolve.IsFloat(f.Rets[0]) || ir.ColdLibrary[baseName(f.Name)] {
+		return false
+	}
+	for _, b := range f.Blocks {
+		for _, in := range b.Instrs {
+			switch i := in.(type) {
+			case *ir.Const:
+				if i.Bytes != nil {
+					return false
+				}
+			case *ir.AccessBegin, *ir.AccessEnd, *ir.Binary, *ir.CheckBounds, *ir.Init,
+				*ir.Len, *ir.Load, *ir.MakeArray, *ir.MakeStruct, *ir.Store, *ir.Unary, *ir.Copy:
 			default:
 				return false
 			}
@@ -485,7 +524,7 @@ func emitSingleUnit(
 	externs []*ir.Func,
 	allUser []*ir.Func,
 	globalFnLoc map[string]int64,
-	callbacks map[*ir.Func][]*ir.Func,
+	unitImports map[*ir.Func][]*ir.Func,
 	kept map[*ir.Func]*ir.Func,
 ) (string, []error) {
 	e := &emitter{
@@ -547,9 +586,9 @@ func emitSingleUnit(
 
 	// Register every copy before emitting any direct-call declarations.
 	var imports []*ir.Func
-	if len(callbacks) != 0 {
+	if len(unitImports) != 0 {
 		for _, f := range owned {
-			for _, g := range callbacks[f] {
+			for _, g := range unitImports[f] {
 				if !e.unitFuncs[g] {
 					e.unitFuncs[g] = true
 					imports = append(imports, g)
