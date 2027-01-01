@@ -256,6 +256,7 @@ func flow() -> Result[(), io.IoErr] {
     ev := async.Loop[Flow].new()?
     match net.UnixStream.pair()? {
         Ends(a, b) => {
+            a.set_send_buffer(32768u32)?
             x := ev.spawn(Fast(a, 1048576usize))
             y := ev.spawn(Slow(b, 0usize))
         }
@@ -270,26 +271,28 @@ func flow() -> Result[(), io.IoErr] {
     o := ev.run(|t, cx| {
         match t {
             Fast(s, left) => {
-                var n: usize = left
-                if n > block.len() { n = block.len() }
-                with b := block.as_view() {
-                    match cx.write(s, b[0usize:n]) {
-                        Ok(r) => {
-                            match r {
-                                Some(k) => {
-                                    left = left - k
-                                    if left == 0usize { return async.Step.Done }
-                                    return async.Step.Yield
-                                }
-                                None => {
-                                    blocked = blocked + 1u64
-                                    return async.Step.Wait
+                // Fill the socket before yielding to the reader. A timer
+                // can expire between any two interpreter steps.
+                while left != 0usize {
+                    var n: usize = left
+                    if n > block.len() { n = block.len() }
+                    with b := block.as_view() {
+                        match cx.write(s, b[0usize:n]) {
+                            Ok(r) => {
+                                match r {
+                                    Some(k) => {
+                                        left = left - k
+                                    }
+                                    None => {
+                                        blocked = blocked + 1u64
+                                        return async.Step.Wait
+                                    }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            failed = true
-                            return async.Step.Done
+                            Err(e) => {
+                                failed = true
+                                return async.Step.Done
+                            }
                         }
                     }
                 }
@@ -305,9 +308,7 @@ func flow() -> Result[(), io.IoErr] {
                                     return async.Step.Done
                                 }
                                 got = got + k
-                                // let the writer meet a full socket
-                                cx.wake_after(time.micros(50u64))
-                                return async.Step.Wait
+                                return async.Step.Yield
                             }
                             None => { return async.Step.Wait }
                         }
