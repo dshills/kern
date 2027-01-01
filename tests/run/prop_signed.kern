@@ -1,0 +1,45 @@
+//! phase: 6
+//! expect: output prop_signed
+module t
+import "std/prop"
+
+// Fixed seeds must exercise every value, including zero and the long
+// side of an asymmetric range. Also check that each draw uses one word.
+func cover(lo: i64, hi: i64) {
+    g := prop.Gen.from_seed(1u64)
+    raw := prop.Gen.from_seed(1u64)
+    var seen: u64 = 0u64
+    for i in 0usize..256usize {
+        x := g.i64_range(lo, hi)
+        if x < lo || x > hi { trap() }
+        seen = seen | (1u64 << u32(x - lo))
+        raw.next_u64()
+    }
+    if seen != (1u64 << u32(hi - lo + 1i64)) - 1u64 { trap() }
+    if g.next_u64() != raw.next_u64() { trap() }
+}
+
+func main() {
+    cover(0i64, 1i64)
+    cover(-1i64, 0i64)
+    cover(-1i64, 1i64)
+    cover(-7i64, 1i64)
+    cover(-1i64, 7i64)
+    low := -9223372036854775807i64 - 1i64
+    high := 9223372036854775807i64
+    g := prop.Gen.from_seed(9u64)
+    for i in 0usize..32usize {
+        if g.i64_range(low, 0i64) > 0i64 { trap() }
+        if g.i64_range(0i64, high) < 0i64 { trap() }
+        g.i64_range(low, high)
+    }
+
+    // Exact tapes keep their historical zigzag mapping and zero padding.
+    replay := prop.Gen { tape: prop.parse_tape("3,4,ffffffffffffffff"), pos: 0usize, rng: 0u64, exact: true }
+    if replay.i64_range(-1i64, 1i64) != 1i64 { trap() }
+    if replay.i64_range(-3i64, 1i64) != -2i64 { trap() }
+    if replay.i64_range(0i64, 1i64) != 1i64 { trap() }
+    if replay.i64_range(-1i64, 1i64) != 0i64 { trap() }
+    print_str("ok")
+    println()
+}

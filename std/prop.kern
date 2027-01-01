@@ -143,6 +143,17 @@ impl Gen {
         pos_cap := u64(hi)
         var neg_cap: u64 = 0u64
         if lo < 0i64 { neg_cap = u64(0i64 - (lo + 1i64)) + 1u64 }
+        // Seeded draws cover each value once per cycle of ranks, including
+        // zero. Count up from zero, then down from -1. The full i64 range
+        // has 2^64 ranks, so use the raw word directly in that case.
+        if !self.exact {
+            span := pos_cap + neg_cap
+            var rank: u64 = c
+            if span != 18446744073709551615u64 { rank = c % (span + 1u64) }
+            if rank <= pos_cap { return i64(rank) }
+            return -1i64 - i64(rank - pos_cap - 1u64)
+        }
+        // Keep the existing zigzag mapping for shrinking and saved tapes.
         if (c & 1u64) == 1u64 {
             if pos_cap > 0u64 {
                 mag := ((c >> 1u32) % pos_cap) + 1u64

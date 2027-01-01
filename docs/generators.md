@@ -41,6 +41,19 @@ For a real property, use `kern dev --capture` to
 order of draws stable when you want old tapes to generate the same data.
 Creating a second `Gen.new()` restarts the tape.
 
+## Seeded draws and replay
+
+Use `prop.Gen.from_seed(seed)` for a deterministic stream outside the
+test runner. For example, `g.i64_range(0i64, 1i64)` can return either
+zero or one. Seeded signed draws across zero now reduce the raw word
+over the full inclusive range, so values may differ from earlier versions.
+
+Saved tapes still use the original signed mapping. Choices 0, 1, 2
+decode to 0, 1, −1 when the range includes all three. An exhausted tape
+keeps returning zero choices. The runner's seven fixed boundary patterns
+apply to typed properties. For custom generators, test important upper
+bounds explicitly.
+
 ## Composing generators
 
 | Expression | Result |

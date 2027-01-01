@@ -439,8 +439,9 @@ file. Kern generates by-value integers and booleans. For custom domains
 such as strings and vectors, use a parameterless property and `std/prop.Gen`.
 The defaults are 100 cases and seed 1. Both `kern test` and `kern dev`
 accept `--cases=1` through `--cases=100000` and `--seed=N` to override
-the directive. The first seven trials use fixed boundary patterns, so
-changing the seed affects later trials. Use `--replay` with `--run` to
+the directive. Typed properties use fixed boundary patterns for the
+first seven trials. Custom generators start with an all-zero tape.
+Changing the seed affects later trials. Use `--replay` with `--run` to
 isolate a failure. A replay replaces generation and cannot take `--cases`.
 
 ### Choosing valid inputs
