@@ -87,19 +87,32 @@ keeps 24 KB of numbers per map on the CPU, to compare.
 - **The fast way can be wrong.** Three.js binds textures again only for objects
   that it sees change, and it does not check whether the environment was
   exchanged. The palettes of Spline Flight hide this, since they change materials
-  too. With only the map changed, 15 of 32 pictures were wrong on both backends.
+  too. In the original run, 15 of 32 pictures were wrong on both backends.
+  The expanded check also caught stale reflections in all three views after
+  hidden meshes reappeared.
   The prototype gives each map an `environmentIntensity` that differs from 1 by
   less than the shader's float can hold. That is enough for Three.js to notice. This
   behavior could change with a Three.js upgrade.
+
+A follow-up in Three.js 0.188.0 tried disposing a placeholder texture to
+signal a change and setting `envNode` directly on `MeshStandardMaterial`.
+Both refreshed the pictures, but neither is a documented way to refresh
+the host's standard materials. Copying the filtered texture succeeded on
+WebGPU and failed on WebGL 2. These trials are separate from the saved run.
 
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.
 
-- **Pictures.** 32 states have exactly the same pixels as in the ordinary host,
-  each in the first frame after its change: real clicks through all palettes
-  twice, changes of the map alone, and a map in which one of 6,144 numbers
-  differs. Different maps must also look different.
+- **Pictures.** The saved run covers 32 states. The current check adds three
+  more by hiding half the meshes across four map changes, then comparing
+  the first frame after they reappear and two further frames. Real clicks
+  cycle the palettes twice. Separate checks change just the map or a single
+  component of one texel.
+- **Rounding.** Repeated WebGPU runs occasionally differed by up to two
+  levels out of 255 in up to 30 RGB components. A comparison allows at most
+  32 changed components across the entire image, each by at most two levels.
+  The single-component map change must exceed that same tolerance.
 - **Lifetime.** Ten new maps in a row do not raise memory above three maps. One
   that was pushed out is filtered again and looks as before. Removing the
   environment frees the pool, and disposing of the host leaves no texture.

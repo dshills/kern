@@ -95,6 +95,7 @@ async function look(url, backend, mode) {
       await checks.map('texel', 0, 1, 3000); // one number of 6,144 differs
       await checks.map('whole', 0);
       const counts = host.view.reuse?.();
+      await checks.hidden();
       await checks.lose();
       await checks.draw('recovered');
       for (let i = 0; i < 3; i++) await checks.map(`after loss ${i}`, i);
@@ -111,14 +112,19 @@ async function look(url, backend, mode) {
 function difference(a, b) { // of color channels, out of 255
   a = Buffer.from(a, 'base64'); b = Buffer.from(b, 'base64');
   assert.equal(a.length, b.length);
-  let sum = 0, most = 0;
+  let sum = 0, most = 0, changed = 0;
   for (let i = 0; i < a.length; i++) if (i % 4 !== 3) {
     const d = Math.abs(a[i] - b[i]);
+    if (d) changed++;
     sum += d;
     if (d > most) most = d;
   }
-  return {mean: sum / (a.length * 3 / 4), most};
+  return {mean: sum / (a.length * 3 / 4), most, changed};
 }
+
+// Small WebGPU differences reached 30 RGB values by at most two levels.
+// The one-texel control must still exceed this same bound.
+const matches = ({most, changed}) => most <= 2 && changed <= 32;
 
 // What each picture must show. The ordinary host is the reference.
 function checkLook(shot, off, mode) {
@@ -127,21 +133,21 @@ function checkLook(shot, off, mode) {
     const {pixels, held, ...row} = shot.pictures[name];
     return [name, {...row, held: held?.held, ...difference(off.pictures[name].pixels, pixels)}];
   }));
-  const wrong = names.filter(n => rows[n].most > 0);
+  const wrong = names.filter(n => !matches(rows[n]));
   if (mode === 'unmarked') return {rows, wrong}; // shown to fail, on purpose
   assert.deepEqual(wrong, [], `${mode}: pictures differ from the ordinary ones`);
   // The pictures themselves must tell one map from another, or the line above proves nothing.
   for (const [a, b] of [['palette 1', 'palette 2'], ['palette 2', 'palette 3'], ['map 0', 'map 1'], ['map 1', 'map 2'], ['new 0', 'map 0'], ['new 0', 'new 3'], ['removed', 'again']]) {
     assert.ok(apart(a, b).mean > 1, `${mode}: ${a} looks like ${b}`);
   }
-  for (const [a, b] of [['palette 1', 'palette 4'], ['map 0', 'map 3'], ['map 0', 'evicted'], ['map 0', 'whole'], ['whole', 'recovered'], ['map 2', 'after loss 2'], ['map 0', 'again']]) {
-    assert.equal(apart(a, b).most, 0, `${mode}: ${a} came back changed as ${b}`);
+  for (const [a, b] of [['palette 1', 'palette 4'], ['map 0', 'map 3'], ['map 0', 'evicted'], ['map 0', 'whole'], ['whole', 'recovered'], ['map 2', 'after loss 2'], ['map 0', 'again'], ['shown', 'map 1'], ['shown', 'still 0'], ['shown', 'still 1']]) {
+    assert.ok(matches(apart(a, b)), `${mode}: ${a} came back changed as ${b}`);
   }
-  assert.ok(apart('texel', 'whole').most > 0, 'one texel makes no difference');
+  assert.ok(!matches(apart('texel', 'whole')), 'one texel makes no difference');
   // Filtering shows as 42 more draws. After a loss the pool has sources but no cubes.
   const plain = rows.removed.draws, reused = names.filter(n => rows[n].draws === plain);
   const back = ['palette 3', 'palette 4', 'palette 5', 'palette 6', ...[0, 1, 2, 3, 4, 5].map(i => `map ${i}`), 'whole', 'after loss 0'];
-  assert.deepEqual(reused.toSorted(), ['recovered', 'removed', 'removed again', ...mode === 'off' ? [] : back].toSorted());
+  assert.deepEqual(reused.toSorted(), ['recovered', 'removed', 'removed again', 'shown', 'still 0', 'still 1', ...mode === 'off' ? [] : back].toSorted());
   for (const n of names) assert.ok(reused.includes(n) || rows[n].draws === plain + 42, `${mode}: ${n} drew ${rows[n].draws} times`);
   // Bounded: each map held beyond the first costs one source and one cube, whatever has been shown.
   const base = off.pictures.removed.textures.bytes, unit = off.start.bytes - base;
@@ -239,7 +245,7 @@ try {
       results.looks.push({backend, mode, start: shot.start, disposed: shot.disposed, counts: shot.counts, pictures: rows});
       const mib = x => (x / 2**20).toFixed(2) + ' MiB';
       console.log(mode === 'unmarked' ? `${backend} unmarked: ${wrong.length} of ${Object.keys(rows).length} pictures are wrong: ${wrong.join(', ')}`
-        : `${backend} ${mode}: all pictures equal; textures ${mib(shot.start.bytes)} at the start, ${mib(most)} at most (${mib(unit)} for each map), none after disposal`);
+        : `${backend} ${mode}: all pictures within tolerance; textures ${mib(shot.start.bytes)} at the start, ${mib(most)} at most (${mib(unit)} for each map), none after disposal`);
     });
   }
   if (!args.smoke) {

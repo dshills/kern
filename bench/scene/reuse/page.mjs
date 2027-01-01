@@ -107,6 +107,18 @@ export function installChecks() {
       if (texel !== undefined) record.radiance[texel] += .5;
       pictures[name] = await draw(() => ownApply([record]));
     },
+    // Meshes that are not drawn while the map goes through several changes.
+    async hidden() {
+      const meshes = [];
+      view.scene.traverse(o => { if (o.isMesh) meshes.push(o); });
+      const half = meshes.filter((_, i) => i % 2);
+      for (const m of half) m.visible = false;
+      for (const i of [1, 2, 0, 1]) await draw(() => ownApply([scaled(maps[i], 1)]));
+      for (const m of half) m.visible = true;
+      pictures.shown = await draw();
+      for (let i = 0; i < 2; i++) pictures['still ' + i] = await draw();
+      await draw(() => ownApply([scaled(maps[0], 1)]));
+    },
     async draw(name) { pictures[name] = await draw(); },
     async remove(name) { pictures[name] = await draw(() => ownApply([{op: REMOVE, id: maps[0].id}])); },
     async lose() { await host.recover(); hook(); },
