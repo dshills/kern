@@ -22,7 +22,7 @@
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
-import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
+import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
 import {glslShadow, glslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, glslTone} from './tone.mjs';
 
@@ -156,7 +156,8 @@ export async function createRenderer(canvas) {
   canvas.addEventListener('webglcontextlost',keep);
   if (gl.isContextLost()) await restored(canvas);
   // Scene IDs to GPU objects. The registry replaces a record or its matrices
-  // when they change, so their identity decides what to upload.
+  // when they change, so their identity decides what to upload. Only indices
+  // are compared by content too.
   const geometries = new Map(), nodes = new Map(), programs = new Map();
   let single, maps = [], tick = 0, allocated = false, failure;
 
@@ -241,7 +242,9 @@ export async function createRenderer(canvas) {
     item.tick = tick;
     if (item.record !== record) {
       allocate(gl.ARRAY_BUFFER,item.vertices,record.vertices);
-      allocate(gl.ELEMENT_ARRAY_BUFFER,item.indices,record.indices);
+      if (!sameIndices(item.record?.indices,record.indices)) {
+        allocate(gl.ELEMENT_ARRAY_BUFFER,item.indices,record.indices);
+      }
       item.record = record;
     }
     return item;

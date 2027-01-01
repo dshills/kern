@@ -51,11 +51,11 @@ test('both backends send what the meshes add up to', () => {
     if (batch) check(first,sent(1,PATCH_VERTICES),sent(1,PATCH_INDICES),sent(1,MATRICES));
     else if (split) check(first,sent(64,PATCH_VERTICES),sent(64,PATCH_INDICES),sent(0,0));
     else check(first,sent(1,VERTICES),sent(1,INDICES),sent(0,0));
-    if (split) check(rest,sent(patches,PATCH_VERTICES),sent(patches,PATCH_INDICES),sent(0,0));
-    else check(rest,sent(mesh,VERTICES),sent(mesh,INDICES),sent(['batch-all','batch-one'].includes(name) ? FRAMES : 0,MATRICES));
-    assert.equal(peak,split ? Math.max(...ticks)*(PATCH_VERTICES+PATCH_INDICES) : mesh && VERTICES+INDICES,label);
-    // WebGL 2 allocates a mesh anew for each change, and WebGPU never does.
-    assert.equal(rest.storage,backend === 'webgl2' ? 2*(split ? patches : mesh) : 0,label);
+    if (split) check(rest,sent(patches,PATCH_VERTICES),sent(0,0),sent(0,0));
+    else check(rest,sent(mesh,VERTICES),sent(name === 'hole' ? FRAMES : 0,INDICES),sent(['batch-all','batch-one'].includes(name) ? FRAMES : 0,MATRICES));
+    assert.equal(peak,split ? Math.max(...ticks)*PATCH_VERTICES : mesh && VERTICES+(name === 'hole' ? INDICES : 0),label);
+    // WebGL 2 allocates storage for each changed buffer, and WebGPU never does.
+    assert.equal(rest.storage,backend === 'webgl2' ? split ? patches : mesh + (name === 'hole' ? FRAMES : 0) : 0,label);
   }
 });
 

@@ -70,6 +70,23 @@ export function collectLights(objects) {
   return {ambient,toSun,sun};
 }
 
+// Whether a buffer that holds the indices a can also serve b. A scene sends
+// whole meshes, so new vertices often come with the same indices. Both arrays
+// must be as they were when uploaded, which the registry guarantees.
+export function sameIndices(a, b) {
+  if (a === b) return true;
+  const n = b.length;
+  if (a?.length !== n) return false;
+  // Two at a time takes about half as long. In WebGL 2 a plain loop costs as
+  // much as the upload it saves. Arrays from the registry are always aligned.
+  const pairs = (a.byteOffset|b.byteOffset)%8 ? 0 : n>>1;
+  const x = new BigUint64Array(a.buffer,pairs && a.byteOffset,pairs);
+  const y = new BigUint64Array(b.buffer,pairs && b.byteOffset,pairs);
+  for (let i = 0; i < pairs; i++) if (x[i] !== y[i]) return false;
+  for (let i = 2*pairs; i < n; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 // Every node in the committed registry. Nothing is culled on the CPU, so the
 // draw count depends only on the scene.
 export function collectDraws(objects) {

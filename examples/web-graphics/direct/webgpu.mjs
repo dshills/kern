@@ -22,7 +22,7 @@
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover, from a lost device too.
 // WebGPU reports its own errors late, so the next draw throws those.
-import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
+import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
 import {wgslShadow, wgslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, wgslTone} from './tone.mjs';
 
@@ -129,7 +129,8 @@ export async function createRenderer(canvas) {
   const {maxTextureDimension2D} = adapter.limits; // The default is less than some displays need.
   const device = await adapter.requestDevice({requiredLimits:{maxTextureDimension2D}});
   // Scene IDs to GPU buffers. The registry replaces an array when its content
-  // changes, so array identity decides what to upload.
+  // changes, so array identity decides what to upload. Only indices are
+  // compared by content too.
   const vertices = new Map(), indices = new Map(), instances = new Map();
   let context, failure, released = false, values, uniforms, bindings, targets, maps = [], reading;
 
@@ -270,6 +271,10 @@ export async function createRenderer(canvas) {
     function sync(cache, id, usage, data) {
       let item = cache.get(id);
       if (item?.data === data) return item.buffer;
+      if (usage === GPUBufferUsage.INDEX && sameIndices(item?.data,data)) {
+        item.data = data; // The next frame finds it by identity again.
+        return item.buffer;
+      }
       if (item?.buffer.size !== data.byteLength) {
         item?.buffer.destroy();
         item = {buffer:device.createBuffer({size:data.byteLength,usage:usage|GPUBufferUsage.COPY_DST})};

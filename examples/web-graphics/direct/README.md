@@ -53,6 +53,15 @@ renderer for unchanged geometry to stay resident. Call `renderer.dispose()`
 and `session.dispose()` when done. After device or context loss, create a new
 renderer and redraw from the last committed registry before advancing.
 
+Sending a mesh again uploads its vertices, but its indices only if they differ
+from the last ones. So a mesh that bends each frame can keep its triangles on
+the GPU. With 4,225 vertices and 8,192 triangles, each frame uploads 101,400
+bytes and not 199,704. The renderers compare the two arrays on the CPU and stop
+at the first difference. In Chrome on an M4 Pro, equal indices of this mesh took
+about 8 µs to compare, and whole frames got 10 to 20 µs faster on both backends.
+The worst case is a mesh that changes only its last indices each frame. Its
+frames got about 7 µs slower. Meshes with 384 indices showed no clear difference.
+
 The diffuse pass uses linear albedo, ambient lighting and up to four
 directional lights. It accepts indexed geometry and instances, including
 UV and tangent layouts, but ignores tangents, metalness and roughness. It

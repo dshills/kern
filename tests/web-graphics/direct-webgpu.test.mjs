@@ -268,11 +268,23 @@ check('draws, updates, resizes and deletes a registry',async (page,errors) => {
   assert.deepEqual([moved.made,moved.written],[0,[256]]);
   compare('moved',moved,view,background,width,height);
 
-  // The same size rewrites in place. Another size or stride replaces.
+  // The same size rewrites in place, without indices that are the same.
+  // Another size or stride replaces.
   await commit(host,frame(solid(11,13,cube(.8))));
   const reshaped = await draw(host,view);
-  assert.deepEqual([reshaped.made,reshaped.written.length],[0,2]);
+  assert.deepEqual([reshaped.made,reshaped.written],[0,[24*32]]);
   compare('reshaped',reshaped,view,background,width,height);
+  // Turn the last triangle around, and then back.
+  const flipped = Buffer.from(solid(11,13,cube(.8)));
+  flipped.subarray(-8).swap64();
+  flipped.subarray(-8).swap32();
+  for (const [name,bytes] of [['flipped',flipped],['restored',solid(11,13,cube(.8))]]) {
+    await commit(host,frame(bytes));
+    const turned = await draw(host,view);
+    assert.deepEqual([turned.made,turned.written],[0,[24*32,4*36]]);
+    compare(name,turned,view,background,width,height);
+    assert.deepEqual((await draw(host,view)).written,[]);
+  }
   await commit(host,frame(solid(11,2,gem)));
   const replaced = await draw(host,view);
   assert.deepEqual([replaced.made,replaced.written.length,replaced.live],[2,2,first.live]);
@@ -312,9 +324,14 @@ check('reports failures, releases resources and recovers on the same canvas',asy
   const width = 160, height = 120, view = look([1.2,1.1,5],[0,0,0],.9,width/height);
   const host = await start(page,width,height);
   const live = () => host.evaluate(h => h.calls.live.size);
+  let everything;
   async function fresh(name) {
     assert.equal(await host.evaluate(h => h.create()),'webgpu');
-    compare(name,await draw(host,view),view,background,width,height);
+    const result = await draw(host,view);
+    compare(name,result,view,background,width,height);
+    // A new device holds nothing, even if the scene is the same as before.
+    assert.deepEqual(result.written,everything ??= result.written);
+    assert.equal(result.written.length,10); // Four meshes with two buffers each, and two batches.
   }
   await commit(host,setup);
   await fresh('before loss');

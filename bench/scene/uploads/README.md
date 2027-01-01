@@ -29,14 +29,14 @@ The mesh has 4,225 vertices and 8,192 triangles, or 199,704 bytes.
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Static | Nothing changes | 0 | 0 | 0 | 0 | 284 / 512 |
 |  | Only the camera moves | 0 | 0 | 0 | 0 | 284 / 512 |
-|  | Scene sends the same mesh again | 199,704 | 0 | 2 | 0 | 284 / 512 |
+|  | Scene sends the same mesh again | 101,400 | 0 | 1 | 0 | 284 / 512 |
 | Rigid | Mesh, new node transform | 0 | 0 | 0 | 0 | 284 / 512 |
-|  | Mesh, moved vertices sent | 199,704 | 0 | 2 | 67,594.5 | 284 / 512 |
+|  | Mesh, moved vertices sent | 101,400 | 0 | 1 | 67,594.5 | 284 / 512 |
 |  | 256 instances, new node transform | 0 | 0 | 0 | 0 | 284 / 512 |
 |  | 256 instances, all matrices change | 0 | 16,384 | 1 | 6,144 | 284 / 512 |
 |  | 256 instances, one matrix changes | 0 | 16,384 | 1 | 24 | 284 / 512 |
-| Partial | Bump moves, one mesh | 199,704 | 0 | 2 | 423.1 | 284 / 512 |
-|  | Bump moves, 64 patches | 9,280 | 0 | 5.3 | 526.9 | 7,340 / 16,640 |
+| Partial | Bump moves, one mesh | 101,400 | 0 | 1 | 423.1 | 284 / 512 |
+|  | Bump moves, 64 patches | 5,184 | 0 | 2.7 | 526.9 | 7,340 / 16,640 |
 |  | Hole moves, only indices change | 199,704 | 0 | 2 | 47.9 | 284 / 512 |
 
 WebGL 2 and WebGPU made the same buffer uploads in every workload.
@@ -45,26 +45,24 @@ WebGL 2 and WebGPU made the same buffer uploads in every workload.
 - **Reuse works for static frames and for rigid movement by node transform.**
   Neither sends any geometry or instance matrices. A whole batch can move
   this way too.
-- **Sending a mesh again always uploads all of it.** The renderers compare
-  records or arrays by identity, not by content. An identical mesh costs as much
-  as a new one, and indices go along when only vertices changed. In `std/scene`
-  one record holds both.
-- **Patches cut geometry uploads by 95%** for the moving bump, from 199,704 to
-  9,280 bytes a frame, and at most 13,920. The first frame sends 11.5% more,
+- **Unchanged indices stay on the GPU.** Sending a new mesh record
+  uploads the vertices and compares the indices with the previous array.
+  This saves 98,304 bytes per frame for the moving bump on one mesh.
+  Moving the hole changes indices, so both buffers are uploaded.
+- **Patches cut geometry uploads by 95%** for the moving bump, from 101,400 to
+  5,184 bytes a frame, and at most 7,776. The first frame sends 11.5% more,
   since patches repeat the vertices along their edges.
 - **Patches are not free when nothing moves.** Each is a draw with its own
   uniforms, which both renderers send in every frame. With 64 patches, WebGPU
   sends 16,640 bytes of them, more than the changed patches. The total for the
-  bump still drops by 87% there and by 92% in WebGL 2.
+  bump still drops by 79% there and by 88% in WebGL 2.
 - **One moved instance sends the whole batch,** 16,384 bytes for 24 that changed.
-- **WebGL 2 allocates new storage** for both buffers of each mesh that is sent
-  again, where WebGPU writes into the old ones. Both reuse the storage of
-  instance matrices. Look for `storage` in the results.
+- **WebGL 2 allocates new storage** for each mesh buffer uploaded again.
+  WebGPU reuses storage for equal sizes. Both reuse the storage of instance
+  matrices. Look for `storage` in the results.
 
-To upload less, move things with node transforms, send only meshes that did
-change, and split a mesh if edits stay local. If renderer work is considered,
-then the largest waste here is the indices: 98,304 bytes a frame that are the
-same as before in three of the four workloads that send the whole mesh.
+To upload less, move things with node transforms, send only meshes that
+change, and split a mesh if edits stay local.
 
 ## Method
 
