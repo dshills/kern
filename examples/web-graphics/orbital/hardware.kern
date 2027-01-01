@@ -27,7 +27,11 @@ func pose(s: edit[scene.Writer], f: view[Flight], frame: view[scene.Frame]) -> R
         aim.x = aim.x-0.065f32
         aim.y = aim.y-0.066f32
     }
-    return s.camera(scene.node(2u32),eye,aim,fov,0.025f32,2000.0f32)
+    // At 232 m a 25 mm near plane gives 13 cm depth steps in a 24-bit
+    // buffer. The overview can spare 10 m to resolve the raised solar cells.
+    near := 0.025f32
+    if f.camera == 2u32 { near = 10.0f32 }
+    return s.camera(scene.node(2u32),eye,aim,fov,near,2000.0f32)
 }
 
 // The face of each capture ring lies exactly in its local Z=0 plane.

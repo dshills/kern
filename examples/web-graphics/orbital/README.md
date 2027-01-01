@@ -6,6 +6,12 @@ on standby. The standalone page works offline.
 
 ![Orbital in chase view above a sunlit cloud deck](../../../docs/images/orbital.jpg)
 
+To inspect the same spacecraft and station without Three.js, build the
+[raw WebGL 2 diagnostic](diagnostic/README.md). Both renderers use the
+camera planes chosen in Kern. The trajectory view uses a 10 m near plane
+to keep solar cells distinct from their frames at orbital distances.
+The chase and docking cameras retain their 25 mm near plane.
+
 ## Launch
 
 Use the [web graphics prerequisites](../README.md#run-the-examples).

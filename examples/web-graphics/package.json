@@ -13,6 +13,8 @@
     "test:des-moines": "node des-moines/test.mjs",
     "film:des-moines": "node des-moines/render.mjs",
     "orbital": "node orbital/build.mjs",
+    "orbital:diagnostic": "node orbital/diagnostic/build.mjs",
+    "test:orbital:diagnostic": "node --test ../../tests/web-graphics/orbital/diagnostic.browser.mjs",
     "dev:orbital": "node orbital/build.mjs --serve",
     "metropolis": "node metropolis/build.mjs",
     "dev:metropolis": "node metropolis/build.mjs --serve",
