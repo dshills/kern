@@ -3368,3 +3368,37 @@ Homebrew and Apple Clang parity checks now pass, including overrides,
 along with build cache, runtime cache and parallel compilation tests.
 Verified narrow stack arguments with a relocated self-hosted compiler,
 Go seed and LLVM worker. The test now supplies its own runtime root.
+
+### Start Linux debug preparation at the split decision
+
+The self-hosted compiler now computes its existing unit count and small
+program policy before emitting LLVM. On Linux x86-64 this lets ordinary
+uncached split debug builds prepare the runtime and Clang link job during
+emission. Preserve the single-module path and the Mac's earlier start.
+The split decision still excludes omitted bodies and imports and respects
+the requested concurrency limit.
+
+Ubuntu Clang 18 on the 9800X3D against 3659123. Two warmups and 14
+alternating pairs per clean debug build with runtime support warm.
+Every executable matched byte for byte. The generated workload also
+printed checksum 12749891652333117353 after every build.
+
+| Application | Median ms before → after | Faster pairs |
+| --- | ---: | ---: |
+| Generated scale one | 111.50 → 107.90 | 12 |
+| krg | 76.33 → 73.98 | 10 |
+| ksort | 51.82 → 49.92 | 11 |
+| kawk | 93.07 → 90.81 | 9 |
+
+A separate offline replay started 16 Clang processes before supplying
+LLVM on stdin. Starting all at once with files took 52.52 ms, pipes
+55.83 ms, and pipes after a simulated 6 ms head start took another
+45.83 ms. That last figure excludes startup and the 6 ms, so it cannot
+predict the end-to-end gain. The default stdin filename also changed ELF
+symbols. Setting source_filename to the original basename restored exact
+object bytes in a one-unit check. No piped compilation in this change.
+
+Both hosts passed 197 compiler tests plus parallel code generation and
+runtime/build cache checks. Mac passed Apple and Homebrew backend parity.
+Linux passed shifted trap/backtrace checks and produced identical stage
+two and three release compilers.

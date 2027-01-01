@@ -441,8 +441,10 @@ On macOS and in split x86-64 Linux builds, Kern can overlap application
 compilation, runtime preparation and a `clang -###` query for its jobs. The
 [native linker](resolve/native_link.kern) then runs the link command directly.
 Linux uses only a recognized `/usr/bin/ld` job with relocatable x86-64
-ELF inputs. It keeps the driver's linker flags and object order.
-It omits the LTO library only for the recognized Homebrew command with
+ELF inputs. It keeps the driver's linker flags and object order. In
+uncached Linux debug builds the compiler starts runtime preparation and
+the query as soon as it knows the program will split, before writing LLVM.
+macOS omits the LTO library only for the recognized Homebrew command with
 native Mach-O inputs. Unfamiliar commands, bitcode or a failed link go
 back to Clang. Adding C sources or requesting `--debug` also uses Clang.
 

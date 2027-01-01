@@ -3,6 +3,8 @@
 module ir
 import "std/str"
 
+struct UnitPlan { Count: usize; Small: bool }
+
 struct UnitHelpers nocopy { reductions: str.String; bodies: str.String }
 
 struct Partition nocopy {
@@ -558,9 +560,8 @@ impl Program {
         }
     }
 
-    func parallel_units(view self, units: edit[Vec[str.String]], options: HostedCode,
-                        trim_prefix: view[]u8, target: view[]u8, jobs: usize) {
-        if self.Funcs.len() < 32usize || options.Freestanding || options.Wasm || options.DebugInfo || options.Profile { return }
+    func clean_plan(view self, options: HostedCode, target: view[]u8, jobs: usize) -> UnitPlan {
+        if self.Funcs.len() < 32usize || options.Freestanding || options.Wasm || options.DebugInfo || options.Profile { return zero[UnitPlan]() }
         // Below this floor, duplicating module metadata and launching Clang
         // costs more than splitting the native work is likely to save.
         total := 0usize
@@ -573,17 +574,24 @@ impl Program {
         }
         floor := 6000usize
         if options.Optimized { floor = 2000usize }
-        if live < 32usize || total < floor { return }
+        if live < 32usize || total < floor { return zero[UnitPlan]() }
         // The caller caps jobs at 16, so each unit fits in a single mask.
         count := clean_unit_count(total, jobs, options.Optimized, target)
-        if count < 2usize { return }
+        if count < 2usize { return zero[UnitPlan]() }
 
+        return UnitPlan { Count: count, Small: options.Optimized && total < 24000usize }
+    }
+
+    func parallel_units(view self, units: edit[Vec[str.String]], options: HostedCode,
+                        trim_prefix: view[]u8, target: view[]u8, plan: UnitPlan) {
+        count := plan.Count
+        if count < 2usize { return }
         part := partition(count)
         // In one module, private linkage makes a body cheaper to inline.
         // Restore it where possible and hint the short bodies that lose it.
         // Both add too much LLVM work to a large program.
         part.prune = !options.Optimized
-        part.small = options.Optimized && total < 24000usize
+        part.small = plan.Small
         // Estimate potential inlining before assigning callers to units.
         // Zero denotes a body that callers cannot import.
         share := Vec[usize].new()
@@ -615,6 +623,6 @@ impl Program {
             self.import_helpers(part, share.as_view())
             part.share_bodies()
         }
-        self.emit_units(units, options, trim_prefix, target, part, expansion, jobs)
+        self.emit_units(units, options, trim_prefix, target, part, expansion, count)
     }
 }

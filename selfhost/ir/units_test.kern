@@ -553,3 +553,23 @@ func test_helper_facts() {
         if wasm { expect(sites.reducers.len() == 1usize) } else { expect(sites.reducers.len() == 2usize) }
     }
 }
+
+// Early tool preparation must use the same live bodies as the split.
+func test_clean_plan() {
+    sizes := Vec[usize].new()
+    sizes.resize(32usize, 200usize)
+    p := group_program(sizes.as_view())
+    opts := zero[HostedCode]()
+    expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize).Count == 4usize)
+    expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 1usize).Count == 0usize)
+    opts.DebugInfo = true
+    expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize).Count == 0usize)
+    opts.DebugInfo = false
+    opts.Optimized = true
+    plan := p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize)
+    expect(plan.Count == 3usize && plan.Small)
+    with fn := p.Funcs.at(0usize) { fn.Imported = true }
+    expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize).Count == 0usize)
+    with fn := p.Funcs.at(0usize) { fn.Imported = false; fn.Omitted = true }
+    expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize).Count == 0usize)
+}

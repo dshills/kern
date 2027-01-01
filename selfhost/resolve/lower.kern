@@ -326,7 +326,7 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         Arm64: str.starts_with(actual.as_view(), "aarch64-"), MachO: str.ends_with(actual.as_view(), "-apple-macosx"), Backtrace: g.backtrace, Profile: g.profile, KeepFrames: g.backtrace && !g.release }
     // Start only after lowering, entry checks and IR validation. A failing
     // runtime compiler must not obscure a source diagnostic.
-    if emit == EMIT_LLVM && !g.release && !wasm {
+    if emit == EMIT_LLVM && !g.release && !wasm && options.MachO {
         with start := g.native.lock() { start.begin() }
     }
     // Standard-library traps report the user call on every target.
@@ -341,7 +341,11 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs)
     } else {
         if g.codegen_jobs > 1usize {
-            program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), g.codegen_jobs)
+            plan := program.clean_plan(options, g.codegen_target.as_view(), g.codegen_jobs)
+            if !g.release && !options.MachO && plan.Count > 1usize {
+                with start := g.native.lock() { start.begin() }
+            }
+            program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), plan)
             if units.len() == 0usize { program.native_llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
         } else { program.llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }
     }
