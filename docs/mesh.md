@@ -30,6 +30,7 @@ func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u
 | `smooth_normals(vertices, indices, groups, work)` | Writes each vertex's normal, averaged over its group. | `n` `Sum`s |
 | `split_mirrored(vertices, uvs, indices, sources, work)` | Gives mirrored triangles their own vertices and returns how many to add. | `n` `u32`s |
 | `tangents(vertices, uvs, indices, results, work)` | Writes one `scene.Tangent` per vertex for `scene.Writer.indexed_uv_tangent`. Needs unit normals. | `2n` `Sum`s |
+| `smooth_tangents(vertices, uvs, indices, groups, results, work)` | `tangents`, averaged over each group, for seams where a texture wraps around. See [Wrap seams](#wrap-seams). | `4n` `Sum`s |
 | `bitangent(normal, tangent)` | Returns `w * (normal cross tangent)`, the direction of increasing v. | none |
 | `quality(vertices, indices, limits)` | Counts the faults of a whole mesh and returns its worst values. See [Quality](#quality). | none |
 | `shape(a, b, c)` | Measures the triangle of three `scene.Vertex`, or returns `None` if it is degenerate. Positions must be finite. | none |
@@ -37,7 +38,7 @@ func shade(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u
 
 `uvs`, `groups` and `results` must be exactly `n` long. Scratch storage may
 be longer, and its old contents do not matter. One array of `2n` `Sum`s
-serves both `normals` and `tangents`.
+serves both `normals` and `tangents`, and `4n` serves `smooth_tangents` too.
 
 ## Conventions
 
@@ -119,6 +120,70 @@ Limiting `sources` to the spare vertices makes a mesh that would not fit
 return `Capacity` with its indices unchanged. `n` spare vertices are always
 enough. Compute normals before splitting, so that both copies share one.
 
+## Wrap seams
+
+Where a texture wraps around a sphere or a tube, each copy of a seam vertex
+has triangles on one side only. `tangents` gives each copy the direction of
+its own side, so the two differ. On a sphere of 12 segments they are 26
+degrees apart at 60 degrees of latitude, and a normal map shows a line
+there. More segments make the angle smaller. `smooth_tangents` averages the
+copies you group, and gives them the same tangent.
+
+Start with every vertex in its own group, then join only the copies where
+the texture continues.
+
+```kern
+module demo
+import "std/mesh"
+import "std/scene"
+
+// Rows of `columns` vertices go around a tube. The last vertex of each row
+// is at the same place as the first, one repeat of the texture later.
+func shade_tube(vertices: edit[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, columns: usize, groups: edit[]u32, keys: edit[]mesh.Key, tangents: edit[]scene.Tangent, work: edit[]mesh.Sum) -> Result[mesh.Report, mesh.Error] {
+    // Both copies need the same normal first.
+    mesh.weld(vertices, groups, keys)?
+    mesh.smooth_normals(vertices, indices, groups, work)?
+    for i in 0usize..len(groups) { groups[i] = u32(i) }
+    for row in 0usize..len(vertices) / columns {
+        first := row * columns
+        groups[first + columns - 1usize] = u32(first)
+    }
+    return mesh.smooth_tangents(vertices, uvs, indices, groups, tangents, work)
+}
+```
+
+Each vertex is compared with the one its group names:
+
+| Must match | Otherwise | Keeps apart |
+| --- | --- | --- |
+| Position, exactly | `Index` | Separate places |
+| Texture coordinates, apart from whole repeats in u and v | `Index` | Most unrelated UV islands, and the vertices of a pole |
+| Normal, exactly | `Normal` | Hard creases |
+
+Mirrored and unmirrored copies may share a group. They are averaged
+separately, and every `w` is the one `tangents` gives.
+
+The rest is up to you:
+
+- **Group only continuous texture.** Two islands can meet with equal normals
+  and with corners at whole numbers, such as (0, 0) and (1, 0). They pass
+  every check, and their directions are averaged even if they are unrelated.
+  Do not pass the groups from `weld` unless every shared position is a wrap
+  seam.
+- **Leave poles alone.** The texture turns all the way around a pole, so its
+  vertices have no common direction.
+- **Use coordinates that repeat at whole numbers.** If yours are scaled into
+  part of an atlas, compute the tangents first and scale afterwards.
+  Positive scales of u and v do not change them.
+- **Split mirrored vertices first.** After `split_mirrored`, give each new
+  vertex the group of its source: `groups[n + k] = groups[usize(sources[k])]`.
+- **Keep baking and drawing alike.** Bake normal maps with the same tangents
+  that you draw with.
+
+If the directions of a group cancel, each vertex keeps its tangent from
+`tangents` and counts in `fallbacks`. Vertices in groups of their own get
+exactly what `tangents` gives.
+
 ## Degenerate geometry
 
 Nothing here divides by zero or returns NaN. Each `Report` says what was
@@ -126,9 +191,9 @@ worked around.
 
 | Field | Meaning |
 | --- | --- |
-| `skipped` | Triangles whose height is at most 2^-20 (about one millionth) of their longest edge, including repeated points. `tangents` also skips those whose texture coordinates have almost no area. |
+| `skipped` | Triangles whose height is at most 2^-20 (about one millionth) of their longest edge, including repeated points. `tangents` and `smooth_tangents` also skip those whose texture coordinates have almost no area. |
 | `fallbacks` | Vertices with no usable triangle, or whose triangles cancel, such as the two sides of a sheet. |
-| `mixed` | Vertices where mirrored and unmirrored triangles meet. Only `tangents` sets it. |
+| `mixed` | Vertices where mirrored and unmirrored triangles meet. Only `tangents` and `smooth_tangents` set it. |
 
 A fallback normal is the one the vertex already had if that is a unit
 vector, and otherwise `(0, 0, 1)`. `scene.Writer` therefore accepts every
@@ -237,9 +302,9 @@ storage may not be.
 | `mesh.Error` | Cause |
 | --- | --- |
 | `Length` | The index count is not a multiple of 3, or `uvs`, `groups` or `results` does not match the vertices. |
-| `Index` | An index or group is not below the vertex count. |
+| `Index` | An index or group is not below the vertex count, or `smooth_tangents` was given a group with different positions or texture coordinates that do not wrap. |
 | `NonFinite` | A position or texture coordinate is infinite or NaN. |
-| `Normal` | `tangents` was given a vertex normal that `scene.unit` rejects. |
+| `Normal` | `tangents` or `smooth_tangents` was given a vertex normal that `scene.unit` rejects, or a group has different normals. |
 | `Capacity` | Scratch storage or `sources` is too short, or there are more vertices than `u32` can number. |
 
 `quality` returns a `mesh.QualityError` instead. `Limits` means that a limit

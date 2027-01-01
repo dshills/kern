@@ -587,6 +587,12 @@ func segment(kind: usize, i: usize) -> section.Segment {
         from = scene.xyz(from.x * by, from.y * by, 1.0f32)
         to = scene.xyz(to.x * by, to.y * by, 1.0f32)
     }
+    if kind == 12usize {
+        // nothing joins, and the ends are all near the same point
+        by := 0.000000000000000000000000000001f32
+        from = scene.xyz(from.x + 1.0f32, from.y, 1.0f32)
+        to = scene.xyz(at(k).x * by, at(k).y * by, 1.0f32)
+    }
     return section.Segment { start: from, end: to, triangle: u32(i) }
 }
 
@@ -622,7 +628,7 @@ func main() -> i32 {
         paths.push(zero[contour.Path]())
         work.push(zero[contour.Link]())
     }
-    for kind in 0usize..12usize {
+    for kind in 0usize..13usize {
         with s := segments.as_edit() { for i in 0usize..n { s[i] = segment(kind, i) } }
         match contour.join(segments.as_view(), results.as_edit(), paths.as_edit(), work.as_edit()) {
             Ok(r) => {
@@ -679,6 +685,7 @@ func TestContourScaling(t *testing.T) {
 		"299997 99999 99999 2 0 0",   // and two that cancel
 		"300000 100004 99998 0 3 0",  // and one loop twice
 		"300000 100000 100000 0 0 0", // separate loops, nearly all at one point
+		"300000 300000 0 0 0 600000", // separate segments that nearly end at one point
 	}
 	for i, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		if i >= len(want) || strings.TrimSpace(line) != want[i] {

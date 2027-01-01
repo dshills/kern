@@ -28,9 +28,9 @@ import "std/sort"
 // Error reports an input that no mesh can have, or too little storage.
 union Error {
     Length  // the index count is not a multiple of 3, or a slice does not match the vertices
-    Index  // an index or group is not below the vertex count
+    Index  // an index or group is not below the vertex count, or smooth_tangents cannot join the group
     NonFinite  // a position or texture coordinate is infinite or NaN
-    Normal  // tangents was given a vertex normal that is not a unit vector
+    Normal  // for tangents, a vertex normal is not a unit vector, or smooth_tangents was given two in a group
     Capacity  // storage is too short, or a vertex number does not fit in u32
 }
 
@@ -430,6 +430,87 @@ func tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view
             }
         }
         results[i] = scene.Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: w }
+    }
+    return Ok(report)
+}
+
+// wraps reports whether two texture coordinates are a whole number of
+// repeats apart, give or take the rounding of f32.
+func wraps(a: f32, b: f32) -> bool {
+    x := f64(a)
+    y := f64(b)
+    d := x - y
+    return math.abs(d - math.round(d)) <= flat * larger(1.0f64, larger(math.abs(x), math.abs(y)))
+}
+
+// check_seams accepts groups whose vertices all match the one they name.
+func check_seams(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, groups: view[]u32) -> Result[(), Error] {
+    count := len(vertices)
+    if len(groups) != count { return Err(Error.Length) }
+    check_positions(vertices)?
+    check_uvs(uvs, count)?
+    for i in 0usize..count {
+        g := usize(groups[i])
+        if g >= count || vertices[i].position != vertices[g].position { return Err(Error.Index) }
+        if !wraps(uvs[i].x, uvs[g].x) || !wraps(uvs[i].y, uvs[g].y) { return Err(Error.Index) }
+        if vertices[i].normal != vertices[g].normal { return Err(Error.Normal) }
+    }
+    return Ok(())
+}
+
+// side_offset is where tangents left the side that a vertex takes: 0 in
+// its pair of Sums for the unmirrored one, and 1 for the mirrored.
+func side_offset(positive: Sum, negative: Sum) -> usize {
+    if negative.weight > positive.weight { return 1usize }
+    return 0usize
+}
+
+// smooth_tangents is tangents averaged over groups of vertices, for a seam
+// where a repeating texture meets itself. Each copy of a seam vertex has
+// triangles on one side only, so tangents turns the two apart; here they get
+// the same direction. Vertex i joins group groups[i], and groups[i] = i
+// leaves it with its own tangent.
+//
+// Only the caller knows which vertices continue one texture. A vertex must
+// have the same position and normal as the one it names, and its texture
+// coordinates must be a whole number of repeats away, or the result is an
+// Err. That refuses hard creases and most unrelated pieces of a texture, but
+// not pieces that happen to agree in all three. Groups from weld join those.
+//
+// Mirrored and unmirrored vertices of a group are averaged separately, and w
+// is that of tangents. If a group cancels, its vertices keep their own
+// tangents and count as fallbacks. work holds four Sums per vertex.
+func smooth_tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, groups: view[]u32, results: edit[]scene.Tangent, work: edit[]Sum) -> Result[Report, Error] {
+    count := len(vertices)
+    check_seams(vertices, uvs, groups)?
+    if len(work) / 4usize < count { return Err(Error.Capacity) }
+    report := tangents(vertices, uvs, indices, results, work)?
+    // The first half of work now has the two sides of each vertex. The
+    // second half gets those of each group.
+    clear(work[2usize * count:4usize * count], 2usize * count)
+    for i in 0usize..count {
+        offset := side_offset(work[2usize * i], work[2usize * i + 1usize])
+        mine := work[2usize * i + offset]
+        at := 2usize * (count + usize(groups[i])) + offset
+        work[at] = Sum { direction: work[at].direction.add(mine.direction), weight: work[at].weight + mine.weight }
+    }
+    report.fallbacks = 0usize
+    for i in 0usize..count {
+        offset := side_offset(work[2usize * i], work[2usize * i + 1usize])
+        joined := false
+        // Without a triangle of its own a vertex has no side to take.
+        if work[2usize * i + offset].weight > 0.0f64 {
+            match settled(work[2usize * (count + usize(groups[i])) + offset]) {
+                Some(d) => {
+                    joined = true
+                    w := 1.0f32
+                    if offset == 1usize { w = -1.0f32 }
+                    results[i] = scene.Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: w }
+                }
+                None => { }
+            }
+        }
+        if !joined { report.fallbacks = report.fallbacks + 1usize }
     }
     return Ok(report)
 }

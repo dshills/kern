@@ -29,7 +29,6 @@
 // docs/contour.md describes the module and its limits.
 module contour
 
-import "std/math"
 import "std/scene"
 import "std/section"
 import "std/sort"
@@ -103,11 +102,13 @@ func by_end(a: Link, b: Link) -> bool {
     return a.segment.triangle < b.segment.triangle
 }
 
-func by_start(a: Link, b: Link) -> bool {
-    if a.segment.start != b.segment.start { return before(a.segment.start, b.segment.start) }
-    if a.segment.end != b.segment.end { return before(a.segment.end, b.segment.end) }
-    return a.segment.triangle < b.segment.triangle
+func starts_before(a: section.Segment, b: section.Segment) -> bool {
+    if a.start != b.start { return before(a.start, b.start) }
+    if a.end != b.end { return before(a.end, b.end) }
+    return a.triangle < b.triangle
 }
+
+func by_start(a: Link, b: Link) -> bool { return starts_before(a.segment, b.segment) }
 
 // count_between counts the links from start to end, in links sorted by_end.
 func count_between(links: view[]Link, start: scene.Vec3, end: scene.Vec3) -> usize {
@@ -127,8 +128,6 @@ func count_between(links: view[]Link, start: scene.Vec3, end: scene.Vec3) -> usi
     }
     return low - first
 }
-
-func starts_before(a: section.Segment, b: section.Segment) -> bool { return before(a.start, b.start) }
 
 // first_from is the first link that starts at p or after it, in links sorted
 // by_start.
@@ -258,14 +257,16 @@ func find_paths(links: edit[]Link, report: edit[Report]) {
     }
 }
 
-// most_together is the largest bucket that arrange accepts. With one bucket
-// per segment, even billions of distinct points almost never put as many in one.
+// most_together is the largest bucket that spread and meet accept. With one
+// bucket per segment, even billions of distinct points almost never put as
+// many in one.
 const most_together: u32 = 16u32
 
 // few is the number of segments below which sorting them is faster.
 const few: usize = 8usize
 
-func largest(v: scene.Vec3) -> f32 { return math.max_f32(math.abs_f32(v.x), math.max_f32(math.abs_f32(v.y), math.abs_f32(v.z))) }
+// square is the squared distance from the origin, which fits f64 for any f32.
+func square(v: scene.Vec3) -> f64 { return f64(v.x) * f64(v.x) + f64(v.y) * f64(v.y) + f64(v.z) * f64(v.z) }
 
 // bucket spreads points over n buckets. Only equal points must agree, and the
 // result of join does not depend on it. scale is for the whole input, and
@@ -282,32 +283,26 @@ func bucket_end(links: view[]Link, b: usize, used: usize) -> usize {
     return used
 }
 
-// arrange links the segments without sorting them if they are all in loops
-// without a junction, and none cancel. That is so for nearly every section of
-// a closed mesh. Otherwise, or if too many points share a bucket, it returns
-// false, and links and report have no meaning. It takes O(n) time either way.
-// No coordinate exceeds extent, and there is a link for each segment.
-//
-// Afterwards the link of each loop that starts at its least point has the
-// role Loop, and next is set in all.
-func arrange(segments: view[]section.Segment, links: edit[]Link, extent: f32, report: edit[Report]) -> bool {
+// spread puts each segment that is not a point in a link, in order of the
+// bucket of its start, and returns how many there are. There is a link for
+// each segment and as many buckets. It returns None if too many segments share
+// a bucket, and then links has no meaning.
+func spread(segments: view[]section.Segment, links: edit[]Link, scale: f64) -> Option[usize] {
     n := len(segments)
-    if n < few || extent == 0.0f32 { return false }
-    scale := 1152921504606846976.0f64 / f64(extent)
-    // A counting sort by the bucket of the start. arrivals of link b is first
-    // the size of bucket b, then its end, and last its beginning. next of link
-    // i is the bucket of segment i until the segments are in place.
+    // A counting sort. arrivals of link b is first the size of bucket b, then
+    // its end, and last its beginning. next of link i is the bucket of segment
+    // i until the segments are in place.
     for i in 0usize..n { links[i].arrivals = 0u32 }
+    used := 0usize
     for i in 0usize..n {
         s := segments[i]
         if s.start == s.end { continue }
         b := bucket(s.start, scale, n)
-        if links[b].arrivals == most_together { return false }
+        if links[b].arrivals == most_together { return None }
         links[i].next = u32(b)
         links[b].arrivals = links[b].arrivals + 1u32
-        report.count = report.count + 1usize
+        used = used + 1usize
     }
-    report.points = n - report.count
     total := 0u32
     for i in 0usize..n {
         total = total + links[i].arrivals
@@ -321,22 +316,35 @@ func arrange(segments: view[]section.Segment, links: edit[]Link, extent: f32, re
         at := usize(links[b].arrivals)
         links[at].segment = section.Segment { start: clean(s.start), end: clean(s.end), triangle: s.triangle }
         links[at].joined = false
+        links[at].start = End.Joined
+        links[at].finish = End.Joined
         links[at].role = Role.Inner
     }
+    return Some(used)
+}
+
+// close finds the paths if they are all loops without a junction, and no
+// segments cancel. That is so for nearly every section of a closed mesh.
+// Otherwise it returns false, and has not moved the segments. links is from
+// spread, which used the first of them.
+//
+// Afterwards the link of each loop that starts at its least point has the
+// role Loop, and next is set in all.
+func close(links: edit[]Link, used: usize, scale: f64, report: edit[Report]) -> bool {
     // Each end takes the first link that starts there, and no two may take the
     // same. If all find one, all links are taken. So as many start as end at
     // every point, and that is one.
-    for i in 0usize..report.count {
+    for i in 0usize..used {
         point := links[i].segment.end
-        b := bucket(point, scale, n)
+        b := bucket(point, scale, len(links))
         to := usize(links[b].arrivals)
-        end := bucket_end(links, b, report.count)
+        end := bucket_end(links, b, used)
         while to < end && links[to].segment.start != point { to = to + 1usize }
         if to == end || links[to].joined { return false }
         links[to].joined = true
         links[i].next = u32(to)
     }
-    for i in 0usize..report.count { if links[i].joined && !begin_loop(links, i, report) { return false } }
+    for i in 0usize..used { if links[i].joined && !begin_loop(links, i, report) { return false } }
     return true
 }
 
@@ -359,33 +367,206 @@ func begin_loop(links: edit[]Link, from: usize, report: edit[Report]) -> bool {
     return count > 2usize
 }
 
-// write_loops writes what arrange found. The loops have no point in common,
-// so their least points alone decide the order.
-func write_loops(links: view[]Link, results: edit[]section.Segment, paths: edit[]Path) {
-    // results has room for the first segment of each loop, with the number of
-    // its link for a triangle.
-    loops := 0usize
-    for i in 0usize..len(links) {
-        if links[i].role == Role.Loop {
-            results[loops] = links[i].segment
-            results[loops].triangle = u32(i)
-            loops = loops + 1usize
+// meet finds the paths of any segments, in links from spread that close may
+// have changed. counted marks those that cancel. It returns false if the ends
+// of too many share a bucket.
+//
+// Afterwards the first link of each path has its role, and next is none in
+// the last of an open path or one from a junction.
+func meet(links: edit[]Link, used: usize, scale: f64, report: edit[Report]) -> bool {
+    repeated := settle(links, used, scale, report)
+    loose := 0usize
+    for i in 0usize..used {
+        if links[i].counted { continue }
+        point := links[i].segment.end
+        b := usize(links[i].next)
+        to := usize(links[b].arrivals)
+        end := bucket_end(links, b, used)
+        while to < end && (links[to].counted || links[to].segment.start != point) { to = to + 1usize }
+        if to == end {
+            links[i].finish = End.Free
+            loose = loose + 1usize
+            continue
+        }
+        links[i].next = u32(to)
+        if links[to].entered { links[to].start = End.Junction }
+        links[to].entered = true
+    }
+    if loose != 0usize && !count_loose(links, used, report) { return false }
+
+    // Only the first link from a point was entered, but all of several have
+    // the start Junction.
+    starts := 0usize
+    for i in 0usize..used {
+        if links[i].counted { continue }
+        if links[i].start == End.Junction {
+            starts = starts + 1usize
+        } else if !links[i].entered {
+            links[i].start = End.Free
+            report.gaps = report.gaps + 1usize
+        }
+        if links[i].finish == End.Joined {
+            to := usize(links[i].next)
+            if links[to].start == End.Junction { links[i].finish = End.Junction } else { links[to].joined = true }
+        }
+        if links[i].finish != End.Joined { links[i].next = none }
+    }
+    report.junctions = report.junctions + starts - repeated
+    for i in 0usize..used { if !links[i].counted && links[i].start != End.Joined { begin_path(links, i, report) } }
+    for i in 0usize..used { if links[i].joined { begin_loop(links, i, report) } }
+    return true
+}
+
+// settle marks the links that an opposite one cancels, and those of several
+// that start at one point. It returns how many of these are not the first
+// there. next becomes the bucket of the end.
+func settle(links: edit[]Link, used: usize, scale: f64, report: edit[Report]) -> usize {
+    repeated := 0usize
+    for home in 0usize..len(links) {
+        from := usize(links[home].arrivals)
+        to := bucket_end(links, home, used)
+        for i in from..to {
+            s := links[i].segment
+            b := bucket(s.end, scale, len(links))
+            links[i].next = u32(b)
+            links[i].entered = false
+            links[i].joined = false
+            links[i].start = End.Joined
+            links[i].role = Role.Inner
+            opposite := 0usize
+            for j in usize(links[b].arrivals)..bucket_end(links, b, used) {
+                if links[j].segment.start == s.end && links[j].segment.end == s.start { opposite = opposite + 1usize }
+            }
+            // Of equal links the first stay, so they are put in order of
+            // triangle. first is the first link from here that stays.
+            first := i
+            equal := 0usize
+            for j in from..i {
+                if links[j].segment.start != s.start { continue }
+                if first == i && !links[j].counted { first = j }
+                if links[j].segment.end == s.end {
+                    equal = equal + 1usize
+                    triangle := links[i].segment.triangle
+                    if triangle < links[j].segment.triangle {
+                        links[i].segment.triangle = links[j].segment.triangle
+                        links[j].segment.triangle = triangle
+                    }
+                }
+            }
+            if opposite != 0usize {
+                later := 0usize
+                for j in i..to { if links[j].segment.start == s.start && links[j].segment.end == s.end { later = later + 1usize } }
+                if later <= opposite {
+                    links[i].counted = true
+                    report.cancelled = report.cancelled + 1usize
+                    continue
+                }
+            }
+            links[i].counted = false
+            if first != i {
+                links[first].start = End.Junction
+                links[i].start = End.Junction
+                repeated = repeated + 1usize
+            }
         }
     }
-    sort.by(results[0usize:loops], starts_before)
-    for i in 0usize..loops { paths[i].first = usize(results[i].triangle) }
+    return repeated
+}
+
+// count_loose counts the points where links end and none start, which are
+// gaps, or junctions if several end there. finish is Free in these links, and
+// next is the bucket of the end. It returns false if too many points share a
+// bucket.
+func count_loose(links: edit[]Link, used: usize, report: edit[Report]) -> bool {
+    // arrivals of link b is now the first of a list of links with different
+    // ends in bucket b, and next the one after.
+    for i in 0usize..len(links) { links[i].arrivals = none }
+    for i in 0usize..used {
+        if links[i].counted || links[i].finish != End.Free { continue }
+        b := usize(links[i].next)
+        at := links[b].arrivals
+        steps := 0u32
+        while at != none && links[usize(at)].segment.end != links[i].segment.end {
+            if steps == most_together { return false }
+            steps = steps + 1u32
+            at = links[usize(at)].next
+        }
+        if at == none {
+            links[i].next = links[b].arrivals
+            links[b].arrivals = u32(i)
+            report.gaps = report.gaps + 1usize
+            continue
+        }
+        if links[usize(at)].finish == End.Free {
+            links[usize(at)].finish = End.Junction
+            report.gaps = report.gaps - 1usize
+            report.junctions = report.junctions + 1usize
+        }
+        links[i].finish = End.Junction
+    }
+    return true
+}
+
+// arrange finds the paths without sorting the segments, in O(n) time. It
+// returns false if it can not, because too many segments meet at one point or
+// share a bucket, or because there are only a few. Then links and report have
+// no meaning. There is a link for each segment.
+func arrange(segments: view[]section.Segment, links: edit[]Link, report: edit[Report]) -> bool {
+    if len(segments) < few { return false }
+    farthest := 0.0f64
+    for s in segments {
+        start := square(s.start)
+        end := square(s.end)
+        if start > farthest { farthest = start }
+        if end > farthest { farthest = end }
+    }
+    if farthest == 0.0f64 { return false }
+    scale := 1152921504606846976.0f64 / sqrt(farthest)
+    match spread(segments, links, scale) {
+        Some(used) => {
+            if !close(links, used, scale, report) {
+                report = no_report()
+                if !meet(links, used, scale, report) { return false }
+            }
+            report.points = len(segments) - used
+            report.count = used - report.cancelled
+            return true
+        }
+        None => return false
+    }
+}
+
+// write_paths writes what close or meet found.
+func write_paths(links: view[]Link, report: view[Report], results: edit[]section.Segment, paths: edit[]Path) {
+    // results has room for the first segment of each path, with the number of
+    // its link for a triangle. Equal ones are in order of triangle already.
+    loops := 0usize
+    open := report.loops
+    for i in 0usize..len(links) {
+        if links[i].role == Role.Inner { continue }
+        at := loops
+        if links[i].role == Role.Loop { loops = loops + 1usize } else {
+            at = open
+            open = open + 1usize
+        }
+        results[at] = links[i].segment
+        results[at].triangle = u32(i)
+    }
+    sort.by(results[0usize:report.loops], starts_before)
+    sort.by(results[report.loops:report.paths], starts_before)
+    for i in 0usize..report.paths { paths[i].first = usize(results[i].triangle) }
     next := 0usize
-    for i in 0usize..loops {
+    for i in 0usize..report.paths {
         head := paths[i].first
         first := next
         at := head
         while true {
             results[next] = links[at].segment
             next = next + 1usize
+            if links[at].next == none || usize(links[at].next) == head { break }
             at = usize(links[at].next)
-            if at == head { break }
         }
-        paths[i] = Path { first: first, count: next - first, closed: true, start: End.Joined, finish: End.Joined }
+        paths[i] = Path { first: first, count: next - first, closed: i < report.loops, start: links[head].start, finish: links[at].finish }
     }
 }
 
@@ -399,17 +580,13 @@ func write_loops(links: view[]Link, results: edit[]section.Segment, paths: edit[
 //
 // After an Err, results and paths are as they were.
 func join(segments: view[]section.Segment, results: edit[]section.Segment, paths: edit[]Path, work: edit[]Link) -> Result[Report, Error] {
-    extent := 0.0f32
-    for s in segments {
-        if !scene.finite3(s.start) || !scene.finite3(s.end) { return Err(Error.NonFinite) }
-        extent = math.max_f32(extent, math.max_f32(largest(s.start), largest(s.end)))
-    }
+    for s in segments { if !scene.finite3(s.start) || !scene.finite3(s.end) { return Err(Error.NonFinite) } }
     if len(segments) > 4294967295usize || len(work) < len(segments) { return Err(Error.Capacity) }
 
     report := no_report()
-    if arrange(segments, work[0usize:len(segments)], extent, report) {
+    if arrange(segments, work[0usize:len(segments)], report) {
         if report.count > len(results) || report.paths > len(paths) { return Err(Error.Capacity) }
-        write_loops(work[0usize:report.count], results, paths)
+        write_paths(work[0usize:len(segments) - report.points], report, results, paths)
         return Ok(report)
     }
     report = no_report()
