@@ -102,6 +102,25 @@ models. Dense noise and checkerboard grids at 32³ took about 1–2% longer
 in the paired run. These measurements cover extraction only. Evaluating
 the bracket's field still dominates its total cost.
 
+## Sampling without scaling
+
+`sdf.capsule` and `sdf.torus` scale coordinates near the end of the f64
+range, and used to multiply and divide all others by 1. They now test for the
+usual case once and leave the scaling out. Every distance is the same, bit for
+bit.
+
+On the M4 Pro, 8 interleaved release rounds gave these median times for
+`sample`, with other work running on the machine. The ratio is the median of
+the paired ratios.
+
+| Model | Cells | Baseline | Without scaling | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Bracket | 32³ | 4.06 ms | 1.98 ms | 0.494 |
+| Bracket | 64³ | 30.7 ms | 15.1 ms | 0.498 |
+| Bracket | 128³ | 233 ms | 123 ms | 0.511 |
+
+The sphere uses neither shape, and its code did not change.
+
 ## Baseline before skipping inactive cells
 
 Measured on an Apple M4 Pro with Homebrew Clang 23.1.8 and the Go-built release

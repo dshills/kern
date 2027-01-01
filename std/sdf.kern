@@ -85,6 +85,17 @@ func outside(x: f64, low: f64, high: f64) -> f64 { return math.max(low - x, x - 
 // a to b: a cylinder with a hemisphere on each end. When a == b it is a
 // sphere.
 func capsule(p: geometry.Vec3, a: geometry.Vec3, b: geometry.Vec3, radius: f64) -> f64 {
+    // the usual case of reduced_capsule, without its scaling
+    if direct(p, a, b) && extent(radius) {
+        return to_segment(p.subtract(a), b.subtract(a)) - radius
+    }
+    return reduced_capsule(p, a, b, radius)
+}
+
+// reduced_capsule is capsule for any arguments, and only slower. It works
+// on coordinates multiplied by reduction's factor, which is 1 for all that
+// are direct.
+func reduced_capsule(p: geometry.Vec3, a: geometry.Vec3, b: geometry.Vec3, radius: f64) -> f64 {
     if !spatial.finite3(p) { return nowhere }
     if !spatial.finite3(a) || !spatial.finite3(b) || !extent(radius) { return empty }
     k := reduction(math.max(p.largest(), math.max(a.largest(), b.largest())))
@@ -93,17 +104,34 @@ func capsule(p: geometry.Vec3, a: geometry.Vec3, b: geometry.Vec3, radius: f64) 
     return (to_segment(from_a, along) - radius * k) / k
 }
 
+// direct reports whether all coordinates are finite and safe to subtract
+// and project as they are: whether reduction would give 1 for them.
+func direct(a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) -> bool {
+    return excess(a) + excess(b) + excess(c) == 0.0f64
+}
+
+// excess is 0, or NaN when 8 times a coordinate is not finite. One
+// comparison can then test any number of points.
+func excess(a: geometry.Vec3) -> f64 {
+    b := a.scale(8.0f64)
+    return (b.x - b.x) + (b.y - b.y) + (b.z - b.z)
+}
+
 // to_segment is the distance from p to the segment from the origin to end.
-func to_segment(p: geometry.Vec3, end: geometry.Vec3) -> f64 {
+func to_segment(p: geometry.Vec3, end: geometry.Vec3) -> f64 { return from_segment(p, end).length() }
+
+// from_segment is p relative to the nearest point of the segment from the
+// origin to end.
+func from_segment(p: geometry.Vec3, end: geometry.Vec3) -> geometry.Vec3 {
     // the largest component of u is 1, so its square cannot vanish
     size := end.largest()
-    if size == 0.0f64 { return p.length() }
+    if size == 0.0f64 { return p }
     u := end.over(size)
     square := u.dot(u)
     along := p.dot(u)
-    if along <= 0.0f64 { return p.length() }
-    if along >= square * size { return p.subtract(end).length() }
-    return p.subtract(u.scale(along / square)).length()
+    if along <= 0.0f64 { return p }
+    if along >= square * size { return p.subtract(end) }
+    return p.subtract(u.scale(along / square))
 }
 
 // torus is the distance to the points within minor of a circle: the one of
@@ -118,14 +146,22 @@ func torus(p: geometry.Vec3, center: geometry.Vec3, axis: geometry.Vec3, major: 
     if !spatial.finite3(center) || !extent(major) || !extent(minor) { return empty }
     match axis.normalized() {
         Some(n) => {
+            // the usual case of the general formula below, where k is 1
+            if direct(p, center, geometry.vec3(major, 0.0f64, 0.0f64)) {
+                return to_circle(p.subtract(center), n, major) - minor
+            }
             k := reduction(math.max(math.max(p.largest(), center.largest()), major))
-            d := p.scale(k).subtract(center.scale(k))
-            // in the half plane through p and the axis, the tube is a disc
-            across := d.cross(n).length() - major * k
-            return (geometry.vec3(across, d.dot(n), 0.0f64).length() - minor * k) / k
+            return (to_circle(p.scale(k).subtract(center.scale(k)), n, major * k) - minor * k) / k
         }
         None => return empty
     }
+}
+
+// to_circle is the distance from p to the circle about the origin in the
+// plane perpendicular to the unit vector n.
+func to_circle(p: geometry.Vec3, n: geometry.Vec3, radius: f64) -> f64 {
+    // in the half plane through p and the axis, the circle is a point
+    return geometry.vec3(p.cross(n).length() - radius, p.dot(n), 0.0f64).length()
 }
 
 // reduction is the factor that makes coordinates up to this magnitude safe

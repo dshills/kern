@@ -16,6 +16,9 @@ section of this file into a GitHub release is `docs/releasing.md`.
   `NAME_PRIVATE`. Safe code could use them to read an empty channel slot or
   release a lock that another thread held. Use `send`, `recv` and their
   `try_` forms, and `with` on `read` or `write`.
+- `sdf.capsule` and `sdf.torus` are faster for coordinates away from the end
+  of the f64 range, with the same results bit for bit. Sampling the benchmark's
+  bracket, which has six capsules and a torus, takes half the time.
 - Checks in a self-hosted `kern dev --stdio` session respond faster after
   comment edits between declarations and after a syntax error in a single
   file. A comment edit now reports every module as reused.

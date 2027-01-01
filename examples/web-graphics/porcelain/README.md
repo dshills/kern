@@ -101,7 +101,7 @@ every frame in which the plinths move.
 
 On an Apple M4 Pro with other work running, setup took about 0.4 s in Node
 26 and in Chrome. A step during a glide took 1.3 to 1.6 ms in Node. Both
-backends held 60 frames a second at 1440 × 900. The module is 58,098 bytes. Safari,
+backends held 60 frames a second at 1440 × 900. The module is 59,377 bytes. Safari,
 Firefox and phones are untested.
 
 ## Limits

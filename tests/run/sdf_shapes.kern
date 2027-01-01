@@ -190,6 +190,40 @@ func extremes() {
     println()
 }
 
+// scaled checks that a model of any size has the same shape, bit for bit.
+// A power of two changes no digit, so neither may the switch to reduced
+// coordinates, which is between 2^1020 and 2^1021 for a component of 1.
+func scaled() {
+    var s: f64 = 1.0f64
+    for i in 0usize..1017usize { s = s * 2.0f64 }
+    points := [v(1.0f64, 0.3f64, -0.7f64), v(-0.2f64, 1.0f64, 0.6f64), v(0.1f64, -0.9f64, 1.0f64), v(0.0f64, 0.0f64, 0.0f64), v(0.25f64, 0.5f64, 0.125f64)]
+    axis := v(0.3f64, 1.0f64, -0.4f64)
+    for i in 0usize..6usize {
+        for p in points {
+            for a in points {
+                for b in points {
+                    d := sdf.capsule(p, a, b, 0.3f64)
+                    expect(sdf.capsule(p.scale(s), a.scale(s), b.scale(s), 0.3f64 * s) == d * s)
+                }
+                t := sdf.torus(p, a, axis, 0.9f64, 0.2f64)
+                expect(sdf.torus(p.scale(s), a.scale(s), axis, 0.9f64 * s, 0.2f64 * s) == t * s)
+            }
+        }
+        s = s * 2.0f64
+    }
+
+    // one large component on any axis is enough to overflow a difference
+    big := 1.5f64 * s
+    for e in [v(big, 0.0f64, 0.0f64), v(0.0f64, big, 0.0f64), v(0.0f64, 0.0f64, big)] {
+        o := e.scale(-1.0f64)
+        expect(close(sdf.capsule(e, o, o, big), big))
+        expect(sdf.capsule(e, o, e, big) == -big)
+        expect(close(sdf.torus(e, o, e, 0.0f64, big), big))
+    }
+    // and so is a large major radius, here with a point on the axis
+    expect(close(sdf.torus(v(0.0f64, 0.1f64 * big, 0.0f64), v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 1.0f64, 0.0f64), 1.33f64 * big, big), big * (sqrt(1.7789f64) - 1.0f64)))
+}
+
 // half_box is the distance to a box about the origin from its half sides,
 // in the usual folded form.
 func half_box(p: geometry.Vec3, half: geometry.Vec3, r: f64) -> f64 {
@@ -247,5 +281,6 @@ func main() {
     degenerate()
     invalid()
     extremes()
+    scaled()
     sweep()
 }
