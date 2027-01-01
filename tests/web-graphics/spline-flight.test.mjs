@@ -42,6 +42,59 @@ function matColumns(matrices, index) {
   };
 }
 
+// A track is a ring of `corners` swept over `stations`, with the first ring
+// written again at the end. Vertices are six floats: position, then normal.
+function checkTrack(mesh, corners, stations, arches, id) {
+  assert.ok(mesh, `Expected track geometry ${id}`);
+  const row = 2 * corners;
+  assert.equal(mesh.vertices.length / 6, row * (stations + 1), `track ${id} vertices`);
+  assert.equal(mesh.indices.length, 6 * corners * stations, `track ${id} indices`);
+  const at = i => Array.from(mesh.vertices.slice(6 * i, 6 * i + 3));
+  const normal = i => Array.from(mesh.vertices.slice(6 * i + 3, 6 * i + 6));
+
+  // The seam: the last ring is the first one again, to the bit.
+  for (let j = 0; j < row; j++) {
+    assert.deepEqual(at(row * stations + j), at(j), `track ${id} seam position ${j}`);
+    assert.deepEqual(normal(row * stations + j), normal(j), `track ${id} seam normal ${j}`);
+  }
+
+  // No cracks: each edge between positions is used once in each direction.
+  // Consecutive spans share their ring, so shading has no facets along the way.
+  const edges = new Map();
+  let volume = 0;
+  for (let t = 0; t < mesh.indices.length; t += 3) {
+    const tri = Array.from(mesh.indices.slice(t, t + 3));
+    const [a, b, c] = tri.map(at);
+    for (const [p, q] of [[a, b], [b, c], [c, a]]) {
+      const key = p + '|' + q;
+      assert.ok(!edges.has(key), `track ${id} repeated edge`);
+      edges.set(key, q + '|' + p);
+    }
+    const face = norm3(cross3(b.map((x, k) => x - a[k]), c.map((x, k) => x - a[k])));
+    const span = Math.floor(t / (6 * corners));
+    for (const v of tri) {
+      assert.ok(Math.abs(Math.hypot(...normal(v)) - 1) < 1e-5, `track ${id} unit normal`);
+      assert.ok(dot3(face, normal(v)) > 0.98, `track ${id} normal leaves its face: ${dot3(face, normal(v))}`);
+      const ring = Math.floor(v / row);
+      assert.ok(ring === span || ring === span + 1, `track ${id} span ${span} uses ring ${ring}`);
+    }
+    volume += dot3(a, cross3(b, c)) / 6;
+  }
+  for (const back of edges.values()) assert.ok(edges.has(back), `track ${id} open edge`);
+  assert.ok(volume > 0, `track ${id} faces outward: ${volume}`);
+
+  // Every fourth ring stands in the plane of an arch, at the same place in it.
+  const local = arch => {
+    const d = at(row * (stations / arches.length) * arch).map((x, k) => x - arches[arch].p[k]);
+    return [dot3(d, arches[arch].x), dot3(d, arches[arch].y), dot3(d, arches[arch].z)];
+  };
+  const first = local(0);
+  for (let i = 0; i < arches.length; i++) {
+    assert.ok(dist3(local(i), first) < 1e-4, `track ${id} leaves arch ${i}: ${local(i)}`);
+  }
+  assert.ok(Math.abs(first[2]) < 1e-4, `track ${id} stands across the path`);
+}
+
 test('spline-flight loop continuity, arc-length speed, parallel transport framing, and palette picks', t => {
   const dir = mkdtempSync(join(tmpdir(), 'kern-spline-flight-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
@@ -108,6 +161,13 @@ test('spline-flight loop continuity, arc-length speed, parallel transport framin
   const archLast = matColumns(archBatch.matrices, archCount - 1);
   const seamUpDeg = Math.acos(Math.min(1, Math.max(-1, dot3(archLast.y, archFirst.y)))) * 180 / Math.PI;
   assert.ok(seamUpDeg < 8, `closing seam up-vector twist should be smooth: ${seamUpDeg} deg`);
+
+  // The swept deck and ribbons: closed around the seam, facing outward, and
+  // shaded smoothly along the track.
+  const centers = Array.from({length: archCount}, (_, i) => matColumns(archBatch.matrices, i));
+  for (const id of [13, 14, 15, 16, 17, 18, 19]) {
+    checkTrack(setup.records.find(r => r.id === id && r.indices), id === 13 ? 6 : 4, 144, centers, id);
+  }
 
   // 2. Paused frame (delta = 0, no pick) emits zero records so OrbitControls work uninterrupted.
   const paused = session.step({width: 1280, height: 720, delta: 0});

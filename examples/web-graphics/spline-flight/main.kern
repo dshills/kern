@@ -1,7 +1,8 @@
 // Spline Flight: a camera flying smoothly through 36 illuminated sculptural
 // architectural arches along a closed 3D centripetal Catmull-Rom loop.
-// Uses std/spline arc-length sampling and closed-loop parallel transport for
-// constant-speed camera motion, twist-free arch framing, and swept guide rails.
+// std/spline gives constant-speed camera motion. std/sweep frames the closed
+// loop without twist and sweeps the deck and guide rails along those frames,
+// which also place the arches and the camera.
 // Tap any arch or rail to cycle architectural lighting palettes.
 module splineflight
 
@@ -10,6 +11,7 @@ import "std/linalg"
 import "std/math"
 import "std/scene"
 import "std/spline"
+import "std/sweep"
 
 // Path & framing resolution
 const NUM_WAYPOINTS: usize = 12usize
@@ -75,9 +77,7 @@ struct State {
     waypoints: [12]geometry.Vec3
     arc_buf: [193]f64
     table: spline.ArcTable
-    frame_pos: [144]geometry.Vec3
-    frame_tan: [144]geometry.Vec3
-    frame_up: [144]geometry.Vec3
+    frames: [144]sweep.Frame
     distance: f64
     palette: u32
 }
@@ -105,18 +105,6 @@ func vec3_lerp(a: geometry.Vec3, b: geometry.Vec3, t: f64) -> geometry.Vec3 {
     )
 }
 
-// Rotate unit vector v around unit axis k by angle radians (Rodrigues).
-func rotate_around_axis(v: geometry.Vec3, axis: geometry.Vec3, angle: f64) -> geometry.Vec3 {
-    sc := linalg.sin_cos(angle)
-    kv := axis.cross(v)
-    dot := axis.dot(v)
-    res := v.scale(sc.cos).add(kv.scale(sc.sin)).add(axis.scale(dot * (1.0f64 - sc.cos)))
-    match res.normalized() {
-        Some(u) => return u
-        None => return v
-    }
-}
-
 // Sculpted closed 3D loop waypoints: elongated harmonic oval with dual
 // elevation crests and sweeping valleys so curvature and chord lengths vary
 // meaningfully around the circuit.
@@ -134,74 +122,24 @@ func build_waypoints(dst: edit[]geometry.Vec3) {
     }
 }
 
-// Build the arc-length lookup table and closed-loop parallel-transported
-// Bishop frames around the circuit. Any residual discrete holonomy is closed
-// smoothly around the loop so frame[NUM_FRAMES] matches frame[0] exactly.
-func init_path(st: edit[State]) -> Result[(), scene.Error] {
+// Build the arc-length table and the frames of 144 stations at equal distances
+// along the circuit. std/sweep carries +Y from the first station around the
+// loop and spreads the angle left over, so the last frame meets the first.
+func init_path(st: edit[State]) -> Result[sweep.Path, scene.Error] {
     build_waypoints(st.waypoints)
     match spline.build_catmull_rom_arc_table_into(st.waypoints, true, STEPS_PER_SEG, st.arc_buf) {
         Ok(tbl) => st.table = tbl
         Err(e) => return Err(scene.Error.Application)
     }
-    total := st.table.total_length
-    if total <= 0.0f64 { return Err(scene.Error.Application) }
-
-    // Sample uniform arc-length stations around the closed loop.
-    for i in 0usize..NUM_FRAMES {
-        dist := total * f64(i) / f64(NUM_FRAMES)
-        match spline.catmull_rom_path_sample_at_distance(st.waypoints, true, st.table, st.arc_buf, dist) {
-            Ok(sample) => {
-                st.frame_pos[i] = sample.position
-                match sample.tangent {
-                    Some(tan) => st.frame_tan[i] = tan
-                    None => return Err(scene.Error.Application)
-                }
-            }
-            Err(e) => return Err(scene.Error.Application)
-        }
-    }
-
-    // Seed initial up vector from world +Y orthogonalized to tangent[0].
-    world_up := geometry.vec3(0.0f64, 1.0f64, 0.0f64)
-    t0 := st.frame_tan[0usize]
-    init_up_raw := world_up.subtract(t0.scale(world_up.dot(t0)))
-    match init_up_raw.normalized() {
-        Some(u0) => st.frame_up[0usize] = u0
-        None => return Err(scene.Error.Application)
-    }
-
-    // Propagate via std/spline.parallel_transport around all 144 intervals.
-    for i in 1usize..NUM_FRAMES {
-        match spline.parallel_transport(st.frame_tan[i - 1usize], st.frame_tan[i], st.frame_up[i - 1usize]) {
-            Ok(u) => st.frame_up[i] = u
-            Err(e) => return Err(scene.Error.Application)
-        }
-    }
-
-    // Transport across the closing seam (NUM_FRAMES - 1 -> 0) and measure holonomy.
-    var up_end: geometry.Vec3 = st.frame_up[0usize]
-    match spline.parallel_transport(st.frame_tan[NUM_FRAMES - 1usize], t0, st.frame_up[NUM_FRAMES - 1usize]) {
-        Ok(u) => up_end = u
+    var samples: [144]spline.PathSample = zero()
+    match spline.catmull_rom_path_sample_uniform_into(st.waypoints, true, st.table, st.arc_buf, false, samples) {
+        Ok(n) => {}
         Err(e) => return Err(scene.Error.Application)
     }
-    u0 := st.frame_up[0usize]
-    right0 := t0.cross(u0)
-    // In basis (u0, t0 x u0), rotating u0 around t0 by +phi yields
-    // u0 * cos(phi) + (t0 x u0) * sin(phi), so sin_h = up_end . (t0 x u0).
-    holonomy := linalg.atan2_f64(up_end.dot(right0), up_end.dot(u0))
-
-    // Distribute -holonomy uniformly across the loop for exact C1 closure.
-    for i in 1usize..NUM_FRAMES {
-        corr := -holonomy * f64(i) / f64(NUM_FRAMES)
-        rotated := rotate_around_axis(st.frame_up[i], st.frame_tan[i], corr)
-        // Re-orthogonalize against frame_tan[i] to eliminate rounding drift.
-        ortho := rotated.subtract(st.frame_tan[i].scale(rotated.dot(st.frame_tan[i])))
-        match ortho.normalized() {
-            Some(u) => st.frame_up[i] = u
-            None => return Err(scene.Error.Application)
-        }
+    match sweep.frames_from_samples_into(samples, true, Some(geometry.vec3(0.0f64, 1.0f64, 0.0f64)), st.frames) {
+        Ok(path) => return Ok(path)
+        Err(e) => return Err(scene.Error.Application)
     }
-    return Ok(())
 }
 
 // Evaluate the continuous closed-loop parallel-transported right-handed
@@ -229,13 +167,15 @@ func frame_at_distance(st: view[State], distance: f64) -> Result[geometry.Transf
     next := (idx + 1usize) % NUM_FRAMES
     alpha := math.clamp(scaled - f64(idx), 0.0f64, 1.0f64)
 
-    var up_a: geometry.Vec3 = st.frame_up[idx]
-    var up_b: geometry.Vec3 = st.frame_up[next]
-    match spline.parallel_transport(st.frame_tan[idx], tan, st.frame_up[idx]) {
+    fa := st.frames[idx]
+    fb := st.frames[next]
+    var up_a: geometry.Vec3 = fa.up
+    var up_b: geometry.Vec3 = fb.up
+    match spline.parallel_transport(fa.tangent, tan, fa.up) {
         Ok(v) => up_a = v
         Err(e) => return Err(scene.Error.Application)
     }
-    match spline.parallel_transport(st.frame_tan[next], tan, st.frame_up[next]) {
+    match spline.parallel_transport(fb.tangent, tan, fb.up) {
         Ok(v) => up_b = v
         Err(e) => return Err(scene.Error.Application)
     }
@@ -502,77 +442,36 @@ func emit_arch_accent(s: edit[scene.Writer]) -> Result[(), scene.Error] {
     return s.indexed(scene.geometry(GEO_ARCH_ACCENT), verts[:cur.v_count], inds[:cur.i_count])
 }
 
-// Sweep a closed 6-vertex sculptural bridge deck along the 144 parallel-
-// transported spline stations, closing seamlessly across station 143 -> 0.
-func emit_swept_deck(s: edit[scene.Writer], st: view[State]) -> Result[(), scene.Error] {
-    var verts: [3456]scene.Vertex = zero()
+// Sweep a ring of up to 6 corners in the (right, up) plane around the loop.
+// Corners of the profile stay crisp. Along the track the shading is smooth.
+func emit_track(s: edit[scene.Writer], st: view[State], path: sweep.Path, geo_id: u32, profile: view[]linalg.Vec2) -> Result[(), scene.Error] {
+    // sweep.size for 144 closed stations and 6 corners. The 145th ring has the
+    // positions of the first; it is there for textures, which this scene lacks.
+    var verts: [1740]scene.Vertex = zero()
+    var uvs: [1740]scene.Vec2 = zero()
     var inds: [5184]u32 = zero()
-    var cur: MeshCursor = zero()
-
-    // CCW chamfered bridge deck profile in (right, up) plane
-    px := [-2.85f64, 2.85f64, 3.05f64, 2.40f64, -2.40f64, -3.05f64]
-    py := [-2.12f64, -2.12f64, -2.32f64, -2.72f64, -2.72f64, -2.32f64]
-
-    var ring_a: [6]geometry.Vec3 = zero()
-    var ring_b: [6]geometry.Vec3 = zero()
-    for i in 0usize..NUM_FRAMES {
-        inext := (i + 1usize) % NUM_FRAMES
-        ta := st.frame_tan[i]
-        ua := st.frame_up[i]
-        ra := ta.cross(ua)
-        tb := st.frame_tan[inext]
-        ub := st.frame_up[inext]
-        rb := tb.cross(ub)
-        for j in 0usize..6usize {
-            ring_a[j] = st.frame_pos[i].add(ra.scale(px[j])).add(ua.scale(py[j]))
-            ring_b[j] = st.frame_pos[inext].add(rb.scale(px[j])).add(ub.scale(py[j]))
-        }
-        for j in 0usize..6usize {
-            jn := (j + 1usize) % 6usize
-            // Sweeping forward along +T: outward CCW order is (a[j], b[j], b[jn], a[jn])
-            push_quad(verts, inds, cur, ring_a[j], ring_b[j], ring_b[jn], ring_a[jn])
-        }
+    var scratch: [0]u32 = zero() // only caps need it
+    surface := sweep.Surface { ring: true, caps: false, crease: 0.0f64, tile: linalg.vec2(1.0f64, 1.0f64) }
+    match sweep.sweep_into(st.frames, path, profile, surface, scratch, verts, uvs, inds) {
+        Ok(made) => return s.indexed(scene.geometry(geo_id), verts[:made.vertices], inds[:made.indices])
+        Err(e) => return Err(scene.Error.Application)
     }
-    return s.indexed(scene.geometry(GEO_DECK), verts[:cur.v_count], inds[:cur.i_count])
 }
 
-// Sweep a closed rectangular luminous ribbon along the 144 parallel-transported
-// stations at cross-section offset (ox, oy) with half-extents (hx, hy).
-func emit_swept_ribbon(
+// Sweep a luminous ribbon centered at (ox, oy) with half-extents (hx, hy).
+func emit_ribbon(
     s: edit[scene.Writer],
     st: view[State],
+    path: sweep.Path,
     geo_id: u32,
     ox: f64, oy: f64,
     hx: f64, hy: f64
 ) -> Result[(), scene.Error] {
-    var verts: [2304]scene.Vertex = zero()
-    var inds: [3456]u32 = zero()
-    var cur: MeshCursor = zero()
-
-    // CCW rectangle in (right, up) plane
-    px := [ox - hx, ox + hx, ox + hx, ox - hx]
-    py := [oy - hy, oy - hy, oy + hy, oy + hy]
-
-    var ring_a: [4]geometry.Vec3 = zero()
-    var ring_b: [4]geometry.Vec3 = zero()
-    for i in 0usize..NUM_FRAMES {
-        inext := (i + 1usize) % NUM_FRAMES
-        ta := st.frame_tan[i]
-        ua := st.frame_up[i]
-        ra := ta.cross(ua)
-        tb := st.frame_tan[inext]
-        ub := st.frame_up[inext]
-        rb := tb.cross(ub)
-        for j in 0usize..4usize {
-            ring_a[j] = st.frame_pos[i].add(ra.scale(px[j])).add(ua.scale(py[j]))
-            ring_b[j] = st.frame_pos[inext].add(rb.scale(px[j])).add(ub.scale(py[j]))
-        }
-        for j in 0usize..4usize {
-            jn := (j + 1usize) % 4usize
-            push_quad(verts, inds, cur, ring_a[j], ring_b[j], ring_b[jn], ring_a[jn])
-        }
-    }
-    return s.indexed(scene.geometry(geo_id), verts[:cur.v_count], inds[:cur.i_count])
+    profile := [
+        linalg.vec2(ox - hx, oy - hy), linalg.vec2(ox + hx, oy - hy),
+        linalg.vec2(ox + hx, oy + hy), linalg.vec2(ox - hx, oy + hy)
+    ]
+    return emit_track(s, st, path, geo_id, profile)
 }
 
 // ---- Architectural palettes & lighting ----
@@ -634,7 +533,7 @@ func emit_camera(s: edit[scene.Writer], st: view[State]) -> Result[(), scene.Err
 }
 
 func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
-    init_path(st)?
+    path := init_path(st)?
     st.distance = 0.0f64
     st.palette = 0u32
 
@@ -647,13 +546,17 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     emit_arch_accent(s)?
 
     // Continuous swept deck and illuminated guide ribbons along the closed spline
-    emit_swept_deck(s, st)?
-    emit_swept_ribbon(s, st, GEO_RAIL_LEFT, -2.52f64, -2.01f64, 0.14f64, 0.10f64)?
-    emit_swept_ribbon(s, st, GEO_RAIL_RIGHT, 2.52f64, -2.01f64, 0.14f64, 0.10f64)?
-    emit_swept_ribbon(s, st, GEO_RAIL_CENTER, 0.0f64, -2.08f64, 0.16f64, 0.05f64)?
-    emit_swept_ribbon(s, st, GEO_CROWN_SPINE, 0.0f64, 4.10f64, 0.10f64, 0.08f64)?
-    emit_swept_ribbon(s, st, GEO_STRINGER_LEFT, -3.02f64, 1.36f64, 0.10f64, 0.10f64)?
-    emit_swept_ribbon(s, st, GEO_STRINGER_RIGHT, 3.02f64, 1.36f64, 0.10f64, 0.10f64)?
+    deck := [
+        linalg.vec2(-2.85f64, -2.12f64), linalg.vec2(2.85f64, -2.12f64), linalg.vec2(3.05f64, -2.32f64),
+        linalg.vec2(2.40f64, -2.72f64), linalg.vec2(-2.40f64, -2.72f64), linalg.vec2(-3.05f64, -2.32f64)
+    ]
+    emit_track(s, st, path, GEO_DECK, deck)?
+    emit_ribbon(s, st, path, GEO_RAIL_LEFT, -2.52f64, -2.01f64, 0.14f64, 0.10f64)?
+    emit_ribbon(s, st, path, GEO_RAIL_RIGHT, 2.52f64, -2.01f64, 0.14f64, 0.10f64)?
+    emit_ribbon(s, st, path, GEO_RAIL_CENTER, 0.0f64, -2.08f64, 0.16f64, 0.05f64)?
+    emit_ribbon(s, st, path, GEO_CROWN_SPINE, 0.0f64, 4.10f64, 0.10f64, 0.08f64)?
+    emit_ribbon(s, st, path, GEO_STRINGER_LEFT, -3.02f64, 1.36f64, 0.10f64, 0.10f64)?
+    emit_ribbon(s, st, path, GEO_STRINGER_RIGHT, 3.02f64, 1.36f64, 0.10f64, 0.10f64)?
 
     // Place 36 sculptural arches at exact uniform arc-length intervals using
     // the closed-loop parallel-transported frames.
