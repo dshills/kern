@@ -65,13 +65,13 @@ func lane_type(ty: usize) -> usize {
 }
 
 impl Program {
-    func reduction_declarations(view self, o: edit[str.String], options: HostedCode) {
+    func reduction_declarations(view self, o: edit[str.String], options: HostedCode, sites: view[CallSites]) {
         seen := zero[[17]u64]()
-        for fn in self.Funcs.as_view() {
-            for i in 0usize..fn.code.len() {
-                s := fn.code.as_view()[i]
+        for id in sites.reducers.as_view() {
+            for i in 0usize..self.Funcs.get(id).code.len() {
+                s := self.Funcs.get(id).code.as_view()[i]
                 if s.op != SimdReduce { continue }
-                n := self.Layouts.get(fn.code.as_view()[s.x].ty - Aggregate).Count
+                n := self.Layouts.get(self.Funcs.get(id).code.as_view()[s.x].ty - Aggregate).Count
                 lane := lane_type(s.ty)
                 bit := 1u64 << u32(lane)
                 if (seen[n] & bit) != 0u64 { continue }
@@ -84,7 +84,7 @@ impl Program {
                 o.push_str(")\n")
             }
         }
-        self.reduce_declarations(o, seen, options)
+        self.reduce_declarations(o, seen, options, sites)
     }
 }
 

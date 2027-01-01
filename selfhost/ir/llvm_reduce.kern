@@ -336,12 +336,12 @@ func emit_reduce_vec_decl(o: edit[str.String], seen_red: edit[[17]u64], count: u
 }
 
 impl Program {
-    func reduce_declarations(view self, o: edit[str.String], seen_red: edit[[17]u64], options: HostedCode) {
+    func reduce_declarations(view self, o: edit[str.String], seen_red: edit[[17]u64], options: HostedCode, sites: view[CallSites]) {
         if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding { return }
         seen_bswap := zero[[17]u64]()
-        for fn in self.Funcs.as_view() {
-            if fn.Omitted || fn.Imported { continue }
-            loops := fn.reduce_loops(self.Layouts, options)
+        for id in sites.reducers.as_view() {
+            if self.Funcs.get(id).Omitted || self.Funcs.get(id).Imported { continue }
+            loops := self.Funcs.get(id).reduce_loops(self.Layouts, options)
             for rl in loops.as_view() {
                 eb := width(rl.elem_ty) / 8usize
                 if rl.kind == ReduceScalar {

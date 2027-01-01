@@ -61,6 +61,8 @@ func trap_call(o: edit[str.String], file: usize, at: Span, kind: usize) {
     trap_call_rel(o, file, at, kind, zero[RelSite]())
 }
 
+const ImportedDefinition: view[]u8 = "define available_externally hidden "
+
 func whole_store(s: Step) -> bool {
     return s.op == Store || s.op == Write || (s.op == InitOut && s.z == 0usize)
 }
@@ -523,7 +525,7 @@ impl Function {
         }
         reduces := self.reduce_loops(layouts, options)
         count := self.argument_count(layouts)
-        if imported { o.push_str("define available_externally hidden ") } else if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
+        if imported { o.push_str(ImportedDefinition) } else if split { o.push_str("define hidden ") } else { o.push_str("define internal ") }
         self.function_header(id, o, count)
         o.push(41u8)
         if hint || (reduces.len() != 0usize && self.code.len() <= 96usize) { o.push_str(" inlinehint") }
@@ -790,7 +792,7 @@ impl Program {
         if !options.Wasm {
             match part.helpers {
                 Some(shared) => o.push_str(shared.reductions.as_view())
-                None => self.reduction_declarations(o, options)
+                None => self.reduction_declarations(o, options, sites)
             }
         }
         self.tables(o, trim_prefix, unit, part, options.Wasm)
@@ -809,7 +811,7 @@ impl Program {
         self.site_declarations(o, unit, part, sites)
         match part.helpers {
             Some(shared) => o.push_str(shared.bodies.as_view())
-            None => self.emit_shared_helpers(o, options)
+            None => self.emit_shared_helpers(o, options, sites)
         }
         if !options.Wasm { self.constant_tables(o, true, unit, part) }
         info := DebugInfo { nodes: str.String.new(), next: 0usize, types: 0usize, entry: self.Entry }
@@ -842,6 +844,21 @@ impl Program {
                 o.push_str("declare ")
                 self.Funcs.get(i).bridge_signature(i, o, true, false, self.Layouts, options)
                 o.push(10u8)
+            }
+            slot := part.body_slot(i)
+            if slot != 0usize {
+                hint := part.small && self.Funcs.get(i).code.len() <= HelperSteps
+                with text := part.bodies.get(slot - 1usize).lock() {
+                    if text.len() == 0usize {
+                        self.Funcs.get(i).emit_function(i, text, self.Layouts, self.Funcs, unaligned, true, true, hint, false, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
+                    }
+                    if local {
+                        o.push_str("define hidden ")
+                        o.push_str(text.as_view()[len(ImportedDefinition):])
+                    } else { o.push_str(text.as_view()) }
+                }
+                i = i + 1usize
+                continue
             }
             self.Funcs.get(i).emit_function(i, o, self.Layouts, self.Funcs, unaligned, (part.count > 1usize && !part.private_body(unit, i)) || (!options.Wasm && self.Entry == self.Funcs.len()), !local, part.small && self.Funcs.get(i).code.len() <= HelperSteps && self.Funcs.get(i).share_body(), part.split_sites, unit == 0usize, options, location, self.Files, self.DebugNames, info, sites)
             i = i + 1usize
@@ -956,7 +973,7 @@ impl Function {
 }
 
 impl Program {
-    func emit_shared_helpers(view self, o: edit[str.String], options: HostedCode) {
+    func emit_shared_helpers(view self, o: edit[str.String], options: HostedCode, sites: view[CallSites]) {
         // LLVM requires a complete type at the caller's alloca.
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {
@@ -966,9 +983,9 @@ impl Program {
             }
         }
         if !options.Wasm {
-            self.workers(o)
+            self.workers(o, sites)
             sync_declarations(o)
         }
-        self.emit_equality(o, options)
+        self.emit_equality(o, options, sites)
     }
 }

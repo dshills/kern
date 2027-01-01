@@ -11,6 +11,9 @@ struct Partition nocopy {
     small: bool // Recover whole-module inlining despite the split.
     split_sites: bool // Group source records in unit zero and emit relative trap spans.
     helpers: Option[UnitHelpers]
+    // An imported body differs from its owner's only in linkage. The first
+    // writer to reach one renders it for all. Zero marks an unshared body.
+    slots: Vec[usize]; bodies: Vec[Mutex[str.String]]
     owners: Vec[usize]
     copies: Vec[usize] // Per-function bit mask of units that import the body.
     // Each bit identifies a unit that references the corresponding symbol.
@@ -35,7 +38,7 @@ func clean_unit_count(total: usize, jobs: usize, optimized: bool, target: view[]
 
 func partition(count: usize) -> Partition {
     return Partition { count: count, prune: false, small: false, split_sites: false, owners: Vec[usize].new(), copies: Vec[usize].new(),
-        helpers: None,
+        helpers: None, slots: Vec[usize].new(), bodies: Vec[Mutex[str.String]].new(),
         targets: Vec[usize].new(), files: Vec[usize].new(), tables: Vec[usize].new(), hosts: Vec[usize].new(),
         indirect: Vec[usize].new(), constructors: Vec[usize].new(), adapters: Vec[usize].new() }
 }
@@ -68,12 +71,30 @@ impl Partition {
             (self.targets.as_view()[id] | (1usize << u32(unit))) == (1usize << u32(unit))
     }
 
-    func collect_references(edit self, fn: view[Function], layouts: view[Vec[Layout]], mask: usize, sites: edit[CallSites]) {
+    // Only for bodies approved by share_body and without an unrolled loop.
+    // Neither kind writes constants or metadata outside its definition.
+    func share_bodies(edit self) {
+        self.slots.resize(self.copies.len(), 0usize)
+        for id in 0usize..self.copies.len() {
+            if self.copies.as_view()[id] == 0usize { continue }
+            self.bodies.push(Mutex[str.String].new(str.String.new()))
+            slot := self.bodies.len()
+            self.slots.as_edit()[id] = slot
+        }
+    }
+
+    func body_slot(view self, id: usize) -> usize {
+        if self.slots.len() == 0usize { return 0usize }
+        return self.slots.as_view()[id]
+    }
+
+    func collect_references(edit self, fn: view[Function], id: usize, layouts: view[Vec[Layout]], mask: usize, sites: edit[CallSites]) {
         if self.count > 1usize {
             with bits := self.files.at(fn.File) { bits = bits | mask }
         }
         for k in 0usize..fn.code.len() {
             s := fn.code.as_view()[k]
+            sites.note_helpers(fn, id, s)
             if s.op == FunctionRef && sites.direct.as_view()[s.x] {
                 if self.adapters.as_view()[s.x] == 0usize {
                     sites.refs.push(AdapterRef { id: s.x, layout: s.ty - Aggregate })
@@ -111,9 +132,12 @@ impl Partition {
 impl Program {
     // Walk the IR once after choosing imports. An imported body needs its
     // own direct dependencies declared even if it is never inlined.
-    func plan_declarations(view self, part: edit[Partition]) -> CallSites {
-        sites := CallSites { expansion: Vec[Expansion].new(), direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new() }
+    func plan_declarations(view self, part: edit[Partition], wasm: bool) -> CallSites {
+        sites := CallSites { expansion: Vec[Expansion].new(), direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new(),
+            equal: Vec[bool].new(), spawned: Vec[bool].new(), reducers: Vec[usize].new() }
         sites.callbacks.resize(self.Layouts.len(), false)
+        sites.equal.resize(self.Layouts.len(), false)
+        sites.spawned.resize(self.Layouts.len(), false)
         for fn in self.Funcs.as_view() { sites.direct.push(fn.caller_site) }
         part.adapters.resize(self.Funcs.len(), 0usize)
         if part.count > 1usize {
@@ -133,10 +157,14 @@ impl Program {
         for id in 0usize..self.Funcs.len() {
             with fn := self.Funcs.get(id) {
                 // An adapter needs its target's body, which may be omitted too.
-                if fn.Omitted { continue }
+                if fn.Omitted {
+                    // Hosted modules keep the helpers of inlined bodies.
+                    if !wasm { for k in 0usize..fn.code.len() { sites.note_helpers(fn, id, fn.code.as_view()[k]) } }
+                    continue
+                }
                 mask := 1usize << u32(part.owner(id, self.Entry, fn.CName.len() != 0usize))
                 if part.copies.len() != 0usize { mask = mask | part.copies.as_view()[id] }
-                part.collect_references(fn, self.Layouts, mask, sites)
+                part.collect_references(fn, id, self.Layouts, mask, sites)
             }
         }
         // A dispatcher compares the adapter address and calls the library
@@ -163,13 +191,13 @@ impl Program {
     func native_llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
         part.prune = !options.Optimized && !options.DebugInfo && !options.Profile
-        sites := self.plan_declarations(part)
+        sites := self.plan_declarations(part, options.Wasm)
         self.llvm_unit(o, options, trim_prefix, target, 0usize, part, sites)
     }
 
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
-        sites := self.plan_declarations(part)
+        sites := self.plan_declarations(part, options.Wasm)
         self.llvm_part(o, options, trim_prefix, target, 0usize, part, sites)
     }
 
@@ -228,7 +256,7 @@ impl Program {
     }
 
     func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion], jobs: usize) {
-        sites := self.plan_declarations(part)
+        sites := self.plan_declarations(part, options.Wasm)
         sites.expansion = expansion
         least := 4usize
         if !options.Optimized { least = 8usize }
@@ -237,8 +265,8 @@ impl Program {
         // With one writer per unit, keep this work off the serial path.
         if part.count > 1usize && (part.count > jobs || part.count < least) {
             shared := UnitHelpers { reductions: str.String.new(), bodies: str.String.new() }
-            if !options.Wasm { self.reduction_declarations(shared.reductions, options) }
-            self.emit_shared_helpers(shared.bodies, options)
+            if !options.Wasm { self.reduction_declarations(shared.reductions, options, sites) }
+            self.emit_shared_helpers(shared.bodies, options, sites)
             part.helpers = Some(shared)
         }
         if jobs < 2usize || part.count < least {
@@ -580,7 +608,10 @@ impl Program {
                 self.Funcs.get(i).plan_imports(mask, share.as_view(), seen.as_edit(), part.copies.as_edit(), self.Layouts, options, i, expansion.as_view())
             }
         }
-        if options.Optimized { self.import_helpers(part, share.as_view()) }
+        if options.Optimized {
+            self.import_helpers(part, share.as_view())
+            part.share_bodies()
+        }
         self.emit_units(units, options, trim_prefix, target, part, expansion, jobs)
     }
 }

@@ -101,6 +101,26 @@ struct CallSites nocopy {
     refs: Vec[AdapterRef]
     direct: Vec[bool]
     callbacks: Vec[bool]
+    // What the generated helpers depend on. Record it while planning so
+    // that no unit has to search every function again.
+    equal: Vec[bool]    // Layouts compared by value.
+    spawned: Vec[bool]  // Callback layouts passed to a worker.
+    reducers: Vec[usize] // Functions that may need vector intrinsics, in order.
+}
+
+impl CallSites {
+    func note_helpers(edit self, fn: view[Function], id: usize, s: Step) {
+        if s.op == Eq || s.op == Ne {
+            ty := fn.code.as_view()[s.x].ty
+            if ty >= Aggregate { with bit := self.equal.at(ty - Aggregate) { bit = true } }
+        } else if s.op == LoadLE || s.op == LoadBE || s.op == SimdReduce {
+            count := self.reducers.len()
+            if count == 0usize || self.reducers.as_view()[count - 1usize] != id { self.reducers.push(id) }
+        } else if s.op == Spawn {
+            cb := fn.code.as_view()[fn.Args.as_view()[s.y]].ty
+            with bit := self.spawned.at(cb - Aggregate) { bit = true }
+        }
+    }
 }
 
 impl Function {

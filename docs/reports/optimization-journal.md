@@ -3026,3 +3026,82 @@ The local native IR suite passed. Both hosts rebuilt to identical stage
 2 and 3 binaries on each host, with 191 compiler tests passing and no
 live allocations. The local bootstrap needed a second generation using
 the updated compiler because the original seed emitted the older LLVM.
+
+### Forwarding single-store stack slots and literal operands
+
+Using split LLVM units from 7b372ac3, tried two independent offline
+rewrites. The first forwarded a stored value to later loads in the same
+basic block only when those instructions accounted for all references
+to the slot. The second replaced references to constant integer adds
+of zero with literal operands. Neither rewrite is in the compiler.
+These are object-generation wall times only, excluding the cost of
+the rewrite. Linux x86-64, Clang 18, 12 alternating pairs after warmup,
+one compiler process per unit.
+
+| Input | Slot forwarding, ms | Wins | Literal operands, ms | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Generated debug | 52.34 → 51.71 | 9 | 53.62 → 50.40 | 10 |
+| Generated release | 246.37 → 247.37 | 7 | 247.74 → 247.19 | 9 |
+| krg debug | 44.46 → 41.06 | 9 | 44.26 → 44.31 | 7 |
+| krg release | 207.22 → 200.53 | 11 | 202.22 → 203.22 | 5 |
+
+Generated release input fell from 5,659,668 bytes to 5,376,185 with
+forwarding and 5,214,519 with literal operands. The extra analysis
+would have to cost less than the small and inconsistent object savings.
+On a busy M4 Pro, slot forwarding lost seven of twelve generated release
+pairs and split krg release evenly. The local load average exceeded 70
+during testing, so these Mac measurements carry little weight. These
+experiments establish neither runtime equivalence nor end-to-end gains.
+
+### Release pipeline tradeoffs and entry-block validation
+
+Linux Clang 18 on 7b372ac3. A temporary Clang wrapper added flags only
+to split application IR jobs. Each series used eight rounds after warmup,
+reversing order every round. Medians in ms for clean release build /
+execution. The generated workload chained 2,000 iterations. Krg searched
+600,000 lines for `[0-9]+ab`. Ksort used a 64 MiB budget for 600,000
+lines. Each execution matched the baseline output for its workload.
+
+| Setting | Generated | krg | ksort |
+| --- | ---: | ---: | ---: |
+| O2 | 311.29 / 129.81 | 248.53 / 52.06 | 212.11 / 30.27 |
+| O1 plus loop and SLP vectorization | 290.94 / 129.72 | 198.82 / 58.22 | 181.57 / 30.88 |
+| Os | 272.69 / 149.30 | 224.48 / 60.48 | 186.57 / 30.51 |
+| O2 without unrolling | 307.61 / 129.37 | 238.04 / 51.48 | 207.26 / 30.60 |
+| O2 with inline threshold 60 | 289.07 / 147.31 | 228.96 / 61.22 | 193.09 / 30.13 |
+| O2 without machine scheduling | 307.14 / 134.50 | 238.96 / 52.71 | 208.57 / 30.01 |
+
+With the O1 vectorization flags and inline threshold 225, krg still lost
+every execution pair, 51.86 → 56.39 ms. Thresholds 150 and 180 at O2
+slowed the generated program from 129.73 to 142.43 and 134.29 ms.
+Keep O2. The small unrolling differences are consistent with the earlier
+inconclusive results.
+
+Also tested validating the entry block directly to avoid allocating its
+incoming snapshot and, for single-block functions, the join mask.
+The generated LLVM matched in every pair for debug and release. Linux
+krg debug emission slowed 18.95 → 19.81 ms and won only 3/24. Linux
+compiler release emission won 1/12, 254.97 → 257.94 ms. Local debug
+emission also lost on all three medians. Discarded the prototype.
+
+### Sharing work across split LLVM units
+
+Collect helper requirements during declaration planning. Each eligible
+imported function is rendered once behind a per-body mutex. The owner
+and importers share the text after the linkage prefix. No cache survives
+the build. Debug and Wasm builds retain their existing linkage rules.
+
+In the isolated M4 Pro profile on 529a63af, the compiler imported 602
+distinct bodies 2,060 times. Retired instructions during release emission
+fell by 28.3% for the generated workload, 14.6% for krg, 16.5% for Kern
+and 1% for kzip. Wall-time measurements were noisy. Integrated on
+7b372ac3, 12 Linux release pairs produced identical executables each
+time. Generated builds took 312.85 → 314.30 ms (6 wins) and krg took
+241.46 → 240.37 ms (8 wins). These measurements support less work in
+emission. They do not establish a reduction in total build time.
+
+Compared all 103 LLVM units byte for byte on M4 Pro across debug and
+release builds of the generated program, krg, Forge, kawk, kzip and
+the compiler. Both hosts passed the object reuse, worker, parallel
+code generation and trap location tests, plus 193 compiler tests with
+zero live allocations. Linux stages 2 and 3 matched byte for byte.

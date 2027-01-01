@@ -97,25 +97,14 @@ impl Layout {
 }
 
 impl Program {
-    func workers(view self, o: edit[str.String]) {
+    func workers(view self, o: edit[str.String], sites: view[CallSites]) {
         o.push_str("declare ptr @kern_scope_new(ptr)\ndeclare void @kern_scope_drop(ptr)\n")
         o.push_str("declare void @kern_scope_spawn(ptr, ptr, ptr, i64, i64, ptr, i64, ptr)\n")
         o.push_str("declare void @kern_thread_spawn(ptr, ptr, i64, i64, ptr, i64, ptr)\n")
         o.push_str("declare void @kern_thread_drop(ptr, ptr)\ndeclare void @kern_join_drop(ptr, ptr)\n")
         o.push_str("declare void @kern_thread_join(ptr, ptr, i64)\ndeclare void @kern_join_get(ptr, ptr, i64)\n")
-        used := Vec[bool].new()
-        used.resize(self.Layouts.len(), false)
-        for fn in self.Funcs.as_view() {
-            for i in 0usize..fn.code.len() {
-                step := fn.code.as_view()[i]
-                if step.op == Spawn {
-                    cb := fn.code.as_view()[fn.Args.as_view()[step.y]].ty
-                    with bit := used.at(cb - Aggregate) { bit = true }
-                }
-            }
-        }
-        for j in 0usize..used.len() {
-            if used.as_view()[j] { self.Layouts.get(j).worker_thunk(o, Aggregate + j) }
+        for j in 0usize..sites.spawned.len() {
+            if sites.spawned.as_view()[j] { self.Layouts.get(j).worker_thunk(o, Aggregate + j) }
         }
     }
 }

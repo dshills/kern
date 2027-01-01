@@ -232,7 +232,7 @@ func test_unit_declarations() {
     part := partition(4usize)
     part.copies.resize(4usize, 0usize)
     part.copies.as_edit()[1usize] = 1usize
-    sites := p.plan_declarations(part)
+    sites := p.plan_declarations(part, false)
     expect(sites.refs.len() == 0usize)
     expect(part.targets.as_view()[2usize] == 3usize)
     expect(part.targets.as_view()[3usize] == 15usize)
@@ -260,7 +260,7 @@ func test_unit_callback_declarations() {
     library.caller_site = true
     p.Funcs.push(library)
     part := partition(4usize)
-    sites := p.plan_declarations(part)
+    sites := p.plan_declarations(part, false)
     expect(sites.refs.len() == 1usize && sites.callbacks.as_view()[0usize])
     expect(part.adapters.as_view()[2usize] == 3usize)
     expect(part.targets.as_view()[2usize] == 2usize)
@@ -484,4 +484,72 @@ func test_unit_bulk_import() {
     fn.effect(Jump, first, 0usize, 0usize, at)
     fn.plan_imports(2usize, share[:], seen[:], copies[:], p.Layouts, opts, 0usize, plan.as_view())
     expect(copies[1usize] == 3usize && seen[1usize] == 1usize)
+}
+
+// Two units import the leaf and a third owns it. Rendering it once must
+// not change any unit, whichever writer gets there first.
+func test_shared_import_bodies() {
+    p := New()
+    p.Files.push(Source("main.kern", "leaf\n"))
+    at := Span { Start: 0usize, End: 4usize }
+    for id in 0usize..4usize {
+        fn := NewFunction(str.String.new(), 0usize, U64, 0usize)
+        fn.Declaration = at
+        entry := fn.label()
+        fn.start(entry, at)
+        if id == 2usize {
+            one := fn.literal(U64, 41u64, false, at)
+            sum := fn.emit(Op(Add, U64, one, one, 0usize, at))
+            fn.effect(Return, sum, 0usize, 0usize, at)
+        } else {
+            value := fn.emit(Op(Call, U64, 2usize, 0usize, 0usize, at))
+            fn.effect(Return, value, 0usize, 0usize, at)
+        }
+        p.Funcs.push(fn)
+    }
+    expect(p.validate_module(false))
+    opts := optimized_code()
+    plain := Vec[str.String].new()
+    for mode in 0usize..3usize {
+        part := partition(4usize)
+        part.copies.resize(4usize, 0usize)
+        part.copies.as_edit()[2usize] = 3usize
+        if mode != 0usize { part.share_bodies() }
+        jobs := 1usize
+        if mode == 2usize { jobs = 4usize }
+        units := Vec[str.String].new()
+        p.emit_units(units, opts, "", "aarch64-apple-macosx", part, Vec[Expansion].new(), jobs)
+        expect(units.len() == 4usize)
+        for i in 0usize..4usize {
+            expect(has_ir_text(units.get(i).as_view(), "define available_externally hidden i64 @f.2(") == (i < 2usize))
+            expect(has_ir_text(units.get(i).as_view(), "define hidden i64 @f.2(") == (i == 2usize))
+            if mode != 0usize { expect(units.get(i).equals(plain.get(i).as_view())) }
+        }
+        if mode == 0usize { plain = take(units) }
+    }
+}
+
+// Helpers depend on every hosted body, including one that was inlined
+// everywhere. WebAssembly modules only keep those of live functions.
+func test_helper_facts() {
+    p := New()
+    p.Files.push(Source("main.kern", ""))
+    at := zero[Span]()
+    p.Layouts.push(NewLayout(Record, "live", 0usize, false))
+    p.Layouts.push(NewLayout(Record, "dead", 0usize, false))
+    for id in 0usize..2usize {
+        fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+        fn.Omitted = id == 1usize
+        value := fn.emit(Op(Load, Aggregate + id, 0usize, 0usize, 0usize, at))
+        fn.emit(Op(Eq, Bool, value, value, 0usize, at))
+        for k in 0usize..2usize { fn.emit(Op(LoadBE, U16, 0usize, 0usize, 0usize, at)) }
+        p.Funcs.push(fn)
+    }
+    for wasm in [false, true] {
+        part := partition(1usize)
+        sites := p.plan_declarations(part, wasm)
+        expect(sites.equal.as_view()[0usize] && sites.equal.as_view()[1usize] == !wasm)
+        expect(sites.reducers.as_view()[0usize] == 0usize)
+        if wasm { expect(sites.reducers.len() == 1usize) } else { expect(sites.reducers.len() == 2usize) }
+    }
 }

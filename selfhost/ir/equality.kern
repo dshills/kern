@@ -132,19 +132,9 @@ impl Layout {
 }
 
 impl Program {
-    func emit_equality(view self, o: edit[str.String], options: HostedCode) {
+    func emit_equality(view self, o: edit[str.String], options: HostedCode, sites: view[CallSites]) {
         needed := Vec[bool].new()
-        needed.resize(self.Layouts.len(), false)
-        for fn in self.Funcs.as_view() {
-            if options.Wasm && fn.Omitted { continue }
-            for i in 0usize..fn.code.len() {
-                step := fn.code.as_view()[i]
-                if step.op == Eq || step.op == Ne {
-                    ty := fn.code.as_view()[step.x].ty
-                    if ty >= Aggregate { with bit := needed.at(ty - Aggregate) { bit = true } }
-                }
-            }
-        }
+        needed.extend(sites.equal.as_view())
         // All inline children have smaller layout indices.
         j := self.Layouts.len()
         while j > 0usize {
