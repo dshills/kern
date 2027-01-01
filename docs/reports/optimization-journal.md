@@ -6845,3 +6845,32 @@ edit speed gain and cold compiler LLVM emission moved 183.39 → 184.80 ms
 debug and 208.95 → 209.52 release. krg and forge cold changes were below
 0.2 ms. LLVM outputs matched. Defer the extra reallocations. Packing flags
 into source origins would lose full-width trial round trips, so reject it.
+
+## 2027-01-01 · Separate automatic selection from focused runs
+
+Skip allocation and effect summaries when building the test caller graph.
+Keep cleanup, callback and ordinary call edges. Only add folded initializer
+edges when a constant or global changed. A mixed-edit test checks both a
+dynamic initializer and the exact explanation through a folded alias.
+Affected and effect suites plus 235 internal debug tests passed on Linux
+and M4. Twelve Linux pairs against 0e15aba5 reduced automatic selection
+end-to-end times 128.71 → 122.72 ms (self-live) and 110.00 → 103.61
+(self-body). Small apps were mixed. Under heavy M4 load self-live was
+236.30 → 239.70 and self-body 162.10 → 147.15. No M4 speed claim.
+
+bench/dev/structural_edits.py now accepts --suite focused (the historical
+default), affected (no upfront filter), or full (no selection). All 19
+benchmark unit tests passed. Six fresh-checked alternating Linux pairs
+against 21ba6cee, applying all three optimizations, median apply in ms.
+
+| Suite | self-live | tests | self-body | tests |
+| --- | ---: | ---: | ---: | ---: |
+| focused | 63.03 → 31.72 | 1 | 63.01 → 23.43 | 1 |
+| affected | 153.61 → 122.36 | 1 | 133.15 → 103.63 | 20 |
+| full | 151.06 → 127.88 | 233 | 131.51 → 109.90 | 233 |
+
+Automatic selection still prepares an image covering every test, so even
+one affected test costs substantially more than a prefiltered one. A Mac
+trace showed 18.99 MB of LLVM versus 3.18 MB, with 1.56 MB in the first
+changed unit alone. Investigate unit partitioning before narrowing the
+image, since failures and retries can require additional tests.

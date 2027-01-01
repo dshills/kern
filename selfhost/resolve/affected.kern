@@ -99,8 +99,6 @@ func affected_tests(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view
     roots := Vec[usize].new()
     callers := program.test_callers(roots)
     if roots.len() != tests.len() { return }
-    values := Vec[usize].new()
-    values.resize(c.symbols.len(), 0usize)
     sites := Vec[Ref].new()
     for item in ctx.work.as_view() {
         def := ctx.templates.as_view()[item.scope]
@@ -109,21 +107,31 @@ func affected_tests(g: view[Graph], idx: view[Index], c: view[Typing], ctx: view
     // Synthetic wrappers and layout cleanup carry dependencies but
     // aren't source-level steps in the explanation.
     sites.resize(callers.len(), zero[Ref]())
-    for id in 1usize..c.symbols.len() {
-        k := c.symbols.as_view()[id].kind
-        if k != syntax.N_CONST && k != syntax.N_GLOBAL { continue }
-        sites.push(idx.decls.as_view()[id - 1usize].at)
-        callers.push(Vec[usize].new())
-        with target := values.at(id) { target = callers.len() }
+    // The extra vertices for folded reads can only point to other
+    // initializers. No route through them can reach an edited function.
+    // Nonfolded initializers still have real call edges in the IR.
+    for edit_site in g.edits.as_view() {
+        kind := g.files.get(edit_site.file).ast.kind(edit_site.node)
+        if kind != syntax.N_CONST && kind != syntax.N_GLOBAL { continue }
+        values := Vec[usize].new()
+        values.resize(c.symbols.len(), 0usize)
+        for id in 1usize..c.symbols.len() {
+            k := c.symbols.as_view()[id].kind
+            if k != syntax.N_CONST && k != syntax.N_GLOBAL { continue }
+            sites.push(idx.decls.as_view()[id - 1usize].at)
+            callers.push(Vec[usize].new())
+            with target := values.at(id) { target = callers.len() }
+        }
+        for i in 0usize..sites.len() {
+            site := sites.as_view()[i]
+            if site.node == 0usize || g.files.get(site.file).standard { continue }
+            offset := c.offsets.as_view()[site.file]
+            value_edges(g.files.get(site.file), site.node, c.ids.as_view()[offset:], values.as_view(), i, callers)
+        }
+        break
     }
     tags := Vec[usize].new()
-    for i in 0usize..sites.len() {
-        site := sites.as_view()[i]
-        tags.push(edit_number(g, site))
-        if site.node == 0usize || g.files.get(site.file).standard { continue }
-        offset := c.offsets.as_view()[site.file]
-        value_edges(g.files.get(site.file), site.node, c.ids.as_view()[offset:], values.as_view(), i, callers)
-    }
+    for site in sites.as_view() { tags.push(edit_number(g, site)) }
     if !covered_edits(roots.as_view(), callers, tags.as_view(), g.edits.len()) { return }
     next := witnesses(program, callers, tags.as_view())
     for i in 0usize..tests.len() {

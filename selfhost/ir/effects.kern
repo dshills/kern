@@ -200,6 +200,12 @@ impl Program {
     }
 
     func effect_graph(view self) -> EffectGraph {
+        return self.call_graph(true)
+    }
+
+    // Test selection needs exactly the same call and cleanup dependencies.
+    // It never reads the per-step effect or allocation summaries.
+    func call_graph(view self, effects: bool) -> EffectGraph {
         graph := self.cleanup_graph()
         targets := Vec[usize].new()
         n := self.Funcs.len()
@@ -210,15 +216,17 @@ impl Program {
                 bits := fn.SourceEffects
                 for j in 0usize..fn.code.len() {
                     s := fn.code.as_view()[j]
-                    bits = bits | local_effects(s, fn.code.as_view())
-                    if allocation(s) { bits = bits | MayAllocate }
+                    if effects {
+                        bits = bits | local_effects(s, fn.code.as_view())
+                        if allocation(s) { bits = bits | MayAllocate }
+                    }
                     if s.op == Call || s.op == CallAddr || s.op == ArrayClone || s.op == RunTest {
                         graph.edge(i, s.x)
                     }
                     fn.cleanup_targets(self.Layouts, n, s, targets)
                     for target in targets.as_view() { graph.edge(i, target) }
                 }
-                graph.add(i, bits)
+                if effects { graph.add(i, bits) }
             }
         }
         return graph
@@ -227,7 +235,7 @@ impl Program {
     // A callback depends on the site that supplies it. Adding every
     // target to a shared dispatcher would link otherwise unrelated tests.
     func test_callers(view self, roots: edit[Vec[usize]]) -> Vec[Vec[usize]] {
-        graph := self.effect_graph()
+        graph := self.call_graph(false)
         for i in 0usize..self.Funcs.len() {
             for s in self.Funcs.get(i).code.as_view() {
                 if s.op == FunctionRef || s.op == MakeClosure { graph.edge(i, s.x) }

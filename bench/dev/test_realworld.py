@@ -23,6 +23,13 @@ ROOT = SCRIPT_DIR.parents[1]
 
 
 class TestWorkerEmission(unittest.TestCase):
+    def test_structural_suite_selection(self):
+        flags = structural_edits.selection_flags
+        self.assertEqual(flags("selfhost", "full"), [])
+        self.assertEqual(flags("selfhost", "affected"), ["--affected", "--explain"])
+        self.assertEqual(flags("krg", "focused"), flags("krg", "affected"))
+        self.assertIn("--run=^front.test_bad_lexeme$", flags("selfhost", "focused"))
+
     def test_executable_reuse_does_not_mask_selection(self):
         before = dict(result=dict(objects=dict(hits=31, units=32), omitted=1))
         after = dict(result=dict(binary_reused=True, omitted=1))

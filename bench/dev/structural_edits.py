@@ -1,6 +1,6 @@
 """Compare two compilers on edits that add, remove or reshape declarations.
 
-Every edit is applied and then reverted in two warm `dev --stdio --affected`
+Every edit is applied and then reverted in two warm `dev --stdio`
 sessions, one per compiler. Order alternates and each pair starts from the
 same bytes. Replies must agree on diagnostics, selected tests, verdicts and
 trap locations after dropping times and cache counts. --clean also compares
@@ -107,6 +107,13 @@ def verify_workers(reply, llvm, linker, project="project"):
         raise RuntimeError(f"link worker fell back: {objects}")
 
 
+def selection_flags(project, suite):
+    if suite == "full":
+        return []
+    filters = FILTERS.get(project, []) if suite == "focused" else []
+    return ["--affected", "--explain", *filters]
+
+
 class Session:
     def __init__(self, args, compiler, project):
         env = dict(os.environ, KERN_ROOT=str(ROOT))
@@ -115,7 +122,8 @@ class Session:
         self.linker = args.engine == "native" and bool(env.get("KERN_DEV_LINKER"))
         if args.engine == "jit":
             env.update(KERN_DEV_JIT=str(args.runner), KERN_DEV_JIT_PREWARM="1")
-        self.proc = subprocess.Popen([compiler, "dev", "--stdio", "--affected", "--explain", f"--engine={args.engine}", *FILTERS.get(project.name, [])],
+        flags = selection_flags(project.name, getattr(args, "suite", "focused"))
+        self.proc = subprocess.Popen([compiler, "dev", "--stdio", *flags, f"--engine={args.engine}"],
                                      cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def test(self):
@@ -230,6 +238,9 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, required=True, help="reference compiler")
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--engine", choices=("native", "jit"), default="native")
+    parser.add_argument("--suite", choices=("focused", "affected", "full"), default="focused",
+                        help="focused filters selfhost to one test before selection (default), "
+                             "affected selects from all tests, full executes every test")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
     parser.add_argument("--edits", nargs="+", choices=EDITS, default=list(EDITS))
     parser.add_argument("--rounds", type=int, default=8)
@@ -238,6 +249,7 @@ if __name__ == "__main__":
     if args.rounds < 1:
         parser.error("rounds must be positive")
     args.baseline, args.compiler, args.runner = (p.resolve() for p in (args.baseline, args.compiler, args.runner))
+    print(f"engine={args.engine} suite={args.suite}", flush=True)
     for project in PROJECTS:
         names = [n for n in args.edits if EDITS[n][0] == project]
         if names:
