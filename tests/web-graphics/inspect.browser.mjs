@@ -30,6 +30,21 @@ await withBrowser(async browser => {
       assert.ok(!neck.equals(await select(1)));
       assert.ok(walk.equals(await select(0)));
       assert.ok(!(await click('Listen')).equals(await click('Restart')));
+      const toggle = name=>change(()=>page.getByRole('checkbox',{name}).click());
+      const grid = await toggle('Grid');
+      const targets = await toggle('Targets');
+      assert.ok(!grid.equals(targets));
+      const bones = await toggle('Skeleton');
+      assert.ok(!targets.equals(bones));
+      assert.ok(await page.locator('select').isDisabled());
+      if (process.env.CAPTURES) await page.screenshot({path:process.env.CAPTURES+'/'+mode+'-bones.png'});
+      assert.ok(targets.equals(await toggle('Skeleton')));
+      assert.ok(bones.equals(await toggle('Skeleton')));
+      assert.ok(!bones.equals(await click('Listen')));
+      await toggle('Skeleton');
+      await toggle('Targets');
+      await toggle('Grid');
+      assert.ok(await page.locator('select').isEnabled());
       console.log(mode,status);
     } finally { await page.close(); }
   }

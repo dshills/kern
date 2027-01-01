@@ -12,7 +12,7 @@ const Grade: f64 = 0.08f64
 
 struct State {
     Body: anatomy.Mesh
-    joints: [29]skeleton.Joint
+    Joints: [29]skeleton.Joint
     inverse: [29]geometry.Transform
     Weights: [16000]skin.Influence4
     Vertices: [16000]scene.Vertex
@@ -29,11 +29,11 @@ func Bind(st: edit[State]) -> Result[(), scene.Error] {
         points[i] = landmark.Position
         parents[i] = landmark.Parent
     }
-    match binding.BindInto(points, parents, st.joints) {
+    match binding.BindInto(points, parents, st.Joints) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
-    match skeleton.bind_inverse_into(st.joints, st.inverse) {
+    match skeleton.bind_inverse_into(st.Joints, st.inverse) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
@@ -44,21 +44,20 @@ func Bind(st: edit[State]) -> Result[(), scene.Error] {
     }
 }
 
-func Animate(st: edit[State], plan: gait.Plan) -> Result[geometry.Vec3, scene.Error] {
+func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var walk: [29]skeleton.Local = zero()
     var locals: [29]skeleton.Local = zero()
-    var globals: [29]geometry.Transform = zero()
     var palette: [29]geometry.Transform = zero()
-    var actor: geometry.Vec3 = zero()
-    match gait.PoseInto(plan, st.joints, st.Seconds, walk) {
+    var moment: gait.Moment = zero()
+    match gait.PoseInto(plan, st.Joints, st.Seconds, walk) {
         Err(e) => return Err(scene.Error.Application)
-        Ok(now) => { actor = now.Actor }
+        Ok(now) => { moment = now }
     }
-    match attention.Apply(st.joints, walk, st.Seconds - plan.stops(), locals) {
+    match attention.Apply(st.Joints, walk, st.Seconds - plan.stops(), locals) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
-    match skeleton.globals_into(st.joints, locals, globals) {
+    match skeleton.globals_into(st.Joints, locals, globals) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
@@ -69,7 +68,7 @@ func Animate(st: edit[State], plan: gait.Plan) -> Result[geometry.Vec3, scene.Er
     n := st.Body.VertexCount
     match skin.deform_into(st.Body.Vertices[:n], st.Weights[:n], palette, st.Vertices[:n]) {
         Err(e) => return Err(scene.Error.Application)
-        Ok(u) => return Ok(actor)
+        Ok(u) => return Ok(moment)
     }
 }
 
@@ -87,4 +86,8 @@ func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool)
         }
     }
     return Ok(())
+}
+
+func Shifted(p: scene.Vec3, delta: geometry.Vec3) -> scene.Vec3 {
+    return scene.xyz(p.x+f32(delta.x), p.y+f32(delta.y), p.z+f32(delta.z))
 }

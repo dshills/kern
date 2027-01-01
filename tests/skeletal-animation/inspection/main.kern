@@ -1,0 +1,90 @@
+// Drives inspection.Update for inspection.test.mjs. The pointer carries the
+// layers (1 skeleton, 2 contacts, 4 grid) and the time in seconds, width a
+// fault to inject and height the ground, by the numbers below. Nodes 1 to 29
+// stand at the joints, 31 to 34 at the hoof targets and 35 to 38 at the hoof
+// normals, so that the test can compare the overlays with the pose.
+module probe
+import "anatomy"
+import "binding"
+import "gait"
+import "inspection"
+import "std/geometry"
+import "std/scene"
+import "std/skeleton"
+
+struct State { panel: inspection.Panel; joints: [29]skeleton.Joint }
+
+func fail() -> scene.Error { return scene.Error.Application }
+
+func mark(s: edit[scene.Writer], setup: bool, id: u32, at: geometry.Vec3) -> Result[(), scene.Error] {
+    if setup { s.group(scene.node(id), scene.root())? }
+    return s.transform(scene.node(id), scene.translation(scene.xyz(f32(at.x), f32(at.y), f32(at.z))))
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if f.setup {
+        var points: [29]scene.Vec3 = zero()
+        var parents: [29]i32 = zero()
+        for i in 0usize..29usize {
+            points[i] = anatomy.Joint(i).Position
+            parents[i] = anatomy.Joint(i).Parent
+        }
+        match binding.BindInto(points, parents, st.joints) {
+            Err(e) => return Err(fail())
+            Ok(u) => { }
+        }
+        s.camera(scene.node(50u32), scene.xyz(3.0f32, 1.0f32, 0.0f32), scene.uniform(0.0f32), 0.6f32, 0.03f32, 60.0f32)?
+        s.ambient(scene.node(51u32), scene.white(), 1.0f32)?
+        s.directional(scene.node(52u32), scene.white(), 2.0f32, scene.xyz(0.0f32, -1.0f32, 0.0f32))?
+    }
+    var ground: gait.Ground = gait.Ramp(0.08f64)
+    if f.height == 2u32 { ground = gait.Ramp(-0.3f64) }
+    if f.height == 3u32 { ground = gait.Hill(0.25f64, 1.0f64, 2.0f64) }
+    if f.height == 4u32 { ground = gait.Flat() }
+    var locals: [29]skeleton.Local = zero()
+    var globals: [29]geometry.Transform = zero()
+    var moment: gait.Moment = zero()
+    match gait.PoseInto(gait.Walk(ground, 7u64, 4u32, 3.0f64, 4u32), st.joints, f64(f.y), locals) {
+        Err(e) => return Err(fail())
+        Ok(now) => { moment = now }
+    }
+    match skeleton.globals_into(st.joints, locals, globals) {
+        Err(e) => return Err(fail())
+        Ok(u) => { }
+    }
+    var joints: [29]skeleton.Joint = st.joints
+    var count: usize = 29usize
+    if f.width == 2u32 { moment.Hooves[2usize].Reached = false }
+    if f.width == 3u32 {
+        // Bones of no length, straight up, straight down and nearly so.
+        globals[1usize].origin = globals[0usize].origin
+        globals[2usize].origin = globals[1usize].origin.add(geometry.vec3(0.0f64, 0.3f64, 0.0f64))
+        globals[3usize].origin = globals[2usize].origin.add(geometry.vec3(0.0f64, -0.2f64, 0.0f64))
+        globals[4usize].origin = globals[3usize].origin.add(geometry.vec3(0.00000001f64, -0.2f64, 0.0f64))
+    }
+    if f.width == 4u32 { count = 28usize }
+    if f.width == 5u32 { globals[9usize].origin.y = 0.0f64 / 0.0f64 }
+    if f.width == 6u32 { joints[7usize].parent = 7i32 }
+    if f.width == 7u32 { moment.Hooves[1usize].Normal = zero() }
+    if f.width == 8u32 { st.panel.Offset = geometry.vec3(0.5f64, 1.25f64, -0.75f64) }
+    if f.width == 9u32 { joints[7usize].parent = -1i32 }
+
+    bits := u32(f.x)
+    st.panel.Show = inspection.Layers { Skeleton: bits & 1u32 != 0u32, Contacts: bits & 2u32 != 0u32, Grid: bits & 4u32 != 0u32 }
+    inspection.Update(s, st.panel, ground, joints, globals[0usize:count], moment)?
+    for j in 0usize..29usize { mark(s, f.setup, 1u32 + u32(j), moment.Actor.add(globals[j].origin))? }
+    for foot in 0usize..4usize {
+        hoof := moment.Hooves[foot]
+        mark(s, f.setup, 31u32 + u32(foot), hoof.Target)?
+        mark(s, f.setup, 35u32 + u32(foot), hoof.Normal)?
+        if hoof.Planted { s.transform(scene.node(35u32 + u32(foot)), scene.trs(scene.xyz(f32(hoof.Normal.x), f32(hoof.Normal.y), f32(hoof.Normal.z)), scene.identity_rotation(), scene.uniform(2.0f32)))? }
+    }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 65536u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

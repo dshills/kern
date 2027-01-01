@@ -1,7 +1,7 @@
 # Inspect a joint on the posed doe
 
 The [pose inspector](../README.md#inspect-a-pose) stores `weights.Scratch`
-in its own state (992,000 bytes on wasm32). After `rig.Animate`, it calls
+in its own state (992,000 bytes on wasm32). After `rig.Pose`, it calls
 `weights.Draw` in place of `rig.Surface`. See [the entry](../inspect/main.kern).
 
 `selected` is a zero-based usize in 0..28. Start with 3 (neck) to see

@@ -35,12 +35,19 @@ node tests/web-graphics/inspect.browser.mjs
 
 Open `dist/web-graphics/inspect/scene.html`. Scrub the 13-second timeline,
 use −1 and +1 to step one sixtieth of a second, or jump to a preset.
-The inspector holds the animal in model space under neutral lights. Select
+The camera follows the animal under neutral lights. Select
 a joint to see its [weight bands](weights/README.md). Choose Natural coat
 to restore all five original materials. The inspection build alone reserves
 the extra 992,000 bytes and exposes the optional `wildlife_pose` control.
-Each control encodes the absolute tick times 32 plus zero for coat or
-the joint index plus one. No intermediate frames are needed when seeking.
+Toggle **Skeleton** to hide the surface and inspect the joint hierarchy.
+**Targets** marks each planned hoof position in green during stance, amber
+during swing and red when unreachable. These rings do not measure the
+distance from the rendered sole to the ground. **Grid** adds one-metre
+squares on the 8% grade. See [inspection](inspection/README.md).
+
+Each control encodes the absolute tick times 256 plus the surface selection
+(zero for coat or joint index plus one). Add 32 for bones, 64 for targets
+and 128 for the grid. No intermediate frames are needed when seeking.
 
 For timestamped side views with the original actor translation, use the
 [cycle capture tool](../../../tests/skeletal-animation/cycle/README.md).

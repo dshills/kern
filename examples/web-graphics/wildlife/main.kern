@@ -5,10 +5,6 @@ import "gait"
 import "std/geometry"
 import "std/scene"
 
-func shifted(p: scene.Vec3, delta: geometry.Vec3) -> scene.Vec3 {
-    return scene.xyz(p.x+f32(delta.x), p.y+f32(delta.y), p.z+f32(delta.z))
-}
-
 func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> Result[(), scene.Error] {
     plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
     if f.setup {
@@ -26,9 +22,11 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> R
             st.Seconds = st.Seconds + f64(f.delta)
         }
     }
-    actor := rig.Animate(st, plan)?
+    var globals: [29]geometry.Transform = zero()
+    moment := rig.Pose(st, plan, globals)?
+    actor := moment.Actor
     rig.Surface(s, st, f.setup, false)?
-    s.transform(scene.node(1u32), scene.translation(shifted(scene.uniform(0.0f32),actor)))?
+    s.transform(scene.node(1u32), scene.translation(rig.Shifted(scene.uniform(0.0f32),actor)))?
     // Translate the user's orbit with the actor, preserving its direction.
     delta := actor.subtract(st.Actor)
     if f.setup || delta.length() > 0.0f64 {
@@ -38,7 +36,7 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> R
             eye = scene.xyz(2.75f32,0.81f32,-1.58f32)
             target = scene.xyz(0.0f32,0.68f32,-0.12f32)
         }
-        s.camera(scene.node(5u32),shifted(eye,delta),shifted(target,delta),0.58f32,0.025f32,65.0f32)?
+        s.camera(scene.node(5u32),rig.Shifted(eye,delta),rig.Shifted(target,delta),0.58f32,0.025f32,65.0f32)?
     }
     st.Actor = actor
     return Ok(())

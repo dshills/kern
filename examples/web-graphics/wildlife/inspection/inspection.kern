@@ -1,0 +1,209 @@
+// Optional overlays for checking a deer: bones, hoof contacts and a grid.
+//
+//     st.panel.Show.Contacts = true
+//     inspection.Update(s, st.panel, plan.Ground, st.joints, globals, moment)?
+//
+// A Panel of zeros shows nothing, and then Update writes nothing. A layer is
+// created the first time it is shown. Scene IDs cannot be used again after
+// removal, so a hidden layer is parked under the ground instead.
+// README.md describes the interface and how to add it to the scene.
+module inspection
+
+import "clearing"
+import "gait"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/skeleton"
+
+// The scene IDs this module uses. clearing.Grid uses 1900 to 1902.
+const FirstId: u32 = 1900u32
+const LastId: u32 = 1921u32
+
+const grid_node: u32 = 1902u32
+const bone_shape: u32 = 1910u32
+const bone_finish: u32 = 1911u32
+const bone_node: u32 = 1912u32
+const ring_shape: u32 = 1913u32
+const ring_finish: u32 = 1914u32  // and the next three, by hoof number
+const ring_node: u32 = 1918u32  // and the next three
+
+const bones: usize = 28usize  // one for every joint but the root
+const bone_radius: f64 = 0.011f64
+// A shorter bone is drawn this long, and upright if it has no direction.
+const shortest: f64 = 0.0001f64
+const sides: usize = 20usize
+
+// Layers says which overlays to show.
+struct Layers { Skeleton: bool; Contacts: bool; Grid: bool }
+
+// Panel belongs in the scene state. Change Show and Offset at any time. The
+// other fields are for Update.
+struct Panel {
+    Show: Layers
+    Offset: geometry.Vec3  // moves the skeleton, in world metres
+    made: Layers
+    shown: Layers
+}
+
+// Parked hides any node: too small to see, and below the ground.
+func Parked() -> scene.Transform {
+    return scene.trs(scene.xyz(0.0f32, -1.0f32, 0.0f32), scene.identity_rotation(), scene.uniform(0.0001f32))
+}
+
+// Resting is the transform of a node that has never been moved.
+func Resting() -> scene.Transform { return scene.translation(scene.uniform(0.0f32)) }
+
+func narrow(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+func minus(a: scene.Vec3, b: scene.Vec3) -> scene.Vec3 { return scene.xyz(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+// along turns +Y to a direction.
+func along(direction: geometry.Vec3) -> Result[scene.Quaternion, scene.Error] {
+    match linalg.Quat.from_rotation_arc(geometry.vec3(0.0f64, 1.0f64, 0.0f64), direction) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(q) => return Ok(scene.quat(f32(q.x), f32(q.y), f32(q.z), f32(q.w)))
+    }
+}
+
+// bone_geometry is a long octahedron from the origin to (0, 1, 0). It is
+// widest near the origin, so a bone points from parent to child.
+func bone_geometry(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    waist := [scene.xyz(1.0f32, 0.16f32, 0.0f32), scene.xyz(0.0f32, 0.16f32, -1.0f32), scene.xyz(-1.0f32, 0.16f32, 0.0f32), scene.xyz(0.0f32, 0.16f32, 1.0f32)]
+    var vertices: [24]scene.Vertex = zero()
+    var indices: [24]u32 = zero()
+    for i in 0usize..8usize {
+        a := waist[i % 4usize]
+        b := waist[(i + 1usize) % 4usize]
+        var corners: [3]scene.Vec3 = [a, b, scene.xyz(0.0f32, 1.0f32, 0.0f32)]
+        if i >= 4usize { corners = [b, a, scene.uniform(0.0f32)] }
+        normal := scene.normalized(scene.cross(minus(corners[1usize], corners[0usize]), minus(corners[2usize], corners[0usize])))
+        for k in 0usize..3usize {
+            vertices[3usize * i + k] = scene.vertex(corners[k], normal)
+            indices[3usize * i + k] = u32(3usize * i + k)
+        }
+    }
+    return s.indexed(scene.geometry(bone_shape), vertices, indices)
+}
+
+// ring_geometry is a ridge 12 mm high around the origin, 50 to 70 mm out. Its
+// two slopes stay visible at a low angle, where a flat ring would not.
+func ring_geometry(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var vertices: [80]scene.Vertex = zero()
+    var indices: [240]u32 = zero()
+    for i in 0usize..sides {
+        turn := linalg.sin_cos(2.0f64 * linalg.radians(180.0f64) * f64(i) / f64(sides))
+        c := f32(turn.cos)
+        d := f32(turn.sin)
+        // Inner foot, inner crest, outer crest, outer foot.
+        inward := scene.xyz(-0.7682213f32 * c, 0.6401844f32, -0.7682213f32 * d)
+        outward := scene.xyz(0.7682213f32 * c, 0.6401844f32, 0.7682213f32 * d)
+        crest := scene.xyz(0.06f32 * c, 0.012f32, 0.06f32 * d)
+        vertices[4usize * i] = scene.vertex(scene.xyz(0.05f32 * c, 0.0f32, 0.05f32 * d), inward)
+        vertices[4usize * i + 1usize] = scene.vertex(crest, inward)
+        vertices[4usize * i + 2usize] = scene.vertex(crest, outward)
+        vertices[4usize * i + 3usize] = scene.vertex(scene.xyz(0.07f32 * c, 0.0f32, 0.07f32 * d), outward)
+        for slope in 0usize..2usize {
+            a := u32(4usize * i + 2usize * slope)
+            b := u32(4usize * ((i + 1usize) % sides) + 2usize * slope)
+            corners := [a, b, a + 1u32, b, b + 1u32, a + 1u32]
+            for k in 0usize..6usize { indices[12usize * i + 6usize * slope + k] = corners[k] }
+        }
+    }
+    return s.indexed(scene.geometry(ring_shape), vertices, indices)
+}
+
+func draw_bones(s: edit[scene.Writer], panel: view[Panel], joints: view[]skeleton.Joint, globals: view[]geometry.Transform, actor: geometry.Vec3) -> Result[(), scene.Error] {
+    if len(joints) != gait.JointCount || len(globals) < len(joints) { return Err(scene.Error.Application) }
+    var batch: [28]scene.Matrix = zero()
+    base := actor.add(panel.Offset)
+    for i in 0usize..bones {
+        parent := joints[i + 1usize].parent
+        if parent < 0i32 || usize(parent) > i { return Err(scene.Error.Application) }
+        from := globals[usize(parent)].origin
+        bone := globals[i + 1usize].origin.subtract(from)
+        var length: f64 = bone.length()
+        var direction: geometry.Vec3 = bone
+        if length < shortest {
+            length = shortest
+            direction = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+        }
+        size := scene.xyz(f32(bone_radius), f32(length), f32(bone_radius))
+        batch[i] = scene.matrix(scene.trs(narrow(base.add(from)), along(direction)?, size))
+    }
+    if panel.made.Skeleton { return s.instance_transforms(scene.node(bone_node), batch) }
+    bone_geometry(s)?
+    s.standard(scene.material(bone_finish), scene.rgb(0.95f32, 0.80f32, 0.30f32), 0.6f32, 0.0f32)?
+    return s.instances(scene.node(bone_node), scene.root(), scene.geometry(bone_shape), scene.material(bone_finish), batch)
+}
+
+// draw_contacts puts a ring on the ground below the target of each hoof:
+// green when planted, amber in the air, red when the leg cannot reach.
+func draw_contacts(s: edit[scene.Writer], made: bool, ground: gait.Ground, moment: view[gait.Moment]) -> Result[(), scene.Error] {
+    if !made { ring_geometry(s)? }
+    for foot in 0usize..4usize {
+        hoof := moment.Hooves[foot]
+        var tint: scene.Vec3 = scene.rgb(0.95f32, 0.42f32, 0.03f32)
+        if hoof.Planted { tint = scene.rgb(0.04f32, 0.75f32, 0.20f32) }
+        if !hoof.Reached { tint = scene.rgb(0.90f32, 0.02f32, 0.03f32) }
+        finish := scene.material(ring_finish + u32(foot))
+        ring := scene.node(ring_node + u32(foot))
+        s.standard(finish, tint, 0.7f32, 0.0f32)?
+        if !made { s.mesh(ring, scene.root(), scene.geometry(ring_shape), finish)? }
+        at := geometry.vec3(hoof.Target.x, ground.height(hoof.Target.z), hoof.Target.z)
+        s.transform(ring, scene.trs(narrow(at), along(hoof.Normal)?, scene.uniform(1.0f32)))?
+    }
+    return Ok(())
+}
+
+// plane is the grade of the ground if it is one plane from z = 6 to -18,
+// where clearing draws its floor and grid.
+func plane(ground: gait.Ground) -> Option[f64] {
+    if !ground.valid() { return None }
+    grade := ground.grade_at(0.0f64)
+    for i in 0usize..49usize {
+        z := 6.0f64 - 0.5f64 * f64(i)
+        if math.abs(ground.height(z) + z * grade) > 0.000001f64 { return None }
+    }
+    return Some(grade)
+}
+
+// Update draws the layers in panel.Show and parks those no longer in it. Call
+// it once in every frame that animates the deer or changes the panel. joints,
+// globals and moment describe the same pose, with globals in model space.
+//
+// Error.Application means a skeleton that is not the 29 joints of the gait, a
+// hoof with no normal, or a grid on ground that is not a plane. After any
+// error the frame is lost, as with other scene commands.
+func Update(s: edit[scene.Writer], panel: edit[Panel], ground: gait.Ground, joints: view[]skeleton.Joint, globals: view[]geometry.Transform, moment: view[gait.Moment]) -> Result[(), scene.Error] {
+    show := panel.Show
+    if show.Skeleton {
+        draw_bones(s, panel, joints, globals, moment.Actor)?
+        if panel.made.Skeleton && !panel.shown.Skeleton { s.transform(scene.node(bone_node), Resting())? }
+        panel.made.Skeleton = true
+    } else if panel.shown.Skeleton {
+        s.transform(scene.node(bone_node), Parked())?
+    }
+    if show.Contacts {
+        draw_contacts(s, panel.made.Contacts, ground, moment)?
+        panel.made.Contacts = true
+    } else if panel.shown.Contacts {
+        for foot in 0u32..4u32 { s.transform(scene.node(ring_node + foot), Parked())? }
+    }
+    if show.Grid {
+        if !panel.made.Grid {
+            match plane(ground) {
+                Some(grade) => clearing.Grid(s, grade)?
+                None => return Err(scene.Error.Application)
+            }
+        } else if !panel.shown.Grid {
+            s.transform(scene.node(grid_node), Resting())?
+        }
+        panel.made.Grid = true
+    } else if panel.shown.Grid {
+        s.transform(scene.node(grid_node), Parked())?
+    }
+    panel.shown = show
+    return Ok(())
+}

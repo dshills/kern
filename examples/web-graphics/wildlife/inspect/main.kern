@@ -1,5 +1,7 @@
 module inspect
 import "rig"
+import "inspection"
+import "std/geometry"
 import "gait"
 import "weights"
 import "std/scene"
@@ -8,6 +10,7 @@ struct State {
     doe: rig.State
     heat: weights.Scratch
     selection: u32
+    panel: inspection.Panel
     dirty: bool
 }
 
@@ -22,7 +25,20 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[State]) -> Resul
         if !st.dirty { return Ok(()) }
     }
     plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
-    actor := rig.Animate(st.doe, plan)?
+    var globals: [29]geometry.Transform = zero()
+    moment := rig.Pose(st.doe, plan, globals)?
+    actor := moment.Actor
+    delta := actor.subtract(st.doe.Actor)
+    if !f.setup && delta.length() > 0.0f64 {
+        s.camera(scene.node(5u32),rig.Shifted(f.eye,delta),rig.Shifted(f.target,delta),0.58f32,0.025f32,65.0f32)?
+    }
+    st.doe.Actor = actor
+    inspection.Update(s,st.panel,plan.Ground,st.doe.Joints,globals,moment)?
+    if st.panel.Show.Skeleton {
+        s.transform(scene.node(1u32),inspection.Parked())?
+    } else {
+        s.transform(scene.node(1u32),scene.translation(scene.xyz(f32(actor.x),f32(actor.y),f32(actor.z))))?
+    }
     if st.selection == 0u32 {
         rig.Surface(s,st.doe,f.setup,true)?
     } else {
@@ -46,11 +62,14 @@ extern "C" func wildlife_pose(state: RawPtr[State], value: u32) -> i32 {
 
 contract { requires "state is the exclusive aligned State allocation used by scene_step" }
 func seek(state: RawPtr[State], value: u32) -> i32 {
-    if value / 32u32 > 780u32 || value % 32u32 > 29u32 { return -1i32 }
+    if value / 256u32 > 780u32 || value % 32u32 > 29u32 { return -1i32 }
     unsafe {
         with st := ptr_edit(state) {
-            st.doe.Seconds = f64(value / 32u32) / 60.0f64
+            st.doe.Seconds = f64(value / 256u32) / 60.0f64
             st.selection = value % 32u32
+            st.panel.Show.Skeleton = value / 32u32 % 2u32 == 1u32
+            st.panel.Show.Contacts = value / 64u32 % 2u32 == 1u32
+            st.panel.Show.Grid = value / 128u32 % 2u32 == 1u32
             st.dirty = true
         }
     }
