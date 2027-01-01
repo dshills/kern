@@ -1,0 +1,137 @@
+// Draws a contact sheet of all three materials, with no browser involved:
+//
+//     surfaces-preview sheet.png [size] [seed]
+//
+// A row is one material. Its columns are albedo, roughness, height and a
+// lit view. Every tile is rolled by half its size, so the edges that
+// have to match meet as a cross in the middle of each swatch.
+module preview
+import "maps"
+import "std/io"
+import "std/math"
+import "std/png"
+
+struct Look { r: f64; g: f64; b: f64; metal: f64; bump: f64 }
+
+func byte(x: f64) -> u8 { return u8(math.clamp(x, 0.0f64, 1.0f64) * 255.0f64 + 0.5f64) }
+
+// Height in 0..1 from both of its bytes.
+func height(relief: view[]u8, size: usize, x: usize, y: usize) -> f64 {
+    i := ((y % size) * size + x % size) * 4usize
+    return (f64(relief[i]) * 256.0f64 + f64(relief[i + 2usize])) / 65535.0f64
+}
+
+// A rough stand-in for the real renderer: one sun high on the left, a GGX
+// highlight and a flat fill light. gamma is 2 to stay with sqrt.
+func lit(albedo: view[]u8, relief: view[]u8, size: usize, x: usize, y: usize, look: Look) -> [3]f64 {
+    i := (y * size + x) * 4usize
+    steep := look.bump * f64(size)
+    nx := (height(relief, size, x + size - 1usize, y) - height(relief, size, x + 1usize, y)) * steep
+    ny := (height(relief, size, x, y + size - 1usize) - height(relief, size, x, y + 1usize)) * steep
+    n := 1.0f64 / sqrt(nx * nx + ny * ny + 1.0f64)
+    // Sun (-.48, -.48, .734) and eye (0, 0, 1). The half vector is their mean.
+    sun := math.max((-0.48f64 * (nx + ny) + 0.734f64) * n, 0.0f64)
+    half := math.max((-0.2578f64 * (nx + ny) + 0.9312f64) * n, 0.0f64)
+    rough := math.max(f64(relief[i + 1usize]) / 255.0f64, 0.05f64)
+    a2 := rough * rough * rough * rough
+    q := half * half * (a2 - 1.0f64) + 1.0f64
+    shine := math.min(a2 / (q * q) * 0.25f64, 6.0f64) * sun
+    base := [look.r, look.g, look.b]
+    var color: [3]f64 = zero()
+    for c in 0usize..3usize {
+        s := f64(albedo[i + c]) / 255.0f64
+        k := s * s * base[c]
+        f0 := math.lerp(0.04f64, k, look.metal)
+        color[c] = sqrt(k * (1.0f64 - look.metal) * (sun * 1.1f64 + 0.25f64 * n) + f0 * (shine + 0.45f64 * n))
+    }
+    return color
+}
+
+func draw(sheet: edit[]u8, size: usize, row: usize, albedo: view[]u8, relief: view[]u8, look: Look) {
+    half := size / 2usize
+    for y in 0usize..size {
+        for x in 0usize..size {
+            sx := (x + half) % size
+            sy := (y + half) % size
+            i := (sy * size + sx) * 4usize
+            shade := lit(albedo, relief, size, sx, sy, look)
+            base := [look.r, look.g, look.b]
+            for c in 0usize..3usize {
+                line := ((row * size + y) * size * 4usize + x) * 3usize + c
+                step := size * 3usize
+                sheet[line] = byte(f64(albedo[i + c]) / 255.0f64 * sqrt(base[c]))
+                sheet[line + step] = relief[i + 1usize]
+                sheet[line + 2usize * step] = relief[i]
+                sheet[line + 3usize * step] = byte(shade[c])
+            }
+        }
+    }
+}
+
+func number(s: view[]u8) -> Option[u32] {
+    if len(s) == 0usize || len(s) > 9usize { return None }
+    n := 0u32
+    for c in s {
+        if c < 48u8 || c > 57u8 { return None }
+        n = n * 10u32 + u32(c - 48u8)
+    }
+    return Some(n)
+}
+
+func complain(message: view[]u8) {
+    match io.write_stderr(message) {
+        Ok(done) => { }
+        Err(e) => { }
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    size := 512u32
+    seed := 7u32
+    good := args.len() >= 2usize && args.len() <= 4usize
+    if args.len() >= 3usize {
+        match number(args.get(2usize).as_view()) {
+            Some(n) => { size = n }
+            None => { good = false }
+        }
+    }
+    if args.len() >= 4usize {
+        match number(args.get(3usize).as_view()) {
+            Some(n) => { seed = n }
+            None => { good = false }
+        }
+    }
+    n := usize(size)
+    if !good || !maps.ValidSize(n) {
+        complain("usage: surfaces-preview SHEET.png [SIZE] [SEED]\n")
+        return 2i32
+    }
+    bytes := maps.Bytes(n)
+    albedo := Vec[u8].new()
+    albedo.resize(bytes, 0u8)
+    relief := Vec[u8].new()
+    relief.resize(bytes, 0u8)
+    sheet := Vec[u8].new()
+    sheet.resize(bytes * 9usize, 0u8)
+    // Base colors, in linear light, of the white cell, foil and steel materials.
+    looks := [Look { r: 1.0f64, g: 1.0f64, b: 1.0f64, metal: 0.1f64, bump: 0.002f64 }, Look { r: 0.9f64, g: 0.44f64, b: 0.083f64, metal: 0.61f64, bump: 0.03f64 }, Look { r: 0.48f64, g: 0.51f64, b: 0.55f64, metal: 0.69f64, bump: 0.006f64 }]
+    materials := [maps.Material.Solar, maps.Material.Blanket, maps.Material.Panel]
+    for i in 0usize..3usize {
+        match maps.Generate(materials[i], n, seed, albedo.as_edit(), relief.as_edit()) {
+            Ok(done) => draw(sheet.as_edit(), n, i, albedo.as_view(), relief.as_view(), looks[i])
+            Err(e) => { return 1i32 }
+        }
+    }
+    match png.Image.from_pixels(size * 4u32, size * 3u32, png.Format.Rgb, sheet) {
+        Ok(image) => match png.encode(image, 268435456usize) {
+            Ok(file) => match io.write_file(args.get(1usize).as_view(), file.as_view()) {
+                Ok(done) => { return 0i32 }
+                Err(e) => complain("could not write the sheet\n")
+            }
+            Err(e) => complain("could not encode the sheet\n")
+        }
+        Err(e) => complain("could not make the sheet\n")
+    }
+    return 1i32
+}

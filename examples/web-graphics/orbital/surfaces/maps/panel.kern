@@ -1,0 +1,96 @@
+module maps
+import "std/animation"
+import "std/math"
+import "std/noise"
+
+const rows: f64 = 4.0f64
+
+// Four rows of two plates, with the joints placed by the seed. Plates
+// alternate between a brushed face and a milled pocket with a rounded
+// outline. Lengths are in sixteenths of the tile, so a row is 4 high and
+// every joint falls on a whole number.
+func panel(p: view[Painter], u: f64, v: f64) -> Texel {
+    px := p.px * 16.0f64
+    row := wrap(i64(math.floor(v * rows)), 4i64)
+    h := noise.hash_2d(p.seed + 8u64, row, 0i64)
+    shift := f64(h & 15u64)
+    // Odd widths leave the screws evenly spaced from either end.
+    split := 5.0f64 + 2.0f64 * f64((h >> 8u32) & 3u64)
+    x := fract((u * 16.0f64 - shift) / 16.0f64) * 16.0f64
+    y := fract(v * rows) * 4.0f64
+    left := x
+    wide := split
+    plate := 0i64
+    if x >= split {
+        left = x - split
+        wide = 16.0f64 - split
+        plate = 1i64
+    }
+    edge := math.min(math.min(left, wide - left), math.min(y, 4.0f64 - y))
+    batch := noise.lattice_2d(p.seed + 9u64, row, plate)
+    brush := cloud(p.seed + 10u64, u, v, 6i64, 128i64) - 0.5f64
+    fine := cloud(p.seed + 11u64, u, v, 20i64, 256i64) - 0.5f64
+    smudge := cloud(p.seed + 12u64, u, v, 5i64, 5i64)
+    grain := brush * detail(64.0f64, p.px) + 0.7f64 * fine * detail(128.0f64, p.px)
+
+    t := gray(0.82f64 + 0.09f64 * batch + 0.07f64 * grain - 0.03f64 * smudge, 0.36f64 + 0.16f64 * grain + 0.12f64 * smudge, 0.60f64 + 0.012f64 * grain)
+
+    if (row + plate) % 2i64 == 0i64 {
+        // Distance outside a rounded rectangle, negative in the pocket.
+        ax := math.abs(left - wide * 0.5f64) - (wide * 0.5f64 - 1.65f64)
+        ay := math.abs(y - 2.0f64) - 0.35f64
+        ox := math.max(ax, 0.0f64)
+        oy := math.max(ay, 0.0f64)
+        out_by := sqrt(ox * ox + oy * oy) + math.min(math.max(ax, ay), 0.0f64) - 0.6f64
+        floor := ramp(-out_by - 0.08f64, 0.16f64, px)
+        // The cutter follows the outline, eight passes to a unit.
+        pass := (math.abs(fract(out_by * 8.0f64) - 0.5f64) * 4.0f64 - 1.0f64) * detail(128.0f64, p.px)
+        cut := 0.77f64 + 0.06f64 * batch + 0.035f64 * pass
+        tint(t, cut, cut, cut, floor)
+        t.rough = math.lerp(t.rough, 0.30f64 + 0.05f64 * pass + 0.08f64 * smudge, floor)
+        t.height = math.lerp(t.height, 0.36f64 + 0.010f64 * pass, floor)
+        lip := line(math.abs(out_by + 0.08f64), 0.05f64, px)
+        tint(t, 0.55f64, 0.55f64, 0.55f64, 0.5f64 * lip)
+    }
+    t = screw(p, t, left, wide, y, px)
+
+    joint := 1.0f64 - ramp(edge - 0.08f64, 0.06f64, px)
+    grime := 1.0f64 - animation.smoothstep(unit(edge / 0.6f64))
+    dim := 1.0f64 - 0.10f64 * grime
+    t.r = t.r * dim
+    t.g = t.g * dim
+    t.b = t.b * dim
+    t.rough = math.lerp(t.rough + 0.08f64 * grime, 0.75f64, joint)
+    tint(t, 0.20f64, 0.20f64, 0.20f64, joint)
+    t.height = math.lerp(t.height, 0.14f64, joint)
+    return t
+}
+
+// Countersunk slotted screws at the corners and every second unit along
+// the top and bottom of a plate.
+func screw(p: view[Painter], under: Texel, left: f64, wide: f64, y: f64, px: f64) -> Texel {
+    t := under
+    if y >= 1.0f64 && y < 3.0f64 { return t }
+    nearest := math.floor(math.min(left, wide - left))
+    if i64(nearest) % 2i64 != 0i64 { return t }
+    x := fract(left) - 0.5f64
+    z := fract(y) - 0.5f64
+    r := sqrt(x * x + z * z)
+    if r > 0.45f64 { return t }
+    ring := 0.8f64 * line(math.abs(r - 0.19f64), 0.025f64, px)
+    head := 1.0f64 - ramp(r - 0.17f64, 0.02f64, px)
+    // Each slot stops at its own angle.
+    h := noise.hash_2d(p.seed + 13u64, i64(math.floor(left)) * 64i64 + i64(wide), i64(math.floor(y)))
+    sx := part(h, 0u32) - 0.5f64
+    sz := part(h, 12u32) + 0.1f64
+    across := math.abs(x * sz - z * sx) / sqrt(sx * sx + sz * sz)
+    slot := line(across, 0.03f64, px) * head
+    tint(t, 0.88f64, 0.88f64, 0.88f64, head)
+    t.rough = math.lerp(t.rough, 0.26f64, head)
+    t.height = math.lerp(t.height, 0.66f64, head)
+    dark := math.max(ring, slot)
+    tint(t, 0.34f64, 0.34f64, 0.34f64, dark)
+    t.rough = math.lerp(t.rough, 0.70f64, dark)
+    t.height = math.lerp(t.height, 0.40f64, dark)
+    return t
+}

@@ -1,0 +1,132 @@
+module maps
+import "std/animation"
+import "std/math"
+import "std/noise"
+
+// A dome centered at (x, y) within its lattice cell.
+struct Dome { x: f64; y: f64; lift: f64; gx: f64; gy: f64; tone: f64 }
+
+// A wrapping lattice of domes, at most 16 by 16.
+struct Folds { period: u64; domes: [256]Dome }
+
+// Crease is 0 on the fold between two domes and grows away from it.
+struct Fold { height: f64; crease: f64; tone: f64 }
+
+func folds(seed: u64, period: u64) -> Folds {
+    var f: Folds = zero()
+    f.period = period
+    for j in 0u64..period {
+        for i in 0u64..period {
+            h := noise.hash_2d(seed, i64(i), i64(j))
+            f.domes[usize((j * 16u64 + i) & 255u64)] = Dome {
+                x: 0.25f64 + 0.5f64 * part(h, 0u32),
+                y: 0.25f64 + 0.5f64 * part(h, 12u32),
+                lift: 0.16f64 * part(h, 24u32) - 0.08f64,
+                gx: 0.14f64 * part(h, 36u32) - 0.07f64,
+                gy: 0.14f64 * part(h, 48u32) - 0.07f64,
+                tone: part(h, 52u32),
+            }
+        }
+    }
+    return f
+}
+
+// Twelve bits of a hash as a number in 0..1.
+func part(h: u64, shift: u32) -> f64 {
+    return f64((h >> shift) & 4095u64) / 4095.0f64
+}
+
+// fold is the upper envelope of the domes lift + g.d - |d|^2, which meet
+// in straight creases. The limits in folds() guarantee that no dome outside
+// the nine nearest can reach the envelope: one of them is always at least
+// -0.08 - 0.1 * 1.07 - 1.125, and any other is at most
+// 0.08 + 0.1 * 1.25 - 1.5625. So the surface has no steps.
+func fold(f: view[Folds], u: f64, v: f64) -> Fold {
+    x := u * f64(f.period)
+    y := v * f64(f.period)
+    x0 := math.floor(x)
+    y0 := math.floor(y)
+    fx := x - x0
+    fy := y - y0
+    n := i64(f.period)
+    // Start one cell to the left of and above the point.
+    left := wrap(i64(x0) - 1i64, n)
+    j := wrap(i64(y0) - 1i64, n)
+    best := -9.0f64
+    second := -9.0f64
+    tone := 0.0f64
+    other := 0.0f64
+    dy := fy + 1.0f64
+    for b in 0u32..3u32 {
+        i := left
+        dx := fx + 1.0f64
+        for a in 0u32..3u32 {
+            d := f.domes[usize((j * 16i64 + i) & 255i64)]
+            rx := dx - d.x
+            ry := dy - d.y
+            h := d.lift + d.gx * rx + d.gy * ry - rx * rx - ry * ry
+            if h > best {
+                second = best
+                other = tone
+                best = h
+                tone = d.tone
+            } else if h > second {
+                second = h
+                other = d.tone
+            }
+            dx = dx - 1.0f64
+            i = i + 1i64
+            if i == n { i = 0i64 }
+        }
+        dy = dy - 1.0f64
+        j = j + 1i64
+        if j == n { j = 0i64 }
+    }
+    crease := best - second
+    // The two tones meet halfway at the crease.
+    near := 0.5f64 + 0.5f64 * unit(crease * 8.0f64)
+    return Fold { height: best, crease: crease, tone: math.lerp(other, tone, near) }
+}
+
+// Film quilted four by two, with stitched seams. Large folds point up and
+// small ones down, so creases run both ways. The color is a near-white gray
+// that the material color multiplies, for gold foil or white fabric.
+func blanket(p: view[Painter], u: f64, v: f64) -> Texel {
+    // Bend the lattices so their rows do not show, and crumple some areas
+    // more than others.
+    bu := u + 0.11f64 * (cloud(p.seed + 6u64, u, v, 4i64, 4i64) - 0.5f64)
+    bv := v + 0.11f64 * (cloud(p.seed + 7u64, u, v, 4i64, 4i64) - 0.5f64)
+    big := fold(p.coarse, bu, bv)
+    small := fold(p.fine, bu, bv)
+    crumple := 0.25f64 + 1.1f64 * cloud(p.seed + 14u64, u, v, 6i64, 6i64)
+
+    qu := fract(u * 4.0f64)
+    qv := fract(v * 2.0f64)
+    su := math.min(qu, 1.0f64 - qu) * 0.25f64
+    sv := math.min(qv, 1.0f64 - qv) * 0.5f64
+    puff := bulge(qu) * bulge(qv)
+    seam := math.max(line(su, 0.0025f64, p.px), line(sv, 0.0025f64, p.px))
+    // Thread shows for half of each of 64 stitches along a seam.
+    tu := ramp(0.25f64 - math.abs(fract(v * 64.0f64) - 0.5f64), 0.1f64, 64.0f64 * p.px)
+    tv := ramp(0.25f64 - math.abs(fract(u * 64.0f64) - 0.5f64), 0.1f64, 64.0f64 * p.px)
+    thread := math.max(line(su, 0.0016f64, p.px) * tu, line(sv, 0.0016f64, p.px) * tv)
+
+    wear := unit(math.max(0.7f64 - big.crease * 20.0f64, crumple * (0.7f64 - small.crease * 12.0f64)))
+    slack := 0.35f64 + 0.65f64 * puff
+    height := 0.28f64 + 0.34f64 * puff + slack * (0.42f64 * (big.height + 0.25f64) - 0.20f64 * crumple * (small.height + 0.25f64))
+    tone := 0.84f64 + 0.05f64 * big.tone + 0.06f64 * crumple * small.tone + 0.05f64 * puff - 0.06f64 * wear
+    t := gray(tone, 0.27f64 + 0.10f64 * small.tone + 0.16f64 * wear, height)
+    tint(t, 0.42f64, 0.42f64, 0.42f64, 0.8f64 * seam)
+    t.rough = math.lerp(t.rough, 0.66f64, seam)
+    t.height = math.lerp(t.height, 0.12f64, seam)
+    tint(t, 0.93f64, 0.93f64, 0.93f64, thread)
+    t.rough = math.lerp(t.rough, 0.80f64, thread)
+    t.height = math.lerp(t.height, 0.30f64, thread)
+    return t
+}
+
+// bulge is 0 at both ends of 0..1 and nearly flat in the middle.
+func bulge(x: f64) -> f64 {
+    c := 2.0f64 * x - 1.0f64
+    return 1.0f64 - c * c * c * c
+}

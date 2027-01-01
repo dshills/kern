@@ -1,0 +1,153 @@
+// Tileable spacecraft material maps. Nothing here allocates, uses unsafe
+// or calls the host. ../README.md describes the pixel format.
+module maps
+import "std/animation"
+import "std/math"
+import "std/noise"
+
+const min_size: usize = 64usize
+const max_size: usize = 2048usize
+
+union Material {
+    Solar
+    Blanket
+    Panel
+}
+
+union Error {
+    // Not a power of two from 64 to 2048.
+    Size
+    // A slice is not exactly Bytes(size) long.
+    Length
+}
+
+// One texel before it is quantized. Every field is clamped to 0..1 on
+// output. Color is sRGB encoded. Roughness and height are linear.
+struct Texel { r: f64; g: f64; b: f64; rough: f64; height: f64 }
+
+// Everything a material needs beyond its position in the tile.
+struct Painter {
+    material: Material
+    seed: u64
+    // Width of a texel, as a fraction of the tile.
+    px: f64
+    coarse: Folds
+    fine: Folds
+}
+
+func ValidSize(size: usize) -> bool {
+    return size >= min_size && size <= max_size && size & (size - 1usize) == 0usize
+}
+
+// Bytes is the length of one RGBA8 map, or 0 for an invalid size.
+func Bytes(size: usize) -> usize {
+    if !ValidSize(size) { return 0usize }
+    return size * size * 4usize
+}
+
+// Generate fills both maps of a square tile, top row first. It writes
+// nothing if it returns an error.
+func Generate(material: Material, size: usize, seed: u32, albedo: edit[]u8, relief: edit[]u8) -> Result[(), Error] {
+    if !ValidSize(size) { return Err(Error.Size) }
+    if len(albedo) != Bytes(size) || len(relief) != Bytes(size) { return Err(Error.Length) }
+    p := painter(material, size, seed)
+    for y in 0usize..size {
+        v := (f64(y) + 0.5f64) * p.px
+        for x in 0usize..size {
+            t := texel(p, (f64(x) + 0.5f64) * p.px, v)
+            i := (y * size + x) * 4usize
+            albedo[i] = byte(t.r)
+            albedo[i + 1usize] = byte(t.g)
+            albedo[i + 2usize] = byte(t.b)
+            albedo[i + 3usize] = 255u8
+            h := u32(unit(t.height) * 65535.0f64 + 0.5f64)
+            relief[i] = u8(h >> 8u32)
+            relief[i + 1usize] = byte(t.rough)
+            relief[i + 2usize] = u8(h & 255u32)
+            relief[i + 3usize] = 255u8
+        }
+    }
+    return Ok(())
+}
+
+func painter(material: Material, size: usize, seed: u32) -> Painter {
+    s := u64(seed) << 8u32
+    return Painter {
+        material: material,
+        seed: s,
+        px: 1.0f64 / f64(size),
+        coarse: folds(s + 1u64, 5u64),
+        fine: folds(s + 2u64, 13u64),
+    }
+}
+
+// texel accepts the closed square 0..1. Opposite edges give the same
+// value, and maps_test.kern holds each material to that.
+func texel(p: view[Painter], u: f64, v: f64) -> Texel {
+    match p.material {
+        Solar => { return solar(p, u, v) }
+        Blanket => { return blanket(p, u, v) }
+        Panel => { return panel(p, u, v) }
+    }
+}
+
+func unit(x: f64) -> f64 { return math.clamp(x, 0.0f64, 1.0f64) }
+
+func byte(x: f64) -> u8 { return u8(unit(x) * 255.0f64 + 0.5f64) }
+
+func fract(x: f64) -> f64 { return x - math.floor(x) }
+
+// wrap reduces a lattice index to 0..period, including negative ones.
+func wrap(i: i64, period: i64) -> i64 {
+    r := i % period
+    if r < 0i64 { return r + period }
+    return r
+}
+
+// line is how much of a texel px wide is covered by a line of the given
+// half width whose center is d away. Thin lines fade instead of breaking up.
+func line(d: f64, half: f64, px: f64) -> f64 {
+    lo := math.max(d - px * 0.5f64, -half)
+    hi := math.min(d + px * 0.5f64, half)
+    return unit((hi - lo) / px)
+}
+
+// ramp rises from 0 to 1 as x crosses 0, over width or one texel,
+// whichever is larger.
+func ramp(x: f64, width: f64, px: f64) -> f64 {
+    return animation.smoothstep(unit(x / math.max(width, px) + 0.5f64))
+}
+
+// detail fades a pattern of count cycles per tile before it can alias:
+// full strength at four texels a cycle, none at two.
+func detail(count: f64, px: f64) -> f64 {
+    return unit(2.0f64 - 4.0f64 * count * px)
+}
+
+// cloud is smooth noise in 0..1 on a lattice of pu by pv cells that wraps
+// at the edge of the tile.
+func cloud(seed: u64, u: f64, v: f64, pu: i64, pv: i64) -> f64 {
+    x := u * f64(pu)
+    y := v * f64(pv)
+    x0 := math.floor(x)
+    y0 := math.floor(y)
+    ix := wrap(i64(x0), pu)
+    iy := wrap(i64(y0), pv)
+    jx := wrap(ix + 1i64, pu)
+    jy := wrap(iy + 1i64, pv)
+    s := animation.smootherstep(x - x0)
+    t := animation.smootherstep(y - y0)
+    a := math.lerp(noise.lattice_2d(seed, ix, iy), noise.lattice_2d(seed, jx, iy), s)
+    b := math.lerp(noise.lattice_2d(seed, ix, jy), noise.lattice_2d(seed, jx, jy), s)
+    return math.lerp(a, b, t)
+}
+
+func tint(t: edit[Texel], r: f64, g: f64, b: f64, amount: f64) {
+    t.r = math.lerp(t.r, r, amount)
+    t.g = math.lerp(t.g, g, amount)
+    t.b = math.lerp(t.b, b, amount)
+}
+
+func gray(tone: f64, rough: f64, height: f64) -> Texel {
+    return Texel { r: tone, g: tone, b: tone, rough: rough, height: height }
+}

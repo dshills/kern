@@ -1,0 +1,92 @@
+module maps
+import "std/math"
+
+func same(a: Texel, b: Texel) -> bool {
+    e := 0.000001f64
+    return math.abs(a.r - b.r) < e && math.abs(a.g - b.g) < e && math.abs(a.b - b.b) < e && math.abs(a.rough - b.rough) < e && math.abs(a.height - b.height) < e
+}
+
+// A repeated tile puts its last column beside its first. Compare points
+// just inside opposite edges, so a pattern that wraps only at exactly 1
+// still fails.
+func closes(material: Material, seed: u32) {
+    p := painter(material, 512usize, seed)
+    e := 0.00000000001f64
+    for i in 0u32..192u32 {
+        t := (f64(i) + 0.5f64) / 192.0f64
+        expect(same(texel(p, e, t), texel(p, 1.0f64 - e, t)))
+        expect(same(texel(p, t, e), texel(p, t, 1.0f64 - e)))
+    }
+}
+
+func test_solar_closes() { for s in 0u32..2u32 { closes(Material.Solar, s) } }
+func test_blanket_closes() { for s in 0u32..2u32 { closes(Material.Blanket, s) } }
+func test_panel_closes() { for s in 0u32..2u32 { closes(Material.Panel, s) } }
+
+// Crossing a lattice line must not step: the nine nearest domes change there.
+func test_folds_are_continuous() {
+    for s in 0u64..4u64 {
+        f := folds(s, 5u64)
+        for line in 0u32..5u32 {
+            for i in 0u32..50u32 {
+                a := f64(line) / 5.0f64
+                b := f64(i) / 50.0f64
+                e := 0.0000000001f64
+                expect(math.abs(fold(f, a + e, b).height - fold(f, a - e, b).height) < 0.00000001f64)
+                expect(math.abs(fold(f, b, a + e).height - fold(f, b, a - e).height) < 0.00000001f64)
+            }
+        }
+    }
+}
+
+func test_line_coverage() {
+    expect(line(0.0f64, 2.0f64, 1.0f64) == 1.0f64)
+    expect(line(3.0f64, 2.0f64, 1.0f64) == 0.0f64)
+    expect(line(2.0f64, 2.0f64, 1.0f64) == 0.5f64)
+    expect(line(0.0f64, 0.125f64, 1.0f64) == 0.25f64)
+}
+
+func test_sizes() {
+    expect(Bytes(64usize) == 16384usize && Bytes(2048usize) == 16777216usize)
+    for n in [0usize, 1usize, 32usize, 65usize, 768usize, 4096usize] {
+        expect(!ValidSize(n) && Bytes(n) == 0usize)
+    }
+}
+
+func test_errors_write_nothing() {
+    var a: [16384]u8 = zero()
+    var b: [16384]u8 = zero()
+    match Generate(Material.Solar, 63usize, 1u32, a, b) {
+        Ok(done) => expect(false)
+        Err(e) => match e {
+            Size => { }
+            Length => expect(false)
+        }
+    }
+    match Generate(Material.Solar, 64usize, 1u32, a, b[0usize:16380usize]) {
+        Ok(done) => expect(false)
+        Err(e) => match e {
+            Size => expect(false)
+            Length => { }
+        }
+    }
+    for i in 0usize..16384usize { expect(a[i] == 0u8 && b[i] == 0u8) }
+}
+
+func made(r: Result[(), Error]) {
+    match r {
+        Ok(done) => { }
+        Err(e) => expect(false)
+    }
+}
+
+// surfaces.test.mjs covers the other materials and sizes.
+func test_generate_fills_both_maps() {
+    var a: [16384]u8 = zero()
+    var b: [16384]u8 = zero()
+    made(Generate(Material.Panel, 64usize, 7u32, a, b))
+    for i in 0usize..4096usize {
+        expect(a[i * 4usize] > 0u8 && b[i * 4usize + 1usize] > 0u8)
+        expect(a[i * 4usize + 3usize] == 255u8 && b[i * 4usize + 3usize] == 255u8)
+    }
+}

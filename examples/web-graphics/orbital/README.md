@@ -140,10 +140,12 @@ art directed. No remote assets or tracking services are used.
 
 ## Verification
 
-Build both targets first. Run the flight suite, shared host tests and
-browser checks from the repository root.
+Build both flight targets first. From the repository root, build the
+[procedural material maps](surfaces/README.md) and their preview before
+running the flight, surface and browser checks.
 
 ```sh
+node examples/web-graphics/orbital/surfaces/build.mjs
 node --test tests/web-graphics/orbital/*.test.mjs
 npm --prefix examples/web-graphics test
 node tests/web-graphics/orbital/browser.mjs

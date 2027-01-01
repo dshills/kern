@@ -1,0 +1,49 @@
+module maps
+import "std/math"
+import "std/noise"
+
+const cells: f64 = 4.0f64
+
+// Four by four cells with clipped corners on an amber substrate. Sixteen
+// collector traces cross each cell. Three ribbons run the height of the
+// tile and bridge the gaps, as the interconnects of a real string do.
+// Lengths are in cells.
+func solar(p: view[Painter], u: f64, v: f64) -> Texel {
+    px := p.px * cells
+    x := u * cells
+    y := v * cells
+    fx := fract(x)
+    fy := fract(y)
+    cx := math.abs(fx - 0.5f64)
+    cy := math.abs(fy - 0.5f64)
+    edge := math.min(math.min(0.475f64 - cx, 0.475f64 - cy), (0.85f64 - cx - cy) * 0.70710678118654752f64)
+    inside := unit(edge / px + 0.5f64)
+    column := wrap(i64(math.floor(x)), 4i64)
+    row := wrap(i64(math.floor(y)), 4i64)
+    batch := noise.lattice_2d(p.seed + 3u64, column, row)
+    grain := cloud(p.seed + 4u64, u, v, 24i64, 24i64)
+    weave := cloud(p.seed + 5u64, u, v, 64i64, 64i64)
+
+    t := Texel {
+        r: 0.43f64 + 0.07f64 * weave,
+        g: 0.33f64 + 0.06f64 * weave,
+        b: 0.20f64 + 0.04f64 * weave,
+        rough: 0.60f64 + 0.10f64 * weave,
+        height: 0.22f64 + 0.04f64 * weave,
+    }
+    tone := 0.65f64 * batch + 0.35f64 * grain
+    tint(t, 0.045f64 + 0.045f64 * tone, 0.085f64 + 0.085f64 * tone, 0.23f64 + 0.15f64 * tone, inside)
+    t.rough = math.lerp(t.rough, 0.12f64 + 0.06f64 * grain, inside)
+    t.height = math.lerp(t.height, 0.60f64, ramp(edge - 0.012f64, 0.024f64, px))
+
+    trace := line(math.abs(fract(fy * 16.0f64) - 0.5f64) / 16.0f64, 0.0035f64, px) * inside
+    tint(t, 0.52f64, 0.60f64, 0.72f64, 0.75f64 * trace)
+    t.rough = math.lerp(t.rough, 0.30f64, trace)
+    t.height = t.height + 0.05f64 * trace
+
+    ribbon := line(math.abs(fract(fx * 3.0f64) - 0.5f64) / 3.0f64, 0.012f64, px)
+    tint(t, 0.74f64, 0.77f64, 0.80f64, ribbon)
+    t.rough = math.lerp(t.rough, 0.34f64, ribbon)
+    t.height = math.lerp(t.height, 0.74f64, ribbon)
+    return t
+}

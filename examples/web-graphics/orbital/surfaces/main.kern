@@ -1,0 +1,51 @@
+// A standalone Wasm library around maps/. The host owns the memory.
+module surfaces
+import "maps"
+
+func material_of(code: u32) -> Option[maps.Material] {
+    if code == 0u32 { return Some(maps.Material.Solar) }
+    if code == 1u32 { return Some(maps.Material.Blanket) }
+    if code == 2u32 { return Some(maps.Material.Panel) }
+    return None
+}
+
+contract { requires "output points to capacity writable bytes of module memory that nothing else uses during the call" }
+func generate(code: u32, size: u32, seed: u32, output: RawPtr[u8], capacity: u32) -> i32 {
+    map := maps.Bytes(usize(size))
+    if map == 0usize { return -2i32 }
+    match material_of(code) {
+        None => { return -2i32 }
+        Some(material) => {
+            if usize(capacity) < map * 2usize { return -1i32 }
+            unsafe {
+                at := ptr_addr(output)
+                if at == 0usize || map * 2usize > wrapping_sub(0usize, at) { return -2i32 }
+                // Two halves of one region, so they cannot overlap.
+                with albedo := ptr_edit_seq(output, map) {
+                    with relief := ptr_edit_seq(ptr_offset(output, isize(map)), map) {
+                        match maps.Generate(material, usize(size), seed, albedo, relief) {
+                            Ok(done) => { }
+                            Err(e) => { return -2i32 }
+                        }
+                    }
+                }
+            }
+            return i32(map * 2usize)
+        }
+    }
+}
+
+extern "C" func surface_version() -> u32 { return 1u32 }
+
+// surface_bytes is the output size of surface_generate, or 0 for a size it
+// does not accept.
+extern "C" func surface_bytes(size: u32) -> u32 {
+    return u32(maps.Bytes(usize(size)) * 2usize)
+}
+
+// The albedo map fills the first half of the output and the relief map the
+// second. Returns the bytes written, -1 if capacity is too small or -2 if
+// another argument is invalid. Errors write nothing.
+extern "C" func surface_generate(material: u32, size: u32, seed: u32, output: RawPtr[u8], capacity: u32) -> i32 {
+    return generate(material, size, seed, output, capacity)
+}
