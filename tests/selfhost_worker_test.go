@@ -295,11 +295,11 @@ func TestSelfhostDevLLVMWorker(t *testing.T) {
 		}
 	})
 
-	t.Run("large-edit", func(t *testing.T) {
+	largeEdit := func(t *testing.T, jobs, limit int) {
 		dir := t.TempDir()
 		w := newFakeLLVMWorker(t)
 		t.Setenv("KERN_LLVM_WORKER", w.path)
-		t.Setenv("KERN_CODEGEN_JOBS", "2")
+		t.Setenv("KERN_CODEGEN_JOBS", strconv.Itoa(jobs))
 		write := func(delta int) {
 			var src strings.Builder
 			src.WriteString("module app\n")
@@ -323,8 +323,8 @@ func TestSelfhostDevLLVMWorker(t *testing.T) {
 		dev := nativeDev(t, dir, "--stdio", "app.kern")
 		expectWorkerRun(t, dev, "19900", false)
 		first := w.readLog(t)
-		if first.reqs != 32 || len(first.starts) > 2 {
-			t.Fatalf("expected 32 units with at most two workers: %s", first.raw)
+		if first.reqs != 32 || len(first.starts) > limit {
+			t.Fatalf("expected 32 units with at most %d workers: %s", limit, first.raw)
 		}
 		write(1)
 		expectWorkerRun(t, dev, "19901", false)
@@ -332,7 +332,9 @@ func TestSelfhostDevLLVMWorker(t *testing.T) {
 		if edited.reqs != first.reqs+1 || len(edited.starts) != len(first.starts) {
 			t.Fatalf("expected one recompiled unit and no new worker: %s", edited.raw)
 		}
-	})
+	}
+	t.Run("large-edit", func(t *testing.T) { largeEdit(t, 2, 2) })
+	t.Run("large-edit-pool-cap", func(t *testing.T) { largeEdit(t, 16, 8) })
 
 	t.Run("release-manifest", func(t *testing.T) {
 		dir := t.TempDir()

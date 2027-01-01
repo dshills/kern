@@ -4727,3 +4727,46 @@ source shift, checked loop and sum tests passed. The new helper trap
 matched a fresh build including the helper and caller frames. JIT tests
 ran on the M4 and the optional LLD test passed separately on both hosts.
 Go seed checking, bootstrap input hash and Go test package lint passed.
+
+## 2027-01-01 · Eight persistent debug LLVM workers
+
+A krg Page layout edit invalidated 13 units with compile times between
+roughly 4 and 13 ms each on Linux. Giving each scheduling thread its
+own lane for warm LLVM-only jobs helped only a little (45.81 → 44.94 ms,
+ten of twelve pairs). Dropped that trial. Raising the optional LLVM
+pool cap from four to eight permits more concurrent work without changing
+the unit split. Available CPUs, KERN_CODEGEN_JOBS and outstanding jobs
+still bound demand. Clang-only and release builds are unchanged.
+
+Eight alternating structural_edits.py pairs after warmup, fresh checks
+on the first measured apply and revert, verified LLVM worker counts.
+Wall medians in ms. Linux native used LLD, M4 used JIT.
+
+| Applied edit | Linux 4 → 8 | M4 4 → 8 |
+| --- | ---: | ---: |
+| krg body | 16.70 → 17.02 | 17.06 → 16.69 |
+| krg helper | 23.70 → 24.14 | 19.46 → 18.94 |
+| krg field | 45.93 → 33.72 | 30.35 → 23.71 |
+| krg closure | 23.91 → 24.44 | 18.68 → 18.72 |
+| krg new test | 23.79 → 24.01 | 19.36 → 18.63 |
+| Compiler body | 265.93 → 240.83 | 196.28 → 185.10 |
+
+The field edit improved in every pair on both hosts. Small Linux edits
+were slightly slower in these samples. In four separate alternating
+pairs of new sessions, the first compiler test request (one filtered
+test) took 1017.32 → 642.22 ms Linux and 575.90 → 394.73 ms M4.
+Initial krg took 107.99 → 102.26 and 98.86 → 99.58 respectively.
+
+After one edit, summed Linux proportional set size from smaps_rollup for
+LLVM children alone rose from 73 to 110 MiB on krg and 107 to 177 MiB
+on the compiler. A second sweep of eight versus twelve workers improved
+field edits 33.30 → 29.98 ms on Linux and 24.03 → 21.35 on M4, but barely
+changed compiler body edits (241.13 → 240.47 and 175.65 → 175.37).
+Twelve took 240 MiB on the compiler and 142 MiB on krg. Keep eight.
+For memory-sensitive sessions set KERN_CODEGEN_JOBS=4.
+
+Both hosts reproduced the release compiler byte for byte. LLVM worker,
+LLD, object, source location, structural edit and warm versus fresh reuse
+tests passed. The worker tests exercise the two-job override and the
+eight-worker ceiling, including a one-unit follow-up with no new process.
+Go seed checking and test package lint passed.

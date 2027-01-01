@@ -229,8 +229,9 @@ positions, so moving one in its file also recompiles its object.
 compilers on such edits and checks that their replies agree.
 
 Use an absolute path to a trusted worker. Each application or test session
-starts helpers on demand and retains up to four until the session closes.
-Set `KERN_CODEGEN_JOBS=1` to limit each pool to one. Clang still handles C
+starts helpers on demand and retains up to eight until the session closes.
+To limit memory use, set `KERN_CODEGEN_JOBS=4` for the previous limit or
+`KERN_CODEGEN_JOBS=1` to limit each pool to one. Clang still handles C
 and link preparation. If a helper fails or takes over 15 seconds to reply,
 Kern retries that unit with Clang and retires the failed helper.
 Unset `KERN_LLVM_WORKER` to disable the feature. Release builds and

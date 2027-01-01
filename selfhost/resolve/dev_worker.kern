@@ -119,7 +119,7 @@ impl DevObjects {
         path := dev_worker_path()
         if path.len() == 0usize { return }
         // Bound retained LLVM state even on large machines.
-        while self.workers.len() < jobs && self.workers.len() < 4usize {
+        while self.workers.len() < jobs && self.workers.len() < 8usize {
             lane := CompilerLane { executable: str.String.from(path.as_view()), live: Vec[CompilerChild].new(), emitted: 0usize }
             self.workers.push(Mutex[CompilerLane].new(lane))
         }
