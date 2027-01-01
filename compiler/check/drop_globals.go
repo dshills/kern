@@ -8,7 +8,30 @@ import (
 )
 
 func (f *fn) tracksDrops() bool {
-	return len(f.c.effects.destructors) != 0 || f.c.graph != nil && len(f.c.graph.destructors) != 0
+	return len(f.c.effects.destructors) != 0 || len(f.c.effects.boundDrops) != 0 || f.c.graph != nil && len(f.c.graph.destructors) != 0
+}
+
+// Keep methods selected by concrete type arguments off the shared
+// destructor node. Two instantiations may touch different globals.
+type boundDrop struct {
+	owner *resolve.Named
+	node  *callNode
+}
+
+func (g *callGraph) boundDrop(v *resolve.Named) *callNode {
+	for _, d := range g.boundDrops {
+		if resolve.Identical(d.owner, v) {
+			return d.node
+		}
+	}
+	targets := g.methods(v, nil, false)
+	if len(targets) == 0 {
+		return nil
+	}
+	n := g.node()
+	n.calls(targets...)
+	g.boundDrops = append(g.boundDrops, boundDrop{v, n})
+	return n
 }
 
 // Dropping an owned value is an implicit call. Borrowed projections and
@@ -55,9 +78,18 @@ func (f *fn) dropFields(t resolve.Type, pos ast.Pos, depth map[*resolve.TypeDecl
 			if g != nil {
 				if f.graphNode != nil {
 					f.graphNode.calls(g.destructors[d])
+					if len(v.Args) != 0 && g.destructors[d] != nil {
+						f.graphNode.calls(g.boundDrop(v))
+					}
 				}
 			} else {
 				f.destructorAccess(f.c.effects.destructors[d], pos)
+				for _, spec := range f.c.effects.boundDrops {
+					if resolve.Identical(spec.owner, v) {
+						f.destructorAccess(spec.node.accs, pos)
+						break
+					}
+				}
 			}
 		}
 		for _, field := range v.Decl.Fields {

@@ -74,6 +74,7 @@ type callGraph struct {
 	funcs       map[*resolve.FuncDecl]*callNode
 	closures    map[*ast.ClosureExpr]*callNode
 	destructors map[*ast.Destructor]*callNode
+	boundDrops  []boundDrop
 	params      map[*resolve.Symbol]*callNode // by-value function parameters
 	sites       map[*ast.CallExpr]*callNode
 	releases    map[*ast.CallExpr]*callNode // what runs when the result's access ends
@@ -93,6 +94,7 @@ func (g *callGraph) node() *callNode {
 type callEffects struct {
 	calls, releases map[*ast.CallExpr][]*access
 	destructors     map[*ast.Destructor][]*access
+	boundDrops      []boundDrop
 	paramDrops      map[*resolve.TypeParamType][]*access
 }
 
@@ -249,6 +251,12 @@ func (g *callGraph) solve() callEffects {
 				out.destructors = map[*ast.Destructor][]*access{}
 			}
 			out.destructors[d] = n.accs
+		}
+	}
+	for _, d := range g.boundDrops {
+		if len(d.node.accs) != 0 {
+			// Keep the solved accesses, not the call graph.
+			out.boundDrops = append(out.boundDrops, boundDrop{d.owner, &callNode{accs: d.node.accs}})
 		}
 	}
 	return out
