@@ -1,0 +1,421 @@
+// std/tls: TLS 1.2 and 1.3 streams over std/net's TCP connections, for
+// hosted native programs. Imported with `import "std/tls"`.
+//
+// The protocol and the cryptography are OpenSSL's (3.0 or later), reached
+// through the C bridge in extras/tls. OpenSSL is not part of an ordinary
+// Kern build: a program that uses this module must be linked with the bridge,
+// libssl and libcrypto (docs/tls.md). The interpreter has no bridge to C, so
+// the first call of this module traps there.
+//
+// A client always verifies the server: its certificate must lead to a trusted
+// root, be in date and name the host the program asked for. There is no way
+// to turn that off. A server does not ask its clients for a certificate.
+//
+// A TlsStream is an io.Reader and an io.Writer, so whatever reads and writes
+// those works over TLS. As in std/net, a call blocks until it completes, and
+// the `_timeout` forms wait at most their duration. Every type here may move
+// to another thread.
+module tls
+import "std/io"
+import "std/net"
+import "std/time"
+
+// The bridge (extras/tls/kern_tls.h). A count, or a negative errno value, or
+// io.timed_out(), or one of the three numbers below.
+extern "C" func kern_tls_ctx_new(server: bool) -> RawPtr[u8]
+extern "C" func kern_tls_ctx_free(c: RawPtr[u8])
+extern "C" func kern_tls_ctx_error(c: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_tls_ctx_trust_default(c: RawPtr[u8]) -> bool
+extern "C" func kern_tls_ctx_trust_pem(c: RawPtr[u8], pem: RawPtr[u8], n: usize) -> bool
+extern "C" func kern_tls_ctx_identity(c: RawPtr[u8], chain: RawPtr[u8], chain_n: usize, key: RawPtr[u8], key_n: usize) -> bool
+extern "C" func kern_tls_conn_new(c: RawPtr[u8], fd: i32, host: RawPtr[u8], host_n: usize) -> RawPtr[u8]
+extern "C" func kern_tls_conn_free(k: RawPtr[u8])
+extern "C" func kern_tls_conn_error(k: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_tls_conn_version(k: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_tls_conn_plain(k: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_tls_conn_unsent(k: RawPtr[u8]) -> usize
+extern "C" func kern_tls_handshake(k: RawPtr[u8], ns: u64, timed: bool) -> i64
+extern "C" func kern_tls_read(k: RawPtr[u8], n: usize, ns: u64, timed: bool) -> i64
+extern "C" func kern_tls_write(k: RawPtr[u8], n: usize, ns: u64, timed: bool) -> i64
+extern "C" func kern_tls_flush(k: RawPtr[u8], ns: u64, timed: bool) -> i64
+extern "C" func kern_tls_shutdown(k: RawPtr[u8], ns: u64, timed: bool) -> i64
+extern "C" func kern_tls_wipe(p: RawPtr[u8], n: usize)
+extern "C" func kern_tls_text_len(s: RawPtr[u8]) -> usize
+
+// KERN_TLS_CERTIFICATE, KERN_TLS_PROTOCOL and KERN_TLS_TRUNCATED, and the
+// bridge's buffer size, KERN_TLS_PLAIN.
+const CERTIFICATE: i64 = -4294967297i64
+const PROTOCOL: i64 = -4294967298i64
+const TRUNCATED: i64 = -4294967299i64
+const PLAIN: usize = 16384usize
+
+// ---- errors ----
+
+// TlsErrKind is why settings were refused or a stream could not be opened.
+// Settings: the certificates, the key or the host name cannot be used.
+// Certificate: the server's certificate is not trusted, is out of date or is
+// for another name. TimedOut: the duration passed. Truncated: the peer closed
+// the connection during the handshake. Protocol: any other TLS failure, such
+// as a peer that does not speak TLS, or that refused this side. Io: the file
+// or the socket failed.
+union TlsErrKind { Settings; Certificate; TimedOut; Truncated; Protocol; Io(err: io.IoErr) }
+
+// TlsErr is a failure with its reason in words, for a log.
+struct TlsErr { kind: TlsErrKind; reason: Vec[u8] }
+
+func failure(kind: own TlsErrKind, reason: view[]u8) -> TlsErr {
+    text := Vec[u8].new()
+    text.extend(reason)
+    return TlsErr { kind: kind, reason: text }
+}
+
+contract { requires "s is a NUL-terminated string that is not changed during the call" }
+func text_of(s: RawPtr[u8]) -> Vec[u8] {
+    text := Vec[u8].new()
+    unsafe { text.extend(ptr_view_seq(s, kern_tls_text_len(s))) }
+    return text
+}
+
+// stream_err is the IoErr of a call on an open stream: the system's error, or
+// kind ConnectionAborted for a stream that was cut short and Other for a TLS
+// failure (TlsStream.last_error has the reason).
+func stream_err(r: i64) -> io.IoErr {
+    if r == TRUNCATED { return io.error_of(io.ErrKind.ConnectionAborted) }
+    if r <= io.timed_out() { return io.error_of(io.ErrKind.Other) }
+    return io.neg(r)
+}
+
+// ---- bytes for C ----
+
+// Block is a copy of some bytes at an address C can be given, wiped when it is
+// destroyed since it may hold a private key.
+struct Block nocopy { p: RawPtr[u8]; n: usize }
+
+impl Block {
+    contract { ensures "p addresses max(n, 1) bytes owned by the Block, the first n initialized" }
+    func of(data: view[]u8) -> Block {
+        n := len(data)
+        var room: usize = n
+        if room == 0usize { room = 1usize }
+        p := heap_alloc(room, 1usize)
+        unsafe { ptr_store_seq(p, data) }
+        return Block { p: p, n: n }
+    }
+    contract { invariant "p is null (after release) or addresses max(n, 1) bytes allocated by of" }
+    func release(edit self) {
+        var room: usize = self.n
+        if room == 0usize { room = 1usize }
+        unsafe {
+            if ptr_addr(self.p) == 0usize { return }
+            kern_tls_wipe(self.p, self.n)
+            heap_free(self.p, room, 1usize)
+            self.p = ptr_null[u8]()
+        }
+    }
+    destructor(edit self) { self.release() }
+}
+
+// ---- settings ----
+
+// Context owns one of the bridge's contexts.
+struct Context nocopy { c: RawPtr[u8] }
+// A context is changed only while it is being made. After that OpenSSL reads
+// it, and counts its references atomically.
+unsafe assert Send for Context
+unsafe assert Share for Context
+
+impl Context {
+    contract { ensures "c is null or a context owned by the result" }
+    func new(server: bool) -> Context { unsafe { return Context { c: kern_tls_ctx_new(server) } } }
+
+    contract { invariant "c is null or a live context; the bridge accepts both" }
+    func trust_system(edit self) -> Result[(), TlsErr] {
+        unsafe { return self.outcome(kern_tls_ctx_trust_default(self.c)) }
+    }
+    contract { invariant "c is null or a live context; the bridge accepts both and copies the text" }
+    func trust(edit self, pem: view[]u8) -> Result[(), TlsErr] {
+        text := Block.of(pem)
+        unsafe { return self.outcome(kern_tls_ctx_trust_pem(self.c, text.p, text.n)) }
+    }
+    contract { invariant "c is null or a live context; the bridge accepts both and copies the text" }
+    func identify(edit self, chain: view[]u8, key: view[]u8) -> Result[(), TlsErr] {
+        a := Block.of(chain)
+        b := Block.of(key)
+        unsafe { return self.outcome(kern_tls_ctx_identity(self.c, a.p, a.n, b.p, b.n)) }
+    }
+    contract { invariant "c is null or a live context, whose reason is NUL-terminated" }
+    func outcome(view self, ok: bool) -> Result[(), TlsErr] {
+        if ok { return Ok(()) }
+        unsafe { return Err(TlsErr { kind: Settings, reason: text_of(kern_tls_ctx_error(self.c)) }) }
+    }
+
+    contract { invariant "c is null or a live context freed only here; connections hold their own reference to its settings" }
+    func release(edit self) {
+        unsafe {
+            kern_tls_ctx_free(self.c)
+            self.c = ptr_null[u8]()
+        }
+    }
+    destructor(edit self) { self.release() }
+}
+
+func read_pem(path: view[]u8) -> Result[Vec[u8], TlsErr] {
+    match io.read_file(path) {
+        Ok(data) => { return Ok(data) }
+        Err(e) => { return Err(failure(Io(e), "cannot read the file")) }
+    }
+}
+
+// ClientConfig says which certificate authorities a client trusts. One may be
+// shared by any number of connections and threads.
+struct ClientConfig nocopy { ctx: Context }
+
+impl ClientConfig {
+    // system trusts OpenSSL's default store, which the environment variables
+    // SSL_CERT_FILE and SSL_CERT_DIR replace. When that store is missing or
+    // empty nothing is trusted and every connection fails.
+    func system() -> Result[ClientConfig, TlsErr] {
+        ctx := Context.new(false)
+        ctx.trust_system()?
+        return Ok(ClientConfig { ctx: ctx })
+    }
+
+    // with_ca trusts only the certificates in a PEM text, and not the default
+    // store: for a private authority, or a test.
+    func with_ca(pem: view[]u8) -> Result[ClientConfig, TlsErr] {
+        ctx := Context.new(false)
+        ctx.trust(pem)?
+        return Ok(ClientConfig { ctx: ctx })
+    }
+
+    // with_ca_file is with_ca for the text of a file.
+    func with_ca_file(path: view[]u8) -> Result[ClientConfig, TlsErr] {
+        pem := read_pem(path)?
+        return ClientConfig.with_ca(pem.as_view())
+    }
+}
+
+// ServerConfig is who a server is: its certificate and private key. One may be
+// shared by any number of connections and threads.
+struct ServerConfig nocopy { ctx: Context }
+
+impl ServerConfig {
+    // new takes the server's certificate, followed by any intermediate ones,
+    // and its private key, each a PEM text. An encrypted key is an error.
+    func new(chain: view[]u8, key: view[]u8) -> Result[ServerConfig, TlsErr] {
+        ctx := Context.new(true)
+        ctx.identify(chain, key)?
+        return Ok(ServerConfig { ctx: ctx })
+    }
+
+    // from_files is new for the texts of two files.
+    func from_files(chain_path: view[]u8, key_path: view[]u8) -> Result[ServerConfig, TlsErr] {
+        chain := read_pem(chain_path)?
+        key := read_pem(key_path)?
+        return ServerConfig.new(chain.as_view(), key.as_view())
+    }
+}
+
+// ---- streams ----
+
+// TlsStream is one end of an open TLS connection. Destroying it sends the
+// peer the end of the stream if the socket takes that at once, and closes the
+// connection; call shutdown first to be sure that everything was sent.
+//
+// As with any TCP connection, closing one with unread bytes waiting can make
+// the system discard what was just sent. Read to the end after shutdown when
+// the peer must get every byte.
+struct TlsStream nocopy { k: RawPtr[u8]; sock: net.TcpStream }
+// The connection belongs to this value alone and OpenSSL ties it to no thread.
+unsafe assert Send for TlsStream
+
+// connect makes a TLS connection to the server called host over sock, which
+// it takes over. host is a DNS name or an IP address in text, and the server's
+// certificate must name it.
+func connect(cfg: view[ClientConfig], sock: own net.TcpStream, host: view[]u8) -> Result[TlsStream, TlsErr] {
+    return open(cfg.ctx, sock, host, 0u64, false)
+}
+
+// connect_timeout is connect waiting at most d: kind TimedOut after that.
+func connect_timeout(cfg: view[ClientConfig], sock: own net.TcpStream, host: view[]u8, d: time.Duration) -> Result[TlsStream, TlsErr] {
+    return open(cfg.ctx, sock, host, d.ns, true)
+}
+
+// accept makes a TLS connection with the client at the other end of sock,
+// which it takes over. A client that says nothing holds it up for good: a
+// server on an open network should use accept_timeout.
+func accept(cfg: view[ServerConfig], sock: own net.TcpStream) -> Result[TlsStream, TlsErr] {
+    return open(cfg.ctx, sock, "", 0u64, false)
+}
+
+// accept_timeout is accept waiting at most d: kind TimedOut after that.
+func accept_timeout(cfg: view[ServerConfig], sock: own net.TcpStream, d: time.Duration) -> Result[TlsStream, TlsErr] {
+    return open(cfg.ctx, sock, "", d.ns, true)
+}
+
+contract {
+    invariant "the stream owns the socket the connection borrows, and frees the connection first"
+    ensures "a stream is returned only after its handshake, with the server verified when it is a client's"
+}
+func open(ctx: view[Context], sock: own net.TcpStream, host: view[]u8, ns: u64, timed: bool) -> Result[TlsStream, TlsErr] {
+    name := Block.of(host)
+    fd := sock.descriptor()
+    unsafe {
+        s := TlsStream { k: kern_tls_conn_new(ctx.c, fd, name.p, name.n), sock: sock }
+        r := kern_tls_handshake(s.k, ns, timed)
+        if r == 0i64 { return Ok(s) }
+        reason := s.last_error()
+        if r == io.timed_out() { return Err(TlsErr { kind: TimedOut, reason: reason }) }
+        if r == CERTIFICATE { return Err(TlsErr { kind: Certificate, reason: reason }) }
+        if r == PROTOCOL { return Err(TlsErr { kind: Protocol, reason: reason }) }
+        if r == TRUNCATED { return Err(TlsErr { kind: Truncated, reason: reason }) }
+        e := io.neg(r)
+        match io.kind(e) {
+            InvalidInput => { return Err(TlsErr { kind: Settings, reason: reason }) }
+            _ => { return Err(TlsErr { kind: Io(e), reason: reason }) }
+        }
+    }
+}
+
+impl io.Reader for TlsStream {
+    // read receives at most len(buf) bytes, and at most 16,384, and returns
+    // how many: 0 when the peer has ended the stream, or for an empty buf. A
+    // connection that closes without ending the stream is an error of kind
+    // ConnectionAborted, since someone may have cut it.
+    func read(edit self, buf: edit[]u8) -> Result[usize, io.IoErr] {
+        r := self.receive(buf, 0u64, false)
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(usize(r))
+    }
+}
+
+impl io.Writer for TlsStream {
+    // write sends at most len(data) bytes, and at most 16,384, and returns
+    // how many, waiting until the system has taken them.
+    func write(edit self, data: view[]u8) -> Result[usize, io.IoErr] {
+        r := self.transmit(data, 0u64, false)
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(usize(r))
+    }
+    // flush sends what a write_timeout took but could not send in time.
+    func flush(edit self) -> Result[(), io.IoErr] {
+        r := self.push(0u64, false)
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(())
+    }
+}
+
+// A Poller can watch a stream's socket, with care: bytes the stream has
+// already taken from the socket are not reported. After a report, and after
+// the handshake, call read_timeout with a duration of zero until it is None,
+// and watch for writing while unsent is not 0.
+impl net.Source for TlsStream { func descriptor(view self) -> i32 { return self.sock.descriptor() } }
+
+impl TlsStream {
+    // read_timeout is read waiting at most d: None when no bytes arrived in
+    // that time. A duration of zero never waits.
+    func read_timeout(edit self, buf: edit[]u8, d: time.Duration) -> Result[Option[usize], io.IoErr] {
+        r := self.receive(buf, d.ns, true)
+        if r == io.timed_out() { return Ok(None) }
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(Some(usize(r)))
+    }
+
+    // write_all sends all of data.
+    func write_all(edit self, data: view[]u8) -> Result[(), io.IoErr] { return io.write_to(self, data) }
+
+    // write_timeout is write waiting at most d. None means that none of data
+    // was taken, as earlier bytes are still waiting to be sent. Some(n) means
+    // that the first n bytes were: do not write them again, even if the
+    // duration passed before they were all sent. unsent says whether any are
+    // waiting, and every later call, or flush, sends them.
+    func write_timeout(edit self, data: view[]u8, d: time.Duration) -> Result[Option[usize], io.IoErr] {
+        r := self.transmit(data, d.ns, true)
+        if r == io.timed_out() { return Ok(None) }
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(Some(usize(r)))
+    }
+
+    // flush_timeout is flush waiting at most d: whether everything was sent.
+    func flush_timeout(edit self, d: time.Duration) -> Result[bool, io.IoErr] {
+        r := self.push(d.ns, true)
+        if r == io.timed_out() { return Ok(false) }
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(true)
+    }
+
+    // shutdown ends this side of the stream: the peer reads its end, a later
+    // write is an error of kind BrokenPipe, and this side can go on reading.
+    func shutdown(edit self) -> Result[(), io.IoErr] {
+        r := self.finish(0u64, false)
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(())
+    }
+
+    // shutdown_timeout is shutdown waiting at most d: whether everything,
+    // the end included, was sent. flush_timeout sends the rest.
+    func shutdown_timeout(edit self, d: time.Duration) -> Result[bool, io.IoErr] {
+        r := self.finish(d.ns, true)
+        if r == io.timed_out() { return Ok(false) }
+        if r < 0i64 { return Err(stream_err(r)) }
+        return Ok(true)
+    }
+
+    // unsent is how many encrypted bytes wait for the socket to take them,
+    // and 0 once sending has failed, which the next write reports.
+    contract { invariant "k is null or this stream's live connection" }
+    func unsent(view self) -> usize { unsafe { return kern_tls_conn_unsent(self.k) } }
+
+    // version names the protocol agreed on, "TLSv1.3" or "TLSv1.2".
+    contract { invariant "k is null or this stream's live connection" }
+    func version(view self) -> Vec[u8] { unsafe { return text_of(kern_tls_conn_version(self.k)) } }
+
+    // last_error says in words why TLS or the socket ended this connection,
+    // and is empty while neither has.
+    contract { invariant "k is null or this stream's live connection" }
+    func last_error(view self) -> Vec[u8] { unsafe { return text_of(kern_tls_conn_error(self.k)) } }
+
+    // peer_addr and local_addr are the addresses of the two ends.
+    func peer_addr(view self) -> Result[net.SocketAddr, io.IoErr] { return self.sock.peer_addr() }
+    func local_addr(view self) -> Result[net.SocketAddr, io.IoErr] { return self.sock.local_addr() }
+
+    contract { invariant "k is null, for which a read fails, or this stream's live connection, whose buffer holds the r <= PLAIN bytes read" }
+    func receive(edit self, buf: edit[]u8, ns: u64, timed: bool) -> i64 {
+        unsafe {
+            r := kern_tls_read(self.k, len(buf), ns, timed)
+            if r > 0i64 {
+                with got := ptr_view_seq(kern_tls_conn_plain(self.k), usize(r)) {
+                    for i in 0usize..len(got) { buf[i] = got[i] }
+                }
+            }
+            return r
+        }
+    }
+
+    contract { invariant "k is null, for which a write fails, or this stream's live connection, whose buffer has room for PLAIN bytes" }
+    func transmit(edit self, data: view[]u8, ns: u64, timed: bool) -> i64 {
+        var n: usize = len(data)
+        if n > PLAIN { n = PLAIN }
+        unsafe {
+            if ptr_addr(self.k) != 0usize { ptr_store_seq(kern_tls_conn_plain(self.k), data[0usize:n]) }
+            return kern_tls_write(self.k, n, ns, timed)
+        }
+    }
+
+    contract { invariant "k is null or this stream's live connection" }
+    func push(edit self, ns: u64, timed: bool) -> i64 { unsafe { return kern_tls_flush(self.k, ns, timed) } }
+
+    contract { invariant "k is null or this stream's live connection" }
+    func finish(edit self, ns: u64, timed: bool) -> i64 { unsafe { return kern_tls_shutdown(self.k, ns, timed) } }
+
+    // The connection goes first, while its socket is open; the socket is
+    // closed after this, as the stream's other field.
+    contract { invariant "k is null or this stream's live connection, freed only here" }
+    func release(edit self) {
+        unsafe {
+            kern_tls_conn_free(self.k)
+            self.k = ptr_null[u8]()
+        }
+    }
+    destructor(edit self) { self.release() }
+}

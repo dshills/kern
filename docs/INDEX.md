@@ -20,7 +20,9 @@ compiler for the evidence you need to review a change.
   destruction and initialization. [Capabilities](capabilities.md) covers
   `needs`, `provide` and per-module restrictions in `kern.mod`.
 - **Libraries.** Browse the [prelude and modules](stdlib.md), the
-  [regular expression reference](regex.md) or the [library source](../std/).
+  [regular expression reference](regex.md), [TLS streams](tls.md),
+  [SQLite](sqlite.md), [compression](compress.md), [ZIP archives](zip.md),
+  [arbitrary-precision integers](bigint.md) or the [library source](../std/).
 - **Testing.** Start with [unit and trap tests](../examples/testing/stack/stack_test.kern).
   Add [properties](dev.md#property-tests), [custom generators](generators.md)
   or [stateful models](stateful-testing.md). Try [coverage guidance](dev.md#coverage-guided-testing)

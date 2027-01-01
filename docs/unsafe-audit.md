@@ -266,6 +266,13 @@ a type that is not `Send` refused across threads, and
 exchanges the elements' bytes, so no value is duplicated or lost and no
 destructor runs (`tests/run/swap_at.kern`, with a move-only element type).
 
+## TLS bridge (`std/tls.kern`)
+
+The [TLS adapter](tls.md) owns the TCP stream and passes its descriptor
+to the native bridge. The bridge borrows the descriptor and owns the
+OpenSSL state. Kern copies data across the C boundary. Run
+`extras/tls/tests/run.sh` for local handshake, transfer and closure tests.
+
 ## SQLite bridge (`std/sqlite.kern`)
 
 The [SQLite module](sqlite.md) calls `extras/sqlite/sqlite_bridge.c` through

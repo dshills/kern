@@ -6,7 +6,7 @@ front="$root/dist/bootstrap/kern-self"
 if [[ ! -x $front ]]; then front="$root/dist/bootstrap/kern-front"; fi
 front=${KERN_FRONT:-"$front"}
 if [[ $# -lt 2 || $1 != -o || -z $2 ]]; then
-    echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sqlite] [--sanitize=address|thread] [FILE...]' >&2
+    echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sqlite] [--tls] [--sanitize=address|thread] [FILE...]' >&2
     exit 2
 fi
 output=$2
@@ -19,6 +19,7 @@ emitter=emit-llvm
 level=-O0
 sanitizer=
 sqlite=0
+tls=0
 runtime_flags=(-fno-omit-frame-pointer)
 sources=("$root/runtime/hosted/src/kern_rt.c")
 front_flags=(--std "$root/std")
@@ -28,6 +29,7 @@ while (( $# )); do
         --test-hooks) runtime_flags+=(-DKERN_TEST_HOOKS) ;;
         --release) level=-O2; front_flags+=(--release); runtime_flags+=(-DKERN_RELEASE) ;;
         --stack-bytes=*) front_flags+=("$1") ;;
+        --tls) tls=1 ;;
         --sqlite) sqlite=1 ;;
         --c-source=*)
             source_file=${1#*=}
@@ -44,6 +46,15 @@ while (( $# )); do
     esac
     shift
 done
+if (( tls )); then
+    if ! pkg-config --atleast-version=3.0 openssl; then
+        echo 'The --tls option requires pkg-config and OpenSSL 3.0 or newer.' >&2
+        exit 2
+    fi
+    flags=$(pkg-config --cflags --libs openssl)
+    read -r -a tls_flags <<< "$flags"
+    sources+=("$root/extras/tls/kern_tls.c" "${tls_flags[@]}")
+fi
 if (( sqlite )); then
     sources+=("$root/extras/sqlite/sqlite_bridge.c")
     if command -v pkg-config >/dev/null && pkg-config --exists sqlite3; then

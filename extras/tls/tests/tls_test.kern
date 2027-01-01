@@ -1,0 +1,517 @@
+// The tests of std/tls, run by run.sh: tls_test CERTS MODE. The server and
+// the client of each test are two threads joined by 127.0.0.1.
+module tls_test
+import "std/io"
+import "std/net"
+import "std/str"
+import "std/time"
+import "std/tls"
+
+const BIG: usize = 1000003usize
+
+func pattern(i: usize) -> u8 { return truncate[u8]((i * 7usize + i / 251usize) % 256usize) }
+
+// ---- checks ----
+
+struct Tally { passed: u32; failed: u32 }
+
+func check(t: edit[Tally], what: view[]u8, ok: bool) {
+    if ok {
+        t.passed = t.passed + 1u32
+        return
+    }
+    t.failed = t.failed + 1u32
+    print_str("FAILED ")
+    print_str(what)
+    println()
+}
+
+func text(s: view[]u8) -> Vec[u8] {
+    v := Vec[u8].new()
+    v.extend(s)
+    return v
+}
+
+func contains(s: view[]u8, part: view[]u8) -> bool {
+    match str.find(s, part) {
+        Some(at) => { return true }
+        None => { return false }
+    }
+}
+
+func kind_name(k: view[tls.TlsErrKind]) -> Vec[u8] {
+    match k {
+        Settings => { return text("settings") }
+        Certificate => { return text("certificate") }
+        TimedOut => { return text("timed out") }
+        Truncated => { return text("truncated") }
+        Protocol => { return text("protocol") }
+        Io(e) => { return text("io") }
+    }
+}
+
+// refused checks that a result is an error of a kind whose reason holds a text.
+func refused[T](t: edit[Tally], what: view[]u8, r: own Result[T, tls.TlsErr], kind: view[]u8, reason: view[]u8) {
+    match r {
+        Ok(s) => check(t, what, false)
+        Err(e) => {
+            name := kind_name(e.kind)
+            ok := str.equal(name.as_view(), kind) && contains(e.reason.as_view(), reason)
+            check(t, what, ok)
+            if !ok {
+                print_str("  got ")
+                print_str(name.as_view())
+                print_str(": ")
+                print_str(e.reason.as_view())
+                println()
+            }
+        }
+    }
+}
+
+// ---- servers ----
+
+// Act is what a server does after its handshake.
+union Act { Echo; Leave; Cut; Quiet; Plain; Mute; Slow }
+
+func path(dir: view[]u8, name: view[]u8, suffix: view[]u8) -> Vec[u8] {
+    p := Vec[u8].new()
+    p.extend(dir)
+    p.extend("/")
+    p.extend(name)
+    p.extend(suffix)
+    return p
+}
+
+func server_config(dir: view[]u8, name: view[]u8) -> Result[tls.ServerConfig, tls.TlsErr] {
+    chain := path(dir, name, ".pem")
+    var key: Vec[u8] = path(dir, name, ".key")
+    if str.equal(name, "incomplete") { key = path(dir, "chained", ".key") }
+    return tls.ServerConfig.from_files(chain.as_view(), key.as_view())
+}
+
+// serve answers one connection and returns whether all went as it should,
+// which for a client that refuses the server is a failed handshake.
+func serve(l: own net.TcpListener, dir: own Vec[u8], name: own Vec[u8], act: Act) -> bool {
+    match serve_one(l, dir.as_view(), name.as_view(), act) {
+        Ok(ok) => { return ok }
+        Err(e) => { return false }
+    }
+}
+
+func serve_one(l: edit[net.TcpListener], dir: view[]u8, name: view[]u8, act: Act) -> Result[bool, io.IoErr] {
+    sock := l.accept()?
+    var buf: [5000]u8 = zero()
+    match act {
+        Plain => {
+            sock.write_all("220 this is not a TLS server\r\n")?
+            n := sock.read(buf)?
+            return Ok(true)
+        }
+        Mute => {
+            // takes the ClientHello and never answers
+            while sock.read(buf)? > 0usize { }
+            return Ok(true)
+        }
+        _ => { }
+    }
+    match server_config(dir, name) {
+        Err(e) => { return Ok(false) }
+        Ok(cfg) => {
+            match tls.accept_timeout(cfg, sock, time.seconds(20u64)) {
+                Err(e) => { return Ok(false) }
+                Ok(s) => { return converse(s, act) }
+            }
+        }
+    }
+}
+
+// twin is the socket under a stream, by way of a second descriptor: the
+// module gives no other way to reach past TLS.
+func twin(s: view[tls.TlsStream]) -> Result[net.TcpStream, io.IoErr] {
+    match net.UnixStream.pair()? {
+        Ends(a, b) => {
+            var buf: [1]u8 = zero()
+            n := a.send_with("x", s)?
+            match b.recv_with(buf)? {
+                Bytes(m) => { return Err(io.error_of(io.ErrKind.Unsupported)) }
+                WithDescriptor(m, d) => { return d.into_tcp_stream() }
+            }
+        }
+    }
+}
+
+func converse(s: edit[tls.TlsStream], act: Act) -> Result[bool, io.IoErr] {
+    var buf: [5000]u8 = zero()
+    match act {
+        Echo => {
+            all := Vec[u8].new()
+            n := io.read_to_end(s, all)?
+            s.write_all(all.as_view())?
+            s.shutdown()?
+        }
+        // destroys the stream with no shutdown of its own
+        Leave => s.write_all("bye")?
+        Cut => {
+            // ends the TCP stream under TLS, as an attacker could
+            s.write_all("half a mess")?
+            sock := twin(s)?
+            sock.shutdown(net.Shutdown.Write)?
+            while s.read(buf)? > 0usize { }
+        }
+        Quiet => {
+            n := s.read(buf)?
+            time.sleep(time.millis(150u64))
+            s.write_all("late")?
+            s.shutdown()?
+        }
+        Slow => {
+            // reads nothing for a while, then checks every byte
+            time.sleep(time.millis(300u64))
+            at := 0usize
+            while true {
+                n := s.read(buf)?
+                if n == 0usize { break }
+                for i in 0usize..n {
+                    if buf[i] != pattern(at + i) { return Ok(false) }
+                }
+                at = at + n
+            }
+            var rec: [8]u8 = zero()
+            store_be[u64](rec, 0usize, u64(at))
+            s.write_all(rec)?
+            s.shutdown()?
+        }
+        _ => { }
+    }
+    return Ok(true)
+}
+
+func listen() -> Result[net.TcpListener, io.IoErr] { return net.TcpListener.bind(net.loopback_v4(0u16)) }
+
+func start(l: own net.TcpListener, dir: view[]u8, name: view[]u8, act: Act) -> Result[Thread[bool], io.IoErr] {
+    match thread.spawn(serve, l, text(dir), text(name), act) {
+        Ok(t) => { return Ok(t) }
+        Err(e) => { return Err(io.error_of(io.ErrKind.OutOfMemory)) }
+    }
+}
+
+// ---- tests ----
+
+func dial(cfg: view[tls.ClientConfig], at: net.SocketAddr, host: view[]u8) -> Result[tls.TlsStream, tls.TlsErr] {
+    match net.TcpStream.connect(at) {
+        Ok(sock) => { return tls.connect_timeout(cfg, sock, host, time.seconds(20u64)) }
+        Err(e) => { return Err(tls.TlsErr { kind: tls.TlsErrKind.Io(e), reason: text("tcp connect") }) }
+    }
+}
+
+// accepted checks that a client reaches a server by a name and that text
+// crosses both ways.
+func accepted(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig], name: view[]u8, host: view[]u8, what: view[]u8) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, name, Echo)?
+    match dial(cfg, at, host) {
+        Ok(s) => {
+            s.write_all("hello over TLS")?
+            s.shutdown()?
+            back := Vec[u8].new()
+            n := io.read_to_end(s, back)?
+            check(t, what, str.equal(back.as_view(), "hello over TLS"))
+        }
+        Err(e) => {
+            check(t, what, false)
+            print_str(e.reason.as_view())
+            println()
+        }
+    }
+    check(t, "the server finished", srv.join())
+    return Ok(())
+}
+
+// rejected checks that a client refuses a server before any data moves.
+func rejected(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig], name: view[]u8, host: view[]u8, kind: view[]u8, reason: view[]u8, what: view[]u8) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, name, Echo)?
+    refused(t, what, dial(cfg, at, host), kind, reason)
+    check(t, "the server saw the refusal", !srv.join())
+    return Ok(())
+}
+
+func settings(t: edit[Tally], dir: view[]u8) -> Result[(), io.IoErr] {
+    ca := io.read_file(path(dir, "ca", ".pem").as_view())?
+    cert := io.read_file(path(dir, "server", ".pem").as_view())?
+    key := io.read_file(path(dir, "server", ".key").as_view())?
+    other := io.read_file(path(dir, "wrong", ".key").as_view())?
+    locked := io.read_file(path(dir, "encrypted", ".key").as_view())?
+    refused(t, "an empty CA text", tls.ClientConfig.with_ca(""), "settings", "no CA certificate")
+    refused(t, "a CA text with no certificate", tls.ClientConfig.with_ca(key.as_view()), "settings", "no CA certificate")
+    damaged := Vec[u8].new()
+    damaged.extend(ca.as_view())
+    damaged.extend("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    refused(t, "a damaged second CA", tls.ClientConfig.with_ca(damaged.as_view()), "settings", "cannot read the CA")
+    refused(t, "a missing CA file", tls.ClientConfig.with_ca_file("/nonexistent/ca.pem"), "io", "cannot read the file")
+    refused(t, "a missing certificate", tls.ServerConfig.new("", key.as_view()), "settings", "certificate chain")
+    refused(t, "a key of another certificate", tls.ServerConfig.new(cert.as_view(), other.as_view()), "settings", "private key")
+    refused(t, "an encrypted key", tls.ServerConfig.new(cert.as_view(), locked.as_view()), "settings", "private key")
+    return Ok(())
+}
+
+func bad_name(t: edit[Tally], cfg: view[tls.ClientConfig], host: view[]u8) -> Result[(), io.IoErr] {
+    l := listen()?
+    sock := net.TcpStream.connect(l.local_addr()?)?
+    refused(t, "a name that is not one", tls.connect_timeout(cfg, sock, host, time.millis(500u64)), "settings", "host name")
+    return Ok(())
+}
+
+func names(t: edit[Tally], cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    bad_name(t, cfg, "")?
+    bad_name(t, cfg, ".")?
+    bad_name(t, cfg, ".localhost")?
+    return bad_name(t, cfg, "localhost\0.example.test")
+}
+
+// transfer sends a megabyte through io's buffered types and gets it back.
+func transfer(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, "server", Echo)?
+    match dial(cfg, at, "localhost") {
+        Ok(s) => {
+            version := s.version()
+            check(t, "TLS 1.3", str.equal(version.as_view(), "TLSv1.3"))
+            data := Vec[u8].new()
+            for i in 0usize..BIG { data.push(pattern(i)) }
+            s.write_all(data.as_view())?
+            s.flush()?
+            s.shutdown()?
+            check(t, "no write after shutdown", failed_with(s.write("x"), io.ErrKind.BrokenPipe))
+            r := io.BufReader[tls.TlsStream].new(s)
+            back := Vec[u8].new()
+            n := io.read_to_end(r, back)?
+            check(t, "a megabyte each way", str.equal(back.as_view(), data.as_view()))
+        }
+        Err(e) => check(t, "the transfer's handshake", false)
+    }
+    check(t, "the transfer's server", srv.join())
+    return Ok(())
+}
+
+func failed_with(r: Result[usize, io.IoErr], want: io.ErrKind) -> bool {
+    match r {
+        Ok(n) => { return false }
+        Err(e) => { return io.kind_ordinal(io.kind(e)) == io.kind_ordinal(want) }
+    }
+}
+
+func cut(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, "server", Cut)?
+    match dial(cfg, at, "localhost") {
+        Ok(s) => {
+            var buf: [100]u8 = zero()
+            n := s.read(buf)?
+            check(t, "the bytes before the cut", str.equal(buf[0usize:n], "half a mess"))
+            check(t, "a cut stream is no end", failed_with(s.read(buf), io.ErrKind.ConnectionAborted))
+            check(t, "and stays cut", failed_with(s.read(buf), io.ErrKind.ConnectionAborted))
+            why := s.last_error()
+            check(t, "the reason of the cut", contains(why.as_view(), "without ending"))
+        }
+        Err(e) => check(t, "the cut stream's handshake", false)
+    }
+    done := srv.join()
+    return Ok(())
+}
+
+func left(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, "server", Leave)?
+    match dial(cfg, at, "localhost") {
+        Ok(s) => {
+            all := Vec[u8].new()
+            n := io.read_to_end(s, all)?
+            check(t, "a destroyed stream ends", str.equal(all.as_view(), "bye"))
+        }
+        Err(e) => check(t, "the left stream's handshake", false)
+    }
+    check(t, "the server that left", srv.join())
+    return Ok(())
+}
+
+func timeouts(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, "server", Mute)?
+    begun := time.now()
+    refused(t, "a handshake nobody answers", tls.connect_timeout(cfg, net.TcpStream.connect(at)?, "localhost", time.millis(100u64)), "timed out", "too long")
+    check(t, "it ended in time", begun.elapsed().ns < 5000000000u64)
+    check(t, "the mute server", srv.join())
+
+    quiet_l := listen()?
+    quiet_at := quiet_l.local_addr()?
+    quiet := start(quiet_l, dir, "server", Quiet)?
+    match dial(cfg, quiet_at, "localhost") {
+        Ok(s) => {
+            var buf: [100]u8 = zero()
+            s.write_all("go")?
+            match s.read_timeout(buf, time.millis(0u64))? {
+                None => check(t, "nothing yet", true)
+                Some(n) => check(t, "nothing yet", false)
+            }
+            match s.read_timeout(buf, time.seconds(20u64))? {
+                None => check(t, "late bytes", false)
+                Some(n) => check(t, "late bytes", str.equal(buf[0usize:n], "late"))
+            }
+            check(t, "the end of the stream", s.read(buf)? == 0usize)
+        }
+        Err(e) => check(t, "the quiet stream's handshake", false)
+    }
+    check(t, "the quiet server", quiet.join())
+    return Ok(())
+}
+
+// full writes without waiting to a peer that does not read, until nothing
+// more is taken, then sends the rest: no byte is lost or sent twice.
+func full(t: edit[Tally], dir: view[]u8, cfg: view[tls.ClientConfig]) -> Result[(), io.IoErr] {
+    l := listen()?
+    at := l.local_addr()?
+    srv := start(l, dir, "server", Slow)?
+    match dial(cfg, at, "localhost") {
+        Ok(s) => {
+            var piece: [7001]u8 = zero()
+            sent := 0usize
+            held := false
+            while !held && sent < 200000000usize {
+                for i in 0usize..len(piece) { piece[i] = pattern(sent + i) }
+                match s.write_timeout(piece, time.millis(0u64))? {
+                    Some(n) => { sent = sent + n }
+                    None => { held = true }
+                }
+            }
+            check(t, "a full socket takes nothing", held)
+            check(t, "bytes wait", s.unsent() > 0usize)
+            check(t, "a flush that runs out of time", !s.flush_timeout(time.millis(0u64))?)
+            // other bytes than those refused: nothing ties a write to the last one
+            for i in 0usize..len(piece) { piece[i] = pattern(sent + i) }
+            s.write_all(piece[0usize:11usize])?
+            sent = sent + 11usize
+            check(t, "no bytes wait", s.unsent() == 0usize)
+            check(t, "the end is sent", s.shutdown_timeout(time.seconds(20u64))?)
+            answer := Vec[u8].new()
+            n := io.read_to_end(s, answer)?
+            check(t, "every byte arrived once", n == 8usize && usize(load_be[u64](answer.as_view(), 0usize)) == sent)
+        }
+        Err(e) => check(t, "the full stream's handshake", false)
+    }
+    check(t, "the slow server", srv.join())
+    return Ok(())
+}
+
+// next_descriptor is the lowest free one, which a leak would raise.
+func next_descriptor() -> Result[i32, io.IoErr] {
+    l := listen()?
+    return Ok(l.descriptor())
+}
+
+func all(t: edit[Tally], dir: view[]u8) -> Result[(), io.IoErr] {
+    settings(t, dir)?
+    match tls.ClientConfig.with_ca_file(path(dir, "ca", ".pem").as_view()) {
+        Err(e) => check(t, "the test's CA", false)
+        Ok(cfg) => {
+            names(t, cfg)?
+            before := next_descriptor()?
+            accepted(t, dir, cfg, "server", "localhost", "a server by its name")?
+            accepted(t, dir, cfg, "server", "localhost.", "a name with the final dot")?
+            accepted(t, dir, cfg, "server", "127.0.0.1", "a server by its address")?
+            accepted(t, dir, cfg, "wrong", "example.test", "the name asked for, not the one dialled")?
+            accepted(t, dir, cfg, "wrong", "a.wild.test", "a wildcard")?
+            accepted(t, dir, cfg, "chained", "localhost", "a chain with an intermediate")?
+            rejected(t, dir, cfg, "wrong", "localhost", "certificate", "hostname mismatch", "another name")?
+            rejected(t, dir, cfg, "wrong", "127.0.0.1", "certificate", "IP address mismatch", "another address")?
+            rejected(t, dir, cfg, "wrong", "a.b.wild.test", "certificate", "hostname mismatch", "a wildcard for one label")?
+            rejected(t, dir, cfg, "common", "localhost", "certificate", "hostname mismatch", "a name only in the subject")?
+            rejected(t, dir, cfg, "expired", "localhost", "certificate", "expired", "an expired certificate")?
+            rejected(t, dir, cfg, "incomplete", "localhost", "certificate", "unable to get local issuer", "a chain with a gap")?
+            transfer(t, dir, cfg)?
+            cut(t, dir, cfg)?
+            left(t, dir, cfg)?
+            timeouts(t, dir, cfg)?
+            full(t, dir, cfg)?
+            plain_l := listen()?
+            plain_at := plain_l.local_addr()?
+            plain := start(plain_l, dir, "server", Plain)?
+            refused(t, "a server without TLS", dial(cfg, plain_at, "localhost"), "protocol", "handshake failed")
+            done := plain.join()
+            check(t, "no descriptor left open", next_descriptor()? == before)
+        }
+    }
+    match tls.ClientConfig.with_ca_file(path(dir, "other", ".pem").as_view()) {
+        Err(e) => check(t, "the other CA", false)
+        Ok(cfg) => rejected(t, dir, cfg, "server", "localhost", "certificate", "unable to get local issuer", "an unknown authority")?
+    }
+    return Ok(())
+}
+
+func system(t: edit[Tally], dir: view[]u8, trusts: bool) -> Result[(), io.IoErr] {
+    match tls.ClientConfig.system() {
+        Err(e) => check(t, "the default store", false)
+        Ok(cfg) => {
+            if trusts {
+                accepted(t, dir, cfg, "server", "localhost", "an authority in the default store")?
+            } else {
+                rejected(t, dir, cfg, "server", "localhost", "certificate", "unable to get local issuer", "an authority not in the default store")?
+            }
+        }
+    }
+    return Ok(())
+}
+
+func run(t: edit[Tally], dir: view[]u8, mode: view[]u8) -> Result[(), io.IoErr] {
+    if str.equal(mode, "all") {
+        all(t, dir)?
+        // whatever the machine trusts, it is not the test's authority
+        return system(t, dir, false)
+    }
+    return system(t, dir, str.equal(mode, "system-trusts"))
+}
+
+func last(args: edit[Vec[Vec[u8]]]) -> Vec[u8] {
+    match args.pop() {
+        Some(a) => { return a }
+        None => { return Vec[u8].new() }
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 3usize {
+        print_str("usage: tls_test CERTS all|system-trusts|system-refuses")
+        println()
+        return 2i32
+    }
+    mode := last(args)
+    dir := last(args)
+    t := Tally { passed: 0u32, failed: 0u32 }
+    match run(t, dir.as_view(), mode.as_view()) {
+        Ok(u) => { }
+        Err(e) => {
+            check(t, "no socket error", false)
+            match e {
+                Other(code) => { print_i64(i64(code)); println() }
+                _ => { }
+            }
+        }
+    }
+    print_str(mode.as_view())
+    print_str(": ")
+    print_u64(u64(t.passed))
+    print_str(" passed, ")
+    print_u64(u64(t.failed))
+    print_str(" failed")
+    println()
+    if t.failed > 0u32 { return 1i32 }
+    return 0i32
+}
