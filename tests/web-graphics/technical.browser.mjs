@@ -35,9 +35,9 @@ async function open(browser, file, {mode = 'auto', benchmark, ...options} = {}) 
   return {page, healthy, header, backend};
 }
 
-// Finds lines in the picture. Each contour that shows, and each that a part
-// covers, is looked up by its color at its middle. Rays against the parts
-// say which is which.
+// Finds lines in the picture. Contours that show, and contours that a part
+// covers, are looked up by their color at their middle. Rays against the
+// parts say which is which.
 function depthTest(page, png) {
   return page.evaluate(async data => {
     const image = new Image();
@@ -52,13 +52,18 @@ function depthTest(page, png) {
     for (let id = 100; id < 400; id++) if (host.view.get(id)?.isInstancedMesh) lines.push(host.view.get(id));
     lines.forEach(l => { l.visible = false; });
     scene.updateMatrixWorld();
-    const eye = camera.position, ribbons = [], axis = (m, i, k) => new V().fromArray(m, 16*i + 4*k);
-    for (let id = 100; id < 200; id++) {
+    const eye = camera.position, ribbons = [], centers = [], axis = (m, i, k) => new V().fromArray(m, 16*i + 4*k);
+    const place = at => {
+      const p = at.clone().project(camera);
+      return {at, x: (p.x + 1) / 2 * image.width, y: (1 - p.y) / 2 * image.height};
+    };
+    // Contours, and the center lines, whose color is much like theirs.
+    for (const id of [...Array(100).keys()].map(i => 100 + i).concat(300)) {
       const m = host.view.get(id)?.instanceMatrix?.array;
       for (let i = 0; m && i < m.length / 16; i++) {
-        if (axis(m, i, 0).length() < 1e-5) continue;
-        const at = axis(m, i, 3), ndc = at.clone().project(camera);
-        ribbons.push({at, x: (ndc.x + 1) / 2 * image.width, y: (1 - ndc.y) / 2 * image.height, ndc});
+        const along = axis(m, i, 0), at = axis(m, i, 3);
+        if (along.length() < 1e-5) continue;
+        (id < 200 ? ribbons : centers).push([-0.5, -0.25, 0, 0.25, 0.5].map(k => place(at.clone().addScaledVector(along, k))));
       }
     }
     const ink = ([r, g, b]) => g > 130 && g > r + 35 && g > b + 8;
@@ -83,18 +88,22 @@ function depthTest(page, png) {
       return best;
     };
     const caster = window.caster();
-    const seen = [], hidden = [];
-    ribbons.forEach((r, i) => {
-      if (i % 5) return;
-      const distance = r.at.distanceTo(eye), solid = reach(r);
-      if (solid > distance + 0.02) seen.push(r);
-      else if (solid < distance - 0.3) hidden.push(r);
-    });
+    // How far each point of a ribbon is in front of the parts.
+    const clear = ribbons.map(r => r.map(p => reach(p) - p.at.distanceTo(eye)));
     lines.forEach(l => { l.visible = true; });
-    // A covered line counts only where no visible one is near.
-    const alone = hidden.filter(h => seen.every(s => Math.hypot(s.x - h.x, s.y - h.y) > 14));
-    return {seen: seen.length, drawn: seen.filter(r => near(r.x, r.y)).length,
-      hidden: alone.length, leaked: alone.filter(r => near(r.x, r.y)).length};
+    const seen = ribbons.filter((_, i) => i % 5 === 0 && clear[i][2] > 0.02);
+    // A covered line counts only away from every ribbon that may show, all
+    // along that one: its ink is not the covered line's.
+    const shows = ribbons.filter((_, i) => clear[i].some(c => c > -0.02)).concat(centers);
+    const apart = (p, [a, , , , b]) => {
+      const x = b.x - a.x, y = b.y - a.y, t = ((p.x - a.x) * x + (p.y - a.y) * y) / (x*x + y*y || 1);
+      const k = Math.min(1, Math.max(0, t));
+      return Math.hypot(a.x + k*x - p.x, a.y + k*y - p.y);
+    };
+    const covered = ribbons.filter((_, i) => clear[i].every(c => c < -0.02));
+    const alone = covered.filter(r => shows.every(s => apart(r[2], s) > 5));
+    const inked = list => list.filter(r => near(r[2].x, r[2].y)).length;
+    return {seen: seen.length, drawn: inked(seen), hidden: alone.length, leaked: inked(alone)};
   }, png.toString('base64'));
 }
 
@@ -149,7 +158,7 @@ async function check(browser, mode) {
   for (const d of depth) {
     assert.ok(d.seen > 60 && d.hidden > 40, JSON.stringify(d));
     assert.ok(d.drawn >= 0.95 * d.seen, `visible contours are drawn: ${JSON.stringify(d)}`);
-    assert.ok(d.leaked <= 0.03 * d.hidden, `covered contours are not: ${JSON.stringify(d)}`);
+    assert.equal(d.leaked, 0, `covered contours are not: ${JSON.stringify(d)}`);
   }
   await tap(await find(30));
   assert.equal(await color(), colors[0], 'the first style again');

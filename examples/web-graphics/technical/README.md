@@ -63,11 +63,12 @@ show their plain color in the ambient light.
 
 **The depth test.** Scaling about the eye moves a ribbon closer without
 changing where it appears. Each visible line is moved by 0.35% of its
-distance. That lifts it off its own surface, and the ordinary depth test
-against the opaque parts hides the rest. Dashes are moved by half the
-distance, in front of everything. They have the color of the visible lines
-and are thinner, so they vanish where those are drawn. While dashes show, a
-tap on a line is traced to the part behind it.
+distance, but by no more than 0.08 units. That lifts it off its own surface,
+and the ordinary depth test against the opaque parts hides the rest. Without
+the limit, lines seen from far away would pass through thin parts. Dashes
+are moved by half the distance, in front of everything. They have the color
+of the visible lines and are thinner, so they vanish where those are drawn.
+While dashes show, a tap on a line is traced to the part behind it.
 
 **Cost.** The parts have 10,260 triangles, sent once. Ribbons go to the host
 in batches of 256, and only batches in use are sent: about 320 KB a frame in
@@ -91,18 +92,21 @@ frame times and saves captures in `dist/web-graphics/technical/captures`.
 
 On 31 December 2026 both passed on an Apple silicon Mac in headless Chrome.
 Auto mode chose WebGPU. All 406 sampled contours that should show were
-drawn, and 3 of 376 that should be covered had contour color at their
-middle. Each backend ran at 60 frames a second, with a median of 1.7 ms a
-frame to compute, decode and apply the first style and 2.9 ms with hidden
-lines. The machine was busy with other work. These times leave out the GPU.
-Safari, Firefox, touch input and phones were not tested.
+drawn. None of the 2,195 that should be covered, and lie apart from every
+line that may show, had contour color at their middle. Each backend ran at
+60 frames a second, with a median of 1.5 ms a frame to compute, decode and
+apply the first style and 2.6 ms with hidden lines. The machine was busy with
+other work. These times leave out the GPU. Safari, Firefox, touch input and
+phones were not tested.
 
 ## Limits
 
 - Curves are polygons, of 96 sides at the rim. Close up, the corners show.
 - A line has one width along its length, taken at its middle.
-- A covered line within 0.35% of its distance behind an edge can show. At the
-  opening distance that is about 0.04 units, a fiftieth of the rim's radius.
+- A covered line can show if it lies less than its lift behind a surface. At
+  the opening distance that is about 0.04 units, a fiftieth of the rim's
+  radius, and never more than 0.08. A smaller lift would hide more of these,
+  but lose more of the lines that should show.
 - Lines are cut at the surface of other parts, but no line is drawn where
   two parts intersect.
 - The bolts are drawn without threads.

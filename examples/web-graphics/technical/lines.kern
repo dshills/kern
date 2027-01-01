@@ -17,6 +17,7 @@ import "std/scene"
 
 const BATCH: usize = 256usize
 const LIFT: f64 = 0.0035f64          // as a fraction of the distance
+const MOST_LIFT: f64 = 0.08f64       // in units, so a far line stays behind thin parts
 const OVERLAY: f64 = 0.5f64
 const FOV: f64 = 0.5f64
 
@@ -154,10 +155,10 @@ func struck(m: view[Solids], a: view[Assembly], c: view[Camera], x: f64, y: f64)
     return None
 }
 
-// How a line is drawn: its width in pixels, how much of the distance to the
-// eye is left, and the way out of the solid. A contour lies beside the
+// How a line is drawn: its width in pixels, whether it is a dash in front of
+// everything, and the way out of the solid. A contour lies beside the
 // surface, where the surface cannot cover half of it.
-struct Stroke { width: f64; near: f64; outward: geometry.Vec3 }
+struct Stroke { width: f64; dash: bool; outward: geometry.Vec3 }
 
 func ribbon(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.Vec3, b: geometry.Vec3, k: Stroke) -> Result[(), scene.Error] {
     var middle: geometry.Vec3 = a.add(b).scale(0.5f64)
@@ -168,6 +169,9 @@ func ribbon(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.
     length := run.length()
     if length == 0.0f64 { return Ok(()) }
     x := run.scale(1.0f64 / length)
+    // How much of the distance to the eye is left.
+    var near: f64 = 1.0f64 - math.min(LIFT, MOST_LIFT / depth)
+    if k.dash { near = OVERLAY }
     // A line that points at the eye is a dot, and has no side.
     match back.cross(x).normalized() {
         Some(y) => {
@@ -175,9 +179,9 @@ func ribbon(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.
             beside := k.outward.dot(y)
             if beside > 0.0f64 { middle = middle.add(y.scale(0.45f64 * width)) } else if beside < 0.0f64 { middle = middle.subtract(y.scale(0.45f64 * width)) }
             // The ends reach out a little, to close the corners.
-            size := k.near * width
-            at := c.eye.add(middle.subtract(c.eye).scale(k.near))
-            return push(s, l, matrix4(x.scale(k.near * length + 0.5f64 * size), y.scale(size), x.cross(y).scale(size), at))
+            size := near * width
+            at := c.eye.add(middle.subtract(c.eye).scale(near))
+            return push(s, l, matrix4(x.scale(near * length + 0.5f64 * size), y.scale(size), x.cross(y).scale(size), at))
         }
         None => return Ok(())
     }
@@ -201,7 +205,7 @@ func dashes(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.
 
 // A chain line: a long dash, then a dot.
 func chain(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.Vec3, b: geometry.Vec3, width: f64) -> Result[(), scene.Error] {
-    k := Stroke { width: width, near: 1.0f64 - LIFT, outward: v3(0.0f64, 0.0f64, 0.0f64) }
+    k := Stroke { width: width, dash: false, outward: v3(0.0f64, 0.0f64, 0.0f64) }
     n := math.max(1.0f64, math.floor(b.subtract(a).length() / 0.34f64))
     for i in 0u32..u32(n) {
         ribbon(s, l, c, linalg.vec3_lerp(a, b, f64(i) / n), linalg.vec3_lerp(a, b, (f64(i) + 0.68f64) / n), k)?
@@ -237,15 +241,15 @@ func trace(s: edit[scene.Writer], contours: edit[Layer], creases: edit[Layer], m
         odd := l.a / 6u32 % 2u32 == 1u32
         if contour {
             outward := at.direction(first.normal.add(second.normal))
-            ribbon(s, contours, c, a, b, Stroke { width: look.contour, near: 1.0f64 - LIFT, outward: outward })?
-            if look.hidden > 0.0f64 { dashes(s, contours, c, a, b, odd, Stroke { width: look.hidden, near: OVERLAY, outward: outward })? }
+            ribbon(s, contours, c, a, b, Stroke { width: look.contour, dash: false, outward: outward })?
+            if look.hidden > 0.0f64 { dashes(s, contours, c, a, b, odd, Stroke { width: look.hidden, dash: true, outward: outward })? }
         } else {
             flat := v3(0.0f64, 0.0f64, 0.0f64)
             // A crease between two faces that look away is always hidden.
             if faces_eye && look.crease > 0.0f64 {
-                ribbon(s, creases, c, a, b, Stroke { width: look.crease, near: 1.0f64 - LIFT, outward: flat })?
+                ribbon(s, creases, c, a, b, Stroke { width: look.crease, dash: false, outward: flat })?
             }
-            if look.hidden > 0.0f64 { dashes(s, creases, c, a, b, odd, Stroke { width: look.hidden, near: OVERLAY, outward: flat })? }
+            if look.hidden > 0.0f64 { dashes(s, creases, c, a, b, odd, Stroke { width: look.hidden, dash: true, outward: flat })? }
         }
     }
     contours.ends[piece] = u32(contours.count)

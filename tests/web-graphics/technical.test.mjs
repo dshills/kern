@@ -131,7 +131,7 @@ function expected(host, all) {
 
 test('contours and creases agree with an independent edge finder', t => {
   const host = open(), all = parts(host);
-  const views = [host.eye, [-9, 2, 6], [3, -8, 7], [0.5, 11, 1], [6, 1, -10]];
+  const views = [host.eye, [-9, 2, 6], [3, -8, 7], [0.5, 11, 1], [6, 1, -10], [-15, 12, 28]];
   const pixel = 2 * Math.tan(FOV / 2) / 770;
   let worst = 0, drawn = 0;
   for (const [n, eye] of views.entries()) {
@@ -156,12 +156,14 @@ test('contours and creases agree with an independent edge finder', t => {
       for (const r of got) {
         const look = unit(sub(r.at, eye)), along = unit(r.x), [i, j, k] = at(look);
         // Lines at different depths can share a picture. Take the one that
-        // this ribbon was lifted from, by 0.35% of its distance.
+        // this ribbon was lifted from, by 0.35% of its distance, or 0.08 if
+        // that is less: far away, more would pass through thin parts.
         let best = Infinity;
         for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) for (let c = k - 1; c <= k + 1; c++) {
           for (const e of grid.get([a, b, c].join()) ?? []) {
             const lifted = size(sub(r.at, eye)) / e.distance;
-            if (Math.abs(lifted - 0.9965) < 2e-4 && Math.abs(dot(e.along, along)) > 0.9999) best = Math.min(best, size(sub(e.look, look)));
+            const near = 1 - Math.min(0.0035, 0.08 / (e.distance * dot(e.look, forward)));
+            if (Math.abs(lifted - near) < 2e-4 && Math.abs(dot(e.along, along)) > 0.9999) best = Math.min(best, size(sub(e.look, look)));
           }
         }
         // in pixels of the picture, beside the edge by half its width
