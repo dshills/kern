@@ -1,0 +1,1143 @@
+// The few spheres of ../flight.kern that no level up to 6 makes good enough:
+// those next to the camera, and those the near plane cuts. Where do their
+// errors come from, how much of them is in the image, and what would less
+// error cost? README.md has the answers.
+//
+//     close             the full run: the four parts below
+//     close rules       the flight, by ways to choose levels and by budgets
+//     close images      meshes of the flight's close spheres, in pixels
+//     close clear       spheres closer than the flight comes
+//     close hole        the same where the near plane cuts a hole in the image
+//     close smoke       a little of each
+//
+// Every run prints the same. A failed check prints an error and exits 1.
+module close
+import "std/frustum"
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+import "std/rand"
+import "std/refine"
+import "std/scene"
+import "std/str"
+
+// ---- the flight: the same numbers as in ../flight.kern ----
+
+const width: f64 = 1920.0f64
+const height: f64 = 1080.0f64
+const columns: usize = 1920usize
+const rows: usize = 1080usize
+const field_of_view: f64 = 60.0f64  // vertical, in degrees
+const near: f64 = 0.1f64
+const far: f64 = 250.0f64
+const tolerance: f64 = 0.5f64  // pixels
+const levels: usize = 9usize  // 0 to 8; the flight had 0 to 6
+const infinity: f64 = 1.0f64 / 0.0f64
+
+func triangles(level: usize) -> u64 { return 20u64 << u32(2usize * level) }
+
+struct Instance { center: geometry.Vec3; radius: f64 }
+
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.next_u64() >> 11u32) / 9007199254740992.0f64 }
+
+func spread(r: edit[rand.Rng], half: f64) -> f64 { return (unit(r) * 2.0f64 - 1.0f64) * half }
+
+func make_scene(n: usize) -> Vec[Instance] {
+    var r: rand.Rng = rand.Rng.seeded(2027u64)
+    var spheres: Vec[Instance] = Vec[Instance].new()
+    for i in 0usize..n {
+        x := spread(r, 100.0f64)
+        y := spread(r, 30.0f64)
+        z := spread(r, 80.0f64)
+        spheres.push(Instance { center: geometry.vec3(x, y, z), radius: 0.3f64 / (6.0f64 - unit(r) * 5.95f64) })
+    }
+    return spheres
+}
+
+struct Frame { view_matrix: linalg.Mat4; frustum: frustum.Frustum }
+
+// Lens is the camera without its place. corner is the angle between the axis
+// and a corner of the image, where the image is stretched most.
+struct Lens { projection: linalg.Mat4; lod: lod.Camera; focal: f64; cos_corner: f64; sin_corner: f64 }
+
+func make_lens() -> Option[Lens] {
+    match linalg.Mat4.perspective_zo(linalg.radians(field_of_view), width / height, near, far) {
+        Ok(p) => {
+            focal := p.m[5usize] * height / 2.0f64
+            half := sqrt(width * width + height * height) / 2.0f64
+            slant := sqrt(focal * focal + half * half)
+            return Some(Lens { projection: p, lod: lod.perspective(focal, near), focal: focal, cos_corner: focal / slant, sin_corner: half / slant })
+        }
+        Err(e) => return None
+    }
+}
+
+func place(t: f64) -> geometry.Vec3 {
+    once := linalg.sin_cos(t)
+    return geometry.vec3(75.0f64 * once.sin, 15.0f64 * linalg.sin_cos(3.0f64 * t).sin, 55.0f64 * once.cos)
+}
+
+func make_frame(lens: Lens, t: f64) -> Option[Frame] {
+    match linalg.Mat4.look_at(place(t), place(t + 0.4f64), geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+        Ok(m) => {
+            match frustum.Frustum.from_matrix_webgpu(lens.projection.mul(m)) {
+                Ok(f) => return Some(Frame { view_matrix: m, frustum: f })
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// make_flight returns n frames of the smooth lap, or fewer if a matrix was
+// refused.
+func make_flight(lens: Lens, n: usize) -> Vec[Frame] {
+    var frames: Vec[Frame] = Vec[Frame].new()
+    for i in 0usize..n {
+        match make_frame(lens, 6.283185307179586f64 * f64(i) / f64(n)) {
+            Some(f) => frames.push(f)
+            None => return frames
+        }
+    }
+    return frames
+}
+
+// ---- bounds ----
+
+// Ball is a sphere in view space: the camera is at the origin and looks along -z.
+struct Ball { center: geometry.Vec3; radius: f64 }
+
+func is_cut(b: Ball) -> bool { return -b.center.z - b.radius <= near && -b.center.z + b.radius > near }
+
+// gap is how far the camera is from the surface; below 0 it is inside.
+func gap(b: Ball) -> f64 { return b.center.length() - b.radius }
+
+func full_bound(lens: Lens, b: Ball, level: usize) -> f64 {
+    match lod.error(lens.lod, b.center, b.radius, u32(level)) {
+        Ok(e) => return e
+        Err(e) => return infinity
+    }
+}
+
+// outline_bound is lod.error for what the image can show. lod.error measures
+// at the edge farthest from the axis, at the angle c + a, wherever that is.
+// But if an outline is off by the angle d = a - b, and one of two matching
+// points is in the image, then that one is at most at the angle of the corner
+// and the other at most d farther out. So the larger of the two angles is at
+// most min(c + a, corner + d), and the smaller one at most min(c + b, corner):
+//
+//     focal * sin(d) / (cos(the larger) * cos(the smaller))
+//
+// It holds also where the near plane cuts the sphere, for the part of the
+// outline beyond the plane. From inside the mesh no triangle faces the camera.
+// Between the mesh and the true surface there is no bound: the one is seen and
+// the other is not.
+func outline_bound(lens: Lens, b: Ball, level: usize) -> f64 {
+    distance := b.center.length()
+    e := lod.depth(u32(level))
+    inner := b.radius * (1.0f64 - e)
+    if distance <= inner { return 0.0f64 }
+    if distance <= b.radius { return infinity }
+    sin_b := inner / distance
+    cos_b := sqrt((distance - inner) * (distance + inner)) / distance
+    sin_a := b.radius / distance
+    cos_a := sqrt((distance - b.radius) * (distance + b.radius)) / distance
+    // sin(a - b) = (sin²a - sin²b) / sin(a + b), which loses no precision
+    sin_d := sin_a * sin_a * e * (2.0f64 - e) / (sin_a * cos_b + cos_a * sin_b)
+    cos_d := cos_a * cos_b + sin_a * sin_b
+    cos_c := -b.center.z / distance
+    sin_c := sqrt(b.center.x * b.center.x + b.center.y * b.center.y) / distance
+    smaller := cos_c * cos_b - sin_c * sin_b
+    larger := cos_c * cos_a - sin_c * sin_a
+    if smaller < lens.cos_corner {
+        smaller = lens.cos_corner
+        larger = lens.cos_corner * cos_d - lens.sin_corner * sin_d
+    }
+    if larger <= 0.0f64 { return infinity }
+    return lens.focal * sin_d / (larger * smaller)
+}
+
+// Window is the part of the near plane that the image shows, and where a
+// sphere is from there.
+union Window {
+    Outside  // no point of it is in the sphere: no hole is in the image
+    Inside  // all of it is in the mesh: nothing of the sphere is in the image
+    Across  // the edge of a hole may be in the image
+}
+
+func window(lens: Lens, b: Ball, level: usize) -> Window {
+    if !is_cut(b) { return Window.Outside }
+    inner := b.radius * (1.0f64 - lod.depth(u32(level)))
+    h := -b.center.z - near
+    half_x := width / 2.0f64 * near / lens.focal
+    half_y := height / 2.0f64 * near / lens.focal
+    x := math.abs(b.center.x)
+    y := math.abs(b.center.y)
+    if geometry.vec3(math.max(0.0f64, x - half_x), math.max(0.0f64, y - half_y), h).length() >= b.radius { return Window.Outside }
+    if geometry.vec3(x + half_x, y + half_y, h).length() <= inner { return Window.Inside }
+    return Window.Across
+}
+
+func is_across(lens: Lens, b: Ball, level: usize) -> bool {
+    match window(lens, b, level) {
+        Across => return true
+        Outside => return false
+        Inside => return false
+    }
+}
+
+// view_bound bounds the error in the image. If the window is outside the true
+// sphere, no ray through it starts in the sphere, so the outline is the only
+// edge there is. If it is across, there is no bound: where the edge of the
+// hole meets the outline, a mesh can show a sliver that the true sphere does
+// not have at all.
+func view_bound(lens: Lens, b: Ball, level: usize) -> f64 {
+    match window(lens, b, level) {
+        Outside => return outline_bound(lens, b, level)
+        Inside => return 0.0f64
+        Across => return infinity
+    }
+}
+
+// ---- meshes, and their images ----
+
+// Mesh is a level, for radius 1. Its triangles 4^k * i to 4^k * (i + 1) are
+// the ones that triangle i became, k levels later.
+struct Mesh nocopy { vertices: Vec[scene.Vertex]; indices: Vec[u32] }
+
+func make_mesh(level: usize) -> Option[Mesh] {
+    match icosphere.measure(u32(level)) {
+        Ok(size) => {
+            blank := scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32))
+            var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var indices: Vec[u32] = Vec[u32].new()
+            var coarse: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var coarse_indices: Vec[u32] = Vec[u32].new()
+            var work: Vec[refine.Side] = Vec[refine.Side].new()
+            for i in 0usize..size.vertices { vertices.push(blank) }
+            for i in 0usize..size.indices { indices.push(0u32) }
+            for i in 0usize..size.coarse_vertices { coarse.push(blank) }
+            for i in 0usize..size.coarse_indices {
+                coarse_indices.push(0u32)
+                work.push(refine.Side { a: 0u32, b: 0u32, corner: 0u32 })
+            }
+            match icosphere.build(u32(level), 1.0f32, vertices.as_edit(), indices.as_edit(), coarse.as_edit(), coarse_indices.as_edit(), work.as_edit()) {
+                Ok(made) => return Some(Mesh { vertices: vertices, indices: indices })
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// Point is in view space, but with the distance along the axis for z.
+func to_point(b: Ball, p: scene.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(b.center.x + b.radius * f64(p.x), b.center.y + b.radius * f64(p.y), -(b.center.z + b.radius * f64(p.z)))
+}
+
+func to_pixel(lens: Lens, p: geometry.Vec3) -> linalg.Vec2 {
+    return linalg.vec2(width / 2.0f64 + lens.focal * p.x / p.z, height / 2.0f64 - lens.focal * p.y / p.z)
+}
+
+// row_of is the first pixel whose center is at or after x, within 0..most.
+func first_pixel(x: f64, most: usize) -> usize {
+    return usize(math.clamp(math.ceil(x - 0.5f64 - 0.0000001f64), 0.0f64, f64(most)))
+}
+
+// fill sets the pixels whose centers are in a triangle, either way round.
+// Centers within 1e-7 pixels of an edge count as inside, so that no crack
+// opens between two triangles.
+func fill(image: edit[]u8, a: linalg.Vec2, b: linalg.Vec2, c: linalg.Vec2) {
+    top := first_pixel(math.min(a.y, math.min(b.y, c.y)), rows)
+    bottom := first_pixel(math.max(a.y, math.max(b.y, c.y)), rows)
+    corners := [a, b, c, a]
+    for row in top..bottom {
+        y := f64(row) + 0.5f64
+        low := infinity
+        high := -infinity
+        for i in 0usize..3usize {
+            p := corners[i]
+            q := corners[i + 1usize]
+            if (p.y <= y) == (q.y <= y) { continue }
+            // the same order for both triangles at an edge, so the same x
+            if p.y > q.y {
+                p = corners[i + 1usize]
+                q = corners[i]
+            }
+            x := p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y))
+            low = math.min(low, x)
+            high = math.max(high, x)
+        }
+        if low > high { continue }
+        from := first_pixel(low, columns)
+        to := first_pixel(high + 0.0000002f64, columns)
+        for column in from..to { image[row * columns + column] = 1u8 }
+    }
+}
+
+// Patches are equal runs of a mesh's index buffer: the 20 * 4^depth triangles
+// of a coarse level, each divided. A renderer can draw any of them alone.
+const patch_level: usize = 2usize
+
+// Patch is the cone around one: the triangle's directions and its triangles'
+// normals are within the angle whose cosine and sine these are.
+struct Patch { axis: geometry.Vec3; cos: f64; sin: f64 }
+
+func wide(p: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(p.x), f64(p.y), f64(p.z)) }
+
+func make_patches(vertices: view[]scene.Vertex, indices: view[]u32) -> Vec[Patch] {
+    var patches: Vec[Patch] = Vec[Patch].new()
+    for t in 0usize..len(indices) / 3usize {
+        a := wide(vertices[usize(indices[3usize * t])].position)
+        b := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        c := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        sum := a.add(b).add(c)
+        axis := sum.over(sum.length())
+        // a little wider, for the rounding of f32 vertices
+        cosine := math.min(axis.dot(a), math.min(axis.dot(b), axis.dot(c))) - 0.000001f64
+        patches.push(Patch { axis: axis, cos: cosine, sin: sqrt(1.0f64 - cosine * cosine) })
+    }
+    return patches
+}
+
+// inside_view is how far a sphere reaches into the view: below 0 it is outside
+// one of the planes.
+func inside_view(lens: Lens, b: Ball) -> f64 {
+    across := width / 2.0f64 / lens.focal
+    up := height / 2.0f64 / lens.focal
+    z := -b.center.z
+    side := (z * across - math.abs(b.center.x)) / sqrt(1.0f64 + across * across)
+    rise := (z * up - math.abs(b.center.y)) / sqrt(1.0f64 + up * up)
+    return math.min(math.min(side, rise), math.min(z - near, far - z)) + b.radius
+}
+
+// patch_drawn is false for a patch that is outside the view, or has only
+// triangles that face away. Each triangle's plane is at least inner from the
+// center, and its normal is in the cone.
+func patch_drawn(lens: Lens, b: Ball, p: Patch, level: usize) -> bool {
+    inner := b.radius * (1.0f64 - lod.depth(u32(level)))
+    distance := b.center.length()
+    cosine := -b.center.dot(p.axis) / distance
+    best := 1.0f64
+    if cosine < p.cos { best = cosine * p.cos + sqrt(math.max(0.0f64, 1.0f64 - cosine * cosine)) * p.sin }
+    if distance * best < inner { return false }
+    return inside_view(lens, Ball { center: b.center.add(p.axis.scale(b.radius * p.cos)), radius: b.radius * p.sin }) >= 0.0f64
+}
+
+// Drawn is what it took to draw one mesh.
+struct Drawn { patches: u64; lost: bool }
+
+// draw sets the pixels that the mesh covers in image, which starts all 0. It
+// clips at the near plane and leaves out triangles that face away. lost tells
+// that a triangle of a patch that patch_drawn refused was needed.
+func draw(lens: Lens, vertices: view[]scene.Vertex, indices: view[]u32, patches: view[]Patch, b: Ball, level: usize, points: edit[Vec[geometry.Vec3]], image: edit[]u8) -> Drawn {
+    points.clear()
+    for v in vertices { points.push(to_point(b, v.position)) }
+    for i in 0usize..len(image) { image[i] = 0u8 }
+    drawn := Drawn { patches: 0u64, lost: false }
+    size := len(indices) / len(patches)
+    for i in 0usize..len(patches) {
+        keep := patch_drawn(lens, b, patches[i], level)
+        if keep { drawn.patches = drawn.patches + 1u64 }
+        for t in i * size / 3usize..(i + 1usize) * size / 3usize {
+            p := [
+                points.as_view()[usize(indices[3usize * t])],
+                points.as_view()[usize(indices[3usize * t + 1usize])],
+                points.as_view()[usize(indices[3usize * t + 2usize])]
+            ]
+            // z is the distance, so the sense of rotation is the other way
+            if p[1usize].subtract(p[0usize]).cross(p[2usize].subtract(p[0usize])).dot(p[0usize]) <= 0.0f64 { continue }
+            if draw_clipped(lens, p, image) && !keep { drawn.lost = true }
+        }
+    }
+    return drawn
+}
+
+// draw_clipped draws the part of a triangle beyond the near plane, and tells
+// whether its box meets the image.
+func draw_clipped(lens: Lens, p: [3]geometry.Vec3, image: edit[]u8) -> bool {
+    var kept: [4]linalg.Vec2 = zero()
+    n := 0usize
+    for i in 0usize..3usize {
+        a := p[i]
+        b := p[(i + 1usize) % 3usize]
+        if a.z >= near {
+            kept[n] = to_pixel(lens, a)
+            n = n + 1usize
+        }
+        if (a.z >= near) != (b.z >= near) {
+            part := (near - a.z) / (b.z - a.z)
+            kept[n] = to_pixel(lens, geometry.vec3(a.x + (b.x - a.x) * part, a.y + (b.y - a.y) * part, near))
+            n = n + 1usize
+        }
+    }
+    if n < 3usize { return false }
+    low := kept[0usize]
+    high := kept[0usize]
+    for i in 1usize..n {
+        low = linalg.vec2(math.min(low.x, kept[i].x), math.min(low.y, kept[i].y))
+        high = linalg.vec2(math.max(high.x, kept[i].x), math.max(high.y, kept[i].y))
+    }
+    if high.x < 0.0f64 || high.y < 0.0f64 || low.x > width || low.y > height { return false }
+    fill(image, kept[0usize], kept[1usize], kept[2usize])
+    if n == 4usize { fill(image, kept[0usize], kept[2usize], kept[3usize]) }
+    return true
+}
+
+// Truth is the true sphere, made ready for one test a pixel. z is the distance
+// along the axis.
+struct Truth { lens: Lens; x: f64; y: f64; z: f64; tangent_squared: f64 }
+
+func truth_of(lens: Lens, b: Ball) -> Truth {
+    distance := b.center.length()
+    return Truth { lens: lens, x: b.center.x, y: b.center.y, z: -b.center.z, tangent_squared: (distance - b.radius) * (distance + b.radius) }
+}
+
+// covers tells whether the true sphere covers a pixel's center, which may be
+// outside the image. Like the mesh, it has no inside and starts at the near
+// plane.
+func covers(t: Truth, column: f64, row: f64) -> bool {
+    if t.tangent_squared <= 0.0f64 { return false }
+    x := (column + 0.5f64 - width / 2.0f64) / t.lens.focal
+    y := (height / 2.0f64 - row - 0.5f64) / t.lens.focal
+    along := t.x * x + t.y * y + t.z
+    square := x * x + y * y + 1.0f64
+    left := along * along - square * t.tangent_squared
+    return left >= 0.0f64 && along - sqrt(left) >= near * square
+}
+
+// Miss is what is wrong in an image: how many pixels, and how far the worst is
+// from a place where the true sphere looks as the mesh does there.
+struct Miss { pixels: u64; depth: f64 }
+
+const farthest_search: f64 = 300.0f64  // pixels
+
+// reach returns how far that place is from a pixel, or found if that is more.
+func reach(t: Truth, column: f64, row: f64, shown: bool, found: f64) -> f64 {
+    // most pixels are no worse than one before, and a look around shows it
+    near_by := math.floor(found)
+    slant := math.floor(found * 0.7071f64)
+    for x in [-1.0f64, 0.0f64, 1.0f64] {
+        for y in [-1.0f64, 0.0f64, 1.0f64] {
+            far_off := near_by
+            if x != 0.0f64 && y != 0.0f64 { far_off = slant }
+            if covers(t, column + x * far_off, row + y * far_off) == shown { return found }
+        }
+    }
+    best := infinity
+    ring := 1.0f64
+    while ring < best && ring <= farthest_search {
+        k := -ring
+        while k <= ring {
+            d := sqrt(ring * ring + k * k)
+            if d < best {
+                if covers(t, column + k, row - ring) == shown || covers(t, column + k, row + ring) == shown || covers(t, column - ring, row + k) == shown || covers(t, column + ring, row + k) == shown { best = d }
+            }
+            k = k + 1.0f64
+        }
+        if best <= found { return found }
+        ring = ring + 1.0f64
+    }
+    return best
+}
+
+func compare(lens: Lens, b: Ball, image: view[]u8) -> Miss {
+    t := truth_of(lens, b)
+    miss := Miss { pixels: 0u64, depth: 0.0f64 }
+    for row in 0usize..rows {
+        for column in 0usize..columns {
+            shown := image[row * columns + column] == 1u8
+            if covers(t, f64(column), f64(row)) == shown { continue }
+            miss.pixels = miss.pixels + 1u64
+            miss.depth = reach(t, f64(column), f64(row), shown, miss.depth)
+        }
+    }
+    return miss
+}
+
+// in_image tells whether a point, with its distance for z, is in the image.
+func in_image(lens: Lens, p: geometry.Vec3) -> bool {
+    return p.z > 0.0f64 && math.abs(p.x) * lens.focal <= p.z * width / 2.0f64 && math.abs(p.y) * lens.focal <= p.z * height / 2.0f64
+}
+
+const outline_samples: usize = 32usize
+
+// outline_error is how far the outline of a mesh is from the true one, without
+// the rounding to pixels: the most over those of 32 directions around the
+// center in which the true outline is in the image. points are the vertices.
+//
+// A plane through the eye and the center cuts the true outline at the angle a
+// from the center, and the mesh's where the edges that cross the plane reach
+// the farthest from it.
+func outline_error(lens: Lens, b: Ball, points: view[]geometry.Vec3, indices: view[]u32) -> f64 {
+    distance := b.center.length()
+    if distance <= b.radius { return 0.0f64 }
+    axis := geometry.vec3(b.center.x, b.center.y, -b.center.z).over(distance)
+    tangent := sqrt((distance - b.radius) * (distance + b.radius))
+    u := axis.cross(geometry.vec3(0.0f64, 1.0f64, 0.0f64))
+    if math.abs(axis.y) > 0.9f64 { u = axis.cross(geometry.vec3(1.0f64, 0.0f64, 0.0f64)) }
+    u = u.over(u.length())
+    v := axis.cross(u)
+    worst := 0.0f64
+    for i in 0usize..outline_samples {
+        turn := linalg.sin_cos(6.283185307179586f64 * (f64(i) + 0.5f64) / f64(outline_samples))
+        w := u.scale(turn.cos).add(v.scale(turn.sin))
+        edge := axis.scale(tangent / distance).add(w.scale(b.radius / distance))
+        // not in the image, or before the near plane
+        if !in_image(lens, edge) || edge.z * tangent < near { continue }
+        normal := axis.cross(w)
+        best := -infinity  // the tangent of the angle from the center
+        for t in 0usize..len(indices) / 3usize {
+            p := points[usize(indices[3usize * t])]
+            q := points[usize(indices[3usize * t + 1usize])]
+            r := points[usize(indices[3usize * t + 2usize])]
+            // each edge that crosses has a triangle where it comes first or second
+            sp := normal.dot(p)
+            sq := normal.dot(q)
+            sr := normal.dot(r)
+            if (sp < 0.0f64) == (sq < 0.0f64) && (sq < 0.0f64) == (sr < 0.0f64) { continue }
+            if (sp < 0.0f64) != (sq < 0.0f64) { best = math.max(best, slope(p, q, sp / (sp - sq), axis, w)) }
+            if (sq < 0.0f64) != (sr < 0.0f64) { best = math.max(best, slope(q, r, sq / (sq - sr), axis, w)) }
+        }
+        reached := axis.add(w.scale(best))
+        if reached.z <= 0.0f64 { return infinity }
+        worst = math.max(worst, to_pixel(lens, edge).subtract(to_pixel(lens, reached)).length())
+    }
+    return worst
+}
+
+// slope is the tangent of the angle from the axis to a point on an edge.
+func slope(p: geometry.Vec3, q: geometry.Vec3, part: f64, axis: geometry.Vec3, w: geometry.Vec3) -> f64 {
+    at := p.add(q.subtract(p).scale(part))
+    return at.dot(w) / at.dot(axis)
+}
+
+// ---- tables ----
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+// fixed prints x, which is not negative, with that many decimals.
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+
+func cell() { print_str(" | ") }
+
+func row_end() {
+    print_str(" |")
+    println()
+}
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+func pixels(x: f64, decimals: u32) {
+    cell()
+    fixed(x, decimals)
+    print_str(" px")
+}
+
+func ratio(a: u64, b: u64) -> f64 {
+    if b == 0u64 { return 0.0f64 }
+    return f64(a) / f64(b)
+}
+
+func wrong(why: view[]u8, frame: usize, instance: usize) -> bool {
+    print_str("error: ")
+    print_str(why)
+    print_str(", frame ")
+    print_u64(u64(frame))
+    print_str(" instance ")
+    print_u64(u64(instance))
+    println()
+    return false
+}
+
+// ---- part 1: the whole flight, by rule and by budget ----
+
+// Seen is a visible sphere in one frame: its errors at each level, by lod.error
+// and by view_bound.
+struct Seen { ball: Ball; frame: usize; instance: usize; full: [9]f64; view_error: [9]f64 }
+
+// A close sphere is one that lod.error says level 6 is not enough for.
+func is_close(s: Seen) -> bool { return s.full[6usize] > tolerance }
+
+func look(lens: Lens, spheres: view[]Instance, frame: Frame, f: usize, seen: edit[Vec[Seen]]) {
+    seen.clear()
+    for i in 0usize..len(spheres) {
+        s := spheres[i]
+        if !frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) { continue }
+        b := Ball { center: frame.view_matrix.transform_point(s.center), radius: s.radius }
+        var full: [9]f64 = zero()
+        var view_error: [9]f64 = zero()
+        for level in 0usize..levels {
+            full[level] = full_bound(lens, b, level)
+            view_error[level] = view_bound(lens, b, level)
+        }
+        seen.push(Seen { ball: b, frame: f, instance: i, full: full, view_error: view_error })
+    }
+}
+
+// coarsest is the coarsest level within the limit, or most.
+func coarsest(errors: [9]f64, limit: f64, most: usize) -> usize {
+    level := 0usize
+    while level < most && errors[level] > limit { level = level + 1usize }
+    return level
+}
+
+// Rule is a way to choose levels. A budget of 0 is none.
+struct Rule { by_view: bool; most: usize; by_patches: bool; budget: u64 }
+
+const rule_count: usize = 16usize
+
+func rules() -> [16]Rule {
+    return [
+        Rule { by_view: false, most: 5usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: false, most: 6usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: false, most: 7usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: false, most: 8usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: false, most: 6usize, by_patches: true, budget: 0u64 },
+        Rule { by_view: true, most: 5usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: true, most: 6usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: true, most: 7usize, by_patches: false, budget: 0u64 },
+        Rule { by_view: true, most: 7usize, by_patches: true, budget: 0u64 },
+        Rule { by_view: false, most: 6usize, by_patches: false, budget: 400000u64 },
+        Rule { by_view: true, most: 7usize, by_patches: false, budget: 400000u64 },
+        Rule { by_view: false, most: 6usize, by_patches: false, budget: 300000u64 },
+        Rule { by_view: true, most: 7usize, by_patches: false, budget: 300000u64 },
+        Rule { by_view: false, most: 6usize, by_patches: false, budget: 200000u64 },
+        Rule { by_view: true, most: 7usize, by_patches: false, budget: 200000u64 },
+        Rule { by_view: true, most: 7usize, by_patches: false, budget: 100000u64 }
+    ]
+}
+
+// Tally is what a rule did. Errors are by view_bound, whatever the rule used.
+struct Tally {
+    drawn: u64
+    most_drawn: u64  // in one frame
+    close: u64  // triangles of close spheres
+    over: u64  // spheres above the tolerance
+    worst: f64
+    raised: u64  // frames in which the budget raised the limit
+    missed: u64  // frames in which even the highest limit was too much
+    runs: u64  // draws of a part of an index buffer
+}
+
+func level_by(rule: Rule, s: Seen, limit: f64) -> usize {
+    if rule.by_view { return coarsest(s.view_error, limit, rule.most) }
+    return coarsest(s.full, limit, rule.most)
+}
+
+func cost(rule: Rule, seen: view[]Seen, limit: f64) -> u64 {
+    sum := 0u64
+    for s in seen { sum = sum + triangles(level_by(rule, s, limit)) }
+    return sum
+}
+
+const raise: f64 = 1.189207115002721f64  // four steps double the limit
+const highest_limit: f64 = 64.0f64
+
+// fit returns the limit for a frame: the tolerance, or the first of a few
+// higher ones that is within the budget.
+func fit(rule: Rule, seen: view[]Seen) -> f64 {
+    limit := tolerance
+    if rule.budget == 0u64 { return limit }
+    while limit < highest_limit && cost(rule, seen, limit) > rule.budget { limit = limit * raise }
+    return limit
+}
+
+const least_parted: usize = 5usize  // coarser levels are drawn whole
+
+// Part is what is left of a sphere after patch_drawn.
+struct Part { patches: u64; runs: u64 }
+
+func part(lens: Lens, patches: view[]Patch, b: Ball, level: usize) -> Part {
+    p := Part { patches: 0u64, runs: 0u64 }
+    before := false
+    for patch in patches {
+        keep := patch_drawn(lens, b, patch, level)
+        if keep {
+            p.patches = p.patches + 1u64
+            if !before { p.runs = p.runs + 1u64 }
+        }
+        before = keep
+    }
+    return p
+}
+
+func apply(lens: Lens, rule: Rule, patches: view[]Patch, seen: view[]Seen, before: Tally) -> Tally {
+    t := before
+    limit := fit(rule, seen)
+    frame := 0u64
+    for s in seen {
+        level := level_by(rule, s, limit)
+        n := triangles(level)
+        if rule.by_patches && level >= least_parted {
+            p := part(lens, patches, s.ball, level)
+            n = p.patches * (n / u64(len(patches)))
+            t.runs = t.runs + p.runs
+        }
+        frame = frame + n
+        if is_close(s) { t.close = t.close + n }
+        e := s.view_error[level]
+        if e > tolerance { t.over = t.over + 1u64 }
+        t.worst = math.max(t.worst, e)
+    }
+    t.drawn = t.drawn + frame
+    if frame > t.most_drawn { t.most_drawn = frame }
+    if limit > tolerance { t.raised = t.raised + 1u64 }
+    if rule.budget > 0u64 && frame > rule.budget { t.missed = t.missed + 1u64 }
+    return t
+}
+
+// Flown is what part 1 found, and the spheres that part 2 looks at.
+struct Flown nocopy {
+    frames: u64
+    visible: u64
+    cut: u64
+    opened: u64  // those whose hole is in the image
+    tallies: [16]Tally
+    close: Vec[Seen]
+    changed: Vec[Seen]  // the others that view_bound gives another level than lod.error
+}
+
+// fly checks the bounds against each other for every sphere that is seen.
+func fly(lens: Lens, spheres: view[]Instance, patches: view[]Patch, frames: view[]Frame, first: usize, tally: bool) -> Option[Flown] {
+    var all: Flown = Flown { frames: u64(len(frames)), visible: 0u64, cut: 0u64, opened: 0u64, tallies: zero(), close: Vec[Seen].new(), changed: Vec[Seen].new() }
+    var seen: Vec[Seen] = Vec[Seen].new()
+    ways := rules()
+    for f in 0usize..len(frames) {
+        look(lens, spheres, frames[f], first + f, seen)
+        for s in seen.as_view() {
+            for level in 0usize..levels {
+                // the near plane aside, view_bound must only ever say less
+                if !is_cut(s.ball) && !(s.view_error[level] <= s.full[level] * 1.000000001f64) {
+                    wrong("a bound for the image is above the whole one", s.frame, s.instance)
+                    return None
+                }
+                if level > 0usize && s.view_error[level] > s.view_error[level - 1usize] {
+                    wrong("a finer level has a larger bound", s.frame, s.instance)
+                    return None
+                }
+            }
+            if is_cut(s.ball) { all.cut = all.cut + 1u64 }
+            if is_across(lens, s.ball, 0usize) { all.opened = all.opened + 1u64 }
+            if is_close(s) {
+                all.close.push(s)
+            } else if coarsest(s.full, tolerance, 6usize) != coarsest(s.view_error, tolerance, 6usize) {
+                all.changed.push(s)
+            }
+        }
+        all.visible = all.visible + u64(seen.len())
+        if !tally { continue }
+        for r in 0usize..rule_count { all.tallies[r] = apply(lens, ways[r], patches, seen.as_view(), all.tallies[r]) }
+    }
+    return Some(all)
+}
+
+func print_rules(all: view[Flown]) {
+    line("| Chosen by | Finest level | Budget | Triangles a frame | Most in a frame | Of close spheres | Above 0.5 px | Largest error | Frames with a raised limit | Over budget |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    ways := rules()
+    for r in 0usize..rule_count {
+        t := all.tallies[r]
+        if ways[r].by_view { print_str("| `view_bound`") } else { print_str("| `lod.error`") }
+        if ways[r].by_patches { print_str(", in parts") }
+        cell()
+        print_u64(u64(ways[r].most))
+        cell()
+        if ways[r].budget == 0u64 { print_str("–") } else { commas(ways[r].budget) }
+        cell()
+        fixed(ratio(t.drawn, all.frames), 0u32)
+        cell()
+        commas(t.most_drawn)
+        cell()
+        fixed(ratio(t.close, all.frames), 0u32)
+        cell()
+        commas(t.over)
+        pixels(t.worst, 2u32)
+        cell()
+        commas(t.raised)
+        cell()
+        commas(t.missed)
+        row_end()
+    }
+    println()
+    print_str("Draws a frame for the parts: ")
+    fixed(ratio(all.tallies[4usize].runs, all.frames), 2u32)
+    print_str(" by `lod.error`, ")
+    fixed(ratio(all.tallies[8usize].runs, all.frames), 2u32)
+    line(" by `view_bound`.")
+    println()
+}
+
+// ---- part 2: the meshes of close spheres, in pixels ----
+
+// Studio has what drawing needs.
+struct Studio nocopy { meshes: Vec[Mesh]; patches: Vec[Patch]; points: Vec[geometry.Vec3]; image: Vec[u8] }
+
+func make_studio(finest: usize) -> Option[Studio] {
+    var meshes: Vec[Mesh] = Vec[Mesh].new()
+    for level in 0usize..finest + 1usize {
+        match make_mesh(level) {
+            Some(m) => meshes.push(m)
+            None => return None
+        }
+    }
+    patches := make_patches(meshes.as_view()[patch_level].vertices.as_view(), meshes.as_view()[patch_level].indices.as_view())
+    var image: Vec[u8] = Vec[u8].new()
+    for i in 0usize..rows * columns { image.push(0u8) }
+    return Some(Studio { meshes: meshes, patches: patches, points: Vec[geometry.Vec3].new(), image: image })
+}
+
+// Shot is one mesh beside the true sphere.
+struct Shot { miss: Miss; drawn: Drawn; off: f64 }
+
+func shoot(lens: Lens, studio: edit[Studio], b: Ball, level: usize) -> Shot {
+    drawn := draw(lens, studio.meshes.as_view()[level].vertices.as_view(), studio.meshes.as_view()[level].indices.as_view(), studio.patches.as_view(), b, level, studio.points, studio.image.as_edit())
+    off := 0.0f64
+    if !is_across(lens, b, level) { off = outline_error(lens, b, studio.points.as_view(), studio.meshes.as_view()[level].indices.as_view()) }
+    return Shot { miss: compare(lens, b, studio.image.as_view()), drawn: drawn, off: off }
+}
+
+// rounding is how much farther than the bound a wrong pixel may be from a
+// right one, because only the centers of pixels are looked at.
+const rounding: f64 = 1.5f64
+
+func fits(lens: Lens, b: Ball, level: usize, shot: Shot) -> bool {
+    bound := view_bound(lens, b, level)
+    return !shot.drawn.lost && shot.miss.depth <= bound + rounding && shot.off <= bound * 1.000001f64
+}
+
+const first_shot: usize = 4usize
+
+func print_close(lens: Lens, studio: edit[Studio], close: view[]Seen) -> bool {
+    line("| Level | Triangles | In parts | `lod.error` above 0.5 px | Largest finite | `view_bound` above 0.5 px | Largest | Largest measured | Wrong pixels, mean | Most | Farthest off |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for level in first_shot..studio.meshes.len() {
+        full_over := 0u64
+        full_worst := 0.0f64
+        over := 0u64
+        worst := 0.0f64
+        parts := 0u64
+        total := 0u64
+        most := 0u64
+        depth := 0.0f64
+        off := 0.0f64
+        for s in close {
+            if s.full[level] > tolerance { full_over = full_over + 1u64 }
+            if math.is_finite(s.full[level]) { full_worst = math.max(full_worst, s.full[level]) }
+            if s.view_error[level] > tolerance { over = over + 1u64 }
+            worst = math.max(worst, s.view_error[level])
+            shot := shoot(lens, studio, s.ball, level)
+            if !fits(lens, s.ball, level, shot) { return wrong("an image is worse than its bound", s.frame, s.instance) }
+            parts = parts + shot.drawn.patches * triangles(level) / u64(studio.patches.len())
+            total = total + shot.miss.pixels
+            if shot.miss.pixels > most { most = shot.miss.pixels }
+            depth = math.max(depth, shot.miss.depth)
+            off = math.max(off, shot.off)
+        }
+        print_str("| ")
+        print_u64(u64(level))
+        cell()
+        commas(triangles(level))
+        cell()
+        fixed(ratio(parts, u64(len(close))), 0u32)
+        cell()
+        commas(full_over)
+        pixels(full_worst, 2u32)
+        cell()
+        commas(over)
+        pixels(worst, 2u32)
+        pixels(off, 2u32)
+        cell()
+        fixed(ratio(total, u64(len(close))), 1u32)
+        cell()
+        commas(most)
+        pixels(depth, 1u32)
+        row_end()
+    }
+    println()
+    return true
+}
+
+// check_changed draws the other spheres that get a coarser level than today.
+func check_changed(lens: Lens, studio: edit[Studio], changed: view[]Seen, step: usize) -> bool {
+    drawn := 0u64
+    depth := 0.0f64
+    i := 0usize
+    while i < len(changed) {
+        s := changed[i]
+        level := coarsest(s.view_error, tolerance, 6usize)
+        shot := shoot(lens, studio, s.ball, level)
+        if !fits(lens, s.ball, level, shot) { return wrong("a coarser level is worse than its bound", s.frame, s.instance) }
+        depth = math.max(depth, shot.miss.depth)
+        drawn = drawn + 1u64
+        i = i + step
+    }
+    print_str("Of ")
+    commas(u64(len(changed)))
+    print_str(" others that get a coarser level, ")
+    commas(drawn)
+    print_str(" were drawn. Farthest off: ")
+    fixed(depth, 1u32)
+    line(" px.")
+    println()
+    return true
+}
+
+// print_worst lists the close spheres with the largest finite lod.error, or
+// with the largest view_bound, at level 6.
+func print_worst(lens: Lens, studio: edit[Studio], close: view[]Seen, by_view: bool, count: usize) {
+    last := infinity
+    for n in 0usize..count {
+        best := -1.0f64
+        at := 0usize
+        for i in 0usize..len(close) {
+            e := close[i].full[6usize]
+            if by_view { e = close[i].view_error[6usize] }
+            if e < last && e > best {
+                best = e
+                at = i
+            }
+        }
+        if best < 0.0f64 { return }
+        last = best
+        s := close[at]
+        shot := shoot(lens, studio, s.ball, 6usize)
+        print_str("| ")
+        print_u64(u64(s.frame))
+        cell()
+        print_u64(u64(s.instance))
+        cell()
+        fixed(s.ball.radius, 2u32)
+        cell()
+        fixed(gap(s.ball), 2u32)
+        cell()
+        distance := s.ball.center.length()
+        side := geometry.vec3(s.ball.center.x, s.ball.center.y, 0.0f64).length()
+        edge := linalg.atan2_f64(side, -s.ball.center.z) + linalg.atan2_f64(s.ball.radius, sqrt((distance - s.ball.radius) * (distance + s.ball.radius)))
+        fixed(linalg.degrees(edge), 1u32)
+        print_str("°")
+        pixels(s.full[6usize], 3u32)
+        pixels(s.view_error[6usize], 3u32)
+        pixels(shot.off, 3u32)
+        cell()
+        commas(shot.miss.pixels)
+        row_end()
+    }
+}
+
+// ---- part 3: closer than the flight came ----
+
+func direction(angle: f64, turn: f64) -> geometry.Vec3 {
+    a := linalg.sin_cos(linalg.radians(angle))
+    t := linalg.sin_cos(linalg.radians(turn))
+    return geometry.vec3(a.sin * t.cos, a.sin * t.sin, -a.cos)
+}
+
+const gaps: usize = 8usize
+
+// approach puts spheres of three sizes at a distance from the camera, in
+// directions from straight ahead to behind it, and draws those that the image
+// can show. The distance from the camera to a corner of the near plane's
+// window is 0.155: from there on a hole can be in the image.
+func approach(lens: Lens, studio: edit[Studio], step: f64, opened: bool) -> bool {
+    last := studio.meshes.len() - 1usize
+    shots := 0u64
+    if opened { line("With the hole of the near plane in the image:") } else { line("Without a hole in the image:") }
+    println()
+    print_str("| Gap | Spheres |")
+    for level in first_shot..last + 1usize {
+        print_str(" Level ")
+        print_u64(u64(level))
+        print_str(": bound | off | wrong pixels |")
+    }
+    println()
+    print_str("| ---: | ---: |")
+    for level in first_shot..last + 1usize { print_str(" ---: | ---: | ---: |") }
+    println()
+    distances := [1.0f64, 0.3f64, 0.16f64, 0.15f64, 0.12f64, 0.101f64, 0.05f64, 0.01f64]
+    for g in 0usize..gaps {
+        var bounds: [9]f64 = zero()
+        var depths: [9]f64 = zero()
+        var misses: [9]u64 = zero()
+        count := 0u64
+        for radius in [0.5f64, 2.0f64, 6.0f64] {
+            for turn in [0.0f64, 29.0f64] {
+                angle := 0.0f64
+                while angle <= 140.0f64 {
+                    b := Ball { center: direction(angle, turn).scale(radius + distances[g]), radius: radius }
+                    angle = angle + step
+                    if inside_view(lens, b) < 0.0f64 || is_across(lens, b, first_shot) != opened { continue }
+                    count = count + 1u64
+                    for level in first_shot..last + 1usize {
+                        shot := shoot(lens, studio, b, level)
+                        bound := view_bound(lens, b, level)
+                        if !fits(lens, b, level, shot) { return wrong("an approach is worse than its bound", g, level) }
+                        bounds[level] = math.max(bounds[level], bound)
+                        if opened {
+                            depths[level] = math.max(depths[level], shot.miss.depth)
+                        } else {
+                            depths[level] = math.max(depths[level], shot.off)
+                        }
+                        if shot.miss.pixels > misses[level] { misses[level] = shot.miss.pixels }
+                        shots = shots + 1u64
+                    }
+                }
+            }
+        }
+        if count == 0u64 { continue }
+        print_str("| ")
+        fixed(distances[g], 3u32)
+        cell()
+        commas(count)
+        for level in first_shot..last + 1usize {
+            pixels(bounds[level], 2u32)
+            // 32 directions can all miss a short piece of outline
+            if depths[level] > 0.0f64 { pixels(depths[level], 2u32) } else { print_str(" | –") }
+            cell()
+            commas(misses[level])
+        }
+        row_end()
+    }
+    println()
+    commas(shots)
+    if opened {
+        line(" images drawn. None of these has a bound to check.")
+    } else {
+        line(" images of approaching spheres are within their bounds.")
+    }
+    println()
+    return true
+}
+
+// ---- main ----
+
+// Parts of a run need nothing from one another.
+struct Parts { rules: bool; images: bool; clear: bool; hole: bool }
+
+func print_images(lens: Lens, all: view[Flown], studio: edit[Studio], step: usize) -> bool {
+    line("| Frame | Sphere | Radius | Gap | Far edge at | `lod.error` | `view_bound` | Measured | Wrong pixels |")
+    line("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print_worst(lens, studio, all.close.as_view(), false, 5usize)
+    print_worst(lens, studio, all.close.as_view(), true, 5usize)
+    println()
+    if !print_close(lens, studio, all.close.as_view()) { return false }
+    return check_changed(lens, studio, all.changed.as_view(), step)
+}
+
+func print_flown(all: view[Flown]) {
+    commas(all.frames)
+    print_str(" frames, ")
+    commas(all.visible)
+    print_str(" visible spheres. Close: ")
+    commas(u64(all.close.len()))
+    print_str(". Cut by the near plane: ")
+    commas(all.cut)
+    print_str(", with a hole in the image: ")
+    commas(all.opened)
+    line(".")
+    println()
+}
+
+func run(parts: Parts, smoke: bool) -> bool {
+    match make_lens() {
+        Some(lens) => {
+            finest := 8usize
+            first := 0usize
+            end := 1200usize
+            step := 10usize
+            angle := 17.0f64
+            if smoke {
+                finest = 6usize
+                first = 1040usize
+                end = 1050usize
+                step = 2usize
+                angle = 35.0f64
+            }
+            match make_studio(finest) {
+                Some(s) => {
+                    var studio: Studio = s
+                    if parts.rules || parts.images {
+                        frames := make_flight(lens, 1200usize)
+                        if frames.len() != 1200usize { return wrong("no matrix for a frame", 0usize, 0usize) }
+                        spheres := make_scene(10000usize)
+                        match fly(lens, spheres.as_view(), studio.patches.as_view(), frames.as_view()[first:end], first, parts.rules) {
+                            Some(all) => {
+                                print_flown(all)
+                                if parts.rules { print_rules(all) }
+                                if parts.images && !print_images(lens, all, studio, step) { return false }
+                            }
+                            None => return false
+                        }
+                    }
+                    if parts.clear && !approach(lens, studio, angle, false) { return false }
+                    if parts.hole && !approach(lens, studio, angle, true) { return false }
+                }
+                None => return wrong("no mesh", 0usize, 0usize)
+            }
+            line("Every check passed.")
+            return true
+        }
+        None => return wrong("no projection", 0usize, 0usize)
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    all := Parts { rules: true, images: true, clear: true, hole: true }
+    none := Parts { rules: false, images: false, clear: false, hole: false }
+    parts := none
+    smoke := false
+    if args.len() == 1usize {
+        parts = all
+    } else if args.len() == 2usize {
+        if str.equal(args.as_view()[1usize].as_view(), "smoke") {
+            parts = all
+            smoke = true
+        }
+        if str.equal(args.as_view()[1usize].as_view(), "rules") { parts.rules = true }
+        if str.equal(args.as_view()[1usize].as_view(), "images") { parts.images = true }
+        if str.equal(args.as_view()[1usize].as_view(), "clear") { parts.clear = true }
+        if str.equal(args.as_view()[1usize].as_view(), "hole") { parts.hole = true }
+    }
+    if !parts.rules && !parts.images && !parts.clear && !parts.hole {
+        line("usage: close [smoke | rules | images | clear | hole]")
+        return 2i32
+    }
+    if !run(parts, smoke) { return 1i32 }
+    return 0i32
+}

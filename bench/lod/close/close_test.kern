@@ -1,0 +1,232 @@
+// Tests of close.kern: kern test, in this directory.
+module close
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+func lens_of() -> Lens {
+    match make_lens() {
+        Some(l) => return l
+        None => trap_kind(explicit)
+    }
+}
+
+func ball(x: f64, y: f64, z: f64, r: f64) -> Ball { return Ball { center: geometry.vec3(x, y, z), radius: r } }
+
+func near_to(a: f64, b: f64, part: f64) -> bool { return math.abs(a - b) <= part * math.abs(b) }
+
+// The totals are those that ../flight_test.kern expects of a small flight.
+func test_it_is_the_same_flight() {
+    lens := lens_of()
+    frames := make_flight(lens, 16usize)
+    spheres := make_scene(300usize)
+    var seen: Vec[Seen] = Vec[Seen].new()
+    visible := 0usize
+    drawn := 0u64
+    for f in 0usize..16usize {
+        look(lens, spheres.as_view(), frames.as_view()[f], f, seen)
+        visible = visible + seen.len()
+        drawn = drawn + cost(rules()[1usize], seen.as_view(), tolerance)
+    }
+    expect(visible == 855usize)
+    expect(drawn == 145800u64)
+}
+
+// The sphere with the largest error in ../README.md.
+func test_the_246_pixels() {
+    lens := lens_of()
+    match make_frame(lens, 6.283185307179586f64 * 1046.0f64 / 1200.0f64) {
+        Some(frame) => {
+            spheres := make_scene(6718usize)
+            s := spheres.as_view()[6717usize]
+            b := Ball { center: frame.view_matrix.transform_point(s.center), radius: s.radius }
+            expect(near_to(full_bound(lens, b, 6usize), 245.820f64, 0.00001f64))
+            expect(view_bound(lens, b, 6usize) < 0.103f64)
+            expect(view_bound(lens, b, 5usize) < tolerance)
+            expect(view_bound(lens, b, 4usize) > tolerance)
+        }
+        None => expect(false)
+    }
+}
+
+// by_angles is outline_bound with functions of angles.
+func by_angles(lens: Lens, b: Ball, level: usize) -> f64 {
+    d := b.center.length()
+    inner := b.radius * (1.0f64 - 0.3f64 / f64(1u64 << u32(2usize * level)) - 1.0f64 / 8388608.0f64)
+    c := linalg.atan2_f64(geometry.vec3(b.center.x, b.center.y, 0.0f64).length(), -b.center.z)
+    outer_angle := linalg.atan2_f64(b.radius, sqrt(d * d - b.radius * b.radius))
+    inner_angle := linalg.atan2_f64(inner, sqrt(d * d - inner * inner))
+    off := outer_angle - inner_angle
+    corner := linalg.atan2_f64(lens.sin_corner, lens.cos_corner)
+    larger := linalg.sin_cos(math.min(c + outer_angle, corner + off))
+    smaller := linalg.sin_cos(math.min(c + inner_angle, corner))
+    return lens.focal * (larger.sin / larger.cos - smaller.sin / smaller.cos)
+}
+
+func test_outline_bound() {
+    lens := lens_of()
+    // all of the outline is in the image: nothing changes
+    for b in [ball(0.0f64, 0.0f64, -10.0f64, 1.0f64), ball(3.0f64, -1.0f64, -9.0f64, 2.0f64)] {
+        for level in 0usize..levels { expect(near_to(outline_bound(lens, b, level), full_bound(lens, b, level), 0.000000001f64)) }
+    }
+    // its far edge is outside: beside the camera, behind it, and very close
+    for b in [ball(6.0f64, 1.0f64, -5.0f64, 4.8f64), ball(4.0f64, 0.0f64, 1.0f64, 4.0f64), ball(2.0f64, 1.0f64, -1.0f64, 2.4f64), ball(0.0f64, 0.0f64, -3.2f64, 3.0f64)] {
+        for level in 2usize..levels {
+            bound := outline_bound(lens, b, level)
+            expect(near_to(bound, by_angles(lens, b, level), 0.000001f64))
+            expect(bound < full_bound(lens, b, level))
+        }
+    }
+    // inside the mesh nothing is drawn, and there is no bound in between
+    expect(outline_bound(lens, ball(0.0f64, 0.0f64, -1.0f64, 2.0f64), 6usize) == 0.0f64)
+    expect(!math.is_finite(outline_bound(lens, ball(0.0f64, 0.0f64, -1.9999f64, 2.0f64), 6usize)))
+}
+
+func test_window() {
+    lens := lens_of()
+    // the plane cuts it, but beside the image
+    beside := ball(3.0f64, 0.0f64, -1.0f64, 2.0f64)
+    expect(is_cut(beside) && !is_across(lens, beside, 6usize))
+    expect(!math.is_finite(full_bound(lens, beside, 6usize)) && view_bound(lens, beside, 6usize) < 1.0f64)
+    // it pokes through the middle, and a little later through all of the window
+    poking := ball(0.0f64, 0.0f64, -2.099f64, 2.0f64)
+    expect(is_across(lens, poking, 6usize) && !math.is_finite(view_bound(lens, poking, 6usize)))
+    through := ball(0.0f64, 0.0f64, -2.05f64, 2.0f64)
+    expect(!is_across(lens, through, 6usize) && view_bound(lens, through, 6usize) == 0.0f64)
+    // the camera is well inside
+    around := ball(0.0f64, 0.0f64, -1.0f64, 2.0f64)
+    expect(is_cut(around) && !is_across(lens, around, 6usize) && view_bound(lens, around, 6usize) == 0.0f64)
+    // farther from the surface than the window's corners, no hole can be seen
+    clear := near / lens.cos_corner + 0.000001f64
+    for angle in 0u32..180u32 {
+        b := Ball { center: direction(f64(angle), 29.0f64).scale(2.0f64 + clear), radius: 2.0f64 }
+        expect(!is_across(lens, b, 6usize))
+    }
+}
+
+// Every vertex of a finer level is in the cone of the patch it belongs to, and
+// no triangle that faces the camera is in a patch that is left out as hidden.
+func test_patches() {
+    lens := lens_of()
+    match make_mesh(patch_level) {
+        Some(coarse) => {
+            patches := make_patches(coarse.vertices.as_view(), coarse.indices.as_view())
+            expect(patches.len() == 320usize)
+            match make_mesh(4usize) {
+                Some(fine) => {
+                    b := ball(0.3f64, 0.2f64, -2.5f64, 2.0f64)
+                    left_out := 0usize
+                    for i in 0usize..320usize {
+                        p := patches.as_view()[i]
+                        drawn := patch_drawn(lens, b, p, 4usize)
+                        if !drawn { left_out = left_out + 1usize }
+                        for t in 16usize * i..16usize * (i + 1usize) {
+                            var at: [3]geometry.Vec3 = zero()
+                            in_view := false
+                            for k in 0usize..3usize {
+                                v := fine.vertices.as_view()[usize(fine.indices.as_view()[3usize * t + k])].position
+                                expect(wide(v).dot(p.axis) >= p.cos)
+                                at[k] = to_point(b, v)
+                                if in_image(lens, at[k]) && at[k].z >= near { in_view = true }
+                            }
+                            faces := at[1usize].subtract(at[0usize]).cross(at[2usize].subtract(at[0usize])).dot(at[0usize]) > 0.0f64
+                            if faces && in_view { expect(drawn) }
+                        }
+                    }
+                    expect(left_out > 250usize && left_out < 320usize)
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+}
+
+func count_set(image: view[]u8) -> usize {
+    n := 0usize
+    for x in image { if x == 1u8 { n = n + 1usize } }
+    return n
+}
+
+// Two triangles fill a rectangle: 6 by 4 pixel centers, with no crack.
+func test_fill() {
+    var image: Vec[u8] = Vec[u8].new()
+    for i in 0usize..8usize * columns { image.push(0u8) }
+    a := linalg.vec2(2.2f64, 1.1f64)
+    b := linalg.vec2(8.2f64, 1.1f64)
+    c := linalg.vec2(8.2f64, 5.1f64)
+    d := linalg.vec2(2.2f64, 5.1f64)
+    fill(image.as_edit(), a, b, c)
+    half := count_set(image.as_view())
+    expect(half > 8usize && half < 16usize)
+    fill(image.as_edit(), c, d, a)
+    expect(count_set(image.as_view()) == 24usize)
+    expect(image.as_view()[1usize * columns + 2usize] == 1u8 && image.as_view()[4usize * columns + 7usize] == 1u8)
+    // outside the image nothing happens
+    fill(image.as_edit(), linalg.vec2(-9.0f64, -9.0f64), linalg.vec2(-5.0f64, -9.0f64), linalg.vec2(-5.0f64, -5.0f64))
+    expect(count_set(image.as_view()) == 24usize)
+}
+
+func test_truth_and_reach() {
+    lens := lens_of()
+    b := ball(0.0f64, 0.0f64, -10.0f64, 1.0f64)
+    t := truth_of(lens, b)
+    edge := lens.focal / sqrt(99.0f64)  // the radius of the image
+    expect(covers(t, 960.0f64, 540.0f64))
+    expect(covers(t, 959.0f64 + edge, 540.0f64) && !covers(t, 961.0f64 + edge, 540.0f64))
+    // seven pixels outside, the nearest covered pixel is about seven away
+    away := reach(t, math.floor(960.0f64 + edge + 7.0f64), 540.0f64, true, 0.0f64)
+    expect(away >= 6.0f64 && away <= 8.0f64)
+    expect(reach(t, math.floor(960.0f64 + edge + 7.0f64), 540.0f64, true, 50.0f64) == 50.0f64)
+    // nothing before the near plane is seen, nor the inside
+    expect(!covers(truth_of(lens, ball(0.0f64, 0.0f64, -2.05f64, 2.0f64)), 960.0f64, 540.0f64))
+    expect(!covers(truth_of(lens, ball(0.0f64, 0.0f64, -1.0f64, 2.0f64)), 960.0f64, 540.0f64))
+}
+
+// The exact measure is within the bound, and not far below it for all.
+func test_outline_error() {
+    lens := lens_of()
+    for level in 1usize..4usize {
+        match make_mesh(level) {
+            Some(m) => {
+                most := 0.0f64
+                for b in [ball(0.5f64, 0.0f64, -10.0f64, 1.0f64), ball(6.0f64, 1.0f64, -5.0f64, 4.8f64), ball(2.0f64, 1.0f64, -1.5f64, 2.3f64)] {
+                    var points: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+                    for v in m.vertices.as_view() { points.push(to_point(b, v.position)) }
+                    off := outline_error(lens, b, points.as_view(), m.indices.as_view())
+                    bound := view_bound(lens, b, level)
+                    expect(off > 0.0f64 && off <= bound)
+                    most = math.max(most, off / bound)
+                }
+                expect(most > 0.4f64)
+            }
+            None => expect(false)
+        }
+    }
+}
+
+func test_budget() {
+    lens := lens_of()
+    var seen: Vec[Seen] = Vec[Seen].new()
+    for i in 1usize..20usize {
+        b := ball(0.0f64, 0.0f64, -5.0f64 * f64(i), 1.0f64)
+        var full: [9]f64 = zero()
+        var view_error: [9]f64 = zero()
+        for level in 0usize..levels {
+            full[level] = full_bound(lens, b, level)
+            view_error[level] = view_bound(lens, b, level)
+        }
+        seen.push(Seen { ball: b, frame: 0usize, instance: i, full: full, view_error: view_error })
+    }
+    free := Rule { by_view: true, most: 7usize, by_patches: false, budget: 0u64 }
+    expect(fit(free, seen.as_view()) == tolerance)
+    whole := cost(free, seen.as_view(), tolerance)
+    enough := Rule { by_view: true, most: 7usize, by_patches: false, budget: whole }
+    expect(fit(enough, seen.as_view()) == tolerance)
+    tight := Rule { by_view: true, most: 7usize, by_patches: false, budget: whole / 2u64 }
+    limit := fit(tight, seen.as_view())
+    expect(limit > tolerance && cost(tight, seen.as_view(), limit) <= whole / 2u64)
+    // no lower limit of those it may use would do
+    expect(cost(tight, seen.as_view(), limit / raise) > whole / 2u64)
+}
