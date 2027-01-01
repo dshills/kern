@@ -3,16 +3,19 @@
 This experimental path draws the committed registry of a Kern scene without
 Three.js. The [standard host](../README.md) remains the default.
 
-Given a canvas and a wasm32 module such as the [box](../box/main.kern),
+Given bytes from a wasm32 module such as the [box](../box/main.kern),
 the following code draws the first frame. The canvas width and height are
 drawing-buffer dimensions in pixels.
 
 ```js
 import {openScene} from '../scene-session.mjs';
 import {directFrame} from './frame.mjs';
-import {createRenderer} from './webgl2.mjs';
+import {createRenderer} from './renderer.mjs';
 
-const renderer = await createRenderer(canvas);
+const {canvas, renderer} = await createRenderer();
+canvas.width = 960;
+canvas.height = 540;
+document.body.append(canvas);
 const session = openScene(bytes);
 function draw(delta, pick) {
   const {width, height} = canvas;
@@ -24,10 +27,15 @@ function draw(delta, pick) {
 draw(0);
 ```
 
+The default `auto` mode tries WebGPU first and falls back to WebGL 2 on a
+fresh canvas if initialization fails. Inspect `renderer.backend` for the
+active API and the returned `fallback` error for the reason. Pass `'webgpu'`
+or `'webgl2'` to force a backend. WebGPU requires a secure context.
+
 Call `draw` again for updates, with elapsed seconds and an optional scene
 pick. The caller supplies input and owns the animation loop. Keep the same
 renderer for unchanged geometry to stay resident. Call `renderer.dispose()`
-and `session.dispose()` when done. After a WebGL context loss, create a new
+and `session.dispose()` when done. After device or context loss, create a new
 renderer and redraw from the last committed registry before advancing.
 
 The diffuse pass uses linear albedo, ambient lighting and up to four
@@ -39,7 +47,8 @@ the same draw list with its own projection and specialized shading.
 
 Run these checks from the repository root after installing the web graphics
 dependencies. The Chrome test builds the box, reads back pixels, resizes
-the canvas and sends a synthetic pick to Kern.
+the canvas and sends a synthetic pick to Kern. With a WebGPU adapter it
+compares both backends and exercises fallback after a failed WebGPU setup.
 
 ```sh
 node --test tests/web-graphics/direct*.test.mjs
