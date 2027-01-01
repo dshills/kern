@@ -113,6 +113,27 @@ Changing object link order moved welding times by less than 1%. All
 builds produced identical check records. Check comparator placement before
 attributing a timing change to a library edit.
 
+### Self-hosted comparison
+
+At `5d10338b`, both default self-hosted release builds inlined the
+comparators behind a callback identity check. An indirect call handles
+other callbacks. The equivalent edit to `turn` left both sorts unchanged.
+The Go-built compiler still moved the welding comparator between units.
+
+These are medians from eight interleaved blocks of six rounds per binary
+on the same M4 Pro with Clang 23.1.8. Each block used a fresh process.
+
+| Release compiler | Small weld, original | Small weld, edited | Large normals, original | Large edge preparation, original |
+| --- | ---: | ---: | ---: | ---: |
+| Go-built | 46.6 µs | 30.9 µs | 2.352 ms | 10.461 ms |
+| Self-hosted | 35.8 µs | 35.8 µs | 2.759 ms | 9.167 ms |
+
+For this revision, inspect the default release binary with `objdump -d`.
+Requesting `--emit-llvm` disabled splitting in both compilers and hid the
+placement difference. In single-module builds, large-mesh smoothing took
+2.306 ms with the Go-built compiler and 2.307 ms with the self-hosted one.
+The comparison alone does not identify which optimization changed.
+
 ## Limits
 
 - Both meshes are regular grids with their vertices in order. Scanned or
@@ -122,5 +143,5 @@ attributing a timing change to a library edit.
 - A regular grid cannot tell weighting by angle from equal weights. Replacing
   one by the other passes here. [`mesh_normals`](../../tests/run/mesh_normals.kern)
   tests the weights.
-- This is one arm64 machine and the Go-built compiler. Wasm and the
-  self-hosted compiler were not measured.
+- The saved 60-round report uses the Go-built compiler. The separate
+  compiler comparison covers one arm64 machine. Wasm was not measured.
