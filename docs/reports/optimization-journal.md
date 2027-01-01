@@ -4441,3 +4441,18 @@ Both hosts reproduced their compiler binary byte for byte, passed
 and passed focused resolver, diagnostic recovery, LSP, dev and checked
 loop, sum and resize suites. Optional LLD tests skipped on both hosts,
 link-plan recovery on Mac and Mac launch tests on Linux.
+
+### Global name lookup follow-ups
+
+Rejected two independent trials against `19e8dd08` (24 alternating
+pairs each). Combining the duplicate probe and insertion moved compiler
+helper edits from 5.902 to 5.794 ms Linux and 7.367 to 7.259 ms M4.
+Linux fresh compiler checks moved 86.59 → 87.62 ms and local type edits
+lost all 24 pairs (0.371 → 0.422 ms), even though the latter path does
+not need a global insertion. Binary layout and host variance may matter.
+
+Replacing remainder with a mask for power-of-two buckets left Linux
+helper edits at 5.827 ms and fresh compiler checks lost 19/24 pairs
+(85.47 → 87.69 ms). Mac fresh checks moved 76.70 → 76.49 ms. Keep
+the simpler table. Signature collection costs more than the entire
+global insertion phase and is a better next target.
