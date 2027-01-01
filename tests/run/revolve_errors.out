@@ -1,0 +1,49 @@
+wall: ok 10 24
+cone: ok 9 12
+one corner: TooFewCorners 1
+two in a ring: TooFewCorners 2
+nan: BadCorner 1
+infinite height: BadCorner 0
+behind: BehindAxis 1
+all behind: BehindAxis 0
+just behind: ok 9 12
+just before: ok 9 12
+narrow: ok 10 24
+large: OutOfRange 1
+high: OutOfRange 0
+minute: OutOfRange 0
+minute without f32: OutOfRange 0
+repeat: RepeatedCorner 0
+closing copy: RepeatedCorner 3
+far up: Collapsed 0
+far up, flat: ok 10 24
+thin: Collapsed 0
+thin enough: ok 10 24
+axis: NoSurface
+line in a ring: NoArea
+segments: BadSegments 0
+segments: BadSegments 2
+segments: ok 8 18
+segments: BadSegments 65537
+crease below 0: BadCrease
+crease above pi: BadCrease
+nan crease: BadCrease
+tile around: BadTile
+tile along: BadTile
+tile around: BadTile
+tile along: BadTile
+tile around: BadTile
+tile along: BadTile
+tile around: BadTile
+tile along: BadTile
+endless tile: BadTile
+exact room: ok 28 48
+vertices: VerticesTooSmall 28
+uvs: UvsTooSmall 28
+indices: IndicesTooSmall 48
+bound 1 0 0 0 0
+bound 2 131072 131070 262144 262140
+bound 4 393216 393210 524288 524280
+bound 32768 4294836224 4294770690 none
+bound 32769 none none
+bound 4294967295 none none

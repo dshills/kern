@@ -1,0 +1,366 @@
+// std/revolve: surfaces of revolution, the shapes of a potter's wheel and a
+// lathe: bowls, vases, domes, shafts, washers and pulleys. Imported with
+// `import "std/revolve"`; every declaration is exported (spec/types.md §1).
+//
+// Everything here is safe Kern in the caller's slices: nothing allocates,
+// and nothing needs a host. A profile is linalg.Vec2, where x is the distance
+// from the axis and y the height. The axis is the world's y axis. Results
+// have the types std/scene writes.
+//
+//     made := revolve.revolve_into(profile, surface, vertices, uvs, indices)?
+//     w.indexed_uv(shape, vertices[0usize:made.vertices], indices[0usize:made.indices], uvs[0usize:made.vertices])?
+//
+// A profile is a ring, in either winding, or an open strip. The outside of a
+// ring is the outside of the mesh. The visible side of a strip is on the
+// right when walking from its first point to its last: going up, it faces
+// away from the axis. In the result:
+//
+//   - Triangles are counter-clockwise seen from outside. None has zero area.
+//   - Each profile edge is a band with its own vertices, so that hard
+//     corners and texture seams need no special layout.
+//   - Vertices that meet have equal positions. A ring, or a strip with both
+//     ends on the axis, gives a mesh without cracks.
+//   - An edge that ends on the axis is a fan with one triangle for each
+//     segment. An edge that lies on the axis has no surface and no band.
+//   - u runs around the axis and v along the profile. No face is mirrored.
+//
+// The profile is rounded to f32 before anything else. A radius of at most
+// 2^-20 of the widest, on either side of the axis, is on the axis: sines and
+// cosines rarely give an exact 0.
+module revolve
+
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+// Error is why a mesh was not made. Corners are numbered as in the profile.
+union Error {
+    // The surface has this many segments; it needs 3 to max_segments.
+    BadSegments(usize)
+    // The profile has this many corners; it needs 2, or 3 for a ring.
+    TooFewCorners(usize)
+    // crease is not between 0 and pi.
+    BadCrease
+    // This corner has a NaN or an infinity.
+    BadCorner(usize)
+    // This corner is on the far side of the axis: its x is negative.
+    BehindAxis(usize)
+    // This corner does not fit in f32, or is off the axis by less than 2^-100.
+    OutOfRange(usize)
+    // This corner is equal to the next one. In a ring the first corner
+    // follows the last, and must not be repeated.
+    RepeatedCorner(usize)
+    // This corner and the next are so close that f32 cannot keep them apart
+    // all the way around: by at most 2^-20 of their distance from the axis.
+    Collapsed(usize)
+    // The whole profile lies on the axis.
+    NoSurface
+    // The ring encloses no area, so it has no outside.
+    NoArea
+    // tile is not positive and finite, or the texture coordinates do not fit
+    // in f32.
+    BadTile
+    // The mesh may have more vertices than a u32 can name, or more indices
+    // than a usize can count: size_bound gives None.
+    TooLarge
+    // A slice is shorter than this.
+    VerticesTooSmall(usize)
+    UvsTooSmall(usize)
+    IndicesTooSmall(usize)
+}
+
+// Surface says how a profile becomes a surface.
+//   - segments is how many flat sides go around the axis.
+//   - ring joins the last corner to the first.
+//   - crease is an angle from 0 to pi. Corners of the profile that turn by at
+//     most this much are shaded smoothly, others are hard. On the axis the
+//     profile meets its mirror image, and the same rule tells the top of a
+//     dome from the tip of a cone. Around the axis shading is smooth.
+//   - tile is the length that a texture covers around the widest part (x) and
+//     along the profile (y). Around the axis, and along a ring, the texture
+//     is stretched to fit a whole number of times, at least once.
+struct Surface { segments: usize; ring: bool; crease: f64; tile: linalg.Vec2 }
+
+// Size counts vertices, with as many texture coordinates, and indices.
+struct Size { vertices: usize; indices: usize }
+
+// max_segments keeps the sides wide enough for f32.
+const max_segments: usize = 65536usize
+
+// most_vertices is how many a u32 can name.
+const most_vertices: usize = 4294967295usize
+
+// tiny is 2^-20, a few times the relative rounding of f32, as in std/mesh.
+const tiny: f64 = 0.00000095367431640625f64
+
+// least_radius is 2^-100. Well above the smallest f32, rounding stays
+// relative to the radius.
+const least_radius: f64 = tiny * tiny * tiny * tiny * tiny
+
+// size_bound is room enough for any profile with this many corners, or None
+// if that is too much. It is the exact size if no corner is on the axis.
+// Counts too small for a surface give a size of 0.
+func size_bound(corners: usize, ring: bool, segments: usize) -> Option[Size] {
+    if corners < 2usize || segments < 3usize { return Some(Size { vertices: 0usize, indices: 0usize }) }
+    edges := joins(corners, ring)
+    if segments >= most_vertices / 2usize || edges > most_vertices / 2usize / (segments + 1usize) { return None }
+    match checked_mul(segments * edges, 6usize) {
+        Some(indices) => return Some(Size { vertices: 2usize * (segments + 1usize) * edges, indices: indices })
+        None => return None
+    }
+}
+
+// size is the exact size of a mesh. It reports everything that is wrong with
+// a profile and a surface, so that revolve_into can then only fail for lack
+// of room.
+func size(profile: view[]linalg.Vec2, surface: Surface) -> Result[Size, Error] {
+    return Ok(measure(profile, surface)?.size)
+}
+
+// Shape is what has to be known of a profile before its mesh is written.
+struct Shape { size: Size; widest: f64; length: f64; clockwise: bool; u_end: f64; v_end: f64 }
+
+func measure(profile: view[]linalg.Vec2, surface: Surface) -> Result[Shape, Error] {
+    m := len(profile)
+    n := surface.segments
+    if n < 3usize || n > max_segments { return Err(BadSegments(n)) }
+    if m < 2usize || surface.ring && m < 3usize { return Err(TooFewCorners(m)) }
+    if !(surface.crease >= 0.0f64 && surface.crease <= math.pi) { return Err(BadCrease) }
+    var made: Size = zero()
+    match size_bound(m, surface.ring, n) {
+        Some(s) => made = s
+        None => return Err(TooLarge)
+    }
+    var widest: f64 = 0.0f64
+    for j in 0usize..m {
+        if !profile[j].is_finite() { return Err(BadCorner(j)) }
+        widest = math.max(widest, profile[j].x)
+    }
+    for j in 0usize..m {
+        if profile[j].x < -(tiny * widest) { return Err(BehindAxis(j)) }
+        p := rounded(profile[j], widest)
+        if !p.is_finite() || profile[j].x > tiny * widest && p.x < least_radius { return Err(OutOfRange(j)) }
+    }
+
+    // Heights are the same all around a ring of vertices, so only radii are
+    // rounded again when they are turned, and by less than tiny of their size.
+    // Edges longer than that keep their direction. So do the sides between
+    // max_segments or fewer vertices, and no triangle is folded or flat.
+    edges := joins(m, surface.ring)
+    origin := rounded(profile[0usize], widest)
+    var length: f64 = 0.0f64
+    var twice_area: f64 = 0.0f64
+    var bands: usize = 0usize
+    for j in 0usize..edges {
+        next := following(j, m)
+        if profile[j] == profile[next] { return Err(RepeatedCorner(j)) }
+        a := rounded(profile[j], widest)
+        b := rounded(profile[next], widest)
+        long := b.subtract(a).length()
+        if !(long > tiny * math.max(a.x, b.x)) { return Err(Collapsed(j)) }
+        twice_area = twice_area + a.subtract(origin).perp_dot(b.subtract(origin))
+        if on_axis(a) && on_axis(b) {
+            made.vertices = made.vertices - 2usize * (n + 1usize)
+            made.indices = made.indices - 6usize * n
+        } else {
+            bands = bands + 1usize
+            length = length + long
+            if on_axis(a) || on_axis(b) {
+                made.vertices = made.vertices - 1usize
+                made.indices = made.indices - 3usize * n
+            }
+        }
+    }
+    if bands == 0usize { return Err(NoSurface) }
+    if surface.ring && twice_area == 0.0f64 { return Err(NoArea) }
+    u_end := repeats(2.0f64 * math.pi * widest, surface.tile.x, true)?
+    v_end := repeats(length, surface.tile.y, surface.ring)?
+    return Ok(Shape { size: made, widest: widest, length: length, clockwise: surface.ring && twice_area < 0.0f64, u_end: u_end, v_end: v_end })
+}
+
+// revolve_into writes the mesh of a profile turned once around the y axis to
+// the front of vertices, uvs and indices, which need what size says. Longer
+// slices are fine, and what any of them held does not matter. On an error
+// they are unchanged.
+//
+// The bands follow the profile. Those of a ring begin at profile[0] and run
+// counter-clockwise, whatever the input's winding. With n segments, side i
+// starts at angle 2 * pi * i / n from +x towards -z, which is
+// counter-clockwise seen from above. A band has 2 * n + 2 vertices: at 2 * i
+// the edge's start and at 2 * i + 1 its end, both at the start of side i,
+// with side n for the texture's seam. It has 6 * n indices. A fan has
+// 2 * n + 1 vertices: at 2 * i the one off the axis, and at 2 * i + 1 the one
+// on it, for side i alone. It has 3 * n indices.
+func revolve_into(profile: view[]linalg.Vec2, surface: Surface, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, Error] {
+    shape := measure(profile, surface)?
+    made := shape.size
+    if len(vertices) < made.vertices { return Err(VerticesTooSmall(made.vertices)) }
+    if len(uvs) < made.vertices { return Err(UvsTooSmall(made.vertices)) }
+    if len(indices) < made.indices { return Err(IndicesTooSmall(made.indices)) }
+
+    m := len(profile)
+    n := surface.segments
+    edges := joins(m, surface.ring)
+    var first: usize = 0usize
+    var at: usize = 0usize
+    var along: f64 = 0.0f64
+    for k in 0usize..edges {
+        a := rounded(profile[walked(k, m, shape.clockwise)], shape.widest)
+        b := rounded(profile[walked(following(k, m), m, shape.clockwise)], shape.widest)
+        if on_axis(a) && on_axis(b) { continue }
+        face := outward(a, b)
+        var start: linalg.Vec2 = face
+        var end: linalg.Vec2 = face
+        if on_axis(a) {
+            start = shaded(face, mirrored(face), surface.crease)
+        } else if surface.ring || k > 0usize {
+            before := rounded(profile[walked(preceding(k, m), m, shape.clockwise)], shape.widest)
+            start = shaded(face, outward(before, a), surface.crease)
+        }
+        if on_axis(b) {
+            end = shaded(face, mirrored(face), surface.crease)
+        } else if surface.ring || k + 1usize < edges {
+            after := rounded(profile[walked(following(following(k, m), m), m, shape.clockwise)], shape.widest)
+            end = shaded(face, outward(b, after), surface.crease)
+        }
+        v0 := f32(shape.v_end * (along / shape.length))
+        along = along + b.subtract(a).length()
+        // the sum is the same as in measure but for its order
+        v1 := f32(shape.v_end * math.min(1.0f64, along / shape.length))
+
+        fan := on_axis(a) || on_axis(b)
+        for i in 0usize..n + 1usize {
+            // the last side is the first one again
+            var turn: linalg.SinCos = linalg.SinCos { sin: 0.0f64, cos: 1.0f64 }
+            if i < n { turn = angle(f64(i), n) }
+            u := f32(shape.u_end * (f64(i) / f64(n)))
+            here := first + 2usize * i
+            if !fan {
+                vertices[here] = turned(a, start, turn)
+                vertices[here + 1usize] = turned(b, end, turn)
+                uvs[here] = scene.vec2(u, v0)
+                uvs[here + 1usize] = scene.vec2(u, v1)
+                continue
+            }
+            // on the axis, each triangle faces the middle of its side
+            middle := f64(i) + 0.5f64
+            u_middle := f32(shape.u_end * (middle / f64(n)))
+            if on_axis(a) {
+                vertices[here] = turned(b, end, turn)
+                uvs[here] = scene.vec2(u, v1)
+                if i < n {
+                    vertices[here + 1usize] = turned(a, start, angle(middle, n))
+                    uvs[here + 1usize] = scene.vec2(u_middle, v0)
+                }
+            } else {
+                vertices[here] = turned(a, start, turn)
+                uvs[here] = scene.vec2(u, v0)
+                if i < n {
+                    vertices[here + 1usize] = turned(b, end, angle(middle, n))
+                    uvs[here + 1usize] = scene.vec2(u_middle, v1)
+                }
+            }
+        }
+
+        for i in 0usize..n {
+            here := u32(first + 2usize * i)
+            if on_axis(a) {
+                indices[at] = here
+                indices[at + 1usize] = here + 1u32
+                indices[at + 2usize] = here + 2u32
+                at = at + 3usize
+            } else if on_axis(b) {
+                indices[at] = here
+                indices[at + 1usize] = here + 2u32
+                indices[at + 2usize] = here + 1u32
+                at = at + 3usize
+            } else {
+                quad := [here, here + 2u32, here + 3u32, here, here + 3u32, here + 1u32]
+                for q in 0usize..6usize { indices[at + q] = quad[q] }
+                at = at + 6usize
+            }
+        }
+        first = first + 2usize * n + 2usize
+        if fan { first = first - 1usize }
+    }
+    return Ok(made)
+}
+
+// rounded is a corner as it will be in f32, and exactly on the axis if it is
+// almost there.
+func rounded(p: linalg.Vec2, widest: f64) -> linalg.Vec2 {
+    y := f64(f32(p.y))
+    if p.x <= tiny * widest { return linalg.vec2(0.0f64, y) }
+    return linalg.vec2(f64(f32(p.x)), y)
+}
+
+func on_axis(p: linalg.Vec2) -> bool { return p.x == 0.0f64 }
+
+// angle is the sine and cosine of i of n equal parts of a turn.
+func angle(i: f64, n: usize) -> linalg.SinCos { return linalg.sin_cos(2.0f64 * math.pi * (i / f64(n))) }
+
+// turned is a corner and its normal, turned about the axis.
+func turned(p: linalg.Vec2, normal: linalg.Vec2, turn: linalg.SinCos) -> scene.Vertex {
+    return scene.Vertex { position: around(p, turn), normal: around(normal, turn) }
+}
+
+func around(p: linalg.Vec2, turn: linalg.SinCos) -> scene.Vec3 {
+    // not -p.x, which would give a negative zero
+    return scene.xyz(f32(p.x * turn.cos), f32(p.y), f32(0.0f64 - p.x * turn.sin))
+}
+
+// joins is how many neighbors n things in a row have, or in a ring.
+func joins(n: usize, ring: bool) -> usize {
+    if ring { return n }
+    return n - 1usize
+}
+
+func following(i: usize, n: usize) -> usize {
+    if i + 1usize == n { return 0usize }
+    return i + 1usize
+}
+
+func preceding(i: usize, n: usize) -> usize {
+    if i == 0usize { return n - 1usize }
+    return i - 1usize
+}
+
+// walked is the corner of the profile at step k of a counter-clockwise walk
+// from corner 0.
+func walked(k: usize, m: usize, clockwise: bool) -> usize {
+    if clockwise && k > 0usize { return m - k }
+    return k
+}
+
+func unit_or(v: linalg.Vec2, other: linalg.Vec2) -> linalg.Vec2 {
+    match v.normalized() {
+        Some(u) => return u
+        None => return other
+    }
+}
+
+// outward is the direction to the right of an edge.
+func outward(a: linalg.Vec2, b: linalg.Vec2) -> linalg.Vec2 {
+    d := unit_or(b.subtract(a), linalg.vec2(0.0f64, 1.0f64))
+    return linalg.vec2(d.y, 0.0f64 - d.x)
+}
+
+// mirrored is a normal on the other side of the axis.
+func mirrored(n: linalg.Vec2) -> linalg.Vec2 { return linalg.vec2(0.0f64 - n.x, n.y) }
+
+// shaded is the normal at a corner between edges with normals face and other.
+func shaded(face: linalg.Vec2, other: linalg.Vec2, crease: f64) -> linalg.Vec2 {
+    turn := linalg.atan2_f64(math.abs(face.perp_dot(other)), face.dot(other))
+    if turn > crease { return face }
+    // a corner that goes straight back has no middle
+    return unit_or(face.add(other), face)
+}
+
+// repeats is how many times a texture of length tile covers length.
+func repeats(length: f64, tile: f64, closed: bool) -> Result[f64, Error] {
+    if !(tile > 0.0f64) || !math.is_finite(tile) { return Err(BadTile) }
+    var times: f64 = length / tile
+    if closed { times = math.max(1.0f64, math.floor(times + 0.5f64)) }
+    if !(f32(times) > 0.0f32) || !scene.finite(f32(times)) { return Err(BadTile) }
+    return Ok(times)
+}

@@ -1,0 +1,167 @@
+//! phase: 6
+//! expect: output revolve_errors
+// std/revolve: every error, and that none of them changes the mesh.
+module t
+import "std/linalg"
+import "std/revolve"
+import "std/scene"
+
+const infinity: f64 = 1.0f64 / 0.0f64
+const two_64: f64 = 18446744073709551616.0f64
+const two_128: f64 = two_64 * two_64
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+func number(x: usize) { print_str(" "); print_u64(u64(x)) }
+
+func report(e: revolve.Error) {
+    match e {
+        BadSegments(n) => { print_str("BadSegments"); number(n) }
+        TooFewCorners(n) => { print_str("TooFewCorners"); number(n) }
+        BadCrease => print_str("BadCrease")
+        BadCorner(j) => { print_str("BadCorner"); number(j) }
+        BehindAxis(j) => { print_str("BehindAxis"); number(j) }
+        OutOfRange(j) => { print_str("OutOfRange"); number(j) }
+        RepeatedCorner(j) => { print_str("RepeatedCorner"); number(j) }
+        Collapsed(j) => { print_str("Collapsed"); number(j) }
+        NoSurface => print_str("NoSurface")
+        NoArea => print_str("NoArea")
+        BadTile => print_str("BadTile")
+        TooLarge => print_str("TooLarge")
+        VerticesTooSmall(n) => { print_str("VerticesTooSmall"); number(n) }
+        UvsTooSmall(n) => { print_str("UvsTooSmall"); number(n) }
+        IndicesTooSmall(n) => { print_str("IndicesTooSmall"); number(n) }
+    }
+    println()
+}
+
+struct Room { vertices: usize; uvs: usize; indices: usize }
+
+func plenty() -> Room { return Room { vertices: 50usize, uvs: 50usize, indices: 100usize } }
+
+func attempt(text: view[]u8, profile: view[]linalg.Vec2, surface: revolve.Surface, room: Room) {
+    var vertices: [50]scene.Vertex = zero()
+    var uvs: [50]scene.Vec2 = zero()
+    var indices: [100]u32 = zero()
+    mark := scene.uniform(77.0f32)
+    for i in 0usize..50usize {
+        vertices[i] = scene.Vertex { position: mark, normal: mark }
+        uvs[i] = scene.vec2(77.0f32, 77.0f32)
+    }
+    for i in 0usize..100usize { indices[i] = 77u32 }
+    var used: revolve.Size = zero()
+    print_str(text)
+    print_str(": ")
+    match revolve.revolve_into(profile, surface, vertices[0usize:room.vertices], uvs[0usize:room.uvs], indices[0usize:room.indices]) {
+        Ok(made) => {
+            used = made
+            print_str("ok")
+            number(made.vertices)
+            number(made.indices)
+            println()
+        }
+        Err(e) => report(e)
+    }
+    // nothing past the result, and nothing at all after an error
+    for i in used.vertices..50usize {
+        expect(vertices[i].position == mark && vertices[i].normal == mark && uvs[i] == scene.vec2(77.0f32, 77.0f32))
+    }
+    for i in used.indices..100usize { expect(indices[i] == 77u32) }
+}
+
+func open() -> revolve.Surface { return revolve.Surface { segments: 4usize, ring: false, crease: 0.0f64, tile: p(1.0f64, 1.0f64) } }
+func closed() -> revolve.Surface { return revolve.Surface { segments: 4usize, ring: true, crease: 0.0f64, tile: p(1.0f64, 1.0f64) } }
+
+func pair(text: view[]u8, a: linalg.Vec2, b: linalg.Vec2) {
+    list := [a, b]
+    attempt(text, list, open(), plenty())
+}
+
+func profiles() {
+    pair("wall", p(1.0f64, 0.0f64), p(1.0f64, 1.0f64))
+    pair("cone", p(1.0f64, 0.0f64), p(0.0f64, 1.0f64))
+    one := [p(1.0f64, 0.0f64)]
+    attempt("one corner", one, open(), plenty())
+    two := [p(1.0f64, 0.0f64), p(1.0f64, 1.0f64)]
+    attempt("two in a ring", two, closed(), plenty())
+    pair("nan", p(1.0f64, 0.0f64), p(0.0f64 / 0.0f64, 1.0f64))
+    pair("infinite height", p(1.0f64, infinity), p(1.0f64, 1.0f64))
+    pair("behind", p(1.0f64, 0.0f64), p(-0.1f64, 1.0f64))
+    pair("all behind", p(-1.0f64, 0.0f64), p(-1.0f64, 1.0f64))
+    pair("just behind", p(1.0f64, 0.0f64), p(-0.0000001f64, 1.0f64))
+    pair("just before", p(1.0f64, 0.0f64), p(0.0000001f64, 1.0f64))
+    pair("narrow", p(1.0f64, 0.0f64), p(0.000001f64, 1.0f64))
+    pair("large", p(1.0f64, 0.0f64), p(2.0f64 * two_128, 1.0f64))
+    pair("high", p(1.0f64, 2.0f64 * two_128), p(1.0f64, 1.0f64))
+    pair("minute", p(1.0f64 / two_128, 0.0f64), p(1.0f64 / two_128, 1.0f64))
+    pair("minute without f32", p(1.0f64 / two_128 / two_128, 0.0f64), p(0.0f64, 1.0f64))
+    pair("repeat", p(1.0f64, 0.0f64), p(1.0f64, 0.0f64))
+    loop := [p(1.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 1.0f64), p(1.0f64, 0.0f64)]
+    attempt("closing copy", loop, closed(), plenty())
+    // f32 has steps of half a meter there
+    pair("far up", p(1.0f64, 5000000.0f64), p(1.0f64, 5000000.1f64))
+    pair("far up, flat", p(1.0f64, 5000000.0f64), p(2.0f64, 5000000.1f64))
+    pair("thin", p(1.0f64, 0.0f64), p(1.0000005f64, 0.0f64))
+    pair("thin enough", p(1.0f64, 0.0f64), p(1.000002f64, 0.0f64))
+    pair("axis", p(0.0f64, 0.0f64), p(0.0f64, 1.0f64))
+    line := [p(1.0f64, 0.0f64), p(3.0f64, 0.0f64), p(2.0f64, 0.0f64)]
+    attempt("line in a ring", line, closed(), plenty())
+}
+
+func surfaces() {
+    wall := [p(1.0f64, 0.0f64), p(1.0f64, 1.0f64)]
+    var s: revolve.Surface = open()
+    for n in [0usize, 2usize, 3usize, 65537usize] {
+        s.segments = n
+        attempt("segments", wall, s, plenty())
+    }
+    s = open()
+    s.crease = -0.1f64
+    attempt("crease below 0", wall, s, plenty())
+    s.crease = 3.2f64
+    attempt("crease above pi", wall, s, plenty())
+    s.crease = 0.0f64 / 0.0f64
+    attempt("nan crease", wall, s, plenty())
+    for x in [0.0f64, -1.0f64, infinity, 1.0f64 / two_128 / two_128] {
+        s = open()
+        s.tile = p(x, 1.0f64)
+        attempt("tile around", wall, s, plenty())
+        s.tile = p(1.0f64, x)
+        attempt("tile along", wall, s, plenty())
+    }
+    s.tile = p(1.0f64, two_128 * two_128)
+    attempt("endless tile", wall, s, plenty())
+}
+
+func slices() {
+    // a fan, a wall and a fan
+    can := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 1.0f64), p(0.0f64, 1.0f64)]
+    attempt("exact room", can, closed(), Room { vertices: 28usize, uvs: 28usize, indices: 48usize })
+    attempt("vertices", can, closed(), Room { vertices: 27usize, uvs: 28usize, indices: 48usize })
+    attempt("uvs", can, closed(), Room { vertices: 28usize, uvs: 27usize, indices: 48usize })
+    attempt("indices", can, closed(), Room { vertices: 28usize, uvs: 28usize, indices: 47usize })
+}
+
+func bounds() {
+    for n in [1usize, 2usize, 4usize, 32768usize, 32769usize, 4294967295usize] {
+        print_str("bound")
+        number(n)
+        for ring in [false, true] {
+            match revolve.size_bound(n, ring, 65535usize) {
+                Some(s) => { number(s.vertices); number(s.indices / 3usize) }
+                None => print_str(" none")
+            }
+        }
+        println()
+    }
+    expect(revolve.size_bound(2usize, false, 4294967295usize) == None)
+    expect(revolve.size_bound(4usize, true, 2usize) == Some(revolve.Size { vertices: 0usize, indices: 0usize }))
+}
+
+func main() -> i32 {
+    profiles()
+    surfaces()
+    slices()
+    bounds()
+    return 0i32
+}

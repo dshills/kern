@@ -1,0 +1,126 @@
+//! phase: 6
+//! expect: output revolve_shapes
+// std/revolve: a cone as written, and a bowl, a sphere, a washer and a shaft
+// whose seams, poles and winding are as documented.
+module t
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/revolve"
+import "std/scene"
+
+func p(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+
+struct Room {
+    vertices: [600]scene.Vertex
+    uvs: [600]scene.Vec2
+    indices: [1800]u32
+}
+
+func put(x: f32) {
+    // hundredths, without a negative zero
+    print_str(" ")
+    print_i64(i64(math.floor(f64(x) * 100.0f64 + 0.5f64)))
+}
+
+func show(room: view[Room], made: revolve.Size) {
+    for i in 0usize..made.vertices {
+        v := room.vertices[i]
+        print_u64(u64(i))
+        print_str(":")
+        for x in [v.position.x, v.position.y, v.position.z] { put(x) }
+        print_str(" |")
+        for x in [v.normal.x, v.normal.y, v.normal.z] { put(x) }
+        print_str(" |")
+        put(room.uvs[i].x)
+        put(room.uvs[i].y)
+        println()
+    }
+    for i in 0usize..made.indices {
+        if i > 0usize { print_str(" ") }
+        print_u64(u64(room.indices[i]))
+    }
+    println()
+}
+
+func surface(segments: usize, ring: bool, crease: f64) -> revolve.Surface {
+    return revolve.Surface { segments: segments, ring: ring, crease: crease, tile: p(1.0f64, 1.0f64) }
+}
+
+// turn makes a mesh, and lets std/mesh judge it: no flat triangles, and no
+// normal that faces away from its triangle.
+func turn(room: edit[Room], profile: view[]linalg.Vec2, s: revolve.Surface) -> revolve.Size {
+    match revolve.revolve_into(profile, s, room.vertices, room.uvs, room.indices) {
+        Ok(made) => {
+            match revolve.size(profile, s) {
+                Ok(z) => expect(z == made)
+                Err(e) => trap()
+            }
+            for i in 0usize..made.vertices { expect(scene.finite3(room.vertices[i].position) && scene.unit(room.vertices[i].normal)) }
+            for t in 0usize..made.indices / 3usize {
+                a := room.vertices[usize(room.indices[3usize * t])]
+                b := room.vertices[usize(room.indices[3usize * t + 1usize])]
+                c := room.vertices[usize(room.indices[3usize * t + 2usize])]
+                match mesh.triangle_normal(a.position, b.position, c.position) {
+                    Some(face) => { for v in [a, b, c] { expect(face.dot(mesh.wide(v.normal)) > 0.3f64) } }
+                    None => trap()
+                }
+            }
+            return made
+        }
+        Err(e) => trap()
+    }
+}
+
+func report(text: view[]u8, made: revolve.Size) {
+    print_str(text)
+    print_str(" ")
+    print_u64(u64(made.vertices))
+    print_str(" ")
+    print_u64(u64(made.indices))
+    println()
+}
+
+func main() -> i32 {
+    var room: Room = zero()
+
+    // going up, a strip faces outwards; the tip is sharp
+    cone := [p(2.0f64, 0.0f64), p(0.0f64, 2.0f64)]
+    tip := turn(room, cone, surface(4usize, false, 0.5f64))
+    show(room, tip)
+
+    // a thin bowl, outside and inside, closed at the bottom by two poles
+    bowl := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(2.0f64, 1.0f64), p(1.9f64, 1.0f64), p(0.9f64, 0.1f64), p(0.0f64, 0.1f64)]
+    report("bowl", turn(room, bowl, surface(12usize, false, 0.0f64)))
+
+    // the sines and cosines of a half circle miss the axis by a little
+    var half: [13]linalg.Vec2 = zero()
+    for i in 0usize..13usize {
+        sc := linalg.sin_cos(math.pi * (f64(i) / 12.0f64 - 0.5f64))
+        half[i] = p(sc.cos, sc.sin)
+    }
+    expect(half[0usize].x != 0.0f64)
+    made := turn(room, half, surface(16usize, false, 1.0f64))
+    report("sphere", made)
+    for i in 0usize..made.vertices {
+        // on a unit sphere every normal is the position
+        v := room.vertices[i]
+        expect(mesh.wide(v.position).subtract(mesh.wide(v.normal)).length() < 0.000001f64)
+    }
+    expect(room.vertices[1usize].position == scene.xyz(0.0f32, -1.0f32, 0.0f32))
+
+    // both windings of a ring give the same mesh
+    washer := [p(1.0f64, 0.0f64), p(2.0f64, 0.0f64), p(2.0f64, 0.25f64), p(1.0f64, 0.25f64)]
+    back := [p(1.0f64, 0.0f64), p(1.0f64, 0.25f64), p(2.0f64, 0.25f64), p(2.0f64, 0.0f64)]
+    ring := turn(room, washer, surface(8usize, true, 0.0f64))
+    report("washer", ring)
+    var before: Room = room
+    expect(turn(room, back, surface(8usize, true, 0.0f64)) == ring)
+    for i in 0usize..ring.vertices { expect(room.vertices[i] == before.vertices[i] && room.uvs[i] == before.uvs[i]) }
+    for i in 0usize..ring.indices { expect(room.indices[i] == before.indices[i]) }
+
+    // the edge of a section on the axis gives nothing
+    shaft := [p(0.0f64, 0.0f64), p(1.0f64, 0.0f64), p(1.0f64, 3.0f64), p(0.0f64, 3.0f64)]
+    report("shaft", turn(room, shaft, surface(8usize, true, 0.0f64)))
+    return 0i32
+}
