@@ -202,8 +202,9 @@ builds one hierarchy of bounds at startup. [forest.mjs](forest.mjs) runs it as
 a second wasm32 module. The camera and the river's reflection each query it
 with their own projection, then draw only the matching trees with one
 instanced call per mesh. Each pass has separate matrix buffers because the
-reflection renders partway through the main pass. The sun's shadow map, drawn
-once, uses the full forest. Park and street trees are not part of this set.
+reflection renders partway through the main pass. The classic sun map draws the original batches once. In lighting and all
+modes each cascade queries the same hierarchy with its own orthographic
+camera. Shadows keep authored detail even with adaptive camera LOD. Park and street trees are not part of this set.
 
 Use `?lod=1` to adapt the detail of these trees with
 [`std/lod`](../../../docs/lod.md). It is off by default and needs culling.

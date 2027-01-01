@@ -80,14 +80,15 @@ export function openForest(bytes, kinds, cameras, lod = false) {
         },
         // Takes the matrices of a Three.js camera in column-major order. Near
         // is its distance before any oblique clipping.
-        query({clip, view, projection, near}, webgpu) {
+        query({clip, view, projection, near}, webgpu, adaptive = true) {
           camera.set(clip);
           camera.set(view, 16);
           camera[32] = projection[5];
           camera[33] = near;
-          if (lod) frame++;
+          // Orthographic shadow cameras always retain the authored detail.
+          if (lod && adaptive) frame++;
           const n = library.call('forest_cull', base, at, webgpu ? 1 : 0, poseAt(at), most,
-            at + 288, kinds.length, at + 272, at + tracks, count, lod ? frame : 0);
+            at + 288, kinds.length, at + 272, at + tracks, count, lod && adaptive ? frame : 0);
           if (n < 0) throw Error('Forest query failed');
           const levels = [0, 0, 0];
           kinds.forEach(({level}, k) => (levels[level] += counts[k]));

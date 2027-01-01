@@ -940,13 +940,18 @@ function cullForest(view, mirror, materials, lod) {
     trunk.layers.set(treeLayers.source);
     crown.layers.set(treeLayers.source);
   }
+  // Each light needs its own upload buffer, just like the river reflection.
+  // Shadow cameras are created lazily by Three during pipeline setup.
+  const csm = view.get(7).shadow.shadowNode;
+  const names = ['view', 'mirror'];
+  for (let i = 0; i < (csm?.cascades ?? 0); i++) names.push('shadow' + i);
   const forest = openForest(
     forestBytes,
     Array.from(kinds, ([trunk, {crown, batches}]) => {
       const box = trunk.boundingBox.clone().union(crown.boundingBox);
       return {bounds: [...box.min.toArray(), ...box.max.toArray()], batches, ...shapes.get(trunk)};
     }),
-    2,
+    names.length,
     lod,
   );
   const mirrored = mirror.getVirtualCamera(camera);
@@ -959,7 +964,9 @@ function cullForest(view, mirror, materials, lod) {
 
   const clip = new T.Matrix4();
   let updates = 0;
-  const passes = ['view', 'mirror'].map((name, i) => {
+  const passes = names.map((name, i) => {
+    const shadow = i >= 2;
+    const layer = shadow ? treeLayers.mirror + i - 1 : treeLayers[name];
     const source = forest.cameras[i];
     const batches = Array.from(kinds, ([trunk, {crown}], k) => {
       // The trunk and crown share one buffer, over the Wasm memory itself.
@@ -973,7 +980,8 @@ function cullForest(view, mirror, materials, lod) {
         mesh.instanceMatrix = matrices;
         mesh.frustumCulled = false;
         mesh.receiveShadow = true;
-        mesh.layers.set(treeLayers[name]);
+        mesh.castShadow = shadow;
+        mesh.layers.set(layer);
         scene.add(mesh);
         return mesh;
       });
@@ -985,13 +993,20 @@ function cullForest(view, mirror, materials, lod) {
       seen = 0;
     return {
       name,
-      camera: i ? mirrored : camera,
+      get camera() {
+        return shadow ? csm.lights[i - 2]?.shadow.camera : i ? mirrored : camera;
+      },
       stats,
       // The next update must not depend on earlier ones.
       cut() {
         fresh = true;
       },
       update(pose) {
+        // ShadowNode restores the mask after every draw, even on a cache hit.
+        if (shadow) {
+          pose.layers.disable(treeLayers.source);
+          pose.layers.enable(layer);
+        }
         // The main pass comes first. A reflection that skipped one starts over.
         if (!i) updates++;
         if (updates - seen > 1) fresh = true;
@@ -1010,6 +1025,7 @@ function cullForest(view, mirror, materials, lod) {
             near: pose.near,
           },
           pose.coordinateSystem === T.WebGPUCoordinateSystem,
+          !shadow,
         );
         stats.ms = performance.now() - start;
         stats.queries++;

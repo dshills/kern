@@ -3,7 +3,7 @@
 // test.mjs runs this too. Build the scene first.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {Matrix4, PerspectiveCamera, Plane, Vector3, Vector4, WebGLCoordinateSystem, WebGPUCoordinateSystem} from 'three';
+import {Matrix4, OrthographicCamera, PerspectiveCamera, Plane, Vector3, Vector4, WebGLCoordinateSystem, WebGPUCoordinateSystem} from 'three';
 import {openScene} from '../scene-session.mjs';
 import {openForest} from './forest.mjs';
 import {mirrorLevel} from './waterline.mjs';
@@ -54,7 +54,7 @@ for (const fine of list) {
 }
 const wasm = readFileSync(new URL('forest.wasm', dir));
 const forest = openForest(wasm, list, 2);
-const adaptive = openForest(wasm, list, 2, true);
+const adaptive = openForest(wasm, list, 5, true);
 
 // World centre and half-size of each tree's box, keyed by kind and place.
 const trees = [];
@@ -117,9 +117,9 @@ const slack = 0.15;
 // Previous holds each tree's level in the last query, or nothing after a cut.
 // Returns the same for this one, with the query's statistics.
 function check(trial, slot, lens, webgpu, previous) {
-  const lod = trial === adaptive;
+  const lod = trial === adaptive && slot < 2;
   const output = trial.cameras[slot];
-  const stats = output.query(lens, webgpu);
+  const stats = output.query(lens, webgpu, lod);
   assert.equal(stats.fallback, 0);
   assert.equal(output.counts.reduce((a, b) => a + b, 0), stats.count);
   const chosen = new Map();
@@ -164,11 +164,35 @@ function check(trial, slot, lens, webgpu, previous) {
   // The module pads its boxes by 5 cm, at most 9 cm along a diagonal.
   const sides = planes({elements: lens.clip}, webgpu);
   for (const tree of trees) {
-    const r = reach(sides, lod ? tree.wide : tree);
+    const r = reach(sides, trial === adaptive ? tree.wide : tree);
     if (r >= 0) assert.ok(chosen.has(tree), 'Missing tree, ' + r + ' m inside');
     if (r < -0.1) assert.ok(!chosen.has(tree), 'Extra tree, ' + r + ' m outside');
   }
   return {...stats, triangles, refined, coarsened, chosen};
+}
+
+// A shadow query on the shared adaptive hierarchy must retain the original
+// meshes, including trees behind the eye. Later cascades cannot overwrite it.
+for (const gpu of [true, false]) {
+  const light = new OrthographicCamera(-600, 600, 400, -400, 1, 3000);
+  light.coordinateSystem = gpu ? WebGPUCoordinateSystem : WebGLCoordinateSystem;
+  light.updateProjectionMatrix();
+  const snapshots = [];
+  for (let slot = 2; slot < 5; slot++) {
+    light.position.set(900, 900, 500 * (slot - 3));
+    light.lookAt(0, 0, light.position.z);
+    light.updateMatrixWorld();
+    const lens = {
+      clip: new Matrix4().multiplyMatrices(light.projectionMatrix, light.matrixWorldInverse).elements,
+      view: light.matrixWorldInverse.elements, projection: light.projectionMatrix.elements, near: light.near,
+    };
+    const result = check(adaptive, slot, lens, gpu);
+    assert.ok(result.count > 0 && result.count < trees.length);
+    const out = adaptive.cameras[slot];
+    snapshots.push(out.poses.map((a, k) => a.slice(0, out.counts[k] * 16)));
+  }
+  snapshots.forEach((saved, i) => saved.forEach((a, k) =>
+    assert.deepEqual(adaptive.cameras[i + 2].poses[k].subarray(0, a.length), a)));
 }
 
 const camera = new PerspectiveCamera();
