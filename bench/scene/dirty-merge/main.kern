@@ -1,0 +1,106 @@
+module dirty
+
+const capacity: usize = 8usize
+
+struct Span { lo: usize; hi: usize }
+struct Plan {
+    count: usize
+    covered: usize
+    spans: [8]Span
+}
+
+func full(p: edit[Plan], n: usize) {
+    p.count = 1usize
+    p.covered = n
+    p.spans[0usize] = Span { lo: 0usize, hi: n }
+}
+
+// Include the incoming singleton in the choice. Strict comparison keeps
+// the leftmost minimum. Covered counts payload, including swallowed gaps.
+func compact(p: edit[Plan], j: usize, i: usize, n: usize) {
+    var runs: [9]Span = zero()
+    for k in 0usize..j { runs[k] = p.spans[k] }
+    runs[j] = Span { lo: i, hi: i + 1usize }
+    for k in j..capacity { runs[k + 1usize] = p.spans[k] }
+    best := 0usize
+    gap := n
+    for k in 0usize..capacity {
+        distance := runs[k + 1usize].lo - runs[k].hi
+        if distance < gap {
+            best = k
+            gap = distance
+        }
+    }
+    p.covered = p.covered + gap
+    if p.covered * 2usize >= n {
+        full(p, n)
+        return
+    }
+    runs[best].hi = runs[best + 1usize].hi
+    for k in 0usize..best + 1usize { p.spans[k] = runs[k] }
+    for k in best + 1usize..capacity { p.spans[k] = runs[k + 1usize] }
+}
+
+// Sorted, disjoint half-open runs. Adding one index can bridge at most two.
+func mark(p: edit[Plan], i: usize, n: usize, merge: usize) {
+    if p.covered == n { return }
+    j := 0usize
+    while j < p.count && p.spans[j].hi < i { j = j + 1usize }
+    if j < p.count && p.spans[j].lo <= i && i < p.spans[j].hi { return }
+    p.covered = p.covered + 1usize
+    if p.covered * 2usize >= n {
+        full(p, n)
+        return
+    }
+    end := i + 1usize
+    if j < p.count && p.spans[j].hi == i {
+        p.spans[j].hi = end
+        if j + 1usize < p.count && p.spans[j + 1usize].lo == end {
+            p.spans[j].hi = p.spans[j + 1usize].hi
+            p.count = p.count - 1usize
+            for k in j + 1usize..p.count { p.spans[k] = p.spans[k + 1usize] }
+        }
+    } else if j < p.count && p.spans[j].lo == end {
+        p.spans[j].lo = i
+    } else if p.count == capacity {
+        if merge == 0usize { full(p, n) } else { compact(p, j, i, n) }
+    } else {
+        k := p.count
+        while k > j {
+            p.spans[k] = p.spans[k - 1usize]
+            k = k - 1usize
+        }
+        p.spans[j] = Span { lo: i, hi: end }
+        p.count = p.count + 1usize
+    }
+}
+
+extern "C" func plan_bytes() -> usize { return size_of[Plan]() }
+
+struct EditWord { offset: usize; bits: u32 }
+
+// Trusted benchmark host supplies disjoint, aligned regions and valid sizes.
+// Both policies publish after the final edit.
+contract { requires "Aligned disjoint storage for one plan, n matrices of 16 words, count valid edits. Sizes fit wasm32." }
+func produce(plan: RawPtr[Plan], data: RawPtr[u32], n: usize, edits: RawPtr[EditWord], count: usize, merge: usize) -> usize {
+    unsafe {
+        var p: Plan = zero()
+        if count > 0usize {
+            with words := ptr_edit_seq(data, n * 16usize) {
+                for j in 0usize..count {
+                    change := ptr_load(ptr_offset(edits, isize(j)))
+                    at := change.offset
+                    words[at] = change.bits
+                    mark(p, at / 16usize, n, merge)
+                }
+            }
+        }
+        ptr_store(plan, p)
+        return p.count
+    }
+}
+
+// The host must meet produce's contract.
+extern "C" func frame(plan: RawPtr[Plan], data: RawPtr[u32], n: usize, edits: RawPtr[EditWord], count: usize, merge: usize) -> usize {
+    return produce(plan, data, n, edits, count, merge)
+}
