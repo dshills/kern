@@ -8,6 +8,9 @@ fixed seeds, so there is nothing to download and no data file.
 The [City Block Study benchmark](block/README.md) uses geometry and camera
 views from the wasm32 demo. It also rotates the city and its camera rays
 together to measure how alignment with the tree's boxes affects picking.
+The [wasm32 benchmark](wasm/README.md) builds the same city inside WebAssembly
+and checks the tree and both front-only and two-sided picks byte for byte
+against native Kern.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 

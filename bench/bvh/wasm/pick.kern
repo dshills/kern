@@ -1,0 +1,158 @@
+// Picks in a mesh that the caller holds, over std/bvh without a heap.
+// wasm.py builds this file alone as a wasm32 library, and the same file with
+// native.kern as a program, so that both run the same source.
+//
+// Everything is in the caller's memory. Ask the sizes, lay out the storage,
+// call city_build once and city_pick as often as needed:
+//
+//     positions   3 f64 each
+//     indices     u32, three for a triangle
+//     nodes       city_node_bytes() for each triangle
+//     triangles   city_triangle_bytes() for each triangle
+//     rays        6 f64 each, origin and direction
+//     answers     city_answer_bytes() for each ray
+//
+// The tree keeps its own corners: city_pick needs neither positions nor
+// indices.
+module picking
+import "std/bvh"
+import "std/geometry"
+import "std/spatial"
+
+// Answer is a bvh.Hit without padding. A miss is all zeros but for triangle.
+struct Answer { triangle: u32; front: u32; t: f64; a: f64; b: f64; c: f64 }
+
+const nowhere: u32 = 4294967295u32
+
+// put writes an answer and returns 1 for a hit.
+func put(to: edit[Answer], found: Option[bvh.Hit]) -> u32 {
+    match found {
+        Some(hit) => {
+            var front: u32 = 0u32
+            if hit.front { front = 1u32 }
+            to = Answer { triangle: u32(hit.triangle), front: front, t: hit.t, a: hit.a, b: hit.b, c: hit.c }
+            return 1u32
+        }
+        None => {
+            to = Answer { triangle: nowhere, front: 0u32, t: 0.0f64, a: 0.0f64, b: 0.0f64, c: 0.0f64 }
+            return 0u32
+        }
+    }
+}
+
+func pick_all(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, rays: view[]spatial.Ray, facing: bvh.Facing, answers: edit[]Answer) -> u32 {
+    var hits: u32 = 0u32
+    for i in 0usize..len(rays) {
+        hits = hits + put(answers[i], bvh.nearest_facing_in(nodes, triangles, rays[i], spatial.forward(), facing))
+    }
+    return hits
+}
+
+func triangle_of(positions: view[]geometry.Vec3, indices: view[]u32, i: usize) -> bvh.Triangle {
+    at := 3usize * i
+    return bvh.Triangle {
+        a: positions[usize(indices[at])],
+        b: positions[usize(indices[at + 1usize])],
+        c: positions[usize(indices[at + 2usize])],
+        index: u32(i),
+    }
+}
+
+// test_all answers by testing every triangle of the mesh in its own order.
+// It uses nothing that city_build wrote.
+func test_all(positions: view[]geometry.Vec3, indices: view[]u32, rays: view[]spatial.Ray, fronts: bool, answers: edit[]Answer) -> u32 {
+    count := len(indices) / 3usize
+    var box: spatial.Aabb = bvh.nothing()
+    for i in 0usize..count { box = bvh.union_of(box, triangle_of(positions, indices, i).bounds()) }
+    var hits: u32 = 0u32
+    for r in 0usize..len(rays) {
+        probe := bvh.Probe.aim(rays[r], box)
+        var best: Option[bvh.Hit] = None
+        var nearest: f64 = bvh.infinity
+        for i in 0usize..count {
+            match probe.meet(triangle_of(positions, indices, i)) {
+                // later triangles have higher numbers, so < keeps the lowest
+                Some(hit) => {
+                    if hit.t >= 0.0f64 && hit.t < nearest && (hit.front || !fronts) {
+                        nearest = hit.t
+                        best = Some(hit)
+                    }
+                }
+                None => { }
+            }
+        }
+        hits = hits + put(answers[r], best)
+    }
+    return hits
+}
+
+// ---- the caller's memory ----
+
+contract { requires "the pointers are aligned to 8 and none is null; positions holds 3 * position_count f64 and indices 3 * count u32, unchanged during the call; nodes and triangles each have room for count entries, zeroed or built earlier; no two overlap" }
+func build_at(positions: RawPtr[geometry.Vec3], position_count: usize, indices: RawPtr[u32], count: usize, nodes: RawPtr[bvh.Node], triangles: RawPtr[bvh.Triangle]) -> i32 {
+    unsafe {
+        with p := ptr_view_seq(positions, position_count) {
+            with i := ptr_view_seq(indices, 3usize * count) {
+                with n := ptr_edit_seq(nodes, count) {
+                    with t := ptr_edit_seq(triangles, count) {
+                        match bvh.build_into(p, i, n, t) {
+                            Ok(used) => { return i32(used) }
+                            Err(e) => { return -1i32 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+contract { requires "nodes and triangles are as build_at left them, used is what it returned and count as it was given; rays holds 6 * ray_count f64; answers has room for ray_count entries, zeroed or written earlier; the pointers are aligned to 8, none is null and no two overlap" }
+func pick_at(nodes: RawPtr[bvh.Node], used: usize, triangles: RawPtr[bvh.Triangle], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, facing: bvh.Facing, answers: RawPtr[Answer]) -> u32 {
+    unsafe {
+        with n := ptr_view_seq(nodes, used) {
+            with t := ptr_view_seq(triangles, count) {
+                with r := ptr_view_seq(rays, ray_count) {
+                    with a := ptr_edit_seq(answers, ray_count) { return pick_all(n, t, r, facing, a) }
+                }
+            }
+        }
+    }
+}
+
+contract { requires "positions and indices are as for build_at, and rays and answers as for pick_at" }
+func test_at(positions: RawPtr[geometry.Vec3], position_count: usize, indices: RawPtr[u32], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, fronts: bool, answers: RawPtr[Answer]) -> u32 {
+    unsafe {
+        with p := ptr_view_seq(positions, position_count) {
+            with i := ptr_view_seq(indices, 3usize * count) {
+                with r := ptr_view_seq(rays, ray_count) {
+                    with a := ptr_edit_seq(answers, ray_count) { return test_all(p, i, r, fronts, a) }
+                }
+            }
+        }
+    }
+}
+
+// ---- exports: the host must meet the contracts above ----
+
+extern "C" func city_node_bytes() -> u32 { return u32(size_of[bvh.Node]()) }
+extern "C" func city_triangle_bytes() -> u32 { return u32(size_of[bvh.Triangle]()) }
+extern "C" func city_answer_bytes() -> u32 { return u32(size_of[Answer]()) }
+
+// city_build returns the number of nodes used, or -1 for a mesh that
+// bvh.build_into refuses. count is the number of triangles.
+extern "C" func city_build(positions: RawPtr[geometry.Vec3], position_count: usize, indices: RawPtr[u32], count: usize, nodes: RawPtr[bvh.Node], triangles: RawPtr[bvh.Triangle]) -> i32 {
+    return build_at(positions, position_count, indices, count, nodes, triangles)
+}
+
+// city_pick answers every ray and returns how many hit. With fronts not
+// zero, backs are passed over.
+extern "C" func city_pick(nodes: RawPtr[bvh.Node], used: usize, triangles: RawPtr[bvh.Triangle], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, fronts: u32, answers: RawPtr[Answer]) -> u32 {
+    var facing: bvh.Facing = bvh.Facing.Either
+    if fronts != 0u32 { facing = bvh.Facing.Front }
+    return pick_at(nodes, used, triangles, count, rays, ray_count, facing, answers)
+}
+
+// city_test is city_pick without a tree.
+extern "C" func city_test(positions: RawPtr[geometry.Vec3], position_count: usize, indices: RawPtr[u32], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, fronts: u32, answers: RawPtr[Answer]) -> u32 {
+    return test_at(positions, position_count, indices, count, rays, ray_count, fronts != 0u32, answers)
+}

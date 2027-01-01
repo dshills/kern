@@ -1,0 +1,236 @@
+// Runs pick.kern as a program, on the files that pick.mjs gives to the
+// wasm32 library. wasm.py builds it as one module with pick.kern and
+// ../picking.kern, which has the clock.
+//
+//     native INPUT OUTPUT BUILDS ROUNDS CLOCK TESTED PART PARTS SET...
+//
+// INPUT is the file of rays.mjs and each SET the number of rays in one of
+// its sets, in order. It prints
+//
+//     mesh TRIANGLES POSITIONS NODES
+//     build ROUND NS
+//     pass SET SIDE ROUND AFTER_NS REPEATED_NS
+//     plain SIDE ROUND NS
+//     tested RAYS
+//     done
+//
+// SET is a number from 0, and SIDE is 0 for both sides and 1 for fronts.
+// AFTER_NS is one pass over the set straight after testing every triangle
+// for one ray, and REPEATED_NS is repeats more. plain is plain_rays rays
+// without the tree. Unless TESTED is 0, the first TESTED answers, one in 32
+// of the rest, and all that differ between the sides must equal those
+// without the tree, and tested counts them. That is slow, so this run does
+// only every PARTS-th of them, from PART.
+//
+// OUTPUT gets the nodes used, the triangles, and the last answers to all
+// rays for side 0 and then 1.
+module picking
+import "std/geometry"
+import "std/bvh"
+import "std/io"
+import "std/spatial"
+
+const plain_rays: usize = 32usize
+
+// Block is memory that lives as long as the program.
+struct Block { base: RawPtr[u8]; size: usize }
+
+impl Block {
+    contract { ensures "base addresses size zeroed bytes, aligned to 8, that are never freed" }
+    func new(size: usize) -> Block {
+        words := (size + 7usize) / 8usize
+        unsafe {
+            base := heap_alloc(8usize * words, 8usize)
+            for i in 0usize..words { ptr_store(ptr_offset(ptr_cast[u64, u8](base), isize(i)), 0u64) }
+            return Block { base: base, size: size }
+        }
+    }
+
+    contract { ensures "a new block holding the bytes" }
+    func of(bytes: view[]u8) -> Block {
+        block := Block.new(len(bytes))
+        unsafe { ptr_store_seq(block.base, bytes) }
+        return block
+    }
+
+    contract { requires "the block holds size initialized bytes" }
+    func append_to(view self, size: usize, all: edit[Vec[u8]]) {
+        if size > self.size { trap_kind(explicit) }
+        unsafe {
+            with bytes := ptr_view_seq(self.base, size) { all.extend(bytes) }
+        }
+    }
+}
+
+// Scene is the input and the storage, as pointers for the exports.
+struct Scene {
+    positions: RawPtr[geometry.Vec3]
+    position_count: usize
+    indices: RawPtr[u32]
+    count: usize
+    rays: RawPtr[spatial.Ray]
+    nodes: RawPtr[bvh.Node]
+    triangles: RawPtr[bvh.Triangle]
+    used: usize
+}
+
+impl Scene {
+    func build(view self) -> i32 {
+        return city_build(self.positions, self.position_count, self.indices, self.count, self.nodes, self.triangles)
+    }
+
+    contract { requires "rays first to first + count are in the input, and answers has room for count" }
+    func pick(view self, first: usize, count: usize, side: u32, answers: RawPtr[Answer]) -> u32 {
+        unsafe { return city_pick(self.nodes, self.used, self.triangles, self.count, ptr_offset(self.rays, isize(first)), count, side, answers) }
+    }
+
+    contract { requires "rays first to first + count are in the input, and answers has room for count" }
+    func plain(view self, first: usize, count: usize, side: u32, answers: RawPtr[Answer]) -> u32 {
+        unsafe { return city_test(self.positions, self.position_count, self.indices, self.count, ptr_offset(self.rays, isize(first)), count, side, answers) }
+    }
+}
+
+// Tested says which answers to hold to those without the tree.
+struct Tested { first: usize; part: usize; parts: usize }
+
+contract { requires "both answers hold total entries, for either side and for fronts, and spare has room for one" }
+func hold_to_plain(scene: Scene, both: RawPtr[Answer], fronts: RawPtr[Answer], spare: RawPtr[Answer], total: usize, tested: Tested) -> bool {
+    var found: usize = 0usize
+    var count: u64 = 0u64
+    unsafe {
+        for i in 0usize..total {
+            a := ptr_load(ptr_offset(both, isize(i)))
+            b := ptr_load(ptr_offset(fronts, isize(i)))
+            if i < tested.first || i % 32usize == 0usize || a != b {
+                found = found + 1usize
+                if found % tested.parts != tested.part { continue }
+                count = count + 1u64
+                scene.plain(i, 1usize, 0u32, spare)
+                if ptr_load(spare) != a { return false }
+                scene.plain(i, 1usize, 1u32, spare)
+                if ptr_load(spare) != b { return false }
+            }
+        }
+    }
+    print_str("tested")
+    field(count)
+    println()
+    return true
+}
+
+contract { requires "input is the file of rays.mjs" }
+func run(input: Block, bytes: view[]u8, output: view[]u8, builds: usize, rounds: usize, tested: Tested, clock: Clock, sets: view[]usize) -> i32 {
+    count := usize(load_le[u64](bytes, 0usize))
+    positions := usize(load_le[u64](bytes, 8usize))
+    total := usize(load_le[u64](bytes, 16usize))
+    if input.size != 24usize + 24usize * positions + 48usize * total + 12usize * count { return fail("not an input file") }
+    var sum: usize = 0usize
+    for n in sets { sum = sum + n }
+    if sum != total || total < plain_rays { return fail("the sets are not the file's") }
+    node_bytes := usize(city_node_bytes())
+    triangle_bytes := usize(city_triangle_bytes())
+    answer_bytes := usize(city_answer_bytes())
+    nodes := Block.new(node_bytes * count)
+    triangles := Block.new(triangle_bytes * count)
+    answers := [Block.new(answer_bytes * total), Block.new(answer_bytes * total)]
+    spare := Block.new(answer_bytes * plain_rays)
+    unsafe {
+        at := 24usize + 24usize * positions
+        var scene: Scene = Scene {
+            positions: ptr_cast[geometry.Vec3, u8](ptr_offset(input.base, 24isize)),
+            position_count: positions,
+            indices: ptr_cast[u32, u8](ptr_offset(input.base, isize(at + 48usize * total))),
+            count: count,
+            rays: ptr_cast[spatial.Ray, u8](ptr_offset(input.base, isize(at))),
+            nodes: ptr_cast[bvh.Node, u8](nodes.base),
+            triangles: ptr_cast[bvh.Triangle, u8](triangles.base),
+            used: 0usize,
+        }
+        for round in 0usize..builds {
+            begun := clock.now()
+            used := scene.build()
+            spent := clock.now() - begun
+            if used < 1i32 || (round > 0usize && usize(used) != scene.used) { return fail("the build failed") }
+            scene.used = usize(used)
+            print_str("build")
+            field(u64(round))
+            field(spent)
+            println()
+        }
+        print_str("mesh")
+        field(u64(count))
+        field(u64(positions))
+        field(u64(scene.used))
+        println()
+        both := ptr_cast[Answer, u8](answers[0].base)
+        fronts := ptr_cast[Answer, u8](answers[1].base)
+        other := ptr_cast[Answer, u8](spare.base)
+        scene.pick(0usize, total, 0u32, both)
+        scene.pick(0usize, total, 1u32, fronts)
+        for round in 0usize..rounds {
+            for turn in 0usize..2usize {
+                // the sides take turns at going first
+                side := (round + turn) % 2usize
+                into := ptr_cast[Answer, u8](answers[side].base)
+                var first: usize = 0usize
+                for s in 0usize..len(sets) {
+                    place := ptr_offset(into, isize(first))
+                    scene.plain(first, 1usize, u32(side), other)
+                    begun := clock.now()
+                    hits := scene.pick(first, sets[s], u32(side), place)
+                    after := clock.now() - begun
+                    again := clock.now()
+                    for k in 0usize..repeats {
+                        if scene.pick(first, sets[s], u32(side), place) != hits { return fail("a pass differs") }
+                    }
+                    repeated := clock.now() - again
+                    print_str("pass")
+                    for n in [s, side, round] { field(u64(n)) }
+                    field(after)
+                    field(repeated)
+                    println()
+                    first = first + sets[s]
+                }
+                begun := clock.now()
+                scene.plain(0usize, plain_rays, u32(side), other)
+                spent := clock.now() - begun
+                print_str("plain")
+                field(u64(side))
+                field(u64(round))
+                field(spent)
+                println()
+            }
+        }
+        if tested.first > 0usize && !hold_to_plain(scene, both, fronts, other, total, tested) { return fail("the tree and the plain test differ") }
+        all := Vec[u8].new()
+        nodes.append_to(node_bytes * scene.used, all)
+        triangles.append_to(triangle_bytes * count, all)
+        answers[0].append_to(answer_bytes * total, all)
+        answers[1].append_to(answer_bytes * total, all)
+        match io.write_file(output, all.as_view()) {
+            Ok(u) => { }
+            Err(e) => return fail("the output cannot be written")
+        }
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 10usize { return fail("usage: native INPUT OUTPUT BUILDS ROUNDS CLOCK TESTED PART PARTS SET...") }
+    sets := Vec[usize].new()
+    for i in 9usize..args.len() { sets.push(number(args, i)) }
+    builds := number(args, 3usize)
+    tested := Tested { first: number(args, 6usize), part: number(args, 7usize), parts: number(args, 8usize) }
+    if builds == 0usize || tested.part >= tested.parts { return fail("BUILDS must be 1 or more, and PART below PARTS") }
+    match io.read_file(args.as_view()[1usize].as_view()) {
+        Ok(bytes) => {
+            if bytes.len() < 24usize { return fail("not an input file") }
+            return run(Block.of(bytes.as_view()), bytes.as_view(), args.as_view()[2usize].as_view(), builds, number(args, 4usize),
+                tested, Clock.new(i32(number(args, 5usize))), sets.as_view())
+        }
+        Err(e) => return fail("the input cannot be read")
+    }
+}
