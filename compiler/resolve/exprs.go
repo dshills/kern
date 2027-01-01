@@ -638,6 +638,10 @@ func (c *fnCtx) fieldWant1(sc *scope, x *ast.FieldExpr, want Type, index *ast.In
 	}
 	if id, ok := x.X.(*ast.Ident); ok {
 		if mod, ok := c.m.Imports[id.Name]; ok && sc.lookup(id.Name) == nil {
+			if !mod.Std && mod.Globals[x.Name] != nil {
+				c.errorf("NAME_PRIVATE", x.Pos, "%s.%s is private to module %s", id.Name, x.Name, mod.Name)
+				return &Bad{}
+			}
 			if f, ok := mod.Funcs[x.Name]; ok && f.Module == mod.Name {
 				c.r.prog.Info.Idents[id] = &Symbol{Kind: SymModule, Name: id.Name, Module: mod}
 				if !isExported(x.Name) && !mod.Std {

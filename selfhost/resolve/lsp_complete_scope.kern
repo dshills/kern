@@ -15,7 +15,7 @@ func lsp_module_items(g: view[Graph], a: view[LspAnalysis], mid: usize, all: boo
             n := f.ast.child(list, i)
             k := f.ast.kind(n)
             with name := f.ast.spelling(n) {
-                if !all && !f.standard && !lsp_exported(name) { continue }
+                if !all && !f.standard && (k == syntax.N_GLOBAL || !lsp_exported(name)) { continue }
                 if k == syntax.N_STRUCT {
                     items.add(name, 22usize, "type")
                 } else if k == syntax.N_UNION {

@@ -196,6 +196,10 @@ func (c *fnCtx) call(sc *scope, x *ast.CallExpr, want Type) Type {
 		}
 		if id, ok := fn.X.(*ast.Ident); ok && sc.lookup(id.Name) == nil {
 			if mod, ok := c.m.Imports[id.Name]; ok {
+				if !mod.Std && mod.Globals[fn.Name] != nil {
+					c.errorf("NAME_PRIVATE", fn.Pos, "%s.%s is private to module %s", id.Name, fn.Name, mod.Name)
+					return &Bad{}
+				}
 				f, ok := mod.Funcs[fn.Name]
 				if !ok || f.Module != mod.Name {
 					c.errorf("NAME_UNRESOLVED", fn.Pos, "module %s has no function %s", id.Name, fn.Name)

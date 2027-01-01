@@ -240,6 +240,11 @@ func (c *fnCtx) stmt(sc *scope, s ast.Stmt) {
 	case *ast.Assign:
 		c.demandEdit(sc, s.Target)
 		tt := c.expr(sc, s.Target, nil)
+		if _, bad := tt.(*Bad); bad {
+			// The target already has a resolution error. Still check the RHS.
+			c.exprExpect(sc, s.Value, tt)
+			return
+		}
 		if acc, isAcc := tt.(*Access); isAcc {
 			if !acc.Edit {
 				c.errorf("ASSIGN_IMMUTABLE", s.Target.Span(), "assignment through a view projection")

@@ -99,7 +99,9 @@ impl Index {
         if imported != 0usize {
             target := imported - 1usize
             id = self.global(target, name)
-            if id != 0usize && !self.modules.get(target).standard && (name[0usize] < 65u8 || name[0usize] > 90u8) {
+            // A user module never exports thread_local storage (T.1).
+            if id != 0usize && !self.modules.get(target).standard &&
+                (self.decls.as_view()[id - 1usize].kind == syntax.N_GLOBAL || name[0usize] < 65u8 || name[0usize] > 90u8) {
                 f.error(n, "NAME_PRIVATE", name, errors)
                 return
             }

@@ -323,8 +323,8 @@ func moduleItems(m *resolve.Module, all bool, add func(string, int, string)) {
 			add(name, ciConstant, typeLabel(cd.Type))
 		}
 	}
-	for name, gd := range m.Globals {
-		if ok(name) {
+	if all || m.Std {
+		for name, gd := range m.Globals {
 			add(name, ciVariable, typeLabel(gd.Type))
 		}
 	}

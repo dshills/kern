@@ -22,6 +22,7 @@ func (c *client) complete(uri string, p Position) []string {
 }
 
 const completeLib = `module lib
+thread_local Hidden: u8 = 0u8
 const Limit: u64 = 10u64
 struct Point { X: u64; Y: u64; hidden: u64 }
 impl Point {
@@ -86,7 +87,7 @@ func TestCompletion(t *testing.T) {
 	}
 	has("p.", probe("p."), []string{"X", "Y", "Sum"}, []string{"hidden", "Origin", "Make", "main"})
 	has("p.S", probe("p.S"), []string{"Sum"}, []string{"X"})
-	has("lib.", probe("lib."), []string{"Make", "Point", "Limit"}, []string{"helper", "X"})
+	has("lib.", probe("lib."), []string{"Make", "Point", "Limit"}, []string{"helper", "X", "Hidden"})
 	has("lib.Point.", probe("lib.Point."), []string{"Origin"}, []string{"Sum", "X"})
 	has("Shape.", probe("Shape."), []string{"Circle", "Square"}, []string{"X"})
 	has("to", probe("to"), []string{"total"}, []string{"later", "inner", "p"})

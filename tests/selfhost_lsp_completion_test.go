@@ -13,6 +13,7 @@ import (
 
 func TestSelfhostLSPCompletion(t *testing.T) {
 	const lib = `module lib
+thread_local Hidden: u8 = 0u8
 struct Point { X: u64; hidden: u64 }
 impl Point {
     func Sum(view self) -> u64 { return self.X + self.hidden }
@@ -158,7 +159,7 @@ func main() -> i32 {
 	complete("print_u|\n", "print_u64")
 	first := complete("p.|\n    lib.", "Sum", "X")
 	exports := complete("lib.| //")
-	if exports["Make"].Kind != 3 || exports["Point"].Kind != 22 || exports["helper"].Kind != 0 || exports["X"].Kind != 0 {
+	if exports["Make"].Kind != 3 || exports["Point"].Kind != 22 || exports["Hidden"].Kind != 0 || exports["helper"].Kind != 0 || exports["X"].Kind != 0 {
 		t.Errorf("unexpected module exports: %+v", exports)
 	}
 	last := complete("🔥.\"); p.|", "Sum", "X")
