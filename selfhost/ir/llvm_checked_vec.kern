@@ -184,17 +184,10 @@ impl Function {
         found := Vec[CheckedLoop].new()
         if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding ||
             self.edge_base != 0usize || self.labels.len() < 4usize { return found }
-        // Fast pre-filter: require both an indexed access and checked arithmetic.
-        has_index := false
-        has_arith := false
-        for st in self.code.as_view() {
-            if st.op == IndexPtr { has_index = true }
-            if st.op >= Add && st.op <= Mul && cv_is_int(st.ty) { has_arith = true }
-            if has_index && has_arith { break }
-        }
-        if !has_index || !has_arith || !self.ordered() { return found }
-
-        exposed := self.exposed_slots(layouts)
+        // Most functions have no counted loop. Delay whole-function checks
+        // until the first plausible header, then share them across loops.
+        exposed := Vec[bool].new()
+        analyzed := false
         word := Word(false)
         n_code := self.code.len()
         sentinel := self.Slots.len() + 1usize
@@ -220,6 +213,11 @@ impl Function {
                 p = p + 1usize
             }
             if !hdr_ok || br_pos == 0usize { continue }
+            if !analyzed {
+                if !self.ordered() { return found }
+                exposed = self.exposed_slots(layouts)
+                analyzed = true
+            }
             br := self.code.as_view()[br_pos]
             body_lbl := br.y
             exit_lbl := br.z

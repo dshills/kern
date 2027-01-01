@@ -3238,3 +3238,16 @@ application checks. These three emitted identical LLVM. M4 Pro emission
 grew by 0.20, 0.35 and 0.23 ms respectively in 30 paired runs. ksort
 release builds took 200 → 218 ms (0/8 wins) and 357 → 398 ms (8/16)
 in a repeat under variable load. Keep tracking full build costs.
+
+### Defer checked-loop analysis until a plausible header
+
+Against the planner in `32f5c57c`, remove the separate index/arithmetic
+scan and wait for a candidate header before testing operand order and
+computing exposed slots. The body matcher already requires both operations.
+Alternating release LLVM emission for ksort, krg and kzip produced identical
+bytes. M4 Pro repeat (60 pairs) median milliseconds respectively 18.56 →
+18.36, 28.84 → 27.79 and 28.60 → 27.76. Linux (30 pairs) was mixed at
+14.13 → 13.94, 22.58 → 22.67 and 21.41 → 21.60. Keep the simpler pass,
+with no claim of a full-build speedup. Native checked-loop and sum tests
+passed on both hosts. Mac also matched LLVM for kray and the 176-kernel
+comparison module and passed 196 selfhost tests across four configurations.
