@@ -7427,3 +7427,14 @@ Twenty balanced pairs on the M4 showed little difference on actual programs.
 Median check times in ms were 11.45 to 11.25 for krg, 8.70 to 8.81 for
 kdb and 82.81 to 82.44 for the compiler. Outputs matched. These timings
 include process startup and exclude code generation.
+
+### Independent M1 mini check
+
+On an M1 Mac mini with macOS 27.3.1 and Xcode 27.3, the extracted
+`214b3fbf` Mac kit compiled both that revision and `1109e7fa` in release
+mode without Go installed. An independent program printed 42 outside the
+checkout. Ten alternating pairs per workload gave median check times in
+ms of 14.53 to 13.49 for krg, 10.00 to 10.35 for kdb and 98.11 to
+94.79 for the compiler. All 60 processes succeeded with matching output.
+These short runs exercise the kit on a fresh machine. They do not show
+a consistent application speedup.
