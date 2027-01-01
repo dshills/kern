@@ -1,0 +1,126 @@
+// Where the parts are: a slow turn, and an exploded view.
+module technical
+
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+// Sixteen pieces are placed: one of each of the first four parts, six bolts
+// and six washers.
+const PIECES: usize = 16usize
+const FIRST_BOLT: usize = 4usize
+const FIRST_WASHER: usize = 10usize
+
+const TAKE_APART_SECONDS: f64 = 3.2f64
+const SWAY_SECONDS: f64 = 26.0f64
+const ROLL_SECONDS: f64 = 75.0f64
+
+struct Assembly {
+    clock: f64
+    opening: bool
+    opened: f64                      // seconds into taking it apart
+    at: [16]geometry.Transform       // a turn, an even scale and a move
+}
+
+func solid_of(piece: usize) -> usize {
+    if piece < FIRST_BOLT { return piece }
+    if piece < FIRST_WASHER { return BOLT }
+    return WASHER
+}
+
+func is_fastener(piece: usize) -> bool { return piece >= FIRST_BOLT }
+
+func turned(t: geometry.Transform, angle: f64) -> geometry.Transform {
+    q := linalg.sin_cos(angle)
+    return geometry.Transform {
+        x_axis: t.x_axis.scale(q.cos).add(t.y_axis.scale(q.sin)),
+        y_axis: t.y_axis.scale(q.cos).subtract(t.x_axis.scale(q.sin)),
+        z_axis: t.z_axis, origin: t.origin
+    }
+}
+
+func moved(t: geometry.Transform, x: f64, y: f64, z: f64) -> geometry.Transform {
+    return geometry.Transform { x_axis: t.x_axis, y_axis: t.y_axis, z_axis: t.z_axis, origin: t.point(v3(x, y, z)) }
+}
+
+// How far a step has come that takes some seconds, a delay after the start.
+func progress(a: view[Assembly], delay: f64, seconds: f64) -> f64 {
+    return animation.smootherstep(math.clamp((a.opened - delay) / seconds, 0.0f64, 1.0f64))
+}
+
+// Bolts come out first, one after another, then washers, key, gasket, shaft.
+func bolt_out(a: view[Assembly], i: usize) -> f64 { return progress(a, 0.10f64 * f64(i), 1.3f64) }
+func washer_out(a: view[Assembly], i: usize) -> f64 { return progress(a, 0.45f64 + 0.10f64 * f64(i), 1.1f64) }
+func shaft_out(a: view[Assembly]) -> f64 { return progress(a, 1.1f64, 2.1f64) }
+
+// The middle line of the assembly: everything turns about it.
+func frame_of(a: view[Assembly]) -> geometry.Transform {
+    turn := 2.0f64 * math.pi
+    gone := progress(a, 0.0f64, TAKE_APART_SECONDS)
+    yaw := linalg.sin_cos(linalg.radians(43.0f64 + 17.0f64 * linalg.sin_cos(turn * a.clock / SWAY_SECONDS).sin) + 0.24f64 * gone)
+    scale := math.lerp(1.0f64, 0.66f64, gone)
+    level := geometry.Transform {
+        x_axis: v3(scale * yaw.cos, 0.0f64, -scale * yaw.sin),
+        y_axis: v3(0.0f64, scale, 0.0f64),
+        z_axis: v3(scale * yaw.sin, 0.0f64, scale * yaw.cos),
+        origin: v3(0.0f64, 0.0f64, 0.0f64)
+    }
+    // Keep the middle of what is on show at the center.
+    return turned(moved(level, 0.0f64, 0.0f64, math.lerp(0.15f64, 2.25f64, gone)), 0.35f64 + turn * a.clock / ROLL_SECONDS)
+}
+
+func arrange(a: edit[Assembly]) {
+    frame := frame_of(a)
+    a.at[FLANGE] = frame
+    a.at[GASKET] = moved(frame, 0.0f64, 0.0f64, -0.55f64 * progress(a, 0.9f64, 1.6f64))
+    drawn := moved(frame, 0.0f64, 0.0f64, -4.35f64 * shaft_out(a))
+    a.at[SHAFT] = drawn
+    a.at[KEY] = moved(drawn, 0.0f64, 0.55f64 * progress(a, 1.5f64, 1.3f64), 2.02f64)
+    for i in 0usize..BOLTS {
+        center := polar(BOLT_CIRCLE, bolt_angle(i), PLATE)
+        gone := bolt_out(a, i)
+        // A right-hand thread unscrews counter-clockwise, seen from its head.
+        seat := moved(frame, center.x, center.y, center.z + WASHER_HEIGHT + 1.75f64 * gone)
+        a.at[FIRST_BOLT + i] = turned(seat, bolt_angle(i) + 1.5f64 * math.pi * gone)
+        a.at[FIRST_WASHER + i] = moved(frame, center.x, center.y, center.z + 0.50f64 * washer_out(a, i))
+    }
+}
+
+// Take a point of the scene to a piece's own space.
+func seen_from(t: geometry.Transform, p: geometry.Vec3) -> geometry.Vec3 {
+    d := p.subtract(t.origin)
+    square := t.x_axis.dot(t.x_axis)
+    return v3(d.dot(t.x_axis), d.dot(t.y_axis), d.dot(t.z_axis)).scale(1.0f64 / square)
+}
+
+func matrix_of(t: geometry.Transform) -> scene.Matrix {
+    return matrix4(t.x_axis, t.y_axis, t.z_axis, t.origin)
+}
+
+func matrix4(x: geometry.Vec3, y: geometry.Vec3, z: geometry.Vec3, at: geometry.Vec3) -> scene.Matrix {
+    return scene.Matrix { values: [
+        f32(x.x), f32(x.y), f32(x.z), 0.0f32, f32(y.x), f32(y.y), f32(y.z), 0.0f32,
+        f32(z.x), f32(z.y), f32(z.z), 0.0f32, f32(at.x), f32(at.y), f32(at.z), 1.0f32
+    ] }
+}
+
+// Move on by one frame. Returns whether anything moved.
+func advance(a: edit[Assembly], dt: f64, picked: bool) -> bool {
+    goal := if_open(a.opening)
+    if dt == 0.0f64 {
+        // While paused there is no time to take.
+        if !picked || a.opened == goal { return false }
+        a.opened = goal
+        return true
+    }
+    a.clock = a.clock + dt
+    if a.opened < goal { a.opened = math.min(goal, a.opened + dt) } else { a.opened = math.max(goal, a.opened - dt) }
+    return true
+}
+
+func if_open(open: bool) -> f64 {
+    if open { return TAKE_APART_SECONDS }
+    return 0.0f64
+}

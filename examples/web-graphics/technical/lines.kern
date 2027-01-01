@@ -1,0 +1,254 @@
+// Lines. The host draws only triangles, so a line is a flat ribbon that faces
+// the camera: one instance of a unit square, stretched to the line's length
+// and to a width in pixels.
+//
+// The host has one depth test and no offset for it. But a scaling about the
+// eye moves a ribbon toward the camera without moving its picture. A hair of
+// it lifts a line off its own surface, and the depth test against the solids
+// does the rest. By half the distance, it puts a hidden line in front of
+// everything.
+module technical
+
+import "std/edges"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+const BATCH: usize = 256usize
+const LIFT: f64 = 0.0035f64          // as a fraction of the distance
+const OVERLAY: f64 = 0.5f64
+const FOV: f64 = 0.5f64
+
+// One kind of line, in batches of ribbons. Only the batches in use are sent.
+struct Layer {
+    node: u32
+    batches: usize
+    count: usize
+    shown: usize                     // batches that held lines last time
+    ends: [16]u32                    // where each piece's lines end
+    staged: [256]scene.Matrix
+}
+
+struct Camera {
+    eye: geometry.Vec3
+    target: geometry.Vec3
+    forward: geometry.Vec3
+    right: geometry.Vec3             // to the edge of the picture, at a distance of 1
+    up: geometry.Vec3
+    pixel: f64                       // at a distance of 1, 1/780 of the picture
+}
+
+func camera_of(eye: scene.Vec3, target: scene.Vec3, width: u32, height: u32) -> Camera {
+    e := widen(eye)
+    t := widen(target)
+    forward := unit_or(t.subtract(e).normalized(), v3(0.0f64, 0.0f64, -1.0f64))
+    // The host widens the view of a tall picture, so its width decides then.
+    // A width of 1 is never thinner than a real pixel.
+    smaller := math.min(f64(width), f64(height))
+    steps := math.min(780.0f64, smaller)
+    right := unit_or(forward.cross(v3(0.0f64, 1.0f64, 0.0f64)).normalized(), v3(1.0f64, 0.0f64, 0.0f64))
+    edge := tangent(0.5f64 * FOV) / smaller
+    return Camera { eye: e, target: t, forward: forward, right: right.scale(edge * f64(width)), up: right.cross(forward).scale(edge * f64(height)), pixel: 2.0f64 * tangent(0.5f64 * FOV) / steps }
+}
+
+func tangent(x: f64) -> f64 {
+    q := linalg.sin_cos(x)
+    return q.sin / q.cos
+}
+func widen(v: scene.Vec3) -> geometry.Vec3 { return v3(f64(v.x), f64(v.y), f64(v.z)) }
+func unit_or(v: Option[geometry.Vec3], other: geometry.Vec3) -> geometry.Vec3 {
+    match v {
+        Some(u) => return u
+        None => return other
+    }
+}
+
+// An instance that shows nothing.
+func blank() -> scene.Matrix {
+    speck := 0.000001f64
+    return matrix4(v3(speck, 0.0f64, 0.0f64), v3(0.0f64, speck, 0.0f64), v3(0.0f64, 0.0f64, speck), v3(0.0f64, 0.0f64, 0.0f64))
+}
+
+func make_layer(s: edit[scene.Writer], l: edit[Layer], node: u32, material: u32, batches: usize, square: u32) -> Result[(), scene.Error] {
+    l.node = node
+    l.batches = batches
+    for i in 0usize..BATCH { l.staged[i] = blank() }
+    for b in 0usize..batches { s.instances(scene.node(node + u32(b)), scene.root(), scene.geometry(square), scene.material(material), l.staged)? }
+    return Ok(())
+}
+
+func flush(s: edit[scene.Writer], l: edit[Layer], batch: usize) -> Result[(), scene.Error] {
+    return s.instance_transforms(scene.node(l.node + u32(batch)), l.staged)
+}
+
+func push(s: edit[scene.Writer], l: edit[Layer], m: scene.Matrix) -> Result[(), scene.Error] {
+    if l.count == l.batches * BATCH { return Err(scene.Error.Capacity) }
+    l.staged[l.count % BATCH] = m
+    l.count = l.count + 1usize
+    if l.count % BATCH == 0usize { flush(s, l, l.count / BATCH - 1usize)? }
+    return Ok(())
+}
+
+func end_layer(s: edit[scene.Writer], l: edit[Layer]) -> Result[(), scene.Error] {
+    var batch: usize = l.count / BATCH
+    full := batch
+    rest := l.count % BATCH
+    if rest != 0usize {
+        for i in rest..BATCH { l.staged[i] = blank() }
+        flush(s, l, batch)?
+        batch = batch + 1usize
+    }
+    used := batch
+    // Batches that held lines last time are emptied once.
+    if batch < l.shown {
+        for i in 0usize..BATCH { l.staged[i] = blank() }
+        while batch < l.shown {
+            flush(s, l, batch)?
+            batch = batch + 1usize
+        }
+    }
+    l.shown = used
+    return Ok(())
+}
+
+// The piece whose line this is.
+func owner(l: view[Layer], instance: usize) -> Option[usize] {
+    for p in 0usize..PIECES { if instance < usize(l.ends[p]) { return Some(p) } }
+    return None
+}
+
+// The first piece that a ray from the eye meets. x and y are the pointer's,
+// from -1 to 1. This looks at every face, but only after a tap.
+func struck(m: view[Solids], a: view[Assembly], c: view[Camera], x: f64, y: f64) -> Option[usize] {
+    ray := c.forward.add(c.right.scale(x)).add(c.up.scale(y))
+    var nearest: f64 = 0.0f64
+    var hit: bool = false
+    var found: usize = 0usize
+    for piece in 0usize..PIECES {
+        eye := seen_from(a.at[piece], c.eye)
+        way := seen_from(a.at[piece], c.eye.add(ray)).subtract(eye)
+        solid := m.solid[solid_of(piece)]
+        for t in 0usize..solid.count / 3usize {
+            first := solid.first + 3usize * t
+            face := m.face[solid.face + t]
+            toward_eye := face.normal.dot(way)
+            if toward_eye >= 0.0f64 { continue }
+            distance := face.normal.dot(face.point.subtract(eye)) / toward_eye
+            if distance <= 0.0f64 || (hit && distance >= nearest) { continue }
+            p := eye.add(way.scale(distance))
+            var inside: bool = true
+            for j in 0usize..3usize {
+                from := widen(m.vertex[first + j].position)
+                to := widen(m.vertex[first + (j + 1usize) % 3usize].position)
+                if to.subtract(from).cross(p.subtract(from)).dot(face.normal) < 0.0f64 { inside = false }
+            }
+            if inside {
+                nearest = distance
+                hit = true
+                found = piece
+            }
+        }
+    }
+    if hit { return Some(found) }
+    return None
+}
+
+// How a line is drawn: its width in pixels, how much of the distance to the
+// eye is left, and the way out of the solid. A contour lies beside the
+// surface, where the surface cannot cover half of it.
+struct Stroke { width: f64; near: f64; outward: geometry.Vec3 }
+
+func ribbon(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.Vec3, b: geometry.Vec3, k: Stroke) -> Result[(), scene.Error] {
+    var middle: geometry.Vec3 = a.add(b).scale(0.5f64)
+    back := c.eye.subtract(middle)
+    depth := -back.dot(c.forward)
+    if depth <= 0.05f64 { return Ok(()) }
+    run := b.subtract(a)
+    length := run.length()
+    if length == 0.0f64 { return Ok(()) }
+    x := run.scale(1.0f64 / length)
+    // A line that points at the eye is a dot, and has no side.
+    match back.cross(x).normalized() {
+        Some(y) => {
+            width := k.width * c.pixel * depth
+            beside := k.outward.dot(y)
+            if beside > 0.0f64 { middle = middle.add(y.scale(0.45f64 * width)) } else if beside < 0.0f64 { middle = middle.subtract(y.scale(0.45f64 * width)) }
+            // The ends reach out a little, to close the corners.
+            size := k.near * width
+            at := c.eye.add(middle.subtract(c.eye).scale(k.near))
+            return push(s, l, matrix4(x.scale(k.near * length + 0.5f64 * size), y.scale(size), x.cross(y).scale(size), at))
+        }
+        None => return Ok(())
+    }
+}
+
+// A hidden line. A long one is cut into dashes. A short one is a step of a
+// curve, and every other step is a dash.
+func dashes(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.Vec3, b: geometry.Vec3, odd: bool, k: Stroke) -> Result[(), scene.Error] {
+    pitch := 0.15f64
+    n := math.floor(b.subtract(a).length() / pitch + 0.5f64)
+    if n < 2.0f64 {
+        if odd { return Ok(()) }
+        return ribbon(s, l, c, a, b, k)
+    }
+    for i in 0u32..u32(n) {
+        from := (f64(i) + 0.2f64) / n
+        ribbon(s, l, c, linalg.vec3_lerp(a, b, from), linalg.vec3_lerp(a, b, from + 0.6f64 / n), k)?
+    }
+    return Ok(())
+}
+
+// A chain line: a long dash, then a dot.
+func chain(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.Vec3, b: geometry.Vec3, width: f64) -> Result[(), scene.Error] {
+    k := Stroke { width: width, near: 1.0f64 - LIFT, outward: v3(0.0f64, 0.0f64, 0.0f64) }
+    n := math.max(1.0f64, math.floor(b.subtract(a).length() / 0.34f64))
+    for i in 0u32..u32(n) {
+        ribbon(s, l, c, linalg.vec3_lerp(a, b, f64(i) / n), linalg.vec3_lerp(a, b, (f64(i) + 0.68f64) / n), k)?
+        ribbon(s, l, c, linalg.vec3_lerp(a, b, (f64(i) + 0.80f64) / n), linalg.vec3_lerp(a, b, (f64(i) + 0.88f64) / n), k)?
+    }
+    return Ok(())
+}
+
+// All lines of one piece. std/edges finds its contours for this camera, taken
+// to the piece's own space, so six bolts share one prepared mesh.
+func trace(s: edit[scene.Writer], contours: edit[Layer], creases: edit[Layer], m: view[Solids], outline: edit[]edges.Line, piece: usize, at: geometry.Transform, c: view[Camera], look: view[Look]) -> Result[(), scene.Error] {
+    solid := m.solid[solid_of(piece)]
+    links := solid.adjacency.links
+    eye := seen_from(at, c.eye)
+    var lines: usize = 0usize
+    match edges.silhouettes(solid.adjacency, m.face[solid.face:solid.face + solid.count / 3usize], m.link[solid.first:solid.first + solid.count], edges.Camera.Perspective(eye), outline) {
+        Ok(o) => lines = o.count
+        Err(e) => return Err(scene.Error.Application)
+    }
+    var next: usize = 0usize
+    // Contours and links are in the same order, so one pass finds both, and
+    // draws a crease on the contour only once.
+    for i in 0usize..links {
+        l := m.link[solid.first + i]
+        contour := next < lines && outline[next].a == l.a && outline[next].b == l.b
+        if contour { next = next + 1usize } else if !m.sharp[solid.first + i] { continue }
+        first := m.face[solid.face + usize(l.first)]
+        second := m.face[solid.face + usize(l.second)]
+        faces_eye := first.normal.dot(eye.subtract(first.point)) > 0.0f64
+        a := at.point(widen(m.vertex[solid.first + usize(l.a)].position))
+        b := at.point(widen(m.vertex[solid.first + usize(l.b)].position))
+        // Lofts number their points six apart.
+        odd := l.a / 6u32 % 2u32 == 1u32
+        if contour {
+            outward := at.direction(first.normal.add(second.normal))
+            ribbon(s, contours, c, a, b, Stroke { width: look.contour, near: 1.0f64 - LIFT, outward: outward })?
+            if look.hidden > 0.0f64 { dashes(s, contours, c, a, b, odd, Stroke { width: look.hidden, near: OVERLAY, outward: outward })? }
+        } else {
+            flat := v3(0.0f64, 0.0f64, 0.0f64)
+            // A crease between two faces that look away is always hidden.
+            if faces_eye && look.crease > 0.0f64 {
+                ribbon(s, creases, c, a, b, Stroke { width: look.crease, near: 1.0f64 - LIFT, outward: flat })?
+            }
+            if look.hidden > 0.0f64 { dashes(s, creases, c, a, b, odd, Stroke { width: look.hidden, near: OVERLAY, outward: flat })? }
+        }
+    }
+    contours.ends[piece] = u32(contours.count)
+    creases.ends[piece] = u32(creases.count)
+    return Ok(())
+}

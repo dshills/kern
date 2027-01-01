@@ -1,0 +1,216 @@
+// Flange Assembly: a technical illustration that redraws itself. std/edges
+// finds the contours and creases, and everything else here is about drawing
+// them well. Tap the flange for the next line style, or a bolt to take the
+// assembly apart. See README.md.
+module technical
+
+import "std/animation"
+import "std/edges"
+import "std/geometry"
+import "std/mesh"
+import "std/scene"
+
+const CAMERA: u32 = 1u32
+const AMBIENT: u32 = 2u32
+const KEY_LAMP: u32 = 3u32
+const FILL_LAMP: u32 = 4u32
+const SQUARE: u32 = 5u32
+const CONTOUR_INK: u32 = 6u32
+const CREASE_INK: u32 = 7u32
+const AXIS_INK: u32 = 8u32
+// Part p has a geometry, a material and a node at these plus p.
+const GEOMETRIES: u32 = 10u32
+const MATERIALS: u32 = 20u32
+const NODES: u32 = 30u32
+const CONTOUR_NODES: u32 = 100u32
+const CREASE_NODES: u32 = 200u32
+const AXIS_NODES: u32 = 300u32
+
+const STYLE_SECONDS: f64 = 0.55f64
+
+struct State {
+    solids: Solids
+    outline: [49152]edges.Line
+    assembly: Assembly
+    camera: Camera
+    width: u32
+    height: u32
+    style: usize
+    slide: f64                       // 0 to 1 from one look to the next
+    from: Look
+    look: Look
+    contours: Layer
+    creases: Layer
+    axes: Layer
+}
+
+func paint(s: edit[scene.Writer], k: view[Look]) -> Result[(), scene.Error] {
+    s.standard(scene.material(CONTOUR_INK), k.contour_color, 1.0f32, 0.0f32)?
+    s.standard(scene.material(CREASE_INK), k.crease_color, 1.0f32, 0.0f32)?
+    s.standard(scene.material(AXIS_INK), k.axis_color, 1.0f32, 0.0f32)?
+    for p in 0usize..SOLIDS { s.standard(scene.material(MATERIALS + u32(p)), k.fill[p], 0.62f32, 0.0f32)? }
+    return Ok(())
+}
+
+// The lamps stand behind the viewer's shoulders and come along, so the parts
+// are always shaded alike. They never reach a ribbon: its normals point away
+// from the viewer, and it shows its plain color in the ambient light alone.
+func lamps(s: edit[scene.Writer], c: view[Camera], k: view[Look]) -> Result[(), scene.Error] {
+    right := unit_or(c.right.normalized(), c.right)
+    up := right.cross(c.forward)
+    key_lamp := c.forward.scale(0.50f64).add(right.scale(0.55f64)).subtract(up.scale(0.65f64))
+    fill_lamp := c.forward.scale(0.60f64).subtract(right.scale(0.75f64)).add(up.scale(0.15f64))
+    s.directional(scene.node(KEY_LAMP), scene.white(), f32(k.light), toward(key_lamp))?
+    return s.directional(scene.node(FILL_LAMP), scene.rgb(0.60f32, 0.80f32, 1.0f32), f32(0.22f64 * k.light), toward(fill_lamp))
+}
+
+func toward(v: geometry.Vec3) -> scene.Vec3 { return scene.normalized(mesh.narrow(v)) }
+
+func place(s: edit[scene.Writer], a: view[Assembly], first: bool) -> Result[(), scene.Error] {
+    for p in 0usize..SOLIDS {
+        var at: [6]scene.Matrix = zero()
+        var n: usize = 0usize
+        for i in 0usize..PIECES {
+            if solid_of(i) == p {
+                at[n] = matrix_of(a.at[i])
+                n = n + 1usize
+            }
+        }
+        id := u32(p)
+        if first { s.instances(scene.node(NODES + id), scene.root(), scene.geometry(GEOMETRIES + id), scene.material(MATERIALS + id), at[0usize:n])? } else { s.instance_transforms(scene.node(NODES + id), at[0usize:n])? }
+    }
+    return Ok(())
+}
+
+// Draw every line again, for this camera.
+func redraw(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    st.contours.count = 0usize
+    st.creases.count = 0usize
+    st.axes.count = 0usize
+    for piece in 0usize..PIECES {
+        trace(s, st.contours, st.creases, st.solids, st.outline, piece, st.assembly.at[piece], st.camera, st.look)?
+    }
+    axes(s, st)?
+    end_layer(s, st.contours)?
+    end_layer(s, st.creases)?
+    return end_layer(s, st.axes)
+}
+
+// The center lines: one through the shaft, and one from each hole to its bolt.
+func axes(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    frame := st.assembly.at[FLANGE]
+    shaft := st.assembly.at[SHAFT]
+    chain(s, st.axes, st.camera, shaft.point(v3(0.0f64, 0.0f64, -3.5f64)), frame.point(v3(0.0f64, 0.0f64, 3.0f64)), st.look.axis)?
+    for i in 0usize..BOLTS {
+        if st.assembly.opened == 0.0f64 { break }
+        from := polar(BOLT_CIRCLE, bolt_angle(i), -0.25f64)
+        chain(s, st.axes, st.camera, frame.point(from), st.assembly.at[FIRST_BOLT + i].point(v3(0.0f64, 0.0f64, -0.81f64)), st.look.axis)?
+    }
+    return Ok(())
+}
+
+func setup(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    make_solids(st.solids)?
+    st.look = look_of(ENGRAVING)
+    st.from = st.look
+    st.slide = 1.0f64
+    // Ambient light of pi shows a material in exactly its own color.
+    s.ambient(scene.node(AMBIENT), scene.white(), 3.1415927f32)?
+    paint(s, st.look)?
+    for p in 0usize..SOLIDS {
+        part := st.solids.solid[p]
+        s.indexed(scene.geometry(GEOMETRIES + u32(p)), st.solids.vertex[part.first:part.first + part.count], st.solids.index[0usize:part.count])?
+    }
+    away := scene.xyz(0.0f32, 0.0f32, -1.0f32)
+    corners := [
+        scene.vertex(scene.xyz(-0.5f32, -0.5f32, 0.0f32), away), scene.vertex(scene.xyz(0.5f32, -0.5f32, 0.0f32), away),
+        scene.vertex(scene.xyz(0.5f32, 0.5f32, 0.0f32), away), scene.vertex(scene.xyz(-0.5f32, 0.5f32, 0.0f32), away)
+    ]
+    halves := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    s.indexed(scene.geometry(SQUARE), corners, halves)?
+    make_layer(s, st.contours, CONTOUR_NODES, CONTOUR_INK, 48usize, SQUARE)?
+    make_layer(s, st.creases, CREASE_NODES, CREASE_INK, 64usize, SQUARE)?
+    make_layer(s, st.axes, AXIS_NODES, AXIS_INK, 1usize, SQUARE)?
+    eye := scene.xyz(0.0f32, 3.9f32, 12.2f32)
+    target := scene.uniform(0.0f32)
+    s.camera(scene.node(CAMERA), eye, target, f32(FOV), 0.1f32, 200.0f32)?
+    look_through(st, eye, target, frame.width, frame.height)
+    arrange(st.assembly)
+    place(s, st.assembly, true)?
+    lamps(s, st.camera, st.look)?
+    return redraw(s, st)
+}
+
+// Returns whether the picture has to be drawn for another view.
+func look_through(st: edit[State], eye: scene.Vec3, target: scene.Vec3, width: u32, height: u32) -> bool {
+    if width == st.width && height == st.height && widen(eye) == st.camera.eye && widen(target) == st.camera.target { return false }
+    st.width = width
+    st.height = height
+    st.camera = camera_of(eye, target, width, height)
+    return true
+}
+
+// The piece under the pointer. A line stands for the piece it outlines. But
+// dashes float in front of everything, so while they show, a tap on a line
+// goes to the part behind it.
+func picked_piece(st: view[State], frame: view[scene.Frame]) -> Option[usize] {
+    node := frame.pick_node
+    i := usize(frame.pick_instance)
+    if node >= CONTOUR_NODES && frame.pointer && st.look.hidden > 0.0f64 {
+        match struck(st.solids, st.assembly, st.camera, f64(frame.x), f64(frame.y)) {
+            Some(piece) => return Some(piece)
+            None => { }
+        }
+    }
+    if node >= NODES && node < NODES + u32(SOLIDS) {
+        p := usize(node - NODES)
+        if p == BOLT { return Some(FIRST_BOLT + i) }
+        if p == WASHER { return Some(FIRST_WASHER + i) }
+        return Some(p)
+    }
+    if node >= AXIS_NODES { return Some(FLANGE) }
+    if node >= CREASE_NODES { return owner(st.creases, usize(node - CREASE_NODES) * BATCH + i) }
+    if node >= CONTOUR_NODES { return owner(st.contours, usize(node - CONTOUR_NODES) * BATCH + i) }
+    return None
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup { return setup(s, frame, st) }
+    dt := f64(frame.delta)
+    if frame.pick {
+        match picked_piece(st, frame) {
+            Some(piece) => {
+                if is_fastener(piece) { st.assembly.opening = !st.assembly.opening } else {
+                    st.style = (st.style + 1usize) % STYLES
+                    st.from = st.look
+                    st.slide = 0.0f64
+                }
+            }
+            None => { }
+        }
+    }
+    viewed := look_through(st, frame.eye, frame.target, frame.width, frame.height)
+    moved := advance(st.assembly, dt, frame.pick)
+    sliding := st.slide < 1.0f64
+    if sliding {
+        st.slide = st.slide + dt / STYLE_SECONDS
+        if dt == 0.0f64 || st.slide > 1.0f64 { st.slide = 1.0f64 }
+        goal := look_of(st.style)
+        st.look = between(st.from, goal, animation.smootherstep(st.slide))
+        paint(s, st.look)?
+    }
+    if moved {
+        arrange(st.assembly)
+        place(s, st.assembly, false)?
+    }
+    if viewed || sliding { lamps(s, st.camera, st.look)? }
+    if viewed || moved || sliding { return redraw(s, st) }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

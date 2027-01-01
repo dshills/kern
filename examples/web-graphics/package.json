@@ -6,6 +6,7 @@
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
     "test:browser": "node test/browser.mjs",
+    "technical": "node build-scenes.mjs --project technical --out ../../dist/web-graphics/technical --title \"Flange Assembly\" --guide \"Tap the flange for another line style. Tap a bolt to take it apart.\"",
     "block-study": "node build-scenes.mjs --project block-study --out ../../dist/web-graphics/block-study --title \"City Block Study\" --guide \"Tap a building to highlight it. Drag to take the camera or pause to explore.\"",
     "spline-flight": "node build-scenes.mjs --project spline-flight --out ../../dist/web-graphics/spline-flight --title \"Spline Flight\" --guide \"Tap an arch or rail to change the lighting. Pause to orbit the bridge.\"",
     "scenes": "node build-scenes.mjs",

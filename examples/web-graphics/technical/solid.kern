@@ -1,0 +1,169 @@
+// Solids: closed triangle meshes, and the edges that std/edges finds in them.
+//
+// A part is drawn as loose triangles, three vertices each. finish then welds
+// it, smooths the normals across gentle turns, marks the creases and prepares
+// the silhouettes, so a part needs to know nothing about lines.
+module technical
+
+import "std/edges"
+import "std/geometry"
+import "std/linalg"
+import "std/mesh"
+import "std/scene"
+
+const MAX_VERTICES: usize = 49152usize
+const MAX_FACES: usize = 16384usize
+
+// A turn of more than this is a crease, and a hard edge in the shading. It
+// lies between the 15 degree steps of a fillet and the 30 degrees of the
+// chamfer on a bolt head.
+const CREASE_DEGREES: f64 = 24.0f64
+
+// One part. Its vertices, and its links and marks, start at first. Its faces
+// start at face.
+struct Solid {
+    first: usize
+    count: usize
+    face: usize
+    creases: usize
+    adjacency: edges.Adjacency
+}
+
+struct Solids {
+    made: usize
+    vertices: usize
+    failed: bool                // storage ran out, or a part is not a solid
+    solid: [6]Solid
+    vertex: [49152]scene.Vertex
+    index: [49152]u32           // 0, 1, 2 and so on: every part's indices
+    face: [16384]edges.Face
+    link: [49152]edges.Link
+    sharp: [49152]bool          // for each link, whether it is a crease
+    // used while finishing a part
+    group: [49152]u32
+    head: [49152]u32
+    next: [49152]u32
+    key: [49152]mesh.Key
+    edge: [49152]edges.Edge
+    side: [49152]edges.Side
+}
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func begin(m: edit[Solids]) {
+    m.solid[m.made].first = m.vertices
+    m.solid[m.made].face = m.vertices / 3usize
+}
+
+// A triangle, counter-clockwise from outside. One without area is left out.
+func triangle(m: edit[Solids], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) {
+    n := m.vertices
+    if n + 3usize > MAX_VERTICES {
+        m.failed = true
+        return
+    }
+    corners := [mesh.narrow(a), mesh.narrow(b), mesh.narrow(c)]
+    match mesh.triangle(corners[0usize], corners[1usize], corners[2usize]) {
+        Some(t) => {
+            for i in 0usize..3usize { m.vertex[n + i] = scene.vertex(corners[i], mesh.narrow(t.normal)) }
+            m.vertices = n + 3usize
+        }
+        None => { }
+    }
+}
+
+// Twice the area of a triangle seen along the z axis.
+func plan_area(a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) -> f64 {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+// A quadrilateral. A level one may be concave, and is then cut from the
+// corner that leaves both halves the right way up.
+func quad(m: edit[Solids], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3, d: geometry.Vec3) {
+    first := plan_area(a, b, c)
+    second := plan_area(a, c, d)
+    if a.z == b.z && b.z == c.z && c.z == d.z && first * second < 0.0f64 {
+        triangle(m, b, c, d)
+        triangle(m, b, d, a)
+        return
+    }
+    triangle(m, a, b, c)
+    triangle(m, a, c, d)
+}
+
+// Each corner takes the mean normal of the faces around it that turn less
+// than a crease from its own, weighted by their angles there.
+func smooth(m: edit[Solids], first: usize, count: usize) {
+    none := u32(count)
+    gentle := linalg.sin_cos(linalg.radians(CREASE_DEGREES)).cos
+    for i in 0usize..count { m.head[i] = none }
+    for i in 0usize..count {
+        g := usize(m.group[first + i])
+        m.next[i] = m.head[g]
+        m.head[g] = u32(i)
+    }
+    for t in 0usize..count / 3usize {
+            plane := mesh.triangle(m.vertex[first + 3usize * t].position, m.vertex[first + 3usize * t + 1usize].position, m.vertex[first + 3usize * t + 2usize].position)
+        match plane {
+            Some(face) => {
+                for j in 0usize..3usize {
+                    var sum: geometry.Vec3 = v3(0.0f64, 0.0f64, 0.0f64)
+                    var i: u32 = m.head[usize(m.group[first + 3usize * t + j])]
+                    while i != none {
+                        k := usize(i) / 3usize * 3usize
+                        match mesh.triangle(m.vertex[first + k].position, m.vertex[first + k + 1usize].position, m.vertex[first + k + 2usize].position) {
+                            Some(other) => {
+                                if other.normal.dot(face.normal) > gentle { sum = sum.add(other.normal.scale(other.angles[usize(i) - k])) }
+                            }
+                            None => { }
+                        }
+                        i = m.next[usize(i)]
+                    }
+                    match sum.normalized() {
+                        Some(n) => m.vertex[first + 3usize * t + j].normal = mesh.narrow(n)
+                        None => { }
+                    }
+                }
+            }
+            None => { }
+        }
+    }
+}
+
+// Close the part that begin started.
+func finish(m: edit[Solids]) -> Result[(), scene.Error] {
+    first := m.solid[m.made].first
+    count := m.vertices - first
+    end := m.vertices
+    if m.failed || count == 0usize { return Err(scene.Error.Application) }
+    match mesh.weld(m.vertex[first:end], m.group[first:end], m.key) {
+        Ok(distinct) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    smooth(m, first, count)
+    match edges.prepare_welded(m.vertex[first:end], m.index[0usize:count], m.group[first:end], m.face[first / 3usize:end / 3usize], m.link[first:end]) {
+        Ok(a) => {
+            // A hole in a part would show as a contour from everywhere.
+            if a.boundaries + a.nonmanifold + a.flipped + a.skipped != 0usize { return Err(scene.Error.Application) }
+            m.solid[m.made].adjacency = a
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match edges.extract_welded(m.vertex[first:end], m.index[0usize:count], m.group[first:end], linalg.radians(CREASE_DEGREES), m.edge, m.side) {
+        Ok(r) => {
+            // Creases and links are both in order of their ends.
+            var next: usize = 0usize
+            for i in 0usize..m.solid[m.made].adjacency.links {
+                l := m.link[first + i]
+                m.sharp[first + i] = next < r.count && m.edge[next].a == l.a && m.edge[next].b == l.b
+                if m.sharp[first + i] { next = next + 1usize }
+            }
+            if next != r.count { return Err(scene.Error.Application) }
+            m.solid[m.made].creases = r.count
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    m.solid[m.made].count = count
+    m.made = m.made + 1usize
+    return Ok(())
+}

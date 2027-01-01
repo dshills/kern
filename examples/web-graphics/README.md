@@ -8,6 +8,11 @@ the skyline, [build Nightline](nightline/README.md), the README film.
 
 [![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
 
+**[Flange Assembly](technical/README.md)** uses `std/edges` to draw a
+rotating mechanical assembly. Tap the flange to cycle through four line
+styles or a bolt to see the exploded view. Build the offline page with
+`npm --prefix examples/web-graphics run technical`.
+
 **[City Block Study](block-study/README.md)** circles seven buildings in late
 afternoon light. Kern extrudes the footprints and computes the shadows.
 Tap a building to highlight it in brass. Build the offline scene with

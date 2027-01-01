@@ -1,0 +1,310 @@
+// The parts of the assembly. The common axis is z. The flange plate lies
+// between z = 0 and PLATE, with its hub toward +z.
+//
+// Round parts are lofts: a list of stations, each a closed loop of points at
+// one height, joined in order. Two stations at the same height make a flat
+// shoulder. From +z to -z the surface faces outward, and a list that
+// returns to its start makes a ring.
+module technical
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/triangulate"
+
+const FLANGE: usize = 0usize
+const GASKET: usize = 1usize
+const SHAFT: usize = 2usize
+const KEY: usize = 3usize
+const BOLT: usize = 4usize
+const WASHER: usize = 5usize
+const SOLIDS: usize = 6usize
+
+const BOLTS: usize = 6usize
+const PLATE: f64 = 0.42f64
+const BOLT_CIRCLE: f64 = 1.5f64
+const HOLE: f64 = 0.17f64
+const HOLE_STEPS: usize = 24usize
+const RIM_STEPS: usize = 96usize      // a multiple of 2 BOLTS
+const HALF_SHARE: usize = RIM_STEPS / (2usize * BOLTS)
+const SHARE: usize = 4usize * HALF_SHARE + 2usize   // points around one bolt's share of a plate
+const SHAFT_STEPS: usize = 72usize    // a multiple of 6 TEETH
+const TEETH: usize = 12usize
+const SPLINE_ROOT: f64 = 0.46f64
+// The keyway is at +y, so its first corner is numbered like the point of a
+// plain circle that is nearest to it. Otherwise a shoulder between the two
+// kinds of circle would be twisted.
+const KEYWAY_START: usize = 16usize
+const KEYWAY_HALF: f64 = 0.10f64      // half its width
+const KEYWAY_FLOOR: f64 = 0.27f64     // from the axis
+const WASHER_HEIGHT: f64 = 0.05f64
+const HEX: f64 = 0.25f64              // from the axis to a flat
+const BEVEL: f64 = 0.235f64           // the circle on top of the head
+
+union Outline {
+    Circle
+    Keyed    // a circle, with points where a keyway's corners meet it
+    Keyway   // a circle cut by the keyway
+    Spline
+    Hexagon
+    Bevel    // the hexagon where a 30 degree cone cuts it, below z
+}
+struct Station { outline: Outline; radius: f64; z: f64 }
+
+func round(radius: f64, z: f64) -> Station { return Station { outline: Outline.Circle, radius: radius, z: z } }
+func keyed(radius: f64, z: f64) -> Station { return Station { outline: Outline.Keyed, radius: radius, z: z } }
+func keyway(radius: f64, z: f64) -> Station { return Station { outline: Outline.Keyway, radius: radius, z: z } }
+func spline(radius: f64, z: f64) -> Station { return Station { outline: Outline.Spline, radius: radius, z: z } }
+
+func polar(radius: f64, angle: f64, z: f64) -> geometry.Vec3 {
+    q := linalg.sin_cos(angle)
+    return v3(radius * q.cos, radius * q.sin, z)
+}
+
+// Point k of steps around a station. The last is the first again, exactly.
+func around(s: Station, k: usize, steps: usize) -> geometry.Vec3 {
+    i := k % steps
+    turn := 2.0f64 * math.pi
+    angle := turn * f64(i) / f64(steps)
+    match s.outline {
+        Circle => return polar(s.radius, angle, s.z)
+        Spline => {
+            // Three points on the land of each tooth, then three in the gap.
+            at := [-0.23f64, 0.0f64, 0.23f64, 0.31f64, 0.50f64, 0.69f64]
+            place := (f64(i / 6usize) + at[i % 6usize]) * turn / f64(TEETH)
+            if i % 6usize < 3usize { return polar(s.radius, place, s.z) }
+            return polar(SPLINE_ROOT, place, s.z)
+        }
+        Hexagon => return polar(hexagon(angle), angle, s.z)
+        Bevel => {
+            r := hexagon(angle)
+            return polar(r, angle, s.z - (r - BEVEL) * 0.5773502691896258f64)
+        }
+        Keyed => return polar(s.radius, keyed_angle(s.radius, (i + steps - KEYWAY_START) % steps, steps), s.z)
+        Keyway => {
+            n := (i + steps - KEYWAY_START) % steps
+            if n >= 4usize { return polar(s.radius, keyed_angle(s.radius, n, steps), s.z) }
+            var x: f64 = KEYWAY_HALF
+            if n >= 2usize { x = -KEYWAY_HALF }
+            if n == 1usize || n == 2usize { return v3(x, KEYWAY_FLOOR, s.z) }
+            return v3(x, sqrt(s.radius * s.radius - x * x), s.z)
+        }
+    }
+}
+
+// The distance to a hexagon with a corner at angle 0.
+func hexagon(angle: f64) -> f64 {
+    sector := math.pi / 3.0f64
+    return HEX / linalg.sin_cos(angle - math.floor(angle / sector) * sector - 0.5f64 * sector).cos
+}
+
+// Points 0 to 3 are at the keyway, around the +y axis, and the others share
+// the rest of the circle.
+func keyed_angle(radius: f64, i: usize, steps: usize) -> f64 {
+    half := linalg.atan2_f64(KEYWAY_HALF, sqrt(radius * radius - KEYWAY_HALF * KEYWAY_HALF))
+    up := 0.5f64 * math.pi
+    if i < 4usize {
+        at := [-1.0f64, -0.4f64, 0.4f64, 1.0f64]
+        return up + half * at[i]
+    }
+    return up + half + (2.0f64 * math.pi - 2.0f64 * half) * f64(i - 3usize) / f64(steps - 3usize)
+}
+
+func loft(m: edit[Solids], stations: view[]Station, steps: usize) {
+    for s in 1usize..len(stations) {
+        for k in 0usize..steps {
+            a := stations[s - 1usize]
+            b := stations[s]
+            quad(m, around(a, k, steps), around(b, k, steps), around(b, k + 1usize, steps), around(a, k + 1usize, steps))
+        }
+    }
+}
+
+// Close the end of a loft with a flat face.
+func cap(m: edit[Solids], s: Station, steps: usize, toward: bool) {
+    var ring: [72]linalg.Vec2 = zero()
+    var scratch: [216]u32 = zero()
+    var indices: [210]u32 = zero()
+    for k in 0usize..steps {
+        p := around(s, k, steps)
+        ring[k] = linalg.vec2(p.x, p.y)
+    }
+    match triangulate.triangulate_into(ring[0usize:steps], scratch, indices) {
+        Ok(r) => {
+            for t in 0usize..r.count / 3usize {
+                a := around(s, usize(indices[3usize * t]), steps)
+                b := around(s, usize(indices[3usize * t + 1usize]), steps)
+                c := around(s, usize(indices[3usize * t + 2usize]), steps)
+                if toward { triangle(m, a, b, c) } else { triangle(m, a, c, b) }
+            }
+        }
+        Err(e) => m.failed = true
+    }
+}
+
+// ---- plates with a bolt circle ----
+
+func bolt_angle(i: usize) -> f64 { return 2.0f64 * math.pi * f64(i) / f64(BOLTS) }
+
+func hole_point(bolt: usize, k: usize, z: f64) -> geometry.Vec3 {
+    center := polar(BOLT_CIRCLE, bolt_angle(bolt), z)
+    return center.add(polar(HOLE, bolt_angle(bolt) + 2.0f64 * math.pi * f64(k % HOLE_STEPS) / f64(HOLE_STEPS), 0.0f64))
+}
+
+func drill(m: edit[Solids], low: f64, high: f64) {
+    for bolt in 0usize..BOLTS {
+        for k in 0usize..HOLE_STEPS {
+            quad(m, hole_point(bolt, k, low), hole_point(bolt, k, high), hole_point(bolt, k + 1usize, high), hole_point(bolt, k + 1usize, low))
+        }
+    }
+}
+
+// Point i of SHARE around one bolt's share of a plate: out along half the rim,
+// back along the inner circle, and up to the middle of the rim again.
+func share_point(inner: f64, outer: f64, bolt: usize, i: usize, z: f64) -> geometry.Vec3 {
+    middle := RIM_STEPS + 2usize * HALF_SHARE * bolt
+    n := i % SHARE
+    if n <= HALF_SHARE { return around(round(outer, z), middle + n, RIM_STEPS) }
+    if n <= 3usize * HALF_SHARE + 1usize { return around(round(inner, z), middle + 2usize * HALF_SHARE + 1usize - n, RIM_STEPS) }
+    return around(round(outer, z), middle + n - SHARE, RIM_STEPS)
+}
+
+// The flat ring between two circles, less the bolt holes. Each hole sees
+// all of its share of the ring, so a belt of triangles between the two, in
+// order of their angle at the middle of the hole, covers it once.
+func perforated(m: edit[Solids], inner: f64, outer: f64, z: f64, toward: bool) {
+    for bolt in 0usize..BOLTS {
+        center := polar(BOLT_CIRCLE, bolt_angle(bolt), z)
+        spoke := polar(1.0f64, bolt_angle(bolt), 0.0f64)
+        var i: usize = 0usize
+        var j: usize = 0usize
+        while i < SHARE || j < HOLE_STEPS {
+            b := share_point(inner, outer, bolt, i, z)
+            h := hole_point(bolt, j, z)
+            var along: bool = j == HOLE_STEPS
+            if i < SHARE && j < HOLE_STEPS {
+                d := share_point(inner, outer, bolt, i + 1usize, z).subtract(center)
+                var angle: f64 = linalg.atan2_f64(spoke.x * d.y - spoke.y * d.x, spoke.dot(d))
+                if i + 1usize == SHARE { angle = 2.0f64 * math.pi } else if angle < 0.0f64 { angle = angle + 2.0f64 * math.pi }
+                along = angle <= 2.0f64 * math.pi * f64(j + 1usize) / f64(HOLE_STEPS)
+            }
+            var c: geometry.Vec3 = zero()
+            if along {
+                i = i + 1usize
+                c = share_point(inner, outer, bolt, i, z)
+            } else {
+                j = j + 1usize
+                c = hole_point(bolt, j, z)
+            }
+            if toward { triangle(m, h, b, c) } else { triangle(m, h, c, b) }
+        }
+    }
+}
+
+// ---- the parts ----
+
+func flange(m: edit[Solids]) {
+    bore := 0.61f64
+    hub := 0.95f64
+    fillet := 0.16f64
+    inside := [
+        round(1.05f64, 0.0f64), round(1.05f64, -0.09f64), round(1.02f64, -0.12f64), round(0.67f64, -0.12f64),
+        round(bore, -0.06f64), round(bore, 1.43f64), round(0.68f64, 1.5f64),
+        round(0.89f64, 1.5f64), round(hub, 1.44f64), round(hub, PLATE + fillet)
+    ]
+    loft(m, inside, RIM_STEPS)
+    var curve: [7]Station = zero()
+    for i in 0usize..7usize {
+        q := linalg.sin_cos(0.5f64 * math.pi * f64(i) / 6.0f64)
+        curve[i] = round(hub + fillet * (1.0f64 - q.cos), PLATE + fillet * (1.0f64 - q.sin))
+    }
+    loft(m, curve, RIM_STEPS)
+    rim := [round(1.94f64, PLATE), round(2.0f64, PLATE - 0.06f64), round(2.0f64, 0.06f64), round(1.94f64, 0.0f64)]
+    loft(m, rim, RIM_STEPS)
+    drill(m, 0.0f64, PLATE)
+    perforated(m, hub + fillet, 1.94f64, PLATE, true)
+    perforated(m, 1.05f64, 1.94f64, 0.0f64, false)
+}
+
+func gasket(m: edit[Solids]) {
+    high := -0.004f64
+    low := -0.064f64
+    outside := [round(1.9f64, high), round(1.9f64, low)]
+    inside := [round(1.1f64, low), round(1.1f64, high)]
+    loft(m, outside, RIM_STEPS)
+    loft(m, inside, RIM_STEPS)
+    drill(m, low, high)
+    perforated(m, 1.1f64, 1.9f64, high, true)
+    perforated(m, 1.1f64, 1.9f64, low, false)
+}
+
+func shaft(m: edit[Solids]) {
+    stations := [
+        keyway(0.37f64, 2.45f64), keyway(0.42f64, 2.40f64), keyway(0.42f64, 1.74f64),
+        keyed(0.52f64, 1.74f64), keyed(0.55f64, 1.71f64), keyed(0.55f64, 1.64f64),
+        keyed(0.49f64, 1.64f64), keyed(0.49f64, 1.56f64),                            // for a retaining ring
+        keyed(0.57f64, 1.56f64), keyed(0.60f64, 1.53f64), keyed(0.60f64, -0.125f64), // the seat in the bore
+        round(0.81f64, -0.125f64), round(0.85f64, -0.165f64), round(0.85f64, -0.42f64), round(0.81f64, -0.46f64),
+        round(0.68f64, -0.46f64), round(0.68f64, -1.72f64), round(0.64f64, -1.76f64),
+        round(0.42f64, -1.76f64), round(0.42f64, -1.90f64),
+        spline(0.53f64, -1.90f64), spline(0.56f64, -1.93f64), spline(0.56f64, -2.90f64), spline(0.49f64, -2.97f64)
+    ]
+    loft(m, stations, SHAFT_STEPS)
+    cap(m, stations[0usize], SHAFT_STEPS, true)
+    cap(m, stations[len(stations) - 1usize], SHAFT_STEPS, false)
+}
+
+// Point k of 24 around the plan of the key, which lies along z with round
+// ends, seen from +y.
+func key_point(half: f64, k: usize, y: f64) -> geometry.Vec3 {
+    i := k % 24usize
+    straight := 0.23f64
+    var at: geometry.Vec3 = zero()
+    if i < 12usize { at = polar(half, math.pi * (f64(i) / 11.0f64 - 0.5f64), straight) } else { at = polar(half, math.pi * (f64(i - 12usize) / 11.0f64 + 0.5f64), -straight) }
+    return v3(at.y, y, at.x + at.z)
+}
+
+func key(m: edit[Solids]) {
+    half := KEYWAY_HALF - 0.004f64
+    low := KEYWAY_FLOOR + 0.004f64
+    high := 0.53f64
+    sides := [half - 0.022f64, half, half]
+    heights := [high, high - 0.022f64, low]
+    for s in 1usize..3usize {
+        for k in 0usize..24usize {
+            quad(m, key_point(sides[s - 1usize], k, heights[s - 1usize]), key_point(sides[s], k, heights[s]), key_point(sides[s], k + 1usize, heights[s]), key_point(sides[s - 1usize], k + 1usize, heights[s - 1usize]))
+        }
+    }
+    for k in 1usize..23usize {
+        triangle(m, key_point(sides[0usize], 0usize, high), key_point(sides[0usize], k, high), key_point(sides[0usize], k + 1usize, high))
+        triangle(m, key_point(half, 0usize, low), key_point(half, k + 1usize, low), key_point(half, k, low))
+    }
+}
+
+// From the seat under its head, at z = 0.
+func bolt(m: edit[Solids]) {
+    stations := [
+        round(BEVEL, 0.27f64), Station { outline: Outline.Bevel, radius: 0.0f64, z: 0.27f64 }, Station { outline: Outline.Hexagon, radius: 0.0f64, z: 0.0f64 },
+        round(0.15f64, 0.0f64), round(0.15f64, -0.36f64), round(0.125f64, -0.385f64), round(0.125f64, -0.78f64), round(0.095f64, -0.81f64)
+    ]
+    loft(m, stations, 36usize)
+    cap(m, stations[0usize], 36usize, true)
+    cap(m, stations[len(stations) - 1usize], 36usize, false)
+}
+
+func washer(m: edit[Solids]) {
+    high := WASHER_HEIGHT - 0.002f64
+    ring := [round(0.16f64, high), round(0.28f64, high), round(0.28f64, 0.002f64), round(0.16f64, 0.002f64), round(0.16f64, high)]
+    loft(m, ring, 36usize)
+}
+
+func make_solids(m: edit[Solids]) -> Result[(), scene.Error] {
+    for i in 0usize..MAX_VERTICES { m.index[i] = u32(i) }
+    for s in 0usize..SOLIDS {
+        begin(m)
+        if s == FLANGE { flange(m) } else if s == GASKET { gasket(m) } else if s == SHAFT { shaft(m) } else if s == KEY { key(m) } else if s == BOLT { bolt(m) } else { washer(m) }
+        finish(m)?
+    }
+    return Ok(())
+}

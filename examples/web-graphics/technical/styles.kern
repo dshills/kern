@@ -1,0 +1,74 @@
+// Four ways to draw the same edges. A tap moves to the next one, and every
+// width and color slides there.
+module technical
+
+import "std/math"
+import "std/scene"
+
+const ENGRAVING: usize = 0usize
+const HIDDEN: usize = 1usize
+const INK: usize = 2usize
+const CONTOURS: usize = 3usize
+const STYLES: usize = 4usize
+
+// Widths are in pixels of a picture 780 high. Colors are linear.
+struct Look {
+    contour: f64
+    crease: f64
+    hidden: f64
+    axis: f64
+    light: f64                       // of the lamps, beside the even ambient light
+    contour_color: scene.Vec3
+    crease_color: scene.Vec3
+    axis_color: scene.Vec3
+    fill: [6]scene.Vec3              // for each part
+}
+
+func look_of(style: usize) -> Look {
+    rgb := scene.rgb
+    if style == HIDDEN {
+        blue := rgb(0.007f32, 0.040f32, 0.095f32)
+        return Look {
+            contour: 2.6f64, crease: 1.1f64, hidden: 1.0f64, axis: 1.3f64, light: 1.6f64,
+            contour_color: rgb(0.90f32, 0.96f32, 1.0f32), crease_color: rgb(0.24f32, 0.55f32, 0.80f32), axis_color: rgb(1.0f32, 0.50f32, 0.12f32),
+            fill: [blue, blue, rgb(0.009f32, 0.052f32, 0.120f32), blue, rgb(0.012f32, 0.065f32, 0.140f32), blue]
+        }
+    }
+    if style == INK {
+        return Look {
+            contour: 3.4f64, crease: 1.2f64, hidden: 0.0f64, axis: 1.3f64, light: 1.1f64,
+            contour_color: rgb(0.74f32, 0.065f32, 0.018f32), crease_color: rgb(0.050f32, 0.040f32, 0.035f32), axis_color: rgb(0.30f32, 0.62f32, 0.60f32),
+            fill: [rgb(0.62f32, 0.57f32, 0.46f32), rgb(0.50f32, 0.20f32, 0.11f32), rgb(0.42f32, 0.50f32, 0.49f32), rgb(0.58f32, 0.36f32, 0.10f32), rgb(0.60f32, 0.42f32, 0.16f32), rgb(0.52f32, 0.50f32, 0.44f32)]
+        }
+    }
+    if style == CONTOURS {
+        dark := rgb(0.010f32, 0.017f32, 0.021f32)
+        return Look {
+            contour: 3.2f64, crease: 0.0f64, hidden: 0.0f64, axis: 0.9f64, light: 2.0f64,
+            contour_color: rgb(0.31f32, 0.86f32, 0.64f32), crease_color: rgb(0.10f32, 0.30f32, 0.24f32), axis_color: rgb(0.16f32, 0.36f32, 0.31f32),
+            fill: [dark, dark, dark, dark, dark, dark]
+        }
+    }
+    return Look {
+        contour: 3.0f64, crease: 1.1f64, hidden: 0.0f64, axis: 1.2f64, light: 7.5f64,
+        contour_color: rgb(0.93f32, 0.94f32, 0.88f32), crease_color: rgb(0.30f32, 0.46f32, 0.50f32), axis_color: rgb(0.95f32, 0.42f32, 0.10f32),
+        fill: [rgb(0.022f32, 0.040f32, 0.050f32), rgb(0.085f32, 0.022f32, 0.014f32), rgb(0.036f32, 0.050f32, 0.056f32), rgb(0.080f32, 0.046f32, 0.012f32), rgb(0.090f32, 0.053f32, 0.016f32), rgb(0.050f32, 0.052f32, 0.050f32)]
+    }
+}
+
+func blend(a: scene.Vec3, b: scene.Vec3, t: f64) -> scene.Vec3 {
+    k := f32(t)
+    return scene.rgb(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k)
+}
+
+func between(a: view[Look], b: view[Look], t: f64) -> Look {
+    if t >= 1.0f64 { return b }
+    var fill: [6]scene.Vec3 = zero()
+    for i in 0usize..SOLIDS { fill[i] = blend(a.fill[i], b.fill[i], t) }
+    return Look {
+        contour: math.lerp(a.contour, b.contour, t), crease: math.lerp(a.crease, b.crease, t), hidden: math.lerp(a.hidden, b.hidden, t),
+        axis: math.lerp(a.axis, b.axis, t), light: math.lerp(a.light, b.light, t),
+        contour_color: blend(a.contour_color, b.contour_color, t), crease_color: blend(a.crease_color, b.crease_color, t),
+        axis_color: blend(a.axis_color, b.axis_color, t), fill: fill
+    }
+}
