@@ -393,12 +393,14 @@ impl Typing {
 
     func ordinal(view self, t: usize, name: view[]u8) -> usize {
         key := self.owner_key(self.value(t))
+        field := self.member_index(key, name, syntax.N_FIELD)
+        if field != self.members.len() { return self.members.get(field).ordinal }
+        // Preserve the field-count sentinel for an unknown name.
         i := 0usize
         cursor := self.first_member(key)
         while cursor != 0usize {
             index := self.advance_member(cursor)
             if self.members.get(index).kind == syntax.N_FIELD {
-                if self.members.get(index).name.equals(name) { return i }
                 i = i + 1usize
             }
         }

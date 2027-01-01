@@ -18,6 +18,8 @@ func test_member_lists() {
     errors := new_diagnostics()
     idx := resolve_graph(g, errors)
     c := new_typing(g, idx, errors)
+    // Force fields, variants and methods of unrelated owners to collide.
+    c.member_heads.resize(1usize, 0usize)
     with f := g.files.get(0usize) { c.collect_types(f, f.ast.declarations(), errors) }
     expect(errors.len() == 0usize)
     a := idx.global(0usize, "A")
@@ -31,6 +33,10 @@ func test_member_lists() {
     expect(c.member_index(b, "last", syntax.N_FUNC) == c.members.len())
     expect(c.member_index(a, "x", syntax.N_FUNC) == c.members.len())
     expect(c.member_index(c.owner_key(F64), "read", syntax.N_FUNC) == 9usize)
+    atype := c.intern(NAMED, a, 0usize, 0usize)
+    expect(c.ordinal(atype, "x") == 0usize)
+    expect(c.ordinal(atype, "y") == 1usize)
+    expect(c.ordinal(atype, "absent") == 2usize)
     expect(c.first_member(0usize) == 0usize)
     cursor := c.first_member(a)
     for id in [0usize, 1usize, 3usize, 7usize] {

@@ -134,6 +134,7 @@ struct Typing nocopy {
     arena: Vec[Ty]
     type_slots: Vec[usize]
     members: Vec[MemberType]
+    member_heads: Vec[usize]
     member_lists: Vec[MemberList]
     receiver: usize
     labels: Vec[str.String]
@@ -161,7 +162,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         callback_exits: Vec[ScopedLoan].new(), constant_loans: Vec[ConstantLoan].new(),
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
-        second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,
+        second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_heads: Vec[usize].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,
         arena: Vec[Ty].new(), type_slots: Vec[usize].new(), labels: Vec[str.String].new(), prefixes: Vec[str.String].new(), symbols: Vec[SymbolType].new(), offsets: Vec[usize].new(),
         ids: Vec[usize].new(), call_modes: Vec[CallMode].new(), facts: Vec[usize].new(), offset: 0usize,
         check_instances: false, has_budgets: false, test_budgets: false, std_files: 0usize, std_calls: 0usize, std_instances: 0usize, std_bodies: 0usize, signatures: 0usize, calls: 0usize, instances: 0usize, pending: Vec[usize].new(), deferred: 0usize
@@ -237,6 +238,7 @@ func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> 
         c.symbols.push(info)
     }
     // Primitive method owners use the keys just past the declaration IDs.
+    c.member_heads.resize(c.symbols.len() + UNIT, 0usize)
     c.member_lists.resize(c.symbols.len() + UNIT, zero[MemberList]())
     for b in idx.bindings.as_view() {
         slot := c.offsets.as_view()[b.use_site.file] + b.use_site.node

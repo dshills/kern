@@ -6210,3 +6210,65 @@ passed 232 self-tests in each mode. The same 614 corpus runs matched
 exit status and both output streams. 30 focused Go tests passed on
 Linux, 29 on Mac with the Linux linker test skipped. Go seed check
 passed in the shared checkout. No M1 Pro rerun.
+
+### Index member lookups and record field positions
+
+The warm profile also showed repeated scans for field positions and
+method selections. Keep ordered owner lists for iteration. Add a
+separate bucket chain indexed by owner and spelling with full owner,
+kind and spelling comparisons. The oldest matching entry still wins.
+Store the field ordinal at collection and preserve the old field count
+for unknown names. This adds three words per member and one bucket
+per owner slot. The member test forces all owners into one bucket.
+
+Against 40a9ec6e with the same 12-pair methodology as above, compiler
+selected edits took 88.45 → 80.24 ms on M4 and 102.52 → 95.17 on Linux,
+winning every pair. Unselected edits took 84.63 → 76.82 and 102.71 →
+95.56. Small edits were mixed. The krg body took 12.37 → 12.52 and
+12.17 → 12.16. Helper extraction took 13.20 → 13.13 and 13.48 → 13.67.
+
+Twelve alternating pairs of release LLVM emission after two warmups
+matched bytes. Compiler emission fell 209.27 → 204.66 ms on M4 (11/12)
+and 224.21 → 217.24 on Linux (12/12). The krg medians rose 22.64 →
+23.35 and 17.45 → 17.57. Generated rose 46.78 → 47.29 and 42.30 →
+42.35. Both hosts matched all 614 corpus invocations, reproduced
+compiler bytes and passed 232 internal tests in each mode plus 22
+focused Go tests including type, ownership, generic and method cases.
+Go seed check passed in the shared checkout.
+
+### Combined release check from 432474be through the member index
+
+Six alternating pairs after two warmups. Same final input sources in
+the isolated benchmark tree, default clean release builds, isolated
+warm runtime and no cached application objects. Each workload produced
+one executable hash per host. Verified generated checksum, krg search
+queries, kawk output, mesh completion and compiler self-check on each
+build. Median wall ms, M4 Pro and Linux 9800X3D.
+
+| Program | M4 Pro | Linux |
+| --- | ---: | ---: |
+| Generated scale one | 352.88 → 341.53 | 288.53 → 287.30 |
+| krg | 196.60 → 192.12 | 205.64 → 216.20 |
+| kawk | 310.54 → 304.54 | 304.68 → 299.39 |
+| Mesh | 175.87 → 176.16 | 157.11 → 156.84 |
+| Compiler | 1708.34 → 1710.87 | 2283.88 → 2293.29 |
+
+A separate 24-pair krg release repeat against 40a9ec6e isolated the
+member index. Medians rose 185.94 → 190.13 on M4 and 206.45 → 214.61
+on Linux. The candidate won 12/24 and 13/24 respectively. Keep
+monitoring this possible regression. No reliable clean build win.
+
+The combined 12-pair dev comparison against the earlier compiler
+was clearer. Same worker setup and clean checks as above, applied edits.
+
+| Edit | M4 Pro | Linux |
+| --- | ---: | ---: |
+| Compiler selected test | 94.60 → 76.48 | 109.21 → 94.45 |
+| Compiler unselected body | 92.45 → 75.87 | 108.98 → 94.59 |
+| krg body | 13.06 → 11.99 | 12.98 → 12.19 |
+| krg helper | 13.82 → 13.60 | 13.77 → 13.69 |
+| stream-log limit | 10.39 → 9.82 | 10.83 → 10.19 |
+| kload addition | 9.42 → 8.70 | 10.08 → 9.49 |
+
+No change in hits or test counts. No M1 rerun. The general 10 ms
+target remains open, as does the 250 ms scale-one release target.

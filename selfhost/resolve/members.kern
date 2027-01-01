@@ -13,6 +13,9 @@ struct Selection { owner_params: usize; owner_args: usize; releases: bool; recei
 struct MemberList { first: usize; last: usize }
 
 struct MemberType {
+    key: usize
+    chain: usize // reverse bucket order, independent of next
+    ordinal: usize
     next: usize
     name: str.String
     pattern: usize
@@ -33,6 +36,10 @@ impl Typing {
         return self.intern(NAMED, id, tail, 0usize)
     }
 
+    func member_slot(view self, key: usize, name: view[]u8) -> usize {
+        return (key ^ truncate[usize](str.hash(name))) % self.member_heads.len()
+    }
+
     func add_member(edit self, f: view[Unit], n: usize, owner: usize) {
         s := self.shape(owner)
         key := self.owner_key(owner)
@@ -50,12 +57,16 @@ impl Typing {
         // Named union payloads belong to the variant signature. They are
         // neither directly selectable struct fields nor additional cases.
         if f.ast.kind(n) == syntax.N_FIELD && self.symbols.as_view()[key].kind == syntax.N_UNION { return }
+        ordinal := 0usize
         if f.ast.kind(n) == syntax.N_FIELD || f.ast.kind(n) == syntax.N_VARIANT {
-            with sym := self.symbols.at(key) { sym.parts = sym.parts + 1usize }
+            with sym := self.symbols.at(key) { ordinal = sym.parts; sym.parts = sym.parts + 1usize }
         }
         intrinsic := f.ast.kind(n) == syntax.N_FUNC && f.ast.child(n, 5usize) == 0usize && f.ast.child(n, 6usize) == 0usize
-        self.members.push(MemberType { intrinsic: intrinsic, next: 0usize, name: str.String.from(f.ast.spelling(n)), pattern: s.a, ty: t, kind: f.ast.kind(n), releases: len(f.ast.second(n)) != 0usize, receiver: receiver, params: variables, scope: self.offset + n, needs_head: head })
+        slot := self.member_slot(key, f.ast.spelling(n))
+        self.members.push(MemberType { key: key, chain: self.member_heads.as_view()[slot], ordinal: ordinal,
+            intrinsic: intrinsic, next: 0usize, name: str.String.from(f.ast.spelling(n)), pattern: s.a, ty: t, kind: f.ast.kind(n), releases: len(f.ast.second(n)) != 0usize, receiver: receiver, params: variables, scope: self.offset + n, needs_head: head })
         id := self.members.len()
+        with head := self.member_heads.at(slot) { head = id }
         with list := self.member_lists.at(key) {
             if list.last == 0usize { list.first = id } else {
                 with prev := self.members.at(list.last - 1usize) { prev.next = id }
@@ -126,14 +137,18 @@ impl Typing {
     }
 
     func member_index(view self, key: usize, name: view[]u8, kind: u32) -> usize {
-        link := self.first_member(key)
+        slot := self.member_slot(key, name)
+        link := self.member_heads.as_view()[slot]
+        // Buckets are newest first. Resolve duplicates to the earliest
+        // declaration, just like scanning the ordered owner list.
+        found := self.members.len()
         while link != 0usize {
-            i := self.advance_member(link)
-            with m := self.members.get(i) {
-                if m.kind == kind && m.name.equals(name) { return i }
+            with m := self.members.get(link - 1usize) {
+                if m.key == key && m.kind == kind && m.name.equals(name) { found = link - 1usize }
+                link = m.chain
             }
         }
-        return self.members.len()
+        return found
     }
 
     // std/sync's types use these methods among themselves: each relies on
