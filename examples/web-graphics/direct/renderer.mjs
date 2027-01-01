@@ -2,18 +2,35 @@ import {createRenderer as webgpu} from './webgpu.mjs';
 import {createRenderer as webgl2} from './webgl2.mjs';
 
 // A canvas stays bound to its context type even if pipeline setup fails.
-export async function createRenderer(mode = 'auto', makeCanvas = () => document.createElement('canvas')) {
+// Qualify on a detached canvas before exposing the renderer to a session.
+export async function createRenderer(mode = 'auto', makeCanvas = () => document.createElement('canvas'),
+    {profile, qualify} = {}) {
   if (!['auto','webgpu','webgl2'].includes(mode)) throw Error('Unknown renderer '+mode);
-  let fallback;
-  if (mode !== 'webgl2') {
+  if (profile !== undefined && profile !== 'PAL1') throw Error('Unknown direct profile');
+  async function open(create) {
     const canvas = makeCanvas();
+    const renderer = await create(canvas,{profile});
     try {
-      return {canvas, renderer:await webgpu(canvas)};
+      if (profile === 'PAL1' && create === webgl2) {
+        const gl = canvas.getContext('webgl2');
+        if (!(gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) >= 1 &&
+              gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) >= 5 &&
+              gl.getParameter(gl.MAX_VERTEX_ATTRIBS) >= 9)) {
+          throw Error('Insufficient WebGL 2 limits for PAL1');
+        }
+      }
+      await qualify?.(renderer);
+      return {canvas,renderer};
     } catch (error) {
-      if (mode === 'webgpu') throw error;
-      fallback = error;
+      renderer.dispose();
+      throw error;
     }
   }
-  const canvas = makeCanvas();
-  return {canvas, renderer:await webgl2(canvas), fallback};
+  if (mode === 'webgpu') return open(webgpu);
+  if (mode === 'webgl2') return open(webgl2);
+  try {
+    return await open(webgpu);
+  } catch (fallback) {
+    return {...await open(webgl2),fallback};
+  }
 }

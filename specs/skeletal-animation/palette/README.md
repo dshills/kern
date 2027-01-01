@@ -1,8 +1,7 @@
 # PAL1 · Skeletal palette transport
 
 **P6 protocol appendix.** Reviewed addition to [scene v1](../../web-graphics/PROTOCOL.md)
-for [R3 and R6](../SPEC.md). No implementation or version reservation is
-implied. The [P5 measurement gate](../PLAN.md) still applies. The unit of
+for [R3 and R6](../SPEC.md). PAL1 uses an explicit opt-in session. The [P5 measurement gate](../PLAN.md) still applies. The unit of
 animation is an actor's palette. Geometry and influences can outlive any
 one actor. A pose update names no mesh and carries no vertex data.
 
@@ -20,7 +19,11 @@ environment, picking, depth, every enabled shadow configuration and their
 combinations. Require matching deformation in every position-consuming
 pass. Reject bind-only substitutes and silently dropped features. Current
 [direct](../../../examples/web-graphics/direct/README.md) support excludes
-model assets, drawn normal maps and HDR environments and has no PAL1 path.
+model assets, drawn normal maps and HDR environments. The experimental
+WebGPU and WebGL 2 paths render PAL1 fixtures. The renderer factory accepts
+an asynchronous `qualify(renderer)` callback to test each backend before
+use. Throw to reject the candidate. Auto mode then tries the next backend
+on a fresh canvas. The loader owns the decision to use CPU v1 if both fail.
 A valid wire record does not qualify a backend. Recheck actual resources
 and final draw combinations per frame. Undeclared or unsupported use after
 selection fails preflight. Before selection, if any gate fails,
@@ -35,7 +38,7 @@ fresh session.
 | Absent | 1 | v1, 80 bytes | KSCN 1 |
 | MET1 | 2 | 16-byte command + v1 | 96-byte summary + KSCN 1 |
 | ORB1 | 3 | 16-byte controls + v1 | 384-byte telemetry + KSCN 1 |
-| Proposed explicit `profile: 'PAL1'` | 4 | v1, 80 bytes | KSCN 4 |
+| Explicit `profile: 'PAL1'` | 4 | v1, 80 bytes | KSCN 4 |
 
 Version 3 is already taken in [scene-session.mjs](../../../examples/web-graphics/scene-session.mjs).
 Reject unknown or combined profiles. Use the four v1 functions and memory,

@@ -27,9 +27,10 @@ test('Chrome WebGL 2 draws PAL1 color and moving shadows and shares uploads', as
   const result = await page.evaluate(async bytes => {
     const {SceneRegistry} = await import('/scene-protocol.mjs');
     const {directFrame} = await import('/direct/frame.mjs');
-    const {createRenderer} = await import('/direct/webgl2.mjs');
+    const {createRenderer} = await import('/direct/renderer.mjs');
     const canvas = document.querySelector('canvas');
-    const renderer = await createRenderer(canvas), gl = canvas.getContext('webgl2');
+    const {renderer} = await createRenderer('webgl2',()=>canvas,{profile:'PAL1'});
+    const gl = canvas.getContext('webgl2');
     const debug = gl.getExtension('WEBGL_debug_renderer_info');
     const device = gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
     let uploads = 0, buffers = 0, depths = 0, receiverOnly = false;

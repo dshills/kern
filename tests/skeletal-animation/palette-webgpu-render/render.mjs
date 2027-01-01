@@ -10,7 +10,7 @@ const golden = name => [...readFileSync(new URL(
 
 async function render(frames) {
   const {SceneRegistry} = await import('/scene-protocol.mjs');
-  const {createRenderer} = await import('/direct/webgpu.mjs');
+  const {createRenderer} = await import('/direct/renderer.mjs');
   const {paletteDraws,checkPaletteViews} = await import('/direct/palette-preflight.mjs');
   const {collectLights,identity} = await import('/direct/scene.mjs');
   const {directionalShadow} = await import('/direct/shadow.mjs');
@@ -43,8 +43,8 @@ async function render(frames) {
     if (!desc.colorAttachments.length) passes++;
     return begin.call(this,desc);
   };
-  const ordinary = await createRenderer(document.createElement('canvas'));
-  const renderer = await createRenderer(canvas,{profile:'PAL1'});
+  const {renderer:ordinary} = await createRenderer('webgpu');
+  const {renderer} = await createRenderer('webgpu',()=>canvas,{profile:'PAL1'});
   const results = [];
   try {
     for (const {bytes,mode,reset} of frames) {
@@ -100,10 +100,25 @@ test('PAL1 vertex lighting, shadow cache and shared uploads in Chrome', {timeout
     await page.route('https://palette.test/**',route => {
       const path = new URL(route.request().url()).pathname.slice(1);
       if (!path) return route.fulfill({contentType:'text/html',body:'<!doctype html>'});
-      if (!/^(direct\/)?[a-z-]+\.mjs$/.test(path)) return route.abort();
+      if (!/^(direct\/)?[a-z0-9-]+\.mjs$/.test(path)) return route.abort();
       return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL(path,root))});
     });
     await page.goto('https://palette.test/');
+    const attempts = await page.evaluate(async()=>{
+      const {createRenderer} = await import('/direct/renderer.mjs');
+      const canvases = new Set(), backends = [];
+      const result = await createRenderer('auto',()=>{
+        const canvas = document.createElement('canvas');
+        canvases.add(canvas);
+        return canvas;
+      },{profile:'PAL1',async qualify(renderer) {
+        backends.push(renderer.backend);
+        if (renderer.backend === 'webgpu') throw Error('warmup rejected');
+      }});
+      result.renderer.dispose();
+      return [canvases.size,backends,result.fallback?.message];
+    });
+    assert.deepEqual(attempts,[2,['webgpu','webgl2'],'warmup rejected']);
     const blend = Buffer.from(golden('lit-pose'));
     [1,0,0,0, 0,1,0,0, 0,0,1,0].forEach((x,i) => blend.writeFloatLE(x,16+20+48+i*4));
     const {results,errors} = await page.evaluate(render,[
