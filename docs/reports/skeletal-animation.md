@@ -66,6 +66,13 @@ and picked ID agreed at all four angles. At 90°, a paused step emitted
 16 bytes with no geometry uploads or pixel changes above tolerance.
 A test backdrop received the moving shadow. Safari remains unverified.
 
+The 24 front, side and grazing views showed no visible seam cracks.
+The [mesh diagnostic](../../tests/skeletal-animation/articulation-intersections/README.md)
+confirmed that the 135° sleeve folds through itself. After welding duplicate
+cap rims, 90 nonadjacent triangle pairs cross through their interiors and
+two more touch at a point. At rest, 45° and 90° there were no nonadjacent
+intersections. This fixture illustrates a limitation of linear blending.
+
 ```sh
 KERN_ROOT="$PWD" KERN_FRONT="$(command -v kern)" go test -count=1 ./tests/skeletal-animation/skin
 node --test tests/web-graphics/articulation.test.mjs
