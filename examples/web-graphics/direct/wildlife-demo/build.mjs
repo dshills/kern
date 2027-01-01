@@ -4,11 +4,13 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
+import {parseArgs} from 'node:util';
 import {build} from 'esbuild';
 import {openScene} from '../../scene-session.mjs';
 
 const here = import.meta.dirname, web = resolve(here,'../..');
-const dest = resolve(here,'../../../../dist/web-graphics/direct');
+const {values} = parseArgs({options:{out:{type:'string'}}});
+const dest = values.out ? resolve(values.out) : resolve(here,'../../../../dist/web-graphics/direct');
 const modules = resolve(dest,'wildlife');
 // Compiles the two modules from one source snapshot and checks that they agree.
 execFileSync(process.execPath,[resolve(web,'build-scenes.mjs'),'--project',resolve(web,'wildlife'),'--wildlife-pair','--out',modules],

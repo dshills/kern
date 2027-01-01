@@ -334,3 +334,13 @@ linear comparisons restored the original pixels. All 13 cross-backend
 shadow comparisons agreed within one level out of 255. The strict Firefox
 console check failed on the filtering advisory and the induced context loss.
 The renderer and console assertions are unchanged.
+
+### Offline touch controls
+
+The [touch suite](../../tests/skeletal-animation/wildlife-touch/touch.test.mjs)
+passed six cases in desktop Chrome emulating a 390 × 844 viewport.
+For each of CPU and PAL1, explicit WebGPU ran at 2× device pixel ratio,
+and auto and WebGL 2 ran at 3×. Both densities used the intended 2×
+canvas cap. Pinching enlarged the visible body without scrolling or
+zooming the page. A tap on a body pixel outside the old silhouette
+replayed the walk. This does not measure physical phone performance.

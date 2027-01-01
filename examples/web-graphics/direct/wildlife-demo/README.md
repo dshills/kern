@@ -21,6 +21,8 @@ node examples/web-graphics/direct/wildlife-demo/build.mjs
 
 Set `KERN` to the absolute path of a compiler from this tree to skip building
 one. Open `dist/web-graphics/direct/wildlife.html` from disk.
+Pass `--out <directory>` to the build command to put the page and its
+paired modules in a separate directory.
 
 The build calls `build-scenes.mjs --wildlife-pair`, which compiles both modules
 from one source snapshot. It stops if that option is missing.
@@ -73,6 +75,7 @@ from the repository root with the matching Playwright browser installed.
 
 ```sh
 node --test tests/skeletal-animation/wildlife-demo/demo.test.mjs
+node --test tests/skeletal-animation/wildlife-touch/touch.test.mjs
 node tests/skeletal-animation/direct-firefox/run.mjs
 ```
 
@@ -118,4 +121,6 @@ device it returned.
 
 - Orbit and zoom need a pointer, as in the [other direct pages](../orbit.md).
 - Zoom stops at 1.4 and 6 metres and the eye stays above the doe's chest height.
-- Desktop Chrome and headless Firefox were tested. Safari and phones remain untested.
+- Desktop Chrome and headless Firefox were tested. The touch suite uses
+  Chrome emulation at 390 × 844 with 2× and 3× device pixel ratios.
+  Safari and physical phones remain untested.
