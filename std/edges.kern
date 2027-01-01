@@ -39,6 +39,15 @@
 //     results is as it was.
 //
 // The time is O(n log n) in the number of indices.
+//
+// Those edges are the same from everywhere. Silhouettes, the edges where the
+// surface turns away from the camera, are not. prepare_welded sorts the mesh
+// once, and silhouettes then finds them for each camera in O(n) time:
+//
+//     a := edges.prepare_welded(vertices, indices, groups, faces, links)?
+//     r := edges.silhouettes(a, faces, links, edges.Camera.Perspective(eye), lines)?
+//
+// docs/edges.md describes both parts.
 module edges
 
 import "std/geometry"
@@ -54,7 +63,7 @@ union Error {
     Index  // an index or group is not below the vertex count
     NonFinite  // a position is infinite or NaN
     Limit  // the limit is negative or NaN
-    Capacity  // work or results is too short
+    Capacity  // work, results, faces or links is too short
 }
 
 // Kind is why an edge is in the result.
@@ -132,13 +141,18 @@ func extract_welded(vertices: view[]scene.Vertex, indices: view[]u32, groups: vi
     return grouped(vertices, indices, groups, limit, results, work)
 }
 
-// An empty groups puts each vertex in its own.
-func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, limit: f64, results: edit[]Edge, work: edit[]Side) -> Result[Report, Error] {
+func check_mesh(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32) -> Result[(), Error] {
     if len(groups) != 0usize && len(groups) != len(vertices) { return Err(Error.Length) }
     if len(indices) % 3usize != 0usize { return Err(Error.Length) }
     for i in indices { if usize(i) >= len(vertices) { return Err(Error.Index) } }
     for g in groups { if usize(g) >= len(vertices) { return Err(Error.Index) } }
     for v in vertices { if !scene.finite3(v.position) { return Err(Error.NonFinite) } }
+    return Ok(())
+}
+
+// An empty groups puts each vertex in its own.
+func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, limit: f64, results: edit[]Edge, work: edit[]Side) -> Result[Report, Error] {
+    check_mesh(vertices, indices, groups)?
     if !(limit >= 0.0f64) { return Err(Error.Limit) }
     if len(work) < len(indices) { return Err(Error.Capacity) }
 
@@ -198,4 +212,257 @@ func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32
         start = end
     }
     return Ok(report)
+}
+
+// ---- silhouettes ----
+
+// Face is the plane of one triangle. prepare fills it.
+struct Face { point: geometry.Vec3; normal: geometry.Vec3 }
+
+// Link is one edge and the triangles on it. prepare fills it. Where uses is
+// 2, first and second are the triangles' places in faces, and opposed is
+// true if they are wound against each other. Otherwise second and opposed
+// have no meaning.
+struct Link { a: u32; b: u32; first: u32; second: u32; uses: u32; opposed: bool }
+
+// Adjacency says how much of faces and links prepare filled, and describes
+// the mesh. Keep the three together, and prepare again after the vertices,
+// indices or groups change.
+struct Adjacency {
+    faces: usize  // usable triangles
+    links: usize  // distinct edges; silhouettes never writes more lines
+    boundaries: usize  // edges with one triangle
+    nonmanifold: usize  // edges with three or more
+    flipped: usize  // edges whose two triangles are wound against each other
+    skipped: usize  // triangles too thin to have a direction
+    center: geometry.Vec3  // of the box around the usable triangles
+    radius: f64  // from center to a corner of that box
+}
+
+// Camera is where the mesh is seen from, in the space of its vertices. For a
+// mesh drawn with a transform, apply the inverse of that transform to the
+// world's camera.
+union Camera {
+    Perspective(geometry.Vec3)  // the position of the eye
+    Orthographic(geometry.Vec3)  // the direction of view, away from the camera; any length but 0
+}
+
+// LineKind is why an edge is in the result of silhouettes.
+union LineKind { Silhouette; Boundary; Nonmanifold }
+
+// Line joins vertices or groups a and b, where a < b, as Edge does.
+struct Line { a: u32; b: u32; kind: LineKind }
+
+// Outline counts the lines written.
+struct Outline {
+    count: usize  // the sum of the next three
+    silhouettes: usize
+    boundaries: usize  // the same from every camera
+    nonmanifold: usize  // the same from every camera
+}
+
+// ViewError reports a camera that sees nothing, or unusable storage.
+union ViewError {
+    Camera  // an infinite or NaN component, a zero direction, or an eye near the limit of f64
+    Storage  // faces or links is shorter than prepare left it
+    Capacity  // results is too short
+}
+
+// edge_on is 2^-30. A camera this close to a triangle's plane, as a fraction
+// of its distance, is in it. mesh.triangle accepts no normal that rounding
+// turns by more than about 2^-33, so a camera exactly in a plane is always
+// found to be.
+const edge_on: f64 = 0.000000000931322574615478515625f64
+
+func link_before(s: Link, t: Link) -> bool {
+    if s.a != t.a { return s.a < t.a }
+    if s.b != t.b { return s.b < t.b }
+    return s.first < t.first
+}
+
+// prepare sorts the edges of a mesh whose triangles share vertices by index,
+// for any number of calls of silhouettes. It takes O(n log n) time.
+//
+// faces holds one Face per triangle, and links one Link per index. Their
+// contents before the call do not matter, and after an Err they are as they
+// were.
+func prepare(vertices: view[]scene.Vertex, indices: view[]u32, faces: edit[]Face, links: edit[]Link) -> Result[Adjacency, Error] {
+    var none: [0]u32 = zero()
+    return grouped_links(vertices, indices, none, faces, links)
+}
+
+// prepare_welded is prepare over groups of vertices, as extract_welded is
+// extract. Use it for a mesh that repeats vertices for sharp normals or
+// texture seams, or every seam is a boundary.
+func prepare_welded(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, faces: edit[]Face, links: edit[]Link) -> Result[Adjacency, Error] {
+    if len(groups) != len(vertices) { return Err(Error.Length) }
+    return grouped_links(vertices, indices, groups, faces, links)
+}
+
+func lower(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(-mesh.larger(-a.x, -b.x), -mesh.larger(-a.y, -b.y), -mesh.larger(-a.z, -b.z))
+}
+
+func upper(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(mesh.larger(a.x, b.x), mesh.larger(a.y, b.y), mesh.larger(a.z, b.z))
+}
+
+// An empty groups puts each vertex in its own.
+func grouped_links(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, faces: edit[]Face, links: edit[]Link) -> Result[Adjacency, Error] {
+    check_mesh(vertices, indices, groups)?
+    triangles := len(indices) / 3usize
+    if triangles > 4294967295usize || len(faces) < triangles || len(links) < len(indices) { return Err(Error.Capacity) }
+
+    origin := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    result := Adjacency { faces: 0usize, links: 0usize, boundaries: 0usize, nonmanifold: 0usize, flipped: 0usize, skipped: 0usize, center: origin, radius: 0.0f64 }
+    low := origin
+    high := origin
+    used := 0usize
+    // First a link for each side of each triangle. Until they are merged,
+    // opposed is the direction of the side: true from b to a.
+    for t in 0usize..triangles {
+        corners := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
+        match mesh.triangle(vertices[corners[0usize]].position, vertices[corners[1usize]].position, vertices[corners[2usize]].position) {
+            Some(face) => {
+                point := mesh.wide(vertices[corners[0usize]].position)
+                if result.faces == 0usize {
+                    low = point
+                    high = point
+                }
+                for j in 0usize..3usize {
+                    p := mesh.wide(vertices[corners[j]].position)
+                    low = lower(low, p)
+                    high = upper(high, p)
+                    from := u32(mesh.group_of(groups, corners[j]))
+                    to := u32(mesh.group_of(groups, corners[(j + 1usize) % 3usize]))
+                    if from != to {
+                        link := Link { a: from, b: to, first: u32(result.faces), second: 0u32, uses: 1u32, opposed: false }
+                        if to < from {
+                            link.a = to
+                            link.b = from
+                            link.opposed = true
+                        }
+                        links[used] = link
+                        used = used + 1usize
+                    }
+                }
+                faces[result.faces] = Face { point: point, normal: face.normal }
+                result.faces = result.faces + 1usize
+            }
+            None => result.skipped = result.skipped + 1usize
+        }
+    }
+    result.center = low.add(high).scale(0.5f64)
+    result.radius = high.subtract(low).length() * 0.5f64
+    sort.by(links[0usize:used], link_before)
+
+    // Then one for each run of links on the same edge, written over them.
+    start := 0usize
+    while start < used {
+        link := links[start]
+        end := start + 1usize
+        while end < used && links[end].a == link.a && links[end].b == link.b { end = end + 1usize }
+        if end - start == 1usize {
+            result.boundaries = result.boundaries + 1usize
+        } else if end - start == 2usize {
+            link.uses = 2u32
+            link.second = links[start + 1usize].first
+            // Consistently wound neighbours run along their edge in opposite ways.
+            link.opposed = link.opposed == links[start + 1usize].opposed
+            if link.opposed { result.flipped = result.flipped + 1usize }
+        } else {
+            link.uses = 3u32
+            result.nonmanifold = result.nonmanifold + 1usize
+        }
+        links[result.links] = link
+        result.links = result.links + 1usize
+        start = end
+    }
+    return Ok(result)
+}
+
+// Sight is a checked camera. Every triangle is measured against the same
+// margin, so that those in one plane are all treated alike.
+struct Sight { orthographic: bool; at: geometry.Vec3; margin: f64 }
+
+func sight(a: Adjacency, camera: Camera) -> Option[Sight] {
+    match camera {
+        Perspective(eye) => {
+            reach := eye.subtract(a.center).length() + a.radius
+            // Twice the reach bounds every partial sum in height.
+            if !geometry.finite(2.0f64 * reach) { return None }
+            return Some(Sight { orthographic: false, at: eye, margin: edge_on * reach })
+        }
+        Orthographic(direction) => {
+            match direction.normalized() {
+                Some(d) => return Some(Sight { orthographic: true, at: d.scale(-1.0f64), margin: edge_on })
+                None => return None
+            }
+        }
+    }
+}
+
+// height is how far the camera is above the plane of a triangle, or below it
+// if negative. An orthographic camera is at a distance of 1.
+func height(s: Sight, face: Face) -> f64 {
+    if s.orthographic { return face.normal.dot(s.at) }
+    return face.normal.dot(s.at.subtract(face.point))
+}
+
+// line_of is why a link is drawn, or None when it is not.
+func line_of(link: Link, s: Sight, faces: view[]Face) -> Option[LineKind] {
+    if link.uses == 1u32 { return Some(LineKind.Boundary) }
+    if link.uses != 2u32 { return Some(LineKind.Nonmanifold) }
+    first := height(s, faces[usize(link.first)])
+    second := height(s, faces[usize(link.second)])
+    if link.opposed { second = -second }
+    // Edge-on is away, so no side of a triangle is left without an answer.
+    if (first > s.margin) != (second > s.margin) { return Some(LineKind.Silhouette) }
+    return None
+}
+
+// silhouettes writes the outline of a prepared mesh as camera sees it, in
+// increasing order of a, then b:
+//
+//   - Silhouette: the edge has two triangles, and one faces the camera while
+//     the other faces away or is edge-on.
+//   - Boundary and Nonmanifold: one triangle, or three or more, use the
+//     edge. These are written for every camera.
+//
+// It neither sorts nor allocates, and only reads the prepared storage, so
+// several cameras can use it at once. Edges behind other parts of the mesh
+// are included. a.links results are always enough. With too few the result
+// is Err(Capacity), and after any Err results is as it was.
+//
+// faces and links must be as prepare left them with a. Those of another mesh
+// give the wrong lines, or trap on a triangle that is not there.
+func silhouettes(a: Adjacency, faces: view[]Face, links: view[]Link, camera: Camera, results: edit[]Line) -> Result[Outline, ViewError] {
+    if len(faces) < a.faces || len(links) < a.links { return Err(ViewError.Storage) }
+    match sight(a, camera) {
+        Some(s) => {
+            // Only a caller with less than the sure size pays for a count.
+            if len(results) < a.links {
+                count := 0usize
+                for link in links[0usize:a.links] {
+                    match line_of(link, s, faces[0usize:a.faces]) {
+                        Some(kind) => count = count + 1usize
+                        None => { }
+                    }
+                }
+                if count > len(results) { return Err(ViewError.Capacity) }
+            }
+            next := 0usize
+            for link in links[0usize:a.links] {
+                match line_of(link, s, faces[0usize:a.faces]) {
+                    Some(kind) => {
+                        results[next] = Line { a: link.a, b: link.b, kind: kind }
+                        next = next + 1usize
+                    }
+                    None => { }
+                }
+            }
+            return Ok(Outline { count: next, silhouettes: next - a.boundaries - a.nonmanifold, boundaries: a.boundaries, nonmanifold: a.nonmanifold })
+        }
+        None => return Err(ViewError.Camera)
+    }
 }

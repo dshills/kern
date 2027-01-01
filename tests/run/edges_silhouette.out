@@ -1,0 +1,65 @@
+cube: faces 12 links 18 boundary 0 nonmanifold 0 flipped 0 skipped 0
+from a corner: 6 + 0 + 0 s1-3 s1-5 s2-3 s2-6 s4-5 s4-6
+from the other corner: 6 + 0 + 0 s1-3 s1-5 s2-3 s2-6 s4-5 s4-6
+past an edge: 6 + 0 + 0 s1-3 s1-5 s3-7 s4-5 s4-6 s6-7
+before a face: 4 + 0 + 0 s4-5 s4-6 s5-7 s6-7
+from inside: 0 + 0 + 0
+along a diagonal: 6 + 0 + 0 s1-3 s1-5 s2-3 s2-6 s4-5 s4-6
+along an axis: 4 + 0 + 0 s4-5 s4-6 s5-7 s6-7
+against it: 4 + 0 + 0 s0-1 s0-2 s1-3 s2-3
+longest direction: 4 + 0 + 0 s4-5 s4-6 s5-7 s6-7
+in a plane: 4 + 0 + 0 s4-5 s4-6 s5-7 s6-7
+on a corner: 0 + 0 + 0
+turning 4/6 6/6 6/6 6/6 6/6 4/6 4/6 6/6 6/6 6/6 6/6 4/6 4/6 6/6 6/6 6/6 6/6 4/6 4/6 6/6 6/6 6/6 6/6 4/6
+turning the cube is the same true
+split cube: faces 12 links 30 boundary 24 nonmanifold 0 flipped 0 skipped 0
+split from a corner: 0 + 24 + 0 b0-1 b0-3 b1-2 b2-3 b4-5 b4-7 b5-6 b6-7 b8-9 b8-11 b9-10 b10-11 b12-13 b12-15 b13-14 b14-15 b16-17 b16-19 b17-18 b18-19 b20-21 b20-23 b21-22 b22-23
+distinct 8
+welded cube: faces 12 links 18 boundary 0 nonmanifold 0 flipped 0 skipped 0
+welded from a corner: 6 + 0 + 0 s0-1 s0-3 s1-7 s3-5 s5-6 s6-7
+tube: faces 8 links 16 boundary 8 nonmanifold 0 flipped 0 skipped 0
+tube from a corner: 2 + 8 + 0 b0-1 b0-2 b1-3 s1-5 b2-3 s2-6 b4-5 b4-6 b5-7 b6-7
+tube from its end: 0 + 8 + 0 b0-1 b0-2 b1-3 b2-3 b4-5 b4-6 b5-7 b6-7
+triangle from the front: 0 + 3 + 0 b1-3 b1-7 b3-7
+triangle from behind: 0 + 3 + 0 b1-3 b1-7 b3-7
+triangle edge-on: 0 + 3 + 0 b1-3 b1-7 b3-7
+sheet: faces 32 links 56 boundary 16 nonmanifold 0 flipped 0 skipped 0
+sheet from above: 0 + 16 + 0 b0-1 b0-5 b1-2 b2-3 b3-4 b4-9 b5-10 b9-14 b10-15 b14-19 b15-20 b19-24 b20-21 b21-22 b22-23 b23-24
+most silhouettes inside the sheet 0
+two walls: faces 2 links 5 boundary 4 nonmanifold 0 flipped 0 skipped 0
+walls from the front: 0 + 4 + 0 b0-2 b0-3 b1-2 b1-3
+walls from the side: 1 + 4 + 0 s0-1 b0-2 b0-3 b1-2 b1-3
+one wall edge-on: 1 + 4 + 0 s0-1 b0-2 b0-3 b1-2 b1-3
+two walls wound both ways: faces 2 links 5 boundary 4 nonmanifold 0 flipped 1 skipped 0
+walls from the front: 0 + 4 + 0 b0-2 b0-3 b1-2 b1-3
+walls from the side: 1 + 4 + 0 s0-1 b0-2 b0-3 b1-2 b1-3
+one wall edge-on: 1 + 4 + 0 s0-1 b0-2 b0-3 b1-2 b1-3
+three walls: faces 3 links 7 boundary 6 nonmanifold 1 flipped 0 skipped 0
+three walls from the front: 0 + 6 + 1 n0-1 b0-2 b0-3 b0-4 b1-2 b1-3 b1-4
+thin triangles: faces 1 links 3 boundary 3 nonmanifold 0 flipped 0 skipped 2
+no triangles: faces 0 links 0 boundary 0 nonmanifold 0 flipped 0 skipped 0
+nothing: 0 + 0 + 0
+inside-out cube: faces 12 links 18 boundary 0 nonmanifold 0 flipped 0 skipped 0
+inside-out from a corner: 6 + 0 + 0 s1-3 s1-5 s2-3 s2-6 s4-5 s4-6
+inside-out along an axis: 4 + 0 + 0 s0-1 s0-2 s1-3 s2-3
+partial triangle length
+index past the end index
+short groups length
+group past the end index
+short faces capacity
+short links capacity
+nan position non-finite
+infinite position non-finite
+storage untouched true
+nan eye camera
+infinite eye camera
+eye too far away camera
+zero direction camera
+nan direction camera
+infinite direction camera
+short faces storage
+short links storage
+short lines capacity
+lines untouched true
+exact lines accepted 6
+farthest eye accepted 4
