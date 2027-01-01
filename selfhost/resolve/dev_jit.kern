@@ -192,11 +192,43 @@ impl TrialSpares {
         if self.waiting.len() != 0usize { self.validate_runner() }
         self.stamp = str.String.new()
         if !stamp_tool(runner.as_view(), self.stamp) { return }
-        while self.waiting.len() < jobs {
-            match standby(runner.as_view(), "") {
-                Ok(worker) => self.waiting.push(worker)
-                Err(e) => break
+        if self.waiting.len() >= jobs { return }
+        missing := jobs - self.waiting.len()
+        // Each launch is independent. Use one extra thread for larger
+        // refills, sharing the same process budget across both batches.
+        if missing >= 4usize {
+            half := missing / 2usize
+            with scope := thread.scope() {
+                match scope.spawn(start_spares, runner.as_view(), half) {
+                    Ok(h) => {
+                        fill_spares(self.waiting, runner.as_view(), missing - half)
+                        children := h.get()
+                        while true {
+                            match children.pop() {
+                                Some(worker) => self.waiting.push(worker)
+                                None => return
+                            }
+                        }
+                    }
+                    Err(e) => {}
+                }
             }
+        }
+        fill_spares(self.waiting, runner.as_view(), missing)
+    }
+}
+
+func start_spares(path: view[]u8, count: usize) -> Vec[CompilerChild] {
+    children := Vec[CompilerChild].new()
+    fill_spares(children, path, count)
+    return children
+}
+
+func fill_spares(children: edit[Vec[CompilerChild]], path: view[]u8, count: usize) {
+    for i in 0usize..count {
+        match standby(path, "") {
+            Ok(worker) => children.push(worker)
+            Err(e) => break
         }
     }
 }

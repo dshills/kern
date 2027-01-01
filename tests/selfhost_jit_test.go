@@ -451,6 +451,45 @@ func jitTestSession(t *testing.T, engine string, app func(int, int) string, src 
 	}
 }
 
+func TestSelfhostJITStandbyBudget(t *testing.T) {
+	t.Setenv("REAL_JIT_RUNNER", jitRunner(t))
+	runner := filepath.Join(t.TempDir(), "runner")
+	// Count only on-demand starts. Speculative starts for the next round
+	// can race the reply, but every on-demand child has already exited.
+	script := `#!/bin/sh
+if [ "$1" = --kern-observed ]; then
+    echo x >> observed
+    echo kern-test-ready >&2
+    exit 0
+fi
+export KERN_DEV_JIT="$REAL_JIT_RUNNER"
+exec "$REAL_JIT_RUNNER" "$@"
+`
+	if err := os.WriteFile(runner, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KERN_DEV_JIT", runner)
+	t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+	var src strings.Builder
+	src.WriteString("module app\nthread_local n: u64 = 0u64\n")
+	for i := range 7 {
+		fmt.Fprintf(&src, "func test_%d() { n = n + 1u64; expect(n == 1u64) }\n", i)
+	}
+	dir, _, dev := jitTests(t, "module app\nfunc main() {}\n", src.String(), "--jobs=5", "--engine=jit")
+	// An odd limit splits the refill unevenly. Exactly two of seven
+	// tests must still start on demand after each refill.
+	for round, want := range []int{7, 9, 11} {
+		r := dev("test")
+		if !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != 7 {
+			t.Fatalf("round %d: %+v", round, r)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "observed"))
+		if err != nil || string(got) != strings.Repeat("x\n", want) {
+			t.Fatalf("round %d: observed %q, want %d starts, err %v", round, got, want, err)
+		}
+	}
+}
+
 // Before a full request, losing a spare is harmless. After it, retrying
 // could repeat effects even if no result was returned.
 func TestSelfhostJITStandbyLoss(t *testing.T) {

@@ -1996,3 +1996,54 @@ same settings selected by hand.
 
 Mac reruns still exceed 3 ms. The JIT runner starts fresh isolated
 processes after each reply, so the next request can wait on replenishment.
+
+### Parallel refill of idle JIT test helpers
+
+After flushing a reply, split four or more missing helpers between the
+caller and one scoped thread. Keep the same demand, job limit and cap
+of eight. On thread creation failure the caller handles the entire
+refill. Each child still accepts one test only.
+
+M4 Pro, compiler sources at 688efd10 with and without the refill change.
+Ran bench/dev/jit_standby.py with --baseline-compiler, --compiler,
+--runner, --rounds 24 and --workloads tests-4 krg krg-all tests-64
+with the LLVM worker enabled. Four alternating blocks, two warmups per
+session, no artificial gap. Normalized replies agreed. Median ms and
+candidate wins in 96 pairs follow.
+
+| Workload | Request | Serial | Parallel | Wins |
+| --- | --- | ---: | ---: | ---: |
+| Four tests | Edit | 4.789 | 4.614 | 73 |
+| Four tests | Rerun | 2.571 | 2.535 | 59 |
+| krg affected | Fail | 17.483 | 17.003 | 71 |
+| krg affected | Repair | 16.432 | 16.364 | 52 |
+| krg affected | Rerun | 5.578 | 5.212 | 74 |
+| krg all | Repair | 20.611 | 19.689 | 60 |
+| krg all | Rerun | 6.423 | 5.928 | 60 |
+| 64 tests | Edit | 21.332 | 21.612 | 53 |
+| 64 tests | Rerun | 16.846 | 16.976 | 52 |
+
+The 64-test medians also slipped in an earlier 56-pair run. Continuous
+reruns alone were mixed, including four tests at 2.882 → 2.996 ms and
+64 at 18.107 → 17.615 ms in 48 pairs. Keep the opt-in change for the
+small edit loop and krg. Large suites still pay for fresh launches
+beyond the cap. The 3 ms krg rerun target remains open.
+
+M4 JIT suite passed including standby loss and ten separate repetitions
+of the odd job budget test. Linux dev suite passed. Both machines
+passed 186 compiler tests in debug and release with zero live allocations
+reported in debug. Linux does not exercise the Apple silicon JIT.
+
+### M1 Pro profiler cross-check
+
+The laptop agent used the packed and validation batches release build.
+Six profiler tests passed. Two rounds counted 198 owned functions across
+nine krg units and 180 across five Forge units. Median attributed LLVM
+work including imports was 149.93 ms for krg.main and 66.24 ms for
+Forge.main. These totals can overlap across units.
+
+On M4 a separate whole-module Clang -O2 -Rpass=inline inspection of
+tools/krg showed three helpers inlined 50, 36 and 14 times into main.
+Its body grew from 1,037 to 5,224 textual IR lines measured from define
+to the closing brace. This suggests measuring repeated aggregate calls
+in split builds before changing the inlining policy.
