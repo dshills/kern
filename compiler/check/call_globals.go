@@ -284,7 +284,7 @@ func (g *callGraph) findValues(f *ast.File, escaped map[*resolve.FuncDecl]bool) 
 		if t, ok := resolve.Subst(fd.Type, subst).(*resolve.Func); ok {
 			escaped[fd] = true
 			n := g.node()
-			n.calls(g.instance(fd, subst, true)...)
+			n.calls(g.instance(fd, subst, true, boundSet{})...)
 			g.members = append(g.members, typeSet{t, n})
 		}
 	}
@@ -375,13 +375,35 @@ func open(t resolve.Type) bool {
 	return false
 }
 
+// boundSet holds the types one expansion has visited, each with an interface
+// or, for its type arguments, nil. An argument is reached both through the
+// declared bounds and through each selected method, so without the set the
+// work doubles with each level of nesting. A repeat adds nothing: the caller
+// takes the union.
+type boundSet map[boundKey]bool
+
+type boundKey struct {
+	t     resolve.Type
+	iface *resolve.InterfaceDecl
+}
+
+// visit reports whether t has not been expanded for iface before.
+func (s boundSet) visit(t resolve.Type, iface *resolve.InterfaceDecl) bool {
+	key := boundKey{t, iface}
+	if s[key] {
+		return false
+	}
+	s[key] = true
+	return true
+}
+
 // A callee does not know which function its own parameter, or which method
 // its own type parameter, stands for. inside selects the answer for the
 // body itself, which must allow for every one. Otherwise nothing is
 // returned: each caller adds what it passes.
 
 // instance is a declared function with its type arguments.
-func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type, inside bool) []*callNode {
+func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type, inside bool, seen boundSet) []*callNode {
 	if len(g.destructors) != 0 && len(args) != 0 && g.funcs[fd] == nil && fd.AST != nil && fd.AST.Body != nil && g.c.prog.IsStd(fd.Module) {
 		g.funcs[fd] = g.node()
 		g.library = append(g.library, fd)
@@ -399,14 +421,14 @@ func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type,
 	}
 	for _, tps := range [][]*resolve.TypeParamType{fd.TypeParams, fd.OwnerParams, fd.Where} {
 		for _, tp := range tps {
-			out = append(out, g.methods(args[tp.Name], tp.Constraints, inside)...)
+			out = append(out, g.methods(args[tp.Name], tp.Constraints, inside, seen)...)
 		}
 	}
 	return out
 }
 
 // methods are those of t that a bound lets generic code call.
-func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside bool) []*callNode {
+func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside bool, seen boundSet) []*callNode {
 	var out []*callNode
 	var decl *resolve.TypeDecl
 	switch t := t.(type) {
@@ -422,14 +444,16 @@ func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside
 		}
 		return out
 	case *resolve.Array:
-		return g.methods(t.Elem, bounds, inside)
+		return g.methods(t.Elem, bounds, inside, seen)
 	case *resolve.Prim:
 		decl = g.c.prog.Core.Types["prim_"+t.Name]
 	case *resolve.Named:
 		decl = t.Decl
-		for i, tp := range decl.TypeParams {
-			if i < len(t.Args) {
-				out = append(out, g.methods(t.Args[i], tp.Constraints, inside)...)
+		if seen.visit(t, nil) {
+			for i, tp := range decl.TypeParams {
+				if i < len(t.Args) {
+					out = append(out, g.methods(t.Args[i], tp.Constraints, inside, seen)...)
+				}
 			}
 		}
 	}
@@ -437,7 +461,7 @@ func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside
 		return out
 	}
 	for _, b := range bounds {
-		if b.Iface == nil {
+		if b.Iface == nil || !seen.visit(t, b.Iface) {
 			continue
 		}
 		for _, name := range b.Iface.Order {
@@ -456,7 +480,7 @@ func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside
 					}
 				}
 			}
-			out = append(out, g.instance(fd, args, inside)...)
+			out = append(out, g.instance(fd, args, inside, seen)...)
 		}
 	}
 	return out
@@ -485,7 +509,7 @@ func (g *callGraph) value(e ast.Expr, inside bool) []*callNode {
 		return []*callNode{g.closure(cl)}
 	}
 	if fd, subst := g.named(e); fd != nil {
-		return g.instance(fd, subst, inside)
+		return g.instance(fd, subst, inside, boundSet{})
 	}
 	if id, ok := e.(*ast.Ident); ok {
 		if n := g.params[g.c.info.Idents[id]]; n != nil {
@@ -551,7 +575,7 @@ func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []
 			if fd.Iface != nil && inside {
 				n.calls(g.impl(fd.Iface, fd.Name))
 			}
-			n.calls(g.instance(fd, info.TypeArgs, inside)...)
+			n.calls(g.instance(fd, info.TypeArgs, inside, boundSet{})...)
 			if info.Release {
 				g.releases[x] = g.release(fd)
 				n.calls(g.releases[x])

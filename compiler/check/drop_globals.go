@@ -35,7 +35,7 @@ func (g *callGraph) boundDrop(v *resolve.Named) *callNode {
 			n.actuals[tp.Name] = v.Args[i]
 		}
 	}
-	n.calls(g.methods(v, nil, false)...)
+	n.calls(g.methods(v, nil, false, boundSet{})...)
 	g.boundDrops = append(g.boundDrops, boundDrop{v, n})
 	return n
 }

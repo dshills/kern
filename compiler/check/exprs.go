@@ -688,7 +688,7 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 			// A drop inside the worker can conflict with its own loans.
 			// Record its specialization without connecting its thread-local
 			// accesses to the spawning function.
-			g.instance(fd, actuals, true)
+			g.instance(fd, actuals, true, boundSet{})
 		}
 		g.flow(fd, x.Args[1:])
 	}

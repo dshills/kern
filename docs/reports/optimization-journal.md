@@ -7380,3 +7380,30 @@ On M4 an archive of cached objects produced identical krg executables
 in four captures. Body preparation through cleanup fell from 15.12 to
 13.80 ms. Fresh apply times won just 4/8 pairs per edit type. Defer
 the added format and fallback until a broader benefit is established.
+
+## 2027-01-01 · Repeated generic bounds in the Go checker
+
+Baseline `214b3fbf`. The call graph visits a type through its declared
+constraints and again through the chosen methods' owner constraints.
+Keep one visited set per expansion, with separate entries for a type's
+arguments and each interface. The callers need the union of those effects.
+
+`BenchmarkNestedBounds` measures checking a previously resolved program.
+At depth 12, three batches of three checks each gave median times of
+39.81 to 0.76 ms on M4 and 35.01 to 0.82 ms on Linux amd64. Allocations
+fell from roughly 290,000 to 19,500 per check on both. These were separate
+before and after runs with other tests active. The allocation change is
+more reliable than the time ratio. Regression tests cover conflicts and
+clean controls through depth 16 and compare allocations at depths 8 and 16.
+
+Real applications showed no clear general speedup. On M4, 20 balanced
+pairs after two warmups gave median standalone check times in ms of
+24.05 to 22.03 for krg, 20.29 to 18.65 for kdb, and 274.52 to 278.65 for
+the self-hosted compiler. The candidate won 12, 12 and 7 pairs respectively.
+An earlier 11-pair krg sample went the other way (27.85 to 34.87 ms).
+All completed pairs produced identical output. This change addresses the
+deeply nested case in the reference compiler only.
+
+An independent attempt to track abandoned scoped results remains outside
+main. Both proposed checkers still disagree with parts of the shared
+fixture set. Some expectations overlook destructor order on failed spawns.
