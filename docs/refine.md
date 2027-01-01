@@ -115,8 +115,11 @@ A mesh that repeats a position, for a sharp normal or a texture seam, gets a
 midpoint for each copy of the edge. Each copy keeps its own normal and
 texture coordinates, so the seam survives. The copies' midpoints are at
 exactly the same position, so no gap appears and `mesh.weld` can still join
-them. To remove seams instead, replace the indices by `mesh.weld`'s groups
-before dividing.
+them. To join the copies before dividing, use the groups from
+[`mesh.weld`](mesh.md#seams) to remap each index with
+`indices[k] = groups[usize(indices[k])]`. This keeps the first vertex's
+normal and texture coordinates at each shared position. The other copies
+remain in the vertex slice but no triangle uses them.
 
 Where a corner lies partway along another triangle's edge, the two sides do
 not match, before or after.

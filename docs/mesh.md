@@ -78,8 +78,8 @@ func smooth(vertices: edit[]scene.Vertex, indices: view[]u32, groups: edit[]u32,
 
 Welding joins every vertex at the same position, including those you
 duplicated for a sharp edge. To keep an edge sharp, change `groups` before
-calling `smooth_normals`. Setting `groups[i] = i` takes vertex `i` out of
-the average, unless it is the one the others name. Any grouping is valid if
+calling `smooth_normals`. Setting `groups[i] = u32(i)` takes vertex `i`
+out of the average, unless it is the one the others name. Any grouping is valid if
 each entry is below the vertex count.
 
 Positions must be equal to weld. Compute both sides of a seam from the same
