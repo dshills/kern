@@ -4,7 +4,11 @@ import {chromium, firefox, webkit} from 'playwright';
 
 export function openChrome(executablePath=process.env.CHROME_BIN) {
   const binary = executablePath ? {executablePath} : {channel:process.env.CHROME_CHANNEL || 'chrome'};
-  return chromium.launch({...binary,chromiumSandbox:true});
+  // On macOS, Chrome starts its updater about 20 seconds after launch. The
+  // updater inherits Chrome's output pipes and can outlive it by minutes, and
+  // browser.close() waits for every holder of those pipes.
+  const args = process.platform === 'darwin' ? ['--disable-updater-scheduler'] : [];
+  return chromium.launch({...binary,chromiumSandbox:true,args});
 }
 
 export function openBrowser({useWebKit=false}={}) {
