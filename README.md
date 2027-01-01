@@ -632,7 +632,7 @@ beat their results with structured tools. In a
 ## Versioning and stability
 
 The [self-hosted compiler](selfhost/PLAN.md) is experimental in
-[v0.4.0-rc.1](CHANGELOG.md#v040-rc1---2026-12-31). The
+[v0.4.0-rc.2](CHANGELOG.md#v040-rc2---2027-01-01). The
 [Go implementation](cmd/kern/) remains the reference. Check `kern --version`
 when sharing results. Keep [cost baselines](docs/cost-gate.md) separate
 because the two optimizers can prove different bounds checks.

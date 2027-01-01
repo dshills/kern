@@ -8,9 +8,49 @@ section of this file into a GitHub release is `docs/releasing.md`.
 
 ## [Unreleased]
 
+## [v0.4.0-rc.2] - 2027-01-01
+
+RC2 shortens the edit and test cycle and expands the standard library.
+The self-hosted compiler remains experimental. The Go compiler is the
+reference implementation. Both retain machine API schemas 0.2 through
+0.6, with 0.6 as the default. The diagnostic rule lock is unchanged.
+
+### Development and builds
+
+- In the native kit, run `scripts/setup-dev.sh` to build `kern-dev` on
+  Apple silicon or Linux x86-64. It keeps LLVM and LLD loaded between
+  edits. Apple silicon also supports an optional JIT for debug tests.
+  The [kit guide](https://github.com/dshills/kern/blob/v0.4.0-rc.2/selfhost/PACKAGE.md#faster-edit-and-test-sessions)
+  lists prerequisites. Plain `kern dev` keeps its defaults.
+- Native development sessions write cached objects while compiling
+  changed units. Large zero-filled vector elements and boxes can be
+  initialized directly in their destination, reducing stack use.
+- Release builds can use a parallel LLVM worker on supported toolchains.
+  Ubuntu x86-64 can also start LLD during compilation. These helpers are
+  opt-in. Changing the linker can change executable layout.
+
+### Library and examples
+
+- The library adds 80 modules, including CSV, TOML, YAML, gzip, ZIP,
+  graph traversal, decimal arithmetic, geometry and mesh processing.
+  Check each module's supported targets before using it in Wasm or
+  freestanding code.
+- [SQLite](https://github.com/dshills/kern/blob/v0.4.0-rc.2/docs/sqlite.md)
+  and [TLS](https://github.com/dshills/kern/blob/v0.4.0-rc.2/docs/tls.md)
+  require native C bridges from the source tree and their system libraries.
+- The experimental [browser examples](https://github.com/dshills/kern/tree/v0.4.0-rc.2/examples/web-graphics)
+  include interactive geometry and section views built with Kern and Wasm.
+
+### Known limitation
+
+Both checkers can miss an access conflict when a helper drops a scoped
+thread handle and the abandoned result's destructor writes storage still
+borrowed by another worker. Explicitly join the workers and end the
+borrow before destroying the result.
+
 ### Runtime
 
-See the [runtime guide](docs/runtime.md#runtime-changes-since-rc1) for
+See the [runtime guide](https://github.com/dshills/kern/blob/v0.4.0-rc.2/docs/runtime.md#runtime-changes-since-rc1) for
 the changes since RC1 and examples of how they affect programs.
 
 - The Go interpreter now returns short TCP and Unix stream writes like
@@ -952,7 +992,8 @@ intend to. Diagnostic codes stay frozen to their rule numbers in
 machine-API versions a release answers, and any change to either is listed
 here.
 
-[Unreleased]: https://github.com/dshills/kern/compare/v0.4.0-rc.1...HEAD
+[Unreleased]: https://github.com/dshills/kern/compare/v0.4.0-rc.2...HEAD
+[v0.4.0-rc.2]: https://github.com/dshills/kern/releases/tag/v0.4.0-rc.2
 [v0.4.0-rc.1]: https://github.com/dshills/kern/releases/tag/v0.4.0-rc.1
 [v0.3.0]: https://github.com/dshills/kern/releases/tag/v0.3.0
 [v0.2.3]: https://github.com/dshills/kern/releases/tag/v0.2.3
