@@ -1,35 +1,47 @@
-// std/lod: which level of std/icosphere to draw, from the error it would
-// have on the screen. Imported with `import "std/lod"`; every declaration is
+// std/lod: screen-space level-of-detail selection for std/icosphere meshes
+// and adaptive scenes. Imported with `import "std/lod"`; every declaration is
 // exported (spec/types.md §1).
 //
 // Everything here is safe f64 arithmetic: nothing allocates and nothing needs
 // a host.
+//
+//   - Icosphere pixel-error LOD (`choose`, `update`, `error`, `image_choose`,
+//     `image_update`, `image_error`, `update_visible_icospheres_into`):
+//     selects a subdivision level from `limits.least` (coarsest) to
+//     `limits.most` (finest) so outline error stays within `limits.tolerance`.
+//   - Adaptive scene LOD (`projected_size`, `projected_sphere_size`,
+//     `projected_aabb_size`, `band_choose`, `band_update`,
+//     `select_visible_boxes_into`, `update_visible_boxes_into`,
+//     `select_visible_spheres_into`, `update_visible_spheres_into`):
+//     selects discrete LOD bands (0 = finest, len(thresholds) = coarsest) from
+//     projected screen diameter in pixels, with per-object temporal hysteresis
+//     (slack deadband, coarsen delay, and automatic cold start after culling)
+//     for visible ID lists such as std/cull output.
 //
 //     camera := lod.perspective(focal, near)
 //     limits := lod.Limits { tolerance: 0.5f64, least: 1u32, most: 6u32 }
 //     level := lod.choose(camera, center, radius, limits)?
 //     level = lod.update(camera, center, radius, limits, level, 0.2f64)?
 //
-//   - The error is the distance in pixels between the outline of the mesh and
-//     that of the true sphere. `error` gives an upper bound for any rotation
-//     of the mesh, exact for the worst one up to the constant in `depth`.
-//   - Centers are in view space, as linalg.Mat4.look_at makes it: the camera
-//     is at the origin and looks along -z.
-//   - The sphere may be scaled, but by the same factor in all directions.
-//   - A sphere that the near plane cuts has no useful bound. It gets the
-//     finest level allowed.
+//   - Centers in view space follow linalg.Mat4.look_at: the camera is at the
+//     origin and looks along -z. Batch scene functions transform world-space
+//     bounds with a caller-supplied view matrix.
+//   - For icosphere pixel-error bounds, the sphere may be scaled only by the
+//     same factor in all directions, and a sphere cut by the near plane gets
+//     the finest level allowed.
 //   - Nothing here looks at the far plane, and only the functions that take an
-//     Image look at the sides of the view. Cull with std/frustum first.
-//   - `image_error`, `image_choose` and `image_update` take the size of the
-//     image too, and leave out errors that it cannot show. That saves many
-//     triangles of spheres next to the camera.
+//     Image look at the sides of the view. Cull with std/frustum or std/cull
+//     first.
 //
-// docs/lod.md describes the module and derives the bound.
+// docs/lod.md describes the module and derives the bounds.
 module lod
 
+import "std/frustum"
 import "std/geometry"
 import "std/icosphere"
+import "std/linalg"
 import "std/math"
+import "std/spatial"
 
 // Error is why no level was chosen. They are checked in this order.
 union Error {
@@ -301,4 +313,510 @@ func image_update(image: Image, center: geometry.Vec3, radius: f64, limits: Limi
     held := image_first(image, center, radius, limits, limits.tolerance * (1.0f64 - slack), slack * radius)
     if previous < held { return Ok(previous) }
     return Ok(held)
+}
+
+// ---- Adaptive scene LOD ----
+
+// SceneError is why an adaptive scene LOD operation failed. Batch functions
+// validate all inputs and referenced bounds before modifying tracks or levels.
+union SceneError {
+    BadCamera         // invalid Camera/Image, or non-finite, projective, or singular view matrix
+    BadBounds(usize)  // invalid AABB, Sphere, transformed bound, or projected size (object ID; 0 for scalar calls)
+    BadThresholds     // a threshold is not finite, not above 0, or not strictly descending
+    BadHysteresis     // slack is not in [0, 1)
+    BadId(usize)      // ids[at] is out of range for the bounds slice
+    ShortOutput       // levels is shorter than ids, or tracks is shorter than bounds
+    BadLimits         // invalid Limits for batch icosphere selection
+}
+
+// Hysteresis controls temporal stability across consecutive frames.
+//   - slack in [0, 1): a refined object coarsens only after crossing
+//     threshold * (1 - slack) (or tolerance * (1 - slack) for icospheres).
+//   - coarsen_delay: number of consecutive frames an object must remain past
+//     the coarsen deadband before stepping coarser. 0 coarsens immediately once
+//     past slack. Refining is always immediate.
+struct Hysteresis {
+    slack: f64
+    coarsen_delay: u32
+}
+
+// Track holds per-object temporal LOD state across frames. Zero-initialized
+// storage (`zero()`) starts every object unseen so its first visible frame
+// picks an exact level without stale hysteresis.
+struct Track {
+    level: u32  // last selected level
+    frame: u32  // 1-based frame counter of the last update (0 = unseen)
+    delay: u32  // consecutive frames delayed while waiting to coarsen
+}
+
+// BatchStats summarizes one batch LOD pass over visible IDs.
+// Always satisfies: cold + refined + coarsened + kept + delayed == count == len(ids).
+struct BatchStats {
+    count: usize      // visible IDs processed
+    cold: usize       // unseen, re-entered after culling, or stateless (frame == 0)
+    refined: usize    // switched to a finer level
+    coarsened: usize  // switched to a coarser level
+    kept: usize       // held previous level (matched target or inside slack deadband)
+    delayed: usize    // past slack deadband, held previous level by coarsen_delay
+}
+
+const view_tol: f64 = 0.000001f64
+const max_frame: u32 = 4294967295u32
+
+func next_frame(frame: u32) -> u32 {
+    if frame == max_frame { return 1u32 }
+    return frame + 1u32
+}
+
+func check_camera(camera: Camera) -> Result[(), SceneError] {
+    if !math.is_finite(camera.scale) || camera.scale <= 0.0f64 || !math.is_finite(camera.near) {
+        return Err(SceneError.BadCamera)
+    }
+    if camera.perspective && camera.near <= 0.0f64 { return Err(SceneError.BadCamera) }
+    return Ok(())
+}
+
+func check_image_camera(image: Image) -> Result[(), SceneError] {
+    check_camera(image.camera)?
+    for size in [image.width, image.height] {
+        if !math.is_finite(size) || size <= 0.0f64 || !math.is_finite(size / image.camera.scale) {
+            return Err(SceneError.BadCamera)
+        }
+    }
+    return Ok(())
+}
+
+func check_view_transform(view_matrix: linalg.Mat4) -> Result[geometry.Transform, SceneError] {
+    match view_matrix.to_transform() {
+        Ok(t) => return Ok(t)
+        Err(e) => return Err(SceneError.BadCamera)
+    }
+}
+
+// view_scale returns a positive finite upper bound on the linear stretch of a
+// view transform, rejecting singular transforms. When uniform is true, the
+// upper-left 3x3 must be orthogonal with equal column lengths so spheres stay
+// spherical in view space.
+func view_scale(t: geometry.Transform, uniform: bool) -> Result[f64, SceneError] {
+    sx := t.x_axis.length()
+    sy := t.y_axis.length()
+    sz := t.z_axis.length()
+    if !math.is_finite(sx) || !math.is_finite(sy) || !math.is_finite(sz) { return Err(SceneError.BadCamera) }
+    if sx <= 0.0f64 || sy <= 0.0f64 || sz <= 0.0f64 { return Err(SceneError.BadCamera) }
+    ux := t.x_axis.over(sx)
+    uy := t.y_axis.over(sy)
+    uz := t.z_axis.over(sz)
+    unit_det := ux.cross(uy).dot(uz)
+    if !math.is_finite(unit_det) || math.abs(unit_det) <= view_tol { return Err(SceneError.BadCamera) }
+
+    top := math.max(sx, math.max(sy, sz))
+    low := math.min(sx, math.min(sy, sz))
+    xy := math.abs(ux.dot(uy))
+    yz := math.abs(uy.dot(uz))
+    zx := math.abs(uz.dot(ux))
+    orthogonal := xy <= view_tol && yz <= view_tol && zx <= view_tol
+    if uniform {
+        if !orthogonal || top - low > view_tol * top { return Err(SceneError.BadCamera) }
+        return Ok(top)
+    }
+    if orthogonal { return Ok(top) }
+    ax := sx / top
+    ay := sy / top
+    az := sz / top
+    frob := top * sqrt(ax * ax + ay * ay + az * az)
+    if !math.is_finite(frob) { return Err(SceneError.BadCamera) }
+    return Ok(frob)
+}
+
+func check_thresholds(thresholds: view[]f64) -> Result[(), SceneError] {
+    if len(thresholds) > 4294967294usize { return Err(SceneError.BadThresholds) }
+    for i in 0usize..len(thresholds) {
+        t := thresholds[i]
+        if !math.is_finite(t) || t <= 0.0f64 { return Err(SceneError.BadThresholds) }
+        if i > 0usize && !(thresholds[i - 1usize] > t) { return Err(SceneError.BadThresholds) }
+    }
+    return Ok(())
+}
+
+func check_hysteresis(hysteresis: Hysteresis) -> Result[(), SceneError] {
+    if !(hysteresis.slack >= 0.0f64 && hysteresis.slack < 1.0f64) { return Err(SceneError.BadHysteresis) }
+    return Ok(())
+}
+
+func check_scene_limits(limits: Limits) -> Result[(), SceneError] {
+    if limits.most > icosphere.max_level || limits.least > limits.most { return Err(SceneError.BadLimits) }
+    if !math.is_finite(limits.tolerance) || limits.tolerance <= 0.0f64 { return Err(SceneError.BadLimits) }
+    return Ok(())
+}
+
+// projected_diameter returns the projected screen-space major diameter in
+// pixels of a checked view-space sphere (radius >= 0). Behind the near plane
+// it is 0. In perspective, a sphere touching or cut by the near plane returns
+// infinity; otherwise it returns the exact major axis diameter of the
+// projected silhouette ellipse:
+//   2 * focal * r * sqrt(x^2 + y^2 + z^2 - r^2) / (z^2 - r^2)
+// computed with rescaled components so products stay in range without
+// cancellation.
+func projected_diameter(camera: Camera, center: geometry.Vec3, radius: f64) -> f64 {
+    distance := -center.z
+    if distance + radius <= camera.near { return 0.0f64 }
+    if radius == 0.0f64 { return 0.0f64 }
+    if !camera.perspective { return 2.0f64 * camera.scale * radius }
+    if distance - radius <= camera.near { return infinity }
+    unit := math.max(distance, math.max(math.abs(center.x), math.abs(center.y)))
+    x := center.x / unit
+    y := center.y / unit
+    z := distance / unit
+    r := radius / unit
+    front := (distance - radius) / unit * (z + r)  // z^2 - r^2
+    if !(front > 0.0f64) { return infinity }
+    radicand := x * x + y * y + front  // x^2 + y^2 + z^2 - r^2
+    pixels := 2.0f64 * camera.scale * r * sqrt(radicand) / front
+    if math.is_nan(pixels) { return infinity }
+    return pixels
+}
+
+// projected_size returns the projected screen-space diameter in pixels of a
+// view-space sphere. It uses the same Camera and Error conventions as `error`,
+// `choose` and `update`.
+func projected_size(camera: Camera, center: geometry.Vec3, radius: f64) -> Result[f64, Error] {
+    check(camera, center, radius)?
+    return Ok(projected_diameter(camera, center, radius))
+}
+
+func transform_sphere(t: geometry.Transform, scale: f64, sphere: frustum.Sphere, positive_radius: bool, id: usize) -> Result[frustum.Sphere, SceneError] {
+    if !sphere.valid() { return Err(SceneError.BadBounds(id)) }
+    if positive_radius && !(sphere.radius > 0.0f64) { return Err(SceneError.BadBounds(id)) }
+    center := t.point(sphere.center)
+    radius := sphere.radius * scale
+    if !linalg.vec3_is_finite(center) || !math.is_finite(radius) { return Err(SceneError.BadBounds(id)) }
+    return Ok(frustum.Sphere { center: center, radius: radius })
+}
+
+func transform_box(t: geometry.Transform, scale: f64, box: spatial.Aabb, id: usize) -> Result[frustum.Sphere, SceneError] {
+    match frustum.Sphere.from_aabb(box) {
+        Ok(s) => return transform_sphere(t, scale, s, false, id)
+        Err(e) => return Err(SceneError.BadBounds(id))
+    }
+}
+
+// projected_sphere_size transforms a world-space frustum.Sphere into view
+// space and returns its projected diameter in pixels. A zero-radius sphere
+// projects to 0.
+func projected_sphere_size(camera: Camera, view_matrix: linalg.Mat4, sphere: frustum.Sphere) -> Result[f64, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    view_sphere := transform_sphere(t, scale, sphere, false, 0usize)?
+    return Ok(projected_diameter(camera, view_sphere.center, view_sphere.radius))
+}
+
+// projected_aabb_size bounds a world-space spatial.Aabb with its enclosing
+// sphere, transforms it into view space, and returns its projected diameter in
+// pixels. A point box projects to 0.
+func projected_aabb_size(camera: Camera, view_matrix: linalg.Mat4, box: spatial.Aabb) -> Result[f64, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    view_sphere := transform_box(t, scale, box, 0usize)?
+    return Ok(projected_diameter(camera, view_sphere.center, view_sphere.radius))
+}
+
+// band_for returns the finest band (0 = finest, len(thresholds) = coarsest)
+// whose scaled threshold is met by size.
+func band_for(size: f64, thresholds: view[]f64, factor: f64) -> u32 {
+    var level: usize = 0usize
+    while level < len(thresholds) && size < thresholds[level] * factor {
+        level = level + 1usize
+    }
+    return u32(level)
+}
+
+// band_choose returns the discrete LOD band (0 = finest, len(thresholds) =
+// coarsest) for a projected pixel size against strictly descending positive
+// thresholds. Positive infinity selects 0; 0 selects len(thresholds).
+func band_choose(size: f64, thresholds: view[]f64) -> Result[u32, SceneError] {
+    check_thresholds(thresholds)?
+    if !(size >= 0.0f64) { return Err(SceneError.BadBounds(0usize)) }
+    return Ok(band_for(size, thresholds, 1.0f64))
+}
+
+// band_step updates track for a checked projected size and records the outcome
+// in stats.
+func band_step(size: f64, thresholds: view[]f64, hysteresis: Hysteresis, frame: u32, track: edit[Track], stats: edit[BatchStats]) -> u32 {
+    want := band_for(size, thresholds, 1.0f64)
+    if frame == 0u32 {
+        track = Track { level: want, frame: 0u32, delay: 0u32 }
+        stats.cold = stats.cold + 1usize
+        return want
+    }
+    same := track.frame == frame
+    consecutive := track.frame != 0u32 && next_frame(track.frame) == frame
+    if !same && !consecutive {
+        track = Track { level: want, frame: frame, delay: 0u32 }
+        stats.cold = stats.cold + 1usize
+        return want
+    }
+
+    max_level := u32(len(thresholds))
+    orig := track.level
+    prev := orig
+    if prev > max_level { prev = max_level }
+
+    var next_level: u32 = prev
+    var next_delay: u32 = 0u32
+    var delayed_now: bool = false
+
+    if want < prev {
+        // Refine immediately.
+        next_level = want
+        next_delay = 0u32
+    } else if want == prev {
+        next_level = prev
+        next_delay = 0u32
+    } else {
+        held := band_for(size, thresholds, 1.0f64 - hysteresis.slack)
+        if held <= prev {
+            // Still inside the slack deadband for prev.
+            next_level = prev
+            next_delay = 0u32
+        } else if same {
+            // Same frame re-evaluation: coarsen only if no delay is configured,
+            // otherwise preserve existing delay without advancing it.
+            if hysteresis.coarsen_delay == 0u32 {
+                next_level = held
+                next_delay = 0u32
+            } else {
+                next_level = prev
+                next_delay = track.delay
+                delayed_now = true
+            }
+        } else if track.delay >= hysteresis.coarsen_delay {
+            next_level = held
+            next_delay = 0u32
+        } else {
+            next_level = prev
+            next_delay = track.delay + 1u32
+            delayed_now = true
+        }
+    }
+
+    track = Track { level: next_level, frame: frame, delay: next_delay }
+    if next_level < orig {
+        stats.refined = stats.refined + 1usize
+    } else if next_level > orig {
+        stats.coarsened = stats.coarsened + 1usize
+    } else if delayed_now {
+        stats.delayed = stats.delayed + 1usize
+    } else {
+        stats.kept = stats.kept + 1usize
+    }
+    return next_level
+}
+
+// band_update applies temporal hysteresis to a single object's projected pixel
+// size, updating track in place and returning the chosen LOD band (0 = finest,
+// len(thresholds) = coarsest). Pass frame = 0 for stateless selection/reset, or
+// a 1-based frame counter advancing by 1 each frame (skipping a frame resets).
+func band_update(size: f64, thresholds: view[]f64, hysteresis: Hysteresis, frame: u32, track: edit[Track]) -> Result[u32, SceneError] {
+    check_thresholds(thresholds)?
+    check_hysteresis(hysteresis)?
+    if !(size >= 0.0f64) { return Err(SceneError.BadBounds(0usize)) }
+    var stats: BatchStats = zero()
+    return Ok(band_step(size, thresholds, hysteresis, frame, track, stats))
+}
+
+// select_visible_boxes_into chooses stateless projected-size LOD bands
+// (0 = finest, len(thresholds) = coarsest) for the visible object IDs into
+// levels[0..len(ids)], touching only boxes referenced by ids.
+func select_visible_boxes_into(camera: Camera, view_matrix: linalg.Mat4, boxes: view[]spatial.Aabb, ids: view[]usize, thresholds: view[]f64, levels: edit[]u32) -> Result[BatchStats, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    check_thresholds(thresholds)?
+    if len(levels) < len(ids) { return Err(SceneError.ShortOutput) }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        if id >= len(boxes) { return Err(SceneError.BadId(i)) }
+        transform_box(t, scale, boxes[id], id)?
+    }
+    var stats: BatchStats = BatchStats { count: len(ids), cold: len(ids), refined: 0usize, coarsened: 0usize, kept: 0usize, delayed: 0usize }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        view_sphere := transform_box(t, scale, boxes[id], id)?
+        size := projected_diameter(camera, view_sphere.center, view_sphere.radius)
+        levels[i] = band_for(size, thresholds, 1.0f64)
+    }
+    return Ok(stats)
+}
+
+// update_visible_boxes_into chooses projected-size LOD bands with temporal
+// hysteresis for the visible object IDs, updating tracks[ids[i]] and writing
+// levels[i] for each visible ID. Only objects referenced by ids are touched;
+// culled objects automatically cold-start on re-entry.
+func update_visible_boxes_into(camera: Camera, view_matrix: linalg.Mat4, boxes: view[]spatial.Aabb, ids: view[]usize, thresholds: view[]f64, hysteresis: Hysteresis, frame: u32, tracks: edit[]Track, levels: edit[]u32) -> Result[BatchStats, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    check_thresholds(thresholds)?
+    check_hysteresis(hysteresis)?
+    if len(levels) < len(ids) || len(tracks) < len(boxes) { return Err(SceneError.ShortOutput) }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        if id >= len(boxes) { return Err(SceneError.BadId(i)) }
+        transform_box(t, scale, boxes[id], id)?
+    }
+    var stats: BatchStats = zero()
+    stats.count = len(ids)
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        view_sphere := transform_box(t, scale, boxes[id], id)?
+        size := projected_diameter(camera, view_sphere.center, view_sphere.radius)
+        levels[i] = band_step(size, thresholds, hysteresis, frame, tracks[id], stats)
+    }
+    return Ok(stats)
+}
+
+// select_visible_spheres_into chooses stateless projected-size LOD bands
+// (0 = finest, len(thresholds) = coarsest) for the visible world-space spheres
+// into levels[0..len(ids)].
+func select_visible_spheres_into(camera: Camera, view_matrix: linalg.Mat4, spheres: view[]frustum.Sphere, ids: view[]usize, thresholds: view[]f64, levels: edit[]u32) -> Result[BatchStats, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    check_thresholds(thresholds)?
+    if len(levels) < len(ids) { return Err(SceneError.ShortOutput) }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        if id >= len(spheres) { return Err(SceneError.BadId(i)) }
+        transform_sphere(t, scale, spheres[id], false, id)?
+    }
+    var stats: BatchStats = BatchStats { count: len(ids), cold: len(ids), refined: 0usize, coarsened: 0usize, kept: 0usize, delayed: 0usize }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        view_sphere := transform_sphere(t, scale, spheres[id], false, id)?
+        size := projected_diameter(camera, view_sphere.center, view_sphere.radius)
+        levels[i] = band_for(size, thresholds, 1.0f64)
+    }
+    return Ok(stats)
+}
+
+// update_visible_spheres_into chooses projected-size LOD bands with temporal
+// hysteresis for the visible world-space spheres, updating tracks[ids[i]] and
+// writing levels[i].
+func update_visible_spheres_into(camera: Camera, view_matrix: linalg.Mat4, spheres: view[]frustum.Sphere, ids: view[]usize, thresholds: view[]f64, hysteresis: Hysteresis, frame: u32, tracks: edit[]Track, levels: edit[]u32) -> Result[BatchStats, SceneError] {
+    check_camera(camera)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, false)?
+    check_thresholds(thresholds)?
+    check_hysteresis(hysteresis)?
+    if len(levels) < len(ids) || len(tracks) < len(spheres) { return Err(SceneError.ShortOutput) }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        if id >= len(spheres) { return Err(SceneError.BadId(i)) }
+        transform_sphere(t, scale, spheres[id], false, id)?
+    }
+    var stats: BatchStats = zero()
+    stats.count = len(ids)
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        view_sphere := transform_sphere(t, scale, spheres[id], false, id)?
+        size := projected_diameter(camera, view_sphere.center, view_sphere.radius)
+        levels[i] = band_step(size, thresholds, hysteresis, frame, tracks[id], stats)
+    }
+    return Ok(stats)
+}
+
+func icosphere_step(image: Image, center: geometry.Vec3, radius: f64, limits: Limits, hysteresis: Hysteresis, frame: u32, track: edit[Track], stats: edit[BatchStats]) -> u32 {
+    coarsest := image_first(image, center, radius, limits, limits.tolerance, 0.0f64)
+    if frame == 0u32 {
+        track = Track { level: coarsest, frame: 0u32, delay: 0u32 }
+        stats.cold = stats.cold + 1usize
+        return coarsest
+    }
+    same := track.frame == frame
+    consecutive := track.frame != 0u32 && next_frame(track.frame) == frame
+    if !same && !consecutive {
+        track = Track { level: coarsest, frame: frame, delay: 0u32 }
+        stats.cold = stats.cold + 1usize
+        return coarsest
+    }
+
+    orig := track.level
+    prev := orig
+    if prev < limits.least { prev = limits.least }
+    if prev > limits.most { prev = limits.most }
+
+    var next_level: u32 = prev
+    var next_delay: u32 = 0u32
+    var delayed_now: bool = false
+
+    if coarsest > prev {
+        // Refine immediately to meet pixel error tolerance.
+        next_level = coarsest
+        next_delay = 0u32
+    } else if coarsest == prev {
+        next_level = prev
+        next_delay = 0u32
+    } else {
+        held := image_first(image, center, radius, limits, limits.tolerance * (1.0f64 - hysteresis.slack), hysteresis.slack * radius)
+        if held >= prev {
+            next_level = prev
+            next_delay = 0u32
+        } else if same {
+            if hysteresis.coarsen_delay == 0u32 {
+                next_level = held
+                next_delay = 0u32
+            } else {
+                next_level = prev
+                next_delay = track.delay
+                delayed_now = true
+            }
+        } else if track.delay >= hysteresis.coarsen_delay {
+            next_level = held
+            next_delay = 0u32
+        } else {
+            next_level = prev
+            next_delay = track.delay + 1u32
+            delayed_now = true
+        }
+    }
+
+    track = Track { level: next_level, frame: frame, delay: next_delay }
+    if next_level > orig {
+        stats.refined = stats.refined + 1usize
+    } else if next_level < orig {
+        stats.coarsened = stats.coarsened + 1usize
+    } else if delayed_now {
+        stats.delayed = stats.delayed + 1usize
+    } else {
+        stats.kept = stats.kept + 1usize
+    }
+    return next_level
+}
+
+// update_visible_icospheres_into selects std/icosphere subdivision levels
+// (limits.least = coarsest to limits.most = finest) for visible world-space
+// spheres using `image_error` bounds and temporal hysteresis. view_matrix must
+// be rigid or uniformly scaled, and every visible sphere must have radius > 0.
+func update_visible_icospheres_into(image: Image, view_matrix: linalg.Mat4, spheres: view[]frustum.Sphere, ids: view[]usize, limits: Limits, hysteresis: Hysteresis, frame: u32, tracks: edit[]Track, levels: edit[]u32) -> Result[BatchStats, SceneError] {
+    check_image_camera(image)?
+    t := check_view_transform(view_matrix)?
+    scale := view_scale(t, true)?
+    check_scene_limits(limits)?
+    check_hysteresis(hysteresis)?
+    if len(levels) < len(ids) || len(tracks) < len(spheres) { return Err(SceneError.ShortOutput) }
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        if id >= len(spheres) { return Err(SceneError.BadId(i)) }
+        transform_sphere(t, scale, spheres[id], true, id)?
+    }
+    var stats: BatchStats = zero()
+    stats.count = len(ids)
+    for i in 0usize..len(ids) {
+        id := ids[i]
+        view_sphere := transform_sphere(t, scale, spheres[id], true, id)?
+        levels[i] = icosphere_step(image, view_sphere.center, view_sphere.radius, limits, hysteresis, frame, tracks[id], stats)
+    }
+    return Ok(stats)
 }

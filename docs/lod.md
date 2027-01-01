@@ -1,9 +1,18 @@
-# Sphere detail by pixel error (`std/lod`)
+# Level of detail (`std/lod`)
 
-`std/lod` chooses which level of [`std/icosphere`](icosphere.md) to draw. You
-say how many pixels of error you accept. It returns the coarsest level whose
-outline stays within that of a true sphere, wherever the sphere is in the view
-and however it is turned.
+`std/lod` selects level of detail in two ways:
+
+- **Sphere outline error** (`choose`, `update`, `error`, `image_choose`,
+  `image_update`, `image_error`, `update_visible_icospheres_into`): chooses
+  which subdivision level of [`std/icosphere`](icosphere.md) to draw (`least` =
+  coarsest to `most` = finest) so its outline stays within a pixel error bound.
+- **[Adaptive scene LOD](#adaptive-scene-lod)** (`projected_size`,
+  `projected_sphere_size`, `projected_aabb_size`, `band_choose`, `band_update`,
+  `select_visible_boxes_into`, `update_visible_boxes_into`,
+  `select_visible_spheres_into`, `update_visible_spheres_into`): chooses
+  discrete LOD bands (`0` = finest, `len(thresholds)` = coarsest) from
+  projected screen diameter in pixels, with per-object temporal hysteresis over
+  visible IDs such as [`std/cull`](cull.md) output.
 
 The module allocates nothing, contains no `unsafe` code and runs in the
 interpreter, native programs, freestanding images and WebAssembly.
@@ -272,6 +281,170 @@ for a visible cut are strict by `2^-40` of the largest length.
 - With several views, such as stereo or a shadow map, use the highest of their
   levels. Each needs its own `Image`.
 
+## Adaptive scene LOD
+
+For general scene objects (buildings, trees, vehicles, props) with discrete
+mesh tiers, choose bands from projected screen diameter in pixels. All storage
+belongs to the caller, and batch functions touch only objects referenced by
+`ids` (`O(len(ids))`), pairing directly with [`std/cull`](cull.md).
+
+```kern
+module scene_demo
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/lod"
+import "std/spatial"
+
+func run() -> Result[(), lod.SceneError] {
+    boxes := [
+        spatial.Aabb { min: geometry.vec3(-1.0f64, -1.0f64, -6.0f64), max: geometry.vec3(1.0f64, 1.0f64, -4.0f64) },
+        spatial.Aabb { min: geometry.vec3(-1.0f64, -1.0f64, -26.0f64), max: geometry.vec3(1.0f64, 1.0f64, -24.0f64) },
+        spatial.Aabb { min: geometry.vec3(-1.0f64, -1.0f64, -90.0f64), max: geometry.vec3(1.0f64, 1.0f64, -88.0f64) },
+    ]
+    var nodes: [1]cull.Node = zero()
+    var ids: [3]usize = zero()
+    var tracks: [3]lod.Track = zero()
+    var levels: [3]u32 = zero()
+
+    var used: usize = 0usize
+    match cull.build_into(boxes, nodes) {
+        Ok(k) => used = k
+        Err(e) => return Err(lod.SceneError.BadBounds(0usize))
+    }
+
+    var proj: linalg.Mat4 = zero()
+    match linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 16.0f64 / 9.0f64, 0.5f64, 200.0f64) {
+        Ok(p) => proj = p
+        Err(e) => return Err(lod.SceneError.BadCamera)
+    }
+    cam := lod.perspective(proj.m[5usize] * 540.0f64, 0.5f64)
+    thresholds := [240.0f64, 80.0f64]  // 0 = finest (>=240 px), 1 = mid (>=80 px), 2 = coarse (<80 px)
+    hyst := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 1u32 }
+
+    for frame in 1u32..4u32 {
+        z := 0.0f64
+        if frame > 1u32 { z = 20.0f64 }
+        var view_m: linalg.Mat4 = zero()
+        match linalg.Mat4.look_at(geometry.vec3(0.0f64, 0.0f64, z), geometry.vec3(0.0f64, 0.0f64, -10.0f64), geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+            Ok(v) => view_m = v
+            Err(e) => return Err(lod.SceneError.BadCamera)
+        }
+        var f: frustum.Frustum = zero()
+        match frustum.Frustum.from_matrix_webgpu(proj.mul(view_m)) {
+            Ok(fr) => f = fr
+            Err(e) => return Err(lod.SceneError.BadCamera)
+        }
+        var visible: usize = 0usize
+        match cull.visible_into(f, boxes, nodes[:used], ids) {
+            Ok(cs) => visible = cs.count
+            Err(e) => return Err(lod.SceneError.BadCamera)
+        }
+        stats := lod.update_visible_boxes_into(cam, view_m, boxes, ids[:visible], thresholds, hyst, frame, tracks, levels)?
+        print_u64(u64(levels[0]))
+        print_str(" ")
+        print_u64(u64(levels[1]))
+        print_str(" ")
+        print_u64(u64(levels[2]))
+        print_str(" delayed=")
+        print_u64(u64(stats.delayed))
+        print_str(" coarsened=")
+        print_u64(u64(stats.coarsened))
+        println()
+    }
+    return Ok(())
+}
+
+func main() -> i32 {
+    match run() {
+        Ok(x) => return 0i32
+        Err(e) => return 1i32
+    }
+}
+```
+
+```text
+0 1 2 delayed=0 coarsened=0
+0 1 2 delayed=1 coarsened=0
+1 1 2 delayed=0 coarsened=1
+```
+
+On frame 2 the camera pulls back by 20 units: box 1 shrinks from ~130 px to
+~72 px, staying in band 1 inside the `80 * (1 - 0.2) = 64` px deadband, while
+box 0 crosses below `240 * 0.8 = 192` px, holds for `coarsen_delay = 1` frame,
+and coarsens on frame 3.
+
+### Functions and types
+
+| Symbol | Role |
+| --- | --- |
+| `projected_size(camera, center, radius)` | Projected screen-space major diameter in pixels of a view-space sphere (`Result[f64, Error]`). |
+| `projected_sphere_size(camera, view_matrix, sphere)` | Transforms a world-space `frustum.Sphere` and returns its projected pixel diameter. |
+| `projected_aabb_size(camera, view_matrix, box)` | Bounds a world-space `spatial.Aabb` with `frustum.Sphere.from_aabb` and returns its projected pixel diameter. |
+| `band_choose(size, thresholds)` | Stateless LOD band (`0` = finest, `len(thresholds)` = coarsest) for a projected pixel size. |
+| `band_update(size, thresholds, hysteresis, frame, track)` | Single-object temporal hysteresis update for a projected pixel size. |
+| `select_visible_boxes_into(camera, view_matrix, boxes, ids, thresholds, levels)` | Stateless batch band selection over visible IDs for `spatial.Aabb` bounds. |
+| `update_visible_boxes_into(camera, view_matrix, boxes, ids, thresholds, hysteresis, frame, tracks, levels)` | Stateful batch band selection with temporal hysteresis over visible IDs for `spatial.Aabb` bounds. |
+| `select_visible_spheres_into(...)` / `update_visible_spheres_into(...)` | The same two over world-space `frustum.Sphere` bounds. |
+| `update_visible_icospheres_into(image, view_matrix, spheres, ids, limits, hysteresis, frame, tracks, levels)` | Batch `std/icosphere` level selection (`limits.least` = coarsest to `limits.most` = finest) using `image_error` and temporal hysteresis. |
+
+**Projected diameter.** Behind the near plane (`-z + r <= near`), diameter is
+`0`. In an orthographic view it is `2 * scale * r`. In a perspective view, a
+sphere touching or cut by the near plane gives `+infinity` (selecting band `0`);
+otherwise the exact major axis diameter of the projected silhouette ellipse is
+
+```text
+2 * focal * r * sqrt(x² + y² + z² - r²) / (z² - r²)
+```
+
+where `(x, y, -z)` is the view-space center. Away from the optical axis this
+grows with perspective stretch rather than shrinking, and rescaling by the
+largest coordinate avoids overflow and cancellation.
+
+**Band numbering and thresholds.** Unlike icosphere subdivision levels
+(`least` = coarsest to `most` = finest), discrete scene bands use `0` for the
+finest mesh and `len(thresholds)` for the coarsest. `thresholds` must hold
+strictly descending positive finite pixel diameters (`t[0] > t[1] > ... > 0`).
+`size >= t[0]` picks `0`; `size < t[last]` picks `len(thresholds)`. An empty
+slice always picks `0`. Add a small final cutoff (such as `4.0`) if you want
+callers to skip drawing objects in band `len(thresholds)` with the same
+hysteresis.
+
+**Temporal hysteresis (`Hysteresis`, `Track`, `BatchStats`).** Zero-initialize
+one `Track` per scene object (`zero()`). Pass a 1-based `frame` counter that
+advances by 1 each frame (wrapping from `u32::MAX` directly to `1`):
+
+- **Cold start.** Unseen objects (`track.frame == 0`), objects that were culled
+  for one or more frames (`next_frame(track.frame) != frame`), and stateless
+  calls (`frame == 0`) choose their exact level immediately with no stale bias.
+  Skip a frame number on a camera cut to reset the whole scene in O(1).
+- **Immediate refinement.** Crossing toward a finer level always switches on
+  the same frame and resets `track.delay` to `0`, so visual quality never drops
+  below the requested thresholds.
+- **Deadband and delay on coarsening.** An object only becomes eligible to step
+  coarser once its projected size falls below `threshold * (1 - slack)` (or its
+  icosphere error falls below `tolerance * (1 - slack)`). If `coarsen_delay` is
+  `0`, it coarsens on that frame; otherwise it holds its previous level for
+  `coarsen_delay` consecutive frames past the deadband before coarsening.
+  Re-evaluating the same `frame` never advances `delay`.
+- **Stats.** `BatchStats` reports `count`, `cold`, `refined`, `coarsened`,
+  `kept` and `delayed`, always summing to `count == len(ids)`.
+
+**Errors (`SceneError`).** Batch functions validate the camera, view matrix,
+thresholds/limits, hysteresis, slice lengths, visible IDs, and bounds of every
+referenced ID before writing `tracks` or `levels`:
+
+| `SceneError` | Meaning |
+| --- | --- |
+| `BadCamera` | Invalid `Camera` or `Image`, or a non-finite, projective, or singular `view_matrix` (or non-uniform/sheared `view_matrix` for `update_visible_icospheres_into`). |
+| `BadBounds(id)` | Invalid `Aabb`, `Sphere`, transformed view bound, or negative/NaN size (`id` is the object index; `0` for scalar calls). Zero radius is allowed for boxes and spheres, but rejected for icospheres. |
+| `BadThresholds` | A threshold is not finite, not above `0`, or not strictly descending. |
+| `BadHysteresis` | `slack` is not in `[0, 1)`. |
+| `BadId(at)` | `ids[at]` is out of range for the bounds slice. |
+| `ShortOutput` | `levels` is shorter than `ids`, or `tracks` is shorter than the bounds slice. |
+| `BadLimits` | Invalid `Limits` in `update_visible_icospheres_into`. |
+
 ## Tests
 
 `tests/lod_test.go` projects whole meshes of levels 0 to 5 for 160 cameras and
@@ -287,3 +460,10 @@ plane and have no finite `error`. Nothing in the image is off by more than
 `image_error`, and spheres that just enter a corner reach at least 94% of it from
 level 2 on. Rays through the image look for visible cuts, and no sphere with one
 may have a bound. These meshes are of levels 0 to 5 too.
+
+`tests/run/scene_lod.kern` exercises projected major diameter (including
+off-axis `x = z` stretch, near-plane cuts, orthographic views, and extreme
+scales), discrete band thresholds, temporal hysteresis (`slack`,
+`coarsen_delay`, culling re-entry cold starts, same-frame re-evaluation, frame
+wraparound), `std/cull` + `std/lod` batch pipelines over boxes, spheres and
+icospheres, and transactional error preservation.

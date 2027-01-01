@@ -1,0 +1,654 @@
+//! phase: 6
+//! expect: output scene_lod
+// Adaptive scene LOD in std/lod: projected screen size, discrete band
+// selection, temporal hysteresis (slack + coarsen_delay + re-entry cold
+// start), std/cull integration, batch icospheres, and transactional errors.
+module t
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+import "std/spatial"
+
+const inf: f64 = 1.0f64 / 0.0f64
+const nan: f64 = inf - inf
+
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func close(a: f64, b: f64) -> bool {
+    if a == b { return true }
+    d := math.abs(a - b)
+    scale := math.max(1.0f64, math.max(math.abs(a), math.abs(b)))
+    return d <= 0.000000001f64 * scale
+}
+
+func make_box(cx: f64, cy: f64, cz: f64, hx: f64, hy: f64, hz: f64) -> spatial.Aabb {
+    return spatial.Aabb {
+        min: at(cx - hx, cy - hy, cz - hz),
+        max: at(cx + hx, cy + hy, cz + hz),
+    }
+}
+
+func must_f64(r: Result[f64, lod.Error]) -> f64 {
+    match r {
+        Ok(v) => return v
+        Err(e) => trap()
+    }
+}
+
+func must_scene_f64(r: Result[f64, lod.SceneError]) -> f64 {
+    match r {
+        Ok(v) => return v
+        Err(e) => trap()
+    }
+}
+
+func must_u32(r: Result[u32, lod.SceneError]) -> u32 {
+    match r {
+        Ok(v) => return v
+        Err(e) => trap()
+    }
+}
+
+func must_stats(r: Result[lod.BatchStats, lod.SceneError]) -> lod.BatchStats {
+    match r {
+        Ok(v) => return v
+        Err(e) => trap()
+    }
+}
+
+func must_mat4(r: Result[linalg.Mat4, linalg.Error]) -> linalg.Mat4 {
+    match r {
+        Ok(m) => return m
+        Err(e) => trap()
+    }
+}
+
+func must_frustum(r: Result[frustum.Frustum, frustum.Error]) -> frustum.Frustum {
+    match r {
+        Ok(f) => return f
+        Err(e) => trap()
+    }
+}
+
+func must_sphere(r: Result[frustum.Sphere, frustum.Error]) -> frustum.Sphere {
+    match r {
+        Ok(s) => return s
+        Err(e) => trap()
+    }
+}
+
+func check_stats_sum(s: lod.BatchStats, want_count: usize) {
+    expect(s.count == want_count)
+    expect(s.cold + s.refined + s.coarsened + s.kept + s.delayed == s.count)
+}
+
+func test_projected_size() {
+    cam := lod.perspective(1000.0f64, 0.1f64)
+    // On-axis exact major diameter: 2 * focal * r / sqrt(z^2 - r^2).
+    on_axis := must_f64(lod.projected_size(cam, at(0.0f64, 0.0f64, -10.0f64), 1.0f64))
+    want := 2000.0f64 / sqrt(99.0f64)
+    expect(close(on_axis, want))
+
+    // Off-axis perspective stretch: at x = z (45 deg), major diameter is
+    // 2 * focal * r * sqrt(2*z^2 - r^2) / (z^2 - r^2), strictly > sqrt(2) * on_axis.
+    edge_x := must_f64(lod.projected_size(cam, at(10.0f64, 0.0f64, -10.0f64), 1.0f64))
+    edge_want := 2000.0f64 * sqrt(199.0f64) / 99.0f64
+    expect(close(edge_x, edge_want))
+    expect(edge_x > on_axis * sqrt(2.0f64))
+
+    // Radial symmetry around the optical axis at equal offset and depth.
+    off_a := must_f64(lod.projected_size(cam, at(6.0f64, 0.0f64, -8.0f64), 1.0f64))
+    off_b := must_f64(lod.projected_size(cam, at(0.0f64, -6.0f64, -8.0f64), 1.0f64))
+    off_c := must_f64(lod.projected_size(cam, at(-3.6f64, 4.8f64, -8.0f64), 1.0f64))
+    expect(close(off_a, off_b))
+    expect(close(off_a, off_c))
+    expect(off_a > must_f64(lod.projected_size(cam, at(0.0f64, 0.0f64, -8.0f64), 1.0f64)))
+
+    // Near-plane cut and exact touch yield +infinity; behind near plane yields 0.
+    expect(must_f64(lod.projected_size(cam, at(0.0f64, 0.0f64, -1.05f64), 1.0f64)) == inf)
+    expect(must_f64(lod.projected_size(cam, at(0.0f64, 0.0f64, 2.0f64), 1.0f64)) == 0.0f64)
+    cam_exact := lod.perspective(1000.0f64, 0.125f64)
+    expect(must_f64(lod.projected_size(cam_exact, at(0.0f64, 0.0f64, -1.125f64), 1.0f64)) == inf)
+    expect(must_f64(lod.projected_size(cam_exact, at(0.0f64, 0.0f64, 0.875f64), 1.0f64)) == 0.0f64)
+
+    // Orthographic: 2 * scale * r regardless of x/y/z in front of near.
+    ortho := lod.orthographic(50.0f64, -10.0f64)
+    expect(close(must_f64(lod.projected_size(ortho, at(30.0f64, -40.0f64, -200.0f64), 2.5f64)), 250.0f64))
+    expect(close(must_f64(lod.projected_size(ortho, at(0.0f64, 0.0f64, 5.0f64), 2.5f64)), 250.0f64))
+    expect(must_f64(lod.projected_size(ortho, at(0.0f64, 0.0f64, 15.0f64), 2.5f64)) == 0.0f64)
+
+    // Extreme world units (1e160 and 1e-160) preserve exact scale invariance.
+    big := 10000000000.0f64
+    for i in 0u32..4u32 { big = big * big }
+    small := 1.0f64 / big
+    tiny_near := lod.perspective(1000.0f64, small * 0.0001f64)
+    ref := must_f64(lod.projected_size(tiny_near, at(3.0f64, 4.0f64, -5.0f64), 1.0f64))
+    expect(close(ref, must_f64(lod.projected_size(tiny_near, at(3.0f64 * big, 4.0f64 * big, -5.0f64 * big), big))))
+    expect(close(ref, must_f64(lod.projected_size(tiny_near, at(3.0f64 * small, 4.0f64 * small, -5.0f64 * small), small))))
+
+    // World-space sphere and AABB through a rigid look_at transform.
+    view_m := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 10.0f64), at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    s := frustum.sphere(at(0.0f64, 0.0f64, 0.0f64), 1.0f64)
+    expect(close(must_scene_f64(lod.projected_sphere_size(cam, view_m, s)), want))
+
+    // Unit cube [-1,1]^3 has bounding sphere radius sqrt(3).
+    cube := make_box(0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64)
+    cube_size := must_scene_f64(lod.projected_aabb_size(cam, view_m, cube))
+    cube_want := 2.0f64 * 1000.0f64 * sqrt(3.0f64) / sqrt(100.0f64 - 3.0f64)
+    expect(close(cube_size, cube_want))
+
+    // Point AABB and zero-radius sphere project to 0.
+    pt := make_box(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    expect(must_scene_f64(lod.projected_aabb_size(cam, view_m, pt)) == 0.0f64)
+    expect(must_scene_f64(lod.projected_sphere_size(cam, view_m, frustum.sphere(at(0.0f64, 0.0f64, 0.0f64), 0.0f64))) == 0.0f64)
+
+    // Uniformly scaled view matrix scales radius and position identically (perspective ratio unchanged).
+    scaled_view := linalg.Mat4.scaling(at(2.0f64, 2.0f64, 2.0f64)).mul(view_m)
+    expect(close(must_scene_f64(lod.projected_sphere_size(cam, scaled_view, s)), want))
+    // In orthographic, doubling view scale doubles projected size.
+    expect(close(must_scene_f64(lod.projected_sphere_size(ortho, scaled_view, s)), 200.0f64))
+}
+
+func test_bands_and_hysteresis() {
+    thresholds := [160.0f64, 64.0f64, 16.0f64]
+    var empty: [0]f64 = zero()
+
+    // Exact boundary classification: 0 = finest, len(thresholds) = coarsest.
+    expect(must_u32(lod.band_choose(inf, thresholds)) == 0u32)
+    expect(must_u32(lod.band_choose(160.0f64, thresholds)) == 0u32)
+    expect(must_u32(lod.band_choose(159.99f64, thresholds)) == 1u32)
+    expect(must_u32(lod.band_choose(64.0f64, thresholds)) == 1u32)
+    expect(must_u32(lod.band_choose(63.99f64, thresholds)) == 2u32)
+    expect(must_u32(lod.band_choose(16.0f64, thresholds)) == 2u32)
+    expect(must_u32(lod.band_choose(15.99f64, thresholds)) == 3u32)
+    expect(must_u32(lod.band_choose(0.0f64, thresholds)) == 3u32)
+    expect(must_u32(lod.band_choose(42.0f64, empty)) == 0u32)
+
+    // Cold start from zeroed Track does not bias toward level 0.
+    hyst := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 0u32 }
+    var tr: lod.Track = zero()
+    // 140 is inside the [128, 160) deadband of band 0, but cold start must pick band 1.
+    expect(must_u32(lod.band_update(140.0f64, thresholds, hyst, 1u32, tr)) == 1u32)
+    expect(tr.level == 1u32 && tr.frame == 1u32 && tr.delay == 0u32)
+
+    // Refine immediately at 160; stay at 0 down to 128; coarsen below 128.
+    expect(must_u32(lod.band_update(160.0f64, thresholds, hyst, 2u32, tr)) == 0u32)
+    expect(must_u32(lod.band_update(130.0f64, thresholds, hyst, 3u32, tr)) == 0u32)
+    expect(must_u32(lod.band_update(128.0f64, thresholds, hyst, 4u32, tr)) == 0u32)
+    expect(must_u32(lod.band_update(127.9f64, thresholds, hyst, 5u32, tr)) == 1u32)
+    // Back up to 155 stays at 1 (must reach 160 to refine).
+    expect(must_u32(lod.band_update(155.0f64, thresholds, hyst, 6u32, tr)) == 1u32)
+
+    // Jitter across threshold 160 (+/-15 px) produces zero flicker after initial refine.
+    var jitter_track: lod.Track = zero()
+    expect(must_u32(lod.band_update(170.0f64, thresholds, hyst, 1u32, jitter_track)) == 0u32)
+    changes := 0u32
+    for f in 2u32..102u32 {
+        size := 170.0f64
+        if f % 2u32 == 0u32 { size = 145.0f64 }
+        prev := jitter_track.level
+        now := must_u32(lod.band_update(size, thresholds, hyst, f, jitter_track))
+        if now != prev { changes = changes + 1u32 }
+        // Quality invariant: never coarser than stateless band_choose.
+        expect(now <= must_u32(lod.band_choose(size, thresholds)))
+    }
+    expect(changes == 0u32)
+
+    // coarsen_delay = 3 holds for 3 frames past deadband, coarsens on 4th.
+    delayed := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 3u32 }
+    var dt: lod.Track = zero()
+    expect(must_u32(lod.band_update(200.0f64, thresholds, delayed, 1u32, dt)) == 0u32)
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 2u32, dt)) == 0u32)
+    expect(dt.delay == 1u32)
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 3u32, dt)) == 0u32)
+    expect(dt.delay == 2u32)
+    // Bounce back into deadband (>= 128) resets delay to 0.
+    expect(must_u32(lod.band_update(130.0f64, thresholds, delayed, 4u32, dt)) == 0u32)
+    expect(dt.delay == 0u32)
+    // Now stay below deadband for 4 consecutive frames: delayed on 5, 6, 7; coarsens on 8.
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 5u32, dt)) == 0u32)
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 6u32, dt)) == 0u32)
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 7u32, dt)) == 0u32)
+    expect(dt.delay == 3u32)
+    // Same-frame re-evaluation does not burn down or trigger coarsen_delay.
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 7u32, dt)) == 0u32)
+    expect(dt.delay == 3u32)
+    // 4th consecutive frame triggers coarsening.
+    expect(must_u32(lod.band_update(100.0f64, thresholds, delayed, 8u32, dt)) == 1u32)
+    expect(dt.delay == 0u32)
+    // Refining is always immediate regardless of coarsen_delay.
+    expect(must_u32(lod.band_update(165.0f64, thresholds, delayed, 9u32, dt)) == 0u32)
+    expect(dt.delay == 0u32)
+
+    // Skipping a frame (e.g. object was frustum-culled on frame 10) cold-starts cleanly on frame 11.
+    expect(must_u32(lod.band_update(140.0f64, thresholds, delayed, 11u32, dt)) == 1u32)
+    expect(dt.frame == 11u32 && dt.delay == 0u32)
+
+    // frame == 0 resets statelessly.
+    expect(must_u32(lod.band_update(200.0f64, thresholds, delayed, 12u32, dt)) == 0u32)
+    expect(must_u32(lod.band_update(140.0f64, thresholds, delayed, 0u32, dt)) == 1u32)
+    expect(dt.frame == 0u32 && dt.delay == 0u32)
+
+    // Frame wraparound: u32::MAX -> 1 stays consecutive (does not cold-start).
+    var wrap_t: lod.Track = zero()
+    expect(must_u32(lod.band_update(200.0f64, thresholds, hyst, 4294967295u32, wrap_t)) == 0u32)
+    expect(must_u32(lod.band_update(140.0f64, thresholds, hyst, 1u32, wrap_t)) == 0u32)
+    expect(wrap_t.frame == 1u32)
+
+    // Shrinking thresholds clamps stale previous level into valid range.
+    var shrink_t: lod.Track = lod.Track { level: 3u32, frame: 1u32, delay: 0u32 }
+    short_thresholds := [100.0f64]
+    expect(must_u32(lod.band_update(10.0f64, short_thresholds, delayed, 2u32, shrink_t)) == 1u32)
+}
+
+func test_cull_and_batch_pipeline() {
+    // 24 scene objects arranged along -z from z = -5 to z = -120, plus some off to the side.
+    var boxes: [24]spatial.Aabb = zero()
+    var spheres: [24]frustum.Sphere = zero()
+    for i in 0usize..24usize {
+        x := 0.0f64
+        if i % 4usize == 1usize { x = -18.0f64 }
+        if i % 4usize == 2usize { x = 18.0f64 }
+        if i % 4usize == 3usize { x = 80.0f64 }  // outside frustum for center camera
+        z := -5.0f64 - f64(i) * 5.0f64
+        boxes[i] = make_box(x, 0.0f64, z, 1.0f64, 1.0f64, 1.0f64)
+        spheres[i] = must_sphere(frustum.Sphere.from_aabb(boxes[i]))
+    }
+
+    var nodes: [5]cull.Node = zero()
+    var used: usize = 0usize
+    match cull.build_into(boxes, nodes) {
+        Ok(k) => used = k
+        Err(e) => trap()
+    }
+
+    fov_y := linalg.radians(60.0f64)
+    aspect := 16.0f64 / 9.0f64
+    near := 0.5f64
+    far := 200.0f64
+    height := 1080.0f64
+    proj := must_mat4(linalg.Mat4.perspective_zo(fov_y, aspect, near, far))
+    cam := lod.perspective(proj.m[5usize] * height * 0.5f64, near)
+
+    thresholds := [240.0f64, 96.0f64, 36.0f64]
+    hyst := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 2u32 }
+
+    var ids: [24]usize = zero()
+    var stat_levels: [24]u32 = zero()
+    var sphere_levels: [24]u32 = zero()
+    var adapt_levels: [24]u32 = zero()
+    var adapt_sphere_levels: [24]u32 = zero()
+    var box_tracks: [24]lod.Track = zero()
+    var sphere_tracks: [24]lod.Track = zero()
+
+    // Frame 1: camera at origin looking along -z.
+    v1 := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -10.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    f1 := must_frustum(frustum.Frustum.from_matrix_webgpu(proj.mul(v1)))
+    var vis1: usize = 0usize
+    match cull.visible_into(f1, boxes, nodes[:used], ids) {
+        Ok(cs) => vis1 = cs.count
+        Err(e) => trap()
+    }
+    expect(vis1 > 0usize && vis1 < 24usize)
+
+    // Stateless box selection matches stateless sphere selection and scalar helper.
+    s_box := must_stats(lod.select_visible_boxes_into(cam, v1, boxes, ids[:vis1], thresholds, stat_levels))
+    s_sph := must_stats(lod.select_visible_spheres_into(cam, v1, spheres, ids[:vis1], thresholds, sphere_levels))
+    check_stats_sum(s_box, vis1)
+    check_stats_sum(s_sph, vis1)
+    expect(s_box.cold == vis1 && s_sph.cold == vis1)
+    for i in 0usize..vis1 {
+        expect(stat_levels[i] == sphere_levels[i])
+        sz := must_scene_f64(lod.projected_aabb_size(cam, v1, boxes[ids[i]]))
+        expect(stat_levels[i] == must_u32(lod.band_choose(sz, thresholds)))
+    }
+
+    // Frame 1 stateful: all visible objects cold-start; culled objects stay untouched (frame == 0).
+    st1 := must_stats(lod.update_visible_boxes_into(cam, v1, boxes, ids[:vis1], thresholds, hyst, 1u32, box_tracks, adapt_levels))
+    st1_s := must_stats(lod.update_visible_spheres_into(cam, v1, spheres, ids[:vis1], thresholds, hyst, 1u32, sphere_tracks, adapt_sphere_levels))
+    check_stats_sum(st1, vis1)
+    expect(st1.cold == vis1 && st1_s.cold == vis1)
+    for i in 0usize..vis1 {
+        expect(adapt_levels[i] == stat_levels[i])
+        expect(adapt_sphere_levels[i] == stat_levels[i])
+        expect(box_tracks[ids[i]].frame == 1u32)
+    }
+    // Object 3 is at x=80, outside frustum at z=-20 -> untouched by LOD update.
+    expect(box_tracks[3usize].frame == 0u32 && box_tracks[3usize].level == 0u32)
+
+    // Frame 2: small pull back (+0.5 on z) keeps levels stable (no flicker).
+    v2 := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 0.5f64), at(0.0f64, 0.0f64, -10.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    st2 := must_stats(lod.update_visible_boxes_into(cam, v2, boxes, ids[:vis1], thresholds, hyst, 2u32, box_tracks, adapt_levels))
+    check_stats_sum(st2, vis1)
+    expect(st2.cold == 0usize && st2.coarsened == 0usize)
+
+    // Frames 3..6: pull far back (+40 on z) so close objects want to coarsen.
+    // With coarsen_delay = 2, frames 3 & 4 delay them, and frame 5 coarsens them!
+    v_far := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 40.0f64), at(0.0f64, 0.0f64, -10.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    st3 := must_stats(lod.update_visible_boxes_into(cam, v_far, boxes, ids[:vis1], thresholds, hyst, 3u32, box_tracks, adapt_levels))
+    check_stats_sum(st3, vis1)
+    expect(st3.delayed > 0usize && st3.coarsened == 0usize)
+
+    st4 := must_stats(lod.update_visible_boxes_into(cam, v_far, boxes, ids[:vis1], thresholds, hyst, 4u32, box_tracks, adapt_levels))
+    check_stats_sum(st4, vis1)
+    expect(st4.delayed > 0usize && st4.coarsened == 0usize)
+
+    st5 := must_stats(lod.update_visible_boxes_into(cam, v_far, boxes, ids[:vis1], thresholds, hyst, 5u32, box_tracks, adapt_levels))
+    check_stats_sum(st5, vis1)
+    expect(st5.coarsened > 0usize)
+
+    // Frame 6: rush forward to origin -> immediate refinement (no delay on refine!).
+    st6 := must_stats(lod.update_visible_boxes_into(cam, v1, boxes, ids[:vis1], thresholds, hyst, 6u32, box_tracks, adapt_levels))
+    check_stats_sum(st6, vis1)
+    expect(st6.refined > 0usize && st6.delayed == 0usize)
+    for i in 0usize..vis1 {
+        expect(adapt_levels[i] <= stat_levels[i])
+    }
+
+    // Frame 7: pan right to bring object 3 (x=80) into view -> cold-starts cleanly!
+    v_right := must_mat4(linalg.Mat4.look_at(at(80.0f64, 0.0f64, 0.0f64), at(80.0f64, 0.0f64, -20.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    just_three := [3usize]
+    var one_level: [1]u32 = zero()
+    st7 := must_stats(lod.update_visible_boxes_into(cam, v_right, boxes, just_three, thresholds, hyst, 7u32, box_tracks, one_level))
+    check_stats_sum(st7, 1usize)
+    expect(st7.cold == 1usize)
+    expect(box_tracks[3usize].frame == 7u32 && box_tracks[3usize].level == one_level[0usize])
+
+    // Empty visible IDs slice succeeds with zero work and zero output required.
+    var no_ids: [0]usize = zero()
+    var no_levels: [0]u32 = zero()
+    st_empty := must_stats(lod.update_visible_boxes_into(cam, v1, boxes, no_ids, thresholds, hyst, 8u32, box_tracks, no_levels))
+    check_stats_sum(st_empty, 0usize)
+
+    // Duplicate ID on the same frame does not double-increment coarsen_delay.
+    var dup_tracks: [24]lod.Track = zero()
+    dup_ids := [0usize, 0usize]
+    var dup_levels: [2]u32 = zero()
+    must_stats(lod.update_visible_boxes_into(cam, v1, boxes, dup_ids[:1usize], thresholds, hyst, 1u32, dup_tracks, dup_levels[:1usize]))
+    expect(dup_tracks[0usize].level == 0u32)
+    st_dup := must_stats(lod.update_visible_boxes_into(cam, v_far, boxes, dup_ids, thresholds, hyst, 2u32, dup_tracks, dup_levels))
+    check_stats_sum(st_dup, 2usize)
+    expect(dup_tracks[0usize].level == 0u32 && dup_tracks[0usize].delay == 1u32)
+    expect(dup_levels[0usize] == 0u32 && dup_levels[1usize] == 0u32)
+
+    // Sheared invertible affine view matrix is accepted for band selection (Frobenius upper bound)
+    // and rejected for icosphere pixel-error bounds.
+    sheared := linalg.Mat4 {
+        m: [
+            1.0f64, 0.0f64, 0.0f64, 0.0f64,
+            0.5f64, 1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64, 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+    shear_size := must_scene_f64(lod.projected_sphere_size(cam, sheared, spheres[0usize]))
+    rigid_size := must_scene_f64(lod.projected_sphere_size(cam, v1, spheres[0usize]))
+    expect(shear_size > rigid_size)
+}
+
+func test_batch_icospheres() {
+    cam := lod.perspective(935.0f64, 0.1f64)
+    img := lod.Image { camera: cam, width: 1920.0f64, height: 1080.0f64 }
+    limits := lod.Limits { tolerance: 0.5f64, least: 1u32, most: 6u32 }
+    v_near := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 0.0f64), at(0.0f64, 0.0f64, -10.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+    v_far := must_mat4(linalg.Mat4.look_at(at(0.0f64, 0.0f64, 25.0f64), at(0.0f64, 0.0f64, -10.0f64), at(0.0f64, 1.0f64, 0.0f64)))
+
+    spheres := [
+        frustum.sphere(at(0.0f64, 0.0f64, -3.0f64), 1.0f64),
+        frustum.sphere(at(8.0f64, 0.0f64, -4.5f64), 4.35f64),
+        frustum.sphere(at(0.0f64, 0.0f64, -40.0f64), 1.0f64),
+        frustum.sphere(at(0.0f64, 0.0f64, -10.0f64), 0.0f64),  // zero radius, NOT in visible ids
+    ]
+    ids := [0usize, 1usize, 2usize]
+    var tracks: [4]lod.Track = zero()
+    var levels: [3]u32 = zero()
+
+    // With coarsen_delay = 0, batch icosphere update matches lod.image_update exactly.
+    h0 := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 0u32 }
+    s1 := must_stats(lod.update_visible_icospheres_into(img, v_near, spheres, ids, limits, h0, 1u32, tracks, levels))
+    check_stats_sum(s1, 3usize)
+    expect(s1.cold == 3usize)
+    for i in 0usize..3usize {
+        match lod.image_choose(img, spheres[i].center, spheres[i].radius, limits) {
+            Ok(want) => expect(levels[i] == want)
+            Err(e) => trap()
+        }
+    }
+    var prev_levels: [3]u32 = [levels[0], levels[1], levels[2]]
+    s2 := must_stats(lod.update_visible_icospheres_into(img, v_far, spheres, ids, limits, h0, 2u32, tracks, levels))
+    check_stats_sum(s2, 3usize)
+    for i in 0usize..3usize {
+        vc := v_far.transform_point(spheres[i].center)
+        match lod.image_update(img, vc, spheres[i].radius, limits, prev_levels[i], 0.2f64) {
+            Ok(want) => expect(levels[i] == want)
+            Err(e) => trap()
+        }
+    }
+
+    // With coarsen_delay = 2, pulling away delays coarsening for 2 frames then coarsens.
+    var tracks2: [4]lod.Track = zero()
+    h2 := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 2u32 }
+    must_stats(lod.update_visible_icospheres_into(img, v_near, spheres, ids, limits, h2, 1u32, tracks2, levels))
+    d1 := must_stats(lod.update_visible_icospheres_into(img, v_far, spheres, ids, limits, h2, 2u32, tracks2, levels))
+    expect(d1.delayed > 0usize && d1.coarsened == 0usize)
+    d2 := must_stats(lod.update_visible_icospheres_into(img, v_far, spheres, ids, limits, h2, 3u32, tracks2, levels))
+    expect(d2.delayed > 0usize && d2.coarsened == 0usize)
+    d3 := must_stats(lod.update_visible_icospheres_into(img, v_far, spheres, ids, limits, h2, 4u32, tracks2, levels))
+    expect(d3.coarsened > 0usize)
+    // Immediate refine back when approaching.
+    r1 := must_stats(lod.update_visible_icospheres_into(img, v_near, spheres, ids, limits, h2, 5u32, tracks2, levels))
+    expect(r1.refined > 0usize && r1.delayed == 0usize)
+}
+
+func is_bad_camera(r: Result[lod.BatchStats, lod.SceneError]) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadCamera => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_bad_thresholds(r: Result[lod.BatchStats, lod.SceneError]) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadThresholds => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_bad_hysteresis(r: Result[lod.BatchStats, lod.SceneError]) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadHysteresis => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_short_output(r: Result[lod.BatchStats, lod.SceneError]) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                ShortOutput => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_bad_limits(r: Result[lod.BatchStats, lod.SceneError]) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadLimits => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_bad_id(r: Result[lod.BatchStats, lod.SceneError], want: usize) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadId(at) => return at == want
+                _ => return false
+            }
+        }
+    }
+}
+
+func is_bad_bounds(r: Result[lod.BatchStats, lod.SceneError], want: usize) -> bool {
+    match r {
+        Ok(s) => return false
+        Err(e) => {
+            match e {
+                BadBounds(id) => return id == want
+                _ => return false
+            }
+        }
+    }
+}
+
+func test_errors_and_preservation() {
+    cam := lod.perspective(1000.0f64, 0.1f64)
+    img := lod.Image { camera: cam, width: 1920.0f64, height: 1080.0f64 }
+    id_mat := linalg.Mat4.identity()
+    thresholds := [100.0f64, 40.0f64]
+    hyst := lod.Hysteresis { slack: 0.2f64, coarsen_delay: 1u32 }
+    limits := lod.Limits { tolerance: 0.5f64, least: 1u32, most: 5u32 }
+
+    var boxes: [3]spatial.Aabb = [
+        make_box(0.0f64, 0.0f64, -10.0f64, 1.0f64, 1.0f64, 1.0f64),
+        make_box(0.0f64, 0.0f64, -20.0f64, 1.0f64, 1.0f64, 1.0f64),
+        spatial.Aabb { min: at(2.0f64, 0.0f64, -5.0f64), max: at(1.0f64, 1.0f64, -4.0f64) },  // invalid box at index 2
+    ]
+    var spheres: [3]frustum.Sphere = [
+        frustum.sphere(at(0.0f64, 0.0f64, -10.0f64), 1.0f64),
+        frustum.sphere(at(0.0f64, 0.0f64, -20.0f64), 0.0f64),
+        frustum.sphere(at(0.0f64, 0.0f64, -30.0f64), -1.0f64),
+    ]
+
+    // Invalid box at invisible index 2 is NOT touched when ids = [0, 1].
+    vis_ok := [0usize, 1usize]
+    var tracks: [3]lod.Track = [
+        lod.Track { level: 7u32, frame: 9u32, delay: 4u32 },
+        lod.Track { level: 8u32, frame: 9u32, delay: 4u32 },
+        lod.Track { level: 9u32, frame: 9u32, delay: 4u32 },
+    ]
+    var levels: [2]u32 = [77u32, 88u32]
+
+    // Bad camera / view matrix (projective, singular, non-finite).
+    bad_cam := lod.perspective(0.0f64, 0.1f64)
+    expect(is_bad_camera(lod.update_visible_boxes_into(bad_cam, id_mat, boxes, vis_ok, thresholds, hyst, 1u32, tracks, levels)))
+    proj := must_mat4(linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 1.5f64, 0.1f64, 100.0f64))
+    expect(is_bad_camera(lod.update_visible_boxes_into(cam, proj, boxes, vis_ok, thresholds, hyst, 1u32, tracks, levels)))
+    singular := linalg.Mat4.scaling(at(1.0f64, 0.0f64, 1.0f64))
+    expect(is_bad_camera(lod.update_visible_boxes_into(cam, singular, boxes, vis_ok, thresholds, hyst, 1u32, tracks, levels)))
+
+    // Non-uniform scale is rejected for icospheres (would deform spheres to ellipsoids).
+    vis_one := [0usize]
+    non_uniform := linalg.Mat4.scaling(at(1.0f64, 2.0f64, 1.0f64))
+    expect(is_bad_camera(lod.update_visible_icospheres_into(img, non_uniform, spheres, vis_one, limits, hyst, 1u32, tracks, levels)))
+    // Zero-radius sphere is rejected for icospheres with BadBounds(1).
+    expect(is_bad_bounds(lod.update_visible_icospheres_into(img, id_mat, spheres, vis_ok, limits, hyst, 1u32, tracks, levels), 1usize))
+    // Bad limits for icospheres.
+    bad_limits := lod.Limits { tolerance: 0.5f64, least: 4u32, most: 2u32 }
+    expect(is_bad_limits(lod.update_visible_icospheres_into(img, id_mat, spheres, vis_one, bad_limits, hyst, 1u32, tracks, levels)))
+
+    // Bad thresholds: non-descending, zero, NaN.
+    eq_t := [40.0f64, 40.0f64]
+    asc_t := [40.0f64, 100.0f64]
+    zero_t := [100.0f64, 0.0f64]
+    nan_t := [nan]
+    expect(is_bad_thresholds(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, eq_t, hyst, 1u32, tracks, levels)))
+    expect(is_bad_thresholds(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, asc_t, hyst, 1u32, tracks, levels)))
+    expect(is_bad_thresholds(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, zero_t, hyst, 1u32, tracks, levels)))
+    expect(is_bad_thresholds(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, nan_t, hyst, 1u32, tracks, levels)))
+
+    // Bad hysteresis.
+    expect(is_bad_hysteresis(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, lod.Hysteresis { slack: -0.1f64, coarsen_delay: 0u32 }, 1u32, tracks, levels)))
+    expect(is_bad_hysteresis(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, lod.Hysteresis { slack: 1.0f64, coarsen_delay: 0u32 }, 1u32, tracks, levels)))
+    expect(is_bad_hysteresis(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, lod.Hysteresis { slack: nan, coarsen_delay: 0u32 }, 1u32, tracks, levels)))
+
+    // Short output / short tracks.
+    expect(is_short_output(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, hyst, 1u32, tracks, levels[:1usize])))
+    expect(is_short_output(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, hyst, 1u32, tracks[:2usize], levels)))
+
+    // Bad ID (second entry out of range).
+    bad_ids := [0usize, 3usize]
+    expect(is_bad_id(lod.update_visible_boxes_into(cam, id_mat, boxes, bad_ids, thresholds, hyst, 1u32, tracks, levels), 1usize))
+
+    // Bad bounds referenced by ids (index 2).
+    bad_bounds_ids := [0usize, 2usize]
+    expect(is_bad_bounds(lod.update_visible_boxes_into(cam, id_mat, boxes, bad_bounds_ids, thresholds, hyst, 1u32, tracks, levels), 2usize))
+    expect(is_bad_bounds(lod.update_visible_spheres_into(cam, id_mat, spheres, bad_bounds_ids, thresholds, hyst, 1u32, tracks, levels), 2usize))
+
+    // Transactional preservation: none of the failing calls touched tracks or levels!
+    expect(levels[0] == 77u32 && levels[1] == 88u32)
+    expect(tracks[0].level == 7u32 && tracks[0].frame == 9u32 && tracks[0].delay == 4u32)
+    expect(tracks[1].level == 8u32 && tracks[1].frame == 9u32 && tracks[1].delay == 4u32)
+    expect(tracks[2].level == 9u32 && tracks[2].frame == 9u32 && tracks[2].delay == 4u32)
+
+    // And a valid call with ids = [0, 1] succeeds despite boxes[2] being invalid!
+    ok_stats := must_stats(lod.update_visible_boxes_into(cam, id_mat, boxes, vis_ok, thresholds, hyst, 1u32, tracks, levels))
+    check_stats_sum(ok_stats, 2usize)
+    expect(tracks[2].level == 9u32 && tracks[2].frame == 9u32)
+
+    // Scalar error paths.
+    match lod.projected_size(cam, at(0.0f64, 0.0f64, -10.0f64), 0.0f64) {
+        Ok(v) => trap()
+        Err(e) => {
+            match e {
+                Sphere => {}
+                _ => trap()
+            }
+        }
+    }
+    match lod.band_choose(-1.0f64, thresholds) {
+        Ok(v) => trap()
+        Err(e) => {
+            match e {
+                BadBounds(id) => expect(id == 0usize)
+                _ => trap()
+            }
+        }
+    }
+    match lod.band_choose(nan, thresholds) {
+        Ok(v) => trap()
+        Err(e) => {
+            match e {
+                BadBounds(id) => expect(id == 0usize)
+                _ => trap()
+            }
+        }
+    }
+}
+
+func main() -> i32 {
+    test_projected_size()
+    test_bands_and_hysteresis()
+    test_cull_and_batch_pipeline()
+    test_batch_icospheres()
+    test_errors_and_preservation()
+    print_str("scene_lod ok")
+    println()
+    return 0i32
+}
