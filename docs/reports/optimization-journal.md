@@ -3145,3 +3145,32 @@ Both drivers and the worker returned 777 on Mac. All 194 compiler tests
 passed, as did the development tests. Linux passed the native backend
 and focused driver tests. The real worker tests skipped there because
 llvm-config was unavailable.
+
+### WaitGroup contention and wakeups
+
+Neon's contention experiment isolated the retry loops in WaitGroup.
+Use a wider counter so crossing the u32 limit cannot publish a false
+zero, and a separate park flag. The last worker skips the wake if no
+waiter registered. Keep sequential consistency for both count checks.
+Claude's review found a shutdown ordering regression in an earlier
+acquire-load version. The acquire-only Once experiment was inconclusive
+and the more invasive Channel prototypes regressed some ksearch runs.
+Neither change landed.
+
+Four threads each adding and completing 500,000 jobs with one outstanding
+job held until all joins, release, two warmups then 16 alternating pairs.
+All checksums matched. M4 Pro took 167.45 → 35.45 ms, Linux x86-64
+72.98 → 28.40 ms, each winning 16/16. WaitGroup storage grows from
+4 to 16 bytes on these platforms. This is a contention result only.
+
+krg -n -F -g '*.kern' io. over selfhost, tools and examples produced
+1,125 identical sorted lines. Two short -j8 runs favored baseline (6/16
+wins for the candidate in each). A 40-pair M4 Pro follow-up gave -j1
+15.99 → 16.95 ms (17 wins), -j4 11.24 → 11.32 (15), -j8 12.84 → 12.41
+(21). No consistent application speedup. Watch the single-worker result.
+
+Debug and release on Mac and Linux passed 50 repeats each of sync_types,
+including nested work and reused waits, plus both explicit trap checks.
+Mac also passed ThreadSanitizer, interpreter checks, krg CLI checks,
+bootstrap and hosted inventory. A separate test correction builds the
+Go driver's native executable explicitly because its run command interprets.

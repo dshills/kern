@@ -164,42 +164,45 @@ impl Once {
 // WaitGroup counts pieces of work in progress: add before starting some,
 // done as each finishes, wait until none is left. done below zero and an
 // add that would take the count past 4,294,967,295 trap explicit.
-struct WaitGroup nocopy { count: Atomic[u32] }
+//
+// Keep the counter wider than the public limit so an overflowing add
+// cannot publish a wrapped zero before it traps. Each done publishes
+// its work to the waiter that observes zero. The separate park word
+// keeps the common add/done pair to two atomic operations.
+struct WaitGroup nocopy { count: Atomic[u64]; armed: Atomic[u32] }
 
 impl WaitGroup {
-    func new() -> WaitGroup { return WaitGroup { count: Atomic[u32].new(0u32) } }
+    func new() -> WaitGroup {
+        return WaitGroup { count: Atomic[u64].new(0u64), armed: Atomic[u32].new(0u32) }
+    }
 
     func add(view self, n: u32) {
-        while true {
-            c := self.count.load(Ordering.seq_cst)
-            if n > 4294967295u32 - c { trap_kind(explicit) }
-            match self.count.compare_exchange(c, c + n, Ordering.seq_cst, Ordering.seq_cst) {
-                Ok(old) => { return }
-                Err(old) => { }
-            }
-        }
+        old := self.count.fetch_add(u64(n), Ordering.seq_cst)
+        if old > 4294967295u64 - u64(n) { trap_kind(explicit) }
     }
 
     func done(view self) {
-        while true {
-            c := self.count.load(Ordering.seq_cst)
-            if c == 0u32 { trap_kind(explicit) }
-            match self.count.compare_exchange(c, c - 1u32, Ordering.seq_cst, Ordering.seq_cst) {
-                Ok(old) => {
-                    if c == 1u32 { unpark_all(self.count) }
-                    return
-                }
-                Err(old) => { }
-            }
+        old := self.count.fetch_sub(1u64, Ordering.seq_cst)
+        if old == 0u64 { trap_kind(explicit) }
+        if old == 1u64 && self.armed.load(Ordering.seq_cst) != 0u32 {
+            self.armed.store(0u32, Ordering.seq_cst)
+            unpark_all(self.armed)
         }
     }
 
-    // wait blocks until the count is zero.
     func wait(view self) {
-        while true {
-            c := self.count.load(Ordering.seq_cst)
-            if c == 0u32 { return }
-            park(self.count, c)
+        while self.count.load(Ordering.seq_cst) != 0u64 {
+            // Pair this store/load with the last done's decrement/load.
+            // Either it sees the flag or we see zero. If we rearmed the
+            // flag after a wake, clear it and wake any earlier waiter
+            // that was about to park on the old 1.
+            self.armed.store(1u32, Ordering.seq_cst)
+            if self.count.load(Ordering.seq_cst) == 0u64 {
+                self.armed.store(0u32, Ordering.seq_cst)
+                unpark_all(self.armed)
+                return
+            }
+            park(self.armed, 1u32)
         }
     }
 }

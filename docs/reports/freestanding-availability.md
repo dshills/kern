@@ -328,7 +328,7 @@ The two freestanding targets give the same list.
 | `VecIn.try_push` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
 | `VecIn.try_reserve` | `kern_mem_map`, `kern_mem_page_size`, `kern_mem_unmap` |
 | `WaitGroup.done` | `kern_unpark_all` |
-| `WaitGroup.wait` | `kern_park` |
+| `WaitGroup.wait` | `kern_park`, `kern_unpark_all` |
 | `Walker.next` | `kern_io_err_code`, `kern_io_list`, `kern_io_stat` |
 | `Walker.visit` | `kern_io_stat` |
 | `fs.names_in` | `kern_io_err_code`, `kern_io_list`, `kern_io_stat` |

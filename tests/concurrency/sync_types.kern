@@ -122,7 +122,12 @@ func once_ordering() {
 
 // Each worker finishes one piece of work; wait returns when all have.
 func worker(wg: view[sync.WaitGroup], sum: view[Atomic[u64]], n: u64) -> u64 {
-    old := sum.fetch_add(n, Ordering.seq_cst)
+    // Count nested work while the parent is still outstanding, as in
+    // krg's directory walk. The original waiter must see all the work.
+    wg.add(2u32)
+    wg.done()
+    old := sum.fetch_add(n, Ordering.relaxed)
+    wg.done()
     wg.done()
     return 0u64
 }
@@ -137,7 +142,7 @@ func waitgroup() {
             i = i + 1u64
         }
         wg.wait()
-        print_str("waitgroup: "); print_u64(sum.load(Ordering.seq_cst)); println()
+        print_str("waitgroup: "); print_u64(sum.load(Ordering.relaxed)); println()
     }
     wg.wait()
 }
