@@ -6,22 +6,18 @@
 </h1>
 
 <p align="center">
-  <strong>A human-readable systems language designed for fast iteration with AI coding agents.</strong><br>
-  Kern now compiles itself. <a href="docs/getting-started.md">Try the self-hosted compiler</a> ·
-  <a href="#comparing-the-compilers">Compare check and build times</a>
+  <strong>From algorithms to worlds.</strong><br>
+  A human-readable systems language designed for fast iteration with AI coding agents.<br>
+  Build geometry, simulations and native tools with explicit ownership and no garbage collector.
 </p>
 
 <p align="center">
-  <a href="#kern-builds-kern">Self-hosting</a> ·
   <a href="#try-kern">Quick start</a> ·
+  <a href="#geometry-and-simulation">Geometry</a> ·
+  <a href="#built-with-kern">Applications</a> ·
   <a href="docs/ai-coding.md">Coding with AI</a> ·
-  <a href="#built-with-kern">Built with Kern</a> ·
-  <a href="https://kernlang.org/orbital.html">Orbital demo</a> ·
-  <a href="https://kernlang.org/metropolis.html">Metropolis demo</a> ·
-  <a href="examples/README.md">Examples</a> ·
-  <a href="#iterating-with-an-ai-coding-agent">Edit speed</a> ·
-  <a href="#compile-times">Compile times</a> ·
-  <a href="#runtime-benchmarks">Runtime benchmarks</a> ·
+  <a href="#kern-builds-kern">Self-hosting</a> ·
+  <a href="#measurements">Benchmarks</a> ·
   <a href="docs/INDEX.md">Documentation</a>
 </p>
 
@@ -39,49 +35,20 @@
   <a href="examples/web-graphics/des-moines/main.kern">Read the Kern source</a>
 </p>
 
-## Kern builds Kern
+**[18.72 ms to check an edit](#kern-builds-kern)** in the self-hosted compiler on an M4 Pro ·
+**[241.1 ms to build 20,304 lines](#compile-times)** in debug with the reference compiler on an M1 Pro ·
+[Runtime comparisons](#runtime-benchmarks)
 
-The [compiler](selfhost/main.kern) is now one of the programs you can
-build, edit and test in Kern. Give it its own source, then ask the new
-compiler to do the same. On macOS arm64 and Linux x86-64, the two
-generations produced [identical LLVM and identical binaries on each host](docs/self-hosting.md).
-The rebuild runs with Go blocked.
+## Why Kern?
 
-What happens when an AI coding agent changes the compiler itself?
-We edited the [watch delay](selfhost/resolve/dev.kern) 16 times on an
-M4 Pro. Keeping `kern dev` open cut the median check from **120.43 ms
-to 18.72 ms**. Each edit reused 246 syntax trees.
+A small change to a mesh generator can put an allocation inside a loop
+that runs for every vertex. The picture still looks right. The tests
+still pass. Kern lets you ask the compiler where memory is allocated,
+save the answer as a budget and check it after every edit.
 
-![Kern checking its own source. Median check time fell from 120.43 ms to 18.72 ms in a persistent session.](docs/images/bench-selfhost.svg)
-
-[Reproduce the measurements](docs/reports/selfhost-benchmarks.md) ·
-[Compare the two compilers](#comparing-the-compilers) ·
-[See what passed on each platform](docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
-
-## What changed when the tests stayed green?
-
-[**Review a patch in the compiler lab**](https://kernlang.org/#lab) ·
-[Inspect your own code](https://kernlang.org/#playground)
-
-The lab replays real compiler responses. The playground checks your
-edits locally. Choose **Inspect a vector** and switch from **Ownership**
-to **Costs** to see what the compiler can prove about an index.
-
-Ask an AI coding agent to change a checksum routine without adding
-allocation sites. The tests still pass. The answers are identical.
-**How do you check the allocation claim?**
-
-Commit a [cost baseline](examples/gate/kern.gate.json) alongside the code.
-Kern follows calls and compares allocation sites against that baseline. If the count
-grows, `kern gate` points to the new code.
-
-That same compiler can [stay open between edits](docs/ai-coding.md),
-rerun just the tests that reach a changed function and explain its
-choices in JSON. You can read who owns what right in the source.
-
-Kern is an experimental systems language with Go-inspired syntax,
-deterministic destruction, no garbage collector and no lifetime annotations.
-The compiler runs locally. No AI model is required.
+Read the ownership rules in the code. Give your editor or coding agent
+the same evidence in JSON. The [compiler itself](#kern-builds-kern) is
+written in Kern and can rebuild itself without Go.
 
 ## Try Kern
 
@@ -173,25 +140,22 @@ root `gate.checksum` has 2 allocation sites, baseline 1: gate.checksum 36:5 `sum
 allocations at runtime. Kern counts source sites. Benchmark the change
 before deciding whether to update the [baseline](examples/gate/kern.gate.json).
 
-## Keep the compiler in the coding loop
+## Geometry and simulation
 
-Run `kern dev` in a project to test on save. For an agent or editor, keep
-one process open, save an edit, then send a command on stdin. Each reply
-is one line of JSON. Try a complete session without installing a client.
+Change a surface, cut through it, then find the triangle under the cursor.
+Kern ships the math for all three operations. The same geometry code can
+run in a native tool or a browser through WebAssembly.
 
-```sh
-(cd examples/testing && printf 'check\ntest\nrun\n' | kern dev --stdio --affected --explain)
-```
+| Build | Explore the implementation |
+| --- | --- |
+| [Flange Assembly](examples/web-graphics/technical/README.md) | Turn a section plane through a machined part. [Follow the cut](bench/section/flange/README.md) from intersection segments to a closed surface. |
+| [City Block Study](examples/web-graphics/block-study/README.md) | [Search a tree of bounding boxes](bench/bvh/block/README.md) to pick a building under the cursor. |
+| [Metropolis](#metropolis) | Close a bridge, watch 2,048 cars reroute and compare the simulation with a native replay. |
 
-Look for two checked modules, four passing tests and `"stdout":"12\n"`.
-In the [next experiment](docs/ai-coding.md#run-an-edit-a-failure-and-a-repair),
-break the stack's `Len` method. Kern reruns just one test and reports the
-path `stack.test_push_pop → stack.Stack.Len`. The session stays open for
-the repair.
-
-- [Preview a suggested fix](docs/ai-coding.md#preview-a-fix-in-memory) with byte ranges and a fresh check before writing a file.
-- [Generate and shrink failing inputs](docs/dev.md#property-tests), then save the smallest case Kern found for future runs.
-- [Set an absolute budget](docs/cost-gate.md#how-it-differs-from-a-budget) on a function, as the [gzip codec](examples/kzip/kzip.kern) does with `budget { allocations 0 }`.
+[Mesh processing](docs/mesh.md) works in buffers you supply. The
+[standard browser host](examples/web-graphics/README.md) uses Three.js.
+An [experimental direct renderer](examples/web-graphics/direct/README.md)
+draws the Flange Assembly with WebGPU or WebGL 2 without Three.js.
 
 ## Built with Kern
 
@@ -252,6 +216,70 @@ printf 'print((6 + 4) * 3)\n' > "$work/math"
 [Forge](tools/forge/README.md) builds two Kern applications in parallel,
 runs their input fixtures and combines the results. Its sample build shows
 how deleting one intermediate file changes which commands run.
+
+## What changed when the tests stayed green?
+
+[**Review a patch in the compiler lab**](https://kernlang.org/#lab) ·
+[Inspect your own code](https://kernlang.org/#playground)
+
+The lab replays real compiler responses. The playground checks your
+edits locally. Choose **Inspect a vector** and switch from **Ownership**
+to **Costs** to see what the compiler can prove about an index.
+
+Ask an AI coding agent to change a checksum routine without adding
+allocation sites. The tests still pass. The answers are identical.
+**How do you check the allocation claim?**
+
+Commit a [cost baseline](examples/gate/kern.gate.json) alongside the code.
+Kern follows calls and compares allocation sites against that baseline. If the count
+grows, `kern gate` points to the new code.
+
+That same compiler can [stay open between edits](docs/ai-coding.md),
+rerun just the tests that reach a changed function and explain its
+choices in JSON. You can read who owns what right in the source.
+
+Kern is an experimental systems language with Go-inspired syntax,
+deterministic destruction, no garbage collector and no lifetime annotations.
+The compiler runs locally. No AI model is required.
+
+## Keep the compiler in the coding loop
+
+Run `kern dev` in a project to test on save. For an agent or editor, keep
+one process open, save an edit, then send a command on stdin. Each reply
+is one line of JSON. Try a complete session without installing a client.
+
+```sh
+(cd examples/testing && printf 'check\ntest\nrun\n' | kern dev --stdio --affected --explain)
+```
+
+Look for two checked modules, four passing tests and `"stdout":"12\n"`.
+In the [next experiment](docs/ai-coding.md#run-an-edit-a-failure-and-a-repair),
+break the stack's `Len` method. Kern reruns just one test and reports the
+path `stack.test_push_pop → stack.Stack.Len`. The session stays open for
+the repair.
+
+- [Preview a suggested fix](docs/ai-coding.md#preview-a-fix-in-memory) with byte ranges and a fresh check before writing a file.
+- [Generate and shrink failing inputs](docs/dev.md#property-tests), then save the smallest case Kern found for future runs.
+- [Set an absolute budget](docs/cost-gate.md#how-it-differs-from-a-budget) on a function, as the [gzip codec](examples/kzip/kzip.kern) does with `budget { allocations 0 }`.
+
+## Kern builds Kern
+
+The [compiler](selfhost/main.kern) is now one of the programs you can
+build, edit and test in Kern. Give it its own source, then ask the new
+compiler to do the same. On macOS arm64 and Linux x86-64, the two
+generations produced [identical LLVM and identical binaries on each host](docs/self-hosting.md).
+The rebuild runs with Go blocked.
+
+What happens when an AI coding agent changes the compiler itself?
+We edited the [watch delay](selfhost/resolve/dev.kern) 16 times on an
+M4 Pro. Keeping `kern dev` open cut the median check from **120.43 ms
+to 18.72 ms**. Each edit reused 246 syntax trees.
+
+![Kern checking its own source. Median check time fell from 120.43 ms to 18.72 ms in a persistent session.](docs/images/bench-selfhost.svg)
+
+[Reproduce the measurements](docs/reports/selfhost-benchmarks.md) ·
+[Compare the two compilers](#comparing-the-compilers) ·
+[See what passed on each platform](docs/reports/selfhost-correctness.md#native-release-candidate-assessment)
 
 ## Build something you can see
 
