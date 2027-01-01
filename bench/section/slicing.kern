@@ -1,0 +1,729 @@
+// Slices a hollow turned part and a geodesic sphere into parallel sections,
+// joins each section into loops, and adds up their signed areas to get the
+// volume back. Times each step, and mass.measure on the same mesh. slicing.py
+// builds and runs it; README.md explains the measurement.
+//
+//     slicing ROUNDS SMALL_CALLS MEDIUM_CALLS LARGE_CALLS QUICK CLOCK
+//
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times are the
+// thread's processor time in nanoseconds, for all the calls of a sample in a
+// row. area and mass are quick, and make QUICK times as many calls as the
+// others. It prints one record a line:
+//
+//     bytes VERTEX SEGMENT PATH LINK
+//     mesh CASE SIZE TRIANGLES VERTICES VOLUME
+//     slice CASE INDEX OUTLINES HOLES OUTER INNER
+//     stack CASE SIZE SLICES VOLUME OUTLINES HOLES SEGMENTS POINTS PEAK_SEGMENTS PEAK_PATHS
+//     time STEP CASE SIZE ROUND NS
+//     done
+//
+// bytes has the size of one element of each kind of storage. The mesh line
+// has the volume by mass.measure, and the stack line the one by slicing.
+// OUTER is the area inside the outlines of one section, and INNER that of
+// its holes, for the sections of the first stack of the small meshes. Areas
+// and volumes are in units of 1e-12. OUTLINES, HOLES and SEGMENTS are totals
+// over a stack, and the peaks are those of its largest section. POINTS counts
+// cut triangles whose segment has no length in f32. A wrong answer prints an
+// error line and exits 1.
+module slicing
+import "std/contour"
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/refine"
+import "std/revolve"
+import "std/scene"
+import "std/section"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+func tiny(x: f64) { field(u64(x * 1000000000000.0f64 + 0.5f64)) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- the meshes ----
+
+// The part is cut across its axis and at a slant. The sphere is cut at the
+// same slant.
+const axial: usize = 0usize
+const tilted: usize = 1usize
+const sphere: usize = 2usize
+const kinds: usize = 3usize
+
+const sizes: usize = 3usize
+
+func print_kind(kind: usize) {
+    if kind == axial { print_str(" axial") }
+    if kind == tilted { print_str(" tilted") }
+    if kind == sphere { print_str(" sphere") }
+}
+
+func print_size(size: usize) {
+    if size == 0usize { print_str(" small") }
+    if size == 1usize { print_str(" medium") }
+    if size == 2usize { print_str(" large") }
+}
+
+// Both meshes have 1,280, 5,120 and 20,480 triangles: 20 for each segment of
+// the part, and 20 * 4^level in the sphere.
+func segments_around(size: usize) -> usize { return 64usize << (2u32 * u32(size)) }
+
+func level(size: usize) -> u32 { return 3u32 + u32(size) }
+
+func triangles_in(size: usize) -> usize { return 20usize * segments_around(size) }
+
+// profile is the part's half section, counter-clockwise: a flange at the
+// bottom, a tapered body, a channel cut into the top and a tapered bore
+// through everything. Every number is exact in f32.
+func profile() -> [10]linalg.Vec2 {
+    return [linalg.vec2(0.125f64, -1.0f64), linalg.vec2(1.25f64, -1.0f64), linalg.vec2(1.25f64, -0.5f64), linalg.vec2(1.0f64, -0.5f64), linalg.vec2(0.75f64, 1.0f64), linalg.vec2(0.6875f64, 1.0f64), linalg.vec2(0.5f64, 0.0f64), linalg.vec2(0.4375f64, 0.0f64), linalg.vec2(0.375f64, 1.0f64), linalg.vec2(0.3125f64, 1.0f64)]
+}
+
+// Annuli has the radii of the part's walls at one height, from outside in.
+// The channel's are equal below its floor.
+struct Annuli { outside: f64; channel: f64; core: f64; bore: f64 }
+
+// walls is the same drawing as profile, written as a function of height.
+func walls(y: f64) -> Annuli {
+    r := Annuli { outside: 1.25f64, channel: 0.0f64, core: 0.0f64, bore: 0.125f64 + 0.09375f64 * (y + 1.0f64) }
+    if y > -0.5f64 { r.outside = 1.0f64 - (y + 0.5f64) / 6.0f64 }
+    if y > 0.0f64 {
+        r.channel = 0.5f64 + 0.1875f64 * y
+        r.core = 0.4375f64 - 0.0625f64 * y
+    }
+    return r
+}
+
+struct Model nocopy { vertices: Vec[scene.Vertex]; indices: Vec[u32] }
+
+func blank_vertex() -> scene.Vertex { return scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32)) }
+
+func vertex_room(n: usize) -> Vec[scene.Vertex] {
+    var v: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    for i in 0usize..n { v.push(blank_vertex()) }
+    return v
+}
+
+func index_room(n: usize) -> Vec[u32] {
+    var v: Vec[u32] = Vec[u32].new()
+    for i in 0usize..n { v.push(0u32) }
+    return v
+}
+
+func make_part(size: usize) -> Option[Model] {
+    corners := profile()
+    surface := revolve.Surface { segments: segments_around(size), ring: true, crease: 0.5f64, tile: linalg.vec2(1.0f64, 1.0f64) }
+    match revolve.size(corners[0usize:10usize], surface) {
+        Ok(need) => {
+            var m: Model = Model { vertices: vertex_room(need.vertices), indices: index_room(need.indices) }
+            var uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+            for i in 0usize..need.vertices { uvs.push(scene.vec2(0.0f32, 0.0f32)) }
+            match revolve.revolve_into(corners[0usize:10usize], surface, m.vertices.as_edit(), uvs.as_edit(), m.indices.as_edit()) {
+                Ok(made) => return Some(m)
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+func make_sphere(size: usize) -> Option[Model] {
+    match icosphere.measure(level(size)) {
+        Ok(need) => {
+            var m: Model = Model { vertices: vertex_room(need.vertices), indices: index_room(need.indices) }
+            var coarse: Vec[scene.Vertex] = vertex_room(need.coarse_vertices)
+            var coarse_indices: Vec[u32] = index_room(need.coarse_indices)
+            var work: Vec[refine.Side] = Vec[refine.Side].new()
+            for i in 0usize..need.coarse_indices { work.push(zero()) }
+            match icosphere.build(level(size), 1.0f32, m.vertices.as_edit(), m.indices.as_edit(), coarse.as_edit(), coarse_indices.as_edit(), work.as_edit()) {
+                Ok(made) => return Some(m)
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+func make(kind: usize, size: usize) -> Option[Model] {
+    if kind == sphere { return make_sphere(size) }
+    return make_part(size)
+}
+
+// ---- the sections ----
+
+// Stacks of 16, 64 and 256 sections.
+const stacks: usize = 3usize
+
+func slices_in(stack: usize) -> usize { return 16usize << (2u32 * u32(stack)) }
+
+// Axis is the direction to slice along, a unit vector, and how far from the
+// origin to slice on both sides. Nothing of the mesh is further out.
+struct Axis { normal: geometry.Vec3; reach: f64 }
+
+func axis_of(kind: usize) -> Axis {
+    if kind == axial { return Axis { normal: geometry.vec3(0.0f64, 1.0f64, 0.0f64), reach: 1.0f64 } }
+    slant := geometry.vec3(0.48f64, 0.64f64, 0.6f64)
+    if kind == sphere { return Axis { normal: slant, reach: 1.0f64 } }
+    // the flange's rim is at 0.64 + 1.25 * sqrt(1 - 0.64^2), just over 1.6
+    return Axis { normal: slant, reach: 1.625f64 }
+}
+
+func spacing(axis: Axis, slices: usize) -> f64 { return 2.0f64 * axis.reach / f64(slices) }
+
+// offset is the middle of slab i. On the part's axis, the heights where its
+// profile has a corner are between slabs in every stack.
+func offset(axis: Axis, slices: usize, i: usize) -> f64 { return (f64(i) + 0.5f64) * spacing(axis, slices) - axis.reach }
+
+func plane_at(axis: Axis, d: f64) -> section.Plane { return section.Plane { point: axis.normal.scale(d), normal: axis.normal } }
+
+// Areas is what the loops of a section enclose. The solid's own area is
+// outer - inner.
+struct Areas { outer: f64; inner: f64; outlines: usize; holes: usize }
+
+func no_areas() -> Areas { return Areas { outer: 0.0f64, inner: 0.0f64, outlines: 0usize, holes: 0usize } }
+
+// loop_area is positive for a loop that is counter-clockwise seen from where
+// the normal points.
+func loop_area(ring: view[]section.Segment, normal: geometry.Vec3) -> f64 {
+    from := mesh.wide(ring[0usize].start)
+    sum := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    for s in ring { sum = sum.add(mesh.wide(s.start).subtract(from).cross(mesh.wide(s.end).subtract(from))) }
+    return sum.dot(normal) * 0.5f64
+}
+
+func areas(results: view[]section.Segment, loops: view[]contour.Path, normal: geometry.Vec3) -> Areas {
+    r := no_areas()
+    for p in loops {
+        a := loop_area(results[p.first:p.first + p.count], normal)
+        if a > 0.0f64 {
+            r.outer = r.outer + a
+            r.outlines = r.outlines + 1usize
+        } else {
+            r.inner = r.inner - a
+            r.holes = r.holes + 1usize
+        }
+    }
+    return r
+}
+
+// Scratch is the working storage for one section at a time.
+struct Scratch nocopy { segments: Vec[section.Segment]; results: Vec[section.Segment]; paths: Vec[contour.Path]; work: Vec[contour.Link] }
+
+func segment_room(n: usize) -> Vec[section.Segment] {
+    var v: Vec[section.Segment] = Vec[section.Segment].new()
+    for i in 0usize..n { v.push(zero()) }
+    return v
+}
+
+func blank_path() -> contour.Path { return contour.Path { first: 0usize, count: 0usize, closed: false, start: contour.End.Free, finish: contour.End.Free } }
+
+func path_room(n: usize) -> Vec[contour.Path] {
+    var v: Vec[contour.Path] = Vec[contour.Path].new()
+    for i in 0usize..n { v.push(blank_path()) }
+    return v
+}
+
+func link_room(n: usize) -> Vec[contour.Link] {
+    var v: Vec[contour.Link] = Vec[contour.Link].new()
+    for i in 0usize..n {
+        v.push(contour.Link { segment: zero(), next: 0u32, arrivals: 0u32, counted: false, entered: false, joined: false, start: contour.End.Free, finish: contour.End.Free, role: contour.Role.Inner })
+    }
+    return v
+}
+
+func scratch(segments: usize, joined: usize, paths: usize) -> Scratch {
+    return Scratch { segments: segment_room(segments), results: segment_room(joined), paths: path_room(paths), work: link_room(joined) }
+}
+
+// integrate is the volume by the midpoint rule: each section stands for the
+// slab around it. None means that a section was not all loops.
+func integrate(m: view[Model], axis: Axis, slices: usize, s: edit[Scratch]) -> Option[f64] {
+    sum := 0.0f64
+    for i in 0usize..slices {
+        count := 0usize
+        match section.cut(m.vertices.as_view(), m.indices.as_view(), plane_at(axis, offset(axis, slices, i)), 0.0f64, s.segments.as_edit()) {
+            Ok(r) => count = r.count
+            Err(e) => return None
+        }
+        match contour.join(s.segments.as_view()[0usize:count], s.results.as_edit(), s.paths.as_edit(), s.work.as_edit()) {
+            Ok(r) => {
+                if r.loops != r.paths { return None }
+                a := areas(s.results.as_view(), s.paths.as_view()[0usize:r.loops], axis.normal)
+                sum = sum + (a.outer - a.inner)
+            }
+            Err(e) => return None
+        }
+    }
+    return Some(sum * spacing(axis, slices))
+}
+
+// ---- checks ----
+
+// Flat is a pair of directions in the plane, for which u x v is the normal.
+struct Flat { u: geometry.Vec3; v: geometry.Vec3 }
+
+func flat(normal: geometry.Vec3) -> Flat {
+    // no normal here is along x
+    match normal.cross(geometry.vec3(1.0f64, 0.0f64, 0.0f64)).normalized() {
+        Some(u) => return Flat { u: u, v: normal.cross(u) }
+        None => trap()
+    }
+}
+
+// inside counts how often a ray from p along u crosses the loop.
+func inside(ring: view[]section.Segment, p: geometry.Vec3, f: Flat) -> bool {
+    odd := false
+    for s in ring {
+        a := mesh.wide(s.start).subtract(p)
+        b := mesh.wide(s.end).subtract(p)
+        ay := a.dot(f.v)
+        by := b.dot(f.v)
+        if (ay > 0.0f64) == (by > 0.0f64) { continue }
+        ax := a.dot(f.u)
+        if ax + (b.dot(f.u) - ax) * (ay / (ay - by)) > 0.0f64 { odd = !odd }
+    }
+    return odd
+}
+
+// chained says that the loops use all the results once, in order, and that
+// each segment starts where the one before it ends, all the way around. The
+// areas cannot tell: the last segment of a loop adds nothing to its own.
+func chained(results: view[]section.Segment, loops: view[]contour.Path) -> bool {
+    next := 0usize
+    for p in loops {
+        if p.first != next || p.count < 3usize || !p.closed { return false }
+        for i in 0usize..p.count {
+            if results[p.first + i].end != results[p.first + (i + 1usize) % p.count].start { return false }
+        }
+        next = next + p.count
+    }
+    return next == len(results)
+}
+
+// nested says that the direction of every loop fits its place. A loop inside
+// an even number of others is an outline, and any other is a hole. The
+// places do not depend on any direction.
+func nested(results: view[]section.Segment, loops: view[]contour.Path, normal: geometry.Vec3) -> bool {
+    f := flat(normal)
+    for i in 0usize..len(loops) {
+        first := results[loops[i].first]
+        p := mesh.wide(first.start).add(mesh.wide(first.end)).scale(0.5f64)
+        depth := 0usize
+        for j in 0usize..len(loops) {
+            if j != i && inside(results[loops[j].first:loops[j].first + loops[j].count], p, f) { depth = depth + 1usize }
+        }
+        a := loop_area(results[loops[i].first:loops[i].first + loops[i].count], normal)
+        if (a > 0.0f64) != (depth % 2usize == 0usize) { return false }
+    }
+    return true
+}
+
+func near(a: f64, b: f64, allowed: f64) -> bool { return math.abs(a - b) <= allowed }
+
+// rounding allows for positions in f32, along walls about 8 long.
+const rounding: f64 = 0.000002f64
+
+// known compares a section with what the drawing says about it. Nothing
+// simple describes the slanted ones. slicing.py's tests draw some of them.
+func known(kind: usize, size: usize, inradius: f64, d: f64, a: Areas) -> bool {
+    if kind == axial {
+        n := f64(segments_around(size))
+        // a regular polygon with n corners, for a radius of 1
+        polygon := n * 0.5f64 * linalg.sin_cos(2.0f64 * math.pi / n).sin
+        w := walls(d)
+        loops := 1usize
+        if d > 0.0f64 { loops = 2usize }
+        return a.outlines == loops && a.holes == loops && near(a.outer, polygon * (w.outside * w.outside + w.core * w.core), rounding) && near(a.inner, polygon * (w.channel * w.channel + w.bore * w.bore), rounding)
+    }
+    if kind == sphere {
+        // between the spheres inside and around the mesh
+        return a.holes == 0usize && a.outlines <= 1usize && a.outer <= math.pi * (1.0f64 - d * d) + rounding && a.outer >= math.pi * (inradius * inradius - d * d) - rounding
+    }
+    return true
+}
+
+// radius_inside is the distance from the origin to the nearest face.
+func radius_inside(m: view[Model]) -> f64 {
+    least := 1.0f64
+    for t in 0usize..m.indices.len() / 3usize {
+        a := mesh.wide(m.vertices.as_view()[usize(m.indices.as_view()[3usize * t])].position)
+        b := mesh.wide(m.vertices.as_view()[usize(m.indices.as_view()[3usize * t + 1usize])].position)
+        c := mesh.wide(m.vertices.as_view()[usize(m.indices.as_view()[3usize * t + 2usize])].position)
+        n := b.subtract(a).cross(c.subtract(a))
+        least = math.min(least, a.dot(n) / n.length())
+    }
+    return least
+}
+
+// ---- the steps ----
+
+// The first three steps each do one thing to all sections of the first stack.
+// integrate does all three, one section at a time.
+const cutting: usize = 0usize
+const joining: usize = 1usize
+const adding: usize = 2usize
+const weighing: usize = 3usize
+const integrating: usize = 4usize  // and the two after it, for larger stacks
+const steps: usize = 7usize
+
+func print_step(step: usize) {
+    if step == cutting { print_str("cut") }
+    if step == joining { print_str("join") }
+    if step == adding { print_str("area") }
+    if step == weighing { print_str("mass") }
+    if step >= integrating {
+        print_str("slices")
+        print_u64(u64(slices_in(step - integrating)))
+    }
+}
+
+// Part says where the first stack keeps one section. Joining neither adds
+// nor removes a segment of these meshes, so segments and results agree.
+struct Part { first: usize; count: usize; first_path: usize; paths: usize }
+
+// Answers has what the steps write.
+struct Answers nocopy {
+    segments: Vec[section.Segment]
+    results: Vec[section.Segment]
+    paths: Vec[contour.Path]
+    sections: Vec[Areas]
+    weight: mass.Mass
+    volumes: [3]f64
+}
+
+func no_mass() -> mass.Mass { return mass.Mass { area: 0.0f64, volume: 0.0f64, centroid: None } }
+
+func no_answers() -> Answers {
+    return Answers { segments: Vec[section.Segment].new(), results: Vec[section.Segment].new(), paths: Vec[contour.Path].new(), sections: Vec[Areas].new(), weight: no_mass(), volumes: [0.0f64, 0.0f64, 0.0f64] }
+}
+
+// Case is one mesh and one direction, with the checked answers in want.
+struct Case nocopy { kind: usize; size: usize; axis: Axis; model: Model; parts: Vec[Part]; want: Answers; got: Answers; scratch: Scratch }
+
+func weigh(m: view[Model]) -> mass.Mass {
+    match mass.measure(m.vertices.as_view(), m.indices.as_view()) {
+        Ok(found) => return found
+        Err(e) => return no_mass()
+    }
+}
+
+func run(step: usize, c: edit[Case]) -> bool {
+    first := slices_in(0usize)
+    if step == cutting {
+        for i in 0usize..first {
+            p := c.parts.as_view()[i]
+            // as long as the mesh, so that cut need not count first
+            to := p.first + c.model.indices.len() / 3usize
+            match section.cut(c.model.vertices.as_view(), c.model.indices.as_view(), plane_at(c.axis, offset(c.axis, first, i)), 0.0f64, c.got.segments.as_edit()[p.first:to]) {
+                Ok(r) => if r.count != p.count { return false }
+                Err(e) => return false
+            }
+        }
+        return true
+    }
+    if step == joining {
+        for i in 0usize..first {
+            p := c.parts.as_view()[i]
+            match contour.join(c.want.segments.as_view()[p.first:p.first + p.count], c.got.results.as_edit()[p.first:p.first + p.count], c.got.paths.as_edit()[p.first_path:p.first_path + p.paths], c.scratch.work.as_edit()) {
+                Ok(r) => if r.loops != p.paths { return false }
+                Err(e) => return false
+            }
+        }
+        return true
+    }
+    if step == adding {
+        for i in 0usize..first {
+            p := c.parts.as_view()[i]
+            c.got.sections.as_edit()[i] = areas(c.want.results.as_view()[p.first:p.first + p.count], c.want.paths.as_view()[p.first_path:p.first_path + p.paths], c.axis.normal)
+        }
+        return true
+    }
+    if step == weighing {
+        c.got.weight = weigh(c.model)
+        return true
+    }
+    match integrate(c.model, c.axis, slices_in(step - integrating), c.scratch) {
+        Some(volume) => c.got.volumes[step - integrating] = volume
+        None => return false
+    }
+    return true
+}
+
+// erase removes the answer of a step, so that the next one is known to be new.
+func erase(step: usize, a: edit[Answers]) {
+    if step == cutting { for i in 0usize..a.segments.len() { a.segments.as_edit()[i] = zero() } }
+    if step == joining {
+        for i in 0usize..a.results.len() { a.results.as_edit()[i] = zero() }
+        for i in 0usize..a.paths.len() { a.paths.as_edit()[i] = blank_path() }
+    }
+    if step == adding { for i in 0usize..a.sections.len() { a.sections.as_edit()[i] = no_areas() } }
+    if step == weighing { a.weight = no_mass() }
+    if step >= integrating { a.volumes[step - integrating] = 0.0f64 }
+}
+
+// trace is one number of the answer.
+func trace(step: usize, a: view[Answers], i: usize, used: usize) -> f64 {
+    if step == cutting { return f64(a.segments.as_view()[i * 7usize % used].start.x) }
+    if step == joining { return f64(a.results.as_view()[i * 7usize % used].start.x) }
+    if step == adding { return a.sections.as_view()[i % a.sections.len()].outer }
+    if step == weighing { return a.weight.volume }
+    return a.volumes[step - integrating]
+}
+
+func same(step: usize, a: view[Answers], b: view[Answers]) -> bool {
+    // got.segments is longer than want.segments
+    if step == cutting { for i in 0usize..b.segments.len() { if a.segments.as_view()[i] != b.segments.as_view()[i] { return false } } }
+    if step == joining {
+        for i in 0usize..b.results.len() { if a.results.as_view()[i] != b.results.as_view()[i] { return false } }
+        for i in 0usize..b.paths.len() { if a.paths.as_view()[i] != b.paths.as_view()[i] { return false } }
+    }
+    if step == adding { for i in 0usize..b.sections.len() { if a.sections.as_view()[i] != b.sections.as_view()[i] { return false } } }
+    if step == weighing { return a.weight == b.weight }
+    if step >= integrating { return a.volumes[step - integrating] == b.volumes[step - integrating] }
+    return true
+}
+
+// Totals is for one stack.
+struct Totals { outlines: usize; holes: usize; segments: usize; points: usize; most: usize; most_paths: usize }
+
+// check_stack tests every section of a stack, and keeps those of the first.
+func check_stack(c: edit[Case], stack: usize, inradius: f64, s: edit[Scratch]) -> Option[Totals] {
+    t := Totals { outlines: 0usize, holes: 0usize, segments: 0usize, points: 0usize, most: 0usize, most_paths: 0usize }
+    slices := slices_in(stack)
+    sum := 0.0f64
+    for i in 0usize..slices {
+        d := offset(c.axis, slices, i)
+        plane := plane_at(c.axis, d)
+        count := 0usize
+        match section.measure(c.model.vertices.as_view(), c.model.indices.as_view(), plane, 0.0f64) {
+            Ok(r) => {
+                if r.coplanar != 0usize { fail("a face lies in a plane"); return None }
+                // A cut so close to a corner that f32 gives it no length. The
+                // loop is closed without it, which join checks below.
+                t.points = t.points + r.points
+                count = r.count
+            }
+            Err(e) => { fail("section.measure failed"); return None }
+        }
+        match section.cut(c.model.vertices.as_view(), c.model.indices.as_view(), plane, 0.0f64, s.segments.as_edit()) {
+            Ok(r) => if r.count != count { fail("cut and measure disagree"); return None }
+            Err(e) => { fail("section.cut failed"); return None }
+        }
+        var loops: usize = 0usize
+        match contour.join(s.segments.as_view()[0usize:count], s.results.as_edit(), s.paths.as_edit(), s.work.as_edit()) {
+            Ok(r) => {
+                if r.loops != r.paths || r.gaps != 0usize || r.junctions != 0usize { fail("a section is not all closed loops"); return None }
+                if r.count != count { fail("joining lost a segment"); return None }
+                loops = r.loops
+            }
+            Err(e) => { fail("contour.join failed"); return None }
+        }
+        if !chained(s.results.as_view()[0usize:count], s.paths.as_view()[0usize:loops]) { fail("a loop has a gap"); return None }
+        a := areas(s.results.as_view(), s.paths.as_view()[0usize:loops], c.axis.normal)
+        if !nested(s.results.as_view(), s.paths.as_view()[0usize:loops], c.axis.normal) { fail("a loop runs the wrong way for its place"); return None }
+        if !(a.outer >= a.inner) { fail("the holes are larger than the outlines"); return None }
+        if !known(c.kind, c.size, inradius, d, a) { fail("a section is not the one drawn"); return None }
+        sum = sum + (a.outer - a.inner)
+        if stack == 0usize {
+            c.parts.push(Part { first: t.segments, count: count, first_path: t.outlines + t.holes, paths: loops })
+            for j in 0usize..count {
+                c.want.segments.push(s.segments.as_view()[j])
+                c.want.results.push(s.results.as_view()[j])
+            }
+            for j in 0usize..loops { c.want.paths.push(s.paths.as_view()[j]) }
+            c.want.sections.push(a)
+            if c.size == 0usize {
+                print_str("slice")
+                print_kind(c.kind)
+                for n in [i, a.outlines, a.holes] { field(u64(n)) }
+                tiny(a.outer)
+                tiny(a.inner)
+                println()
+            }
+        }
+        t.outlines = t.outlines + a.outlines
+        t.holes = t.holes + a.holes
+        t.segments = t.segments + count
+        if count > t.most { t.most = count }
+        if loops > t.most_paths { t.most_paths = loops }
+    }
+    c.want.volumes[stack] = sum * spacing(c.axis, slices)
+    return Some(t)
+}
+
+// check fills c.want with the reference answers and tests them.
+func check(c: edit[Case]) -> bool {
+    triangles := c.model.indices.len() / 3usize
+    if triangles != triangles_in(c.size) { return fail("the mesh has another size") }
+    c.want.weight = weigh(c.model)
+    if !(c.want.weight.volume > 0.0f64) { return fail("the mesh has no volume") }
+    print_str("mesh")
+    print_kind(c.kind)
+    print_size(c.size)
+    field(u64(triangles))
+    field(u64(c.model.vertices.len()))
+    tiny(c.want.weight.volume)
+    println()
+
+    inradius := 0.0f64
+    if c.kind == sphere {
+        for v in c.model.vertices.as_view() { if !near(mesh.wide(v.position).length(), 1.0f64, 0.000001f64) { return fail("a vertex is not on the sphere") } }
+        inradius = radius_inside(c.model)
+    }
+    var roomy: Scratch = scratch(triangles, triangles, triangles)
+    most := 0usize
+    most_paths := 0usize
+    for stack in 0usize..stacks {
+        match check_stack(c, stack, inradius, roomy) {
+            None => return false
+            Some(t) => {
+                print_str("stack")
+                print_kind(c.kind)
+                print_size(c.size)
+                field(u64(slices_in(stack)))
+                tiny(c.want.volumes[stack])
+                for n in [t.outlines, t.holes, t.segments, t.points, t.most, t.most_paths] { field(u64(n)) }
+                println()
+                // The reported peaks are enough, and then give the same volume.
+                var tight: Scratch = scratch(t.most, t.most, t.most_paths)
+                match integrate(c.model, c.axis, slices_in(stack), tight) {
+                    Some(volume) => if volume != c.want.volumes[stack] { return fail("the least storage gives another volume") }
+                    None => return fail("the least storage is not enough")
+                }
+                if t.most > most { most = t.most }
+                if t.most_paths > most_paths { most_paths = t.most_paths }
+            }
+        }
+    }
+    // cut's storage has room for every triangle, and join's for the largest section
+    c.scratch = scratch(triangles, most, most_paths)
+    c.got.segments = segment_room(c.want.segments.len() + triangles)
+    c.got.results = segment_room(c.want.results.len())
+    c.got.paths = path_room(c.want.paths.len())
+    for i in 0usize..slices_in(0usize) { c.got.sections.push(no_areas()) }
+    return true
+}
+
+// ---- timing ----
+
+// turn is the place of step i in a round. Each round starts five further on,
+// and every second one goes backwards.
+func turn(round: usize, i: usize, n: usize) -> usize {
+    first := round % n * 5usize % n
+    if round % 2usize == 0usize { return (first + i) % n }
+    return (first + n - i) % n
+}
+
+func time_step(step: usize, c: edit[Case], round: usize, calls: usize, clock: Clock) -> bool {
+    // one call outside the clock, for the caches and the pages
+    if !run(step, c) { return fail("a step failed before its sample") }
+    erase(step, c.got)
+    used := c.want.segments.len()
+    // what each call wrote at a place of its own, so that none can be dropped
+    sum := 0.0f64
+    good := true
+    begun := clock.now()
+    for call in 0usize..calls {
+        if !run(step, c) { good = false }
+        sum = sum + trace(step, c.got, call, used)
+    }
+    spent := clock.now() - begun
+    wanted := 0.0f64
+    for call in 0usize..calls { wanted = wanted + trace(step, c.want, call, used) }
+    if !good || sum != wanted || !same(step, c.got, c.want) { return fail("a timed step differs") }
+    print_str("time ")
+    print_step(step)
+    print_kind(c.kind)
+    print_size(c.size)
+    field(u64(round))
+    field(spent)
+    println()
+    return true
+}
+
+func measure(rounds: usize, calls: [3]usize, quick: usize, clock: Clock) -> bool {
+    print_str("bytes")
+    for n in [size_of[scene.Vertex](), size_of[section.Segment](), size_of[contour.Path](), size_of[contour.Link]()] { field(u64(n)) }
+    println()
+    var cases: Vec[Case] = Vec[Case].new()
+    for kind in 0usize..kinds {
+        for size in 0usize..sizes {
+            match make(kind, size) {
+                Some(model) => cases.push(Case { kind: kind, size: size, axis: axis_of(kind), model: model, parts: Vec[Part].new(), want: no_answers(), got: no_answers(), scratch: scratch(0usize, 0usize, 0usize) })
+                None => return fail("a mesh was not made")
+            }
+            if !check(cases.as_edit()[kind * sizes + size]) { return false }
+        }
+    }
+    places := steps * cases.len()
+    for round in 0usize..rounds {
+        for i in 0usize..places {
+            k := turn(round, i, places)
+            c := k / steps
+            step := k % steps
+            n := calls[c % sizes]
+            if step == adding || step == weighing { n = n * quick }
+            if !time_step(step, cases.as_edit()[c], round, n, clock) { return false }
+        }
+    }
+    print_str("done")
+    println()
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 7usize {
+        fail("usage: slicing ROUNDS SMALL_CALLS MEDIUM_CALLS LARGE_CALLS QUICK CLOCK")
+        return 1i32
+    }
+    rounds := number(args, 1usize)
+    calls := [number(args, 2usize), number(args, 3usize), number(args, 4usize)]
+    quick := number(args, 5usize)
+    if rounds == 0usize || quick == 0usize || calls[0usize] == 0usize || calls[1usize] == 0usize || calls[2usize] == 0usize {
+        fail("ROUNDS, QUICK and all CALLS must be 1 or more")
+        return 1i32
+    }
+    if !measure(rounds, calls, quick, Clock.new(i32(number(args, 6usize)))) { return 1i32 }
+    return 0i32
+}
