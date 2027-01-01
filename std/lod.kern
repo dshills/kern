@@ -18,8 +18,11 @@
 //   - The sphere may be scaled, but by the same factor in all directions.
 //   - A sphere that the near plane cuts has no useful bound. It gets the
 //     finest level allowed.
-//   - Nothing here looks at the sides of the view or at the far plane. Cull
-//     with std/frustum first.
+//   - Nothing here looks at the far plane, and only the functions that take an
+//     Image look at the sides of the view. Cull with std/frustum first.
+//   - `image_error`, `image_choose` and `image_update` take the size of the
+//     image too, and leave out errors that it cannot show. That saves many
+//     triangles of spheres next to the camera.
 //
 // docs/lod.md describes the module and derives the bound.
 module lod
@@ -30,7 +33,7 @@ import "std/math"
 
 // Error is why no level was chosen. They are checked in this order.
 union Error {
-    Camera  // scale or near is not finite, scale is not above 0, or a perspective near is not
+    Camera  // scale or near is not finite, scale is not above 0, or a perspective near is not; or an Image has no usable size
     Sphere  // the center is not finite, or the radius is not finite and above 0
     Levels  // a level is above icosphere.max_level, or least is above most
     Tolerance  // the tolerance is not finite and above 0, or slack is not in 0..1
@@ -163,6 +166,139 @@ func update(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits, 
     coarsest := first(camera, center, radius, limits, limits.tolerance, 0.0f64)
     if previous <= coarsest { return Ok(coarsest) }
     held := first(camera, center, radius, limits, limits.tolerance * (1.0f64 - slack), slack * radius)
+    if previous < held { return Ok(previous) }
+    return Ok(held)
+}
+
+// Image is a camera and the size of its image, in the pixels that the
+// camera's scale counts. The view's axis goes through the middle. An image
+// that is not centered needs the size of a centered one that contains it.
+struct Image {
+    camera: Camera
+    width: f64
+    height: f64
+}
+
+func check_image(image: Image, center: geometry.Vec3, radius: f64) -> Result[(), Error] {
+    check(image.camera, center, radius)?
+    for size in [image.width, image.height] {
+        if !math.is_finite(size) || size <= 0.0f64 || !math.is_finite(size / image.camera.scale) { return Err(Error.Camera) }
+    }
+    return Ok(())
+}
+
+// guard keeps the tests for holes on the safe side of f64 rounding. It is
+// 2^-40, as a part of the largest length.
+const guard: f64 = 0.0000000000009094947017729282379150390625f64
+
+// image_bound is `image_error` for checked input. The sphere counts as larger
+// by margin where the near plane or the camera may touch it. It is never above
+// bound, and a larger margin never makes it less.
+func image_bound(image: Image, center: geometry.Vec3, radius: f64, level: u32, margin: f64) -> f64 {
+    camera := image.camera
+    whole := bound(camera, center, radius, level, margin)
+    if whole == 0.0f64 { return 0.0f64 }
+
+    // Lengths are in units of the largest, as in bound.
+    x := math.abs(center.x)
+    y := math.abs(center.y)
+    unit := math.max(math.max(x, y), math.max(math.abs(center.z), radius))
+    x = x / unit
+    y = y / unit
+    z := -center.z / unit
+    r := radius / unit
+    reach := r + margin / unit + guard
+    right := image.width * 0.5f64 / camera.scale
+    up := image.height * 0.5f64 / camera.scale
+
+    // The near plane may cut the sphere. That shows only if the part of the
+    // plane that the image shows, a rectangle, touches it. If it does not, the
+    // part of the sphere in the view is all before the plane or all beyond it.
+    // Comparisons are such that a NaN means no bound.
+    if !math.is_finite(whole) {
+        near := camera.near / unit
+        half_x := right / unit
+        half_y := up / unit
+        if camera.perspective {
+            half_x = right * near
+            half_y = up * near
+        }
+        aside := math.max(0.0f64, x - half_x)
+        above := math.max(0.0f64, y - half_y)
+        ahead := z - near
+        if !(sqrt(aside * aside + above * above + ahead * ahead) > reach) { return infinity }
+        if !camera.perspective { return camera.scale * radius * depth(level) }
+    }
+    if !camera.perspective { return whole }
+
+    // As in bound, a and b are the angular radii of the sphere and of the
+    // one inside the mesh, and c is the angle from the axis to the center.
+    // Here d is a - b, and h the angle from the axis to the image's corner.
+    // docs/lod.md shows why c + b and c + a may be replaced by h and h + d.
+    distance := sqrt(x * x + y * y + z * z)
+    if !(distance > reach) { return whole }
+    e := depth(level)
+    k := 1.0f64 - e
+    sin_a := r / distance
+    cos_a := sqrt((distance - r) * (distance + r)) / distance
+    sin_b := sin_a * k
+    cos_b := sqrt((distance - r * k) * (distance + r * k)) / distance
+    // (sin² a - sin² b) / sin(a + b), which loses no precision
+    sin_d := sin_a * e * (2.0f64 - e) / (cos_b + cos_a * k)
+    cos_d := cos_a * cos_b + sin_a * sin_b
+    cos_c := z / distance
+    sin_c := sqrt(x * x + y * y) / distance
+    inner := cos_c * cos_b - sin_c * sin_b  // the cosine of c + b
+    outer := cos_c * cos_a - sin_c * sin_a
+    tan_h := sqrt(right * right + up * up)
+    cos_h := 1.0f64 / sqrt(1.0f64 + tan_h * tan_h)
+    if !(inner >= cos_h) {
+        inner = cos_h
+        outer = cos_h * (cos_d - tan_h * sin_d)
+    }
+    if !(outer > 0.0f64) { return whole }
+    pixels := camera.scale * sin_d / (outer * inner)
+    if pixels < whole { return pixels }
+    return whole
+}
+
+// image_error is `error` for what the image can show: an upper bound of how
+// far, in pixels, a wrong place in the image is from the true outline. The
+// outline may go on outside the image. It is never above error.
+//
+// The near plane may cut the sphere, as long as the image does not show the
+// cut. If it may, or if the camera is inside the sphere, the result is
+// infinite.
+func image_error(image: Image, center: geometry.Vec3, radius: f64, level: u32) -> Result[f64, Error] {
+    check_image(image, center, radius)?
+    if level > icosphere.max_level { return Err(Error.Levels) }
+    return Ok(image_bound(image, center, radius, level, 0.0f64))
+}
+
+// image_first is `first` for image_bound.
+func image_first(image: Image, center: geometry.Vec3, radius: f64, limits: Limits, tolerance: f64, margin: f64) -> u32 {
+    level := limits.least
+    while level < limits.most && image_bound(image, center, radius, level, margin) > tolerance { level = level + 1u32 }
+    return level
+}
+
+// image_choose is `choose` by image_error. Its level is never finer.
+func image_choose(image: Image, center: geometry.Vec3, radius: f64, limits: Limits) -> Result[u32, Error] {
+    check_image(image, center, radius)?
+    check_limits(limits)?
+    return Ok(image_first(image, center, radius, limits, limits.tolerance, 0.0f64))
+}
+
+// image_update is `update` by image_error. Slack applies to the cut of the
+// near plane and to the sphere's surface, as a part of the radius.
+func image_update(image: Image, center: geometry.Vec3, radius: f64, limits: Limits, previous: u32, slack: f64) -> Result[u32, Error] {
+    check_image(image, center, radius)?
+    check_limits(limits)?
+    if !(slack >= 0.0f64 && slack < 1.0f64) { return Err(Error.Tolerance) }
+
+    coarsest := image_first(image, center, radius, limits, limits.tolerance, 0.0f64)
+    if previous <= coarsest { return Ok(coarsest) }
+    held := image_first(image, center, radius, limits, limits.tolerance * (1.0f64 - slack), slack * radius)
     if previous < held { return Ok(previous) }
     return Ok(held)
 }
