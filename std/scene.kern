@@ -295,6 +295,7 @@ impl Writer {
     // it. Needs a host that accepts opcode 15.
     func normal_texture(edit self, id: Texture, width: u32, height: u32, chain: view[]u8) -> Result[(), Error] {
         if width == 0u32 || height == 0u32 { return Err(Invalid) }
+        if width > 8192u32 || height > 8192u32 { return Err(Capacity) }
         bytes := mip_bytes(width, height)
         if bytes > 16777216u64 { return Err(Capacity) }
         if u64(len(chain)) != bytes { return Err(Invalid) }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
-import {writerFrame} from './protocol-fixtures.mjs';
+import {writerFrame, frame, record, material as plain, texture, mapped} from './protocol-fixtures.mjs';
 import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
 import {createSceneView, disposeAssets} from '../../examples/web-graphics/scene-view.mjs';
 
@@ -249,4 +249,53 @@ test('tangents share the geometry buffer and follow replacements', () => {
     assert.deepEqual([uv.getX(1), normal.getZ(1), position.getX(1)], [2,1,1]);
     assert.deepEqual(view.pick(.1,.1), hit(4));
   } finally { view.dispose(); }
+});
+
+test('normal maps keep their supplied levels, and only a change of presence recompiles', () => {
+  const view = createSceneView(new Map([[1,new T.Group()]]));
+  const r = new SceneRegistry({assets:[1]});
+  const step = bytes => {
+    const tx = r.stage(bytes);
+    view.apply(tx.records);
+    tx.commit();
+    bytes.fill(0);
+  };
+  const remove = id => record(11,id);
+  step(writerFrame(0));
+  step(writerFrame(6));
+  const m = view.get(3);
+  const versions = [m.version];
+  const edit = (...records) => { step(frame(...records)); versions.push(m.version - versions[0]); };
+  edit(texture(20,4,2), texture(21,1,1));
+  const a = view.get(20), b = view.get(21);
+  let drops = [];
+  for (const [name, item] of Object.entries({a,b,m})) item.addEventListener('dispose', () => drops.push(name));
+  assert.deepEqual([a.image.width, a.image.height, a.mipmaps.length, a.version], [4,2,3,1]);
+  assert.equal(a.image.data, a.mipmaps[0].data);
+  // The first uploaded row is the last wire row.
+  assert.deepEqual(a.mipmaps.map(l => [...l.data.subarray(0,4)]), [[0,1,0,200],[1,0,0,200],[2,0,0,200]]);
+  assert.deepEqual([a.flipY, a.generateMipmaps, a.colorSpace], [false, false, T.NoColorSpace]);
+  assert.deepEqual([a.wrapS, a.wrapT, a.magFilter, a.minFilter],
+    [T.RepeatWrapping, T.RepeatWrapping, T.LinearFilter, T.LinearMipmapLinearFilter]);
+  assert.deepEqual([a.format, a.type], [T.RGBAFormat, T.UnsignedByteType]);
+
+  edit(mapped(3,20));
+  assert.equal(m.normalMap, a);
+  assert.equal(view.get(4).material, m);
+  assert.equal(view.get(5).material, m);
+  edit(mapped(3,20));
+  edit(mapped(3,21));
+  assert.equal(m.normalMap, b);
+  edit(remove(20));
+  assert.deepEqual(drops, ['a']);
+  edit(Buffer.from(plain));
+  assert.equal(m.normalMap, null);
+  edit(Buffer.from(plain));
+  edit(mapped(3,21));
+  assert.deepEqual(versions.slice(1), [0,1,1,1,1,2,2,3]);
+  assert.equal(a.version, 1);
+  assert.equal(view.get(3), m);
+  view.dispose();
+  assert.deepEqual(drops.sort(), ['a','b','m']);
+  assert.equal(view.stats.liveObjects, 0);
 });

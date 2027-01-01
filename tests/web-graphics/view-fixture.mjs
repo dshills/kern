@@ -3,6 +3,7 @@
 import * as T from 'three/webgpu';
 import {createSceneView} from '../../examples/web-graphics/scene-view.mjs';
 import {selectRenderer} from '../../examples/web-graphics/renderer.mjs';
+export {normalMaps} from './normal-fixture.mjs';
 
 const size = 256;
 function check(ok, message) {

@@ -16,6 +16,20 @@ function makeGeometry({vertices, indices, stride = 6}) {
   return geometry;
 }
 
+// The decoder has already put the rows of every level in upload order.
+function makeNormalMap({levels, width, height}) {
+  const texture = new T.DataTexture(levels[0].data, width, height, T.RGBAFormat, T.UnsignedByteType);
+  texture.mipmaps = levels;
+  texture.generateMipmaps = false;
+  texture.flipY = false;
+  texture.colorSpace = T.NoColorSpace;
+  texture.wrapS = texture.wrapT = T.RepeatWrapping;
+  texture.magFilter = T.LinearFilter;
+  texture.minFilter = T.LinearMipmapLinearFilter;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 // The host owns the original, preloaded GLB trees. Call this once all views
 // sharing the assets have been disposed. GLTFLoader may share a bitmap across
 // several texture objects, or a material across several meshes.
@@ -99,6 +113,10 @@ export function createSceneView(assets = new Map()) {
           material.color.fromArray(r.color);
           material.roughness = r.roughness;
           material.metalness = r.metalness;
+          const map = r.normalMap ? objects.get(r.normalMap) : null;
+          // Gaining or losing a map changes the shader. Swapping maps does not.
+          if (current && !material.normalMap !== !map) material.needsUpdate = true;
+          material.normalMap = map;
           objects.set(id, material);
           counters.materialUpdates++;
           break;
@@ -159,6 +177,9 @@ export function createSceneView(assets = new Map()) {
         case 12:
           current.instanceMatrix.array.set(r.matrices);
           batches.add(current);
+          break;
+        case 15:
+          objects.set(id, makeNormalMap(r));
           break;
         default:
           throw Error(`Unknown scene opcode ${op}`);

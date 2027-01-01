@@ -33,7 +33,10 @@ export async function check(browser,modes=[]) {
       const result = await page.evaluate(mode => window.fixture.diagnostic(mode),mode);
       assert.deepEqual(errors,[]);
       assert.equal(result.backend,mode);
-      console.log(browser.version(),result);
+      const normals = await page.evaluate(mode => window.fixture.normalMaps(mode),mode);
+      assert.deepEqual(errors,[]);
+      assert.equal(normals.backend,mode);
+      console.log(browser.version(),result,normals);
       await page.close();
     }
   } finally {

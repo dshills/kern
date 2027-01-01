@@ -34,6 +34,17 @@ export function matrices(n, tick) {
   return Buffer.concat(Array.from({length: n}, (_, i) =>
     floats(1,0,0,0, 0,1,0,0, 0,0,1,0, i,tick,0,1)));
 }
+// A full chain whose red, green, blue and alpha bytes name the level, the wire
+// row, the column and a constant, so a test can recognize any misplaced texel.
+export function texture(id, width, height) {
+  const levels = [];
+  for (let level = 0, w = width, h = height;; level++, w = Math.max(1, Math.floor(w/2)), h = Math.max(1, Math.floor(h/2))) {
+    levels.push(Buffer.from(Array.from({length: w*h}, (_, i) => [level, Math.floor(i/w), i%w, 200]).flat()));
+    if (w === 1 && h === 1) break;
+  }
+  return record(15, id, words(width, height, 1), ...levels);
+}
+export const mapped = (id, map) => record(16, id, floats(1,0.5,0, 0.25,0), words(map));
 export function writerFrame(tick, pickId = 0) {
   switch (tick) {
     case 0: return frame(

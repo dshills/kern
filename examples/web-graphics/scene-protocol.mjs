@@ -2,6 +2,7 @@
 // Number even at the largest u32 counts. Never narrow a range with bit ops.
 export const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_COUNT = 65535, NONE = 0xffffffff;
+const MAX_TEXTURE_SIZE = 8192; // WebGPU's default limit for a 2D texture
 const u32 = x => Number.isInteger(x) && x >= 0 && x <= NONE;
 const finite = x => Number.isFinite(x) && Number.isFinite(Math.fround(x));
 const unit = v => Math.abs(Math.hypot(...v) - 1) <= 0.001;
@@ -180,11 +181,39 @@ function decodeRecord(view, start, end, op, id) {
       }
       return {op:2, id, vertices, indices, stride};
     }
-    case 3: {
-      size(36);
-      const r = {op, id, color: color(), roughness: number(), metalness: number()};
+    case 3:
+    case 16: {
+      size(op === 3 ? 36 : 40);
+      const r = {op:3, id, color: color(), roughness: number(), metalness: number()};
       require(fraction(r.roughness) && fraction(r.metalness), 'Invalid material');
+      r.normalMap = op === 16 ? word() : 0;
+      require(op === 3 || r.normalMap, 'Missing normal map');
       return r;
+    }
+    case 15: {
+      require(end - start >= 28, 'Missing texture header');
+      const width = word(), height = word(), format = word();
+      require(width && height && width <= MAX_TEXTURE_SIZE && height <= MAX_TEXTURE_SIZE, 'Invalid texture dimensions');
+      require(format === 1, 'Unknown texture format');
+      const levels = [];
+      let total = 0;
+      for (let w = width, h = height;; w = Math.max(1, w >> 1), h = Math.max(1, h >> 1)) {
+        levels.push({width: w, height: h});
+        total += w * h * 4;
+        if (w === 1 && h === 1) break;
+      }
+      size(28 + total);
+      // Row 0 of the wire image is the top, at v = 1. Graphics APIs put the
+      // first uploaded row at v = 0, so copy every level bottom row first.
+      for (const level of levels) {
+        const row = level.width * 4;
+        level.data = new Uint8Array(row * level.height);
+        for (let y = level.height - 1; y >= 0; y--) {
+          level.data.set(new Uint8Array(view.buffer, view.byteOffset + cursor, row), y * row);
+          cursor += row;
+        }
+      }
+      return {op, id, width, height, levels, byteLength: total};
     }
     case 4:
     case 5: {
@@ -232,8 +261,19 @@ function decodeRecord(view, start, end, op, id) {
   }
 }
 
+// Check the final state of a frame, since either a geometry or a material may
+// be replaced on its own. Tangents are optional, the shader can derive them.
+function validateMaps(objects, offset) {
+  for (const r of objects.values()) {
+    if ((r.op === 4 || r.op === 5) && objects.get(r.material).normalMap && objects.get(r.geometry).stride < 8) {
+      fail('Normal map requires UVs', offset, r.id);
+    }
+  }
+}
+
 function payload(r) {
   if (r?.op === 2) return r.vertices.byteLength + r.indices.byteLength;
+  if (r?.op === 15) return r.byteLength;
   return r?.matrices?.byteLength ?? 0;
 }
 
@@ -274,12 +314,12 @@ export class SceneRegistry {
       references = new Map(references);
     }
     function ref(r, delta) {
-      for (const id of [r.parent, r.geometry, r.material]) {
+      for (const id of [r.parent, r.geometry, r.material, r.normalMap]) {
         if (id) references.set(id, (references.get(id) ?? 0) + delta);
       }
     }
 
-    let offset = 16, worldChanged = false;
+    let offset = 16, worldChanged = false, resourcesChanged = false;
     for (let i = 0; i < count; i++) {
       if (offset + 16 > bytes.length) fail('Truncated record', offset);
       const wireOp = view.getUint32(offset, true), length = view.getUint32(offset + 4, true);
@@ -322,6 +362,8 @@ export class SceneRegistry {
             (objects.get(r.geometry)?.op !== 2 || objects.get(r.material)?.op !== 3)) {
           fail('Invalid mesh resources', offset, id);
         }
+        if (r.normalMap && objects.get(r.normalMap)?.op !== 15) fail('Invalid normal map', offset, id);
+        if (op >= 2 && op <= 5) resourcesChanged = true;
         if (op === 9) {
           if (camera && camera.id !== id) fail('Camera ID changed', offset, id);
           camera = r;
@@ -330,6 +372,7 @@ export class SceneRegistry {
         if (op === 5) worldChanged = true;
         retainedBytes += payload(r) - payload(prior);
         if (retainedBytes > 64 * 1024 * 1024) fail('Retained payload limit exceeded', offset, id);
+        if (prior) ref(prior, -1);
         ref(r, 1);
         objects.set(id, r);
       }
@@ -338,6 +381,7 @@ export class SceneRegistry {
     }
     if (offset !== bytes.length) fail('Trailing scene bytes', offset);
     if (!camera) fail('Missing active camera', offset);
+    if (resourcesChanged) validateMaps(objects, offset);
     if (worldChanged) validateWorld(objects, this.objects, offset);
 
     return {records, bytes: bytes.length, commit: () => {

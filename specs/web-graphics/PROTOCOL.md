@@ -143,7 +143,7 @@ op 2 or 13 for hosts without op 14.
 ## Normal textures
 
 An op 15 record is exactly 28 bytes plus its mip chain. Width and height are
-positive texel counts. Format 1 is the only format: linear RGBA8, four bytes
+positive texel counts of at most 8192 each. Format 1 is the only format: linear RGBA8, four bytes
 per texel in R, G, B, A order, never decoded as sRGB. The chain holds every
 level, from level 0 at the full size through 1 × 1, without gaps. Each
 next dimension is max(1, floor(d / 2)), as in [`std/texture`](../../std/texture.kern).

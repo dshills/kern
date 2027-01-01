@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {encodeInput, SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
 import {openScene} from '../../examples/web-graphics/scene-session.mjs';
 import {camera, triangle, material, transform, record, frame, words, floats,
-  matrices, vectors, writerFrame} from './protocol-fixtures.mjs';
+  matrices, vectors, writerFrame, texture, mapped} from './protocol-fixtures.mjs';
 
 function setup(bytes = writerFrame(0)) {
   const r = new SceneRegistry({assets: [1]});
@@ -26,6 +26,9 @@ function reject(r, bytes, description) {
   assert.equal(r.camera, camera);
   assert.equal(r.retainedBytes, retainedBytes);
 }
+
+// The op 13 record of a frame that replaces geometry 2, without its header.
+const uvGeometry = [writerFrame(6).subarray(16)];
 
 test('independent checked-in byte vectors', () => {
   const saved = JSON.parse(readFileSync(new URL('protocol-vectors.json', import.meta.url)));
@@ -314,4 +317,95 @@ test('a changed ancestor or batch revalidates the composed instance even after a
   r.stage(frame(record(12,5,words(1),matrices(1,0)), scale)).commit();
   reject(r, frame(update));
   reject(r, frame(changed(scale,8,40),update));
+});
+
+test('texture chains are complete, owned and stored bottom row first', () => {
+  const r = setup();
+  const initial = r.retainedBytes;
+  // Level 0 is odd and not square, so both floor halving and the 1-texel
+  // clamp of the shorter axis matter: 5x3, 2x1, 1x1.
+  const bytes = frame(texture(20,5,3));
+  assert.equal(bytes.length, 16 + 28 + 4*(15+2+1));
+  const tx = r.stage(bytes);
+  bytes.fill(0);
+  tx.commit();
+  const t = r.objects.get(20);
+  assert.deepEqual(t.levels.map(l => [l.width,l.height,l.data.length]), [[5,3,60],[2,1,8],[1,1,4]]);
+  for (const [level, {width,height,data}] of t.levels.entries()) {
+    for (let i = 0; i < width*height; i++) {
+      assert.deepEqual([...data.subarray(4*i,4*i+4)], [level, height-1-Math.floor(i/width), i%width, 200]);
+    }
+  }
+  assert.equal(r.retainedBytes, initial + 72);
+  r.stage(frame(record(11,20))).commit();
+  assert.equal(r.retainedBytes, initial);
+  reject(r, frame(texture(20,5,3)), 'retired ID');
+  for (const [w,h,n] of [[1,1,1],[8192,1,14],[1,8192,14],[7,64,7]]) {
+    assert.equal(r.stage(frame(texture(21,w,h))).records[0].levels.length, n);
+  }
+});
+
+test('malformed textures are rejected before allocation', () => {
+  const r = setup();
+  const good = texture(20,4,2);
+  for (const [at, value, error] of [
+    [16,0,/dimensions/], [20,0,/dimensions/], [16,8193,/dimensions/], [20,0xffffffff,/dimensions/],
+    [16,5,/record size/], [16,2,/record size/], [20,4,/record size/],
+    [24,0,/format/], [24,2,/format/], [12,1,/header/], [8,0,/header/],
+  ]) {
+    const bad = frame(changed(good,at,value));
+    assert.throws(() => r.stage(bad), error, `${at}: ${value}`);
+    reject(r, bad);
+  }
+  const pixels = good.subarray(28);
+  for (const payload of [Buffer.alloc(0), pixels.subarray(0,32), pixels.subarray(0,-4), Buffer.concat([pixels,words(0)])]) {
+    reject(r, frame(record(15,20,words(4,2,1),payload)));
+  }
+  reject(r, frame(record(15,20,words(4,2))));
+  reject(r, frame(good,good), 'immutable');
+  reject(r, frame(changed(good,8,3)), 'a material ID');
+});
+
+test('normal-mapped materials count references through replacement and removal', () => {
+  const r = setup(writerFrame(0));
+  const a = texture(20,2,2), b = texture(21,2,2);
+  r.stage(frame(a,b,...uvGeometry,mapped(3,20))).commit();
+  assert.equal(r.objects.get(3).op, 3);
+  assert.equal(r.objects.get(3).normalMap, 20);
+  reject(r, frame(record(11,20)), 'in use');
+  for (const map of [0,2,3,99]) reject(r, frame(mapped(3,map)), `map ${map}`);
+  reject(r, frame(changed(mapped(3,20),0,3)), 'op 3 size');
+  reject(r, frame(changed(material,0,16)), 'op 16 size');
+  reject(r, frame(changed(mapped(3,20),28,2,true)), 'roughness');
+  // Repeating a map must not leak a count, and the last user decides.
+  r.stage(frame(mapped(3,20),mapped(3,20),mapped(30,20))).commit();
+  r.stage(frame(mapped(3,21))).commit();
+  reject(r, frame(record(11,20)), 'second user');
+  r.stage(frame(record(11,30),record(11,20))).commit();
+  reject(r, frame(record(11,21)));
+  reject(r, frame(record(11,21),material), 'removed before it was released');
+  r.stage(frame(material,record(11,21))).commit();
+  assert.equal(r.objects.get(3).normalMap, 0);
+  assert.ok(!r.objects.has(20) && !r.objects.has(21));
+  reject(r, frame(mapped(3,20)));
+});
+
+test('mapped meshes and batches need UVs in the final state of a frame', () => {
+  // ID 4 is a mesh and ID 5 a batch. Check either one on its own.
+  for (const drop of [[], [4], [5]]) {
+    const r = setup(writerFrame(0));
+    r.stage(frame(texture(20,1,1), ...drop.map(id => record(11,id)))).commit();
+    assert.throws(() => r.stage(frame(mapped(3,20))), {message:/requires UVs/, id:drop[0] === 4 ? 5 : 4});
+    reject(r, frame(mapped(3,20)));
+    // The order within the frame does not matter, only the result does.
+    r.stage(frame(mapped(3,20),...uvGeometry)).commit();
+    reject(r, frame(triangle));
+    r.stage(writerFrame(7)).commit();
+    r.stage(frame(triangle,material)).commit();
+    r.stage(frame(mapped(3,20),material)).commit();
+    // Unused, or used only by a plain mesh, neither needs the other.
+    r.stage(frame(mapped(30,20))).commit();
+    reject(r, frame(record(4,31,words(0,2,30))));
+    reject(r, frame(record(5,31,words(0,2,30,1),matrices(1,0))));
+  }
 });
