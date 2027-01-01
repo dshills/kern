@@ -125,11 +125,12 @@ time, X, Y, closing rate, predicted outcome and sample spacing.
 The desktop and touch controls use the same input channel.
 
 [Kern projection](projection.kern) maps the ship, predicted path and
-contact point to HUD coordinates. The host passes the active camera and
-CSS viewport to a single ORBP batch through the same scene_step export.
-The projection uses its own scratch page in the flight instance and leaves
-the ORB1 simulation state untouched. The host draws the resulting markers
-on the overlay canvas.
+contact point to HUD coordinates and computes the diagnostic renderers'
+`viewProjection` matrices via `std/linalg`. The host passes the active
+camera and viewport to an `ORBP` or `ORBM` request through the same
+`scene_step` export. Both share one pre-reserved scratch page in the
+flight instance and leave the ORB1 simulation state untouched. The host
+draws the resulting markers on the overlay canvas.
 
 The renderer builds its own solar cells, foil, thermal blankets and
 reflection environment. [The sky shader](sky.mjs) intersects each view

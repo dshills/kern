@@ -1,4 +1,6 @@
 module orbital
+import "std/geometry"
+import "std/linalg"
 import "std/scene"
 
 // Pure perspective 3D-to-screen projection matching Three.js PerspectiveCamera
@@ -61,6 +63,11 @@ struct Projected {
     ndc_y: f32
     ndc_z: f32
     flags: u32
+}
+
+struct ViewProjection {
+    m: [16]f32
+    valid: bool
 }
 
 func proj_finite64(x: f64) -> bool { return x - x == 0.0f64 }
@@ -269,4 +276,75 @@ func project_points(p: view[Projector], world: view[]scene.Vec3, dst: edit[]Proj
         dst[i] = project_point(p, world[i])
     }
     return n
+}
+
+// Column-major 4x4 view-projection matrix computed in f64 via std/linalg.
+// Matches the host camera framing (including portrait aspect-fit zoom) with
+// explicit WebGPU [0, 1] or WebGL [-1, 1] clip depth.
+func view_projection_matrix(cam: Camera, vp: Viewport, ndc_mode: u32) -> Result[linalg.Mat4, linalg.Error] {
+    if ndc_mode != clip_ndc_webgpu && ndc_mode != clip_ndc_webgl {
+        return Err(linalg.Error.Degenerate)
+    }
+    if !scene.finite3(cam.eye) || !scene.finite3(cam.target) || !scene.finite3(cam.up) {
+        return Err(linalg.Error.NonFinite)
+    }
+    if !scene.finite(cam.fov) || !scene.finite(cam.near) || !scene.finite(cam.far) {
+        return Err(linalg.Error.NonFinite)
+    }
+    if !scene.finite(cam.aspect) || !scene.finite(cam.zoom) {
+        return Err(linalg.Error.NonFinite)
+    }
+    if !scene.finite(vp.width) || !scene.finite(vp.height) {
+        return Err(linalg.Error.NonFinite)
+    }
+    if cam.aspect < 0.0f32 || cam.zoom < 0.0f32 || vp.width < 0.0f32 || vp.height < 0.0f32 {
+        return Err(linalg.Error.Degenerate)
+    }
+
+    var aspect: f64 = f64(cam.aspect)
+    if cam.aspect == 0.0f32 {
+        if !(vp.width > 0.0f32 && vp.height > 0.0f32) { return Err(linalg.Error.Degenerate) }
+        aspect = f64(vp.width) / f64(vp.height)
+    }
+    var zoom: f64 = f64(cam.zoom)
+    if cam.zoom == 0.0f32 { zoom = aspect_fit_zoom(aspect) }
+    if !proj_finite64(aspect) || !proj_finite64(zoom) { return Err(linalg.Error.NonFinite) }
+    if !(aspect > 0.0f64 && zoom > 0.0f64) { return Err(linalg.Error.Degenerate) }
+
+    eye := geometry.vec3(f64(cam.eye.x), f64(cam.eye.y), f64(cam.eye.z))
+    target := geometry.vec3(f64(cam.target.x), f64(cam.target.y), f64(cam.target.z))
+    up := geometry.vec3(f64(cam.up.x), f64(cam.up.y), f64(cam.up.z))
+    view_mat := linalg.Mat4.look_at(eye, target, up)?
+
+    var proj: linalg.Mat4 = zero()
+    if ndc_mode == clip_ndc_webgpu {
+        proj = linalg.Mat4.perspective_zo(f64(cam.fov), aspect, f64(cam.near), f64(cam.far))?
+    } else {
+        proj = linalg.Mat4.perspective_no(f64(cam.fov), aspect, f64(cam.near), f64(cam.far))?
+    }
+    if zoom != 1.0f64 {
+        proj = linalg.Mat4.scaling(geometry.vec3(zoom, zoom, 1.0f64)).mul(proj)
+        if !proj.is_finite() { return Err(linalg.Error.NonFinite) }
+        if !(proj.m[0usize] > 0.0f64 && proj.m[5usize] > 0.0f64) { return Err(linalg.Error.Degenerate) }
+    }
+
+    mat := proj.mul(view_mat)
+    if !mat.is_finite() { return Err(linalg.Error.NonFinite) }
+    return Ok(mat)
+}
+
+func make_view_projection(cam: Camera, vp: Viewport, ndc_mode: u32) -> ViewProjection {
+    var invalid: ViewProjection = zero()
+    match view_projection_matrix(cam, vp, ndc_mode) {
+        Ok(mat) => {
+            var dst: [16]f32 = zero()
+            for i in 0usize..16usize {
+                v := f32(mat.m[i])
+                if !scene.finite(v) { return invalid }
+                dst[i] = v
+            }
+            return ViewProjection { m: dst, valid: true }
+        }
+        Err(err) => return invalid
+    }
 }

@@ -22,11 +22,12 @@ after(() => browser?.close());
 // Uploads are geometry and instances. Uniforms count separately in WebGPU.
 function instrument() {
   const calls = window.calls = {draws:0,instances:0,triangles:0,uploads:0,bytes:0,buffers:0,
-    uniformWrites:0,uniformBytes:0,uniformBuffers:0,textures:0,pipelines:0,submits:0,contexts:[]};
+    uniformWrites:0,uniformBytes:0,uniformBuffers:0,textures:0,pipelines:0,submits:0,wasmGrows:0,contexts:[]};
   function watch(prototype, name, note) {
     const original = prototype[name];
     prototype[name] = function(...args) { note(...args); return original.apply(this,args); };
   }
+  watch(WebAssembly.Memory.prototype,'grow',pages => { if (Number(pages) > 0) calls.wasmGrows++; });
   function drawn(count, instances) {
     calls.draws++;
     calls.instances += instances;
@@ -198,16 +199,32 @@ for (const backend of ['webgl2','webgpu']) {
         if (r.op === 5) { bytes += r.matrices.byteLength; buffers++; }
       }
     }
-    const before = await page.evaluate(() => ({...calls}));
+    const before = await page.evaluate(() => {
+      const vpCalls = window.vpCalls = [];
+      const ext = diagnostic.session.extension;
+      const original = ext.viewProjection;
+      ext.viewProjection = function(camera, viewport, options) {
+        vpCalls.push(options?.ndcMode);
+        return original.call(this,camera,viewport,options);
+      };
+      return {...calls,memoryBytes:diagnostic.session.memoryBytes};
+    });
     assert.equal(before.bytes,bytes);
     assert.equal(before.uploads,buffers);
     assert.equal(before.buffers,buffers);
+    assert.equal(before.wasmGrows,2,'single flight session grows once for extension and once for scene storage');
     const steps = [command(3),...burn(0,60),command(7),...burn(32|4,19)];
     const {summary} = await advance(page,steps);
     assert.ok(summary.ticks > 200);
-    const now = await page.evaluate(() => ({...calls,reported:diagnostic.stats,own:{...diagnostic.renderer.uploads}}));
+    const now = await page.evaluate(() => ({...calls,memoryBytes:diagnostic.session.memoryBytes,
+      vpCalls:window.vpCalls,reported:diagnostic.stats,own:{...diagnostic.renderer.uploads}}));
     for (const key of Object.keys(expected)) assert.equal(now[key]-before[key],steps.length*expected[key],key);
-    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','pipelines']) assert.equal(now[key],before[key],key);
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','pipelines','wasmGrows','memoryBytes']) {
+      assert.equal(now[key],before[key],key);
+    }
+    const expectedNdc = backend === 'webgpu' ? 0 : 1;
+    assert.equal(now.vpCalls.length,steps.length,'Kern viewProjection runs once per rendered frame');
+    assert.ok(now.vpCalls.every(mode => mode === expectedNdc),'expected NDC mode '+expectedNdc);
     assert.deepEqual(now.own,{count:now.uploads,bytes:now.bytes});
     const gpu = backend === 'webgpu', uniforms = gpu ? 256*(1+expected.draws) : 0;
     assert.equal(now.uniformWrites-before.uniformWrites,gpu ? steps.length : 0);

@@ -12,6 +12,8 @@ import {
   CLIP_INVALID,
   CLIP_NEAR,
   CLIP_VISIBLE,
+  MATRIX_MAGIC,
+  MATRIX_VERSION,
   NDC_WEBGL,
   NDC_WEBGPU,
   PROJ_MAGIC,
@@ -20,6 +22,9 @@ import {
   openProjector as attachProjector,
 } from '../../../examples/web-graphics/orbital/projection.mjs';
 import {plot} from '../../../examples/web-graphics/orbital/plot.mjs';
+import * as diagnosticScene from '../../../examples/web-graphics/orbital/diagnostic/scene.mjs';
+import {createRenderer as createDiagnosticWebGL} from '../../../examples/web-graphics/orbital/diagnostic/renderer.mjs';
+import {createRenderer as createDiagnosticWebGPU} from '../../../examples/web-graphics/orbital/diagnostic/webgpu.mjs';
 
 // Exercise the exact Three.js copy installed for the host, without a DOM or GPU.
 const require = createRequire(new URL('../../../examples/web-graphics/package.json', import.meta.url));
@@ -394,4 +399,203 @@ test('plot.mjs renders HUD using compiled Kern projector without Three.js', () =
     projector.dispose();
     session.dispose();
   }
+});
+
+function threeViewProjection(cam) {
+  return new T.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).elements;
+}
+
+function applyMat4Ndc(m, p) {
+  const x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+  const y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+  const z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+  const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+  return [x / w, y / w, z / w];
+}
+
+for (const target of ['wasm32', 'wasm64']) {
+  test(`ORBM viewProjection parity against Three.js and ORBP across live Orbital flights (${target})`, () => {
+    const bytes = loadWasm(target);
+    const session = openScene(bytes, {target, profile: 'ORB1', createExtension: attachProjector});
+    const projector = session.extension;
+    const control = openScene(bytes, {target, profile: 'ORB1'});
+    const initialBytes = session.memoryBytes;
+    assert.equal(initialBytes, control.memoryBytes + 65536);
+
+    const reused = new Float32Array(16);
+    const viewports = [
+      {width: 1440, height: 900},
+      {width: 640, height: 400},
+      {width: 800, height: 800},
+      {width: 300, height: 480},
+      {width: 1023, height: 617},
+    ];
+    let checked = 0;
+    try {
+      for (const vp of viewports) {
+        for (const mission of [0, 1, 2, 3]) {
+          const init = {width: vp.width, height: vp.height, delta: 0, controls: {cmd: 10 + mission, jet: 0}};
+          session.step(init).commit();
+          control.step(init).commit();
+          assert.deepEqual(session.summary, control.summary);
+
+          const startCmd = mission === 3 ? 2 : 3;
+          const run = {width: vp.width, height: vp.height, delta: 0.1, controls: {cmd: startCmd, jet: 0}};
+          session.step(run).commit();
+          control.step(run).commit();
+
+          for (const camCmd of [5, 6, 7]) {
+            const frame = {width: vp.width, height: vp.height, delta: 0.1, controls: {cmd: camCmd, jet: 0}};
+            session.step(frame).commit();
+            control.step(frame).commit();
+            assert.deepEqual(session.summary, control.summary);
+
+            const rec = session.registry.camera;
+            const t = session.summary;
+            for (const ndcMode of [NDC_WEBGPU, NDC_WEBGL]) {
+              const {camera} = makeThreeCamera({...rec, aspect: 0, zoom: 0}, vp, ndcMode);
+              const ref = threeViewProjection(camera);
+              const mat = projector.viewProjection(rec, vp, {ndcMode});
+              const outMat = projector.viewProjection(rec, vp, {ndcMode, out: reused});
+              assert.equal(outMat, reused);
+              assert.deepEqual(outMat, mat);
+              for (let i = 0; i < 16; i++) {
+                assertClose(mat[i], ref[i], Math.max(1e-5, Math.abs(ref[i]) * 1e-5),
+                  `${target} m=${mission} cam=${camCmd} mode=${ndcMode} idx=${i}`);
+              }
+              const ref32 = Float32Array.from(ref);
+              const probes = [[0, 0, 0], [t.x, t.y, t.z]];
+              const proj = projector.project(rec, vp, probes, {ndcMode});
+              for (let k = 0; k < probes.length; k++) {
+                if (!proj[k].visible) continue;
+                const [nx, ny, nz] = applyMat4Ndc(mat, probes[k]);
+                const [rx, ry, rz] = applyMat4Ndc(ref32, probes[k]);
+                assertClose(nx, rx, 1e-5, `f32 mat ndcX match k=${k}`);
+                assertClose(ny, ry, 1e-5, `f32 mat ndcY match k=${k}`);
+                assertClose(nz, rz, 1e-5, `f32 mat ndcZ match k=${k}`);
+                // Narrowing combined viewProjection to f32 loses a few bits when
+                // projecting the ship origin 7 cm from the Scope eye at z=250 m.
+                const orbpTol = k === 1 && camCmd === 6 ? 2e-4 : 1e-5;
+                assertClose(nx, proj[k].ndcX, orbpTol, `ORBP ndcX match k=${k}`);
+                assertClose(ny, proj[k].ndcY, orbpTol, `ORBP ndcY match k=${k}`);
+                assertClose(nz, proj[k].ndcZ, orbpTol, `ORBP ndcZ match k=${k}`);
+              }
+              checked++;
+            }
+          }
+        }
+      }
+      assert.equal(session.memoryBytes, initialBytes, 'shared session memory must not grow');
+      assert.ok(checked === viewports.length * 4 * 3 * 2);
+    } finally {
+      control.dispose();
+      session.dispose();
+      assert.throws(() => projector.viewProjection({}, {}, {}), /Disposed/);
+    }
+  });
+}
+
+test('ORBM viewProjection matches across wasm32/wasm64, FOV sweep, explicit aspect/zoom, and rejects bad inputs', () => {
+  const p32 = openProjector(loadWasm('wasm32'), {target: 'wasm32', maxPoints: 1});
+  const p64 = openProjector(loadWasm('wasm64'), {target: 'wasm64', maxPoints: 1});
+  try {
+    const fovs = [0.02, 0.35, 0.68, 0.9, Math.PI / 2, 2.4, 3.05];
+    const viewports = [{width: 640, height: 400}, {width: 300, height: 480}];
+    for (const ndcMode of [NDC_WEBGPU, NDC_WEBGL]) {
+      for (const vp of viewports) {
+        for (const fov of fovs) {
+          const spec = {
+            eye: [3.2, 2.4, 12.0],
+            target: [-0.5, 0.25, -4.0],
+            up: [0, 1, 0],
+            fov,
+            near: 0.025,
+            far: 2000,
+          };
+          const m32 = p32.viewProjection(spec, vp, {ndcMode});
+          const m64 = p64.viewProjection(spec, vp, {ndcMode});
+          assert.deepEqual(m64, m32, 'wasm32 and wasm64 viewProjection match bit-for-bit');
+          const {camera} = makeThreeCamera({...spec, aspect: 0, zoom: 0}, vp, ndcMode);
+          const ref = threeViewProjection(camera);
+          for (let i = 0; i < 16; i++) {
+            assertClose(m32[i], ref[i], Math.max(1e-5, Math.abs(ref[i]) * 1e-5), `fov=${fov} i=${i}`);
+          }
+        }
+      }
+    }
+
+    // Explicit aspect without viewport works (both portrait auto-zoom and explicit zoom).
+    for (const [aspect, zoom] of [[0.625, 0], [1.6, 1.25]]) {
+      const spec = {
+        eye: [8, 6, 16], target: [0, 0, 0], up: [0, 1, 0],
+        fov: 0.9, near: 0.025, far: 2000, aspect, zoom,
+      };
+      const mat = p32.viewProjection(spec, undefined, {ndcMode: NDC_WEBGL});
+      const {camera} = makeThreeCamera(spec, {width: 1, height: 1}, NDC_WEBGL);
+      const ref = threeViewProjection(camera);
+      for (let i = 0; i < 16; i++) {
+        assertClose(mat[i], ref[i], Math.max(1e-5, Math.abs(ref[i]) * 1e-5), `explicit aspect=${aspect} i=${i}`);
+      }
+    }
+
+    // Invalid and degenerate camera/viewport inputs are rejected cleanly.
+    const goodCam = {eye: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 0.9, near: 0.025, far: 2000};
+    const goodVp = {width: 640, height: 400};
+    assert.throws(() => p32.viewProjection({...goodCam, fov: 0}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, fov: Math.PI}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, near: 0}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, near: 10, far: 10}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, up: [0, 0, 0]}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, eye: [0, 0, 0], target: [0, 0, 0]}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, eye: [0, 0, 0], target: [0, 10, 0], up: [0, 1, 0]}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, aspect: -1}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, zoom: -1}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection({...goodCam, eye: [NaN, 0, 0]}, goodVp), /status -2/);
+    assert.throws(() => p32.viewProjection(goodCam, {width: 0, height: 400}), /status -2/);
+    assert.throws(() => p32.viewProjection(goodCam, {width: 640, height: -1}), /status -2/);
+    assert.throws(() => p32.viewProjection(goodCam, goodVp, {ndcMode: 2}), /status -2/);
+    assert.throws(() => p32.viewProjection(goodCam, goodVp, {out: new Float32Array(8)}), TypeError);
+    assert.throws(() => p32.viewProjection(goodCam, goodVp, {out: new Array(16)}), TypeError);
+  } finally {
+    p32.dispose();
+    p64.dispose();
+  }
+
+  // Raw ORBM wire checks: capacity (-1), success (80), reserved words (-2).
+  const bytes = loadWasm('wasm32');
+  const lib = openLibrary(bytes, {scene_step: ['usize', 'usize', 'usize', 'u32']}, 'wasm32', {scene_step: 'i32'});
+  const state = lib.reserve(16 + 128 + 96);
+  const input = state + 16;
+  const output = input + 128;
+  const iv = new DataView(lib.view(input, 128, 16).buffer, input, 128);
+  iv.setUint32(0, MATRIX_MAGIC, true);
+  iv.setUint32(4, MATRIX_VERSION, true);
+  iv.setUint32(8, NDC_WEBGL, true);
+  iv.setUint32(12, 0, true);
+  iv.setFloat32(16, 0, true); iv.setFloat32(20, 0, true); iv.setFloat32(24, 10, true);
+  iv.setFloat32(28, 0, true); iv.setFloat32(32, 0, true); iv.setFloat32(36, 0, true);
+  iv.setFloat32(40, 0, true); iv.setFloat32(44, 1, true); iv.setFloat32(48, 0, true);
+  iv.setFloat32(52, 0.9, true); iv.setFloat32(56, 0.025, true); iv.setFloat32(60, 2000, true);
+  iv.setFloat32(64, 0, true); iv.setFloat32(68, 0, true);
+  iv.setFloat32(72, 640, true); iv.setFloat32(76, 400, true);
+  assert.equal(lib.call('scene_step', state, input, output, 64), -1);
+  assert.equal(lib.call('scene_step', state, input, output, 80), 80);
+  const ov = new DataView(lib.view(output, 80, 16).buffer, output, 80);
+  assert.equal(ov.getUint32(0, true), MATRIX_MAGIC);
+  assert.equal(ov.getUint32(4, true), MATRIX_VERSION);
+  assert.equal(ov.getUint32(8, true), 80);
+  assert.equal(ov.getUint32(12, true), NDC_WEBGL);
+  iv.setUint32(12, 1, true);
+  assert.equal(lib.call('scene_step', state, input, output, 80), -2);
+  iv.setUint32(12, 0, true);
+  iv.setUint32(80, 1, true);
+  assert.equal(lib.call('scene_step', state, input, output, 80), -2);
+});
+
+test('diagnostic renderers drop JS viewProjection and require the Kern projector', async () => {
+  assert.equal('viewProjection' in diagnosticScene, false);
+  const sceneSource = readFileSync(new URL('../../../examples/web-graphics/orbital/diagnostic/scene.mjs', import.meta.url), 'utf8');
+  assert.ok(!sceneSource.includes('Math.tan'), 'diagnostic/scene.mjs must not compute projection math in JS');
+  assert.throws(() => createDiagnosticWebGL({}), /Kern projector/);
+  await assert.rejects(() => createDiagnosticWebGPU({}), /Kern projector/);
 });

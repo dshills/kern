@@ -8,6 +8,9 @@ const proj_max_points: u32 = 1024u32
 const proj_header_bytes: u32 = 96u32
 const proj_output_header_bytes: u32 = 16u32
 const proj_output_stride: u32 = 24u32
+const matrix_magic: u32 = 1296192079u32 // ORBM
+const matrix_version: u32 = 1u32
+const matrix_output_bytes: u32 = 80u32
 struct App { flight: Flight; jet: u32; cmd: u32 }
 
 func draw(s: edit[scene.Writer], frame: view[scene.Frame], app: edit[App]) -> Result[(),scene.Error] {
@@ -60,6 +63,32 @@ func publish(output: RawPtr[u8], f: view[Flight]) {
     }
 }
 
+contract { requires "floats points to at least 20 aligned f32 values from a 96-byte camera header" }
+func read_camera(floats: RawPtr[f32]) -> Camera {
+    unsafe {
+        return Camera {
+            eye: scene.xyz(ptr_load(ptr_offset(floats,4isize)),ptr_load(ptr_offset(floats,5isize)),ptr_load(ptr_offset(floats,6isize))),
+            target: scene.xyz(ptr_load(ptr_offset(floats,7isize)),ptr_load(ptr_offset(floats,8isize)),ptr_load(ptr_offset(floats,9isize))),
+            up: scene.xyz(ptr_load(ptr_offset(floats,10isize)),ptr_load(ptr_offset(floats,11isize)),ptr_load(ptr_offset(floats,12isize))),
+            fov: ptr_load(ptr_offset(floats,13isize)),
+            near: ptr_load(ptr_offset(floats,14isize)),
+            far: ptr_load(ptr_offset(floats,15isize)),
+            aspect: ptr_load(ptr_offset(floats,16isize)),
+            zoom: ptr_load(ptr_offset(floats,17isize)),
+        }
+    }
+}
+
+contract { requires "floats points to at least 20 aligned f32 values from a 96-byte camera header" }
+func read_viewport(floats: RawPtr[f32]) -> Viewport {
+    unsafe {
+        return Viewport {
+            width: ptr_load(ptr_offset(floats,18isize)),
+            height: ptr_load(ptr_offset(floats,19isize)),
+        }
+    }
+}
+
 // ORBP batch projection codec. Keeps the five scene protocol exports unchanged
 // while exposing orbital's pure Kern 3D-to-screen projector to the HUD host.
 contract { requires "input points to at least 96 aligned bytes and output points to capacity aligned disjoint writable bytes" }
@@ -80,20 +109,8 @@ func project_step(input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
         c := ptr_addr(output)
         if !scene.valid_region(b,in_bytes) || !scene.disjoint(b,in_bytes,c,usize(capacity)) { return -2i32 }
         if capacity < out_bytes { return -1i32 }
-        cam := Camera {
-            eye: scene.xyz(ptr_load(ptr_offset(floats,4isize)),ptr_load(ptr_offset(floats,5isize)),ptr_load(ptr_offset(floats,6isize))),
-            target: scene.xyz(ptr_load(ptr_offset(floats,7isize)),ptr_load(ptr_offset(floats,8isize)),ptr_load(ptr_offset(floats,9isize))),
-            up: scene.xyz(ptr_load(ptr_offset(floats,10isize)),ptr_load(ptr_offset(floats,11isize)),ptr_load(ptr_offset(floats,12isize))),
-            fov: ptr_load(ptr_offset(floats,13isize)),
-            near: ptr_load(ptr_offset(floats,14isize)),
-            far: ptr_load(ptr_offset(floats,15isize)),
-            aspect: ptr_load(ptr_offset(floats,16isize)),
-            zoom: ptr_load(ptr_offset(floats,17isize)),
-        }
-        vp := Viewport {
-            width: ptr_load(ptr_offset(floats,18isize)),
-            height: ptr_load(ptr_offset(floats,19isize)),
-        }
+        cam := read_camera(floats)
+        vp := read_viewport(floats)
         proj := make_projector(cam,vp,ndc_mode)
         if !proj.valid { return -2i32 }
         out_words := ptr_cast[u32,u8](output)
@@ -120,6 +137,34 @@ func project_step(input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
     }
 }
 
+// ORBM view-projection matrix codec. Shares the 96-byte camera header layout
+// with ORBP and returns a 16-float column-major viewProjection matrix.
+contract { requires "input points to at least 96 aligned bytes and output points to capacity aligned disjoint writable bytes" }
+func view_projection_step(input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    unsafe {
+        words := ptr_cast[u32,u8](input)
+        floats := ptr_cast[f32,u8](input)
+        version := ptr_load(ptr_offset(words,1isize))
+        ndc_mode := ptr_load(ptr_offset(words,2isize))
+        reserved := ptr_load(ptr_offset(words,3isize))
+        if version != matrix_version || ndc_mode > clip_ndc_webgl || reserved != 0u32 { return -2i32 }
+        for i in 20usize..24usize {
+            if ptr_load(ptr_offset(words,isize(i))) != 0u32 { return -2i32 }
+        }
+        if capacity < matrix_output_bytes { return -1i32 }
+        cam := read_camera(floats)
+        vp := read_viewport(floats)
+        res := make_view_projection(cam,vp,ndc_mode)
+        if !res.valid { return -2i32 }
+        out_words := ptr_cast[u32,u8](output)
+        out_floats := ptr_cast[f32,u8](output)
+        header := [matrix_magic,matrix_version,matrix_output_bytes,ndc_mode]
+        ptr_store_seq(out_words,header)
+        ptr_store_seq(ptr_offset(out_floats,4isize),res.m)
+        return i32(matrix_output_bytes)
+    }
+}
+
 extern "C" func scene_version() -> u32 { return 3u32 }
 extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }
 extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
@@ -134,6 +179,7 @@ func step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u3
         words := ptr_cast[u32,u8](input)
         tag := ptr_load(words)
         if tag == proj_magic { return project_step(input,output,capacity) }
+        if tag == matrix_magic { return view_projection_step(input,output,capacity) }
         if capacity < 400u32 { return -1i32 }
         a := ptr_addr(state)
         n := size_of[App]()

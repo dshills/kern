@@ -2,7 +2,8 @@
 // The registry replaces a record whenever it changes, so record identity
 // tells us what to upload. An empty cache rebuilds everything, which is
 // also how a restored context recovers.
-import {MAX_SUNS, background, identity, viewProjection, collectLights, collectDraws} from './scene.mjs';
+import {NDC_WEBGL} from '../projection.mjs';
+import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const vertexSource = `#version 300 es
 layout(location=0) in vec3 position;
@@ -36,11 +37,13 @@ void main() {
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
 }`;
 
-export function createRenderer(canvas) {
+export function createRenderer(canvas, {projector} = {}) {
+  if (!projector?.viewProjection) throw Error('WebGL 2 diagnostic requires a Kern projector');
   const gl = canvas.getContext('webgl2',{alpha:false,antialias:true});
   if (!gl) throw Error('WebGL 2 is unavailable');
   let program, uniforms, geometry, nodes, single;
   const uploads = {count:0,bytes:0};
+  const vp = new Float32Array(16);
 
   function compile(type, source) {
     const shader = gl.createShader(type);
@@ -146,7 +149,8 @@ export function createRenderer(canvas) {
       gl.uniform3fv(uniforms.ambient,ambient);
       gl.uniform3fv(uniforms.toSun,toSun);
       gl.uniform3fv(uniforms.sun,sun);
-      gl.uniformMatrix4fv(uniforms.viewProjection,false,viewProjection(camera,width/height,-1));
+      gl.uniformMatrix4fv(uniforms.viewProjection,false,
+        projector.viewProjection(camera,{width,height},{ndcMode:NDC_WEBGL,out:vp}));
       sweep(objects);
       for (const {node,geometry,instances,world,worldNormal,albedo} of draws) {
         gl.bindVertexArray(syncNode(node,syncGeometry(geometry)).array);

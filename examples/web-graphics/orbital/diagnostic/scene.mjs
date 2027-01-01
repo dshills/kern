@@ -1,11 +1,11 @@
-// What both diagnostic backends draw: the lights, matrices and draw list of a
-// validated scene registry. Nothing here touches a graphics API.
+// What both diagnostic backends draw: the lights, node transforms and draw list
+// of a validated scene registry. Camera viewProjection comes from Kern via the
+// shared session extension. Nothing here touches a graphics API.
 export const MAX_SUNS = 4;
 export const background = [.13,.17,.23]; // sRGB. Dark hardware must still have an outline.
 
 export const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
-const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 const unit = v => v.map(x => x/Math.hypot(...v));
 
 function multiply(a, b) {
@@ -32,15 +32,6 @@ function normals(m) {
   const columns = [...cross(b,c),...cross(c,a),...cross(a,b)];
   const largest = Math.max(...columns.map(Math.abs));
   return columns.map(x => x/largest);
-}
-
-// The same framing as the Three.js host, which zooms out below square. Clip
-// depth runs from nearDepth to 1: WebGL starts at -1 and WebGPU at 0.
-export function viewProjection({eye, target, fov, near, far}, aspect, nearDepth) {
-  const z = unit(eye.map((v,i) => v-target[i])), x = unit(cross([0,1,0],z)), y = cross(z,x);
-  const view = [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,eye),-dot(y,eye),-dot(z,eye),1];
-  const f = Math.min(1,aspect)/Math.tan(fov/2), d = near-far;
-  return multiply([f/aspect,0,0,0, 0,f,0,0, 0,0,(far-nearDepth*near)/d,-1, 0,0,(1-nearDepth)*far*near/d,0],view);
 }
 
 export function collectLights(objects) {

@@ -6,6 +6,8 @@
 export const PROJ_MAGIC = 0x5042524f; // ORBP
 export const PROJ_VERSION = 1;
 export const PROJ_MAX_POINTS = 1024;
+export const MATRIX_MAGIC = 0x4d42524f; // ORBM
+export const MATRIX_VERSION = 1;
 export const NDC_WEBGPU = 0;
 export const NDC_WEBGL = 1;
 
@@ -19,6 +21,7 @@ export const CLIP_INVALID = 32;
 const HEADER_BYTES = 96;
 const OUT_HEADER_BYTES = 16;
 const OUT_STRIDE = 24;
+const MATRIX_OUT_BYTES = 80;
 
 export function cameraFromView(view) {
   const {camera, target} = view;
@@ -40,26 +43,18 @@ export function openProjector(library, {target = 'wasm32', maxPoints = 64} = {})
   }
   const stateBytes = 16;
   const inBytes = Math.ceil((HEADER_BYTES + maxPoints * 12) / 16) * 16;
-  const outBytes = Math.ceil((OUT_HEADER_BYTES + maxPoints * OUT_STRIDE) / 16) * 16;
+  const outBytes = Math.max(MATRIX_OUT_BYTES, Math.ceil((OUT_HEADER_BYTES + maxPoints * OUT_STRIDE) / 16) * 16);
   const offset = n => target === 'wasm64' ? BigInt(n) : n;
   const state = library.reserve(stateBytes + inBytes + outBytes);
   const input = state + offset(stateBytes);
   const output = state + offset(stateBytes + inBytes);
 
-  function project(camera, viewport, points, {ndcMode = NDC_WEBGPU} = {}) {
-    if (!library) throw Error('Disposed Orbital projector');
-    const flat = ArrayBuffer.isView(points) || (points.length > 0 && typeof points[0] === 'number');
-    const count = flat ? points.length / 3 : points.length;
-    if (!Number.isInteger(count) || count < 0 || count > maxPoints) {
-      throw RangeError('Invalid point count: ' + count);
-    }
-    const inBuf = library.view(input, inBytes, 16);
-    const iv = new DataView(inBuf.buffer, inBuf.byteOffset, HEADER_BYTES + count * 12);
+  function writeCameraHeader(iv, magic, version, ndcMode, word3, camera, viewport) {
     const up = camera.up ?? [0, 1, 0];
-    iv.setUint32(0, PROJ_MAGIC, true);
-    iv.setUint32(4, PROJ_VERSION, true);
+    iv.setUint32(0, magic, true);
+    iv.setUint32(4, version, true);
     iv.setUint32(8, ndcMode, true);
-    iv.setUint32(12, count, true);
+    iv.setUint32(12, word3, true);
     iv.setFloat32(16, camera.eye[0], true);
     iv.setFloat32(20, camera.eye[1], true);
     iv.setFloat32(24, camera.eye[2], true);
@@ -74,12 +69,24 @@ export function openProjector(library, {target = 'wasm32', maxPoints = 64} = {})
     iv.setFloat32(60, camera.far, true);
     iv.setFloat32(64, camera.aspect ?? 0, true);
     iv.setFloat32(68, camera.zoom ?? 0, true);
-    iv.setFloat32(72, viewport.width, true);
-    iv.setFloat32(76, viewport.height, true);
+    iv.setFloat32(72, viewport?.width ?? 0, true);
+    iv.setFloat32(76, viewport?.height ?? 0, true);
     iv.setUint32(80, 0, true);
     iv.setUint32(84, 0, true);
     iv.setUint32(88, 0, true);
     iv.setUint32(92, 0, true);
+  }
+
+  function project(camera, viewport, points, {ndcMode = NDC_WEBGPU} = {}) {
+    if (!library) throw Error('Disposed Orbital projector');
+    const flat = ArrayBuffer.isView(points) || (points.length > 0 && typeof points[0] === 'number');
+    const count = flat ? points.length / 3 : points.length;
+    if (!Number.isInteger(count) || count < 0 || count > maxPoints) {
+      throw RangeError('Invalid point count: ' + count);
+    }
+    const inBuf = library.view(input, inBytes, 16);
+    const iv = new DataView(inBuf.buffer, inBuf.byteOffset, HEADER_BYTES + count * 12);
+    writeCameraHeader(iv, PROJ_MAGIC, PROJ_VERSION, ndcMode, count, camera, viewport);
 
     if (flat) {
       for (let i = 0; i < count; i++) {
@@ -133,9 +140,37 @@ export function openProjector(library, {target = 'wasm32', maxPoints = 64} = {})
     return project(camera, viewport, points, options).map(p => p.visible ? [p.x, p.y] : null);
   }
 
+  function viewProjection(camera, viewport, {ndcMode = NDC_WEBGPU, out} = {}) {
+    if (!library) throw Error('Disposed Orbital projector');
+    if (out !== undefined && (!(out instanceof Float32Array) || out.length < 16)) {
+      throw TypeError('Expected Float32Array of length >= 16');
+    }
+    const inBuf = library.view(input, inBytes, 16);
+    const iv = new DataView(inBuf.buffer, inBuf.byteOffset, HEADER_BYTES);
+    writeCameraHeader(iv, MATRIX_MAGIC, MATRIX_VERSION, ndcMode, 0, camera, viewport);
+    const written = library.call('scene_step', state, input, output, outBytes);
+    if (written !== MATRIX_OUT_BYTES) {
+      throw Error('Orbital viewProjection failed with status ' + written);
+    }
+    const outBuf = library.view(output, MATRIX_OUT_BYTES, 16);
+    const ov = new DataView(outBuf.buffer, outBuf.byteOffset, MATRIX_OUT_BYTES);
+    if (ov.getUint32(0, true) !== MATRIX_MAGIC ||
+        ov.getUint32(4, true) !== MATRIX_VERSION ||
+        ov.getUint32(8, true) !== MATRIX_OUT_BYTES ||
+        ov.getUint32(12, true) !== ndcMode) {
+      throw Error('Malformed ORBM viewProjection response');
+    }
+    const dst = out ?? new Float32Array(16);
+    for (let i = 0; i < 16; i++) {
+      dst[i] = ov.getFloat32(OUT_HEADER_BYTES + i * 4, true);
+    }
+    return dst;
+  }
+
   return {
     project,
     projectScreen,
+    viewProjection,
     dispose() { library = null; },
   };
 }

@@ -1,6 +1,7 @@
 // The same geometry view in plain WebGPU. Record identity decides what to
 // upload, as in renderer.mjs. All uniforms go up in one write per frame.
-import {MAX_SUNS, background, identity, viewProjection, collectLights, collectDraws} from './scene.mjs';
+import {NDC_WEBGPU} from '../projection.mjs';
+import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const SAMPLES = 4;
 const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 32;
@@ -41,7 +42,8 @@ struct Varyings {
 
 // A lost device takes every resource with it. Start again on a new one, then
 // call restored. Errors that arrive between frames go to fail.
-export async function createRenderer(canvas, {restored, fail}) {
+export async function createRenderer(canvas, {restored, fail, projector} = {}) {
+  if (!projector?.viewProjection) throw Error('WebGPU diagnostic requires a Kern projector');
   const uploads = {count:0,bytes:0};
   let context, device, format, module, layout, pipelineLayout, pipelines, geometry, nodes, single;
   let uniforms, bindings, values, targets;
@@ -140,7 +142,7 @@ export async function createRenderer(canvas, {restored, fail}) {
   }
 
   // One aligned block for the frame, then one for each draw.
-  function writeUniforms(draws, {ambient, toSun, sun}, camera, aspect) {
+  function writeUniforms(draws, {ambient, toSun, sun}, camera, width, height) {
     const align = device.limits.minUniformBufferOffsetAlignment/4;
     const block = floats => Math.ceil(floats/align)*align;
     const start = block(FRAME_FLOATS), stride = block(NODE_FLOATS), length = start+stride*draws.length;
@@ -153,7 +155,7 @@ export async function createRenderer(canvas, {restored, fail}) {
         {binding:1,resource:{buffer:uniforms,size:4*NODE_FLOATS}},
       ]});
     }
-    values.set(viewProjection(camera,aspect,0));
+    projector.viewProjection(camera,{width,height},{ndcMode:NDC_WEBGPU,out:values.subarray(0,16)});
     values.set(camera.eye,16);
     values.set(ambient,20);
     for (let i = 0; i < MAX_SUNS; i++) {
@@ -196,7 +198,7 @@ export async function createRenderer(canvas, {restored, fail}) {
       if (!device) return {draws:0,instances:0,triangles:0};
       const {width,height} = canvas, lights = collectLights(objects);
       sweep(objects);
-      const offset = writeUniforms(draws,lights,camera,width/height);
+      const offset = writeUniforms(draws,lights,camera,width,height);
       const encoder = device.createCommandEncoder(), pass = encoder.beginRenderPass(attachments(width,height));
       draws.forEach(({node,geometry,instances},i) => {
         const shape = syncGeometry(geometry);

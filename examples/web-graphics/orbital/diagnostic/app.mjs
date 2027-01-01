@@ -1,6 +1,7 @@
 // Flight controls and a frame loop around the ORB1 session. Everything
 // visible comes from the registry that the normal Orbital host consumes.
 import {openScene} from '../../scene-session.mjs';
+import {openProjector} from '../projection.mjs';
 import {createRenderer} from './renderer.mjs';
 import {createRenderer as createWebGPU} from './webgpu.mjs';
 
@@ -27,9 +28,11 @@ async function start() {
   toggle.onclick = () => { location.search = '?renderer='+other; };
   toggle.hidden = false;
   const bytes = Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0));
-  const session = openScene(bytes,{profile:'ORB1'});
+  const session = openScene(bytes,{profile:'ORB1',createExtension:openProjector});
   // An explicit request never falls back to the other API.
-  const renderer = mode === 'webgpu' ? await createWebGPU(canvas,{restored,fail}) : createRenderer(canvas);
+  const renderer = mode === 'webgpu'
+    ? await createWebGPU(canvas,{restored,fail,projector:session.extension})
+    : createRenderer(canvas,{projector:session.extension});
   document.querySelector('#backend').textContent = name;
 
   function draw() {
