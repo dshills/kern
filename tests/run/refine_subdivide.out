@@ -1,0 +1,66 @@
+triangle: midpoints 3 vertices 6 indices 12 fallbacks 0
+ 0-1 0-2 1-2
+ 0 3 4, 3 1 5, 4 5 2, 3 5 4
+square: midpoints 5 vertices 9 indices 24 fallbacks 0
+ 0-1 0-2 0-3 1-2 2-3
+ 0 4 5, 4 1 7, 5 7 2, 4 7 5, 0 5 6, 5 2 8, 6 8 3, 5 8 6
+square reordered: midpoints 5 vertices 9 indices 24 fallbacks 0
+ 0-1 0-2 0-3 1-2 2-3
+ 3 6 8, 6 0 5, 8 5 2, 6 5 8, 1 7 4, 7 2 5, 4 5 0, 7 5 4
+square wound both ways: midpoints 5 vertices 9 indices 24 fallbacks 0
+ 0-1 0-2 0-3 1-2 2-3
+ 0 4 5, 4 1 7, 5 7 2, 4 7 5, 0 6 5, 6 3 8, 5 8 2, 6 8 5
+three on one edge: midpoints 7 vertices 12 indices 36 fallbacks 0
+ 0-1 0-2 0-3 0-4 1-2 1-3 1-4
+ 0 5 6, 5 1 9, 6 9 2, 5 9 6, 1 5 10, 5 0 7, 10 7 3, 5 7 10, 0 5 8, 5 1 11, 8 11 4, 5 11 8
+nothing: midpoints 0 vertices 0 indices 0 fallbacks 0
+
+
+no triangles: midpoints 0 vertices 4 indices 0 fallbacks 0
+
+
+old vertices true
+midpoints true
+winding and area true
+octahedron: edges 12 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2
+once: edges 48 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2
+twice: edges 192 boundaries 0 nonmanifold 0 flipped 0 skipped 0 euler 2
+volume true
+unit normals true
+normal between true
+seam: midpoints 6 vertices 12 indices 24 fallbacks 0
+ 0-1 0-2 1-2 3-4 3-5 4-5
+ 0 6 7, 6 1 8, 7 8 2, 6 8 7, 4 11 9, 11 5 10, 9 10 3, 11 10 9
+seam closed true
+seam sharp true
+uvs true
+uvs too short index; kept true
+uv results too few capacity; kept true
+uv results below the old capacity; kept true
+uv infinite non-finite; kept true
+collinear beside a triangle: midpoints 5 vertices 9 indices 24 fallbacks 0
+ 0-1 0-2 0-3 1-2 2-3
+ 0 4 5, 4 1 7, 5 7 2, 4 7 5, 0 5 6, 5 2 8, 6 8 3, 5 8 6
+repeated corner: midpoints 1 vertices 5 indices 12 fallbacks 0
+ 0-3
+ 0 0 4, 0 0 4, 4 4 3, 0 4 4
+one point: midpoints 0 vertices 4 indices 12 fallbacks 0
+
+ 2 2 2, 2 2 2, 2 2 2, 2 2 2
+largest true
+opposed normals: fallbacks 2
+lower end's normal true
+length length; kept true
+index index; kept true
+vertices one short capacity; kept true
+vertices below the old capacity; kept true
+indices one short capacity; kept true
+work one short capacity; kept true
+nan non-finite; kept true
+zero normal normal; kept true
+exact room true
+measure length length
+measure index index
+measure work capacity
+measure most vertices vertices 4294967295
+measure too many capacity

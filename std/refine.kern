@@ -1,0 +1,205 @@
+// std/refine: uniform subdivision of indexed triangles. Every triangle
+// becomes four, and triangles that share an edge share its midpoint.
+// Imported with `import "std/refine"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices, indices and texture
+// coordinates have the types std/scene writes, and errors are those of
+// std/mesh, so both fit in one chain of `?`.
+//
+//     size := refine.measure(len(vertices), indices, work)?
+//     report := refine.subdivide(vertices, indices, finer, finer_indices, work)?
+//     finer[0usize:size.vertices]; finer_indices[0usize:size.indices]
+//
+//   - The shape does not change. Midpoints lie on the old edges, so flat
+//     triangles stay flat. To round a surface, move the new vertices and
+//     then recompute the normals.
+//   - Edges match by their end vertices only, in either direction. An edge
+//     has one midpoint however many triangles use it. Vertices at one
+//     position but with different indices stay separate, so a seam stays a
+//     seam, and the two midpoints there are at exactly the same position.
+//   - Every triangle is divided, even one without a direction. Leaving one
+//     out would open a crack beside it. This is why the edges are not taken
+//     from std/edges, which skips such triangles.
+//   - The old vertices keep their numbers and the midpoints follow them, in
+//     increasing order of the edge's lower end, then its higher one, as
+//     std/edges orders its edges. The order and winding of the triangles do
+//     not affect it.
+//   - All inputs are checked before any result is written. After an Err, the
+//     results are as they were.
+//
+// The time is O(n log n) in the number of indices. docs/refine.md describes
+// the module.
+module refine
+
+import "std/geometry"
+import "std/linalg"
+import "std/mesh"
+import "std/scene"
+import "std/sort"
+
+// Side is the storage for one side of one triangle. After subdivide, each of
+// the first size.midpoints holds an edge: new vertex len(vertices) + k is
+// halfway between old vertices work[k].a and work[k].b, where a < b. corner
+// has no meaning to the caller.
+struct Side { a: u32; b: u32; corner: u32 }
+
+// Size is how much storage the results take.
+struct Size {
+    midpoints: usize  // new vertices, one for each distinct edge
+    vertices: usize  // old and new
+    indices: usize  // four times as many as before
+}
+
+// Report is the size of what was written, and what had no answer.
+struct Report {
+    size: Size
+    fallbacks: usize  // midpoints given the normal of end a, because the two cancelled
+}
+
+func before(s: Side, t: Side) -> bool {
+    if s.a != t.a { return s.a < t.a }
+    return s.b < t.b
+}
+
+func same_edge(s: Side, t: Side) -> bool { return s.a == t.a && s.b == t.b }
+
+// following is the corner after c in the same triangle.
+func following(c: usize) -> usize {
+    if c % 3usize == 2usize { return c - 2usize }
+    return c + 1usize
+}
+
+// sort_sides writes the sides of every triangle in order of their edges, and
+// returns their number. A side from a vertex to itself is a point, not an
+// edge, and is left out.
+func sort_sides(indices: view[]u32, work: edit[]Side) -> usize {
+    used := 0usize
+    for c in 0usize..len(indices) {
+        from := indices[c]
+        to := indices[following(c)]
+        if from < to {
+            work[used] = Side { a: from, b: to, corner: u32(c) }
+            used = used + 1usize
+        } else if to < from {
+            work[used] = Side { a: to, b: from, corner: u32(c) }
+            used = used + 1usize
+        }
+    }
+    sort.by(work[0usize:used], before)
+    return used
+}
+
+// size_of measures the results from sorted sides. count and the number of
+// indices must fit in u32.
+func size_of(count: usize, indices: usize, sides: view[]Side) -> Result[Size, mesh.Error] {
+    midpoints := 0usize
+    for i in 0usize..len(sides) {
+        if i == 0usize || !same_edge(sides[i - 1usize], sides[i]) { midpoints = midpoints + 1usize }
+    }
+    if midpoints > 4294967295usize - count || indices > 4294967295usize / 4usize { return Err(mesh.Error.Capacity) }
+    return Ok(Size { midpoints: midpoints, vertices: count + midpoints, indices: 4usize * indices })
+}
+
+func check(count: usize, indices: view[]u32, work: view[]Side) -> Result[(), mesh.Error] {
+    if count > 4294967295usize { return Err(mesh.Error.Capacity) }
+    mesh.check_indices(indices, count)?
+    if len(indices) > 4294967295usize || len(work) < len(indices) { return Err(mesh.Error.Capacity) }
+    return Ok(())
+}
+
+// measure returns the exact size of what subdivide will write for a mesh of
+// count vertices. work holds one Side per index, and has no meaning after.
+//
+// To skip the sort this costs, allow count + len(indices) vertices, which
+// are always enough, and 4 * len(indices) indices.
+func measure(count: usize, indices: view[]u32, work: edit[]Side) -> Result[Size, mesh.Error] {
+    check(count, indices, work)?
+    used := sort_sides(indices, work)
+    return size_of(count, len(indices), work[0usize:used])
+}
+
+func halfway(a: f32, b: f32) -> f32 { return f32((f64(a) + f64(b)) * 0.5f64) }
+
+// subdivide divides each triangle into four by joining the midpoints of its
+// sides, and keeps its winding. vertices are copied to the start of results,
+// followed by the midpoints. Old triangle t, with corners a, b and c,
+// becomes new triangles 4t to 4t + 3: the ones at a, at b and at c, and the
+// middle one. In each corner triangle the old vertex keeps its place.
+//
+// Normals must be unit vectors, as scene.Writer requires. A midpoint gets
+// the direction of the sum of its ends' normals, so on a flat face it gets
+// the face's own. Where they cancel it gets the normal of its lower-numbered
+// end, and counts as a fallback.
+//
+// work holds one Side per index, and results and refined at least what
+// measure says. After an Ok, work names the ends of each midpoint, for
+// carrying over whatever else the vertices have; see subdivide_uvs.
+func subdivide(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]Side) -> Result[Report, mesh.Error] {
+    count := len(vertices)
+    mesh.check_positions(vertices)?
+    for v in vertices { if !scene.unit(v.normal) { return Err(mesh.Error.Normal) } }
+    check(count, indices, work)?
+    used := sort_sides(indices, work)
+    size := size_of(count, len(indices), work[0usize:used])?
+    if len(results) < size.vertices || len(refined) < size.indices { return Err(mesh.Error.Capacity) }
+
+    report := Report { size: size, fallbacks: 0usize }
+    for i in 0usize..count { results[i] = vertices[i] }
+    // The middle triangle holds the midpoint of the side after each corner.
+    // First each is the corner itself, which is right for a side that is a
+    // point. Then the runs of sides on one edge fill in the others.
+    for c in 0usize..len(indices) { refined[middle(c)] = indices[c] }
+    next := 0usize
+    for i in 0usize..used {
+        side := work[i]
+        // Entry next - 1 is the edge before, merged into its place.
+        if next == 0usize || !same_edge(work[next - 1usize], side) {
+            a := vertices[usize(side.a)]
+            b := vertices[usize(side.b)]
+            normal := a.normal
+            sum := mesh.unit_normal(a).add(mesh.unit_normal(b))
+            if sum.length() > mesh.flat {
+                normal = mesh.narrow(sum.over(sum.length()))
+            } else {
+                report.fallbacks = report.fallbacks + 1usize
+            }
+            position := scene.xyz(halfway(a.position.x, b.position.x), halfway(a.position.y, b.position.y), halfway(a.position.z, b.position.z))
+            results[count + next] = scene.vertex(position, normal)
+            work[next] = side
+            next = next + 1usize
+        }
+        refined[middle(usize(side.corner))] = u32(count + next - 1usize)
+    }
+    for t in 0usize..len(indices) / 3usize {
+        first := 12usize * t
+        ab := refined[first + 9usize]
+        bc := refined[first + 10usize]
+        ca := refined[first + 11usize]
+        corners := [indices[3usize * t], ab, ca, ab, indices[3usize * t + 1usize], bc, ca, bc, indices[3usize * t + 2usize]]
+        for j in 0usize..9usize { refined[first + j] = corners[j] }
+    }
+    return Ok(report)
+}
+
+// middle is the place of corner c's midpoint in the middle triangle.
+func middle(c: usize) -> usize { return 12usize * (c / 3usize) + 9usize + c % 3usize }
+
+// subdivide_uvs is subdivide for texture coordinates, one for each old
+// vertex. midpoints is work[0usize:report.size.midpoints] as subdivide left
+// it, and results gets one pair for each of report.size.vertices. A midpoint
+// gets the average, which is where a linear texture already had it.
+func subdivide_uvs(uvs: view[]scene.Vec2, midpoints: view[]Side, results: edit[]scene.Vec2) -> Result[(), mesh.Error] {
+    count := len(uvs)
+    mesh.check_uvs(uvs, count)?
+    for m in midpoints { if usize(m.a) >= count || usize(m.b) >= count { return Err(mesh.Error.Index) } }
+    if len(results) < count || len(results) - count < len(midpoints) { return Err(mesh.Error.Capacity) }
+    for i in 0usize..count { results[i] = uvs[i] }
+    for k in 0usize..len(midpoints) {
+        a := uvs[usize(midpoints[k].a)]
+        b := uvs[usize(midpoints[k].b)]
+        results[count + k] = scene.Vec2 { x: halfway(a.x, b.x), y: halfway(a.y, b.y) }
+    }
+    return Ok(())
+}

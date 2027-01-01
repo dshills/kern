@@ -1,0 +1,320 @@
+//! phase: 6
+//! expect: output refine_subdivide
+// std/refine: shared midpoints, boundaries, a closed solid, seams, fixed
+// numbering, triangles without a direction, normals, texture coordinates,
+// and rejected inputs that must leave the results alone.
+module t
+import "std/edges"
+import "std/geometry"
+import "std/mesh"
+import "std/refine"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func error(e: mesh.Error) {
+    match e {
+        Length => print_str(" length")
+        Index => print_str(" index")
+        NonFinite => print_str(" non-finite")
+        Normal => print_str(" normal")
+        Capacity => print_str(" capacity")
+    }
+}
+
+func up() -> scene.Vec3 { return scene.xyz(0.0f32, 0.0f32, 1.0f32) }
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), up()) }
+
+func same(a: scene.Vertex, b: scene.Vertex) -> bool { return a.position == b.position && a.normal == b.normal }
+
+// Out has room for any mesh here.
+struct Out { vertices: [128]scene.Vertex; indices: [576]u32; work: [144]refine.Side }
+
+func split(vertices: view[]scene.Vertex, indices: view[]u32, made: edit[Out]) -> refine.Report {
+    var work: [144]refine.Side = zero()
+    match refine.measure(len(vertices), indices, work) {
+        Ok(size) => {
+            match refine.subdivide(vertices, indices, made.vertices, made.indices, made.work) {
+                Ok(r) => {
+                    if r.size != size { check("measured", false) }
+                    return r
+                }
+                Err(e) => error(e)
+            }
+        }
+        Err(e) => error(e)
+    }
+    trap()
+}
+
+func show(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32) {
+    var made: Out = zero()
+    r := split(vertices, indices, made)
+    print_str(label)
+    put(": midpoints ", r.size.midpoints)
+    put(" vertices ", r.size.vertices)
+    put(" indices ", r.size.indices)
+    put(" fallbacks ", r.fallbacks)
+    println()
+    for k in 0usize..r.size.midpoints {
+        put(" ", usize(made.work[k].a))
+        put("-", usize(made.work[k].b))
+    }
+    println()
+    for i in 0usize..r.size.indices {
+        if i % 3usize == 0usize && i != 0usize { print_str(",") }
+        put(" ", usize(made.indices[i]))
+    }
+    println()
+}
+
+func adjacent() {
+    square := [at(0.0f32, 0.0f32, 0.0f32), at(2.0f32, 0.0f32, 0.0f32), at(2.0f32, 2.0f32, 0.0f32), at(0.0f32, 2.0f32, 0.0f32)]
+    mesh_1 := [0u32, 1u32, 2u32]
+    show("triangle", square[0usize:3usize], mesh_1)
+    mesh_2 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    show("square", square, mesh_2)
+    // The same triangles in another order and from other corners: the same midpoints.
+    mesh_3 := [3u32, 0u32, 2u32, 1u32, 2u32, 0u32]
+    show("square reordered", square, mesh_3)
+    // One wound the other way, so both run along the diagonal alike.
+    mesh_4 := [0u32, 1u32, 2u32, 0u32, 3u32, 2u32]
+    show("square wound both ways", square, mesh_4)
+    fin := [at(0.0f32, 0.0f32, 0.0f32), at(2.0f32, 0.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32), at(0.0f32, -1.0f32, 0.0f32), at(0.0f32, 0.0f32, 1.0f32)]
+    mesh_5 := [0u32, 1u32, 2u32, 1u32, 0u32, 3u32, 0u32, 1u32, 4u32]
+    show("three on one edge", fin, mesh_5)
+    mesh_6 := square_none()
+    show("nothing", square[0usize:0usize], mesh_6)
+    mesh_7 := square_none()
+    show("no triangles", square, mesh_7)
+
+    var made: Out = zero()
+    mesh_8 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    r := split(square, mesh_8, made)
+    check("old vertices", same(made.vertices[0usize], square[0usize]) && same(made.vertices[3usize], square[3usize]))
+    // 0-1, 0-2, 0-3, 1-2, 2-3
+    want := [at(1.0f32, 0.0f32, 0.0f32), at(1.0f32, 1.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32), at(2.0f32, 1.0f32, 0.0f32), at(1.0f32, 2.0f32, 0.0f32)]
+    ok := r.size.midpoints == 5usize
+    for k in 0usize..5usize { ok = ok && same(made.vertices[4usize + k], want[k]) }
+    check("midpoints", ok)
+    for t in 0usize..8usize {
+        a := made.vertices[usize(made.indices[3usize * t])].position
+        b := made.vertices[usize(made.indices[3usize * t + 1usize])].position
+        c := made.vertices[usize(made.indices[3usize * t + 2usize])].position
+        // Each has a quarter of the old area, 2, and the old winding.
+        ok = ok && mesh.wide(b).subtract(mesh.wide(a)).cross(mesh.wide(c).subtract(mesh.wide(a))) == geometry.vec3(0.0f64, 0.0f64, 1.0f64)
+    }
+    check("winding and area", ok)
+}
+
+func square_none() -> [0]u32 {
+    var none: [0]u32 = zero()
+    return none
+}
+
+func octahedron() -> [6]scene.Vertex {
+    var v: [6]scene.Vertex = zero()
+    axes := [scene.xyz(1.0f32, 0.0f32, 0.0f32), scene.xyz(-1.0f32, 0.0f32, 0.0f32), scene.xyz(0.0f32, 1.0f32, 0.0f32), scene.xyz(0.0f32, -1.0f32, 0.0f32), scene.xyz(0.0f32, 0.0f32, 1.0f32), scene.xyz(0.0f32, 0.0f32, -1.0f32)]
+    for i in 0usize..6usize { v[i] = scene.vertex(axes[i], axes[i]) }
+    return v
+}
+
+func octahedron_indices() -> [24]u32 {
+    return [0u32, 2u32, 4u32, 2u32, 1u32, 4u32, 1u32, 3u32, 4u32, 3u32, 0u32, 4u32, 2u32, 0u32, 5u32, 1u32, 2u32, 5u32, 3u32, 1u32, 5u32, 0u32, 3u32, 5u32]
+}
+
+// volume is six times the signed volume: positive when wound outwards.
+func volume(vertices: view[]scene.Vertex, indices: view[]u32) -> f64 {
+    sum := 0.0f64
+    for t in 0usize..len(indices) / 3usize {
+        a := mesh.wide(vertices[usize(indices[3usize * t])].position)
+        b := mesh.wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        c := mesh.wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        sum = sum + a.dot(b.cross(c))
+    }
+    return sum
+}
+
+// closed shows what std/edges makes of a mesh.
+func closed(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32) {
+    var results: [576]edges.Edge = zero()
+    var work: [576]edges.Side = zero()
+    match edges.extract(vertices, indices, 0.0f64, results, work) {
+        Ok(r) => {
+            print_str(label)
+            put(": edges ", r.count)
+            put(" boundaries ", r.boundaries)
+            put(" nonmanifold ", r.nonmanifold)
+            put(" flipped ", r.flipped)
+            put(" skipped ", r.skipped)
+            put(" euler ", len(vertices) + len(indices) / 3usize - r.count)
+            println()
+        }
+        Err(e) => check("edges", false)
+    }
+}
+
+func solid() {
+    vertices := octahedron()
+    indices := octahedron_indices()
+    closed("octahedron", vertices, indices)
+    var once: Out = zero()
+    a := split(vertices, indices, once)
+    closed("once", once.vertices[0usize:a.size.vertices], once.indices[0usize:a.size.indices])
+    var twice: Out = zero()
+    b := split(once.vertices[0usize:a.size.vertices], once.indices[0usize:a.size.indices], twice)
+    closed("twice", twice.vertices[0usize:b.size.vertices], twice.indices[0usize:b.size.indices])
+    check("volume", volume(vertices, indices) == 8.0f64 && volume(twice.vertices, twice.indices[0usize:b.size.indices]) == 8.0f64)
+    unit := true
+    for v in twice.vertices[0usize:b.size.vertices] { unit = unit && scene.unit(v.normal) }
+    check("unit normals", unit)
+    // The midpoint of 0-2 is between +x and +y.
+    n := once.vertices[6usize].normal
+    check("normal between", n.x == n.y && n.z == 0.0f32 && n.x > 0.7071f32 && n.x < 0.7072f32)
+}
+
+// Two faces of a box meet at x = 1, each with its own vertices there. The
+// second runs along the seam the other way.
+func seam() {
+    side := scene.xyz(1.0f32, 0.0f32, 0.0f32)
+    vertices := [
+        at(0.0f32, 0.0f32, 0.0f32), at(1.0f32, 0.1f32, 0.0f32), at(1.0f32, 0.7f32, 0.3f32),
+        scene.vertex(scene.xyz(1.0f32, 0.7f32, 0.3f32), side), scene.vertex(scene.xyz(1.0f32, 0.1f32, 0.0f32), side), scene.vertex(scene.xyz(1.0f32, 0.0f32, -1.0f32), side)
+    ]
+    indices := [0u32, 1u32, 2u32, 4u32, 5u32, 3u32]
+    show("seam", vertices, indices)
+    var made: Out = zero()
+    r := split(vertices, indices, made)
+    // 1-2 is entry 2 and 3-4 is entry 3.
+    p := made.vertices[8usize]
+    q := made.vertices[9usize]
+    check("seam closed", p.position == q.position)
+    check("seam sharp", p.normal == up() && q.normal == side)
+
+    uvs := [
+        scene.Vec2 { x: 0.0f32, y: 0.0f32 }, scene.Vec2 { x: 1.0f32, y: 0.0f32 }, scene.Vec2 { x: 1.0f32, y: 1.0f32 },
+        scene.Vec2 { x: 0.0f32, y: 1.0f32 }, scene.Vec2 { x: 0.0f32, y: 0.0f32 }, scene.Vec2 { x: 0.5f32, y: 0.0f32 }
+    ]
+    var fine: [12]scene.Vec2 = zero()
+    match refine.subdivide_uvs(uvs, made.work[0usize:r.size.midpoints], fine) {
+        Ok(u) => check("uvs", fine[5usize] == uvs[5usize] && fine[8usize] == scene.Vec2 { x: 1.0f32, y: 0.5f32 } && fine[9usize] == scene.Vec2 { x: 0.0f32, y: 0.5f32 })
+        Err(e) => error(e)
+    }
+    uv_error("uvs too short", uvs[0usize:5usize], made.work[0usize:r.size.midpoints], 12usize)
+    uv_error("uv results too few", uvs, made.work[0usize:r.size.midpoints], 11usize)
+    uv_error("uv results below the old", uvs, made.work[0usize:0usize], 5usize)
+    uvs[2usize].y = 1.0f32 / 0.0f32
+    uv_error("uv infinite", uvs, made.work[0usize:r.size.midpoints], 12usize)
+}
+
+func uv_error(label: view[]u8, uvs: view[]scene.Vec2, midpoints: view[]refine.Side, room: usize) {
+    var fine: [12]scene.Vec2 = zero()
+    for i in 0usize..12usize { fine[i].x = 7.0f32 }
+    print_str(label)
+    match refine.subdivide_uvs(uvs, midpoints, fine[0usize:room]) {
+        Ok(u) => print_str(" accepted")
+        Err(e) => error(e)
+    }
+    kept := true
+    for f in fine { kept = kept && f.x == 7.0f32 }
+    check("; kept", kept)
+}
+
+func thin() {
+    line := [at(0.0f32, 0.0f32, 0.0f32), at(1.0f32, 0.0f32, 0.0f32), at(2.0f32, 0.0f32, 0.0f32), at(1.0f32, 1.0f32, 0.0f32)]
+    mesh_9 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    show("collinear beside a triangle", line, mesh_9)
+    mesh_10 := [0u32, 0u32, 3u32]
+    show("repeated corner", line, mesh_10)
+    mesh_11 := [2u32, 2u32, 2u32]
+    show("one point", line, mesh_11)
+
+    huge := 340282346638528859811704183484516925440.0f32
+    tiny := 0.0000000000000000000000000000000000000000000014012984643f32
+    far := [at(huge, huge, 0.0f32), at(huge, -huge, 0.0f32), at(-huge, tiny, tiny)]
+    var made: Out = zero()
+    mesh_12 := [0u32, 1u32, 2u32]
+    split(far, mesh_12, made)
+    check("largest", made.vertices[3usize].position == scene.xyz(huge, 0.0f32, 0.0f32) && scene.finite3(made.vertices[4usize].position))
+
+    down := scene.xyz(0.0f32, 0.0f32, -1.0f32)
+    opposed := [scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), down), at(1.0f32, 0.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32)]
+    mesh_13 := [1u32, 2u32, 0u32]
+    r := split(opposed, mesh_13, made)
+    put("opposed normals: fallbacks ", r.fallbacks)
+    println()
+    check("lower end's normal", made.vertices[3usize].normal == down && made.vertices[4usize].normal == down && made.vertices[5usize].normal == up())
+}
+
+// reject runs with the given room and requires an Err that wrote nothing.
+func reject(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, room: usize, index_room: usize, work_room: usize) {
+    var results: [16]scene.Vertex = zero()
+    var refined: [32]u32 = zero()
+    var work: [16]refine.Side = zero()
+    for i in 0usize..16usize { results[i] = at(7.0f32, 7.0f32, 7.0f32) }
+    for i in 0usize..32usize { refined[i] = 77u32 }
+    print_str(label)
+    match refine.subdivide(vertices, indices, results[0usize:room], refined[0usize:index_room], work[0usize:work_room]) {
+        Ok(r) => print_str(" accepted")
+        Err(e) => error(e)
+    }
+    kept := true
+    for v in results { kept = kept && same(v, at(7.0f32, 7.0f32, 7.0f32)) }
+    for i in refined { kept = kept && i == 77u32 }
+    check("; kept", kept)
+}
+
+func rejected() {
+    square := [at(0.0f32, 0.0f32, 0.0f32), at(2.0f32, 0.0f32, 0.0f32), at(2.0f32, 2.0f32, 0.0f32), at(0.0f32, 2.0f32, 0.0f32)]
+    indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    reject("length", square, indices[0usize:5usize], 16usize, 32usize, 16usize)
+    reject("index", square[0usize:3usize], indices, 16usize, 32usize, 16usize)
+    reject("vertices one short", square, indices, 8usize, 24usize, 6usize)
+    reject("vertices below the old", square, indices, 3usize, 24usize, 6usize)
+    reject("indices one short", square, indices, 9usize, 23usize, 6usize)
+    reject("work one short", square, indices, 9usize, 24usize, 5usize)
+    bad := square
+    bad[3usize].position.y = 0.0f32 / 0.0f32
+    reject("nan", bad, indices, 16usize, 32usize, 16usize)
+    bad = square
+    bad[3usize].normal = scene.uniform(0.0f32)
+    reject("zero normal", bad, indices, 16usize, 32usize, 16usize)
+
+    // Exactly the measured room is enough.
+    var results: [9]scene.Vertex = zero()
+    var refined: [24]u32 = zero()
+    var work: [6]refine.Side = zero()
+    match refine.subdivide(square, indices, results, refined, work) {
+        Ok(r) => check("exact room", r.size.vertices == 9usize && r.size.indices == 24usize)
+        Err(e) => error(e)
+    }
+
+    measure_error("measure length", 4usize, indices[0usize:4usize], 6usize)
+    measure_error("measure index", 3usize, indices, 6usize)
+    measure_error("measure work", 4usize, indices, 5usize)
+    // Five midpoints no longer fit in u32 after this many vertices.
+    measure_error("measure most vertices", 4294967290usize, indices, 6usize)
+    measure_error("measure too many", 4294967291usize, indices, 6usize)
+}
+
+func measure_error(label: view[]u8, count: usize, indices: view[]u32, room: usize) {
+    var work: [6]refine.Side = zero()
+    print_str(label)
+    match refine.measure(count, indices, work[0usize:room]) {
+        Ok(size) => put(" vertices ", size.vertices)
+        Err(e) => error(e)
+    }
+    println()
+}
+
+func main() -> i32 {
+    adjacent()
+    solid()
+    seam()
+    thin()
+    rejected()
+    return 0i32
+}

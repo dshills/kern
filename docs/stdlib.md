@@ -791,6 +791,7 @@ write into a caller-owned buffer instead.
 | `std/regex` | Hosted & freestanding | Regular expressions over bytes in POSIX extended syntax, written in kern with no `unsafe` ([`docs/regex.md`](regex.md), [`specs/std-regex/SPEC.md`](../specs/std-regex/SPEC.md)) |
 | `std/animation` | Hosted & freestanding | Easing curves, `smoothstep`, interpolation and cubic splines on finite `f64` values, without allocation |
 | `std/spline` | Hosted & freestanding | [3D camera paths](spline.md) with cubic Bézier and centripetal Catmull–Rom curves, distance sampling and parallel transport. |
+| `std/refine` | Hosted & freestanding | [Subdivide triangle meshes](refine.md) with shared edge midpoints while preserving winding and UV seams. |
 | `std/revolve` | Hosted & freestanding | [Surfaces of revolution](revolve.md) from radius and height profiles, with smooth or sharp creases, axis poles and UV seams. |
 | `std/sweep` | Hosted & freestanding | [Sweep meshes](sweep.md) along 3D paths with open or closed profiles, per-frame taper on one or both axes, crease normals, UV seams and optional caps. |
 | `std/ascii` | Hosted & freestanding | ASCII byte classification and in-place case conversion, without allocation |
