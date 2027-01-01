@@ -6645,3 +6645,17 @@ isolated snapshots. Each passed 233 debug and 233 release tests plus
 26 focused Go tests. All 595 LLVM results and 19 diagnostics matched
 the previous compiler byte for byte. Local Go seed check and bootstrap
 hash passed. No new M1 run.
+
+## 2027-01-01 · Eight-byte line indexing trial
+
+Tried collecting LF positions in ir.Source eight bytes at a time with
+a per-byte zero mask and a scalar tail. Compared against 27ee64a0 in
+isolated snapshots. Output matched over 20 alternating compiler LLVM
+emissions. Linux median 209.83 → 209.54 ms (12 wins), M4 191.45 →
+190.97 (13). Twelve structural pairs with fresh comparisons gave
+self-body apply 77.86 → 77.32 Linux and 63.26 → 62.62 M4, but M4
+self-live apply 63.27 → 63.54. Linux helper apply rose 13.34 → 13.43
+and M4 kload-add 7.93 → 8.04. Dropped the extra bit manipulation.
+The larger opportunity is to stop rebuilding unchanged information
+on every test edit. The check-only cache lacks the complete body
+facts needed by lowering, so enabling it unmodified would be wrong.
