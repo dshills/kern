@@ -87,8 +87,8 @@ node tests/skeletal-animation/binding/check.mjs
 
 On macOS both drivers passed 29 attention tests and 31 gait tests each.
 The shared Chrome viewer advanced the doe uphill, paused and replayed
-on a mouse pick in auto (WebGPU), WebGPU and WebGL 2. The initial
-[scene](../../examples/web-graphics/wildlife/README.md) has no terrain yet.
+on a mouse pick in auto (WebGPU), WebGPU and WebGL 2. This early run predates the clearing and the 32nd gait test, which
+checks joint motion across 168 courses.
 
 The two wasm32 builds each ran 10,000 updates at a simulated 0.1 s per
 step, restarting every 180 steps. Each held 4,259,840 Wasm bytes and
@@ -122,6 +122,17 @@ cast shadows, pause, picking and exact mesh restoration after replay.
 Run `node tests/skeletal-animation/attachments/check.mjs` for the 32-pose
 standing gesture. The seams stayed closed and no triangle flipped. This
 check does not measure hoof contact during the walk.
+
+### Integrated motion and inspection
+
+After the gait update, the [shoulder test](../../tests/skeletal-animation/shoulder/check.mjs)
+found one continuous intersection loop per foreleg across 781 frames.
+The left blade stood out at most 32.1 mm and the right 31.8 mm.
+The [pose comparison](../../tests/skeletal-animation/pose-parity/README.md)
+checks the live scene against the inspector. The [inspector lifetime test](../../tests/skeletal-animation/inspector-lifetime/inspector-lifetime.test.mjs)
+completed 10,000 seeks at 5,242,880 bytes of Wasm memory in release.
+The [cycle capture tool](../../tests/skeletal-animation/cycle/README.md)
+records the walk, stop and restart for visual review. Safari remains untested.
 
 ### Hoof contact
 
@@ -198,3 +209,17 @@ interior comparisons against the drawn mesh IDs also passed (4,765 WebGL 2,
 4,759 WebGPU). During motion, non-uniform GPU uploads fell from 156,240 to
 1,392 bytes per update. This excludes setup and measures API payloads.
 It does not establish a frame rate.
+
+### Selection and timing
+
+The [Wildlife selector](../../examples/web-graphics/direct/wildlife-selection.mjs)
+requires explicit PAL1 selection, wasm32, matching rig metadata and successful
+warmup. Chrome 159 played the first two frames through the selector on each
+hardware backend. The supported mode uses diffuse shading and one default
+shadow. The separate PBR pixel comparison exercises a broader renderer path.
+
+The [paired Wildlife benchmark](../../bench/skeletal-animation/wildlife-webgpu/README.md)
+measured 0.450–0.460 ms median savings through WebGPU queue completion
+in three 240-pair runs. The [64-joint transport benchmark](../../bench/skeletal-animation/palette/README.md)
+covers one and four actors and ends at registry publication. Neither measures
+display latency.

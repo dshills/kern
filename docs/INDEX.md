@@ -41,6 +41,7 @@ compiler for the evidence you need to review a change.
 | Bare metal | [Board porting guide](freestanding-porting.md) | [Available library calls](reports/freestanding-availability.md) |
 | WebAssembly | [Library ABI](../specs/wasm64/SPEC.md) and [browser targets](../specs/web-graphics/SPEC.md#2-webassembly-library-targets) | [Memory64 qualification](reports/wasm64.md) |
 | Interactive graphics | [Mesh normals and tangents](mesh.md), [mesh measurements](mass.md), [plane sections](section.md), [contours](contour.md), [mesh subdivision](refine.md), [geodesic spheres](icosphere.md), [sphere detail](lod.md), [surfaces of revolution](revolve.md), [signed distance fields](sdf.md), [isosurface extraction](isosurface.md), [ambient occlusion](occlusion.md), [scene writer](../std/scene.kern) and [wire protocol](../specs/web-graphics/PROTOCOL.md) | [Run the matrix](../scripts/test-web-graphics.sh) and [review device coverage](reports/web-graphics.md) |
+| Skeletal animation | [Skeletons](skeleton.md), [motion](motion.md), [inverse kinematics](ik.md), [skinning](skin.md) and [Wildlife](../examples/web-graphics/wildlife/README.md) | [Qualification and measurements](reports/skeletal-animation.md) |
 
 For work at a trusted boundary, read the [unsafe audit](unsafe-audit.md)
 and [security review](security-review.md). For distribution, see the

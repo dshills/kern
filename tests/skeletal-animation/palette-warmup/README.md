@@ -3,7 +3,7 @@
 [palette-warmup.mjs](../../../examples/web-graphics/direct/palette-warmup.mjs)
 draws one synthetic PAL1 frame so that Wildlife's first frame compiles nothing.
 Call `await warmPalette(renderer)` on a fresh renderer, before any Wasm exists.
-Nothing calls it yet.
+The [Wildlife selector](../../../examples/web-graphics/direct/wildlife-selection.mjs) does this before returning a renderer.
 
 Run from the repository root with Go, clang, wasm-ld, Chrome, a hardware GPU and
 the [web graphics](../../../examples/web-graphics/package.json) dependencies.

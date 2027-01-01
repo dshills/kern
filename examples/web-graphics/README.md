@@ -14,6 +14,10 @@ and picking in the same renderer.
 
 [![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
 
+**[Wildlife](wildlife/README.md)** follows a doe uphill as she stops to
+listen and walks on. Use the pose inspector to step through the motion,
+check hoof targets and see how the joints influence the mesh.
+
 **[Flange Assembly](technical/README.md)** uses `std/edges` to draw a
 rotating mechanical assembly. Tap the flange to cycle through four line
 styles or a bolt to see the exploded view. Build the offline page with
