@@ -108,6 +108,16 @@ original MIT-licensed base. See the adjacent output JSON for Wasm and
 model hashes, sizes, texture budgets and license metadata. Publish only
 the production HTML. The `-test.html` variants expose debugging controls.
 
+### Inspect instance bounds
+
+The scene host refreshes the bounding sphere for culling and picking whenever
+instance matrices or geometry change. It clears the batch's `boundingBox`
+to avoid scanning every instance twice. If you inspect a Three.js batch
+through the view, use `new Box3().setFromObject(batch)` for world bounds.
+For local bounds, call `batch.computeBoundingBox()` if `batch.boundingBox`
+is null. Read the box again after edits since a previously saved box can
+be stale.
+
 ## Verify scene authoring
 
 After building the scenes, run these from the repository root. The browser

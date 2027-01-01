@@ -93,16 +93,21 @@ test('nearest visible triangle, tie order, sharing, replacement and removal', ()
   assert.deepEqual(view.pick(0,0), hit(6,0));
   view.apply([remove(5), {...mesh,id:10}, transform(10,0,0,1)]);
   assert.deepEqual(view.pick(0,0), hit(10));
+  const worldBox = new T.Box3();
+  assert.equal(worldBox.setFromObject(instances).min.x, -.5);
   view.apply([triangle(-2), {...finish, metalness:.9}]);
   assert.equal(geometryDrops, 1);
   assert.equal(view.get(10).geometry, view.get(3));
   assert.equal(instances.geometry, view.get(3));
   assert.equal(view.get(10).material, instances.material);
   assert.equal(instances.material.metalness, .9);
-  assert.equal(instances.boundingBox.min.x, -2.5);
+  assert.equal(instances.boundingBox, null);
+  assert.equal(worldBox.setFromObject(instances).min.x, -2.5);
   assert.deepEqual(view.pick(-.4,0), hit(6,0));
   view.apply([remove(10), {op:12, id:6, matrices:matrices(2,2)}]);
   assert.deepEqual(view.pick(0,0), hit(6,0)); // tied instances
+  assert.equal(instances.boundingBox, null);
+  assert.equal(worldBox.setFromObject(instances).min.x, -.5);
   assert.equal(materialDrops, 0);
   view.apply([remove(6), remove(3), remove(4), remove(2)]);
   assert.equal(instanceDrops, 1);
@@ -131,6 +136,8 @@ test('one 1024-instance batch, zero updates during orbit, one per edited frame',
   assert.equal(instances.instanceMatrix.version, version);
   const edit = {op:12, id:6, matrices:matrices(...xs.map(x => x+10))};
   view.apply([edit, edit]);
+  assert.equal(instances.boundingBox, null);
+  instances.computeBoundingBox();
   assert.equal(instances.boundingBox.min.x, -502.5);
   assert.equal(instances.instanceMatrix.version, version + 1);
   assert.equal(view.stats.instanceBytes - initial.instanceBytes, 65536);
@@ -192,6 +199,7 @@ test('validated binary frames update the live view and never retain reused outpu
   assert.deepEqual(view.pick(.1,.1),miss);
   step(2);
   // The first triangle rotates 180 degrees about Z before moving up two units.
+  batch.computeBoundingBox();
   assert.equal(batch.boundingBox.min.y, 1);
   assert.equal(batch.boundingBox.max.y, 3);
   step(3);

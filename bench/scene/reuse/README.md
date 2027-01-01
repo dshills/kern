@@ -205,6 +205,20 @@ committing wire records. JavaScript prepared the records outside the timer.
 The measurements exclude Kern transform generation, Wasm calls, the session
 loop and GPU time. All batches were unparented.
 
+### Computing batch boxes on demand
+
+The moving measurements above predate the switch to on-demand bounding
+boxes. In a paired follow-up on the same 1,000 moving boxes, the host kept
+the sphere update and cleared the box on each edit. With standard materials,
+median time in `view.apply` fell from 134 to 49 µs on WebGPU and from
+132 to 39 µs on WebGL 2. The paired median savings across protocol, apply
+and render were 80 and 91 µs respectively.
+
+Each backend ran three Chrome launches with four paired blocks per launch
+and a duplicate comparison. All 48 blocks favored on-demand boxes in
+20-frame bursts. Individual display-paced frames were too noisy to estimate
+the total savings. Querying a box after every edit brings back the scan.
+
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.

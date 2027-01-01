@@ -230,7 +230,9 @@ export function createSceneView(assets = new Map()) {
       counters.instanceBytes += mesh.instanceMatrix.array.byteLength;
     }
     for (const mesh of bounds) {
-      mesh.computeBoundingBox();
+      // Culling and picking need the sphere. Box3.setFromObject rebuilds
+      // a null box on demand, including after a previous bounds query.
+      mesh.boundingBox = null;
       mesh.computeBoundingSphere();
     }
     return cameraChanged;
