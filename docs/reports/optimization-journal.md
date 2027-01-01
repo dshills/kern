@@ -5784,3 +5784,24 @@ the kawk corpus including the buffered record and I/O checks (562 Mac,
 alone did not exercise the new placement, hence the separate block
 test and the IR regression checking the overwrite fallback. Go seed
 check and bootstrap hash passed. No M1 Pro rerun.
+
+## 2027-01-01 · Move large union fields directly between slots
+
+In hosted bulk lowering, unpack fields over 128 bytes with memcpy.
+The validator requires non-borrowed slots. Literal placement excludes
+unpack sources and destinations. Keep zero-sized fields skipped and the
+same move and cleanup sequence. This leaves construction and the freeze
+of payload words untouched.
+
+Compared to 5d10338b, six alternating compiler rebuild pairs after two
+warmups on identical baseline sources with a warm runtime cache. Each
+rebuilt compiler checked selfhost/main.kern. Median release wall ms
+Linux 2280.25 → 2247.46 (4 wins), M4 Pro 1479.33 → 1467.91 (3 wins).
+Small differences with mixed pair counts. Keep for avoiding aggregate
+scalarization, with no general speed claim.
+
+Stages 2 and 3 matched on both hosts. All 227 self-tests passed in
+debug and release, including the mixed scalar and large field IR test.
+Both modes passed large_aggregates, out_large_result and the kawk corpus
+(562 macOS, 535 Linux, 27 Mac-only skips) plus buffered input and error
+cases. Go seed check and input hash passed. No M1 Pro run.

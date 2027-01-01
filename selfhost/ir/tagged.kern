@@ -158,11 +158,22 @@ impl Function {
             start := layouts.get(idx).Starts.as_view()[s.z]
             for j in start..layouts.get(idx).Starts.as_view()[s.z + 1usize] {
                 field := layouts.get(idx).Fields.as_view()[j]
-                if representation(layouts, field).Size == 0usize { continue }
+                size := representation(layouts, field).Size
+                if size == 0usize { continue }
                 ref(o, "  %src", i)
                 ref(o, ".", j)
                 ref(o, " = getelementptr i8, ptr %s", s.x)
                 ref(o, ", i64 ", layouts.get(idx).Offsets.as_view()[j])
+                // Unpack consumes a non-borrowed union into distinct local
+                // slots. Keep large payloads in memory throughout the move.
+                if self.keeps_bulk && size > BulkBytes {
+                    ref(o, "\n  call void @llvm.memcpy.p0.p0.i64(ptr %s", s.y + j - start)
+                    ref(o, ", ptr %src", i)
+                    ref(o, ".", j)
+                    ref(o, ", i64 ", size)
+                    o.push_str(", i1 false)\n")
+                    continue
+                }
                 ref(o, "\n  %part", i)
                 ref(o, ".", j)
                 o.push_str(" = load ")

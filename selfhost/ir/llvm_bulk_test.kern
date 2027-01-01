@@ -259,3 +259,30 @@ func test_vec_clear_and_release() {
         expect(bulk_has(release, "call void @vec.release"))
     }
 }
+
+// Unpack moves each active field from its own offset into a separate slot.
+// The small field stays scalar, and non-bulk targets keep both typed loads.
+func test_bulk_unpack() {
+    p := bulk_program(false, false)
+    choice := NewLayout(Tagged, "Choice", 2usize, false)
+    choice.Starts.push(0usize)
+    choice.Starts.push(0usize)
+    choice.Starts.push(2usize)
+    choice.Fields.push(U64)
+    choice.Fields.push(Aggregate)
+    choice.ABI = choice.measure(p.Layouts)
+    p.Layouts.push(choice)
+    fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    subject := fn.slot(1usize, Aggregate + 2usize)
+    first := fn.slot(2usize, U64)
+    fn.slot(3usize, Aggregate)
+    step := Op(Unpack, Void, subject, first, 1usize, zero[Span]())
+    for bulk in [false, true] {
+        fn.keeps_bulk = bulk
+        text := str.String.new()
+        fn.tagged_op(text, 9usize, step, p.Layouts, false)
+        expect(bulk_has(text, "%part9.0 = load i64"))
+        expect(bulk_has(text, "%part9.1 = load %t12") == !bulk)
+        expect(bulk_has(text, "@llvm.memcpy.p0.p0.i64(ptr %s2, ptr %src9.1, i64 4096, i1 false)") == bulk)
+    }
+}
