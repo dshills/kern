@@ -1,8 +1,11 @@
 # Implementing skeletal animation in Kern
 
-**Proposed · 2027-01-01** · [Requirements and conventions](SPEC.md)
+**In progress · 2027-01-01** · [Requirements and conventions](SPEC.md)
 
-No phase has shipped. Keep implementation outside the RC2 snapshot.
+The portable libraries and examples are implemented. Wildlife qualification
+is in progress. The direct GPU prototype remains opt-in. See the
+[verification report](../../docs/reports/skeletal-animation.md) for measured
+results and outstanding platform checks. Keep implementation outside RC2.
 The first useful release ends at P5. P6–P7 are a separate performance
 decision. Each phase ends with tested, independently revertible commits.
 Record compiler revisions, commands, fixture hashes and actual results
@@ -29,15 +32,15 @@ three library workstreams.
 
 ## P0 · Establish an independent reference
 
-- [ ] Check existing module names and target restrictions. Compile a
+- [x] Check existing module names and target restrictions. Compile a
   minimal native and wasm32 consumer with both drivers. Confirm
   `geometry.Transform.compose`, `linalg.Quat.slerp` and scene conversion
   conventions with an asymmetric rotation and translation.
-- [ ] Create `tests/skeletal-animation/` with a tiny hand-calculated
+- [x] Create `tests/skeletal-animation/` with a tiny hand-calculated
   elbow, a branching rig, two differently timed clips, a leg and
   invalid inputs. Write a small independent scalar reference using
   explicit matrices. Never generate expected values with the evaluator.
-- [ ] Make one runner compare native output and Wasm memory against the
+- [x] Make one runner compare native output and Wasm memory against the
   same expected arrays. Check offsets, quaternion sign equivalence and
   sentinel destinations on failures. Capture exact fixture units.
 
@@ -47,13 +50,13 @@ The harness must detect all three.
 
 ## P1 · Evaluate a skeleton
 
-- [ ] Add `std/skeleton.kern` and `std/pose.kern` with the R2 operations,
+- [x] Add `std/skeleton.kern` and `std/pose.kern` with the R2 operations,
   capacity checks, errors and usage examples. Compute inverse binds once.
   Store full-size buffers in caller memory. Avoid passing them by value.
-- [ ] Test one joint, a 256-joint chain, siblings, a rotated parent,
+- [x] Test one joint, a 256-joint chain, siblings, a rotated parent,
   non-origin bind roots and a prop socket. Include bad parents, cycles,
   invalid rotations, undersized buffers and incompatible pose lengths.
-- [ ] Test blend endpoints, partial masks, opposing quaternion signs and
+- [x] Test blend endpoints, partial masks, opposing quaternion signs and
   near-identical rotations. Check the original bind data after each run.
 
 **Gate.** Bind palettes are identity within R7 tolerance. A rigid pointer
@@ -61,10 +64,10 @@ attached to the elbow follows the expected arc on both targets.
 
 ## P2 · Make deformation visible
 
-- [ ] Implement `std/skin.kern` and tests for influence preparation,
+- [x] Implement `std/skin.kern` and tests for influence preparation,
   weighted points, normals and tangents. Check all four slots, padding,
   invalid sums, seam duplicates, twist collapse and degenerate directions.
-- [ ] Build `examples/web-graphics/articulation/` from the
+- [x] Build `examples/web-graphics/articulation/` from the
   [box starter](../../examples/web-graphics/box/). Generate a continuous
   tapered sleeve with rings around the elbow. Show joint axes, switch
   between bind and bent poses, pause, orbit and pick the forearm. Include
@@ -80,14 +83,14 @@ baseline for later experiments.
 
 ## P3 · Play reusable motion
 
-- [ ] Add `std/motion.kern`. Implement validated flat tracks, binary
+- [x] Add `std/motion.kern`. Implement validated flat tracks, binary
   search, sampling, looping, masks, fades and XZ extraction. Keep time
   ownership in the calling program.
-- [ ] Build a small offline converter for the authored fixture data.
+- [x] Build a small offline converter for the authored fixture data.
   Emit joint order, rig identifier, bind data, weights and clips with
   deterministic ordering. Record provenance and discarded weights.
   Fail clearly on unsupported channels. Avoid a general asset importer.
-- [ ] Test uneven key spacing, one key, missing tracks, step boundaries,
+- [x] Test uneven key spacing, one key, missing tracks, step boundaries,
   invalid times, reverse playback, pause, seek and multi-loop movement.
   Run two actors with different clocks against one immutable clip.
 
@@ -97,10 +100,10 @@ common times across 24, 48 and 60 fps and irregular steps.
 
 ## P4 · Plant feet on terrain
 
-- [ ] Add `std/ik.kern` with the R5 two-link solver. Keep previous bend
+- [x] Add `std/ik.kern` with the R5 two-link solver. Keep previous bend
   state explicit. Test unreachable and coincident targets, full extension,
   folded limbs, invalid lengths, moving parents and mirrored poles.
-- [ ] Add a terrain and contact test driver with a flat surface, a ramp,
+- [x] Add a terrain and contact test driver with a flat surface, a ramp,
   a step and a deliberately unreachable target. Track toe position, bend
   direction, link length and residual distance over complete strides.
 - [ ] Compare against the [Des Moines walk](../../examples/web-graphics/des-moines/README.md)

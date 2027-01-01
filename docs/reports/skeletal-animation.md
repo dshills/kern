@@ -50,8 +50,7 @@ stable Wasm memory. The converter checks include reordered inputs.
 and wasm32. Each Wasm run retained 131,072 bytes over 10,000 steps.
 The synthetic sliding case measured 59 mm of drift, and an unreachable
 target left a 563.8 mm residual. The flat, ramp and step cases passed.
-These measurements cover the solver fixture. The wildlife scene still
-needs its own contact measurements.
+These measurements cover the solver fixture. See [hoof contact](#hoof-contact) for the separate Wildlife measurements.
 
 ## P2 · Skinning and articulation
 
@@ -141,8 +140,12 @@ samples all 244 vertices per hoof at 120 Hz on flat terrain and an 8%
 ramp. With the hoof and pastern turning together, worst horizontal drift
 in full stance rounds to 0.000 mm on both native and wasm32. The
 [seam regression](../../tests/skeletal-animation/attachment/attachment.test.mjs)
-also checks leg thickness and stretch. The sharper crease at the fetlock
-still warrants close-up inspection.
+also checks leg thickness and stretch. On build `2110d39c`, Chrome 159 produced 39
+[inspection sheets](../../tests/skeletal-animation/cycle/README.md) per
+backend on WebGPU and WebGL 2. The sampled feet cleared the slope and
+settled without visible separation at the fetlock. The right elbow showed
+a dark crease around 2.13 s and the left shoulder a spur at 1.52 s.
+Sampling at 76–95 ms intervals cannot rule out a shorter transient.
 
 ## P6 · Palette transport
 
@@ -223,3 +226,34 @@ measured 0.450–0.460 ms median savings through WebGPU queue completion
 in three 240-pair runs. The [64-joint transport benchmark](../../bench/skeletal-animation/palette/README.md)
 covers one and four actors and ends at registry publication. Neither measures
 display latency.
+
+The [pair builder](../../examples/web-graphics/wildlife/README.md#paired-modules-for-the-direct-renderer)
+packages the CPU and PAL1 entries with one manifest. Six packaging tests
+and two [pick regressions](../../tests/skeletal-animation/wildlife-picks/wildlife-picks.test.mjs)
+passed. Replacing only the current deformation with an earlier pose reversed
+both a deer hit and a sky miss. A paused miss emitted an empty frame and
+a hit restarted the walk.
+
+### Frame preparation with shadows
+
+At `be233c8b` the [full preflight run](../../bench/skeletal-animation/palette/PREFLIGHT.md)
+used the Go driver built from that checkout, Node 26.15.1 and an Apple M4 Pro.
+Five alternating pairs used 120 warmups and 1,000 timed updates each.
+Values are medians across runs in milliseconds. Other graphics tests ran
+concurrently. The WebGPU frame planner ran on the CPU without a GPU device.
+
+| Actors | Path | Cold median | Steady median | Steady p95 |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | CPU v1 | 1.254 | 1.249 | 1.394 |
+| 1 | PAL1 | 6.446 | 0.053 | 0.062 |
+| 4 | CPU v1 | 5.330 | 4.507 | 5.706 |
+| 4 | PAL1 | 5.938 | 0.163 | 0.207 |
+
+PAL1 paid more at setup and saved CPU work on repeated poses. These totals
+end after preflight and shadow fitting. They exclude GPU submission and display.
+An earlier run with the installed compiler (`b979351db2e1`) measured 8.015
+and 0.176 ms respectively for four actors. Use the same compiler for comparisons.
+
+The existing `scripts/test-web-graphics.sh --fast` suite passed on this
+checkout with Wasmtime 51.0.0, 259 Node tests and 31 verified artifact files.
+This run excludes Safari and physical iOS.
