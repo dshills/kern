@@ -12,6 +12,16 @@ const side = (a, b, c, d) => {
   return w[0]*(u[1]*v[2]-u[2]*v[1]) + w[1]*(u[2]*v[0]-u[0]*v[2]) + w[2]*(u[0]*v[1]-u[1]*v[0]) > 0;
 };
 
+// pierced names the edges of one triangle that pass through the other.
+const pierced = (from, face, tag) => [[0, 1], [1, 2], [2, 0]].flatMap(([i, j]) => {
+  if (from.g[i] > from.g[j]) [i, j] = [j, i];
+  const p = from.q[i], q = from.q[j];
+  if (side(...face.q, p) === side(...face.q, q)) return [];
+  const turns = [[0, 1], [1, 2], [2, 0]].map(([m, n]) =>
+    face.g[m] < face.g[n] ? side(p, q, face.q[m], face.q[n]) : !side(p, q, face.q[n], face.q[m]));
+  return turns[0] === turns[1] && turns[1] === turns[2] ? [`${tag}${from.g[i]}-${from.g[j]}-${face.id}`] : [];
+});
+
 // loops counts them. group welds the vertices of a shell. Every edge is taken
 // in one direction, so that the triangles beside it agree on each crossing.
 export function loops(a, b, vertices, group) {
@@ -44,14 +54,6 @@ export function loops(a, b, vertices, group) {
     }
     return out;
   };
-  const pierced = (from, face, tag) => [[0, 1], [1, 2], [2, 0]].flatMap(([i, j]) => {
-    if (from.g[i] > from.g[j]) [i, j] = [j, i];
-    const p = from.q[i], q = from.q[j];
-    if (side(...face.q, p) === side(...face.q, q)) return [];
-    const turns = [[0, 1], [1, 2], [2, 0]].map(([m, n]) =>
-      face.g[m] < face.g[n] ? side(p, q, face.q[m], face.q[n]) : !side(p, q, face.q[n], face.q[m]));
-    return turns[0] === turns[1] && turns[1] === turns[2] ? [`${tag}${from.g[i]}-${from.g[j]}-${face.id}`] : [];
-  });
 
   const parent = new Map(), degree = new Map();
   const find = k => { while (parent.get(k) !== k) k = parent.get(k); return k; };
@@ -70,4 +72,20 @@ export function loops(a, b, vertices, group) {
   // An open curve would mean an open shell, or a vertex exactly on a face.
   for (const [k, n] of degree) if (n !== 2) throw Error(`the curve is open at ${k}`);
   return [...parent].filter(([k, p]) => k === p).length;
+}
+
+// selfCrossings counts the pairs of triangles that pass through each other.
+// Triangles that share a welded vertex meet there and are not compared.
+export function selfCrossings(triangles, vertices, group) {
+  const faces = triangles.map(({v}, id) => {
+    const g = v.map(i => group[i]), q = g.map(i => at(vertices, i));
+    const reach = f => [0, 1, 2].map(k => f(q[0][k], q[1][k], q[2][k]));
+    return {id, g, q, low: reach(Math.min), high: reach(Math.max)};
+  });
+  let n = 0;
+  for (const [i, a] of faces.entries()) for (const b of faces.slice(i + 1)) {
+    if ([0, 1, 2].some(k => a.low[k] > b.high[k] || b.low[k] > a.high[k]) || a.g.some(k => b.g.includes(k))) continue;
+    if (pierced(a, b, 'a').length || pierced(b, a, 'b').length) n++;
+  }
+  return n;
 }

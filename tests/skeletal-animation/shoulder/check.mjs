@@ -1,5 +1,6 @@
-// Checks that the forelegs stay joined to the doe and all posed normals stay
-// finite and unit length through the whole walk.
+// Checks that the forelegs stay joined to the doe and never fold through
+// themselves, and that all posed normals stay finite and unit length through
+// the whole walk.
 //
 //     node tests/skeletal-animation/shoulder/check.mjs
 //
@@ -7,16 +8,18 @@
 // strides, the stop, the rest and four strides more. The shoulder blade stands
 // proud of the ribs in the bind mesh. That ridge is styling and not a gap, so
 // it is measured against the bind mesh: it may not grow. Folds lower on the
-// leg open and close as it swings and are not held.
+// leg may open and close as it swings, but the skin may not pass through
+// itself. The elbow once did so for a few frames in mid swing, so every frame
+// is checked.
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {openDoe} from '../attachments/doe.mjs';
 import {at, solid} from '../attachments/solid.mjs';
-import {loops} from './loops.mjs';
+import {loops, selfCrossings} from './loops.mjs';
 import {build, checkNormalControls, checkNormals, checkOrientation, frames, normalTolerance} from './probe.mjs';
 
-const blade = 0.73, growth = 3;  // m above the soles, mm
+const blade = 0.73, elbow = 0.531, growth = 3;  // m above the soles, and mm
 
 if (isMainThread) await run(); else parentPort.postMessage(await inspect(workerData));
 
@@ -27,7 +30,7 @@ async function inspect({probe, first, step}) {
   const legs = [['left', main(9), -1], ['right', main(14), 1]].map(([name, shell, out]) => {
     const upper = [...new Set([...shell.vertices].map(i => doe.group[i]))].filter(i => at(doe.bind, i)[1] > blade);
     assert(upper.length > 50, `${name} shoulder: no blade`);
-    return {name, shell, out, upper};
+    return {name, shell, out, upper, folded: []};
   });
   const ridge = ({upper}, v) => {
     const hosts = [solid(trunk, v), solid(neck, v)];
@@ -45,11 +48,14 @@ async function inspect({probe, first, step}) {
     return now;
   };
 
+  const crossings = ({shell}, v) => selfCrossings(shell.triangles, v, doe.group);
+
   const bindNormal = checkNormals(doe, doe.bind, 'in the bind mesh');
   let posedNormal = 0, checked = 0;
   for (const leg of legs) {
     joined(leg, doe.bind, 'in the bind mesh');
     checkOrientation(leg.shell.triangles, doe.bind, leg.name, 'in the bind mesh');
+    assert.equal(crossings(leg, doe.bind), 0, `${leg.name} leg passes through itself in the bind mesh`);
     leg.rest = ridge(leg, doe.bind);
     leg.worst = leg.rest;
   }
@@ -61,6 +67,7 @@ async function inspect({probe, first, step}) {
     for (const leg of legs) {
       joined(leg, v, where);
       checkOrientation(leg.shell.triangles, v, leg.name, where);
+      if (crossings(leg, v)) leg.folded.push(frame);
       // The ridge moves slowly and costs more to measure.
       if (frame % 5 === 0) leg.worst = Math.max(leg.worst, held(leg, v, where));
     }
@@ -80,12 +87,19 @@ async function inspect({probe, first, step}) {
       assert.throws(() => joined(leg, moved(0.3, 0), ''), /in 0 loops/, `${leg.name}: a lost leg went unnoticed`);
       assert.throws(() => held(leg, moved(0.01, 0), ''), /stands out/, `${leg.name}: a loose blade went unnoticed`);
       if (leg.name === 'left') assert.throws(() => joined(leg, moved(0, -0.015), ''), /in 2 loops/, 'a second opening went unnoticed');
+      // Push the front of the elbow out through the back of the leg.
+      const front = [...leg.shell.vertices].filter(i => Math.abs(at(doe.bind, i)[1] - elbow) < 0.03)
+        .reduce((a, b) => at(doe.bind, b)[2] < at(doe.bind, a)[2] ? b : a);
+      const pushed = sample.slice();
+      for (const i of leg.shell.vertices) if (doe.group[i] === doe.group[front]) pushed[i*6+2] += 0.3;
+      assert.equal(crossings(leg, sample), 0, `${leg.name}: the sample is already folded`);
+      assert(crossings(leg, pushed) > 0, `${leg.name}: a fold through the elbow went unnoticed`);
       const flipped = sample.slice();
       for (const i of leg.shell.triangles[0].v) { flipped[i*6+3] = -flipped[i*6+3]; flipped[i*6+4] = -flipped[i*6+4]; flipped[i*6+5] = -flipped[i*6+5]; }
       assert.throws(() => checkOrientation(leg.shell.triangles, flipped, leg.name, 'control'), /turned over/, `${leg.name}: a flipped triangle went unnoticed`);
     }
   }
-  return {legs: legs.map(({name, rest, worst}) => ({name, rest, worst})), bindNormal, posedNormal, checked};
+  return {legs: legs.map(({name, rest, worst, folded}) => ({name, rest, worst, folded})), bindNormal, posedNormal, checked};
 }
 
 async function run() {
@@ -99,7 +113,10 @@ async function run() {
     const {name, rest} = results[0].legs[i], worst = Math.max(...results.map(r => r.legs[i].worst));
     console.log(`${name} blade stands out ${rest.toFixed(1)} mm at rest and at most ${worst.toFixed(1)} mm walking`);
   }
+  const folded = [0, 1].map(i => [results[0].legs[i].name, results.flatMap(r => r.legs[i].folded).sort((a, b) => a - b)])
+    .filter(([, at]) => at.length).map(([name, at]) => `${name} leg passes through itself at frames ${at.join(', ')}`);
+  assert(!folded.length, folded.join('; '));
   const posedNormal = Math.max(...results.map(r => r.posedNormal));
   const bindNormal = Math.max(...results.map(r => r.bindNormal));
-  console.log(`PASS ${frames} frames, each foreleg joined in one loop to trunk and neck, all 5 parts normals unit within ${posedNormal.toExponential(2)} posed / ${bindNormal.toExponential(2)} bind (limit ${normalTolerance})`);
+  console.log(`PASS ${frames} frames, each foreleg joined in one loop to trunk and neck and clear of itself, all 5 parts normals unit within ${posedNormal.toExponential(2)} posed / ${bindNormal.toExponential(2)} bind (limit ${normalTolerance})`);
 }
