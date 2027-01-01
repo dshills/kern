@@ -4295,3 +4295,37 @@ Both hosts passed 205 debug and release compiler tests, byte-identical
 self-rebuilds and the Go development, checked loops, checked sum and
 zero resize groups. Cross-file tests compare incremental diagnostics
 against clean checks on wrong arguments, repair and removal.
+
+## 2027-01-01 · Use typed generic obligations for warm body checks
+
+The previous kcache fallback came from syntax. Its generic functions
+clone a Shared handle and zero a fixed byte buffer. Neither operation
+requires checking concrete substitutions. Save the checker's actual
+instance requirement in the development snapshot instead of tracking a
+possible requirement per file. Preserve the conservative answer for
+skipped bodies and numeric-only checks. If a changed body introduces
+a new instance requirement, discard the scratch work and check again
+with the complete graph. Structural edits keep the conservative path.
+
+Compared against 04b8857d with 32 paired rounds in
+bench/dev/selfhost_check_edits.py. Median body edit times in ms.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 0.163 → 0.151 | 0.362 → 0.362 |
+| Forge | 0.108 → 0.107 | 0.335 → 0.324 |
+| kcache | 3.498 → 0.265 | 3.934 → 0.500 |
+| Compiler | 0.434 → 0.405 | 1.316 → 1.317 |
+
+All kcache body pairs improved on both hosts. A first version that
+kept scanning generic bodies also won all 20 pairs but repeated work
+already covered by the semantic check. Compiler helper additions still
+cost 5.82 ms on Linux and 7.58 ms on M4. Forge helper additions moved
+1.101 → 1.115 ms and 1.397 → 1.402 ms. All replies matched the prior
+compiler on success and diagnostics.
+
+Both hosts passed byte-identical compiler rebuilds, 205 debug and
+release compiler tests and the development, checked loop, checked sum
+and vector resize groups. Repeated the focused generic tests three times
+on each host, including a fixed zero changing to zero[T] through a relay,
+a new deep copy with an unchanged Mutex caller, errors and repairs.

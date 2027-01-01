@@ -117,7 +117,7 @@ struct DevCheckCache nocopy {
     dirs: Vec[DirScan]
     core_raw: Vec[u8]
     modules: usize
-    unit_needs_inst: Vec[bool]
+    requires_instances: bool
     scratch: Vec[u8]
 }
 
@@ -131,6 +131,9 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
     typing.providers.clear()
     typing.unsafe_uses.clear()
     typing.deferred = 0usize
+    // Retain the semantic result before resetting the per-edit scratch.
+    // A previous numeric-only check can also carry an older obligation.
+    requires_instances := typing.check_instances || g.same_instances
     typing.check_instances = false
     typing.context = 0usize
     typing.offset = 0usize
@@ -139,7 +142,6 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
     typing.inside_unsafe = false
     ready := Vec[bool].new()
     headers := Vec[Vec[CachedItem]].new()
-    unit_needs_inst := Vec[bool].new()
     modules := 0usize
     fast_ok := g.record_fast && g.fast_dirs_ok && g.core_raw.len() != 0usize
     for i in 0usize..g.files.len() {
@@ -152,7 +154,9 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
         if !g.files.get(i).standard {
             if !g.files.at(i).dev_meta(inst) { fast_ok = false }
         }
-        unit_needs_inst.push(inst)
+        // A skipped body has no fresh type facts. Keep the syntax
+        // fallback for that file until its next complete check.
+        if inst && g.files.get(i).partial { requires_instances = true }
     }
     manifest_path := io.join(root, "kern.mod")
     has_manifest := regular(manifest_path.as_view())
@@ -180,7 +184,7 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
         dirs: take(g.dir_scans),
         core_raw: take(g.core_raw),
         modules: modules,
-        unit_needs_inst: unit_needs_inst,
+        requires_instances: requires_instances,
         scratch: Vec[u8].new()
     }
 }
@@ -714,7 +718,9 @@ impl DevSession {
                 for change in changed_src.as_view() {
                     with flag := is_changed.at(change.file) { flag = true }
                 }
-                instances := false
+                // Header comparison normally also looks for potentially
+                // generic operations. The cache has stronger type evidence.
+                skip_instance_scan := true
                 for ci in 0usize..changed_src.len() {
                     file := changed_src.get(ci).file
                     ast := syntax.ParseFile(take(changed_src.at(ci).data), false)
@@ -758,7 +764,7 @@ impl DevSession {
                     match self.last.get(file) {
                         None => { return Ok(None) }
                         Some(old) => {
-                            if !unit.changes(old, names, initializers, instances) {
+                            if !unit.changes(old, names, initializers, skip_instance_scan) {
                                 return Ok(None)
                             }
                         }
@@ -766,16 +772,11 @@ impl DevSession {
                     changed_files.push(file)
                     changed_units.push(unit)
                 }
-                if !instances {
-                    for i in 0usize..self.last.len() {
-                        if !is_changed.as_view()[i] && cache.unit_needs_inst.as_view()[i] {
-                            instances = true
-                            break
-                        }
-                    }
-                }
+                // The previous check knows whether a clone, resize or
+                // zero actually depends on type arguments. Newly introduced
+                // obligations make finish_dirty_work roll back and fall back.
                 same_instances := false
-                if instances {
+                if cache.requires_instances {
                     if initializers.len() != 0usize {
                         return Ok(None)
                     }
@@ -824,9 +825,6 @@ impl DevSession {
                             Some(new_u) => {
                                 new_u.partial = false
                                 new_u.dirty.clear()
-                                inst := false
-                                ok_meta := new_u.dev_meta(inst)
-                                with slot_inst := cache.unit_needs_inst.at(f_idx) { slot_inst = inst }
                                 with slot := self.last.at(f_idx) { slot = Some(new_u) }
                             }
                         }
