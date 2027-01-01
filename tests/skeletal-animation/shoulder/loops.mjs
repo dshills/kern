@@ -15,10 +15,35 @@ const side = (a, b, c, d) => {
 // loops counts them. group welds the vertices of a shell. Every edge is taken
 // in one direction, so that the triangles beside it agree on each crossing.
 export function loops(a, b, vertices, group) {
-  const faces = shell => shell.triangles.map(({v}, id) => {
-    const g = v.map(i => group[i]), q = g.map(i => at(vertices, i));
-    return {id, g, q, low: [0, 1, 2].map(k => Math.min(q[0][k], q[1][k], q[2][k])), high: [0, 1, 2].map(k => Math.max(q[0][k], q[1][k], q[2][k]))};
-  });
+  const bounds = shell => {
+    let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity;
+    for (const i of shell.vertices) {
+      const k = group[i] * 6, x = vertices[k], y = vertices[k + 1], z = vertices[k + 2];
+      if (x < lx) lx = x; if (x > hx) hx = x;
+      if (y < ly) ly = y; if (y > hy) hy = y;
+      if (z < lz) lz = z; if (z > hz) hz = z;
+    }
+    return {lx, ly, lz, hx, hy, hz};
+  };
+  const ba = bounds(a), bb = bounds(b);
+  if (ba.lx > bb.hx || bb.lx > ba.hx || ba.ly > bb.hy || bb.ly > ba.hy || ba.lz > bb.hz || bb.lz > ba.hz) return 0;
+
+  const faces = (shell, clip) => {
+    const out = [];
+    for (let id = 0; id < shell.triangles.length; id++) {
+      const {v} = shell.triangles[id];
+      const g0 = group[v[0]], g1 = group[v[1]], g2 = group[v[2]];
+      const q0 = at(vertices, g0), q1 = at(vertices, g1), q2 = at(vertices, g2);
+      const lx = Math.min(q0[0], q1[0], q2[0]), hx = Math.max(q0[0], q1[0], q2[0]);
+      if (lx > clip.hx || clip.lx > hx) continue;
+      const ly = Math.min(q0[1], q1[1], q2[1]), hy = Math.max(q0[1], q1[1], q2[1]);
+      if (ly > clip.hy || clip.ly > hy) continue;
+      const lz = Math.min(q0[2], q1[2], q2[2]), hz = Math.max(q0[2], q1[2], q2[2]);
+      if (lz > clip.hz || clip.lz > hz) continue;
+      out.push({id, g: [g0, g1, g2], q: [q0, q1, q2], lx, ly, lz, hx, hy, hz});
+    }
+    return out;
+  };
   const pierced = (from, face, tag) => [[0, 1], [1, 2], [2, 0]].flatMap(([i, j]) => {
     if (from.g[i] > from.g[j]) [i, j] = [j, i];
     const p = from.q[i], q = from.q[j];
@@ -30,9 +55,9 @@ export function loops(a, b, vertices, group) {
 
   const parent = new Map(), degree = new Map();
   const find = k => { while (parent.get(k) !== k) k = parent.get(k); return k; };
-  const others = faces(b);
-  for (const x of faces(a)) for (const y of others) {
-    if ([0, 1, 2].some(k => x.low[k] > y.high[k] || y.low[k] > x.high[k])) continue;
+  const xs = faces(a, bb), ys = faces(b, ba);
+  for (const x of xs) for (const y of ys) {
+    if (x.lx > y.hx || y.lx > x.hx || x.ly > y.hy || y.ly > x.hy || x.lz > y.hz || y.lz > x.hz) continue;
     const ends = [...pierced(x, y, 'a'), ...pierced(y, x, 'b')];
     if (!ends.length) continue;
     if (ends.length !== 2) throw Error(`two triangles cross at ${ends.length} points`);

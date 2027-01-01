@@ -1,4 +1,5 @@
-// Checks that the forelegs stay joined to the doe through the whole walk.
+// Checks that the forelegs stay joined to the doe and all posed normals stay
+// finite and unit length through the whole walk.
 //
 //     node tests/skeletal-animation/shoulder/check.mjs
 //
@@ -8,36 +9,16 @@
 // it is measured against the bind mesh: it may not grow. Folds lower on the
 // leg open and close as it swings and are not held.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {availableParallelism, tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {availableParallelism} from 'node:os';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {openDoe} from '../attachments/doe.mjs';
 import {at, solid} from '../attachments/solid.mjs';
 import {loops} from './loops.mjs';
+import {build, checkNormalControls, checkNormals, checkOrientation, frames, normalTolerance} from './probe.mjs';
 
-const frames = 781, blade = 0.73, growth = 3;  // m above the soles, mm
+const blade = 0.73, growth = 3;  // m above the soles, mm
 
 if (isMainThread) await run(); else parentPort.postMessage(await inspect(workerData));
-
-function build() {
-  const here = import.meta.dirname, root = resolve(here, '../../..');
-  const dir = mkdtempSync(join(tmpdir(), 'kern-shoulder-'));
-  try {
-    const kern = process.env.KERN || join(dir, 'kern');
-    if (!process.env.KERN) execFileSync('go', ['build', '-o', kern, './cmd/kern'], {cwd: root, stdio: 'inherit'});
-    for (const name of ['anatomy', 'attention', 'binding', 'gait', 'rig']) {
-      cpSync(join(root, 'examples/web-graphics/wildlife', name), join(dir, name), {recursive: true});
-    }
-    cpSync(join(here, 'probe.kern'), join(dir, 'probe.kern'));
-    writeFileSync(join(dir, 'kern.mod'), JSON.stringify({entry: 'probe.kern', target: 'wasm32', stack_bytes: 2097152,
-      caps: {probe: ['unsafe', 'ffi'], scene: ['unsafe']}}));
-    execFileSync(kern, ['build', '--opt=release', '-o', 'doe.wasm'],
-      {cwd: dir, env: {...process.env, KERN_ROOT: root}, stdio: ['ignore', 'ignore', 'inherit']});
-    return readFileSync(join(dir, 'doe.wasm'));
-  } finally { rmSync(dir, {recursive: true, force: true}); }
-}
 
 async function inspect({probe, first, step}) {
   const doe = await openDoe(probe);
@@ -63,50 +44,62 @@ async function inspect({probe, first, step}) {
     assert(now - leg.rest < growth, `${leg.name} blade stands out ${now.toFixed(1)} mm, ${leg.rest.toFixed(1)} at rest, ${where}`);
     return now;
   };
+
+  const bindNormal = checkNormals(doe, doe.bind, 'in the bind mesh');
+  let posedNormal = 0, checked = 0;
   for (const leg of legs) {
     joined(leg, doe.bind, 'in the bind mesh');
+    checkOrientation(leg.shell.triangles, doe.bind, leg.name, 'in the bind mesh');
     leg.rest = ridge(leg, doe.bind);
     leg.worst = leg.rest;
   }
 
   for (let frame = first; frame < frames; frame += step) {
     const v = doe.at(frame / 60), where = `at frame ${frame}`;
+    posedNormal = Math.max(posedNormal, checkNormals(doe, v, where));
     assert.equal(loops(neck, trunk, v, doe.group), 1, `neck and trunk ${where}`);
     for (const leg of legs) {
       joined(leg, v, where);
-      for (const {v: abc} of leg.shell.triangles) {
-        const [a, b, c] = abc.map(i => at(v, i)), e = b.map((x, k) => x - a[k]), f = c.map((x, k) => x - a[k]);
-        const n = [e[1]*f[2]-e[2]*f[1], e[2]*f[0]-e[0]*f[2], e[0]*f[1]-e[1]*f[0]];
-        assert(abc.reduce((s, i) => s + n[0]*v[i*6+3] + n[1]*v[i*6+4] + n[2]*v[i*6+5], 0) > 0, `${leg.name} triangle ${abc} turned over ${where}`);
-      }
+      checkOrientation(leg.shell.triangles, v, leg.name, where);
       // The ridge moves slowly and costs more to measure.
       if (frame % 5 === 0) leg.worst = Math.max(leg.worst, held(leg, v, where));
     }
+    checked++;
   }
 
-  // The checks must be able to fail: move a leg off its shoulder.
-  if (first === 0) for (const leg of legs) {
-    const moved = (x, y) => {
-      const v = doe.at(0.5);
-      for (const i of leg.shell.vertices) { v[i*6] += x * leg.out; v[i*6+1] += y; }
-      return v;
-    };
-    assert.throws(() => joined(leg, moved(0.3, 0), ''), /in 0 loops/, `${leg.name}: a lost leg went unnoticed`);
-    assert.throws(() => held(leg, moved(0.01, 0), ''), /stands out/, `${leg.name}: a loose blade went unnoticed`);
-    if (leg.name === 'left') assert.throws(() => joined(leg, moved(0, -0.015), ''), /in 2 loops/, 'a second opening went unnoticed');
+  // The checks must be able to fail: move a leg off its shoulder or corrupt normals.
+  if (first === 0) {
+    const sample = doe.at(0.5);
+    checkNormalControls(doe, sample);
+    for (const leg of legs) {
+      const moved = (x, y) => {
+        const v = sample.slice();
+        for (const i of leg.shell.vertices) { v[i*6] += x * leg.out; v[i*6+1] += y; }
+        return v;
+      };
+      assert.throws(() => joined(leg, moved(0.3, 0), ''), /in 0 loops/, `${leg.name}: a lost leg went unnoticed`);
+      assert.throws(() => held(leg, moved(0.01, 0), ''), /stands out/, `${leg.name}: a loose blade went unnoticed`);
+      if (leg.name === 'left') assert.throws(() => joined(leg, moved(0, -0.015), ''), /in 2 loops/, 'a second opening went unnoticed');
+      const flipped = sample.slice();
+      for (const i of leg.shell.triangles[0].v) { flipped[i*6+3] = -flipped[i*6+3]; flipped[i*6+4] = -flipped[i*6+4]; flipped[i*6+5] = -flipped[i*6+5]; }
+      assert.throws(() => checkOrientation(leg.shell.triangles, flipped, leg.name, 'control'), /turned over/, `${leg.name}: a flipped triangle went unnoticed`);
+    }
   }
-  return legs.map(({name, rest, worst}) => ({name, rest, worst}));
+  return {legs: legs.map(({name, rest, worst}) => ({name, rest, worst})), bindNormal, posedNormal, checked};
 }
 
 async function run() {
-  const probe = build(), step = Math.min(4, Math.max(1, availableParallelism() - 1));
+  const probe = build('kern-shoulder-'), step = Math.min(4, Math.max(1, availableParallelism() - 1));
   const results = await Promise.all(Array.from({length: step}, (_, first) => new Promise((done, fail) => {
     const worker = new Worker(new URL(import.meta.url), {workerData: {probe, first, step}});
     worker.once('message', done).once('error', fail).once('exit', code => fail(Error(`worker ${first} ended early with ${code}`)));
   })));
+  assert.equal(results.reduce((s, r) => s + r.checked, 0), frames, 'did not check every frame');
   for (const i of [0, 1]) {
-    const {name, rest} = results[0][i], worst = Math.max(...results.map(r => r[i].worst));
+    const {name, rest} = results[0].legs[i], worst = Math.max(...results.map(r => r.legs[i].worst));
     console.log(`${name} blade stands out ${rest.toFixed(1)} mm at rest and at most ${worst.toFixed(1)} mm walking`);
   }
-  console.log(`PASS ${frames} frames, each foreleg joined in one loop to trunk and neck`);
+  const posedNormal = Math.max(...results.map(r => r.posedNormal));
+  const bindNormal = Math.max(...results.map(r => r.bindNormal));
+  console.log(`PASS ${frames} frames, each foreleg joined in one loop to trunk and neck, all 5 parts normals unit within ${posedNormal.toExponential(2)} posed / ${bindNormal.toExponential(2)} bind (limit ${normalTolerance})`);
 }
