@@ -30,6 +30,33 @@ function makeNormalMap({levels, width, height}) {
   return texture;
 }
 
+// Linear radiance. Half floats are filterable in both WebGPU and WebGL 2
+// without an optional feature, and hold the protocol's whole range.
+function makeEnvironment({width, height}) {
+  const data = new Uint16Array(4*width*height);
+  const texture = new T.DataTexture(data, width, height, T.RGBAFormat, T.HalfFloatType);
+  texture.mapping = T.EquirectangularReflectionMapping;
+  texture.colorSpace = T.LinearSRGBColorSpace;
+  texture.generateMipmaps = false;
+  texture.flipY = false;
+  // Longitude is periodic, latitude ends at the poles.
+  texture.wrapS = T.RepeatWrapping;
+  texture.wrapT = T.ClampToEdgeWrapping;
+  texture.magFilter = texture.minFilter = T.LinearFilter;
+  return texture;
+}
+
+function updateEnvironment(texture, {radiance}) {
+  const {data} = texture.image;
+  for (let i = 0, j = 0; i < radiance.length; i += 3, j += 4) {
+    for (let k = 0; k < 3; k++) data[j+k] = T.DataUtils.toHalfFloat(radiance[i+k]);
+    data[j+3] = 0x3c00; // 1
+  }
+  // Upload the texels, then filter them again for each roughness.
+  texture.needsUpdate = true;
+  texture.needsPMREMUpdate = true;
+}
+
 // The host owns the original, preloaded GLB trees. Call this once all views
 // sharing the assets have been disposed. GLTFLoader may share a bitmap across
 // several texture objects, or a material across several meshes.
@@ -72,6 +99,8 @@ export function createSceneView(assets = new Map()) {
     const item = objects.get(id);
     objects.delete(id);
     item.removeFromParent?.();
+    // An application may have put its own environment on the scene.
+    if (scene.environment === item) scene.environment = null;
     if (item.isMesh) users.get(item.geometry).delete(item);
     item.dispose?.();
   }
@@ -181,6 +210,14 @@ export function createSceneView(assets = new Map()) {
         case 15:
           objects.set(id, makeNormalMap(r));
           break;
+        case 17: {
+          // Three.js drops the filtered copies when this texture is disposed.
+          const environment = current ?? makeEnvironment(r);
+          updateEnvironment(environment, r);
+          scene.environment = environment;
+          objects.set(id, environment);
+          break;
+        }
         default:
           throw Error(`Unknown scene opcode ${op}`);
       }

@@ -145,6 +145,17 @@ height field, independently of the normal texture. The test checks lighting
 at each mip level and after swapping, clearing and restoring maps.
 Pass `webgl2` or `webgpu` to check just one backend.
 
+### Check HDR environment lighting
+
+Call `Writer.environment` to light standard materials and reflections while
+keeping the background unchanged. Update the same ID at the same dimensions.
+To resize, remove the old ID first and supply a fresh ID.
+
+Run `node tests/web-graphics/environment.browser.mjs` from the repository root
+to check reflected directions, the longitude seam, HDR values, updates and
+removal in offline Chrome. It runs both WebGPU and WebGL 2 by default.
+Pass `webgpu` or `webgl2` to select one.
+
 ## Embed Kern geometry in an existing Three.js app
 
 Run from the repository root with Go, Clang, LLD, Node and Chrome installed.

@@ -3,6 +3,8 @@
 export const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_COUNT = 65535, NONE = 0xffffffff;
 const MAX_TEXTURE_SIZE = 8192; // WebGPU's default limit for a 2D texture
+const MAX_ENVIRONMENT_HEIGHT = 128;
+const MAX_RADIANCE = 65504; // the largest finite half float
 const u32 = x => Number.isInteger(x) && x >= 0 && x <= NONE;
 const finite = x => Number.isFinite(x) && Number.isFinite(Math.fround(x));
 const unit = v => Math.abs(Math.hypot(...v) - 1) <= 0.001;
@@ -256,6 +258,22 @@ function decodeRecord(view, start, end, op, id) {
     case 12:
       require(end - start >= 20, 'Missing instance count');
       return {op, id, matrices: instances()};
+    case 17: {
+      require(end - start >= 28, 'Missing environment header');
+      const width = word(), height = word(), format = word();
+      require(height && height <= MAX_ENVIRONMENT_HEIGHT && width === 2*height, 'Invalid environment dimensions');
+      require(format === 1, 'Unknown environment format');
+      size(28 + 12*width*height);
+      // Row 0 is north. Store the south row first, in upload order as above.
+      const radiance = new Float32Array(3*width*height);
+      for (let y = height - 1; y >= 0; y--) {
+        for (let i = 3*width*y; i < 3*width*(y+1); i++) {
+          radiance[i] = number();
+          if (!(radiance[i] >= 0 && radiance[i] <= MAX_RADIANCE)) fail('Invalid radiance', cursor-4, id);
+        }
+      }
+      return {op, id, width, height, radiance};
+    }
     default:
       fail('Unknown scene opcode', start, id);
   }
@@ -274,6 +292,7 @@ function validateMaps(objects, offset) {
 function payload(r) {
   if (r?.op === 2) return r.vertices.byteLength + r.indices.byteLength;
   if (r?.op === 15) return r.byteLength;
+  if (r?.op === 17) return r.radiance.byteLength;
   return r?.matrices?.byteLength ?? 0;
 }
 
@@ -286,6 +305,7 @@ export class SceneRegistry {
   #revision = 0;
   objects = new Map();
   camera = null;
+  environment = null;
   retainedBytes = 0;
 
   constructor({assets = []} = {}) {
@@ -306,7 +326,7 @@ export class SceneRegistry {
     if (count > MAX_COUNT || 16 + count*16 > bytes.length) fail('Invalid record count', 12);
 
     const revision = this.#revision, records = [];
-    let {objects, camera, retainedBytes} = this;
+    let {objects, camera, environment, retainedBytes} = this;
     let issued = this.#issued, references = this.#references;
     if (count) {
       objects = new Map(objects);
@@ -344,11 +364,12 @@ export class SceneRegistry {
         if (!prior || references.get(id) || prior.op === 9) fail('Invalid removal', offset, id);
         ref(prior, -1);
         retainedBytes -= payload(prior);
+        if (prior === environment) environment = null;
         objects.delete(id);
         references.delete(id);
       } else {
         if (issued.has(id)) {
-          if (prior?.op !== op || ![2, 3, 7, 8, 9].includes(op)) fail('Duplicate ID', offset, id);
+          if (prior?.op !== op || ![2, 3, 7, 8, 9, 17].includes(op)) fail('Duplicate ID', offset, id);
         } else {
           if (issued.size >= MAX_COUNT) fail('Too many scene IDs', offset, id);
           issued.add(id);
@@ -367,6 +388,11 @@ export class SceneRegistry {
         if (op === 9) {
           if (camera && camera.id !== id) fail('Camera ID changed', offset, id);
           camera = r;
+        }
+        if (op === 17) {
+          if (environment && environment.id !== id) fail('Another environment is live', offset, id);
+          if (environment && environment.height !== r.height) fail('Environment size changed', offset, id);
+          environment = r;
         }
         if (op === 10 && !this.#assets.has(r.asset)) fail('Unknown model asset', offset, id);
         if (op === 5) worldChanged = true;
@@ -391,6 +417,7 @@ export class SceneRegistry {
       this.#references = references;
       this.objects = objects;
       this.camera = camera;
+      this.environment = environment;
       this.retainedBytes = retainedBytes;
     }};
   }
