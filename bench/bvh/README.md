@@ -16,7 +16,9 @@ pick and query latency in Node. The [browser benchmark](browser/README.md)
 runs those four arrangements in Chrome and measures animation frame gaps
 while the tree is built, with drawing disabled. The [rendered City Block
 benchmark](rendered/README.md) repeats the main-thread and worker builds
-during flight on WebGPU and WebGL 2.
+during flight on WebGPU and WebGL 2. The [startup benchmark](startup/README.md)
+compares when to begin building the tree. The [clipping comparison](clipping/README.md)
+checks which surface a click selects when a camera plane cuts through a building.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 

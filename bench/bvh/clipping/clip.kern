@@ -1,0 +1,99 @@
+// Picks as a camera sees them: nothing before its near plane or past its far
+// plane, and no back faces. clipping.py builds this file and ../wasm/pick.kern
+// as one wasm32 library, so the exports of both work on the same tree.
+//
+// Rays here are not normalized. Along the camera's axis their direction
+// measures 1, so a hit's t is its depth, which is also what the two planes are
+// given in. The limits of the search are then just near and far, the same for
+// every ray of a picture.
+module picking
+import "std/geometry"
+import "std/bvh"
+import "std/linalg"
+import "std/spatial"
+
+// Camera is the pose and the lens that scene.Writer.camera sends, and the
+// two numbers that the host adds from the size of its canvas.
+struct Camera {
+    eye: geometry.Vec3
+    target: geometry.Vec3
+    fov: f64      // of the whole height, in radians
+    near: f64
+    far: f64
+    aspect: f64   // width / height
+    zoom: f64     // the host's is min(1, aspect)
+}
+
+// Point is a place in the picture, from -1 to 1, with y up, as in scene.Frame.
+struct Point { x: f64; y: f64 }
+
+// camera_rays aims a ray through every point, and starts it at a depth in
+// front of the eye: 0 for the eye itself. Like the host's camera it holds +Y
+// up. It returns false for a camera that looks nowhere or straight up or down.
+func camera_rays(camera: Camera, points: view[]Point, depth: f64, rays: edit[]spatial.Ray) -> bool {
+    match camera.target.subtract(camera.eye).normalized() {
+        Some(ahead) => {
+            match ahead.cross(geometry.vec3(0.0f64, 1.0f64, 0.0f64)).normalized() {
+                Some(right) => {
+                    half := linalg.sin_cos(0.5f64 * camera.fov)
+                    tall := half.sin / half.cos / camera.zoom
+                    up := right.cross(ahead).scale(tall)
+                    across := right.scale(tall * camera.aspect)
+                    for i in 0usize..len(points) {
+                        d := ahead.add(across.scale(points[i].x)).add(up.scale(points[i].y))
+                        rays[i] = spatial.Ray { origin: camera.eye.add(d.scale(depth)), direction: d }
+                    }
+                    return true
+                }
+                None => { }
+            }
+        }
+        None => { }
+    }
+    return false
+}
+
+// clip_all is pick_all of pick.kern, but for the limits.
+func clip_all(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, rays: view[]spatial.Ray, limits: spatial.Interval, answers: edit[]Answer) -> u32 {
+    var hits: u32 = 0u32
+    for i in 0usize..len(rays) {
+        hits = hits + put(answers[i], bvh.nearest_facing_in(nodes, triangles, rays[i], limits, bvh.Facing.Front))
+    }
+    return hits
+}
+
+contract { requires "camera holds 11 f64 and points 2 * count, unchanged during the call; rays has room for 6 * count f64, zeroed or written earlier; the pointers are aligned to 8, none is null and no two overlap" }
+func rays_at(camera: RawPtr[Camera], points: RawPtr[Point], count: usize, depth: f64, rays: RawPtr[spatial.Ray]) -> bool {
+    unsafe {
+        with p := ptr_view_seq(points, count) {
+            with r := ptr_edit_seq(rays, count) { return camera_rays(ptr_load(camera), p, depth, r) }
+        }
+    }
+}
+
+contract { requires "the pointers and lengths are as for pick_at in pick.kern" }
+func clip_at(nodes: RawPtr[bvh.Node], used: usize, triangles: RawPtr[bvh.Triangle], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, limits: spatial.Interval, answers: RawPtr[Answer]) -> u32 {
+    unsafe {
+        with n := ptr_view_seq(nodes, used) {
+            with t := ptr_view_seq(triangles, count) {
+                with r := ptr_view_seq(rays, ray_count) {
+                    with a := ptr_edit_seq(answers, ray_count) { return clip_all(n, t, r, limits, a) }
+                }
+            }
+        }
+    }
+}
+
+// ---- exports: the host must meet the contracts above ----
+
+// clip_rays returns 1, or 0 for a camera that has no rays.
+extern "C" func clip_rays(camera: RawPtr[Camera], points: RawPtr[Point], count: usize, depth: f64, rays: RawPtr[spatial.Ray]) -> u32 {
+    if rays_at(camera, points, count, depth, rays) { return 1u32 }
+    return 0u32
+}
+
+// clip_pick finds the first front with near <= t <= far along every ray, and
+// returns how many rays hit one.
+extern "C" func clip_pick(nodes: RawPtr[bvh.Node], used: usize, triangles: RawPtr[bvh.Triangle], count: usize, rays: RawPtr[spatial.Ray], ray_count: usize, near: f64, far: f64, answers: RawPtr[Answer]) -> u32 {
+    return clip_at(nodes, used, triangles, count, rays, ray_count, spatial.Interval { start: near, end: far }, answers)
+}

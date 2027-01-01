@@ -1,0 +1,274 @@
+{
+ "three": "188",
+ "cases": [
+  {
+   "name": "before the near plane, a building behind",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 2,
+   "both": 2
+  },
+  {
+   "name": "before the near plane, nothing behind",
+   "host": 0,
+   "clip": 0,
+   "moved": 0,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 0,
+   "both": 0
+  },
+  {
+   "name": "past the far plane",
+   "host": 0,
+   "clip": 0,
+   "moved": 0,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 0,
+   "both": 0
+  },
+  {
+   "name": "behind the eye",
+   "host": 0,
+   "clip": 0,
+   "moved": 0,
+   "forward": 0,
+   "dropped": 0,
+   "radial": 0,
+   "both": 0
+  },
+  {
+   "name": "corner: depth 0.45, distance 0.53",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 1,
+   "both": 2
+  },
+  {
+   "name": "corner: depth 130, distance 154",
+   "host": 1,
+   "clip": 1,
+   "moved": 1,
+   "forward": 1,
+   "dropped": 1,
+   "radial": 0,
+   "both": 1
+  },
+  {
+   "name": "a wall through the near plane, where it is cut",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 2,
+   "both": 2
+  },
+  {
+   "name": "the same wall, where it is left",
+   "host": 1,
+   "clip": 1,
+   "moved": 1,
+   "forward": 1,
+   "dropped": 1,
+   "radial": 1,
+   "both": 1
+  },
+  {
+   "name": "on the near plane",
+   "host": 2,
+   "clip": 1,
+   "moved": 1,
+   "forward": 1,
+   "dropped": 1,
+   "radial": 1,
+   "both": 1
+  },
+  {
+   "name": "on the far plane",
+   "host": 1,
+   "clip": 1,
+   "moved": 1,
+   "forward": 1,
+   "dropped": 1,
+   "radial": 0,
+   "both": 1
+  },
+  {
+   "name": "a back, a building behind",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 2,
+   "dropped": 2,
+   "radial": 2,
+   "both": 1
+  },
+  {
+   "name": "a back, nothing behind",
+   "host": 0,
+   "clip": 0,
+   "moved": 0,
+   "forward": 0,
+   "dropped": 0,
+   "radial": 0,
+   "both": 1
+  },
+  {
+   "name": "a back, and a front past the far plane",
+   "host": 0,
+   "clip": 0,
+   "moved": 0,
+   "forward": 2,
+   "dropped": 0,
+   "radial": 0,
+   "both": 1
+  },
+  {
+   "name": "inside a building",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 2,
+   "dropped": 2,
+   "radial": 2,
+   "both": 1
+  },
+  {
+   "name": "against a wall: its front cut, its inside a back",
+   "host": 2,
+   "clip": 2,
+   "moved": 2,
+   "forward": 1,
+   "dropped": 0,
+   "radial": 2,
+   "both": 1
+  },
+  {
+   "name": "two of a batch, the first cut",
+   "host": "1#1",
+   "clip": "1#1",
+   "moved": "1#1",
+   "forward": "1#0",
+   "dropped": 0,
+   "radial": "1#1",
+   "both": "1#1"
+  },
+  {
+   "name": "a portrait canvas, which zooms out",
+   "host": 1,
+   "clip": 1,
+   "moved": 1,
+   "forward": 1,
+   "dropped": 1,
+   "radial": 1,
+   "both": 1
+  }
+ ],
+ "planes": [
+  {
+   "plane": 0.5,
+   "offset": -2.9802322387695312e-08,
+   "picks": 3969,
+   "host": 0,
+   "clip": 0,
+   "moved": 0
+  },
+  {
+   "plane": 0.5,
+   "offset": 0,
+   "picks": 3969,
+   "host": 3404,
+   "clip": 3969,
+   "moved": 3969
+  },
+  {
+   "plane": 0.5,
+   "offset": 5.960464477539063e-08,
+   "picks": 3969,
+   "host": 3969,
+   "clip": 3969,
+   "moved": 3969
+  },
+  {
+   "plane": 140,
+   "offset": -1.52587890625e-05,
+   "picks": 3969,
+   "host": 3969,
+   "clip": 3969,
+   "moved": 3969
+  },
+  {
+   "plane": 140,
+   "offset": 0,
+   "picks": 3969,
+   "host": 2776,
+   "clip": 3969,
+   "moved": 3969
+  },
+  {
+   "plane": 140,
+   "offset": 1.52587890625e-05,
+   "picks": 3969,
+   "host": 0,
+   "clip": 0,
+   "moved": 0
+  }
+ ],
+ "soup": {
+  "picks": 3000,
+  "hits": 892,
+  "clip": 0,
+  "moved": 0,
+  "forward": 671,
+  "dropped": 34,
+  "radial": 126
+ },
+ "city": {
+  "triangles": 211774,
+  "near": 0.5,
+  "far": 140,
+  "rows": {
+   "flight": {
+    "pixels": 51840,
+    "changed": 0,
+    "picks": 1265,
+    "hits": 681,
+    "clip": 0,
+    "moved": 0,
+    "forward": 0,
+    "dropped": 0,
+    "radial": 0
+   },
+   "against a wall": {
+    "pixels": 51840,
+    "changed": 9566,
+    "picks": 1535,
+    "hits": 1005,
+    "clip": 0,
+    "moved": 0,
+    "forward": 500,
+    "dropped": 533,
+    "radial": 56
+   },
+   "far away": {
+    "pixels": 51840,
+    "changed": 670,
+    "picks": 1724,
+    "hits": 35,
+    "clip": 0,
+    "moved": 0,
+    "forward": 480,
+    "dropped": 0,
+    "radial": 1
+   }
+  }
+ }
+}
