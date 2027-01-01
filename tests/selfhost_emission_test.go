@@ -222,3 +222,31 @@ func TestSelfhostEmissionErrors(t *testing.T) {
 		t.Fatal(ds)
 	}
 }
+
+// A standard module can wrap ordinary C functions alongside the bodyless
+// intrinsics that the compiler implements itself.
+func TestSelfhostStandardExternC(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	std := filepath.Join(dir, "std")
+	if err := os.CopyFS(std, os.DirFS("../std")); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("ffi/import_ffi", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	write("std/lib.kern", read("lib/lib.kern"))
+	write("main.kern", strings.Replace(read("app.kern"), `import "lib"`, `import "std/lib"`, 1))
+	write("ffi_lib.c", read("ffi_lib.c"))
+	want := read("import_ffi.out")
+	for _, mode := range []string{"debug", "release"} {
+		out := sourceCommand(t, dir, nil, 0, "run", "--std", std, "--opt="+mode, "--c-source=ffi_lib.c", "main.kern")
+		if string(out) != want {
+			t.Fatalf("%s: got %q, want %q", mode, out, want)
+		}
+	}
+}

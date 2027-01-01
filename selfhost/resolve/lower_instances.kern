@@ -120,17 +120,21 @@ impl Typing {
             }
             with x := ctx.destructors.at(key) { x = scope }
         } else {
-            if f.standard && def.owner == 0usize && f.ast.child(n, 5usize) == 0usize {
-                with id := ctx.hosts.at(self.id(n)) { id = ir.HostID(f.ast.module_name(), f.ast.spelling(n)) }
-                return
-            }
             abi := f.ast.child(n, 6usize)
             if abi != 0usize && !str.equal(f.ast.spelling(abi), "\"C\"") {
                 f.error(abi, "IR_UNSUPPORTED", "only the C calling convention is supported", errors)
                 return
             }
             if f.ast.child(n, 5usize) == 0usize && abi == 0usize {
-                if f.standard { return }
+                // Explicit extern declarations use the normal ABI path even
+                // inside std. Only bodyless declarations without an ABI are
+                // candidates for host intrinsics.
+                if f.standard {
+                    if def.owner == 0usize {
+                        with id := ctx.hosts.at(self.id(n)) { id = ir.HostID(f.ast.module_name(), f.ast.spelling(n)) }
+                    }
+                    return
+                }
                 f.error(n, "IR_UNSUPPORTED", "expected an ordinary function with a concrete body", errors)
                 return
             }
