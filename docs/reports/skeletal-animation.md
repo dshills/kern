@@ -261,3 +261,18 @@ and 0.176 ms respectively for four actors. Use the same compiler for comparisons
 The existing `scripts/test-web-graphics.sh --fast` suite passed on this
 checkout with Wasmtime 51.0.0, 259 Node tests and 31 verified artifact files.
 This run excludes Safari and physical iOS.
+
+### Shared Wildlife viewer
+
+On macOS arm64, Apple M4 Pro, Chrome 159.0.8154.113 at 1200 × 780,
+`node tests/web-graphics/wildlife.browser.mjs` passed all eight cases.
+Default auto chose WebGPU. Both forced backends and auto recovered during
+playback and pause under normal and reduced motion. Paused recovery repainted
+once without updating geometry. Same-backend screenshots matched exactly.
+With WebGPU disabled at startup or unavailable on retry, explicit auto
+used WebGL 2. The cross-backend case checked state and canvas type only.
+Safari, Firefox and physical iOS were not exercised for Wildlife.
+
+`node tests/skeletal-animation/wildlife.mjs` checked replay of all five parts
+over 10,000 steps with 4,259,840 bytes of Wasm memory and 1,135,464 retained
+registry bytes. Both stayed constant.

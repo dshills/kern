@@ -21,8 +21,9 @@ for (const file of [new URL('../../dist/web-graphics/wildlife/scene.wasm',import
   step(0);
   const bytes=session.memoryBytes, retained=registry.retainedBytes;
   const ids=[...registry.objects.keys()].sort((a,b)=>a-b);
-  const coat=()=>registry.objects.get(10).vertices;
-  const rest=coat().slice();
+  const parts=[10,11,12,13,14];
+  const vertices=id=>registry.objects.get(id).vertices;
+  const rest=parts.map(id=>vertices(id).slice());
   const origin=target.slice();
   let minZ=0, largest=0;
   for (let i=1;i<=steps;i++) {
@@ -32,9 +33,9 @@ for (const file of [new URL('../../dist/web-graphics/wildlife/scene.wasm',import
     assert.equal(registry.retainedBytes,retained);
     assert.equal(registry.objects.size,ids.length);
     minZ=Math.min(minZ,target[2]);
-    if (i===25) assert.notDeepEqual(coat(),rest);
+    if (i===25) parts.forEach((id,k)=>assert.notDeepEqual(vertices(id),rest[k],`Static part ${id}`));
     if (restart) {
-      assert.deepEqual(coat(),rest);
+      parts.forEach((id,k)=>assert.deepEqual(vertices(id),rest[k],`Replay changed part ${id}`));
       assert.ok(Math.abs(target[2]-origin[2])<1e-4);
       assert.equal(step(0),16);
       assert.deepEqual([...registry.objects.keys()].sort((a,b)=>a-b),ids);
