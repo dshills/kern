@@ -110,3 +110,15 @@ measures 20,000 vertices per actor. On the M4 Pro, one wasm32 actor
 took 0.958 ms median to deform and 0.929 ms to write to the scene.
 A separate GPU palette experiment is justified. Display timing and
 the smaller wildlife mesh must be measured independently.
+
+The [Chrome run](../../bench/skeletal-animation/browser/README.md) on the
+integrated clearing advanced 1,000 frames per mode at 60 fps. The p95
+interval was 16.7 ms for auto and explicit WebGPU and 16.8 ms for WebGL 2.
+These measurements describe browser cadence on the M4 Pro.
+
+Run `node tests/skeletal-animation/direct/wildlife.browser.mjs` to check
+the direct renderer in Chrome. Both explicit backends passed deformation,
+cast shadows, pause, picking and exact mesh restoration after replay.
+Run `node tests/skeletal-animation/attachments/check.mjs` for the 32-pose
+standing gesture. The seams stayed closed and no triangle flipped. This
+check does not measure hoof contact during the walk.
