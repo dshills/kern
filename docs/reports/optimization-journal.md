@@ -7300,3 +7300,24 @@ mutex slow path in scratch gave 13.668 to 13.661 ms pool (35/60) and
 An isolated Linux GNU ld trace measured 24.79 ms generated and 20.44 ms
 krg from execve to exit_group, including tracing overhead. Both link
 plans already overlap codegen. No new linker flags adopted.
+
+### Overlap native cached object writes with compilation
+
+With four jobs, LLVM worker and LLD, the caller writes hits while workers
+compile misses in the same scoped group. Only use an additional worker
+when a spare lane exists. JIT still consumes hits in memory.
+
+Linux Ryzen, 16 paired structural edits followed by 32 with the compiler
+arguments reversed. Second run medians in ms, baseline to candidate,
+apply and revert respectively. Body 9.95 to 9.78 and 9.85 to 9.73,
+failure 10.06 to 9.84 and 9.98 to 9.87, helper 13.70 to 13.38 and
+13.60 to 13.38. Same test selection and 30/32 or 29/32 hits. All six
+first-run medians also improved. On M4, 12 pairs gave noisy first applies
+(body 77.27 to 85.89, failure 80.03 to 83.80, each won 6/12). Helper
+reverts went from 38.86 to 36.29. In a separate Mac trace the interval
+from plan ready to pre-link fell from 5.161 to 3.570 ms for body and
+4.701 to 2.996 ms for helper, each winning 19/20 edits.
+
+One- and two-job missing-output regression tests cover fallback and
+subsequent reuse. Scratch fault injection across 1/2/4 jobs preserved
+the prior binary and recovered on the next edit in all 18 cases.

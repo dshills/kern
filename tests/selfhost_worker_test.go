@@ -100,10 +100,13 @@ func runFakeLLVMWorker(args []string) int {
 		switch mode {
 		case "exit":
 			return 1
-		case "zero", "bad-reply", "truncated":
+		case "zero", "bad-reply", "truncated", "missing":
 			reply := byte('0')
 			if mode == "bad-reply" {
 				reply = '?'
+			}
+			if mode == "missing" {
+				reply = '1'
 			}
 			if mode == "truncated" {
 				if err := os.WriteFile(outPath, []byte("incomplete"), 0600); err != nil {
@@ -409,6 +412,30 @@ func TestSelfhostDevLLVMWorker(t *testing.T) {
 			expectWorkerRun(t, dev, "20", false)
 			if log := w.readLog(t); len(log.starts) != 1 || log.reqs != 1 {
 				t.Fatalf("expected one failed attempt followed by clang fallback, got %s", log.raw)
+			}
+		})
+	}
+
+	// On a warm edit the runtime object is a cache hit, and the worker
+	// claims success for the changed unit without writing its object.
+	// Clang must rebuild that unit before the resulting image is cached.
+	for _, jobs := range []string{"1", "2"} {
+		t.Run("warm-missing-output-jobs-"+jobs, func(t *testing.T) {
+			dir := t.TempDir()
+			w := newFakeLLVMWorker(t)
+			t.Setenv("KERN_LLVM_WORKER", w.path)
+			t.Setenv("KERN_CODEGEN_JOBS", jobs)
+			writeWorkerApp(t, dir, 10, "")
+			dev := nativeDev(t, dir, "--stdio", "app.kern")
+			expectWorkerRun(t, dev, "10", false)
+			w.setMode(t, "missing")
+			writeWorkerApp(t, dir, 20, "")
+			expectWorkerRun(t, dev, "20", false)
+			expectWorkerRun(t, dev, "20", true)
+			writeWorkerApp(t, dir, 30, "")
+			expectWorkerRun(t, dev, "30", false)
+			if log := w.readLog(t); len(log.starts) != 1 || log.reqs != 2 {
+				t.Fatalf("expected one warm failure followed by Clang fallback: %s", log.raw)
 			}
 		})
 	}
