@@ -60,11 +60,14 @@ test('Wildlife wasm32 release matches the Go seed', async t => {
 
     const origin = step(0, 0);
     const z = [origin];
-    for (let tick = 1; tick <= 780; tick++) z.push(step(tick, 1/60));
+    // Include the late idle gestures after the second walking bout.
+    const end = 20 * 60;
+    for (let tick = 1; tick <= end; tick++) z.push(step(tick, 1/60));
     assert.ok(z[360] < origin);
     assert.equal(z[420], z[360]); // listening
     assert.ok(z[780] < z[420]);
-    assert.equal(step(781, 0, {id: 30}), origin);
-    for (let tick = 1; tick <= 60; tick++) assert.equal(step(781 + tick, 1/60), z[tick]);
+    assert.equal(z[end], z[end - 60]);
+    assert.equal(step(end + 1, 0, {id: 30}), origin);
+    for (let tick = 1; tick <= 60; tick++) assert.equal(step(end + 1 + tick, 1/60), z[tick]);
   });
 });

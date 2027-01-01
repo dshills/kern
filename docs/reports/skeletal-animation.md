@@ -383,6 +383,11 @@ differed by more than 8/255 in at least one RGB channel between APIs.
 The three profile sheets with the full clearing accounted for 1,267,126
 of those pixels. This compares two renderers using the same CPU animation,
 separate from the CPU versus PAL1 comparison within each renderer.
+The largest difference (152/255) was in grass next to a leg. Across 96
+isolated deer frames, each silhouette pixel had a match within one pixel
+in the other renderer. The largest silhouette centroid shift was 0.173
+pixels. That is consistent with edge coverage differences, although
+screenshots cannot establish identical geometry.
 
 Firefox 148.0.2 on macOS arm64 repeated the interaction checks with
 the clips enabled. The shared viewer and direct CPU build used the same
@@ -442,9 +447,26 @@ They do not establish physical display timing.
 ### Wildlife compiler agreement
 
 The [cross-driver regression](../../tests/skeletal-animation/driver-parity/wildlife.test.mjs)
-compared release wasm32 from the Go seed built at `bca8a0c9` and installed
+compared release wasm32 from the Go seed built at `975a7601` and installed
 self-hosted Kern `b979351db2e1`. For each profile (shared CPU and PAL1),
-all 842 scene packets and their decoded records matched across compilers.
-The sequence includes setup, 780 updates at 60 Hz, a replay pick and another
+all 1,262 scene packets and their decoded records matched across compilers.
+The sequence includes setup, 1,200 updates at 60 Hz, a replay pick and another
 60 updates. This compares output for the same profile across drivers.
 CPU and PAL1 use different wire formats.
+
+### Clip preparation cost
+
+In a headless Node comparison, each tick of a 20-second replay ran
+wasm32 release builds before and after the carriage change in rotating
+order. Median PAL1 `scene_step` time rose from 8.8 to 13.5 µs with the
+Go seed and from 16.2 to 22.8 µs with the installed compiler. Median
+paired increases were 4.6 and 6.5 µs respectively, rising to 9.9 and
+14.1 µs during the fade into walking. These measurements exclude browser
+rendering. The machine was heavily loaded, so the absolute timings may
+vary. Shared CPU skinning showed a small increase with the seed and no
+repeatable increase with the installed compiler.
+
+The demo rebuilds the active clip when sampling. The extra work is small
+for one animal and keeps arbitrary seeks independent of playback history.
+For a crowd, measure sharing prepared clips across actors before adding
+per-actor caches.
