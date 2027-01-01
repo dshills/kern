@@ -33,7 +33,7 @@ $('play').onclick=()=>pause(!paused);
 $('reset').onclick=()=>host.reset();
 if (cutaway) {
   const panel = document.createElement('div');
-  panel.style.cssText = 'pointer-events:auto;margin-top:16px;max-width:265px;accent-color:#98efd1';
+  panel.style.cssText = 'pointer-events:auto;margin-top:16px;width:calc(100% - 4vw);max-width:265px;accent-color:#98efd1';
   panel.innerHTML = `<label style="display:block;padding:6px 0"><input type="checkbox" autocomplete="off"> Cutaway</label>
     <label>Cut angle <span aria-hidden="true">0°</span>
     <input type="range" min="0" max="359" value="0" disabled autocomplete="off"
