@@ -1,0 +1,49 @@
+module articulation
+import "std/linalg"
+import "std/scene"
+
+// 49 stations, 32 samples around X. Shared vertices close the wrap.
+// Duplicate only the two end rings, where axial cap normals break the shading.
+const SIDES: usize = 32usize
+const SEGMENTS: usize = 48usize
+const VERTICES: usize = 1634usize
+const INDICES: usize = 9408usize
+struct Sleeve {
+    vertices: [1634]scene.Vertex
+    indices: [9408]u32
+}
+
+func triangle(m: edit[Sleeve], at: usize, a: usize, b: usize, c: usize) {
+    m.indices[at] = u32(a)
+    m.indices[at+1usize] = u32(b)
+    m.indices[at+2usize] = u32(c)
+}
+
+func loft(m: edit[Sleeve]) {
+    for i in 0usize..SIDES {
+        az := linalg.sin_cos(linalg.radians(360.0f64 * f64(i) / f64(SIDES)))
+        next := (i+1usize) % SIDES
+        for j in 0usize..49usize {
+            x := f64(j) / 24.0f64 - 1.0f64
+            r := 0.145f64 - 0.035f64 * x
+            p := scene.xyz(f32(x), f32(r*az.cos), f32(r*az.sin))
+            k := j*SIDES + i
+            m.vertices[k] = scene.vertex(p, scene.normalized(scene.xyz(0.035f32, f32(az.cos), f32(az.sin))))
+            if j < SEGMENTS {
+                b := j*SIDES + next
+                triangle(m, k*6usize, k, b, k+SIDES)
+                triangle(m, k*6usize+3usize, b, b+SIDES, k+SIDES)
+            }
+            if j == 0usize || j == SEGMENTS {
+                end := j / SEGMENTS
+                base := (49usize + end)*SIDES
+                center := 51usize*SIDES + end
+                normal := scene.xyz(f32(x), 0.0f32, 0.0f32)
+                m.vertices[base+i] = scene.vertex(p, normal)
+                m.vertices[center] = scene.vertex(scene.xyz(f32(x),0.0f32,0.0f32), normal)
+                off := SEGMENTS*SIDES*6usize + end*SIDES*3usize + i*3usize
+                if end == 0usize { triangle(m, off, center, base+next, base+i) } else { triangle(m, off, center, base+i, base+next) }
+            }
+        }
+    }
+}

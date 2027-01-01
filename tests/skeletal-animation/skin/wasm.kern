@@ -1,0 +1,15 @@
+// The fixture as a wasm32 library. The host owns the memory.
+module skin_fixture
+
+contract { requires "f is a zeroed or made Fixture, aligned to 16, that nothing else uses during the call" }
+func make_at(f: RawPtr[Fixture]) { unsafe { with x := ptr_edit(f) { make(x) } } }
+
+contract { requires "f is a made Fixture, aligned to 16, that nothing else uses during the call" }
+func pose_at(f: RawPtr[Fixture], frame: u32) -> bool { unsafe { with x := ptr_edit(f) { return pose(x, frame) } } }
+
+extern "C" func fixture_bytes() -> u32 { return u32(size_of[Fixture]()) }
+extern "C" func fixture_make(f: RawPtr[Fixture]) { make_at(f) }
+extern "C" func fixture_pose(f: RawPtr[Fixture], frame: u32) -> u32 {
+    if pose_at(f, frame) { return 1u32 }
+    return 0u32
+}

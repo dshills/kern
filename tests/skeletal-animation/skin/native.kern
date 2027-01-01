@@ -1,0 +1,41 @@
+// The fixture as a native program. It prints every number of each frame, in
+// the order of the struct's fields, one per line.
+module skin_fixture
+
+import "std/geometry"
+import "std/scene"
+import "std/str"
+
+func put(x: f64) {
+    s := str.String.new()
+    s.push_f64(x)
+    print_str(s.as_view())
+    println()
+}
+func put3(v: geometry.Vec3) { put(v.x); put(v.y); put(v.z) }
+func put3s(v: scene.Vec3) { put(f64(v.x)); put(f64(v.y)); put(f64(v.z)) }
+func put_transforms(ts: view[]geometry.Transform) {
+    for t in ts { put3(t.x_axis); put3(t.y_axis); put3(t.z_axis); put3(t.origin) }
+}
+func put_vertices(vs: view[]scene.Vertex) { for v in vs { put3s(v.position); put3s(v.normal) } }
+func put_tangents(ts: view[]scene.Tangent) { for t in ts { put3s(scene.xyz(t.x, t.y, t.z)); put(f64(t.w)) } }
+
+func main() -> i32 {
+    var f: Fixture = zero()
+    make(f)
+    for frame in 0u32..5u32 {
+        if !pose(f, frame) { return 1i32 }
+        put_transforms(f.globals)
+        put_transforms(f.inverse)
+        put_transforms(f.palette)
+        put_vertices(f.bind)
+        put_vertices(f.posed)
+        for i in f.influences {
+            for j in i.joints { put(f64(j)) }
+            for w in i.weights { put(f64(w)) }
+        }
+        put_tangents(f.tangents)
+        put_tangents(f.turned)
+    }
+    return 0i32
+}

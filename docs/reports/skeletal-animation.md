@@ -52,3 +52,20 @@ The synthetic sliding case measured 59 mm of drift, and an unreachable
 target left a 563.8 mm residual. The flat, ramp and step cases passed.
 These measurements cover the solver fixture. The wildlife scene still
 needs its own contact measurements.
+
+## P2 · Skinning and articulation
+
+The skin package passed with the Go seed and installed self-hosted driver.
+The articulation test compares all 1,634 sleeve vertices against independent
+rotation and weight calculations at 45°, 90°, 135° and rest. Both drivers
+passed. Direct frame generation passed for both backends. The shared
+Chrome viewer passed mouse picks at all four angles in auto (WebGPU),
+explicit WebGPU and WebGL 2. The sharp bend shows the expected inside
+pinch. Direct GPU drawing and Safari remain unverified for this example.
+
+```sh
+KERN_ROOT="$PWD" KERN_FRONT="$(command -v kern)" go test -count=1 ./tests/skeletal-animation/skin
+node --test tests/web-graphics/articulation.test.mjs
+# Build the scene as described in the articulation README first.
+node tests/web-graphics/articulation.browser.mjs
+```

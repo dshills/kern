@@ -1,0 +1,118 @@
+// A small moving rig for skin_test.go, run as a native program and as a
+// wasm32 library. It hands over its inputs beside its results, so that the
+// Go reference can work the results out again for itself.
+module skin_fixture
+
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/skin"
+
+const JOINTS: usize = 6usize
+const VERTICES: usize = 96usize
+
+// Fixture has no padding: f64 fields come first, and the u16s are in fours.
+struct Fixture {
+    globals: [6]geometry.Transform
+    inverse: [6]geometry.Transform
+    palette: [6]geometry.Transform
+    bind: [96]scene.Vertex
+    posed: [96]scene.Vertex
+    influences: [96]skin.Influence4
+    tangents: [96]scene.Tangent
+    turned: [96]scene.Tangent
+}
+
+// Draws are from the minimal standard generator, in [-1, 1].
+struct Draw { seed: u64 }
+
+impl Draw {
+    func next(edit self) -> f64 {
+        self.seed = self.seed * 48271u64 % 2147483647u64
+        return f64(self.seed) / 1073741823.5f64 - 1.0f64
+    }
+    func vector(edit self) -> geometry.Vec3 {
+        x := self.next()
+        y := self.next()
+        return geometry.vec3(x, y, self.next())
+    }
+    func unit(edit self) -> geometry.Vec3 {
+        match self.vector().normalized() {
+            Some(u) => return u
+            None => trap()
+        }
+    }
+}
+
+func placed(axis: geometry.Vec3, angle: f64, origin: geometry.Vec3) -> geometry.Transform {
+    match linalg.Quat.from_axis_angle(axis, angle) {
+        Ok(q) => {
+            match linalg.transform_from_trs(linalg.Trs { translation: origin, rotation: q, scale: geometry.vec3(1.0f64, 1.0f64, 1.0f64) }) {
+                Ok(t) => return t
+                Err(e) => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func f32s(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+// make fills in everything that does not move. Vertex i has 1 + i % 4
+// influences, and its unused slots are padded.
+func make(f: edit[Fixture]) {
+    d := Draw { seed: 20270101u64 }
+    for i in 0usize..VERTICES {
+        n := d.unit()
+        t := d.unit()
+        match t.subtract(n.scale(t.dot(n))).normalized() {
+            Some(u) => t = u
+            None => trap()
+        }
+        w := 1.0f32
+        if i % 3usize == 0usize { w = -1.0f32 }
+        f.bind[i] = scene.vertex(f32s(d.vector().scale(2.0f64)), f32s(n))
+        f.tangents[i] = scene.tangent(f32(t.x), f32(t.y), f32(t.z), w)
+        var joints: [4]u16 = zero()
+        var weights: [4]f32 = zero()
+        for k in 0usize..i % 4usize + 1usize {
+            joints[k] = u16((i + 5usize * k) % JOINTS)
+            weights[k] = f32(d.next() + 1.1f64)
+        }
+        match skin.prepare(joints, weights, JOINTS) {
+            Ok(p) => f.influences[i] = p.influence
+            Err(e) => trap()
+        }
+    }
+}
+
+// pose turns every joint further from its bind by an angle that grows with
+// the frame. Frame 0 is the bind pose. Each frame starts from the bind mesh.
+func pose(f: edit[Fixture], frame: u32) -> bool {
+    d := Draw { seed: 7u64 }
+    for j in 0usize..JOINTS {
+        bind := placed(d.unit(), 3.0f64 * d.next(), d.vector())
+        match linalg.transform_inverse(bind) {
+            Ok(t) => f.inverse[j] = t
+            Err(e) => return false
+        }
+        motion := placed(d.unit(), 0.7f64 * f64(frame) * d.next(), d.vector().scale(0.3f64 * f64(frame)))
+        f.globals[j] = motion.compose(bind)
+    }
+    return deform(f)
+}
+
+func deform(f: edit[Fixture]) -> bool {
+    match skin.palette_into(f.globals, f.inverse, f.palette) {
+        Ok(u) => { }
+        Err(e) => return false
+    }
+    match skin.deform_into(f.bind, f.influences, f.palette, f.posed) {
+        Ok(u) => { }
+        Err(e) => return false
+    }
+    match skin.deform_tangents_into(f.tangents, f.influences, f.palette, f.posed, f.turned) {
+        Ok(u) => return true
+        Err(e) => return false
+    }
+}

@@ -1,0 +1,297 @@
+// std/skin: linear blend skinning on the CPU.
+// Imported with `import "std/skin"`; every declaration is exported
+// (spec/types.md §1).
+//
+// A palette holds one rigid transform per joint, from where the joint was
+// when the mesh was bound to where it is now. Each vertex follows a weighted
+// blend of up to four of them. Everything here is safe code over slices the
+// caller supplies: nothing allocates and nothing needs a host.
+//
+// Conventions, the same for every function:
+//   - Blending is f64. Only stored vertices, tangents and weights are f32.
+//   - Always deform from the bind mesh. Deforming the last frame's output
+//     again accumulates error.
+//   - A destination may be longer than its input. The rest is not touched.
+//   - All inputs and results are checked before anything is written. After
+//     an Err, the destination is as it was.
+module skin
+
+import "std/geometry"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+// Error says what was wrong with the input.
+union Error {
+    Length  // slices that describe the same joints or vertices differ in length
+    Capacity  // the destination is shorter than the input
+    Joints  // there are no joints, or more than max_joints
+    Index  // an influence names a joint past the last, even at weight zero
+    Weight  // a weight is negative, infinite or NaN, or a vertex's weights do not add up to 1
+    NonFinite  // a position or an origin is infinite or NaN, or a result does not fit in f32
+    NotRigid  // a transform scales, shears or reflects
+    Normal  // a vertex normal is not a unit vector
+    Tangent  // a tangent is not a unit vector, or its w is neither 1 nor -1
+}
+
+// Influence4 is the share that up to four joints have in one vertex. An
+// unused slot has joint 0 and weight 0.
+struct Influence4 { joints: [4]u16; weights: [4]f32 }
+
+// max_joints is the most joints of a portable skeleton.
+const max_joints: usize = 256usize
+
+// weight_tolerance is how far from 1 the weights of a vertex may add up to.
+// Their sum divides them before use.
+const weight_tolerance: f64 = 0.00001f64
+
+// rigid_tolerance bounds the dot products of a transform's axes: 1 with
+// themselves and 0 with each other. It leaves room for transforms that were
+// once stored as f32.
+const rigid_tolerance: f64 = 0.00001f64
+
+// cancelled is the length below which a blend of unit directions has no
+// useful direction left.
+const cancelled: f64 = 0.000001f64
+
+const f32_max: f64 = 340282346638528859811704183484516925440.0f64
+
+// ---- validation ----
+
+func near(x: f64, target: f64) -> bool { return math.abs(x - target) <= rigid_tolerance }
+
+// check_rigid accepts a rotation followed by a translation.
+func check_rigid(t: geometry.Transform) -> Result[(), Error] {
+    o := t.origin
+    if !geometry.finite(o.x) || !geometry.finite(o.y) || !geometry.finite(o.z) { return Err(Error.NonFinite) }
+    x := t.x_axis
+    y := t.y_axis
+    z := t.z_axis
+    // A NaN or an infinity in an axis fails one of these too.
+    if !near(x.dot(x), 1.0f64) || !near(y.dot(y), 1.0f64) || !near(z.dot(z), 1.0f64) { return Err(Error.NotRigid) }
+    if !near(x.dot(y), 0.0f64) || !near(y.dot(z), 0.0f64) || !near(z.dot(x), 0.0f64) { return Err(Error.NotRigid) }
+    if x.cross(y).dot(z) <= 0.0f64 { return Err(Error.NotRigid) }
+    return Ok(())
+}
+
+// check_palette accepts 1 to max_joints rigid transforms.
+func check_palette(palette: view[]geometry.Transform) -> Result[(), Error] {
+    if len(palette) == 0usize || len(palette) > max_joints { return Err(Error.Joints) }
+    for t in palette { check_rigid(t)? }
+    return Ok(())
+}
+
+// weight_sum adds the weights in f64.
+func weight_sum(influence: Influence4) -> f64 {
+    sum := 0.0f64
+    for w in influence.weights { sum = sum + f64(w) }
+    return sum
+}
+
+func check_weight(w: f32) -> Result[(), Error] {
+    if !scene.finite(w) || w < 0.0f32 { return Err(Error.Weight) }
+    return Ok(())
+}
+
+func check_influence(influence: Influence4, joint_count: usize) -> Result[(), Error] {
+    for j in influence.joints { if usize(j) >= joint_count { return Err(Error.Index) } }
+    for w in influence.weights { check_weight(w)? }
+    if math.abs(weight_sum(influence) - 1.0f64) > weight_tolerance { return Err(Error.Weight) }
+    return Ok(())
+}
+
+// validate checks the influences of a mesh against the number of joints of
+// its skeleton. deform_into does the same on every call; this is for
+// refusing a bad asset when it loads.
+func validate(influences: view[]Influence4, joint_count: usize) -> Result[(), Error] {
+    if joint_count == 0usize || joint_count > max_joints { return Err(Error.Joints) }
+    for influence in influences { check_influence(influence, joint_count)? }
+    return Ok(())
+}
+
+// ---- preparation ----
+
+// Prepared is one vertex's influences cut to four, and the fraction of its
+// total weight that belonged to the joints left out.
+struct Prepared { influence: Influence4; discarded: f64 }
+
+// prepare reduces any number of influences on one vertex to an Influence4.
+// It adds up repeated joints, keeps the four with the most weight, heaviest
+// first and lower joints first on a tie, and rescales those to add up to 1.
+// Input weights need not add up to 1, but one must be above zero. Its time
+// grows with the square of the input's length, so it is meant for loading.
+func prepare(joints: view[]u16, weights: view[]f32, joint_count: usize) -> Result[Prepared, Error] {
+    if joint_count == 0usize || joint_count > max_joints { return Err(Error.Joints) }
+    if len(joints) != len(weights) { return Err(Error.Length) }
+    total := 0.0f64
+    for i in 0usize..len(joints) {
+        if usize(joints[i]) >= joint_count { return Err(Error.Index) }
+        check_weight(weights[i])?
+        total = total + f64(weights[i])
+    }
+    if total == 0.0f64 { return Err(Error.Weight) }
+    var best: [4]f64 = zero()
+    var names: [4]u16 = zero()
+    dropped := 0.0f64
+    for i in 0usize..len(joints) {
+        joint := joints[i]
+        seen := false
+        for j in 0usize..i { if joints[j] == joint { seen = true } }
+        if !seen {
+            mass := 0.0f64
+            for j in i..len(joints) { if joints[j] == joint { mass = mass + f64(weights[j]) } }
+            // Insert into the sorted four. What falls off the end is lost.
+            for k in 0usize..4usize {
+                if mass > best[k] || (mass > 0.0f64 && mass == best[k] && joint < names[k]) {
+                    lighter := best[k]
+                    name := names[k]
+                    best[k] = mass
+                    names[k] = joint
+                    mass = lighter
+                    joint = name
+                }
+            }
+            dropped = dropped + mass
+        }
+    }
+    kept := best[0usize] + best[1usize] + best[2usize] + best[3usize]
+    var influence: Influence4 = zero()
+    for k in 0usize..4usize {
+        w := f32(best[k] / kept)
+        // A share too small for f32 leaves its slot unused.
+        if w > 0.0f32 {
+            influence.joints[k] = names[k]
+            influence.weights[k] = w
+        }
+    }
+    return Ok(Prepared { influence: influence, discarded: dropped / total })
+}
+
+// ---- deformation ----
+
+// palette_into fills dst[j] with globals[j] * inverse_bind[j]. Both must be
+// rigid, which keeps out scale that the blend of normals cannot follow.
+func palette_into(globals: view[]geometry.Transform, inverse_bind: view[]geometry.Transform, dst: edit[]geometry.Transform) -> Result[(), Error] {
+    count := len(globals)
+    if len(inverse_bind) != count { return Err(Error.Length) }
+    check_palette(globals)?
+    check_palette(inverse_bind)?
+    if len(dst) < count { return Err(Error.Capacity) }
+    // Two origins can add up to more than f64 holds, and two tolerances to
+    // more than one. Every palette written is one deform_into accepts.
+    for j in 0usize..count { check_rigid(globals[j].compose(inverse_bind[j]))? }
+    for j in 0usize..count { dst[j] = globals[j].compose(inverse_bind[j]) }
+    return Ok(())
+}
+
+// blend is the weighted mean of the joints' matrices. It is generally not
+// rigid, which is why a twist loses volume.
+func blend(influence: Influence4, palette: view[]geometry.Transform) -> geometry.Transform {
+    sum := weight_sum(influence)
+    var m: geometry.Transform = zero()
+    for k in 0usize..4usize {
+        if influence.weights[k] > 0.0f32 {
+            w := f64(influence.weights[k]) / sum
+            t := palette[usize(influence.joints[k])]
+            m.x_axis = m.x_axis.add(t.x_axis.scale(w))
+            m.y_axis = m.y_axis.add(t.y_axis.scale(w))
+            m.z_axis = m.z_axis.add(t.z_axis.scale(w))
+            m.origin = m.origin.add(t.origin.scale(w))
+        }
+    }
+    return m
+}
+
+// dominant is the joint with the most weight, counting every slot that names
+// it, and the lowest such joint on a tie.
+func dominant(influence: Influence4) -> usize {
+    most := 0.0f64
+    joint := 0usize
+    for a in 0usize..4usize {
+        name := usize(influence.joints[a])
+        mass := 0.0f64
+        for b in 0usize..4usize {
+            if usize(influence.joints[b]) == name { mass = mass + f64(influence.weights[b]) }
+        }
+        if mass > most || (mass == most && name < joint) {
+            most = mass
+            joint = name
+        }
+    }
+    return joint
+}
+
+// turned is a unit bind direction under the blend m, or under the dominant
+// joint alone where the joints cancel. Its length is at least cancelled.
+func turned(d: geometry.Vec3, m: geometry.Transform, influence: Influence4, palette: view[]geometry.Transform) -> geometry.Vec3 {
+    blended := m.direction(d)
+    if blended.length() >= cancelled { return blended }
+    return palette[dominant(influence)].direction(d)
+}
+
+// deform_into moves bind vertices to the pose of the palette. Normals come
+// out as unit vectors. Where the blend of a normal cancels, it follows the
+// joint with the most weight.
+func deform_into(vertices: view[]scene.Vertex, influences: view[]Influence4, palette: view[]geometry.Transform, dst: edit[]scene.Vertex) -> Result[(), Error] {
+    count := len(vertices)
+    if len(influences) != count { return Err(Error.Length) }
+    if len(dst) < count { return Err(Error.Capacity) }
+    check_palette(palette)?
+    shift := 0.0f64
+    for t in palette { shift = math.max(shift, t.origin.largest()) }
+    for i in 0usize..count {
+        v := vertices[i]
+        if !scene.finite3(v.position) { return Err(Error.NonFinite) }
+        if !scene.unit(v.normal) { return Err(Error.Normal) }
+        check_influence(influences[i], len(palette))?
+        // A rotation makes the largest component at most sqrt(3) times as
+        // large, so only enormous coordinates need the result itself.
+        p := mesh.wide(v.position)
+        if 2.0f64 * p.largest() + shift > f32_max {
+            if !scene.finite3(mesh.narrow(blend(influences[i], palette).point(p))) { return Err(Error.NonFinite) }
+        }
+    }
+    for i in 0usize..count {
+        v := vertices[i]
+        m := blend(influences[i], palette)
+        n := turned(mesh.wide(v.normal), m, influences[i], palette)
+        dst[i] = scene.vertex(mesh.narrow(m.point(mesh.wide(v.position))), mesh.narrow(n.over(n.length())))
+    }
+    return Ok(())
+}
+
+// deform_tangents_into moves bind tangents to the pose of the palette. Call
+// it after deform_into, with the vertices that wrote as deformed: each
+// tangent is laid into the plane of its new normal. w does not change,
+// because a rigid joint cannot mirror.
+//
+// Where the blend cancels, a tangent follows the joint with the most weight.
+// One that then lies along the normal is replaced by the coordinate axis
+// furthest from the normal, x before y before z on a tie.
+func deform_tangents_into(tangents: view[]scene.Tangent, influences: view[]Influence4, palette: view[]geometry.Transform, deformed: view[]scene.Vertex, dst: edit[]scene.Tangent) -> Result[(), Error] {
+    count := len(tangents)
+    if len(influences) != count || len(deformed) != count { return Err(Error.Length) }
+    if len(dst) < count { return Err(Error.Capacity) }
+    check_palette(palette)?
+    for i in 0usize..count {
+        t := tangents[i]
+        if !scene.unit(scene.xyz(t.x, t.y, t.z)) || (t.w != 1.0f32 && t.w != -1.0f32) { return Err(Error.Tangent) }
+        if !scene.unit(deformed[i].normal) { return Err(Error.Normal) }
+        check_influence(influences[i], len(palette))?
+    }
+    for i in 0usize..count {
+        t := tangents[i]
+        m := blend(influences[i], palette)
+        d := turned(mesh.wide(scene.xyz(t.x, t.y, t.z)), m, influences[i], palette)
+        n := mesh.unit_normal(deformed[i])
+        flat := d.subtract(n.scale(d.dot(n)))
+        size := flat.length()
+        if size >= cancelled {
+            flat = flat.over(size)
+        } else {
+            flat = mesh.any_perpendicular(n)
+        }
+        dst[i] = scene.tangent(f32(flat.x), f32(flat.y), f32(flat.z), t.w)
+    }
+    return Ok(())
+}

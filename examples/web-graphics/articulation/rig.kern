@@ -1,0 +1,49 @@
+module articulation
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+import "std/animation"
+
+struct Rig {
+    joints: [2]skeleton.Joint
+    inverse_bind: [2]geometry.Transform
+    weights: [1634]skin.Influence4
+}
+
+func prepare(r: edit[Rig], rest: view[Sleeve]) -> Result[(), scene.Error] {
+    r.joints[0] = skeleton.Joint { parent: -1i32, bind: skeleton.Local { translation: geometry.vec3(-1.0f64,0.0f64,0.0f64), rotation: linalg.Quat.identity() } }
+    r.joints[1] = skeleton.Joint { parent: 0i32, bind: skeleton.Local { translation: geometry.vec3(1.0f64,0.0f64,0.0f64), rotation: linalg.Quat.identity() } }
+    match skeleton.bind_inverse_into(r.joints[:],r.inverse_bind[:]) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    for i in 0usize..VERTICES {
+        w := f32(animation.smoothstep_range(-0.28f64,0.28f64,f64(rest.vertices[i].position.x)))
+        r.weights[i] = skin.Influence4 { joints: [0u16,1u16,0u16,0u16], weights: [1.0f32-w,w,0.0f32,0.0f32] }
+    }
+    return Ok(())
+}
+
+func deform(r: view[Rig], rest: view[Sleeve], dst: edit[]scene.Vertex, angle: f64) -> Result[(), scene.Error] {
+    var locals: [2]skeleton.Local = [r.joints[0].bind,r.joints[1].bind]
+    match linalg.Quat.from_axis_angle(geometry.vec3(0.0f64,0.0f64,1.0f64),angle) {
+        Ok(q) => { locals[1].rotation = q }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    var globals: [2]geometry.Transform = zero()
+    var palette: [2]geometry.Transform = zero()
+    match skeleton.globals_into(r.joints[:],locals[:],globals[:]) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match skin.palette_into(globals[:],r.inverse_bind[:],palette[:]) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match skin.deform_into(rest.vertices[:],r.weights[:],palette[:],dst) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => return Ok(())
+    }
+}

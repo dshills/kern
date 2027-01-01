@@ -1,0 +1,56 @@
+module articulation
+import "std/scene"
+import "std/linalg"
+
+struct State {
+    rest: Sleeve
+    deformed: [1634]scene.Vertex
+    rig: Rig
+    step_index: u32
+}
+
+func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    loft(st.rest)
+    prepare(st.rig, st.rest)?
+    s.standard(scene.material(1u32), scene.rgb(0.028f32,0.39f32,0.46f32),0.32f32,0.28f32)?
+    s.standard(scene.material(2u32), scene.rgb(0.96f32,0.36f32,0.064f32),0.28f32,0.42f32)?
+    s.standard(scene.material(3u32), scene.rgb(0.75f32,0.85f32,0.90f32),0.32f32,0.30f32)?
+    s.indexed(scene.geometry(4u32), st.rest.vertices[:], st.rest.indices[:])?
+    s.mesh(scene.node(5u32),scene.root(),scene.geometry(4u32),scene.material(1u32))?
+    // A second, rigid copy sits below the pivot for comparison.
+    s.indexed(scene.geometry(6u32), st.rest.vertices[:], st.rest.indices[:])?
+    s.mesh(scene.node(7u32),scene.root(),scene.geometry(6u32),scene.material(3u32))?
+    s.transform(scene.node(7u32),scene.trs(scene.xyz(0.0f32,-0.51f32,0.0f32),scene.identity_rotation(),scene.uniform(0.5f32)))?
+    s.box(scene.geometry(8u32),1.0f32,1.0f32,1.0f32)?
+    for i in 0u32..3u32 {
+        s.mesh(scene.node(9u32+i),scene.root(),scene.geometry(8u32),scene.material(2u32))?
+    }
+    s.transform(scene.node(9u32),scene.trs(scene.xyz(-0.5f32,0.0f32,0.22f32),scene.identity_rotation(),scene.xyz(1.0f32,0.016f32,0.016f32)))?
+    s.transform(scene.node(10u32),scene.trs(scene.uniform(0.0f32),scene.identity_rotation(),scene.xyz(0.055f32,0.055f32,0.57f32)))?
+    s.ambient(scene.node(12u32),scene.white(),1.15f32)?
+    s.directional(scene.node(13u32),scene.white(),2.6f32,scene.xyz(-0.48f32,-0.64f32,-0.6f32))?
+    s.camera(scene.node(14u32),scene.xyz(0.23f32,0.58f32,3.5f32),scene.xyz(0.0f32,0.26f32,0.0f32),0.64f32,0.05f32,30.0f32)?
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup {
+        setup(s, st)?
+    } else {
+        if !frame.pick || frame.pick_node == 0u32 { return Ok(()) }
+        st.step_index = (st.step_index + 1u32) % 4u32
+        deform(st.rig, st.rest, st.deformed[:], linalg.radians(45.0f64*f64(st.step_index)))?
+        s.indexed(scene.geometry(4u32), st.deformed[:], st.rest.indices[:])?
+    }
+    angle := linalg.radians(45.0f64*f64(st.step_index))
+    a := linalg.sin_cos(angle)
+    h := linalg.sin_cos(angle*0.5f64)
+    return s.transform(scene.node(11u32),scene.trs(scene.xyz(f32(0.5f64*a.cos),f32(0.5f64*a.sin),0.22f32),scene.quat(0.0f32,0.0f32,f32(h.sin),f32(h.cos)),scene.xyz(1.0f32,0.016f32,0.016f32)))
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 196608u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
