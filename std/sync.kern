@@ -270,10 +270,11 @@ impl Channel[T] {
         park(self.items, seen)
         left := self.takers.fetch_sub(1u32, Ordering.seq_cst)
     }
-    func await_item_ns(view self, seen: u32, ns: u64) {
+    func await_item_ns(view self, seen: u32, ns: u64) -> bool {
         old := self.takers.fetch_add(1u32, Ordering.seq_cst)
         woken := park_ns(self.items, seen, ns)
         left := self.takers.fetch_sub(1u32, Ordering.seq_cst)
+        return woken
     }
     func await_space(view self, seen: u32) {
         old := self.givers.fetch_add(1u32, Ordering.seq_cst)
@@ -401,7 +402,9 @@ impl Channel[T] {
             if closed { return None }
             spent := now_ns() - start
             if spent >= ns { return None }
-            self.await_item_ns(seen, ns - spent)
+            // A timed park can expire without advancing a virtual clock.
+            // Poll once under the lock for a value arriving at the deadline.
+            if !self.await_item_ns(seen, ns - spent) { return self.try_recv() }
         }
         trap()
     }
@@ -432,6 +435,7 @@ impl Channel[T] {
     func release(edit self) {
         unsafe {
             if ptr_addr(self.buf) == 0usize { return }
+            self.shut.store(1u32, Ordering.seq_cst)
             p := self.buf
             cap := self.cap
             head := self.head

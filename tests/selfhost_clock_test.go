@@ -10,6 +10,7 @@ func TestSelfhostVirtualClock(t *testing.T) {
 	_, write, run := selfhostJSONProject(t)
 	write("clock_test.kern", `module m
 import "std/time"
+import "std/sync"
 func advance() { time.sleep(time.seconds(30u64)) }
 func test_shared() {
     expect(now_ns() == 17u64)
@@ -24,6 +25,13 @@ func test_shared() {
     expect(now_ns() == time.wall_nanos())
 }
 func test_reset() { expect(time.wall_nanos() == 17u64) }
+func test_channel_timeout() {
+    ch := sync.Channel[u64].new(1usize)
+    match ch.recv_ns(1000000u64) {
+        Some(v) => trap()
+        None => {}
+    }
+}
 //! prop: cases=3 seed=42
 func test_prop(x: u64) {
     expect(now_ns() == 17u64)
@@ -33,7 +41,7 @@ func test_prop(x: u64) {
 `)
 	var got testrun.Result
 	run(0, &got, "test", "--clock-ns=17", "--timeout=3", "--jobs=2", "clock_test.kern")
-	if got.Summary.Pass != 3 || len(got.Configurations) != 2 || got.Configurations[0].Engine != "interp" || got.Configurations[1].Engine != "interp" {
+	if got.Summary.Pass != 4 || len(got.Configurations) != 2 || got.Configurations[0].Engine != "interp" || got.Configurations[1].Engine != "interp" {
 		t.Fatal(got)
 	}
 	run(0, &got, "test", "--engine=interp", "--clock-ns=17", "--timeout=3", "--det-runs=4", "--run=test_shared", "clock_test.kern")

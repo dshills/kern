@@ -76,6 +76,14 @@ func channel() {
     show(ch.try_recv())
     show(ch.recv_ns(1000000u64))
     num("len ", u64(ch.len()))
+    released := sync.Channel[u64].new(1usize)
+    released.release()
+    if !released.is_closed() { trap() }
+    match released.send(7u64) {
+        Ok(u) => trap()
+        Err(v) => { if v != 7u64 { trap() } }
+    }
+    match released.recv() { Some(v) => trap(); None => {} }
     // values still queued are destroyed with the channel, oldest first
     toks := sync.Channel[Tok].new(3usize)
     match toks.send(Tok { id: 10u64 }) {
