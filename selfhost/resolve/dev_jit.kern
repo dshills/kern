@@ -46,26 +46,33 @@ func jit_failure(stderr: view[]u8) -> str.String {
     return message
 }
 
+func bundle_object(bundle: edit[io.File], object: view[]u8) -> Result[(), io.IoErr] {
+    var size: [8]u8 = zero()
+    store_le(size[:], 0usize, u64(len(object)))
+    bundle.write_all(size[:])?
+    return bundle.write_all(object)
+}
+
 impl DevObjects {
     // Length-prefixed objects in link order, readable by this user only.
-    func write_bundle(view self, path: view[]u8, testing: bool) -> Result[(), io.IoErr] {
+    func write_bundle(view self, path: view[]u8, testing: bool, prior: view[DevObjects]) -> Result[(), io.IoErr] {
         bundle := io.create(path)?
         io.set_mode(path, 384u32)?
         if testing { bundle.write_all("KERNTST1\n")? } else { bundle.write_all("KERNJIT1\n")? }
-        for object in self.data.as_view() {
-            var size: [8]u8 = zero()
-            store_le(size[:], 0usize, u64(object.len()))
-            bundle.write_all(size[:])?
-            bundle.write_all(object.as_view())?
+        for i in 0usize..self.data.len() {
+            // Before validation, hits still belong to the previous cache.
+            if self.data.get(i).len() == 0usize {
+                bundle_object(bundle, prior.data.get(i).as_view())?
+            } else { bundle_object(bundle, self.data.get(i).as_view())? }
         }
         return Ok(())
     }
 
     // The program is started by the name a native build would have, so its
     // argument zero is the same and it can start itself again.
-    func stage_jit(view self, binary: view[]u8, testing: bool) -> Result[(), io.IoErr] {
+    func stage_jit(view self, binary: view[]u8, testing: bool, prior: view[DevObjects]) -> Result[(), io.IoErr] {
         objects := beside(binary, ".objects")
-        self.write_bundle(objects.as_view(), testing)?
+        self.write_bundle(objects.as_view(), testing, prior)?
         runner := jit_runner()
         return io.symlink(runner.as_view(), binary)
     }
@@ -372,7 +379,7 @@ func stage_suite(objects: view[DevObjects]) -> PendingSuite {
         Ok(dir) => {
             pending := PendingSuite { dir: dir }
             binary := io.join(pending.dir.as_view(), "suite")
-            match objects.stage_jit(binary.as_view(), true) {
+            match objects.stage_jit(binary.as_view(), true, objects) {
                 Ok(u) => return pending
                 Err(e) => {}
             }

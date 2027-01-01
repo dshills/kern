@@ -2882,3 +2882,40 @@ Targeted dev, property and affected krg tests passed on macOS and Linux
 x86-64. Linux retains the existing request-scoped behavior. The Mac also
 passed the debug driver lifetime checks and self-host rebuild with identical
 stage 2 and 3 binaries and 191 compiler tests with zero live allocations.
+
+### Overlap edited JIT test bundles with runtime validation
+
+M4 Pro, `bench/dev/jit_tests.py --workloads krg krg-all tests-4 --rounds 8`
+with the LLVM worker and JIT prewarming enabled. Before changing staging,
+median affected krg repair took 121.45 ms with the system linker and
+17.07 ms with the JIT. Repeating with the LLD worker gave 102.78 and
+17.33 ms. JIT won all eight repairs in both comparisons. The 25 ms
+target is attainable here with the optional JIT. Native remains the default.
+
+After compiling objects, the driver can now write the test bundle while
+a scoped worker rereads runtime inputs. Until validation succeeds the
+previous cache owns all hits. No guest starts on either failure. A new
+test changes a runtime header during compilation and separately blocks
+symlink creation. The old and new drivers agree on both diagnostics,
+exit behavior and the repaired test's output.
+
+Matched release drivers, `bench/dev/jit_standby.py --workloads krg krg-all
+tests-4`, four alternating blocks with 12 rounds each and a second run
+with compiler roles reversed and 16 rounds. Old → new medians in ms.
+Both runs shared the machine with other work. The noisy magnitudes
+should not be extrapolated.
+
+| Edit | First run | Faster | Reversed | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| krg failure | 19.454 → 18.358 | 27/48 | 19.881 → 17.467 | 47/64 |
+| krg repair | 18.698 → 18.380 | 27/48 | 19.366 → 17.158 | 47/64 |
+| krg full repair | 23.836 → 19.273 | 36/48 | 19.256 → 18.230 | 40/64 |
+| Four tests | 5.991 → 5.414 | 26/48 | 4.297 → 4.223 | 40/64 |
+
+The earlier prototype before separating staging errors reduced affected
+repair from 16.362 to 15.842 ms (37/48). Unchanged requests bypass the
+new path. Their four-test medians varied from 4.225 → 3.196 to
+2.501 → 2.619 ms. Mac JIT, native object, affected krg and debug driver
+checks passed. Linux x86-64 bootstrap and targeted regressions passed,
+with no Linux JIT execution. No fresh M1 Pro measurement.
+Mac stages 2 and 3 matched and 191 compiler tests passed with zero live allocations.

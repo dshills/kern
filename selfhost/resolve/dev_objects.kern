@@ -156,7 +156,8 @@ func dev_compile_object(cfg: view[Driver], next: view[DevObjects], path: view[]u
 
 impl DevSession {
     func dev_link(edit self, cfg: view[Driver], c: edit[DevCycle], units: edit[Vec[str.String]],
-                  incremental: bool, dir: view[]u8, binary: view[]u8) -> Result[i32, io.IoErr] {
+                  incremental: bool, dir: view[]u8, binary: view[]u8,
+                  staging: edit[Option[Result[(), io.IoErr]]]) -> Result[i32, io.IoErr] {
         if !incremental {
             input := io.join(dir, "suite.ll")
             match io.write_file(input.as_view(), units.get(0usize).as_view()) {
@@ -194,7 +195,20 @@ impl DevSession {
         // A changed runtime during compilation cannot certify either
         // the new executable or the objects prepared for this request.
         current := str.String.new()
-        if !dev_runtime(cfg, cfg.emit == EMIT_TESTS, current) || !current.equals(next.runtime.as_view()) {
+        if next.jit && cfg.emit == EMIT_TESTS {
+            // Stage in the request directory while rechecking the runtime.
+            // Keep hits in the previous cache until validation succeeds.
+            // Report staging I/O errors only after a successful link.
+            with scope := thread.scope() {
+                worker := scope.spawn(test_runtime, cfg.home.as_view())
+                staging = Some(next.stage_jit(binary, true, self.objects))
+                match move worker {
+                    Ok(h) => current = h.get()
+                    Err(e) => current = test_runtime(cfg.home.as_view())
+                }
+            }
+        } else if !dev_runtime(cfg, cfg.emit == EMIT_TESTS, current) { return Ok(1i32) }
+        if !current.equals(next.runtime.as_view()) {
             return Ok(1i32)
         }
         if !next.jit { next.binary = io.read_file(binary)? }

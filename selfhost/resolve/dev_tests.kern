@@ -186,6 +186,7 @@ impl DevSession {
             // the guide are rebuilt on every request, including cache hits.
             self.current = incremental
         } else if !testing || tests.len() != 0usize {
+            var staging: Option[Result[(), io.IoErr]] = None
             if !c.cached && incremental {
                 c.cached = self.objects.matches_build(units, self.runtime.as_view(), c.graph.release, self.jit)
             }
@@ -195,7 +196,7 @@ impl DevSession {
                     retiring = self.images.at(self.newest).retire()
                 }
                 linked := false
-                match self.dev_link(cfg, c, units, incremental, dir, binary) {
+                match self.dev_link(cfg, c, units, incremental, dir, binary, staging) {
                     Ok(code) => linked = code == 0i32
                     Err(e) => {}
                 }
@@ -209,7 +210,10 @@ impl DevSession {
             launch := !self.jit && incremental && !c.graph.release && !c.action.equals("build") &&
                 str.ends_with(cfg.target.as_view(), "-apple-macosx")
             if self.jit {
-                if !staged { self.objects.stage_jit(binary, testing)? }
+                match staging {
+                    Some(result) => { result? }
+                    None => { if !staged { self.objects.stage_jit(binary, testing, self.objects)? } }
+                }
             } else if launch &&
                 ((testing && self.test_image(supervisor)) || (!testing && self.restore_launch(dir, binary))) {
                 if cfg.machine { c.extra.push_str(",\"image_reused\":true") }

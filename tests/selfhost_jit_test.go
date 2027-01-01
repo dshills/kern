@@ -1134,3 +1134,72 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 		}
 	})
 }
+
+// Arrange a runtime change after the initial snapshot, or a staging error
+// after object compilation. Neither request may start the edited test.
+func TestSelfhostJITStageValidation(t *testing.T) {
+	jitRunner(t)
+	dir, write, _ := selfhostJSONProject(t)
+	root, std, _ := privateRuntime(t, dir, write)
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := t.TempDir()
+	const wrapper = `#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        *.ll)
+            if [ -f edit-header ]; then echo >> private/runtime/hosted/src/kern_rt.h; fi
+            if [ -f block-stage ]; then touch "${arg%/*}/suite"; fi
+            ;;
+    esac
+done
+exec "$REAL_CLANG" "$@"
+`
+	if err := os.WriteFile(filepath.Join(tools, "clang"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_CLANG", clang)
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+	t.Setenv("KERN_LLVM_WORKER", "")
+	t.Setenv("KERN_DEV_JIT_PREWARM", "1")
+	write("a_test.kern", "module app\nfunc test_a() {}\n")
+	dev := nativeDev(t, dir, "--stdio", "--engine=jit", "--root", root, "--std", std, "a_test.kern")
+	if r := dev("test"); !r.OK {
+		t.Fatal(r.Diagnostics)
+	}
+	write("a_test.kern", `module app
+import "std/io"
+func test_a() { result := io.write_file("ran", "yes") }
+`)
+	write("edit-header", "")
+	r := dev("test")
+	if r.OK || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "INTERNAL" || !strings.Contains(r.Diagnostics[0].Message, "BUILD_LINK") {
+		t.Fatalf("runtime validation: %+v %+v", r.Diagnostics, r.Result)
+	}
+	if err := os.Remove(filepath.Join(dir, "edit-header")); err != nil {
+		t.Fatal(err)
+	}
+	// Staging I/O errors terminate the session with status 3.
+	write("block-stage", "")
+	cmd := exec.Command(frontBinaryAt(t, "debug"), "dev", "--stdio", "--engine=jit", "--root", root, "--std", std, "a_test.kern")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader("test\n")
+	out, err := cmd.Output()
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 3 || !strings.Contains(string(out), "development cycle I/O failure") {
+		t.Fatalf("staging failure: %s %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected guest marker: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "block-stage")); err != nil {
+		t.Fatal(err)
+	}
+	if r := dev("test"); !r.OK || r.Result.Tests.Pass != 1 {
+		t.Fatalf("repair: %+v %+v", r.Diagnostics, r.Result)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "ran")); err != nil || string(data) != "yes" {
+		t.Fatalf("missing marker: %q %v", data, err)
+	}
+}
