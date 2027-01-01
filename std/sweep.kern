@@ -453,15 +453,24 @@ func check_measurable(profile: view[]linalg.Vec2) -> Result[(), ScaledError] {
 interface Sizing[K] {
     // sized is the corner p as large as it is at station i.
     func sized(view self, p: linalg.Vec2, scales: view[]K, i: usize) -> linalg.Vec2
+    // turns is what normal needs of the turning of the frames at station i.
+    func turns(view self, frames: view[]Frame, closed: bool, i: usize) -> Turns
     // normal is the normal n at p turned into one of the surface.
-    func normal(view self, frames: view[]Frame, path: Path, scales: view[]K, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]K, i: usize, turns: Turns, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3
 }
+
+// Turns is how far the frames turn about the tangent from the station before
+// to this one, and from this one to the next. It is the same for every corner,
+// and measuring it takes an arctangent. 0 if there is no such station, or if
+// the Sizing goes by path.twist.
+struct Turns { before: f64; after: f64 }
 
 struct Same { }
 
 impl Sizing[f64] for Same {
     func sized(view self, p: linalg.Vec2, scales: view[]f64, i: usize) -> linalg.Vec2 { return p }
-    func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+    func turns(view self, frames: view[]Frame, closed: bool, i: usize) -> Turns { return Turns { before: 0.0f64, after: 0.0f64 } }
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, turns: Turns, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
         return normal_at(frames, path, i, p, n)
     }
 }
@@ -470,7 +479,8 @@ struct Scaled { }
 
 impl Sizing[f64] for Scaled {
     func sized(view self, p: linalg.Vec2, scales: view[]f64, i: usize) -> linalg.Vec2 { return p.scale(scales[i]) }
-    func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+    func turns(view self, frames: view[]Frame, closed: bool, i: usize) -> Turns { return Turns { before: 0.0f64, after: 0.0f64 } }
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]f64, i: usize, turns: Turns, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
         return scaled_normal(frames, path, scales, i, p, n)
     }
 }
@@ -479,12 +489,17 @@ struct Stretched { }
 
 impl Sizing[linalg.Vec2] for Stretched {
     func sized(view self, p: linalg.Vec2, scales: view[]linalg.Vec2, i: usize) -> linalg.Vec2 { return stretch(p, scales[i]) }
-    func normal(view self, frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
-        return stretched_normal(frames, path, scales, i, p, n)
+    func turns(view self, frames: view[]Frame, closed: bool, i: usize) -> Turns { return turns_at(frames, closed, i) }
+    func normal(view self, frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, turns: Turns, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+        return stretched_normal(frames, path, scales, i, turns, p, n)
     }
 }
 
 func stretch(p: linalg.Vec2, s: linalg.Vec2) -> linalg.Vec2 { return linalg.vec2(p.x * s.x, p.y * s.y) }
+
+// Side is an edge of the profile from a to b, walked counter-clockwise, with
+// the normals at its ends and how far around the texture they are.
+struct Side { a: linalg.Vec2; b: linalg.Vec2; start: linalg.Vec2; end: linalg.Vec2; v0: f32; v1: f32 }
 
 // build makes the mesh of all three.
 func build[K, S: Sizing[K]](by: view[S], frames: view[]Frame, path: Path, scales: view[]K, profile: view[]linalg.Vec2, surface: Surface, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[Size, Error] {
@@ -546,37 +561,54 @@ func build[K, S: Sizing[K]](by: view[S], frames: view[]Frame, path: Path, scales
         clockwise = area < 0.0f64
     }
 
+    // The sides are made a few at a time, so that what a station has in common
+    // for all corners is worked out once for each few, without more scratch.
     var along: f64 = 0.0f64
-    for k in 0usize..edges {
-        a := profile[walked(k, m, clockwise)]
-        b := profile[walked(following(k, m), m, clockwise)]
-        face := outward(a, b)
-        var start: linalg.Vec2 = face
-        var end: linalg.Vec2 = face
-        if surface.ring || k > 0usize {
-            start = shaded(face, outward(profile[walked(preceding(k, m), m, clockwise)], a), surface.crease)
+    var sides: [8]Side = zero()
+    var done: usize = 0usize
+    while done < edges {
+        var few: usize = edges - done
+        if few > len(sides) { few = len(sides) }
+        for c in 0usize..few {
+            k := done + c
+            a := profile[walked(k, m, clockwise)]
+            b := profile[walked(following(k, m), m, clockwise)]
+            face := outward(a, b)
+            var start: linalg.Vec2 = face
+            var end: linalg.Vec2 = face
+            if surface.ring || k > 0usize {
+                start = shaded(face, outward(profile[walked(preceding(k, m), m, clockwise)], a), surface.crease)
+            }
+            if surface.ring || k + 1usize < edges {
+                after := following(following(k, m), m)
+                end = shaded(face, outward(b, profile[walked(after, m, clockwise)]), surface.crease)
+            }
+            v0 := f32(v_end * (along / around))
+            along = along + b.subtract(a).length()
+            // exactly v_end at the seam
+            var v1: f32 = f32(v_end)
+            if k + 1usize < edges { v1 = f32(v_end * (along / around)) }
+            sides[c] = Side { a: a, b: b, start: start, end: end, v0: v0, v1: v1 }
         }
-        if surface.ring || k + 1usize < edges {
-            after := following(following(k, m), m)
-            end = shaded(face, outward(b, profile[walked(after, m, clockwise)]), surface.crease)
-        }
-        v0 := f32(v_end * (along / around))
-        along = along + b.subtract(a).length()
-        // exactly v_end at the seam
-        var v1: f32 = f32(v_end)
-        if k + 1usize < edges { v1 = f32(v_end * (along / around)) }
         for i in 0usize..spans + 1usize {
             // the last ring of a closed path is the first one again
             var f: usize = 0usize
             if i < n { f = i }
             var u: f32 = f32(u_end)
             if i < spans { u = f32(u_end * (frames[f].distance / path.length)) }
-            at := 2usize * (edges * i + k)
-            vertices[at] = scene.Vertex { position: narrow(frames[f].place(by.sized(a, scales, f))), normal: by.normal(frames, path, scales, f, a, start) }
-            vertices[at + 1usize] = scene.Vertex { position: narrow(frames[f].place(by.sized(b, scales, f))), normal: by.normal(frames, path, scales, f, b, end) }
-            uvs[at] = scene.vec2(u, v0)
-            uvs[at + 1usize] = scene.vec2(u, v1)
+            frame := frames[f]
+            turns := by.turns(frames, path.closed, f)
+            first := 2usize * (edges * i + done)
+            for c in 0usize..few {
+                side := sides[c]
+                at := first + 2usize * c
+                vertices[at] = scene.Vertex { position: narrow(frame.place(by.sized(side.a, scales, f))), normal: by.normal(frames, path, scales, f, turns, side.a, side.start) }
+                vertices[at + 1usize] = scene.Vertex { position: narrow(frame.place(by.sized(side.b, scales, f))), normal: by.normal(frames, path, scales, f, turns, side.b, side.end) }
+                uvs[at] = scene.vec2(u, side.v0)
+                uvs[at + 1usize] = scene.vec2(u, side.v1)
+            }
         }
+        done = done + few
     }
 
     row := 2usize * edges
@@ -710,7 +742,7 @@ func scaled_normal(frames: view[]Frame, path: Path, scales: view[]f64, i: usize,
 // along one axis turns towards it, and its normal away from it: n is divided
 // by the scales. The turn of the frames is measured, so it may differ from
 // station to station.
-func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
+func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2, i: usize, turns: Turns, p: linalg.Vec2, n: linalg.Vec2) -> scene.Vec3 {
     count := len(frames)
     s := scales[i]
     f := frames[i]
@@ -734,7 +766,7 @@ func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2
         first = g.place(r)
         back = f.distance - g.distance
         if k > i { back = back + path.length }
-        from = (q.subtract(r).dot(across) + lever * turn_between(g, f)) / back
+        from = (q.subtract(r).dot(across) + lever * turns.before) / back
     }
     if path.closed || i + 1usize < count {
         k := following(i, count)
@@ -743,7 +775,7 @@ func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2
         last = g.place(r)
         ahead = g.distance - f.distance
         if k < i { ahead = ahead + path.length }
-        to = (r.subtract(q).dot(across) + lever * turn_between(f, g)) / ahead
+        to = (r.subtract(q).dot(across) + lever * turns.after) / ahead
     } else {
         to = from
     }
@@ -753,6 +785,15 @@ func stretched_normal(frames: view[]Frame, path: Path, scales: view[]linalg.Vec2
     one := unit_or(flat.subtract(f.tangent.scale(from / speed)), flat)
     other := unit_or(flat.subtract(f.tangent.scale(to / speed)), flat)
     return narrow(unit_or(one.add(other), flat))
+}
+
+// turns_at measures the turns on both sides of station i.
+func turns_at(frames: view[]Frame, closed: bool, i: usize) -> Turns {
+    count := len(frames)
+    var turns: Turns = Turns { before: 0.0f64, after: 0.0f64 }
+    if closed || i > 0usize { turns.before = turn_between(frames[preceding(i, count)], frames[i]) }
+    if closed || i + 1usize < count { turns.after = turn_between(frames[i], frames[following(i, count)]) }
+    return turns
 }
 
 // turn_between is the angle, right-handed about the tangent, by which g is
