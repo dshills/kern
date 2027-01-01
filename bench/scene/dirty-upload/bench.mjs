@@ -1,13 +1,5 @@
 import {openChrome} from '../../../examples/web-graphics/test/launch.mjs';
-
-// Successful eight-run plans from dirty-budget (458747fa), in half-open
-// matrix units. Freeze the planner output to measure submission in isolation.
-const plans = [
-  [9, 640, [[0,3],[14,15],[16,17],[26,27],[28,29],[40,41],[52,53],[54,55]]],
-  [12, 1024, [[0,5],[14,17],[26,29],[30,31],[40,41],[42,43],[52,53],[54,55]]],
-  [16, 1536, [[0,7],[14,19],[26,31],[40,43],[44,45],[52,53],[54,55],[56,57]]],
-  [32, 3584, [[0,37],[38,39],[40,49],[50,51],[52,57],[58,59],[60,61],[62,63]]],
-];
+import {plans} from './plans.mjs';
 
 function measure({plans, smoke}) {
   const gl = document.createElement('canvas').getContext('webgl2');

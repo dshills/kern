@@ -51,3 +51,5 @@ pacing, planning or renderer work. Repeated writes without consumers may be
 coalesced or staged. The byte counts describe API payloads. Readback checks
 observable buffer contents and does not establish device bandwidth or
 predict rendered frame times. Other browsers and backends remain untested.
+
+See [instanced draw measurements](draw.md) for CPU and GPU timing with a draw after each update.
