@@ -11,6 +11,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {openLibrary} from '../../wasm64/host.mjs';
 import {openScene} from '../scene-session.mjs';
 import {directFrame} from '../direct/frame.mjs';
 import {pick} from '../direct/pick.mjs';
@@ -44,8 +45,95 @@ function start() {
 const standing = (scene, i) => scene.objects.get(100+i).transform.translation;
 const ids = result => result.records.map(r => r.id);
 
+// The quality of a mesh, measured twice: by std/mesh in a module of its own,
+// quality/, and here from the lengths of the sides. Both must agree on every
+// triangle. Angles are in radians.
+const DEGREE = Math.PI/180;
+const limits = {height:.01,smallest:3*DEGREE,largest:175*DEGREE,lean:90*DEGREE};
+const counted = ['triangles','degenerate','slivers','sharp','blunt','leaning','unchecked'];
+const worst = ['height','smallest','largest','lean'];
+
+function openProbe() {
+  const file = join(dest,['quality',...parts].join('-')+'.wasm');
+  execFileSync(kern,['build','--target=wasm32','--opt=release','-o',file],{cwd:join(here,'quality'),stdio:'inherit'});
+  const library = openLibrary(readFileSync(file),{quality_inspect:['usize','u32','usize','u32','usize','usize']},'wasm32',{quality_inspect:'i32'});
+  let start, room = 0;
+  return (vertices, indices, limits) => {
+    const inputs = [new Float64Array(worst.map(k => limits[k])),vertices,indices], at = [];
+    let size = 0;
+    for (const {byteLength} of [...inputs,{byteLength:8*(11+4*indices.length/3)}]) { at.push(size); size += Math.ceil(byteLength/16)*16; }
+    if (size > room) { start = library.reserve(size); room = size; }
+    inputs.forEach((a,i) => library.view(start+at[i],a.byteLength,16).set(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)));
+    const [l,v,x,out] = at.map(n => start+n);
+    assert.equal(library.call('quality_inspect',v,vertices.length/6,x,indices.length,l,out),0,'std/mesh accepts the mesh');
+    const values = new Float64Array(library.view(out,size-at[3],16).slice().buffer);
+    return {...Object.fromEntries([...counted,...worst].map((k,i) => [k,values[i]])),shapes:values.subarray(11)};
+  };
+}
+
+// Kahan's formulas for a triangle with sides a >= b >= c, which stay accurate
+// for needles. std/mesh uses cross products instead. The brackets matter.
+const area = (a, b, c) => Math.sqrt((a+(b+c))*(c-(a-b))*(c+(a-b))*(a+(b-c)))/4;
+const angle = (a, b, c) => {  // between sides a and b, opposite c
+  if (a < b) [a,b] = [b,a];
+  const m = b >= c ? c-(a-b) : b-(a-c);
+  return 2*Math.atan(Math.sqrt(((a-b)+c)*m/((a+(b+c))*((a-c)+b))));
+};
+const unit = n => { const l = Math.hypot(...n); return n.map(x => x/l); };
+const between = (u, v) => 2*Math.atan2(Math.hypot(...u.map((x,r) => x-v[r])),Math.hypot(...u.map((x,r) => x+v[r])));
+
+function measure(vertices, indices, limits) {
+  const q = {triangles:indices.length/3,degenerate:0,slivers:0,sharp:0,blunt:0,leaning:0,unchecked:0,
+    height:1,smallest:Math.PI,largest:0,lean:0,shapes:new Float64Array(4*indices.length/3).fill(-1)};
+  for (let t = 0; t < q.triangles; t++) {
+    const c = [...indices.subarray(3*t,3*t+3)], at = c.map(n => [...vertices.subarray(6*n,6*n+3)]);
+    const [x,y,z] = at.map((p,k) => Math.hypot(...p.map((v,r) => v-at[(k+1)%3][r]))).sort((a,b) => b-a);
+    const height = 2*area(x,y,z)/x**2;
+    if (!(height > 2**-20)) { q.degenerate++; continue; }
+    const smallest = angle(x,y,z), largest = angle(y,z,x);
+    const [e,f] = [1,2].map(k => at[k].map((v,r) => v-at[0][r]));
+    const face = unit([e[1]*f[2]-e[2]*f[1],e[2]*f[0]-e[0]*f[2],e[0]*f[1]-e[1]*f[0]]);
+    const normals = c.map(n => [...vertices.subarray(6*n+3,6*n+6)]);
+    const lean = Math.max(...normals.map(n => between(face,unit(n))));
+    q.shapes.set([height,smallest,largest,lean],4*t);
+    if (height < limits.height) q.slivers++;
+    if (smallest < limits.smallest) q.sharp++;
+    if (largest > limits.largest) q.blunt++;
+    if (lean > limits.lean) q.leaning++;
+    q.height = Math.min(q.height,height);
+    q.smallest = Math.min(q.smallest,smallest);
+    q.largest = Math.max(q.largest,largest);
+    q.lean = Math.max(q.lean,lean);
+  }
+  return q;
+}
+
+function compare(name, kern, js) {
+  for (const k of counted) assert.equal(kern[k],js[k],`${name}: std/mesh and this test count ${k} alike`);
+  for (const k of worst) assert.ok(Math.abs(kern[k]-js[k]) < 1e-7,`${name}: ${k} is ${kern[k]} in std/mesh and ${js[k]} here`);
+  let apart = 0;
+  for (const [i,x] of js.shapes.entries()) apart = Math.max(apart,Math.abs(x-kern.shapes[i]));
+  assert.ok(apart < 1e-7,`${name}: a triangle differs by ${apart}`);
+  return apart;
+}
+
 // Setup, and the meshes it makes.
 if (wants('mesh')) {
+  const inspect = openProbe();
+  // Three slivers that Corolla once had, in line along a crease inside a
+  // petal. They keep the comparison honest now that no mesh has any.
+  const slivers = new Float32Array([
+    [-0.257323414,0.471889228,0.0369525664],[-0.267287076,0.494888574,0.0357176252],
+    [-0.268844545,0.498821378,0.0354800262],[-0.268901616,0.498794019,0.0352341272],
+    [-0.266678095,0.493547082,0.0358147882],[-0.275288373,0.513237715,0.03468775],
+  ].flatMap(p => [...p,0,-1,0]));
+  const three = new Uint32Array([0,1,4,2,4,1,3,5,2]), degree = {...limits,smallest:DEGREE};
+  const known = inspect(slivers,three,degree);
+  compare('The old slivers',known,measure(slivers,three,degree));
+  assert.equal(known.sharp,3);
+  const angles = [0,1,2].map(t => known.shapes[4*t+1]/DEGREE);
+  console.log(`The old slivers of Corolla: ${angles.map(a => a.toFixed(3)).join(', ')} degrees`);
+  [.086,.739,.920].forEach((a,t) => assert.ok(Math.abs(angles[t]-a) < .001));
   const scene = start(), before = performance.now(), result = scene.step();
   const setup = performance.now()-before;
   const {stats} = directFrame(scene.registry,size.width,size.height,'webgl2');
@@ -54,9 +142,15 @@ if (wants('mesh')) {
   assert.ok(result.bytes < 0.9*16777216,'the setup frame is close to the protocol limit');
   assert.ok(stats.triangles > 2e5);
   for (const [i,name] of names.entries()) {
-    let triangles = 0, against = 0, flat = 0, thin = 0, folded = 0;
+    let triangles = 0, against = 0, flat = 0, thin = 0, folded = 0, apart = 0;
+    const total = {...Object.fromEntries(counted.map(k => [k,0])),height:1,smallest:Math.PI,largest:0};
     for (let j = 0; j < PIECES; j++) {
       const {vertices:v, indices} = scene.objects.get(200+10*i+j);
+      const q = inspect(v,indices,limits);
+      apart = Math.max(apart,compare(`${name} piece ${j}`,q,measure(v,indices,limits)));
+      for (const k of counted) total[k] += q[k];
+      for (const k of ['height','smallest']) total[k] = Math.min(total[k],q[k]);
+      total.largest = Math.max(total.largest,q.largest);
       // An edge used once may only lie on the cut between two pieces, which is
       // level. Any other is a hole.
       const uses = new Map(), facing = new Map();
@@ -97,6 +191,12 @@ if (wants('mesh')) {
     }
     console.log(`${name}: ${triangles} triangles, ${against} turned against their normals, ${flat} below 1e-8 area, `
       +`${thin} with an angle below 1 degree, ${folded} edges folded over`);
+    console.log(`  std/mesh: angles from ${(total.smallest/DEGREE).toFixed(3)} to ${(total.largest/DEGREE).toFixed(1)} degrees, least height ${total.height.toFixed(4)}, `
+      +`${total.degenerate} degenerate, ${total.slivers} slivers, ${total.sharp} sharp, ${total.blunt} blunt, ${total.unchecked} unchecked, `
+      +`${total.leaning} shaded from behind; within ${apart.toExponential(1)} of the check here`);
+    assert.equal(total.triangles,triangles);
+    // Dimmed normals turn to the ground on purpose, so leaning is only compared.
+    for (const k of ['degenerate','slivers','sharp','blunt','unchecked']) assert.equal(total[k],0,`${name} has ${total[k]} triangles counted as ${k}`);
     assert.equal(against,0,`${name} has normals that disagree with its surface`);
     assert.equal(flat,0,`${name} has faces below 1e-8 area`);
     assert.ok(thin < triangles*.0001,`${name} has slivers`);

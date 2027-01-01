@@ -1,0 +1,59 @@
+// Only ../test.mjs uses this. It runs std/mesh's quality checks on meshes the
+// gallery has already made, so the gallery itself carries none of it.
+module quality
+
+import "std/mesh"
+import "std/scene"
+
+// The counts and worst values of a mesh, as the f64s the test reads.
+func report(q: view[mesh.Quality], results: edit[]f64) {
+    counts := [q.triangles, q.degenerate, q.slivers, q.sharp, q.blunt, q.leaning, q.unchecked]
+    for i in 0usize..7usize { results[i] = f64(counts[i]) }
+    worst := [q.height, q.smallest, q.largest, q.lean]
+    for i in 0usize..4usize { results[7usize + i] = worst[i] }
+}
+
+// Four f64s for a triangle: height, smallest, largest and lean. A lean of -1
+// means that there is none, and a height of -1 that there is no shape at all.
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]f64) {
+    for t in 0usize..len(indices) / 3usize {
+        row := [-1.0f64, -1.0f64, -1.0f64, -1.0f64]
+        match mesh.shape(vertices[usize(indices[3usize * t])], vertices[usize(indices[3usize * t + 1usize])], vertices[usize(indices[3usize * t + 2usize])]) {
+            Some(s) => {
+                row = [s.height, s.smallest, s.largest, -1.0f64]
+                match s.lean {
+                    Some(lean) => row[3usize] = lean
+                    None => { }
+                }
+            }
+            None => { }
+        }
+        for i in 0usize..4usize { results[4usize * t + i] = row[i] }
+    }
+}
+
+contract { requires "vertices points to count scene.Vertex, indices to size u32s, limits to 4 f64s and results to 11 + 4 * (size / 3) writable f64s, all aligned, initialized, disjoint and unused by others during the call" }
+func inspect(vertices: RawPtr[scene.Vertex], count: usize, indices: RawPtr[u32], size: usize, limits: RawPtr[f64], results: RawPtr[f64]) -> i32 {
+    unsafe {
+        with v := ptr_view_seq(vertices, count) {
+            with x := ptr_view_seq(indices, size) {
+                with l := ptr_view_seq(limits, 4usize) {
+                    with o := ptr_edit_seq(results, 11usize + 4usize * (size / 3usize)) {
+                        match mesh.quality(v, x, mesh.Limits { height: l[0usize], smallest: l[1usize], largest: l[2usize], lean: l[3usize] }) {
+                            Ok(q) => report(q, o[0usize:11usize])
+                            Err(e) => return -1i32
+                        }
+                        measure(v, x, o[11usize:len(o)])
+                    }
+                }
+            }
+        }
+    }
+    return 0i32
+}
+
+// Returns 0, or -1 if mesh.quality rejects the mesh or the limits. The host
+// must meet the contract of inspect.
+extern "C" func quality_inspect(vertices: RawPtr[scene.Vertex], count: u32, indices: RawPtr[u32], size: u32, limits: RawPtr[f64], results: RawPtr[f64]) -> i32 {
+    return inspect(vertices, usize(count), indices, usize(size), limits, results)
+}

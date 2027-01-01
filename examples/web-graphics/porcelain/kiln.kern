@@ -102,25 +102,43 @@ func shade(f: view[Form], part: Part, p: geometry.Vec3, n: geometry.Vec3) -> f64
 const SPAN: f64 = 0.6f64
 const SETTLED: f64 = 0.1f64
 
+// Across the folds of a petal, a span that wide feels both sides at once.
+// They pull against each other, which drags vertices into line along the
+// crease and leaves slivers there. So petals settle over a narrower span, and
+// only their normals are taken over the wide one.
+const FOLDED: f64 = 0.4f64
+
+// Slope is the unit gradient of the field about a point, its length, and the
+// mean of the field there.
+struct Slope { normal: geometry.Vec3; steep: f64; mean: f64 }
+
+func slope(f: view[Form], part: Part, p: geometry.Vec3, e: f64) -> Result[Slope, scene.Error] {
+    a := surface(f, part, v3(p.x + e, p.y - e, p.z - e))
+    b := surface(f, part, v3(p.x - e, p.y - e, p.z + e))
+    c := surface(f, part, v3(p.x - e, p.y + e, p.z - e))
+    d := surface(f, part, v3(p.x + e, p.y + e, p.z + e))
+    g := v3(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25f64 / e)
+    match g.normalized() {
+        Some(n) => return Ok(Slope { normal: n, steep: g.length(), mean: 0.25f64 * (a + b + c + d) })
+        None => return Err(scene.Error.Application)
+    }
+}
+
 func settle(f: view[Form], part: Part, vertices: edit[]scene.Vertex, cell: f64) -> Result[(), scene.Error] {
+    folded := f.petal > 0.0f64
     e := SPAN * cell
+    if folded { e = FOLDED * cell }
     for i in 0usize..len(vertices) {
         p := mesh.wide(vertices[i].position)
         n := v3(0.0f64, 0.0f64, 0.0f64)
         for turn in 0usize..2usize {
-            a := surface(f, part, v3(p.x + e, p.y - e, p.z - e))
-            b := surface(f, part, v3(p.x - e, p.y - e, p.z + e))
-            c := surface(f, part, v3(p.x - e, p.y + e, p.z - e))
-            d := surface(f, part, v3(p.x + e, p.y + e, p.z + e))
-            g := v3(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25f64 / e)
-            match g.normalized() {
-                Some(x) => n = x
-                None => return Err(scene.Error.Application)
-            }
-            off := math.clamp(0.25f64 * (a + b + c + d) / g.length(), -0.5f64 * cell, 0.5f64 * cell)
+            at := slope(f, part, p, e)?
+            n = at.normal
+            off := math.clamp(at.mean / at.steep, -0.5f64 * cell, 0.5f64 * cell)
             p = p.subtract(n.scale(off))
             if math.abs(off) < SETTLED * cell { break }
         }
+        if folded { n = slope(f, part, p, SPAN * cell)?.normal }
         lit := dim(n, shade(f, part, p, n))
         vertices[i] = scene.vertex(mesh.narrow(p), scene.normalized(mesh.narrow(lit)))
     }

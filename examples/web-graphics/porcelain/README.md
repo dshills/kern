@@ -34,7 +34,10 @@ Chrome, including a phone-sized viewport.
 
 Set `KERN` to the absolute path of a compiler to skip building one. The separate diffuse scene test
 writes `scene.wasm` and its captures to `dist/web-graphics/porcelain`. It
-checks the meshes, the openings, every pick and the motion in Node. Then it
+checks the meshes, the openings, every pick and the motion in Node. A separate
+[test module](quality/main.kern) runs `std/mesh` quality checks on the vessel
+triangles and compares them with an independent calculation from side lengths.
+The gallery ships without this module. The test then
 draws the scene offline with the [direct renderer](../direct/README.md) on
 WebGPU and WebGL 2 and compares the two. To run parts side by side, name
 them: `mesh`, `motion`, `webgpu` or `webgl2`.
@@ -69,7 +72,9 @@ of making slivers.
 
 **The normals.** Each vertex moves onto the true surface along the gradient
 of the field, which also gives its normal. The gradient is taken over about a
-cell, since anything sharper makes the light look serrated. `std/mesh`
+cell, since anything sharper makes the light look serrated. On Corolla the
+position adjustment uses a narrower gradient so neighboring vertices stay
+apart at the folds. Shading still uses the wider gradient. `std/mesh`
 computes the normals of the plinths.
 
 **The shadows.** The default diffuse pass uses ambient light and lamps. No
@@ -96,12 +101,12 @@ every frame in which the plinths move.
 
 On an Apple M4 Pro with other work running, setup took about 0.4 s in Node
 26 and in Chrome. A step during a glide took 1.3 to 1.6 ms in Node. Both
-backends held 60 frames a second at 1440 × 900. The module is 57,617 bytes. Safari,
+backends held 60 frames a second at 1440 × 900. The module is 58,098 bytes. Safari,
 Firefox and phones are untested.
 
 ## Limits
 
 - The standard smoke test leaves cast shadows off. The soft shadow beside each plinth follows the
   plinth and not the vessel on it.
-- Three triangles on Corolla have an angle below one degree. Fine serrations
-  remain visible on some folds and around the opening in Oculus up close.
+- Fine serrations remain visible on some folds and around the opening in
+  Oculus up close.
