@@ -313,3 +313,17 @@ The [Safari smoke runner](../../tests/skeletal-animation/safari/README.md)
 could start SafariDriver, but desktop Safari refused session creation
 because remote automation was disabled. No Safari rendering result is
 available. The browser settings were left unchanged.
+
+### Offline direct viewer
+
+The [Chrome suite](../../tests/skeletal-animation/wildlife-demo/README.md)
+passed 33 tests with the revised mesh. The click test identifies body parts
+by omitting individual draws and comparing pixels after orbiting. Loss
+tests used simulated failures while paused.
+
+Headless Firefox 148.0.2 passed the [offline checks](../../tests/skeletal-animation/direct-firefox/run.mjs)
+at 960 × 640 in both CPU and PAL1 modes. Auto chose WebGPU and both
+explicit backends passed. The test waited for the composited picture to
+settle before comparing replay and reset. Firefox emitted a WebGL 2 depth
+filtering warning in the initial run. The interaction checks do not establish
+shadow correctness.

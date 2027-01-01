@@ -65,6 +65,17 @@ before a step was committed, PAL1 cannot keep its session and the walk starts
 over. The second loss within ten seconds moves auto to WebGL 2. The third stops
 the page. A paused page looks for a loss twice a second.
 
+## Browser checks
+
+After building, run the [Chrome suite](../../../../tests/skeletal-animation/wildlife-demo/README.md)
+or the optional [Firefox runner](../../../../tests/skeletal-animation/direct-firefox/run.mjs)
+from the repository root with the matching Playwright browser installed.
+
+```sh
+node --test tests/skeletal-animation/wildlife-demo/demo.test.mjs
+node tests/skeletal-animation/direct-firefox/run.mjs
+```
+
 ## For tests
 
 The page reports its state in `data-` attributes of `<html>`:
@@ -107,4 +118,4 @@ device it returned.
 
 - Orbit and zoom need a pointer, as in the [other direct pages](../orbit.md).
 - Zoom stops at 1.4 and 6 metres and the eye stays above the doe's chest height.
-- It was tried in desktop Chrome only. Safari, Firefox and phones are untested.
+- Desktop Chrome and headless Firefox were tested. Safari and phones remain untested.
