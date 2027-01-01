@@ -2,6 +2,7 @@
 // All storage belongs to the caller. See docs/meshlet.md.
 module meshlet
 
+import "std/frustum"
 import "std/geometry"
 import "std/math"
 import "std/scene"
@@ -98,6 +99,54 @@ func build(vertices: view[]scene.Vertex, indices: view[]u32, limits: Limits,
             first = end
         }
         if used.clusters > len(clusters) || used.vertices > len(remap) { return Err(Capacity) }
+    }
+    return Ok(used)
+}
+
+struct IndexRange { first: usize; count: usize }
+union RangeError { InvalidFrustum; InvalidPartition; InvalidBounds; Capacity }
+
+// visible_ranges emits maximal visible runs in original index units.
+// Validate the complete build partition before writing any output.
+func visible_ranges(clusters: view[]Cluster, index_count: usize, f: frustum.Frustum,
+                    output: edit[]IndexRange) -> Result[usize, RangeError] {
+    if !f.valid() { return Err(RangeError.InvalidFrustum) }
+    // Alternating visible and hidden clusters give the most runs. Only
+    // smaller buffers need visibility decisions during validation.
+    measure := len(output) < len(clusters) / 2usize + len(clusters) % 2usize
+    next := 0usize
+    needed := 0usize
+    previous := false
+    for c in clusters {
+        if c.index_offset != next || c.triangle_count == 0usize || c.triangle_count > (index_count - next) / 3usize {
+            return Err(RangeError.InvalidPartition)
+        }
+        next = next + 3usize * c.triangle_count
+        if !c.bounds.valid() { return Err(RangeError.InvalidBounds) }
+        if measure {
+            visible := f.intersects_aabb(c.bounds)
+            if visible && !previous { needed = needed + 1usize }
+            previous = visible
+        }
+    }
+    if next != index_count { return Err(RangeError.InvalidPartition) }
+    if needed > len(output) { return Err(RangeError.Capacity) }
+
+    used := 0usize
+    var pending: IndexRange = zero()
+    for c in clusters {
+        if f.intersects_aabb(c.bounds) {
+            if pending.count == 0usize { pending.first = c.index_offset }
+            pending.count = pending.count + 3usize * c.triangle_count
+        } else if pending.count != 0usize {
+            output[used] = pending
+            used = used + 1usize
+            pending.count = 0usize
+        }
+    }
+    if pending.count != 0usize {
+        output[used] = pending
+        used = used + 1usize
     }
     return Ok(used)
 }
