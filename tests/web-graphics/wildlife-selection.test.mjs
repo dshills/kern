@@ -29,7 +29,13 @@ const size = {width:640,height:480};
 function stubGpu(t, fail = () => {}) {
   const log = {canvases:0,submits:0,destroyed:0};
   const object = (fields = {}) => new Proxy(fields,{get:(o,name) => name === 'then' ? undefined : o[name] ?? (() => object())});
-  const limits = new Proxy({},{get:() => 2**30});
+  // Alignment sets the stride of every draw in the real CPU staging array.
+  const limits = {
+    minUniformBufferOffsetAlignment:256, maxTextureDimension2D:8192,
+    maxBindGroups:4, maxVertexBuffers:8, maxVertexAttributes:16,
+    maxStorageBuffersPerShaderStage:8, maxStorageBuffersInVertexStage:8,
+    maxStorageBufferBindingSize:128*1024*1024, maxBufferSize:256*1024*1024,
+  };
   const queue = {onSubmittedWorkDone:async () => {},writeBuffer() {},submit() { fail('submit'); log.submits++; }};
   const device = new Proxy({limits,queue,lost:new Promise(() => {}),popErrorScope:async () => null,
     destroy() { log.destroyed++; }},{get:(o,name) => name === 'then' ? undefined : o[name] ?? (({size} = {}) => {
