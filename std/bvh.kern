@@ -10,7 +10,7 @@
 //     }
 //
 // Everything here is safe Kern over std/geometry and std/spatial. build
-// allocates twice, up front; queries allocate nothing. build_into and
+// allocates twice, up front; refits and queries allocate nothing. build_into and
 // the slice queries do the same work in the caller's slices, without a heap.
 //
 // The ray answer does not depend on the tree. It is exactly, to the last bit,
@@ -321,9 +321,8 @@ func halvings(count: usize) -> usize {
 struct Pending { first: usize; count: usize; depth: usize; parent: usize }
 
 // Bvh is a mesh's triangles, grouped in a tree of boxes. It keeps its own
-// copy of the corners, so the slices it was built from may change or go; a
-// mesh that has changed needs a new Bvh. A view of one may be shared
-// between threads.
+// copy of the corners, so the slices it was built from may change or go.
+// Refit after moving vertices. Views may be shared between threads.
 struct Bvh nocopy { nodes: Vec[Node]; triangles: Vec[Triangle] }
 
 impl Bvh {
@@ -351,6 +350,13 @@ impl Bvh {
         used := build_into(positions, indices, nodes.as_edit(), triangles.as_edit())?
         nodes.resize(used, zero())
         return Ok(Bvh { nodes: nodes, triangles: triangles })
+    }
+
+    // refit updates the corners and boxes in place in linear time. Supply
+    // the original indices: only their count and validity can be checked.
+    // On error the entire previous mesh remains usable.
+    func refit(edit self, positions: view[]geometry.Vec3, indices: view[]u32) -> Result[(), RefitError] {
+        return refit_in(self.nodes.as_edit(), self.triangles.as_edit(), positions, indices)
     }
 
     // len is the number of triangles.
@@ -424,21 +430,73 @@ func build_into(positions: view[]geometry.Vec3, indices: view[]u32, nodes: edit[
     n := count_of(indices)?
     if len(nodes) < n || len(triangles) < n { return Err(Short(n)) }
     for i in 0usize..n {
-        at := i * 3usize
-        for corner in at..at + 3usize {
-            p := usize(indices[corner])
-            if p >= len(positions) { return Err(BadIndex(corner)) }
-            if !in_limit(positions[p]) { return Err(BadPosition(p)) }
-        }
-        triangles[i] = Triangle {
-            a: positions[usize(indices[at])],
-            b: positions[usize(indices[at + 1usize])],
-            c: positions[usize(indices[at + 2usize])],
-            index: u32(i),
-        }
+        check_corners(positions, indices, i * 3usize)?
+        triangles[i] = triangle_at(positions, indices, u32(i))
     }
     if n == 0usize { return Ok(0usize) }
     return Ok(grow_tree(nodes, triangles[0usize:n]))
+}
+
+func check_corners(positions: view[]geometry.Vec3, indices: view[]u32, at: usize) -> Result[(), Error] {
+    for corner in at..at + 3usize {
+        p := usize(indices[corner])
+        if p >= len(positions) { return Err(BadIndex(corner)) }
+        if !in_limit(positions[p]) { return Err(BadPosition(p)) }
+    }
+    return Ok(())
+}
+
+func triangle_at(positions: view[]geometry.Vec3, indices: view[]u32, index: u32) -> Triangle {
+    at := usize(index) * 3usize
+    return Triangle {
+        a: positions[usize(indices[at])],
+        b: positions[usize(indices[at + 1usize])],
+        c: positions[usize(indices[at + 2usize])],
+        index: index,
+    }
+}
+
+union RefitError {
+    Invalid(Error)
+    CountMismatch(usize) // expected triangle count
+}
+
+// Use exactly the filled slices from the same build_into, as for nearest_in.
+// Their structure is trusted. Validate in input order before writing either.
+func refit_in(nodes: edit[]Node, triangles: edit[]Triangle, positions: view[]geometry.Vec3, indices: view[]u32) -> Result[(), RefitError] {
+    match count_of(indices) {
+        Err(e) => return Err(Invalid(e))
+        Ok(n) => {
+            if n != len(triangles) { return Err(CountMismatch(len(triangles))) }
+        }
+    }
+    for i in 0usize..len(triangles) {
+        match check_corners(positions, indices, i * 3usize) {
+            Err(e) => return Err(Invalid(e))
+            Ok(u) => { }
+        }
+    }
+    for i in 0usize..len(triangles) {
+        id := triangles[i].index
+        triangles[i] = triangle_at(positions, indices, id)
+    }
+    // Both children follow their parent, so reverse order needs no stack.
+    var i: usize = len(nodes)
+    while i > 0usize {
+        i = i - 1usize
+        link := usize(nodes[i].link)
+        count := usize(nodes[i].count)
+        if count == 0usize {
+            nodes[i].bounds = union_of(nodes[i + 1usize].bounds, nodes[link].bounds)
+        } else {
+            var box: spatial.Aabb = triangles[link].bounds()
+            for j in link + 1usize..link + count {
+                box = union_of(box, triangles[j].bounds())
+            }
+            nodes[i].bounds = box
+        }
+    }
+    return Ok(())
 }
 
 // grow_tree orders the triangles, of which there is at least one, and

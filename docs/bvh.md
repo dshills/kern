@@ -63,8 +63,8 @@ hit
 
 `Bvh.build(positions, indices)` takes a triangle list: each three indices are
 one triangle, numbered from 0. It copies the corners, so the slices can be
-changed or freed afterwards. There is no update: when vertices move, build
-again. To pick in a mesh that only moves as a whole, keep the tree and take
+changed or freed afterwards. Keep the indices if you plan to refit.
+To pick in a mesh that only moves as a whole, keep the tree and take
 the ray into the mesh's own space instead. If the direction is transformed
 without normalizing it, `t` means the same in both spaces.
 
@@ -78,6 +78,31 @@ without normalizing it, `t` means the same in both spaces.
 | `Short(n)` | a slice given to `build_into` has fewer than `n` entries, the number of triangles |
 
 An empty mesh is allowed, and nothing hits it.
+
+## Moving vertices
+
+After deforming a mesh, call `mesh.refit(positions, indices)` with the new
+positions and the **original index list in its original order**. The tree
+stores corner coordinates and triangle numbers, so it cannot detect a change
+in connectivity, winding or triangle order with the same number of indices.
+Rebuild when any of these changes.
+
+Refitting replaces the corners by original triangle number, fits each leaf
+to its current triangles and combines child boxes up to the root. The tree
+keeps its links, leaf membership and triangle IDs. This takes linear time,
+constant extra space and no allocations. Even a triangle that collapses to
+a point can expand again on the next refit. An empty tree accepts an empty
+index list.
+
+Both refit functions return `Result[(), RefitError]`. They check the list
+length first, then every referenced position in input order. On error the
+previous tree is unchanged. `Invalid(e)` wraps the same `Partial`, `TooMany`,
+`BadIndex` or `BadPosition` as a build. `CountMismatch(n)` gives the expected
+number of triangles.
+
+Refitting works best when nearby triangles stay close. If a large deformation
+spreads the triangles of each leaf across the mesh, many boxes can overlap
+and slow down queries. Rebuild to group nearby triangles again.
 
 ## Closest surface point
 
@@ -250,9 +275,13 @@ func main() -> i32 {
 hit
 ```
 
-Each slice needs one entry for each triangle. Keep both slices unchanged for
-as long as the tree is used, and pass `nearest_in` the parts that
-`build_into` filled.
+Each slice needs one entry for each triangle. Pass exactly the parts that
+`build_into` filled to queries and to
+`bvh.refit_in(nodes[0usize:used], triangles[0usize:count], positions, indices)`.
+Keep those slices together and modify them only through the BVH functions.
+Refitting trusts the links, ranges and triangle IDs from the same successful
+build. Supplying spare capacity or mixing trees can cause a trap or wrong
+answers.
 
 ## Storage and time
 
