@@ -1,0 +1,1586 @@
+// Bakes ambient occlusion into the meshes of the Porcelain gallery with
+// std/occlusion, and measures what it is worth. baking.py builds and runs
+// it; README.md explains the measurement.
+//
+//     baking study SCENE NAME WHICH STRIDE CLOCK
+//     baking bake SCENE DISTANCE SAMPLES THREADS OUT
+//     baking capture SCENE VIEW NEAR FAR WIDTH HEIGHT GRID SAMPLES THREADS DIR
+//
+// SCENE comes from scene.mjs. study runs one study by NAME, and WHICH picks
+// its exhibit, class or distance. STRIDE thins the vertices it looks at.
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. bake writes one
+// byte for every vertex of the exhibits; DISTANCE is in millionths. capture
+// draws GRID x GRID rays for each pixel, with the bakes NEAR and FAR, which
+// must be those of distances near_reach and far_reach.
+//
+// Each prints one record a line and "done" at the end. Times are nanoseconds
+// and other fractions are millionths. A failed check prints an error line
+// and exits 1.
+module baking
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/math"
+import "std/occlusion"
+import "std/png"
+import "std/rand"
+import "std/sort"
+import "std/spatial"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+// ---- output ----
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+func word(text: view[]u8) { print_str(" "); print_str(text) }
+
+// micro prints a fraction in millionths.
+func micro(x: f64) { print_str(" "); print_i64(i64(math.round(x * 1000000.0f64))) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- the scene ----
+
+const skin: usize = 0usize
+const hollow: usize = 1usize
+const lip: usize = 2usize
+const plinth: usize = 3usize
+const ground: usize = 4usize
+const classes: usize = 5usize
+const exhibits: usize = 4usize
+const magic: u32 = 826491727u32
+
+func print_class(class: usize) {
+    if class == skin { word("skin") }
+    if class == hollow { word("hollow") }
+    if class == lip { word("lip") }
+    if class == plinth { word("plinth") }
+    if class == ground { word("floor") }
+}
+
+struct Part {
+    id: u32
+    class: usize
+    exhibit: usize
+    vertices: Range
+    indices: Range
+    albedo: geometry.Vec3
+    roughness: f64
+    metalness: f64
+}
+
+struct Range { start: usize; end: usize }
+
+// Scene is the gallery. Exhibit i is the vertices and the indices of
+// whole[i], about the axis of its own plinth, with the vessel not turned.
+struct Scene nocopy {
+    eye: geometry.Vec3
+    target: geometry.Vec3
+    fov: f64
+    ambient: geometry.Vec3
+    toward: [4]geometry.Vec3
+    lamp: [4]geometry.Vec3
+    parts: Vec[Part]
+    vertices: [4]Range
+    triangles: [4]Range
+    height: [4]f64
+    radius: f64
+    positions: Vec[geometry.Vec3]
+    drawn: Vec[geometry.Vec3]   // the gallery's normals, tilted for shade
+    normals: Vec[geometry.Vec3] // the true ones
+    guess: Vec[f64]             // the gallery's own occlusion
+    fade: Vec[f64]
+    part_of: Vec[u32]
+    indices: Vec[u32]
+    frames: Vec[[4]geometry.Vec3]
+}
+
+// Reader takes little-endian words from a file. An f32 is decoded by
+// arithmetic, which is exact in f64. Reading past the end traps.
+struct Reader nocopy { bytes: Vec[u8]; at: usize; powers: Vec[f64] }
+
+impl Reader {
+    func new(bytes: own Vec[u8]) -> Reader {
+        powers := Vec[f64].new()
+        for e in 0usize..255usize {
+            p := 1.0f64
+            for i in 0usize..150usize - math_least(e, 150usize) { p = p * 0.5f64 }
+            for i in 150usize..e { p = p * 2.0f64 }
+            powers.push(p)
+        }
+        return Reader { bytes: bytes, at: 0usize, powers: powers }
+    }
+    func word(edit self) -> u32 {
+        x := load_le[u32](self.bytes.as_view(), self.at)
+        self.at = self.at + 4usize
+        return x
+    }
+    func count(edit self) -> usize { return usize(self.word()) }
+    func number(edit self) -> f64 {
+        bits := self.word()
+        e := usize((bits >> 23u32) & 255u32)
+        size := f64((bits & 8388607u32) | 8388608u32) * self.powers.as_view()[e]
+        if e == 0usize { size = f64(bits & 8388607u32) * self.powers.as_view()[1usize] }
+        if (bits >> 31u32) == 1u32 { return 0.0f64 - size }
+        return size
+    }
+    func vector(edit self) -> geometry.Vec3 {
+        x := self.number()
+        y := self.number()
+        z := self.number()
+        return geometry.vec3(x, y, z)
+    }
+}
+
+func math_least(a: usize, b: usize) -> usize { if a < b { return a }; return b }
+
+func read_scene(path: view[]u8) -> Option[Scene] {
+    match io.read_file(path) {
+        Ok(bytes) => {
+            r := Reader.new(bytes)
+            return parse_scene(r)
+        }
+        Err(e) => return None
+    }
+}
+
+func parse_scene(r: edit[Reader]) -> Option[Scene] {
+    if r.word() != magic { return None }
+    parts := r.count()
+    frames := r.count()
+    eye := r.vector()
+    target := r.vector()
+    fov := r.number()
+    ambient := r.vector()
+    var toward: [4]geometry.Vec3 = zero()
+    var lamp: [4]geometry.Vec3 = zero()
+    for i in 0usize..4usize { toward[i] = r.vector() }
+    for i in 0usize..4usize { lamp[i] = r.vector() }
+    s := Scene {
+        eye: eye, target: target, fov: fov, ambient: ambient, toward: toward, lamp: lamp,
+        parts: Vec[Part].new(), vertices: zero(), triangles: zero(), height: zero(), radius: 0.0f64,
+        positions: Vec[geometry.Vec3].new(), drawn: Vec[geometry.Vec3].new(), normals: Vec[geometry.Vec3].new(),
+        guess: Vec[f64].new(), fade: Vec[f64].new(), part_of: Vec[u32].new(), indices: Vec[u32].new(),
+        frames: Vec[[4]geometry.Vec3].new(),
+    }
+    for p in 0usize..parts {
+        id := r.word()
+        class := r.count()
+        exhibit := r.count()
+        count := r.count()
+        size := r.count()
+        lift := r.number()
+        albedo := r.vector()
+        roughness := r.number()
+        metalness := r.number()
+        first := s.positions.len()
+        from := s.indices.len()
+        if class >= classes || exhibit >= exhibits { return None }
+        for i in 0usize..count {
+            at := r.vector().add(geometry.vec3(0.0f64, lift, 0.0f64))
+            s.positions.push(at)
+            s.drawn.push(r.vector())
+            s.normals.push(r.vector())
+            s.guess.push(r.number())
+            s.fade.push(r.number())
+            s.part_of.push(u32(p))
+            if class == plinth {
+                s.height[exhibit] = math.max(s.height[exhibit], at.y)
+                s.radius = math.max(s.radius, sqrt(at.x * at.x + at.z * at.z))
+            }
+        }
+        for i in 0usize..size { s.indices.push(r.word() + u32(first)) }
+        if class != ground {
+            if s.vertices[exhibit].end == 0usize {
+                s.vertices[exhibit].start = first
+                s.triangles[exhibit].start = from
+            }
+            s.vertices[exhibit].end = s.positions.len()
+            s.triangles[exhibit].end = s.indices.len()
+        }
+        s.parts.push(Part {
+            id: id, class: class, exhibit: exhibit, albedo: albedo, roughness: roughness, metalness: metalness,
+            vertices: Range { start: first, end: s.positions.len() }, indices: Range { start: from, end: s.indices.len() },
+        })
+    }
+    for f in 0usize..frames {
+        var at: [4]geometry.Vec3 = zero()
+        for i in 0usize..4usize {
+            x := r.number()
+            z := r.number()
+            at[i] = geometry.vec3(x, 0.0f64, z)
+        }
+        s.frames.push(at)
+    }
+    if r.at != r.bytes.len() { return None }
+    return Some(s)
+}
+
+impl Scene {
+    func class_of(view self, vertex: usize) -> usize { return self.parts.as_view()[usize(self.part_of.as_view()[vertex])].class }
+    func floor_part(view self) -> Part { return self.parts.as_view()[self.parts.len() - 1usize] }
+}
+
+// ---- meshes to cast rays at ----
+
+// Build gathers a mesh from parts of the scene.
+struct Build nocopy { positions: Vec[geometry.Vec3]; indices: Vec[u32] }
+
+impl Build {
+    func new() -> Build { return Build { positions: Vec[geometry.Vec3].new(), indices: Vec[u32].new() } }
+
+    // exhibit adds exhibit i with its axis at place. turn turns its vessel,
+    // and raise lifts it. Its first vertex comes first in an empty mesh.
+    func exhibit(edit self, s: view[Scene], i: usize, place: geometry.Vec3, turn: f64, raise: f64) {
+        base := self.positions.len()
+        first := s.vertices[i].start
+        for v in first..s.vertices[i].end {
+            p := s.positions.as_view()[v]
+            if s.class_of(v) != plinth {
+                if turn != 0.0f64 { p = turned(p, turn) }
+                p.y = p.y + raise
+            }
+            self.positions.push(p.add(place))
+        }
+        for t in s.triangles[i].start..s.triangles[i].end {
+            self.indices.push(s.indices.as_view()[t] - u32(first) + u32(base))
+        }
+    }
+
+    // ground adds a level square at height 0.
+    func ground(edit self, half: f64) {
+        base := u32(self.positions.len())
+        self.positions.push(geometry.vec3(0.0f64 - half, 0.0f64, 0.0f64 - half))
+        self.positions.push(geometry.vec3(0.0f64 - half, 0.0f64, half))
+        self.positions.push(geometry.vec3(half, 0.0f64, half))
+        self.positions.push(geometry.vec3(half, 0.0f64, 0.0f64 - half))
+        for c in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { self.indices.push(base + c) }
+    }
+
+    func tree(view self) -> bvh.Bvh {
+        match bvh.Bvh.build(self.positions.as_view(), self.indices.as_view()) {
+            Ok(tree) => return tree
+            Err(e) => trap_kind(explicit)
+        }
+    }
+}
+
+func origin() -> geometry.Vec3 { return geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+
+func turned(p: geometry.Vec3, angle: f64) -> geometry.Vec3 {
+    q := linalg.sin_cos(angle)
+    return geometry.vec3(p.x * q.cos + p.z * q.sin, p.y, p.z * q.cos - p.x * q.sin)
+}
+
+// alone is exhibit i on a wide ground, as it is baked.
+func alone(s: view[Scene], i: usize, raise: f64) -> Build {
+    b := Build.new()
+    b.exhibit(s, i, origin(), 0.0f64, raise)
+    b.ground(8.0f64)
+    return b
+}
+
+// corner is a corner of triangle t of an indexed mesh.
+func corner(positions: view[Vec[geometry.Vec3]], indices: view[Vec[u32]], t: usize, c: usize) -> geometry.Vec3 {
+    return positions.as_view()[usize(indices.as_view()[3usize * t + c])]
+}
+
+// together is the whole gallery in one frame.
+func together(s: view[Scene], at: [4]geometry.Vec3) -> Build {
+    b := Build.new()
+    for i in 0usize..exhibits { b.exhibit(s, i, at[i], 0.0f64, 0.0f64) }
+    b.ground(40.0f64)
+    return b
+}
+
+// ---- baking ----
+
+func settings(samples: usize, distance: f64, bias: f64) -> occlusion.Settings {
+    return occlusion.Settings { samples: samples, distance: distance, bias: bias }
+}
+
+func occluded(tree: view[bvh.Bvh], p: geometry.Vec3, n: geometry.Vec3, how: occlusion.Settings) -> f64 {
+    match occlusion.at(tree, p, n, how) {
+        Ok(x) => return x
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+// Points is a thinned set of vertices with their true normals.
+struct Points nocopy { vertex: Vec[usize]; at: Vec[geometry.Vec3]; normal: Vec[geometry.Vec3] }
+
+// some_of picks every stride-th vertex of an exhibit that is not hidden:
+// neither under a vessel's foot nor on the rim where a plinth meets the floor.
+func some_of(s: view[Scene], i: usize, stride: usize) -> Points {
+    p := Points { vertex: Vec[usize].new(), at: Vec[geometry.Vec3].new(), normal: Vec[geometry.Vec3].new() }
+    seen := 0usize
+    for v in s.vertices[i].start..s.vertices[i].end {
+        if hidden(s, v) { continue }
+        if seen % stride == 0usize {
+            p.vertex.push(v)
+            p.at.push(s.positions.as_view()[v])
+            p.normal.push(s.normals.as_view()[v])
+        }
+        seen = seen + 1usize
+    }
+    return p
+}
+
+// contact_reach is how near a vessel's skin is to the top of its plinth when
+// a ray could start below it.
+const contact_reach: f64 = 0.01f64
+
+func hidden(s: view[Scene], v: usize) -> bool {
+    at := s.positions.as_view()[v]
+    i := s.parts.as_view()[usize(s.part_of.as_view()[v])].exhibit
+    if s.class_of(v) == plinth { return at.y == 0.0f64 }
+    return at.y < s.height[i] + contact_reach && s.normals.as_view()[v].y < -0.9f64
+}
+
+func bake(tree: view[bvh.Bvh], p: view[Points], how: occlusion.Settings) -> Vec[f64] {
+    covered := Vec[f64].new()
+    covered.resize(p.at.len(), 0.0f64)
+    with c := covered.as_edit() {
+        match occlusion.bake(tree, p.at.as_view(), p.normal.as_view(), how, c) {
+            Ok(u) => { }
+            Err(e) => trap_kind(explicit)
+        }
+    }
+    return covered
+}
+
+// ---- statistics ----
+
+func below(a: f64, b: f64) -> bool { return a < b }
+
+// Spread gathers values and prints their mean, 95th and 99th percentiles and
+// greatest.
+struct Spread nocopy { values: Vec[f64] }
+
+impl Spread {
+    func new() -> Spread { return Spread { values: Vec[f64].new() } }
+    func add(edit self, x: f64) { self.values.push(x) }
+    func print(edit self) {
+        n := self.values.len()
+        field(u64(n))
+        if n == 0usize {
+            print_str(" 0 0 0 0")
+            return
+        }
+        sum := 0.0f64
+        for x in self.values.as_view() { sum = sum + x }
+        with v := self.values.as_edit() { sort.by(v, below) }
+        micro(sum / f64(n))
+        micro(self.values.as_view()[(n - 1usize) * 95usize / 100usize])
+        micro(self.values.as_view()[(n - 1usize) * 99usize / 100usize])
+        micro(self.values.as_view()[n - 1usize])
+    }
+}
+
+func print_differences(a: view[]f64, b: view[]f64) {
+    s := Spread.new()
+    for i in 0usize..len(a) { s.add(math.abs(a[i] - b[i])) }
+    s.print()
+}
+
+// ---- what every study uses ----
+
+const reach: f64 = 0.5f64
+const near_reach: f64 = 0.5f64
+const far_reach: f64 = 2.0f64
+const bias: f64 = 0.002f64
+const good: usize = 1024usize
+
+// ---- studies ----
+
+// study_trees times building the tree of each exhibit.
+func study_trees(s: view[Scene], clock: Clock) {
+    for i in 0usize..exhibits {
+        b := alone(s, i, 0.0f64)
+        best := 0u64
+        bytes := 0usize
+        for round in 0usize..3usize {
+            start := clock.now()
+            t := b.tree()
+            spent := clock.now() - start
+            bytes = t.bytes()
+            if round == 0usize || spent < best { best = spent }
+        }
+        print_str("exhibit")
+        field(u64(i))
+        field(u64(s.vertices[i].end - s.vertices[i].start))
+        field(u64((s.triangles[i].end - s.triangles[i].start) / 3usize))
+        field(u64(bytes))
+        field(best)
+        println()
+    }
+}
+
+// Two other estimates of the same integral check the library: random
+// directions, each tested against every triangle without a tree.
+func meets(o: geometry.Vec3, d: geometry.Vec3, a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3) -> f64 {
+    e := b.subtract(a)
+    f := c.subtract(a)
+    p := d.cross(f)
+    det := e.dot(p)
+    if math.abs(det) < 0.00000000000001f64 { return -1.0f64 }
+    t := o.subtract(a)
+    u := t.dot(p) / det
+    if u < 0.0f64 || u > 1.0f64 { return -1.0f64 }
+    q := t.cross(e)
+    w := d.dot(q) / det
+    if w < 0.0f64 || u + w > 1.0f64 { return -1.0f64 }
+    return f.dot(q) / det
+}
+
+const even_rays: usize = 1024usize
+
+func study_truth(s: view[Scene], which: usize) -> bool {
+    rng := rand.Rng.seeded(20270101u64 + u64(which))
+    for i in which..which + 1usize {
+        b := alone(s, i, 0.0f64)
+        tree := b.tree()
+        p := some_of(s, i, 6000usize)
+        for k in 0usize..p.at.len() {
+            n := p.normal.as_view()[k]
+            o := p.at.as_view()[k].add(n.scale(bias))
+            // two directions beside n
+            helper := geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+            if math.abs(n.x) > 0.7f64 { helper = geometry.vec3(0.0f64, 1.0f64, 0.0f64) }
+            side := helper.cross(n)
+            across := side.over(side.length())
+            along := n.cross(across)
+            sum := 0.0f64
+            squares := 0.0f64
+            for ray in 0usize..even_rays {
+                r2 := f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64
+                q := linalg.sin_cos(2.0f64 * math.pi * f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64)
+                r := sqrt(r2)
+                d := across.scale(r * q.cos).add(along.scale(r * q.sin)).add(n.scale(sqrt(1.0f64 - r2)))
+                near := reach
+                for t in 0usize..b.indices.len() / 3usize {
+                    at := meets(o, d, corner(b.positions, b.indices, t, 0usize), corner(b.positions, b.indices, t, 1usize), corner(b.positions, b.indices, t, 2usize))
+                    if at >= 0.0f64 && at < near { near = at }
+                }
+                value := 1.0f64 - (near / reach) * (near / reach)
+                sum = sum + value
+                squares = squares + value * value
+            }
+            mean := sum / f64(even_rays)
+            error := sqrt(math.max(squares / f64(even_rays) - mean * mean, 0.0f64) / f64(even_rays))
+            ours := occluded(tree, p.at.as_view()[k], n, settings(4096usize, reach, bias))
+            print_str("truth")
+            print_class(s.class_of(p.vertex.as_view()[k]))
+            micro(ours)
+            micro(mean)
+            micro(error)
+            println()
+            // 5 standard errors, and room for a mean of few hits
+            if math.abs(ours - mean) > 5.0f64 * error + 0.004f64 { return fail("occlusion disagrees with every triangle in turn") }
+        }
+    }
+    return true
+}
+
+// study_bias looks at what the first rays meet. Nothing real is within
+// near_by of most of the surface, so hits there are the surface itself: the
+// triangles around the vertex, or another piece that overlaps it.
+const near_by: f64 = 0.01f64
+const biases: usize = 9usize
+
+func study_bias(s: view[Scene], class: usize, stride: usize) {
+    amounts := [0.000001f64, 0.00001f64, 0.0001f64, 0.0003f64, 0.0005f64, 0.001f64, 0.002f64, 0.004f64, 0.01f64]
+    var own_hits: [9]u64 = zero()
+    var near_hits: [9]u64 = zero()
+    var sum: [9]f64 = zero()
+    var moved: [9]u64 = zero()
+    count := 0u64
+    rays := 128usize
+    for i in 0usize..exhibits {
+        b := alone(s, i, 0.0f64)
+        tree := b.tree()
+        p := some_of(s, i, stride)
+        for k in 0usize..p.at.len() {
+            v := p.vertex.as_view()[k]
+            if s.class_of(v) != class { continue }
+            count = count + 1u64
+            mine := u32(v - s.vertices[i].start)
+            usual := occluded(tree, p.at.as_view()[k], p.normal.as_view()[k], settings(rays, reach, bias))
+            for a in 0usize..biases {
+                match occlusion.frame_at(0usize, p.at.as_view()[k], p.normal.as_view()[k], amounts[a]) {
+                    Ok(frame) => {
+                        sweep := occlusion.Sweep.start(frame, settings(rays, reach, amounts[a]))
+                        limits := sweep.limits()
+                        for r in 0usize..rays {
+                            ray := sweep.ray(r)
+                            found := tree.nearest(ray, limits)
+                            sweep.met(found)
+                            match found {
+                                Some(hit) => {
+                                    if hit.t < near_by { near_hits[a] = near_hits[a] + 1u64 }
+                                    for c in 0usize..3usize {
+                                        if b.indices.as_view()[3usize * hit.triangle + c] == mine { own_hits[a] = own_hits[a] + 1u64 }
+                                    }
+                                }
+                                None => { }
+                            }
+                        }
+                        sum[a] = sum[a] + sweep.mean()
+                        if math.abs(sweep.mean() - usual) > 0.05f64 { moved[a] = moved[a] + 1u64 }
+                    }
+                    Err(e) => trap_kind(explicit)
+                }
+            }
+        }
+    }
+    for a in 0usize..biases {
+        print_str("bias")
+        print_class(class)
+        micro(amounts[a])
+        field(count)
+        micro(f64(own_hits[a]) / f64(count * u64(rays)))
+        micro(f64(near_hits[a]) / f64(count * u64(rays)))
+        micro(sum[a] / f64(count))
+        micro(f64(moved[a]) / f64(count))
+        println()
+    }
+}
+
+// study_contact bakes the hidden vertices of each foot that lie on the top of
+// the plinth, with the vessel in place and raised by twice the bias. The top
+// has a hole under the middle of the foot. Vertices over it are only counted.
+func study_contact(s: view[Scene]) {
+    for i in 0usize..exhibits {
+        hole := s.radius
+        for v in s.vertices[i].start..s.vertices[i].end {
+            at := s.positions.as_view()[v]
+            if s.class_of(v) == plinth && at.y == s.height[i] { hole = math.min(hole, sqrt(at.x * at.x + at.z * at.z)) }
+        }
+        for raised in 0usize..2usize {
+            lift := f64(raised) * 2.0f64 * bias
+            b := alone(s, i, lift)
+            tree := b.tree()
+            over_hole := 0usize
+            under := 0usize
+            spread := Spread.new()
+            for v in s.vertices[i].start..s.vertices[i].end {
+                if s.class_of(v) == plinth || !hidden(s, v) { continue }
+                at := s.positions.as_view()[v].add(geometry.vec3(0.0f64, lift, 0.0f64))
+                // clear of the hole by more than a cell
+                if sqrt(at.x * at.x + at.z * at.z) < hole + 0.05f64 {
+                    over_hole = over_hole + 1usize
+                    continue
+                }
+                n := s.normals.as_view()[v]
+                if at.y + n.y * bias < s.height[i] { under = under + 1usize }
+                spread.add(1.0f64 - occluded(tree, at, n, settings(128usize, reach, bias)))
+            }
+            print_str("contact")
+            field(u64(i))
+            field(u64(raised))
+            field(u64(over_hole))
+            field(u64(under))
+            spread.print()
+            println()
+        }
+    }
+}
+
+// study_samples compares few rays with 4096, and times them.
+func study_samples(s: view[Scene], stride: usize, clock: Clock) {
+    counts := [16usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize]
+    var spreads: Vec[Spread] = Vec[Spread].new()
+    var spent: [7]u64 = zero()
+    var points: usize = 0usize
+    for c in counts { spreads.push(Spread.new()) }
+    for i in 0usize..exhibits {
+        b := alone(s, i, 0.0f64)
+        tree := b.tree()
+        p := some_of(s, i, stride)
+        points = points + p.at.len()
+        best := bake(tree, p, settings(occlusion.max_samples, reach, bias))
+        for c in 0usize..7usize {
+            fastest := 0u64
+            for round in 0usize..2usize {
+                start := clock.now()
+                got := bake(tree, p, settings(counts[c], reach, bias))
+                took := clock.now() - start
+                if round == 0usize || took < fastest { fastest = took }
+                if round == 0usize {
+                    with spread := spreads.at(c) {
+                        for k in 0usize..got.len() { spread.add(math.abs(got.as_view()[k] - best.as_view()[k])) }
+                    }
+                }
+            }
+            spent[c] = spent[c] + fastest
+        }
+    }
+    for c in 0usize..7usize {
+        print_str("samples")
+        field(u64(counts[c]))
+        field(spent[c] / u64(points))
+        with spread := spreads.at(c) { spread.print() }
+        println()
+    }
+}
+
+// Pair gathers how two measures of the same vertices go together.
+struct Pair { n: f64; a: f64; b: f64; aa: f64; bb: f64; ab: f64; apart: f64 }
+
+impl Pair {
+    func add(edit self, a: f64, b: f64) {
+        self.n = self.n + 1.0f64
+        self.a = self.a + a
+        self.b = self.b + b
+        self.aa = self.aa + a * a
+        self.bb = self.bb + b * b
+        self.ab = self.ab + a * b
+        self.apart = self.apart + math.abs(a - b)
+    }
+    func correlation(view self) -> f64 {
+        across := (self.aa - self.a * self.a / self.n) * (self.bb - self.b * self.b / self.n)
+        if !(across > 0.0f64) { return 0.0f64 }
+        return (self.ab - self.a * self.b / self.n) / sqrt(across)
+    }
+}
+
+// study_distance bakes with four distances, and compares each with the shade
+// that the gallery works out from its distance field.
+func study_distance(s: view[Scene], stride: usize, clock: Clock) {
+    for distance in [0.25f64, 0.5f64, 1.0f64, 2.0f64] {
+        var pairs: [4]Pair = zero()
+        spent := 0u64
+        points := 0usize
+        for i in 0usize..exhibits {
+            b := alone(s, i, 0.0f64)
+            tree := b.tree()
+            p := some_of(s, i, stride)
+            start := clock.now()
+            got := bake(tree, p, settings(256usize, distance, bias))
+            spent = spent + clock.now() - start
+            points = points + p.at.len()
+            for k in 0usize..got.len() {
+                v := p.vertex.as_view()[k]
+                pairs[s.class_of(v)].add(got.as_view()[k], s.guess.as_view()[v])
+            }
+        }
+        for class in 0usize..4usize {
+            q := pairs[class]
+            print_str("distance")
+            micro(distance)
+            print_class(class)
+            field(u64(q.n))
+            field(spent / u64(points))
+            micro(q.a / q.n)
+            micro(q.b / q.n)
+            micro(q.apart / q.n)
+            micro(q.correlation())
+            println()
+        }
+    }
+}
+
+// study_tilt is how far the gallery turns its normals, in degrees.
+func study_tilt(s: view[Scene]) {
+    for class in 0usize..classes {
+        spread := Spread.new()
+        turned_under := 0usize
+        for v in 0usize..s.positions.len() {
+            if s.class_of(v) != class { continue }
+            a := s.normals.as_view()[v]
+            b := s.drawn.as_view()[v]
+            spread.add(linalg.degrees(linalg.atan2_f64(a.cross(b).length(), a.dot(b))))
+            if a.dot(b) < 0.0f64 { turned_under = turned_under + 1usize }
+        }
+        print_str("tilt")
+        print_class(class)
+        field(u64(turned_under))
+        spread.print()
+        println()
+    }
+}
+
+// study_spin turns the vessels by angles that do not match the 128 sides of a
+// plinth. Kept is the error of leaving the bake as it was. Carried is that of
+// turning the plinth with its vessel; only the rays' pattern differs then, so
+// it is the noise of the measurement.
+func study_spin(s: view[Scene], which: usize) {
+    for i in which..which + 1usize {
+        still := alone(s, i, 0.0f64)
+        rest := still.tree()
+        kept_top := Spread.new()
+        kept_vessel := Spread.new()
+        carried_top := Spread.new()
+        for angle in [0.37f64, 1.1f64, 2.3f64, 4.0f64] {
+            b := Build.new()
+            b.exhibit(s, i, origin(), angle, 0.0f64)
+            b.ground(8.0f64)
+            tree := b.tree()
+            how := settings(good, reach, bias)
+            for v in s.vertices[i].start..s.vertices[i].end {
+                at := s.positions.as_view()[v]
+                n := s.normals.as_view()[v]
+                if hidden(s, v) { continue }
+                if s.class_of(v) == plinth {
+                    if at.y < s.height[i] || v % 7usize != 0usize { continue }
+                    before := occluded(rest, at, n, how)
+                    kept_top.add(math.abs(occluded(tree, at, n, how) - before))
+                    carried_top.add(math.abs(occluded(tree, turned(at, angle), turned(n, angle), how) - before))
+                } else {
+                    // only the lower part can see the plinth
+                    if at.y > s.height[i] + reach || v % 61usize != 0usize { continue }
+                    kept_vessel.add(math.abs(occluded(tree, turned(at, angle), turned(n, angle), how) - occluded(rest, at, n, how)))
+                }
+            }
+        }
+        print_str("spin")
+        field(u64(i))
+        word("top-kept")
+        kept_top.print()
+        println()
+        print_str("spin")
+        field(u64(i))
+        word("top-carried")
+        carried_top.print()
+        println()
+        print_str("spin")
+        field(u64(i))
+        word("vessel")
+        kept_vessel.print()
+        println()
+    }
+}
+
+// spacing is the least distance between two stands.
+func spacing(at: [4]geometry.Vec3) -> f64 {
+    least := 1000.0f64
+    for i in 0usize..exhibits {
+        for j in 0usize..i { least = math.min(least, at[i].subtract(at[j]).length()) }
+    }
+    return least
+}
+
+// closest is the frame in which two stands are nearest to each other.
+func closest(s: view[Scene]) -> usize {
+    best := 0usize
+    for f in 0usize..s.frames.len() {
+        if spacing(s.frames.as_view()[f]) < spacing(s.frames.as_view()[best]) { best = f }
+    }
+    return best
+}
+
+// girth is the greatest distance of any vertex from the axis of its stand.
+func girth(s: view[Scene]) -> f64 {
+    most := 0.0f64
+    for i in 0usize..exhibits {
+        for v in s.vertices[i].start..s.vertices[i].end {
+            p := s.positions.as_view()[v]
+            most = math.max(most, sqrt(p.x * p.x + p.z * p.z))
+        }
+    }
+    return most
+}
+
+// Profile is the occlusion of the floor around a plinth, at even distances
+// from its side. Under the plinth it stays as it is at the side, so that the
+// open bottom of the mesh cannot leak light into the cells that cross it.
+const steps: usize = 64usize
+struct Profile { value: [65]f64; radius: f64; reach: f64 }
+
+// profile_of averages over the directions around the axis. At near_reach no
+// ray from the floor is long enough to see a vessel and they are all alike.
+const around_axis: usize = 8usize
+
+func profile_of(tree: view[bvh.Bvh], radius: f64, distance: f64, samples: usize) -> Profile {
+    var p: Profile = zero()
+    p.radius = radius
+    p.reach = distance
+    for k in 0usize..steps {
+        r := radius + bias + distance * f64(k) / f64(steps)
+        for j in 0usize..around_axis {
+            at := turned(geometry.vec3(r, 0.0f64, 0.0f64), 2.0f64 * math.pi * f64(j) / f64(around_axis))
+            p.value[k] = p.value[k] + occluded(tree, at, geometry.vec3(0.0f64, 1.0f64, 0.0f64), settings(samples, distance, bias)) / f64(around_axis)
+        }
+    }
+    return p
+}
+
+func profiles_of(s: view[Scene], distance: f64) -> [4]Profile {
+    var all: [4]Profile = zero()
+    for i in 0usize..exhibits {
+        b := alone(s, i, 0.0f64)
+        tree := b.tree()
+        all[i] = profile_of(tree, s.radius, distance, 512usize)
+    }
+    return all
+}
+
+// around is the occlusion of a point of the floor by all exhibits.
+func around(all: view[[4]Profile], p: geometry.Vec3, at: [4]geometry.Vec3) -> f64 {
+    sum := 0.0f64
+    for i in 0usize..exhibits { sum = sum + all[i].at(p.x - at[i].x, p.z - at[i].z) }
+    return math.min(sum, 1.0f64)
+}
+
+impl Profile {
+    func at(view self, x: f64, z: f64) -> f64 {
+        square := x * x + z * z
+        far := self.radius + self.reach
+        if square >= far * far { return 0.0f64 }
+        t := math.max(sqrt(square) - self.radius, 0.0f64) / self.reach * f64(steps)
+        k := usize(math.min(t, f64(steps - 1usize)))
+        return math.lerp(self.value[k], self.value[k + 1usize], t - f64(k))
+    }
+}
+
+// gap is how far a point of the floor is outside the nearest plinth.
+func gap(s: view[Scene], p: geometry.Vec3, at: [4]geometry.Vec3) -> f64 {
+    least := 1000.0f64
+    for c in at { least = math.min(least, p.subtract(c).length() - s.radius) }
+    return least
+}
+
+// study_spacing is how near the stands come to each other.
+func study_spacing(s: view[Scene]) {
+    near := closest(s)
+    print_str("spacing")
+    field(u64(s.frames.len()))
+    field(u64(near))
+    micro(spacing(s.frames.as_view()[near]))
+    micro(girth(s))
+    micro(s.radius)
+    println()
+}
+
+const divisions: usize = 3usize  // of each side of a triangle: 1, 2 and 4
+
+// study_moving asks whether exhibits baked alone stay right as they move, and
+// whether profiles serve the floor under all of them in every frame.
+func study_moving(s: view[Scene], distance: f64, stride: usize) {
+    all := profiles_of(s, distance)
+    for i in 0usize..exhibits {
+        spread := Spread.new()
+        for k in 0usize..steps { spread.add(math.abs(all[i].value[k] - all[0usize].value[k])) }
+        print_str("profile")
+        micro(distance)
+        field(u64(i))
+        micro(all[i].value[0usize])
+        spread.print()
+        println()
+    }
+    mesh := s.floor_part().vertices
+    within := s.floor_part().indices
+    up := geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    how := settings(512usize, distance, bias)
+    for f in [0usize, closest(s), 30usize] {
+        at := s.frames.as_view()[f]
+        b := together(s, at)
+        tree := b.tree()
+        // The exhibits, with the others present and without.
+        others := Spread.new()
+        for i in 0usize..exhibits {
+            single := Build.new()
+            single.exhibit(s, i, at[i], 0.0f64, 0.0f64)
+            single.ground(40.0f64)
+            apart := single.tree()
+            points := some_of(s, i, stride)
+            for k in 0usize..points.at.len() {
+                from := points.at.as_view()[k].add(at[i])
+                n := points.normal.as_view()[k]
+                others.add(math.abs(occluded(tree, from, n, how) - occluded(apart, from, n, how)))
+            }
+        }
+        print_str("moving exhibits")
+        micro(distance)
+        field(u64(f))
+        others.print()
+        println()
+        // The floor: at its vertices, and then between them, as triangles draw
+        // it. The middle triangle of any even division has the same center.
+        corners := Spread.new()
+        for v in mesh.start..mesh.end {
+            q := s.positions.as_view()[v]
+            clear := gap(s, q, at)
+            if clear < 2.0f64 * bias || clear > distance || v % 3usize != 0usize { continue }
+            corners.add(math.abs(around(all, q, at) - occluded(tree, q, up, how)))
+        }
+        print_str("moving vertices")
+        micro(distance)
+        field(u64(f))
+        corners.print()
+        println()
+        var between: Vec[Spread] = Vec[Spread].new()
+        for d in 0usize..divisions { between.push(Spread.new()) }
+        for t in within.start / 3usize..within.end / 3usize {
+            if t % 3usize != 0usize { continue }
+            a := corner(s.positions, s.indices, t, 0usize)
+            c := corner(s.positions, s.indices, t, 1usize)
+            e := corner(s.positions, s.indices, t, 2usize)
+            q := a.add(c).add(e).over(3.0f64)
+            clear := gap(s, q, at)
+            if clear < 2.0f64 * bias || clear > distance { continue }
+            truth := occluded(tree, q, up, how)
+            share := 1.0f64
+            for d in 0usize..divisions {
+                drawn := 0.0f64
+                for w in [a, c, e] { drawn = drawn + around(all, q.add(w.subtract(q).scale(share)), at) / 3.0f64 }
+                with spread := between.at(d) { spread.add(math.abs(drawn - truth)) }
+                share = share * -0.5f64
+            }
+        }
+        for d in 0usize..divisions {
+            print_str("moving surface-")
+            print_u64(1u64 << u32(d))
+            micro(distance)
+            field(u64(f))
+            with spread := between.at(d) { spread.print() }
+            println()
+        }
+    }
+
+    // The floor's contact as the gallery guesses it, in the resting frame.
+    at := s.frames.as_view()[0usize]
+    var pair: Pair = zero()
+    for v in mesh.start..mesh.end {
+        q := s.positions.as_view()[v]
+        clear := gap(s, q, at)
+        if clear < 0.0f64 || clear > near_reach { continue }
+        pair.add(around(all, q, at), s.guess.as_view()[v])
+    }
+    print_str("floor")
+    micro(distance)
+    field(u64(pair.n))
+    micro(pair.a / pair.n)
+    micro(pair.b / pair.n)
+    micro(pair.apart / pair.n)
+    micro(pair.correlation())
+    println()
+}
+
+// study_floor times the shading of every vertex of the floor in one frame.
+func study_floor(s: view[Scene], clock: Clock) -> bool {
+    all := profiles_of(s, near_reach)
+    mesh := s.floor_part().vertices
+    best := 0u64
+    total := 0.0f64
+    for round in 0usize..200usize {
+        frame := s.frames.as_view()[round % s.frames.len()]
+        start := clock.now()
+        sum := 0.0f64
+        for v in mesh.start..mesh.end { sum = sum + around(all, s.positions.as_view()[v], frame) }
+        took := clock.now() - start
+        total = total + sum
+        if round == 0usize || took < best { best = took }
+    }
+    print_str("floor-time")
+    field(u64(mesh.end - mesh.start))
+    field(best)
+    println()
+    if !(total > 0.0f64) { return fail("the floor has no contact") }
+    return true
+}
+
+// byte_of is the occlusion as an 8-bit texture or vertex color would hold it.
+func byte_of(x: f64) -> u8 { return u8(math.floor(math.clamp(x, 0.0f64, 1.0f64) * 255.0f64 + 0.5f64)) }
+
+// Chunk is a run of baked vertices.
+struct Chunk { start: usize; value: Vec[f64] }
+const chunk: usize = 1024usize
+
+// Trees is the four exhibits, each alone, for threads to share.
+struct Trees nocopy { tree: Vec[bvh.Bvh] }
+
+func chunks(s: view[Scene], trees: view[Trees], how: occlusion.Settings, next: view[Atomic[usize]]) -> Vec[Chunk] {
+    done := Vec[Chunk].new()
+    count := s.floor_part().vertices.start
+    while true {
+        start := next.fetch_add(1usize, Ordering.seq_cst) * chunk
+        if start >= count { break }
+        value := Vec[f64].new()
+        for v in start..math_least(start + chunk, count) {
+            i := s.parts.as_view()[usize(s.part_of.as_view()[v])].exhibit
+            // Under a foot all is dark, which raising the vessel would show.
+            if s.class_of(v) != plinth && hidden(s, v) { value.push(1.0f64) } else {
+                value.push(occluded(trees.tree.as_view()[i], s.positions.as_view()[v], s.normals.as_view()[v], how))
+            }
+        }
+        done.push(Chunk { start: start, value: value })
+    }
+    return done
+}
+
+// whole_bake is every vertex of the exhibits, each of which is baked alone.
+// The result does not depend on the number of threads.
+func whole_bake(s: view[Scene], distance: f64, samples: usize, threads: usize, path: view[]u8) -> bool {
+    trees := Trees { tree: Vec[bvh.Bvh].new() }
+    for i in 0usize..exhibits {
+        b := alone(s, i, 0.0f64)
+        trees.tree.push(b.tree())
+    }
+    how := settings(samples, distance, bias)
+    next := Atomic[usize].new(0usize)
+    handles := Vec[Join[Vec[Chunk]]].new()
+    parts := Vec[Vec[Chunk]].new()
+    with group := thread.scope() {
+        for i in 1usize..threads {
+            match group.spawn(chunks, s, trees, how, next) {
+                Ok(j) => handles.push(j)
+                Err(e) => { }
+            }
+        }
+        parts.push(chunks(s, trees, how, next))
+    }
+    while true {
+        match handles.pop() {
+            Some(j) => parts.push(j.get())
+            None => { break }
+        }
+    }
+    bytes := Vec[u8].new()
+    bytes.resize(s.floor_part().vertices.start, 0u8)
+    sum := 0.0f64
+    worst := 0.0f64
+    count := 0usize
+    for p in 0usize..parts.len() {
+        for c in 0usize..parts.as_view()[p].len() {
+            start := parts.as_view()[p].as_view()[c].start
+            for k in 0usize..parts.as_view()[p].as_view()[c].value.len() {
+                x := parts.as_view()[p].as_view()[c].value.as_view()[k]
+                bytes.as_edit()[start + k] = byte_of(x)
+                worst = math.max(worst, math.abs(f64(byte_of(x)) / 255.0f64 - x))
+                sum = sum + x
+                count = count + 1usize
+            }
+        }
+    }
+    if count != bytes.len() { return fail("a part of the bake is missing") }
+    print_str("whole")
+    micro(distance)
+    field(u64(samples))
+    field(u64(count))
+    micro(sum / f64(count))
+    micro(worst)
+    println()
+    match io.write_file(path, bytes.as_view()) {
+        Ok(u) => return true
+        Err(e) => return fail("cannot write the bake")
+    }
+}
+
+// ---- pictures ----
+
+// The shading is that of examples/web-graphics/direct with shading 'pbr' and
+// toneMapping 'neutral', ported from webgl2.mjs, scene.mjs and tone.mjs.
+// check.mjs compares it with the real renderer. Shadows come from rays, so
+// they have sharp edges.
+
+const modes: usize = 13usize
+const gallery_mode: usize = 0usize    // tilted normals; the key lamp casts
+const plain_mode: usize = 1usize      // true normals, no occlusion
+const ambient_near: usize = 2usize    // the near bake on ambient light
+const fill_near: usize = 3usize       // and on the lamps that cast nothing
+const ambient_far: usize = 4usize     // the far bake, in the same two ways
+const fill_far: usize = 5usize
+const lamps_far: usize = 6usize       // the far bake on ambient; every lamp casts
+const pixel_mode: usize = 7usize      // occlusion to far_reach at the pixel; every lamp casts
+const reference_mode: usize = 8usize  // the same, but of the open sky
+const near_map: usize = 9usize        // the openness itself, as gray
+const far_map: usize = 10usize
+const reference_map: usize = 11usize
+const unshadowed_mode: usize = 12usize // the gallery with no shadow at all
+
+func mode_name(mode: usize) -> Vec[u8] {
+    name := Vec[u8].new()
+    if mode == gallery_mode { name.extend("gallery") }
+    if mode == plain_mode { name.extend("plain") }
+    if mode == ambient_near { name.extend("ambient-near") }
+    if mode == fill_near { name.extend("fill-near") }
+    if mode == ambient_far { name.extend("ambient-far") }
+    if mode == fill_far { name.extend("fill-far") }
+    if mode == lamps_far { name.extend("lamps-far") }
+    if mode == pixel_mode { name.extend("pixel-far") }
+    if mode == reference_mode { name.extend("reference") }
+    if mode == near_map { name.extend("map-near") }
+    if mode == far_map { name.extend("map-far") }
+    if mode == reference_map { name.extend("map-reference") }
+    if mode == unshadowed_mode { name.extend("unshadowed") }
+    return name
+}
+
+// The reference looks so far that nearly any triangle covers fully: it is the
+// share of a uniform sky that a point sees, which ambient light stands for.
+const sky: f64 = 200.0f64
+
+func product(a: geometry.Vec3, b: geometry.Vec3) -> geometry.Vec3 { return geometry.vec3(a.x * b.x, a.y * b.y, a.z * b.z) }
+func gray(x: f64) -> geometry.Vec3 { return geometry.vec3(x, x, x) }
+func unit(v: geometry.Vec3) -> geometry.Vec3 { return v.over(v.length()) }
+func fifth(x: f64) -> f64 { return x * x * x * x * x }
+
+struct Bounce { total: f64; edge: f64 }
+
+func bounce(c: f64, r: f64) -> Bounce {
+    t := [1.1084f64, -1.6691f64, 3.3270f64, -1.6697f64, -0.6527f64, 7.3442f64, -14.5027f64, 6.2824f64, 1.2328f64, -10.9558f64, 14.5301f64, 2.5422f64, -0.7192f64, 2.6081f64, 0.8656f64, -10.5595f64]
+    e := [1.2750f64, -1.9399f64, 3.2699f64, -1.5722f64, -4.2267f64, 12.8437f64, -13.5784f64, 4.6022f64, 5.1477f64, -20.4280f64, -0.8193f64, 14.5263f64, -2.1604f64, 9.2934f64, 10.8801f64, -1.7442f64]
+    s := c / (c + 1.2f64 * r * r + 0.002f64)
+    total := 0.0f64
+    edge := 0.0f64
+    rough := 1.0f64
+    for i in 0usize..4usize {
+        total = total + rough * (t[4usize * i] + s * (t[4usize * i + 1usize] + s * (t[4usize * i + 2usize] + s * t[4usize * i + 3usize])))
+        edge = edge + rough * (e[4usize * i] + s * (e[4usize * i + 1usize] + s * (e[4usize * i + 2usize] + s * e[4usize * i + 3usize])))
+        rough = rough * r
+    }
+    total = math.clamp(total, 0.01f64, 1.0f64)
+    return Bounce { total: total, edge: math.clamp(fifth(1.0f64 - c) * edge, 0.0f64, total) }
+}
+
+func rebound(f0: geometry.Vec3, total: f64) -> geometry.Vec3 { return gray(1.0f64).add(f0.scale(1.0f64 / total - 1.0f64)) }
+
+func reflectance(f0: geometry.Vec3, e: Bounce) -> geometry.Vec3 {
+    return product(f0.scale(e.total).add(gray(1.0f64).subtract(f0).scale(e.edge)), rebound(f0, e.total))
+}
+
+// shade is the light toward v. open scales ambient light and seen each lamp.
+func shade(s: view[Scene], part: Part, n: geometry.Vec3, v: geometry.Vec3, open: f64, seen: [4]f64) -> geometry.Vec3 {
+    r := math.max(part.roughness, 0.05f64)
+    a2 := r * r * r * r
+    coat := gray(0.04f64)
+    f0 := coat.scale(1.0f64 - part.metalness).add(part.albedo.scale(part.metalness))
+    nv := math.clamp(n.dot(v), 0.0001f64, 1.0f64)
+    e := bounce(nv, r)
+    diffuse := part.albedo.scale((1.0f64 - part.metalness) * (1.0f64 - reflectance(coat, e).x))
+    light := product(s.ambient, diffuse.add(reflectance(f0, e))).scale(open)
+    for i in 0usize..4usize {
+        l := s.toward[i]
+        nl := math.min(n.dot(l), 1.0f64)
+        if nl <= 0.0f64 || seen[i] == 0.0f64 { continue }
+        h := l.add(v)
+        h = h.over(math.max(h.length(), 0.0001f64))
+        nh := n.dot(h)
+        off := n.cross(h)
+        d := a2 * nh * nh + off.dot(off)
+        masking := 0.5f64 / (nl * sqrt(nv * nv * (1.0f64 - a2) + a2) + nv * sqrt(nl * nl * (1.0f64 - a2) + a2))
+        fresnel := f0.add(gray(1.0f64).subtract(f0).scale(fifth(1.0f64 - math.clamp(v.dot(h), 0.0f64, 1.0f64))))
+        back := diffuse.scale(1.0f64 - reflectance(coat, bounce(nl, r)).x).add(product(fresnel, rebound(f0, e.total)).scale(a2 / (d * d) * masking))
+        light = light.add(product(s.lamp[i], back).scale(nl * seen[i]))
+    }
+    return light
+}
+
+func tone(c: geometry.Vec3) -> geometry.Vec3 {
+    peak := math.max(c.x, math.max(c.y, c.z))
+    if peak <= 0.8f64 { return c }
+    top := 1.0f64 - 0.04f64 / (peak - 0.6f64)
+    k := 1.0f64 / (1.0f64 + 0.15f64 * (peak - top))
+    return gray(top * (1.0f64 - k)).add(c.scale(top / peak * k))
+}
+
+// encoded is the sRGB curve. x^(5/12) is the fourth root of the fifth power
+// of the cube root, which Newton's method finds.
+func encoded(x: f64) -> f64 {
+    c := math.clamp(x, 0.0f64, 1.0f64)
+    if c < 0.0031308f64 { return 12.92f64 * c }
+    root := 1.0f64
+    for i in 0usize..14usize { root = (2.0f64 * root + c / (root * root)) / 3.0f64 }
+    return 1.055f64 * sqrt(sqrt(fifth(root))) - 0.055f64
+}
+
+func display(light: geometry.Vec3) -> geometry.Vec3 {
+    c := tone(light)
+    return geometry.vec3(encoded(c.x), encoded(c.y), encoded(c.z))
+}
+
+// World is what the threads share.
+struct World nocopy {
+    tree: bvh.Bvh
+    build: Build
+    vertex: Vec[u32]    // of the scene, for each position; grounds have none
+    drawn: Vec[geometry.Vec3]
+    near: Vec[f64]      // the bakes, for each vertex of the scene
+    far: Vec[f64]
+}
+
+struct Shot {
+    width: usize
+    height: usize
+    grid: usize
+    samples: usize
+    eye: geometry.Vec3
+    ahead: geometry.Vec3
+    right: geometry.Vec3
+    up: geometry.Vec3
+    field: f64
+}
+
+func aim(eye: geometry.Vec3, target: geometry.Vec3, fov: f64, width: usize, height: usize, grid: usize, samples: usize) -> Shot {
+    ahead := unit(target.subtract(eye))
+    right := unit(ahead.cross(geometry.vec3(0.0f64, 1.0f64, 0.0f64)))
+    half := linalg.sin_cos(0.5f64 * fov)
+    return Shot { width: width, height: height, grid: grid, samples: samples, eye: eye, ahead: ahead, right: right, up: right.cross(ahead), field: half.sin / half.cos }
+}
+
+// world_of places the exhibits and lays the gallery's own floor.
+func world_of(s: view[Scene], at: [4]geometry.Vec3, near: view[Vec[f64]], far: view[Vec[f64]]) -> World {
+    b := Build.new()
+    vertex := Vec[u32].new()
+    a := Vec[f64].new()
+    c := Vec[f64].new()
+    for v in 0usize..s.positions.len() {
+        p := s.positions.as_view()[v]
+        part := s.parts.as_view()[usize(s.part_of.as_view()[v])]
+        if part.class != ground { p = p.add(at[part.exhibit]) }
+        b.positions.push(p)
+        vertex.push(u32(v))
+        a.push(near.as_view()[v])
+        c.push(far.as_view()[v])
+    }
+    b.indices.extend(s.indices.as_view())
+    drawn := Vec[geometry.Vec3].new()
+    drawn.extend(s.drawn.as_view())
+    return World { tree: b.tree(), build: b, vertex: vertex, drawn: drawn, near: a, far: c }
+}
+
+struct Row { y: usize; class: Vec[u8]; color: Vec[geometry.Vec3] }
+
+func lit(w: view[World], from: geometry.Vec3, toward: geometry.Vec3) -> f64 {
+    match w.tree.nearest(spatial.Ray { origin: from, direction: toward }, spatial.Interval { start: 0.0f64, end: 60.0f64 }) {
+        Some(hit) => return 0.0f64
+        None => return 1.0f64
+    }
+}
+
+// look adds the color of one ray in every mode, as the display shows it.
+func look(s: view[Scene], w: view[World], shot: Shot, ray: spatial.Ray, sum: edit[[13]geometry.Vec3]) -> usize {
+    match w.tree.nearest_facing(ray, spatial.forward(), bvh.Facing.Front) {
+        Some(hit) => {
+            a := usize(w.build.indices.as_view()[3usize * hit.triangle])
+            b := usize(w.build.indices.as_view()[3usize * hit.triangle + 1usize])
+            c := usize(w.build.indices.as_view()[3usize * hit.triangle + 2usize])
+            pa := w.build.positions.as_view()[a]
+            pb := w.build.positions.as_view()[b]
+            pc := w.build.positions.as_view()[c]
+            face := unit(pb.subtract(pa).cross(pc.subtract(pa)))
+            p := hit.blend(pa, pb, pc)
+            n := unit(hit.blend(s.normals.as_view()[a], s.normals.as_view()[b], s.normals.as_view()[c]))
+            tilted := unit(hit.blend(w.drawn.as_view()[a], w.drawn.as_view()[b], w.drawn.as_view()[c]))
+            near := 1.0f64 - (hit.a * w.near.as_view()[a] + hit.b * w.near.as_view()[b] + hit.c * w.near.as_view()[c])
+            far := 1.0f64 - (hit.a * w.far.as_view()[a] + hit.b * w.far.as_view()[b] + hit.c * w.far.as_view()[c])
+            fade := hit.a * s.fade.as_view()[a] + hit.b * s.fade.as_view()[b] + hit.c * s.fade.as_view()[c]
+            part := s.parts.as_view()[usize(s.part_of.as_view()[a])]
+            v := ray.direction.scale(-1.0f64)
+            // clear of the lip where it overlaps the other pieces
+            from := p.add(face.scale(0.004f64))
+            var seen: [4]f64 = zero()
+            for i in 0usize..4usize {
+                if s.lamp[i].largest() > 0.0f64 { seen[i] = lit(w, from, s.toward[i]) }
+            }
+            here := 1.0f64 - occluded(w.tree, p, n, settings(shot.samples, sky, bias))
+            key := seen[0] * fade
+            sum[gallery_mode] = sum[gallery_mode].add(display(shade(s, part, tilted, v, 1.0f64, [seen[0], 1.0f64, 1.0f64, 1.0f64])))
+            sum[plain_mode] = sum[plain_mode].add(display(shade(s, part, n, v, 1.0f64, [key, fade, fade, fade])))
+            sum[ambient_near] = sum[ambient_near].add(display(shade(s, part, n, v, near, [key, fade, fade, fade])))
+            sum[fill_near] = sum[fill_near].add(display(shade(s, part, n, v, near, [key, near * fade, near * fade, near * fade])))
+            sum[ambient_far] = sum[ambient_far].add(display(shade(s, part, n, v, far, [key, fade, fade, fade])))
+            sum[fill_far] = sum[fill_far].add(display(shade(s, part, n, v, far, [key, far * fade, far * fade, far * fade])))
+            sum[lamps_far] = sum[lamps_far].add(display(shade(s, part, n, v, far, [key, seen[1] * fade, seen[2] * fade, seen[3] * fade])))
+            exact := 1.0f64 - occluded(w.tree, p, n, settings(shot.samples, far_reach, bias))
+            sum[pixel_mode] = sum[pixel_mode].add(display(shade(s, part, n, v, exact, [key, seen[1] * fade, seen[2] * fade, seen[3] * fade])))
+            sum[reference_mode] = sum[reference_mode].add(display(shade(s, part, n, v, here, [key, seen[1] * fade, seen[2] * fade, seen[3] * fade])))
+            sum[near_map] = sum[near_map].add(gray(near))
+            sum[far_map] = sum[far_map].add(gray(far))
+            sum[reference_map] = sum[reference_map].add(gray(here))
+            sum[unshadowed_mode] = sum[unshadowed_mode].add(display(shade(s, part, tilted, v, 1.0f64, [1.0f64, 1.0f64, 1.0f64, 1.0f64])))
+            return part.class
+        }
+        None => {
+            // the gallery's background, sRGB
+            for m in 0usize..modes { sum[m] = sum[m].add(geometry.vec3(39.0f64, 49.0f64, 66.0f64).over(255.0f64)) }
+            return classes
+        }
+    }
+}
+
+func render_row(s: view[Scene], w: view[World], shot: Shot, y: usize) -> Row {
+    row := Row { y: y, class: Vec[u8].new(), color: Vec[geometry.Vec3].new() }
+    wide := shot.field * f64(shot.width) / f64(shot.height)
+    for x in 0usize..shot.width {
+        var sum: [13]geometry.Vec3 = zero()
+        class := classes
+        for j in 0usize..shot.grid {
+            for i in 0usize..shot.grid {
+                u := 2.0f64 * (f64(x) + (f64(i) + 0.5f64) / f64(shot.grid)) / f64(shot.width) - 1.0f64
+                v := 1.0f64 - 2.0f64 * (f64(y) + (f64(j) + 0.5f64) / f64(shot.grid)) / f64(shot.height)
+                toward := unit(shot.ahead.add(shot.right.scale(u * wide)).add(shot.up.scale(v * shot.field)))
+                class = look(s, w, shot, spatial.Ray { origin: shot.eye, direction: toward }, sum)
+            }
+        }
+        row.class.push(u8(class))
+        for m in 0usize..modes { row.color.push(sum[m].over(f64(shot.grid * shot.grid))) }
+    }
+    return row
+}
+
+func worker(s: view[Scene], w: view[World], shot: Shot, next: view[Atomic[usize]]) -> Vec[Row] {
+    rows := Vec[Row].new()
+    while true {
+        y := next.fetch_add(1usize, Ordering.seq_cst)
+        if y >= shot.height { break }
+        rows.push(render_row(s, w, shot, y))
+    }
+    return rows
+}
+
+struct Picture nocopy { class: Vec[u8]; pixels: Vec[Vec[u8]] }
+
+func render(s: view[Scene], w: view[World], shot: Shot, threads: usize) -> Picture {
+    picture := Picture { class: Vec[u8].new(), pixels: Vec[Vec[u8]].new() }
+    picture.class.resize(shot.width * shot.height, 0u8)
+    for m in 0usize..modes {
+        plane := Vec[u8].new()
+        plane.resize(3usize * shot.width * shot.height, 0u8)
+        picture.pixels.push(plane)
+    }
+    next := Atomic[usize].new(0usize)
+    handles := Vec[Join[Vec[Row]]].new()
+    with scope := thread.scope() {
+        for i in 1usize..threads {
+            match scope.spawn(worker, s, w, shot, next) {
+                Ok(j) => handles.push(j)
+                Err(e) => { }
+            }
+        }
+        rows := worker(s, w, shot, next)
+        place(picture, rows, shot.width)
+    }
+    while true {
+        match handles.pop() {
+            Some(j) => {
+                rows := j.get()
+                place(picture, rows, shot.width)
+            }
+            None => { break }
+        }
+    }
+    return picture
+}
+
+func place(picture: edit[Picture], rows: view[Vec[Row]], width: usize) {
+    for r in 0usize..rows.len() {
+        y := rows.as_view()[r].y
+        for x in 0usize..width {
+            picture.class.as_edit()[y * width + x] = rows.as_view()[r].class.as_view()[x]
+            for m in 0usize..modes {
+                c := rows.as_view()[r].color.as_view()[modes * x + m]
+                at := 3usize * (y * width + x)
+                with plane := picture.pixels.at(m) {
+                    with bytes := plane.as_edit() {
+                        bytes[at] = byte_of(c.x)
+                        bytes[at + 1usize] = byte_of(c.y)
+                        bytes[at + 2usize] = byte_of(c.z)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The gallery's shade of the floor is in its mesh, and the file has only that
+// of the resting frame.
+func still_only(mode: usize) -> bool { return mode == gallery_mode || mode == unshadowed_mode }
+
+// print_errors holds the modes to both references, over the pixels of each
+// class: the root mean square difference and the mean one, of 255.
+func print_errors(name: view[]u8, moving: bool, picture: view[Picture]) {
+    for reference in [pixel_mode, reference_mode] {
+        for m in 0usize..reference {
+            if moving && still_only(m) { continue }
+            for class in 0usize..classes {
+                count := 0usize
+                square := 0.0f64
+                sum := 0.0f64
+                for i in 0usize..picture.class.len() {
+                    if usize(picture.class.as_view()[i]) != class { continue }
+                    count = count + 1usize
+                    for c in 0usize..3usize {
+                        d := f64(picture.pixels.as_view()[m].as_view()[3usize * i + c]) - f64(picture.pixels.as_view()[reference].as_view()[3usize * i + c])
+                        square = square + d * d
+                        sum = sum + d
+                    }
+                }
+                if count == 0usize { continue }
+                print_str("error")
+                word(name)
+                word(mode_name(reference).as_view())
+                word(mode_name(m).as_view())
+                print_class(class)
+                field(u64(count))
+                micro(sqrt(square / f64(3usize * count)))
+                micro(sum / f64(3usize * count))
+                println()
+            }
+        }
+    }
+}
+
+func save(path: view[]u8, width: usize, height: usize, pixels: view[]u8) -> bool {
+    owned := Vec[u8].new()
+    owned.extend(pixels)
+    match png.Image.from_pixels(u32(width), u32(height), png.Format.Rgb, owned) {
+        Ok(image) => match png.encode(image, 100000000usize) {
+            Ok(bytes) => match io.write_file(path, bytes.as_view()) {
+                Ok(u) => return true
+                Err(e) => return fail("cannot write a picture")
+            }
+            Err(e) => return fail("cannot encode a picture")
+        }
+        Err(e) => return fail("cannot make a picture")
+    }
+}
+
+// with_floor is a bake with the floor of a frame behind it.
+func with_floor(s: view[Scene], baked: view[]u8, all: view[[4]Profile], at: [4]geometry.Vec3) -> Vec[f64] {
+    covered := Vec[f64].new()
+    for b in baked { covered.push(f64(b) / 255.0f64) }
+    mesh := s.floor_part().vertices
+    for v in mesh.start..mesh.end { covered.push(around(all, s.positions.as_view()[v], at)) }
+    return covered
+}
+
+// Views: 1 is the whole gallery at rest, 2 the frame of a glide in which two
+// stands are nearest, and 3 the foot of the front exhibit from close by.
+func capture(s: view[Scene], picture: usize, near: view[]u8, far: view[]u8, shape: Shot, threads: usize, dir: view[]u8) -> bool {
+    count := s.floor_part().vertices.start
+    if len(near) != count || len(far) != count { return fail("the bake is of another scene") }
+    name := Vec[u8].new()
+    f := 0usize
+    shot := aim(s.eye, s.target, s.fov, shape.width, shape.height, shape.grid, shape.samples)
+    if picture == 1usize { name.extend("rest") }
+    if picture == 2usize {
+        name.extend("glide")
+        f = closest(s)
+    }
+    at := s.frames.as_view()[f]
+    if picture == 3usize {
+        name.extend("close")
+        shot = aim(at[0].add(geometry.vec3(1.9f64, 2.6f64, 4.2f64)), at[0].add(geometry.vec3(0.0f64, 0.75f64, 0.0f64)), 0.52f64, shape.width, shape.height, shape.grid, shape.samples)
+    }
+    short := profiles_of(s, near_reach)
+    long := profiles_of(s, far_reach)
+    shallow := with_floor(s, near, short, at)
+    deep := with_floor(s, far, long, at)
+    w := world_of(s, at, shallow, deep)
+    done := render(s, w, shot, threads)
+    print_errors(name.as_view(), f != 0usize, done)
+    for m in 0usize..modes {
+        if f != 0usize && still_only(m) { continue }
+        path := Vec[u8].new()
+        path.extend(dir)
+        path.push(47u8)
+        path.extend(name.as_view())
+        path.push(45u8)
+        path.extend(mode_name(m).as_view())
+        path.extend(".png")
+        if !save(path.as_view(), shot.width, shot.height, done.pixels.as_view()[m].as_view()) { return false }
+    }
+    return true
+}
+
+// ---- main ----
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func same(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+func study(s: view[Scene], name: view[]u8, which: usize, stride: usize, clock: Clock) -> bool {
+    if which >= exhibits { return fail("no such exhibit, class or distance") }
+    distances := [near_reach, 1.0f64, far_reach, 4.0f64]
+    if same(name, "trees") { study_trees(s, clock); return true }
+    if same(name, "truth") { return study_truth(s, which) }
+    if same(name, "tilt") { study_tilt(s); return true }
+    if same(name, "bias") { study_bias(s, which, stride); return true }
+    if same(name, "contact") { study_contact(s); return true }
+    if same(name, "samples") { study_samples(s, stride, clock); return true }
+    if same(name, "distance") { study_distance(s, stride, clock); return true }
+    if same(name, "spin") { study_spin(s, which); return true }
+    if same(name, "spacing") { study_spacing(s); return true }
+    if same(name, "moving") { study_moving(s, distances[which], stride); return true }
+    if same(name, "floor") { return study_floor(s, clock) }
+    return fail("no such study")
+}
+
+func bytes_of(args: view[Vec[Vec[u8]]], at: usize) -> Vec[u8] {
+    match io.read_file(args.as_view()[at].as_view()) {
+        Ok(bytes) => return bytes
+        Err(e) => return Vec[u8].new()
+    }
+}
+
+func run(args: view[Vec[Vec[u8]]]) -> bool {
+    n := args.len()
+    if n < 7usize { return fail("usage: see the top of baking.kern") }
+    what := args.as_view()[1usize].as_view()[0usize]
+    match read_scene(args.as_view()[2usize].as_view()) {
+        Some(s) => {
+            if what == 115u8 && n == 7usize && number(args, 5usize) > 0usize {  // study
+                return study(s, args.as_view()[3usize].as_view(), number(args, 4usize), number(args, 5usize), Clock.new(i32(number(args, 6usize))))
+            }
+            if what == 98u8 && n == 7usize && number(args, 3usize) > 0usize {  // bake
+                return whole_bake(s, f64(number(args, 3usize)) / 1000000.0f64, number(args, 4usize), number(args, 5usize), args.as_view()[6usize].as_view())
+            }
+            if what == 99u8 && n == 12usize && number(args, 6usize) > 1usize && number(args, 7usize) > 1usize && number(args, 8usize) > 0usize {  // capture
+                shape := aim(s.eye, s.target, s.fov, number(args, 6usize), number(args, 7usize), number(args, 8usize), number(args, 9usize))
+                near := bytes_of(args, 4usize)
+                far := bytes_of(args, 5usize)
+                return capture(s, number(args, 3usize), near.as_view(), far.as_view(), shape, number(args, 10usize), args.as_view()[11usize].as_view())
+            }
+            return fail("usage: see the top of baking.kern")
+        }
+        None => return fail("cannot read the scene")
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if !run(args) { return 1i32 }
+    print_str("done")
+    println()
+    return 0i32
+}
