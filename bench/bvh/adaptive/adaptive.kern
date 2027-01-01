@@ -1,0 +1,213 @@
+module adaptive
+import "std/bvh"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/rand"
+import "std/spatial"
+import "std/str"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+// Each tile has a 5 by 5 grid of vertices and its own boundary.
+func topology(side: usize) -> Vec[u32] {
+    ids := Vec[u32].new()
+    for tile in 0usize..side * side {
+        for row in 0usize..4usize {
+            for col in 0usize..4usize {
+                a := u32(tile * 25usize + row * 5usize + col)
+                for id in [a, a + 1u32, a + 6u32, a, a + 6u32, a + 5u32] { ids.push(id) }
+            }
+        }
+    }
+    return ids
+}
+
+func pose(side: usize, frame: usize, scatter: usize) -> Vec[geometry.Vec3] {
+    points := Vec[geometry.Vec3].new()
+    for tile in 0usize..side * side {
+        // Odd multipliers permute the power-of-two tile count.
+        var slot: usize = tile
+        if scatter > 0usize {
+            slot = (tile * (101usize + scatter * 6usize) + scatter * 37usize) % (side * side)
+        }
+        for row in 0usize..5usize {
+            for col in 0usize..5usize {
+                x := f64(slot % side) + 0.225f64 * f64(col)
+                y := f64(slot / side) + 0.225f64 * f64(row)
+                z := 0.12f64 * linalg.sin_cos(x + y + f64(frame) * 0.4f64).sin
+                points.push(v(x, y, z))
+            }
+        }
+    }
+    return points
+}
+
+// Use caller-owned buffers so all three policies can reuse storage.
+struct Tree { used: usize; nodes: Vec[bvh.Node]; triangles: Vec[bvh.Triangle] }
+
+impl Tree {
+    func build(edit self, p: view[]geometry.Vec3, ids: view[]u32) {
+        match bvh.build_into(p, ids, self.nodes.as_edit(), self.triangles.as_edit()) {
+            Ok(used) => { self.used = used }
+            Err(e) => trap_kind(explicit)
+        }
+    }
+
+    func bounds(view self) -> spatial.Aabb { return self.nodes.as_view()[0usize].bounds }
+}
+
+func built(p: view[]geometry.Vec3, ids: view[]u32) -> Tree {
+    tree := Tree { used: 0usize, nodes: Vec[bvh.Node].new(), triangles: Vec[bvh.Triangle].new() }
+    tree.nodes.resize(len(ids) / 3usize, zero())
+    tree.triangles.resize(len(ids) / 3usize, zero())
+    tree.build(p, ids)
+    return tree
+}
+
+// The factor of two cancels in the ratio. These meshes have positive area.
+func quality(tree: view[Tree]) -> f64 {
+    var sum: f64 = 0.0f64
+    for node in tree.nodes.as_view()[0usize:tree.used] {
+        if node.count == 0u32 { sum = sum + bvh.half_area(node.bounds) }
+    }
+    return sum
+}
+
+struct Times { update: u64; query: u64; metric: u64; ratio: f64; changed: u64 }
+
+func measure(tree: edit[Tree], mode: usize, baseline: edit[f64], threshold: f64,
+             p: view[]geometry.Vec3, ids: view[]u32, rays: view[]spatial.Ray,
+             answers: edit[]Option[bvh.Hit], clock: Clock) -> Times {
+    var t: Times = zero()
+    start := clock.now()
+    if mode == 1usize {
+        tree.build(p, ids)
+    } else {
+        match bvh.refit_in(tree.nodes.as_edit()[0usize:tree.used], tree.triangles.as_edit(), p, ids) {
+            Ok(u) => { }
+            Err(e) => trap_kind(explicit)
+        }
+        if mode == 2usize {
+            scan := clock.now()
+            t.ratio = quality(tree) / baseline
+            rebuild := (t.ratio - 1.0f64) * f64(len(rays)) > threshold
+            t.metric = clock.now() - scan
+            if rebuild {
+                tree.build(p, ids)
+                reset := clock.now()
+                baseline = quality(tree)
+                t.metric = t.metric + (clock.now() - reset)
+                t.changed = 1u64
+            }
+        }
+    }
+    updated := clock.now()
+    for i in 0usize..len(rays) {
+        answers[i] = bvh.nearest_in(tree.nodes.as_view()[0usize:tree.used], tree.triangles.as_view(), rays[i], spatial.forward())
+    }
+    t.update = updated - start
+    t.query = clock.now() - updated
+    return t
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 7usize { return 1i32 }
+    clock := Clock.new(i32(number(args, 1usize)))
+    side := number(args, 2usize)
+    count := number(args, 3usize)
+    threshold := f64(number(args, 4usize))
+    offset := number(args, 5usize)
+    ids := topology(side)
+    rest := pose(side, 0usize, 0usize)
+    refitted := built(rest.as_view(), ids.as_view())
+    rebuilt := built(rest.as_view(), ids.as_view())
+    adaptive := built(rest.as_view(), ids.as_view())
+    start := clock.now()
+    var baseline: f64 = quality(adaptive)
+    initial := clock.now() - start
+    rays := Vec[spatial.Ray].new()
+    a := Vec[Option[bvh.Hit]].new()
+    b := Vec[Option[bvh.Hit]].new()
+    c := Vec[Option[bvh.Hit]].new()
+    var rng: rand.Rng = rand.Rng.seeded(42u64)
+    for i in 0usize..count {
+        x := f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64 * f64(side)
+        y := f64(rng.next_u64() >> 11u32) / 9007199254740992.0f64 * f64(side)
+        rays.push(spatial.Ray { origin: v(x, y, 2.0f64), direction: v(0.0f64, 0.0f64, -1.0f64) })
+        a.push(None)
+        b.push(None)
+        c.push(None)
+    }
+    for frame in 0usize..args.len() - 6usize {
+        p := pose(side, frame + 1usize, number(args, frame + 6usize))
+        var r: Times = zero()
+        var f: Times = zero()
+        var h: Times = zero()
+        for step in 0usize..3usize {
+            mode := (frame + offset + step) % 3usize
+            if mode == 0usize {
+                r = measure(refitted, mode, baseline, threshold, p.as_view(), ids.as_view(), rays.as_view(), a.as_edit(), clock)
+            } else if mode == 1usize {
+                f = measure(rebuilt, mode, baseline, threshold, p.as_view(), ids.as_view(), rays.as_view(), b.as_edit(), clock)
+            } else {
+                h = measure(adaptive, mode, baseline, threshold, p.as_view(), ids.as_view(), rays.as_view(), c.as_edit(), clock)
+            }
+        }
+        if refitted.bounds() != rebuilt.bounds() || adaptive.bounds() != rebuilt.bounds() { return 2i32 }
+        var hits: usize = 0usize
+        for i in 0usize..count {
+            if a.as_view()[i] != b.as_view()[i] || c.as_view()[i] != b.as_view()[i] { return 3i32 }
+            match a.as_view()[i] {
+                Some(hit) => { hits = hits + 1usize }
+                None => { }
+            }
+        }
+        print_u64(u64(frame))
+        field(u64(hits))
+        field(r.update)
+        field(r.query)
+        field(f.update)
+        field(f.query)
+        field(h.update)
+        field(h.query)
+        field(h.metric)
+        field(h.changed)
+        field(u64(h.ratio * 1000000.0f64))
+        field(initial)
+        println()
+    }
+    return 0i32
+}
