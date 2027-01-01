@@ -1,8 +1,9 @@
-import {Vector3} from 'three/webgpu';
+import {cameraFromView} from './projection.mjs';
 
 const mint='#7bf4e1',gold='#ffc789';
-export function plot(canvas,camera,t,path) {
+export function plot(canvas,projector,view,t,path) {
   const w=canvas.clientWidth,h=canvas.clientHeight,r=Math.min(devicePixelRatio,2);
+  if(!w||!h) return;
   if(canvas.width!==Math.round(w*r)||canvas.height!==Math.round(h*r)){
     canvas.width=Math.round(w*r);
     canvas.height=Math.round(h*r);
@@ -13,10 +14,6 @@ export function plot(canvas,camera,t,path) {
   c.shadowBlur=4;c.shadowColor='#000';
   c.font='bold 11px ui-monospace,Menlo,monospace';
   c.lineWidth=1.3;
-  function project(x,y,z){
-    const pt=new Vector3(x,y,z).project(camera);
-    return pt.z>1||pt.z<0?null:[(pt.x+1)*w/2,(1-pt.y)*h/2];
-  }
   function stroke(x,y,u,v,color) {
     c.strokeStyle=color;
     c.beginPath();c.moveTo(x,y);c.lineTo(u,v);c.stroke();
@@ -44,14 +41,21 @@ export function plot(canvas,camera,t,path) {
     c.fillText('LATERAL  '+Math.hypot(t.vx,t.vy).toFixed(3)+' m/s',cx,cy+a+23);
   }
   if(t.status) return;
+  const world=[];
+  let pathCount=0;
   if(path) {
-    const points=[];
-    if(t.camera!==1) points.push(project(t.x,t.y,t.z));
+    if(t.camera!==1) { world.push(t.x,t.y,t.z); pathCount++; }
     for(let i=0;i<24;i++){
       if(t.eta && (i+1)*t.interval>=t.eta)break;
-      points.push(project(...t.path.slice(i*3,i*3+3)));
+      world.push(t.path[i*3],t.path[i*3+1],t.path[i*3+2]);
+      pathCount++;
     }
-    if(t.eta) points.push(project(t.hitX,t.hitY,0));
+    if(t.eta) { world.push(t.hitX,t.hitY,0); pathCount++; }
+  }
+  world.push(0,0,0);
+  const projected=projector.projectScreen(cameraFromView(view),{width:w,height:h},world);
+  if(path) {
+    const points=projected.slice(0,pathCount);
     if(t.interval>3){
       const here=points[0];
       if(here){
@@ -85,7 +89,7 @@ export function plot(canvas,camera,t,path) {
     }
   }
 
-  const port=project(0,0,0);
+  const port=projected[pathCount];
   if(port) {
     const [x,y]=port;
     const radius=t.camera===1?14:Math.min(44,20+320/(t.z+12));

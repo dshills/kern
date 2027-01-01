@@ -14,7 +14,7 @@ export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
   profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
-  measure = null, readControls, configureRenderer,
+  measure = null, createExtension, readControls, configureRenderer,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
@@ -146,7 +146,7 @@ export function mountScene(element, bytes, {
           controls.saveState();
         }
       }
-      if (!frameCount) onView(view);
+      if (!frameCount) onView(view, session.extension);
       if (staged.records.length) changed = true;
       lastBytes = staged.bytes;
       summary = session.summary;
@@ -284,7 +284,7 @@ export function mountScene(element, bytes, {
         throw Object.assign(Error('Model '+model.id+': '+e.message),{code:'ASSET',id:model.id});
       }
     }
-    session = openScene(bytes,{target,assets:assets.keys(),profile,seed});
+    session = openScene(bytes,{target,assets:assets.keys(),profile,seed,createExtension});
     memoryBytes = session.memoryBytes;
     observer.observe(element);
     document.addEventListener('visibilitychange', () => {

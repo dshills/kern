@@ -118,6 +118,13 @@ time, X, Y, closing rate, predicted outcome and sample spacing.
 [The host codec](../scene-orb1.mjs) validates these before publication.
 The desktop and touch controls use the same input channel.
 
+[Kern projection](projection.kern) maps the ship, predicted path and
+contact point to HUD coordinates. The host passes the active camera and
+CSS viewport to a single ORBP batch through the same scene_step export.
+The projection uses its own scratch page in the flight instance and leaves
+the ORB1 simulation state untouched. The host draws the resulting markers
+on the overlay canvas.
+
 The renderer builds its own solar cells, foil, thermal blankets and
 reflection environment. [The sky shader](sky.mjs) intersects each view
 ray with a sphere, layers cloud noise over a synthetic coastline, and
@@ -130,7 +137,7 @@ Build both targets first. Run the flight suite, shared host tests and
 browser checks from the repository root.
 
 ```sh
-node --test tests/web-graphics/orbital/flight.test.mjs
+node --test tests/web-graphics/orbital/*.test.mjs
 npm --prefix examples/web-graphics test
 node tests/web-graphics/orbital/browser.mjs
 WEBKIT=1 node tests/web-graphics/orbital/browser.mjs auto webgl2

@@ -2,6 +2,12 @@ module orbital
 import "std/scene"
 
 const magic: u32 = 826430031u32 // ORB1
+const proj_magic: u32 = 1346523727u32 // ORBP
+const proj_version: u32 = 1u32
+const proj_max_points: u32 = 1024u32
+const proj_header_bytes: u32 = 96u32
+const proj_output_header_bytes: u32 = 16u32
+const proj_output_stride: u32 = 24u32
 struct App { flight: Flight; jet: u32; cmd: u32 }
 
 func draw(s: edit[scene.Writer], frame: view[scene.Frame], app: edit[App]) -> Result[(),scene.Error] {
@@ -54,24 +60,87 @@ func publish(output: RawPtr[u8], f: view[Flight]) {
     }
 }
 
+// ORBP batch projection codec. Keeps the five scene protocol exports unchanged
+// while exposing orbital's pure Kern 3D-to-screen projector to the HUD host.
+contract { requires "input points to at least 96 aligned bytes and output points to capacity aligned disjoint writable bytes" }
+func project_step(input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    unsafe {
+        words := ptr_cast[u32,u8](input)
+        floats := ptr_cast[f32,u8](input)
+        version := ptr_load(ptr_offset(words,1isize))
+        ndc_mode := ptr_load(ptr_offset(words,2isize))
+        count := ptr_load(ptr_offset(words,3isize))
+        if version != proj_version || ndc_mode > clip_ndc_webgl || count > proj_max_points { return -2i32 }
+        for i in 20usize..24usize {
+            if ptr_load(ptr_offset(words,isize(i))) != 0u32 { return -2i32 }
+        }
+        in_bytes := usize(proj_header_bytes)+usize(count)*12usize
+        out_bytes := proj_output_header_bytes+count*proj_output_stride
+        b := ptr_addr(input)
+        c := ptr_addr(output)
+        if !scene.valid_region(b,in_bytes) || !scene.disjoint(b,in_bytes,c,usize(capacity)) { return -2i32 }
+        if capacity < out_bytes { return -1i32 }
+        cam := Camera {
+            eye: scene.xyz(ptr_load(ptr_offset(floats,4isize)),ptr_load(ptr_offset(floats,5isize)),ptr_load(ptr_offset(floats,6isize))),
+            target: scene.xyz(ptr_load(ptr_offset(floats,7isize)),ptr_load(ptr_offset(floats,8isize)),ptr_load(ptr_offset(floats,9isize))),
+            up: scene.xyz(ptr_load(ptr_offset(floats,10isize)),ptr_load(ptr_offset(floats,11isize)),ptr_load(ptr_offset(floats,12isize))),
+            fov: ptr_load(ptr_offset(floats,13isize)),
+            near: ptr_load(ptr_offset(floats,14isize)),
+            far: ptr_load(ptr_offset(floats,15isize)),
+            aspect: ptr_load(ptr_offset(floats,16isize)),
+            zoom: ptr_load(ptr_offset(floats,17isize)),
+        }
+        vp := Viewport {
+            width: ptr_load(ptr_offset(floats,18isize)),
+            height: ptr_load(ptr_offset(floats,19isize)),
+        }
+        proj := make_projector(cam,vp,ndc_mode)
+        if !proj.valid { return -2i32 }
+        out_words := ptr_cast[u32,u8](output)
+        out_floats := ptr_cast[f32,u8](output)
+        for i in 0usize..usize(count) {
+            in_base := isize(24usize+i*3usize)
+            pt := scene.xyz(
+                ptr_load(ptr_offset(floats,in_base)),
+                ptr_load(ptr_offset(floats,in_base+1isize)),
+                ptr_load(ptr_offset(floats,in_base+2isize)),
+            )
+            res := project_point(proj,pt)
+            out_base := isize(4usize+i*6usize)
+            ptr_store(ptr_offset(out_floats,out_base),res.screen_x)
+            ptr_store(ptr_offset(out_floats,out_base+1isize),res.screen_y)
+            ptr_store(ptr_offset(out_floats,out_base+2isize),res.ndc_x)
+            ptr_store(ptr_offset(out_floats,out_base+3isize),res.ndc_y)
+            ptr_store(ptr_offset(out_floats,out_base+4isize),res.ndc_z)
+            ptr_store(ptr_offset(out_words,out_base+5isize),res.flags)
+        }
+        header := [proj_magic,proj_version,out_bytes,count]
+        ptr_store_seq(out_words,header)
+        return i32(out_bytes)
+    }
+}
+
 extern "C" func scene_version() -> u32 { return 3u32 }
 extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }
 extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
-contract { requires "aligned disjoint live scene storage, 96 initialized input bytes and capacity writable output bytes" }
+contract { requires "aligned disjoint live scene storage, initialized input bytes and capacity writable output bytes" }
 func step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
-    if capacity < 400u32 { return -1i32 }
     if capacity > 16777216u32 { return -2i32 }
     unsafe {
-        a := ptr_addr(state)
         b := ptr_addr(input)
         c := ptr_addr(output)
-        n := size_of[App]()
-        if !scene.valid_region(a,n) || !scene.valid_region(b,96usize) || !scene.valid_region(c,usize(capacity)) { return -2i32 }
-        if !scene.disjoint(a,n,b,96usize) || !scene.disjoint(a,n,c,usize(capacity)) || !scene.disjoint(b,96usize,c,usize(capacity)) { return -2i32 }
+        if !scene.valid_region(b,96usize) || !scene.valid_region(c,usize(capacity)) { return -2i32 }
+        if !scene.disjoint(b,96usize,c,usize(capacity)) { return -2i32 }
         words := ptr_cast[u32,u8](input)
+        tag := ptr_load(words)
+        if tag == proj_magic { return project_step(input,output,capacity) }
+        if capacity < 400u32 { return -1i32 }
+        a := ptr_addr(state)
+        n := size_of[App]()
+        if !scene.valid_region(a,n) || !scene.disjoint(a,n,b,96usize) || !scene.disjoint(a,n,c,usize(capacity)) { return -2i32 }
         jet := ptr_load(ptr_offset(words,1isize))
         cmd := ptr_load(ptr_offset(words,2isize))
-        if ptr_load(words) != magic || jet > 127u32 || cmd > 13u32 || cmd == 9u32 || ptr_load(ptr_offset(words,3isize)) != 0u32 { return -2i32 }
+        if tag != magic || jet > 127u32 || cmd > 13u32 || cmd == 9u32 || ptr_load(ptr_offset(words,3isize)) != 0u32 { return -2i32 }
         with app := ptr_edit(ptr_cast[App,u8](state)) {
             app.jet = jet
             app.cmd = cmd

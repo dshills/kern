@@ -1,0 +1,272 @@
+module orbital
+import "std/scene"
+
+// Pure perspective 3D-to-screen projection matching Three.js PerspectiveCamera
+// lookAt/makePerspective conventions with explicit viewport, aspect, zoom and
+// depth clipping. All geometric math runs in f64 to stay bit-close to JS.
+
+const proj_pi: f64 = 3.141592653589793f64
+const proj_half_pi: f64 = 1.5707963267948966f64
+const proj_quarter_pi: f64 = 0.7853981633974483f64
+
+const clip_ndc_webgpu: u32 = 0u32
+const clip_ndc_webgl: u32 = 1u32
+
+const clip_visible: u32 = 1u32
+const clip_in_viewport: u32 = 2u32
+const clip_behind: u32 = 4u32
+const clip_near: u32 = 8u32
+const clip_far: u32 = 16u32
+const clip_invalid: u32 = 32u32
+
+struct Vec3d { x: f64; y: f64; z: f64 }
+
+struct Viewport {
+    width: f32
+    height: f32
+}
+
+struct Camera {
+    eye: scene.Vec3
+    target: scene.Vec3
+    up: scene.Vec3
+    fov: f32
+    near: f32
+    far: f32
+    aspect: f32
+    zoom: f32
+}
+
+struct Projector {
+    eye: Vec3d
+    right: Vec3d
+    up: Vec3d
+    back: Vec3d
+    x_scale: f64
+    y_scale: f64
+    near: f64
+    far: f64
+    clip_c: f64
+    clip_d: f64
+    width: f64
+    height: f64
+    ndc_mode: u32
+    valid: bool
+}
+
+struct Projected {
+    screen_x: f32
+    screen_y: f32
+    ndc_x: f32
+    ndc_y: f32
+    ndc_z: f32
+    flags: u32
+}
+
+func proj_finite64(x: f64) -> bool { return x - x == 0.0f64 }
+
+func proj_abs64(x: f64) -> f64 {
+    if x < 0.0f64 { return 0.0f64 - x }
+    return x
+}
+
+func vec3d(v: scene.Vec3) -> Vec3d {
+    return Vec3d { x: f64(v.x), y: f64(v.y), z: f64(v.z) }
+}
+
+func vec3d_sub(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func vec3d_dot(a: Vec3d, b: Vec3d) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func vec3d_cross(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+func vec3d_len_sq(v: Vec3d) -> f64 { return vec3d_dot(v, v) }
+
+func vec3d_normalize(v: Vec3d) -> Vec3d {
+    r := sqrt(vec3d_len_sq(v))
+    return Vec3d { x: v.x / r, y: v.y / r, z: v.z / r }
+}
+
+// Accurate tan(x) for x in (0, pi/4] via one half-angle reduction and
+// 6-term sin/cos Horner series (error < 1e-16 across the full domain).
+func tan_octant(x: f64) -> f64 {
+    u := x * 0.5f64
+    u2 := u * u
+    s := u * (1.0f64 - u2 / 6.0f64 * (1.0f64 - u2 / 20.0f64 * (1.0f64 - u2 / 42.0f64 * (1.0f64 - u2 / 72.0f64 * (1.0f64 - u2 / 110.0f64 * (1.0f64 - u2 / 156.0f64))))))
+    c := 1.0f64 - u2 / 2.0f64 * (1.0f64 - u2 / 12.0f64 * (1.0f64 - u2 / 30.0f64 * (1.0f64 - u2 / 56.0f64 * (1.0f64 - u2 / 90.0f64 * (1.0f64 - u2 / 132.0f64)))))
+    t := s / c
+    return (2.0f64 * t) / (1.0f64 - t * t)
+}
+
+func tan_positive_half_pi(x: f64) -> f64 {
+    if x > proj_quarter_pi {
+        return 1.0f64 / tan_octant(proj_half_pi - x)
+    }
+    return tan_octant(x)
+}
+
+// Matches scene-host.mjs portrait fit: camera.zoom = Math.min(1, camera.aspect).
+func aspect_fit_zoom(aspect: f64) -> f64 {
+    if aspect < 1.0f64 { return aspect }
+    return 1.0f64
+}
+
+func make_projector(cam: Camera, vp: Viewport, ndc_mode: u32) -> Projector {
+    var invalid: Projector = zero()
+    if ndc_mode != clip_ndc_webgpu && ndc_mode != clip_ndc_webgl { return invalid }
+    if !scene.finite3(cam.eye) || !scene.finite3(cam.target) || !scene.finite3(cam.up) { return invalid }
+    if !scene.finite(cam.fov) || !scene.finite(cam.near) || !scene.finite(cam.far) { return invalid }
+    if !scene.finite(cam.aspect) || !scene.finite(cam.zoom) { return invalid }
+    if !scene.finite(vp.width) || !scene.finite(vp.height) { return invalid }
+    if !(vp.width > 0.0f32 && vp.height > 0.0f32) { return invalid }
+    if !(f64(cam.fov) > 0.0f64 && f64(cam.fov) < proj_pi) { return invalid }
+    if !(cam.near > 0.0f32 && cam.far > cam.near) { return invalid }
+    if cam.aspect < 0.0f32 || cam.zoom < 0.0f32 { return invalid }
+
+    up := vec3d(cam.up)
+    if !(vec3d_len_sq(up) > 0.0f64) { return invalid }
+
+    w := f64(vp.width)
+    h := f64(vp.height)
+    aspect := f64(cam.aspect)
+    if cam.aspect == 0.0f32 { aspect = w / h }
+    zoom := f64(cam.zoom)
+    if cam.zoom == 0.0f32 { zoom = aspect_fit_zoom(aspect) }
+    if !(aspect > 0.0f64 && proj_finite64(aspect) && zoom > 0.0f64 && proj_finite64(zoom)) { return invalid }
+
+    eye := vec3d(cam.eye)
+    target := vec3d(cam.target)
+    z_axis := vec3d_sub(eye, target)
+    if vec3d_len_sq(z_axis) == 0.0f64 {
+        z_axis = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+    }
+    z_axis = vec3d_normalize(z_axis)
+    x_axis := vec3d_cross(up, z_axis)
+    if vec3d_len_sq(x_axis) == 0.0f64 {
+        if proj_abs64(up.z) == 1.0f64 {
+            z_axis.x = z_axis.x + 0.0001f64
+        } else {
+            z_axis.z = z_axis.z + 0.0001f64
+        }
+        z_axis = vec3d_normalize(z_axis)
+        x_axis = vec3d_cross(up, z_axis)
+    }
+    x_axis = vec3d_normalize(x_axis)
+    y_axis := vec3d_cross(z_axis, x_axis)
+
+    near := f64(cam.near)
+    far := f64(cam.far)
+    tan_half := tan_positive_half_pi(0.5f64 * f64(cam.fov))
+    top := near * tan_half / zoom
+    frustum_h := 2.0f64 * top
+    frustum_w := aspect * frustum_h
+    x_scale := (2.0f64 * near) / frustum_w
+    y_scale := (2.0f64 * near) / frustum_h
+
+    span := far - near
+    clip_c := -far / span
+    clip_d := -(far * near) / span
+    if ndc_mode == clip_ndc_webgl {
+        clip_c = -(far + near) / span
+        clip_d = -(2.0f64 * far * near) / span
+    }
+
+    if !proj_finite64(x_scale) || !proj_finite64(y_scale) || !(x_scale > 0.0f64 && y_scale > 0.0f64) {
+        return invalid
+    }
+    if !proj_finite64(clip_c) || !proj_finite64(clip_d) { return invalid }
+
+    return Projector {
+        eye: eye,
+        right: x_axis,
+        up: y_axis,
+        back: z_axis,
+        x_scale: x_scale,
+        y_scale: y_scale,
+        near: near,
+        far: far,
+        clip_c: clip_c,
+        clip_d: clip_d,
+        width: w,
+        height: h,
+        ndc_mode: ndc_mode,
+        valid: true,
+    }
+}
+
+func zero_projected(flags: u32) -> Projected {
+    return Projected {
+        screen_x: 0.0f32,
+        screen_y: 0.0f32,
+        ndc_x: 0.0f32,
+        ndc_y: 0.0f32,
+        ndc_z: 0.0f32,
+        flags: flags,
+    }
+}
+
+func project_point(p: view[Projector], world: scene.Vec3) -> Projected {
+    if !p.valid || !scene.finite3(world) { return zero_projected(clip_invalid) }
+    rel := vec3d_sub(vec3d(world), p.eye)
+    cx := vec3d_dot(p.right, rel)
+    cy := vec3d_dot(p.up, rel)
+    cz := vec3d_dot(p.back, rel)
+    depth := -cz
+    if !(depth > 0.0f64) { return zero_projected(clip_behind) }
+
+    inv_w := 1.0f64 / depth
+    ndc_x := (p.x_scale * cx) * inv_w
+    ndc_y := (p.y_scale * cy) * inv_w
+    ndc_z := (p.clip_c * cz + p.clip_d) * inv_w
+    sx := (ndc_x + 1.0f64) * p.width * 0.5f64
+    sy := (1.0f64 - ndc_y) * p.height * 0.5f64
+
+    fx := f32(sx)
+    fy := f32(sy)
+    nx := f32(ndc_x)
+    ny := f32(ndc_y)
+    nz := f32(ndc_z)
+    if !scene.finite(fx) || !scene.finite(fy) || !scene.finite(nx) || !scene.finite(ny) || !scene.finite(nz) {
+        if depth < p.near { return zero_projected(clip_near) }
+        return zero_projected(clip_invalid)
+    }
+
+    flags := 0u32
+    if depth < p.near {
+        flags = clip_near
+    } else if depth > p.far {
+        flags = clip_far
+    } else {
+        flags = clip_visible
+        if ndc_x >= -1.0f64 && ndc_x <= 1.0f64 && ndc_y >= -1.0f64 && ndc_y <= 1.0f64 {
+            flags = flags | clip_in_viewport
+        }
+    }
+    return Projected {
+        screen_x: fx,
+        screen_y: fy,
+        ndc_x: nx,
+        ndc_y: ny,
+        ndc_z: nz,
+        flags: flags,
+    }
+}
+
+func project_points(p: view[Projector], world: view[]scene.Vec3, dst: edit[]Projected) -> usize {
+    n := len(world)
+    if len(dst) < n { n = len(dst) }
+    for i in 0usize..n {
+        dst[i] = project_point(p, world[i])
+    }
+    return n
+}

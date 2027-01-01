@@ -23,13 +23,13 @@ function checkPick(pick, registry) {
 
 // One allocation, then one call per step. Keep the last committed CPU scene
 // available on failure. A rejected step may already have advanced Wasm state.
-export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42} = {}) {
+export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed = 42, createExtension} = {}) {
   const met = profile === 'MET1';
   const orb = profile === 'ORB1';
   const versionExpected = orb ? 3 : met ? 2 : 1;
   const inputSize = 80 + (orb ? 16 : met ? commandBytes : 0);
   const prefix = orb ? telemetryBytes : met ? summaryBytes : 0;
-  let code = 'MODULE', library, registry, state, input, output, capacity, buffer;
+  let code = 'MODULE', extension, library, registry, state, input, output, capacity, buffer;
   try {
     if (profile !== undefined && !met && !orb) throw Error('Unknown scene profile');
     const module = bytes instanceof WebAssembly.Module ? bytes : new WebAssembly.Module(bytes);
@@ -53,6 +53,9 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
     }
     const aligned = Math.max(16, Math.ceil(size / 16) * 16);
     const offset = n => target === 'wasm64' ? BigInt(n) : n;
+    // Reserve optional profile scratch space before caching the memory buffer.
+    // A later memory.grow would invalidate the scene's views.
+    extension = createExtension?.(library, {target});
     state = library.reserve(aligned + inputSize + capacity);
     input = state + offset(aligned);
     output = state + offset(aligned + inputSize);
@@ -119,8 +122,9 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
       throw failure;
     }
   }
-  return {registry, step, memoryBytes, get summary() { return summary; }, get stepMs() { return stepMs; }, dispose() {
+  return {registry, step, extension, memoryBytes, get summary() { return summary; }, get stepMs() { return stepMs; }, dispose() {
     failure ??= diagnose(Error('Disposed scene session'), 'FRAME', target);
-    library = buffer = null;
+    extension?.dispose();
+    extension = library = buffer = null;
   }};
 }

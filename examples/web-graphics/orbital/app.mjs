@@ -1,13 +1,14 @@
 import {mountScene,decode} from '../scene-host.mjs';
 import {finishes} from './materials.mjs';
 import {plot} from './plot.mjs';
+import {openProjector} from './projection.mjs';
 
 const $=id=>document.getElementById(id);
 const text=(id,str)=>{if($(id).textContent!==str) $(id).textContent=str};
 const pressed=(button,state)=>button.setAttribute('aria-pressed',String(state));
 const signed=n=>Math.abs(n)<.005?'0.00':n.toFixed(2);
 const fmt=n=>String(Math.floor(n)).padStart(2,'0');
-let update,camera,snapshot,sleeping=false,path=true,fine=false;
+let update,view,projector,snapshot,sleeping=false,path=true,fine=false;
 const held=new Map(),commands=[];
 const thrusters=[...document.querySelectorAll('[data-jet]')];
 const cameras=[5,6,7].map(n=>document.querySelector('[data-cmd="'+n+'"]'));
@@ -58,7 +59,7 @@ function paint(t) {
     ][t.status];
   }
   $('notice').hidden=!t.status;
-  plot($('plot'),camera,t,path);
+  plot($('plot'),projector,view,t,path);
   update(t.ticks);
   snapshot=t;
 }
@@ -87,13 +88,14 @@ function controls(){
 }
 
 const host=mountScene($('space'),decode(SCENE_BYTES),{
+  createExtension:openProjector,
   profile:'ORB1',target:SCENE_TARGET,orbit:{enabled:false},
   mode:new URLSearchParams(location.search).get('renderer')||'auto',
   onStatus({backend}){text('backend',backend+' · '+SCENE_TARGET)},
   configureRenderer(r){r.shadowMap.enabled=true},
   measure: TESTING ? window.orbitalMeasure : null,
   readControls:controls,
-  onView(v){update=finishes(v);camera=v.camera},
+  onView(v,p){update=finishes(v);view=v;projector=p},
   onSummary(t){
     // A wake or a very fast display can produce a frame with no physics
     // step. Retain a short press until at least one fixed tick consumes it.
