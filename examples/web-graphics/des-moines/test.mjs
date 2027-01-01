@@ -1,6 +1,7 @@
 // Run after build.mjs. Exercise every second of the rail independently of
 // browser frame rate, then verify picking and playback through the real host.
 import {Matrix4, Quaternion, Vector3} from 'three';
+import {damSpans, mirrorLevel, poolLevel} from './waterline.mjs';
 import {OBB} from 'three/addons/math/OBB.js';
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -132,7 +133,6 @@ const ease = (a, b, d) => {
 };
 const reachOf = (d) => (swell.reduce((sum, [a, b, k]) => sum + k * ease(a, b, d), 0) * heave) / 2;
 
-const poolLevel = Number(film.match(/const poolLevel = ([\d.]+);/)[1]);
 const sheet = first.find((r) => r.op === 2 && r.id === 94);
 const sheetRows = 33,
   sheetColumns = 257;
@@ -267,9 +267,13 @@ for (let i = 1; i < poolColumns; i++)
     joined++;
   }
 assert.ok(joined > 400);
-const spansInFilm = Function('return ' + film.match(/const damSpans = (\[[^;]*\]);/)[1])();
 for (let x = 60; x < 181; x += 0.5) {
-  const z = spansInFilm.reduce((z, [a, w, k]) => z - Math.min(w, Math.max(0, x - a)) * k, -443);
+  const z = damSpans.reduce((z, [a, w, k]) => z - Math.min(w, Math.max(0, x - a)) * k, -443);
+  // At 36.17 s the pool is still visible. Dropping the reflection plane
+  // before the last six metres flashes dark green across the foreground.
+  assert.equal(mirrorLevel({x, z: z - 6}), poolLevel, 'Early pool reflection change');
+  assert.equal(mirrorLevel({x, z: z - 2}), 0, 'Late downstream reflection change');
+  assert.ok(Math.abs(mirrorLevel({x, z: z - 4}) - poolLevel / 2) < 1e-9);
   assert.ok(Math.abs(z - (x < 82 ? -443 : damAt(x))) < 1e-9, 'Dam line in the shader');
 }
 // Every route has to stay above the raised water, as it does over the river.
