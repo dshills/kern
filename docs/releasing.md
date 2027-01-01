@@ -199,7 +199,7 @@ native regression gates in place for both target widths.
 ## Steps
 
 The release workflow checks Linux CI. The separate
-[macOS workflow](../.github/workflows/macos.yml) runs nightly at 08:37 UTC
+[macOS workflow](../.github/workflows/macos.yml) runs on manual request
 and on tags matching `v*-rc*`, such as `v0.2.0-rc.1`. That tag starts
 macOS testing and publication independently. To check a candidate before
 tagging, run `gh workflow run macos.yml --ref main` and verify the commit

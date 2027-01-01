@@ -2,8 +2,6 @@ name: macOS
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "37 8 * * *" # 08:37 UTC
   push:
     tags: ["v*-rc*"]
 
