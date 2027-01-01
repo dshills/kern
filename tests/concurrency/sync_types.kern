@@ -2,8 +2,10 @@
 //! expect: output sync_types
 //! tsan: clean
 // std/sync with several threads (specs/runtime RD5): readers and writers
-// of an RwLock, a Once raced by eight threads, a WaitGroup, and a bounded
-// Channel between three producers and two consumers.
+// of an RwLock, a Once raced by eight threads and one whose closure is held
+// open while others call it, a WaitGroup, one reused for several rounds of
+// several waiters, and a bounded Channel between three producers and two
+// consumers.
 module cc
 import "std/sync"
 func say(s: view[]u8) { print_str(s); println() }
@@ -71,6 +73,53 @@ func once() {
     if o.is_done() { say("once: done") }
 }
 
+// A Once whose closure is held open at a gate: callers that arrive during
+// the run return only after it has finished, and none runs its own closure.
+func first_caller(o: view[sync.Once], running: view[sync.WaitGroup], gate: view[sync.WaitGroup], finished: view[Atomic[u64]]) -> u64 {
+    o.call(|| {
+        running.done()
+        gate.wait()
+        finished.store(1u64, Ordering.seq_cst)
+    })
+    return 0u64
+}
+func late_caller(o: view[sync.Once], ready: view[sync.WaitGroup], finished: view[Atomic[u64]], reruns: view[Atomic[u64]], returned: view[Atomic[u64]], early: view[Atomic[u64]]) -> u64 {
+    ready.done()
+    o.call(|| { old := reruns.fetch_add(1u64, Ordering.seq_cst) })
+    if finished.load(Ordering.seq_cst) != 1u64 { old := early.fetch_add(1u64, Ordering.seq_cst) }
+    n := returned.fetch_add(1u64, Ordering.seq_cst)
+    return 0u64
+}
+func once_ordering() {
+    o := sync.Once.new()
+    running := sync.WaitGroup.new()
+    ready := sync.WaitGroup.new()
+    gate := sync.WaitGroup.new()
+    finished := Atomic[u64].new(0u64)
+    reruns := Atomic[u64].new(0u64)
+    returned := Atomic[u64].new(0u64)
+    early := Atomic[u64].new(0u64)
+    running.add(1u32)
+    ready.add(4u32)
+    gate.add(1u32)
+    with s := thread.scope() {
+        f := s.spawn(first_caller, o, running, gate, finished)
+        running.wait()
+        i := 0u64
+        while i < 4u64 {
+            j := s.spawn(late_caller, o, ready, finished, reruns, returned, early)
+            i = i + 1u64
+        }
+        ready.wait()
+        if o.is_done() { say("once ordering: done while its closure runs") }
+        if returned.load(Ordering.seq_cst) != 0u64 { say("once ordering: a caller returned while the closure runs") }
+        gate.done()
+    }
+    if !o.is_done() { say("once ordering: not done after every call returned") }
+    o.call(|| { old := reruns.fetch_add(1u64, Ordering.seq_cst) })
+    print_str("once ordering: returned "); print_u64(returned.load(Ordering.seq_cst)); print_str(", early "); print_u64(early.load(Ordering.seq_cst)); print_str(", reruns "); print_u64(reruns.load(Ordering.seq_cst)); println()
+}
+
 // Each worker finishes one piece of work; wait returns when all have.
 func worker(wg: view[sync.WaitGroup], sum: view[Atomic[u64]], n: u64) -> u64 {
     old := sum.fetch_add(n, Ordering.seq_cst)
@@ -91,6 +140,43 @@ func waitgroup() {
         print_str("waitgroup: "); print_u64(sum.load(Ordering.seq_cst)); println()
     }
     wg.wait()
+}
+
+// One WaitGroup serves three rounds of four waiters. Each round counts two
+// pieces of work: finishing the first releases nobody, finishing the last
+// releases all four. A round's waiters have returned before the next add.
+func round_waiter(wg: view[sync.WaitGroup], ready: view[sync.WaitGroup], finished: view[Atomic[u64]], round: u64, released: view[Atomic[u64]], early: view[Atomic[u64]]) -> u64 {
+    ready.done()
+    wg.wait()
+    if finished.load(Ordering.seq_cst) != round { old := early.fetch_add(1u64, Ordering.seq_cst) }
+    n := released.fetch_add(1u64, Ordering.seq_cst)
+    return 0u64
+}
+func waitgroup_rounds() {
+    wg := sync.WaitGroup.new()
+    ready := sync.WaitGroup.new()
+    finished := Atomic[u64].new(0u64)
+    released := Atomic[u64].new(0u64)
+    early := Atomic[u64].new(0u64)
+    round := 1u64
+    while round <= 3u64 {
+        wg.add(2u32)
+        ready.add(4u32)
+        with s := thread.scope() {
+            i := 0u64
+            while i < 4u64 {
+                j := s.spawn(round_waiter, wg, ready, finished, round, released, early)
+                i = i + 1u64
+            }
+            ready.wait()
+            wg.done()
+            if released.load(Ordering.seq_cst) != (round - 1u64) * 4u64 { say("waitgroup rounds: released with work left") }
+            finished.store(round, Ordering.seq_cst)
+            wg.done()
+        }
+        print_str("waitgroup round "); print_u64(round); print_str(": released "); print_u64(released.load(Ordering.seq_cst)); print_str(", early "); print_u64(early.load(Ordering.seq_cst)); println()
+        round = round + 1u64
+    }
 }
 
 // Three producers send 200 numbers each through a channel of four slots;
@@ -145,7 +231,9 @@ func channel() {
 func main() -> i32 {
     rwlock()
     once()
+    once_ordering()
     waitgroup()
+    waitgroup_rounds()
     channel()
     return 0i32
 }

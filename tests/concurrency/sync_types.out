@@ -1,6 +1,10 @@
 rwlock: 4000 8000, torn reads 0
 once: ran 1
 once: done
+once ordering: returned 4, early 0, reruns 0
 waitgroup: 21
+waitgroup round 1: released 4, early 0
+waitgroup round 2: released 8, early 0
+waitgroup round 3: released 12, early 0
 channel: 600 values, sum 659700
 channel: closed
