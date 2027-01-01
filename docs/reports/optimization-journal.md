@@ -4163,3 +4163,20 @@ Both hosts passed the self-hosted debug suite (204 tests) and the Go
 TestSelfhostDev group. A new differential case checks failed insertions,
 repairs, edits after node renumbering and deletion of an imported function
 against fresh checks.
+
+Follow-up profile on 9ab84de0, with temporary timestamps in a scratch
+compiler. Medians in ms over eight insertions and eight reversions.
+These include timer and stderr overhead and come from a separate run.
+
+| Phase | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| Request through graph preparation | 1.27 | 3.83 |
+| Isolation proof including name search | 0.53 | 0.50 |
+| Resolve graph | 1.31 | 1.87 |
+| Initialize typing | 1.60 | 1.13 |
+| Check typed program | 1.92 | 1.99 |
+| Replace snapshot | 0.03 | 0.05 |
+
+Even a free name lookup would save at most half a millisecond here.
+Investigate reusing the initial file scan on fallback and retaining
+unaffected module signatures across index changes.
