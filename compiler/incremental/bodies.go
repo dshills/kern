@@ -60,14 +60,32 @@ func (b Bodies) Recheck(srcs []*source.File, cfg Config, tokens parser.TokenCach
 	if next == nil {
 		return Replacement{}, false
 	}
-	edit, ok := b.checked(srcs, next, edits)
+	edit, ok := b.checked(srcs, next, edits, tokens)
 	if ok && edit.Program != nil {
 		edit.Next.versions = b.versions.Updated(edit.Program.Info, edits.bodies, edits.values)
 	}
 	return edit, ok
 }
 
-func (b Bodies) checked(srcs []*source.File, next *cleanSnapshot, edits batch) (Replacement, bool) {
+// reachesCallers reports whether an edit can change what a call does to a
+// thread_local. That decides conflicts in unchanged callers, in any module,
+// so the program must be checked as a whole. A constant matters only if it
+// can hold a function.
+func (b Bodies) reachesCallers(edits batch) bool {
+	declared := false
+	for _, m := range b.base.Modules {
+		declared = declared || len(m.Globals) > 0
+	}
+	return declared && (len(edits.names) > 0 || slices.ContainsFunc(edits.values, func(v resolve.Initializer) bool {
+		if v.Const == nil {
+			return false
+		}
+		_, prim := v.Const.Type.(*resolve.Prim)
+		return !prim
+	}))
+}
+
+func (b Bodies) checked(srcs []*source.File, next *cleanSnapshot, edits batch, tokens parser.TokenCache) (Replacement, bool) {
 	b.clean = next
 	bodies := edits.bodies
 	edit := Replacement{Next: b, Bodies: bodies, Values: edits.values, Stats: bodyStats(next.modules, edits)}
@@ -80,6 +98,13 @@ func (b Bodies) checked(srcs []*source.File, next *cleanSnapshot, edits batch) (
 	}
 	for _, body := range bodies {
 		if len(check.CheckFunction(prog, body.Original.File, body.Decl)) != 0 {
+			return Replacement{}, false
+		}
+	}
+	if b.reachesCallers(edits) {
+		// The partial program has facts only about the edited bodies.
+		full := resolve.ResolveWithTokensForTarget(srcs, false, tokens, next.cfg.Target)
+		if len(full.Diags) != 0 || len(check.CheckModules(full, func(n string) bool { return !full.IsStd(n) })) != 0 {
 			return Replacement{}, false
 		}
 	}

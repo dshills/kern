@@ -37,6 +37,14 @@ impl Typing {
         }
     }
 
+    // Statements after this child of a block are unreachable.
+    func leaves_block(view self, f: view[Unit], block: u32, child: usize) -> bool {
+        if block != syntax.N_BLOCK && block != syntax.N_LIST && block != syntax.N_UNSAFE { return false }
+        // Loop targets have already been validated.
+        ignored := new_diagnostics()
+        return !self.exits(f, child, true, ignored).next
+    }
+
     func exits(view self, f: view[Unit], n: usize, loop: bool, errors: edit[Diagnostics]) -> Paths {
         k := f.ast.kind(n)
         a := f.ast.child(n, 0usize)

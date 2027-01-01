@@ -368,6 +368,7 @@ func (f *fn) exprUse(st *flow, e ast.Expr, use outUse) *result {
 		// after the operand's own moves have taken effect
 		f.c.info.Drops[x] = f.exitSyms(st, 0)
 		f.callbackExit(st)
+		f.endBindings(st, f.scopes)
 		for _, sym := range f.c.info.OutputArgs(x.X) {
 			v := st.get(sym)
 			v.st, v.fields = stInit, nil
@@ -581,6 +582,7 @@ func (f *fn) call(st *flow, x *ast.CallExpr) *result {
 		}
 	}
 	end := f.tick()
+	f.calleeAccs(x, info, args, end)
 	cursor := f.c.info.CursorCalls[x]
 	for _, a := range argAccs {
 		if a.end == forever {
@@ -661,6 +663,10 @@ func (f *fn) spawnCall(st *flow, x *ast.CallExpr, info *resolve.CallInfo) *resul
 		}
 	}
 	f.consumeValue(st, x.Args[0].X)
+	if g := f.c.graph; g != nil {
+		fd, _ := g.named(x.Args[0].X)
+		g.flow(fd, x.Args[1:])
+	}
 	for i, a := range x.Args[1:] {
 		if i+1 >= len(info.Params) {
 			f.consumeValue(st, a.X)
@@ -882,6 +888,11 @@ func (f *fn) declaredInsideScope(sym, scopeSym *resolve.Symbol) bool {
 	seen := map[*resolve.Symbol]bool{}
 	for cur := sym; cur != nil && !seen[cur]; {
 		seen[cur] = true
+		if cur.Kind == resolve.SymGlobal {
+			// A thread_local lives as long as its thread, which joins the
+			// scope. Its ID only records the first use in some function.
+			return false
+		}
 		if cur.Kind != resolve.SymAccess {
 			return cur.ID > scopeSym.ID
 		}
@@ -963,6 +974,9 @@ func (f *fn) closureArg(st *flow, cl *ast.ClosureExpr) []*access {
 func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) ([]workerLoan, []*access) {
 	fd := &resolve.FuncDecl{Name: "closure", Ret: info.Type.Ret, Pos: cl.Pos, Type: info.Type}
 	nf := &fn{c: f.c, file: f.file, fd: fd, params: map[string]*resolve.Symbol{}, unsafe: f.unsafe, captureConv: map[*resolve.Symbol]ast.Conv{}, parent: f}
+	if g := f.c.graph; g != nil {
+		nf.graphNode = g.closure(cl)
+	}
 	st := newFlow()
 	for _, sym := range info.Params {
 		nf.params[sym.Name] = sym

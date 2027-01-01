@@ -73,6 +73,7 @@ func (f *fn) stmt(st *flow, s ast.Stmt) *flow {
 		out := st.clone()
 		out.dead = true
 		f.c.info.Drops[s] = f.exitSyms(st, f.loopScopeIndex())
+		f.endBindings(st, f.scopes[f.loopScopeIndex():])
 		f.recordLoopExit(st, s)
 		return out
 	case *ast.Unsafe:
@@ -118,7 +119,7 @@ func (f *fn) finish(st *flow, s ast.Node) {
 		f.loopUses = append(f.loopUses, f.accs...)
 	}
 	for _, a := range f.accs {
-		f.noteGlobal(a.pl, a.kind, a.pos)
+		f.noteGlobal(a.pl, a.kind, a.pos, a.callee)
 	}
 	all := make([]*access, 0, len(f.encl)+len(st.workers)+len(f.accs))
 	all = append(all, f.encl...)
@@ -151,10 +152,16 @@ func (f *fn) finish(st *flow, s ast.Node) {
 			if cursorRead(a, b) || cursorRead(b, a) {
 				continue
 			}
-			if !conflicts(a, b) {
+			if calleeMayOverlap(a, b) || calleeMayOverlap(b, a) || !conflicts(a, b) {
 				continue
 			}
 			if r := twoPhaseExcused(a, b); r != nil {
+				if a.callee != "" || b.callee != "" {
+					// The callee ends before the argument's own call, which
+					// the lowering does not have to know: it always began
+					// such an argument's access before the callee ran.
+					continue
+				}
 				// the lowering begins this argument's access at the call
 				f.c.info.TwoPhase[resolve.TwoPhaseArg{Call: r.call, Arg: r.arg}] = true
 				continue
@@ -195,7 +202,7 @@ func (f *fn) finish(st *flow, s ast.Node) {
 				}
 				f.cursorConflicts[own.pos] = true
 			}
-			f.errorf("ACC_CONFLICT", own.pos, "%s access to %s conflicts with a live %s access", own.kind, describePlace(own.pl), describeOther(other))
+			f.errorf("ACC_CONFLICT", own.pos, "%s", describeConflict(own, other))
 			// a freeze that a write through a Copy arm binding caused says
 			// where that write is
 			for _, a := range [2]*access{own, other} {
@@ -373,6 +380,7 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	}
 	f.finish(st, s)
 	sc := f.pushScope(s)
+	sc.release, sc.releasePos = f.releaseAccs(s.Subject), s.Subject.Span()
 	// Bindings
 	single := f.c.info.Decls[s]
 	if r != nil && (r.isAccess || r.owned) {
@@ -383,9 +391,9 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 				if single != nil && single.Conv == ast.ConvEdit {
 					kind = accEdit
 				}
-				f.noteGlobal(r.pl, kind, s.Subject.Span())
+				f.noteGlobal(r.pl, kind, s.Subject.Span(), "")
 			}
-			f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Subject.Span(), release: r.release, cursorView: f.c.info.CursorViews[s]})
+			f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Subject.Span(), release: r.release, cursorView: f.c.info.CursorViews[s], readOnly: !f.bindsEdit(s)})
 		}
 		if single != nil {
 			f.bindAccess(single, r)
@@ -412,6 +420,7 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	}
 	firstJump := len(f.loopExits)
 	out := f.block(st, s.Body)
+	f.endBindings(out, []*bindScope{sc})
 	out.endWith(sc, r)
 	for _, jump := range f.loopExits[firstJump:] {
 		jump.st.endWith(sc, r)
@@ -421,6 +430,19 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	}
 	f.popScope()
 	return out
+}
+
+// bindsEdit reports whether a with gives write access to its subject.
+func (f *fn) bindsEdit(s *ast.With) bool {
+	if sym := f.c.info.Decls[s]; sym != nil && sym.Conv == ast.ConvEdit {
+		return true
+	}
+	for i := range s.NamePos {
+		if sym := f.c.info.Decls[&s.NamePos[i]]; sym != nil && sym.Conv == ast.ConvEdit {
+			return true
+		}
+	}
+	return false
 }
 
 // bindAccess records that binding sym derives from r's place (for the
@@ -454,6 +476,7 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 	f.finish(st, s)
 	f.noteMatch(s, r)
 	sc := f.pushScope(s)
+	sc.release, sc.releasePos = f.releaseAccs(s.Subject), s.Subject.Span()
 	if r != nil && r.owned {
 		f.c.info.OwnedSubject[s] = true
 	}
@@ -487,7 +510,7 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		// (specs/match-bindings M6). The freeze ends with the arm's scope.
 		if r != nil && r.pl.root != nil && !s.Move {
 			if frozen, note := armFreeze(f.c.info, arm); frozen {
-				f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Subject.Span(), note: note})
+				f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Subject.Span(), note: note, readOnly: !armEdits(f.c.info, arm)})
 			}
 		}
 		for i := range arm.BindPos {
@@ -510,9 +533,10 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		f.popScope()
 		results = append(results, end)
 	}
-	_ = sc
 	f.popScope()
-	return f.join(results, s.Pos)
+	out := f.join(results, s.Pos)
+	f.endBindings(out, []*bindScope{sc})
+	return out
 }
 
 // armFreeze reports whether a match arm holds an access binding, which
@@ -573,10 +597,13 @@ func (f *fn) forStmt(st *flow, s *ast.For) *flow {
 		f.accs = append(f.accs, &access{pl: r.pl, kind: kind, start: t, end: t, pos: s.Iter.Span(), sequenceView: view})
 	}
 	f.finish(st, s)
+	// The sequence is released once, after the loop.
+	seq := f.pushScope(s)
+	seq.release, seq.releasePos = f.releaseAccs(s.Iter), s.Iter.Span()
 	sc := f.pushScope(s)
 	sc.isLoop = true
 	if r != nil && r.pl.root != nil {
-		f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Iter.Span(), sequenceView: view})
+		f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Iter.Span(), sequenceView: view, readOnly: sym == nil || sym.Conv != ast.ConvEdit})
 	}
 	isym := f.c.info.Decls[s.IndexKey()] // the index of `for i, x in xs`
 	out := f.loopBody(st, func(in *flow) *flow {
@@ -603,6 +630,8 @@ func (f *fn) forStmt(st *flow, s *ast.For) *flow {
 		return end
 	}, s.Pos)
 	f.popScope()
+	f.popScope()
+	f.endBindings(out, []*bindScope{seq})
 	return out
 }
 
@@ -831,6 +860,7 @@ func (f *fn) ret(st *flow, s *ast.Return) *flow {
 	out.dead = true
 	defer func() {
 		f.callbackExit(st)
+		f.endBindings(st, f.scopes)
 		f.c.info.Drops[s] = f.exitSyms(st, 0)
 	}()
 	if s.Value == nil {

@@ -223,13 +223,13 @@ func (s *Session) CheckEdits(srcs []*source.File, cfg Config, tokens parser.Toke
 			if len(names) == 1 {
 				name = names[0]
 			}
-			if edit, ok := s.bodies.checked(srcs, next, edits); ok {
+			if edit, ok := s.bodies.checked(srcs, next, edits, tokens); ok {
 				s.bodies = edit.Next
 				return []diag.Diagnostic{}, edit.Stats, name, nil
 			}
 			// Refresh declarations for an error or unsupported body. This
 			// also keeps diagnostic locations and suggested fixes exact.
-			if len(bodies) == 1 && len(edits.values) == 0 {
+			if len(bodies) == 1 && len(edits.values) == 0 && !s.bodies.reachesCallers(edits) {
 				body := bodies[0]
 				if prog, fn := resolve.ResolveBodyForTarget(srcs, tokens, body.Original.File, body.Decl.Body.Pos, cfg.Target); fn != nil {
 					ds := prog.Diags

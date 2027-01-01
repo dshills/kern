@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +64,12 @@ type module struct {
 	imports []string
 	srcHash string
 	main    bool
+	// program is a hash of every module's source when one of them declares
+	// a thread_local, and "" otherwise. What a body does to the variable
+	// decides conflicts in its callers, and a callback leads from an
+	// imported module back to its importer, so the interfaces of the
+	// imports are not enough (compiler/check/call_globals.go).
+	program string
 }
 
 // Check checks srcs through the cache at dir (created on demand) and
@@ -147,6 +154,7 @@ func checkResolved(prog *resolve.Program, order []*module, cfg Config, compiler 
 	// resolve, so dependents must be re-keyed when that state changes
 	ifaceHash := map[string]string{}
 	var out []diag.Diagnostic
+	var checker *check.Modules
 	for _, m := range order {
 		k, _ := m.keyWith(cfg, ifaceHash, compiler)
 		if e := lookup(m.name, k); e != nil {
@@ -156,7 +164,10 @@ func checkResolved(prog *resolve.Program, order []*module, cfg Config, compiler 
 			continue
 		}
 		name := m.name
-		mds := check.CheckModules(prog, func(n string) bool { return n == name })
+		if checker == nil {
+			checker = check.NewModules(prog)
+		}
+		mds := checker.Check(func(n string) bool { return n == name })
 		if mds == nil {
 			mds = []diag.Diagnostic{}
 		}
@@ -252,6 +263,7 @@ func computeCompilerID(bi *debug.BuildInfo, ok bool, exePath string) string {
 func (m *module) keyWith(cfg Config, ifaces map[string]string, compiler string) (string, bool) {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%s|%v|", CompilerVersion, compiler, diag.SchemaVersion, iface.Version, libraryHash, cfg.Target, cfg.Opt, cfg.Env, m.srcHash, m.main)
+	_, _ = fmt.Fprintf(h, "program=%s|", m.program)
 	if !m.writeImports(h, ifaces) {
 		return "", false
 	}
@@ -344,6 +356,7 @@ func fullForTarget(srcs []*source.File, triple string) []diag.Diagnostic {
 // ASTs so that a cache miss never needs a second parse for grouping.
 func group(srcs []*source.File, parsed map[string]*ast.File) ([]*module, []diag.Diagnostic) {
 	byName := map[string]*module{}
+	threadLocal := false
 	var order []string
 	var pds []diag.Diagnostic
 	for _, f := range srcs {
@@ -373,8 +386,11 @@ func group(srcs []*source.File, parsed map[string]*ast.File) ([]*module, []diag.
 			m.imports = append(m.imports, name)
 		}
 		for _, d := range af.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name == "main" {
-				m.main = true
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				m.main = m.main || d.Name == "main"
+			case *ast.GlobalDecl:
+				threadLocal = true
 			}
 		}
 	}
@@ -386,6 +402,12 @@ func group(srcs []*source.File, parsed map[string]*ast.File) ([]*module, []diag.
 		sort.Slice(m.files, func(i, j int) bool { return m.files[i].Name < m.files[j].Name })
 		m.srcHash = hashFiles(m.files)
 		out = append(out, m)
+	}
+	if threadLocal {
+		program := hashFiles(slices.SortedFunc(slices.Values(srcs), func(a, b *source.File) int { return strings.Compare(a.Name, b.Name) }))
+		for _, m := range out {
+			m.program = program
+		}
 	}
 	return out, pds
 }

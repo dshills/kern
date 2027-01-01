@@ -1,0 +1,696 @@
+package check
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/dshills/kern/compiler/ast"
+	"github.com/dshills/kern/compiler/resolve"
+)
+
+// A named function reaches a thread_local of its module without an argument
+// that says so. The caller may have lent that storage to a scoped worker, to
+// another argument or to an enclosing binding (Rules 5.4.2, 5.4.4, 5.5.3), so
+// a call also makes the accesses its callee makes by name.
+//
+// The graph covers every user module at once. An exported access constant
+// lends a thread_local to other modules, and a function passed to one can
+// lead back. A library body is not read: what it can call is in its types.
+//
+// Workers are not callees: another thread has its own instance.
+
+// callNode is a function, a closure, a function-valued parameter, a set of
+// values of one function type, or a call.
+type callNode struct {
+	accs  []*access // accesses to thread_locals, by place
+	succs []*callNode
+	preds []*callNode
+	queue bool
+}
+
+func (n *callNode) calls(targets ...*callNode) {
+	for _, t := range targets {
+		if t != nil && t != n && !slices.Contains(n.succs, t) {
+			n.succs = append(n.succs, t)
+		}
+	}
+}
+
+// add merges one access, keeping the stronger kind for each place.
+func (n *callNode) add(a *access) bool {
+	for i, b := range n.accs {
+		if b.pl.root == a.pl.root && slices.Equal(b.pl.path, a.pl.path) {
+			if b.kind == accEdit || a.kind != accEdit {
+				return false
+			}
+			n.accs[i] = a
+			return true
+		}
+	}
+	n.accs = append(n.accs, a)
+	return true
+}
+
+// typeSet holds the functions or closures a value of one type can be.
+type typeSet struct {
+	t    *resolve.Func
+	node *callNode
+}
+
+type implKey struct {
+	iface *resolve.InterfaceDecl
+	name  string
+}
+
+// callGraph is the graph while it is built.
+type callGraph struct {
+	c        *checker
+	nodes    []*callNode
+	order    []*resolve.FuncDecl // functions with a body, in source order
+	funcs    map[*resolve.FuncDecl]*callNode
+	closures map[*ast.ClosureExpr]*callNode
+	params   map[*resolve.Symbol]*callNode // by-value function parameters
+	sites    map[*ast.CallExpr]*callNode
+	releases map[*ast.CallExpr]*callNode // what runs when the result's access ends
+	sets     []*typeSet
+	members  []typeSet // the values that flow into sets
+	impls    map[implKey]*callNode
+}
+
+func (g *callGraph) node() *callNode {
+	n := &callNode{}
+	g.nodes = append(g.nodes, n)
+	return n
+}
+
+// callEffects are the accesses to thread_locals that the callee of each call
+// can make, and those of the release function its result carries.
+type callEffects struct {
+	calls, releases map[*ast.CallExpr][]*access
+}
+
+func programEffects(prog *resolve.Program) callEffects {
+	var files []*ast.File
+	declared := false
+	add := func(m *resolve.Module) {
+		files = append(files, m.Files...)
+		declared = declared || len(m.Globals) > 0
+	}
+	for _, name := range slices.Sorted(maps.Keys(prog.Modules)) {
+		if m := prog.Modules[name]; m != prog.Main && !m.Std {
+			add(m)
+		}
+	}
+	if prog.Main != nil && !prog.Main.Std {
+		add(prog.Main)
+	}
+	if !declared {
+		return callEffects{}
+	}
+	// The ownership facts and the diagnostics of this pass are discarded.
+	info := *prog.Info
+	info.Drops = map[any][]*resolve.Symbol{}
+	info.AssignDrop = map[*ast.Assign]bool{}
+	info.TwoPhase = map[resolve.TwoPhaseArg]bool{}
+	info.OwnedSubject = map[any]bool{}
+	g := &callGraph{
+		c:        &checker{prog: prog, info: &info},
+		funcs:    map[*resolve.FuncDecl]*callNode{},
+		closures: map[*ast.ClosureExpr]*callNode{},
+		params:   map[*resolve.Symbol]*callNode{},
+		sites:    map[*ast.CallExpr]*callNode{},
+		releases: map[*ast.CallExpr]*callNode{},
+		impls:    map[implKey]*callNode{},
+	}
+	g.c.graph = g
+
+	type destructor struct {
+		file string
+		impl *ast.ImplDecl
+	}
+	var destructors []destructor
+	declare := func(d *ast.FuncDecl) {
+		if fd := info.Funcs[d]; fd != nil && d.Body != nil {
+			g.funcs[fd] = g.node()
+			g.order = append(g.order, fd)
+		}
+	}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				declare(d)
+			case *ast.ImplDecl:
+				for _, fn := range d.Funcs {
+					declare(fn)
+				}
+				if d.Destructor != nil {
+					destructors = append(destructors, destructor{f.Name, d})
+				}
+			}
+		}
+	}
+	escaped := map[*resolve.FuncDecl]bool{}
+	for _, f := range files {
+		g.findValues(f, escaped)
+	}
+	for _, fd := range g.order {
+		if implements(fd) {
+			escaped[fd] = true
+		}
+		for _, p := range fd.Params {
+			if sym := info.Decls[p]; sym != nil {
+				g.param(sym, escaped[fd])
+			}
+		}
+	}
+	for _, fd := range g.order {
+		g.c.checkFunc(fd.File, fd, fd.AST.Body, false)
+	}
+	for _, d := range destructors {
+		g.c.checkDestructor(d.file, d.impl)
+	}
+	return g.solve()
+}
+
+// solve propagates accesses against the calls until nothing changes, which
+// also covers recursion: no access is rewritten on the way, so the places
+// are finitely many.
+func (g *callGraph) solve() callEffects {
+	for _, s := range g.sets {
+		for _, v := range g.members {
+			if sameFunc(s.t, v.t) {
+				s.node.calls(v.node)
+			}
+		}
+	}
+	for _, n := range g.nodes {
+		for _, t := range n.succs {
+			t.preds = append(t.preds, n)
+		}
+	}
+	work := slices.Clone(g.nodes)
+	for _, n := range work {
+		n.queue = true
+	}
+	for len(work) > 0 {
+		n := work[len(work)-1]
+		work = work[:len(work)-1]
+		n.queue = false
+		for _, p := range n.preds {
+			changed := false
+			for _, a := range n.accs {
+				changed = p.add(a) || changed
+			}
+			if changed && !p.queue {
+				p.queue = true
+				work = append(work, p)
+			}
+		}
+	}
+	found := func(nodes map[*ast.CallExpr]*callNode) map[*ast.CallExpr][]*access {
+		out := map[*ast.CallExpr][]*access{}
+		for x, n := range nodes {
+			if n != nil && len(n.accs) > 0 {
+				out[x] = n.accs
+			}
+		}
+		return out
+	}
+	return callEffects{found(g.sites), found(g.releases)}
+}
+
+// findValues collects the functions a file names as values: these may be
+// called through any expression of their type. A callee is not such a use,
+// nor is the function a spawn starts.
+func (g *callGraph) findValues(f *ast.File, escaped map[*resolve.FuncDecl]bool) {
+	info := g.c.info
+	direct := map[ast.Expr]bool{}
+	var visit func(any) bool
+	visit = func(n any) bool {
+		switch x := n.(type) {
+		case *ast.For:
+			if b := x.Cursor(); b != nil {
+				ast.Walk(b, visit)
+			}
+		case *ast.Provide:
+			if b := x.Lowered(); b != nil {
+				ast.Walk(b, visit)
+			}
+		case *ast.CallExpr:
+			call := info.Calls[x]
+			if call == nil {
+				return false
+			}
+			callee := x.Fn
+			if call.Fn == nil {
+				if call.Intrinsic == "" || len(x.Args) == 0 {
+					return false
+				}
+				callee = unparen(x.Args[0].X)
+			}
+			direct[callee] = true
+			if ix, ok := callee.(*ast.IndexExpr); ok {
+				direct[ix.X] = true
+			}
+		case ast.Expr:
+			fd, subst := g.named(x)
+			if fd == nil || direct[x] {
+				return false
+			}
+			if ix, ok := x.(*ast.IndexExpr); ok {
+				direct[ix.X] = true
+			}
+			if t, ok := resolve.Subst(fd.Type, subst).(*resolve.Func); ok {
+				escaped[fd] = true
+				n := g.node()
+				n.calls(g.instance(fd, subst, true)...)
+				g.members = append(g.members, typeSet{t, n})
+			}
+		}
+		return false
+	}
+	ast.Walk(f, visit)
+}
+
+// named returns the function an expression names as a value.
+func (g *callGraph) named(e ast.Expr) (*resolve.FuncDecl, map[string]resolve.Type) {
+	info := g.c.info
+	switch x := unparen(e).(type) {
+	case *ast.Ident:
+		if sym := info.Idents[x]; sym != nil && sym.Kind == resolve.SymFunc {
+			return sym.Func, nil
+		}
+	case *ast.FieldExpr:
+		if s := info.StaticFuncs[x]; s != nil {
+			return s.Func, s.Subst
+		}
+	case *ast.IndexExpr:
+		if fx, ok := x.X.(*ast.FieldExpr); ok {
+			return g.named(fx)
+		}
+		if subst := info.FuncInsts[x]; subst != nil {
+			fd, _ := g.named(x.X)
+			return fd, subst
+		}
+	}
+	return nil, nil
+}
+
+// implements reports whether fd can be called through an interface bound.
+func implements(fd *resolve.FuncDecl) bool {
+	if fd.Receiver != nil {
+		for iface := range fd.Receiver.Impls {
+			if iface.Methods[fd.Name] != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// param makes the node of a by-value function parameter. Its values come
+// from the calls that name its function (flow), unless the function or
+// closure that declares it can also be called in a way that hides the
+// arguments.
+func (g *callGraph) param(sym *resolve.Symbol, hidden bool) {
+	t, ok := sym.Type.(*resolve.Func)
+	if !ok || sym.Conv != ast.ConvValue || g.params[sym] != nil {
+		return
+	}
+	n := g.node()
+	g.params[sym] = n
+	if hidden {
+		n.calls(g.set(t))
+	}
+}
+
+func (g *callGraph) set(t *resolve.Func) *callNode {
+	for _, s := range g.sets {
+		if resolve.Identical(s.t, t) {
+			return s.node
+		}
+	}
+	s := &typeSet{t, g.node()}
+	g.sets = append(g.sets, s)
+	return s.node
+}
+
+// sameFunc also matches a type that mentions type parameters with every
+// type of its shape, since it can be instantiated to one of them.
+func sameFunc(a, b *resolve.Func) bool {
+	if resolve.Identical(a, b) {
+		return true
+	}
+	return a.Closure == b.Closure && len(a.Params) == len(b.Params) && len(a.Ret) == len(b.Ret) && (open(a) || open(b))
+}
+
+func open(t resolve.Type) bool {
+	switch t := t.(type) {
+	case *resolve.TypeParamType:
+		return true
+	case *resolve.Array:
+		return open(t.Elem)
+	case *resolve.Slice:
+		return open(t.Elem)
+	case *resolve.Access:
+		return open(t.Elem)
+	case *resolve.RawPtr:
+		return open(t.Elem)
+	case *resolve.Tuple:
+		return slices.ContainsFunc(t.Elems, open)
+	case *resolve.Named:
+		return slices.ContainsFunc(t.Args, open)
+	case *resolve.Func:
+		return slices.ContainsFunc(t.Params, func(p resolve.FuncParam) bool { return open(p.Type) }) || slices.ContainsFunc(t.Ret, open)
+	}
+	return false
+}
+
+// A callee does not know which function its own parameter, or which method
+// its own type parameter, stands for. inside selects the answer for the
+// body itself, which must allow for every one. Otherwise nothing is
+// returned: each caller adds what it passes.
+
+// instance is a declared function with its type arguments.
+func (g *callGraph) instance(fd *resolve.FuncDecl, args map[string]resolve.Type, inside bool) []*callNode {
+	var out []*callNode
+	if n := g.funcs[fd]; n != nil {
+		out = append(out, n)
+	}
+	for _, tps := range [][]*resolve.TypeParamType{fd.TypeParams, fd.OwnerParams, fd.Where} {
+		for _, tp := range tps {
+			out = append(out, g.methods(args[tp.Name], tp.Constraints, inside)...)
+		}
+	}
+	return out
+}
+
+// methods are those of t that a bound lets generic code call.
+func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside bool) []*callNode {
+	var out []*callNode
+	var decl *resolve.TypeDecl
+	switch t := t.(type) {
+	case *resolve.TypeParamType:
+		if inside {
+			for _, b := range bounds {
+				if b.Iface != nil {
+					for _, name := range b.Iface.Order {
+						out = append(out, g.impl(b.Iface, name))
+					}
+				}
+			}
+		}
+		return out
+	case *resolve.Array:
+		return g.methods(t.Elem, bounds, inside)
+	case *resolve.Prim:
+		decl = g.c.prog.Core.Types["prim_"+t.Name]
+	case *resolve.Named:
+		decl = t.Decl
+		for i, tp := range decl.TypeParams {
+			if i < len(t.Args) {
+				out = append(out, g.methods(t.Args[i], tp.Constraints, inside)...)
+			}
+		}
+	}
+	if decl == nil {
+		return out
+	}
+	for _, b := range bounds {
+		if b.Iface == nil {
+			continue
+		}
+		for _, name := range b.Iface.Order {
+			fd := decl.Methods[name]
+			if fd == nil {
+				continue
+			}
+			if n := g.funcs[fd]; n != nil {
+				out = append(out, n)
+			}
+			if named, ok := t.(*resolve.Named); ok {
+				for _, w := range slices.Concat(fd.OwnerParams, fd.Where) {
+					i := slices.IndexFunc(fd.OwnerParams, func(tp *resolve.TypeParamType) bool { return tp.Name == w.Name })
+					if i >= 0 && i < len(named.Args) {
+						out = append(out, g.methods(named.Args[i], w.Constraints, inside)...)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// impl is every implementation of an interface method in the program.
+func (g *callGraph) impl(iface *resolve.InterfaceDecl, name string) *callNode {
+	key := implKey{iface, name}
+	n := g.impls[key]
+	if n == nil {
+		n = g.node()
+		g.impls[key] = n
+		for _, fd := range g.order {
+			if fd.Name == name && fd.Receiver != nil && fd.Receiver.Impls[iface] {
+				n.calls(g.funcs[fd])
+			}
+		}
+	}
+	return n
+}
+
+// value is what calling the function value e can run.
+func (g *callGraph) value(e ast.Expr, inside bool) []*callNode {
+	e = unparen(e)
+	if cl, ok := e.(*ast.ClosureExpr); ok {
+		return []*callNode{g.closure(cl)}
+	}
+	if fd, subst := g.named(e); fd != nil {
+		return g.instance(fd, subst, inside)
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		if n := g.params[g.c.info.Idents[id]]; n != nil {
+			if inside {
+				return []*callNode{n}
+			}
+			return nil
+		}
+	}
+	if t, ok := valueType(g.c.info.Types[e]).(*resolve.Func); ok {
+		return []*callNode{g.set(t)}
+	}
+	return nil
+}
+
+func (g *callGraph) closure(cl *ast.ClosureExpr) *callNode {
+	n := g.closures[cl]
+	if n == nil {
+		n = g.node()
+		g.closures[cl] = n
+		if info := g.c.info.Closures[cl]; info != nil {
+			g.members = append(g.members, typeSet{info.Type, n})
+			for _, sym := range info.Params {
+				g.param(sym, true)
+			}
+		}
+	}
+	return n
+}
+
+// flow records the function values passed to a declared function.
+func (g *callGraph) flow(fd *resolve.FuncDecl, args []*ast.Arg) {
+	if fd == nil || g.funcs[fd] == nil {
+		return
+	}
+	for i, p := range fd.Params {
+		if n := g.params[g.c.info.Decls[p]]; n != nil && i < len(args) {
+			n.calls(g.value(args[i].X, true)...)
+		}
+	}
+}
+
+// call records a call made by f. args include the receiver and the
+// capabilities, so that they line up with the parameters.
+func (g *callGraph) call(f *fn, x *ast.CallExpr, info *resolve.CallInfo, args []*ast.Arg) {
+	if g.sites[x] != nil {
+		return // a loop condition is checked again on the back edge
+	}
+	site := g.node()
+	g.sites[x] = site
+	g.flow(info.Fn, args)
+	for _, inside := range [2]bool{true, false} {
+		n := site
+		if !inside {
+			n = f.graphNode
+		}
+		if n == nil {
+			continue // a destructor's body is not called by name
+		}
+		if fd := info.Fn; fd == nil {
+			n.calls(g.value(x.Fn, inside)...)
+		} else {
+			if fd.Iface != nil && inside {
+				n.calls(g.impl(fd.Iface, fd.Name))
+			}
+			n.calls(g.instance(fd, info.TypeArgs, inside)...)
+			if info.Release {
+				g.releases[x] = g.release(fd)
+				n.calls(g.releases[x])
+			}
+		}
+		for i, a := range args {
+			if i >= len(info.Params) {
+				break
+			}
+			if _, ok := info.Params[i].Type.(*resolve.Func); ok {
+				// The call already opens the accesses of a closure
+				// argument, which must not conflict with themselves.
+				if unwrapClosure(a.X) == nil || !inside {
+					n.calls(g.value(a.X, inside)...)
+				}
+			} else if info.Fn != nil && g.funcs[info.Fn] == nil && i < len(info.Fn.Params) {
+				// A library body is not seen, but it can call only the
+				// functions its declared parameter types hold.
+				g.held(n, info.Fn.Params[i].Type, map[*resolve.TypeDecl]bool{})
+			}
+		}
+	}
+}
+
+func (g *callGraph) release(fd *resolve.FuncDecl) *callNode {
+	if fd.Receiver != nil {
+		if rel := fd.Receiver.Methods[fd.Release]; rel != nil {
+			return g.funcs[rel]
+		}
+	}
+	if m := g.c.prog.Modules[fd.Module]; m != nil {
+		return g.funcs[m.Funcs[fd.Release]]
+	}
+	return nil
+}
+
+// held adds the sets of the function types stored in a value of type t.
+func (g *callGraph) held(n *callNode, t resolve.Type, seen map[*resolve.TypeDecl]bool) {
+	switch t := t.(type) {
+	case *resolve.Func:
+		n.calls(g.set(t))
+	case *resolve.Array:
+		g.held(n, t.Elem, seen)
+	case *resolve.Slice:
+		g.held(n, t.Elem, seen)
+	case *resolve.Access:
+		g.held(n, t.Elem, seen)
+	case *resolve.RawPtr:
+		g.held(n, t.Elem, seen)
+	case *resolve.Named:
+		for _, a := range t.Args {
+			g.held(n, a, seen)
+		}
+		if seen[t.Decl] {
+			return
+		}
+		seen[t.Decl] = true
+		for _, fl := range t.Decl.Fields {
+			g.held(n, fl.Type, seen)
+		}
+		for _, v := range t.Decl.Variants {
+			for _, fl := range v.Fields {
+				g.held(n, fl.Type, seen)
+			}
+		}
+	}
+}
+
+// calleeAccs opens the accesses the callee makes to thread_locals by name.
+// They happen while the call runs, when every argument is live and a
+// two-phase argument is active.
+func (f *fn) calleeAccs(x *ast.CallExpr, info *resolve.CallInfo, args []*ast.Arg, now int) {
+	if g := f.c.graph; g != nil {
+		g.call(f, x, info, args)
+		return
+	}
+	accs := f.c.effects.calls[x]
+	if len(accs) == 0 {
+		return
+	}
+	callee := "a function value"
+	if info.Fn != nil {
+		callee = info.Fn.Name
+	}
+	for _, a := range accs {
+		f.accs = append(f.accs, &access{pl: a.pl, kind: a.kind, start: now, end: now, pos: x.Pos, callee: callee})
+	}
+}
+
+// calleeMayOverlap excuses pairs in which no borrow is live. What a callee
+// or a closure reaches by name is borrowed only while it is reached, and
+// the body that holds a borrow while calling a function value is checked
+// against every function the value can be. Reading below a binding that is
+// itself only a view is safe too.
+func calleeMayOverlap(a, b *access) bool {
+	if a.callee == "" {
+		return false
+	}
+	return b.callee != "" || b.closure != nil || a.kind == accView && b.kind == accFreeze && b.readOnly
+}
+
+func describeConflict(own, other *access) string {
+	if own.callee != "" && own.closure == nil {
+		verb := "reads "
+		if own.kind == accEdit {
+			verb = "edits "
+		}
+		return "call to " + own.callee + " " + verb + describePlace(own.pl) + " by name, which conflicts with a live " + describeOther(other)
+	}
+	return own.kind.String() + " access to " + describePlace(own.pl) + " conflicts with a live " + describeOther(other) + " access"
+}
+
+// releaseAccs are the accesses made when the access e opens ends, by the
+// release functions of the accessors it is projected from.
+func (f *fn) releaseAccs(e ast.Expr) []*access {
+	var out []*access
+	for len(f.c.effects.releases) > 0 && e != nil {
+		x := unwrapCall(e)
+		if x == nil || f.c.info.Calls[x] == nil {
+			break
+		}
+		out = append(out, f.c.effects.releases[x]...)
+		e = projectionSource(x, f.c.info.Calls[x])
+	}
+	return out
+}
+
+// endBindings checks the releases that run as control leaves scopes,
+// innermost first. A worker started inside the binding can still hold what
+// its release function names. Borrows older than the binding have been
+// compared with the release at the accessor's call.
+func (f *fn) endBindings(st *flow, scopes []*bindScope) {
+	if len(f.c.effects.releases) == 0 || st.dead {
+		return
+	}
+	workers := slices.Clone(st.workers)
+	for _, sc := range slices.Backward(scopes) {
+		if sc.scopeSym != nil {
+			workers = slices.DeleteFunc(workers, func(w workerLoan) bool { return w.scope == sc.scopeSym })
+		}
+		for _, a := range sc.release {
+			now := f.tick()
+			use := &access{pl: a.pl, kind: a.kind, start: now, end: now}
+			if slices.ContainsFunc(workers, func(w workerLoan) bool { return conflicts(f.underlying(w).acc, use) }) {
+				f.errorf("ACC_CONFLICT", sc.releasePos, "the release at the end of this binding reaches %s by name while a scoped worker borrows it", describePlace(a.pl))
+				break
+			}
+		}
+	}
+}
+
+// underlying follows a worker's loan through the bindings it was made from.
+func (f *fn) underlying(w workerLoan) workerLoan {
+	for w.acc.pl.root != nil {
+		r := f.binding(w.acc.pl.root)
+		if r == nil || !r.isAccess || r.pl.root == nil || r.pl.root == w.acc.pl.root {
+			break
+		}
+		w = w.rebase(r)
+	}
+	return w
+}

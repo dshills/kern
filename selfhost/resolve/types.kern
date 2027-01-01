@@ -118,6 +118,7 @@ struct Typing nocopy {
     ownership_issues: Diagnostics
     callback_exits: Vec[ScopedLoan]
     constant_loans: Vec[ConstantLoan]
+    effects: GlobalEffects
     releases: Vec[ReleaseTarget]
     providers: Vec[usize]
     cap_uses: Vec[CapUse]
@@ -160,7 +161,7 @@ struct Typing nocopy {
 func new_typing(g: view[Graph], idx: view[Index], errors: edit[Diagnostics]) -> Typing {
     c := Typing { snapshot: None, retaining: false, narrow: wasm32(g.codegen_target.as_view()), reach_file: 0usize, unsafe_uses: Vec[UnsafeUse].new(),
         ownership_issues: new_diagnostics(),
-        callback_exits: Vec[ScopedLoan].new(), constant_loans: Vec[ConstantLoan].new(),
+        callback_exits: Vec[ScopedLoan].new(), constant_loans: Vec[ConstantLoan].new(), effects: new_global_effects(),
         cap_uses: Vec[CapUse].new(), releases: Vec[ReleaseTarget].new(), providers: Vec[usize].new(), core: zero[SpawnTypes](), has_packed: false, collecting: true, has_unsafe: false, inside_unsafe: false, obligations: Vec[MarkerCheck].new(),
         bounds: Vec[Bound].new(), impls: Vec[Implementation].new(), context: 0usize, return_type: UNIT,
         second: Vec[SecondBinding].new(), members: Vec[MemberType].new(), member_heads: Vec[usize].new(), member_lists: Vec[MemberList].new(), receiver: 0usize,
@@ -420,14 +421,17 @@ func check_bodies(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool,
     // A body error prevents flow analysis, but parameter conventions
     // depend only on signatures. Keep those diagnostics and their fixes.
     typed := errors.len() == 0usize
+    if typed { c.build_effects(g, idx) }
+    c.effects.ready = c.effects.present
     i = 0usize
     for f in g.files.as_view() {
         c.offset = c.offsets.as_view()[i]
-        // Flow reads this body's typed tree and declaration contracts,
-        // never another function's implementation. The dev resolver
-        // proves the contracts unchanged. Only a moved tree (empty prior
+        // Flow reads this body's typed tree and declaration contracts.
+        // It depends on another function's implementation only when that
+        // can name a thread-local. Otherwise the dev resolver proves the
+        // contracts unchanged. Only a moved tree (empty prior
         // slot) has the same body. Keep the full diagnostic pass on error.
-        if idx.reuse_flow && typed {
+        if idx.reuse_flow && typed && !c.effects.present {
             match g.prior.get(i) {
                 None => { i = i + 1usize; continue }
                 Some(old) => {}
@@ -436,6 +440,8 @@ func check_bodies(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool,
         c.check_ownership(f, f.ast.declarations(), typed, errors)
         i = i + 1usize
     }
+    // Later passes walk captures too, but only want the written ones.
+    c.effects.ready = false
 }
 
 func check_program(g: view[Graph], idx: view[Index], show: bool, emit: usize, report: edit[str.String], tests: edit[Vec[TestSpec]], filter: view[TestFilter], errors: edit[Diagnostics], split: bool, units: edit[Vec[str.String]], gate: edit[GateBaseline]) {

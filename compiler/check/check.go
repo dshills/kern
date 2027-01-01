@@ -20,6 +20,8 @@ func Check(prog *resolve.Program) []diag.Diagnostic {
 }
 
 // CheckFunction checks ownership for a single body resolved by ResolveBody.
+// What its callees do to thread_locals is not known here, so the caller must
+// check a program that declares one as a whole (compiler/incremental).
 func CheckFunction(prog *resolve.Program, file string, fn *ast.FuncDecl) []diag.Diagnostic {
 	c := &checker{prog: prog, info: prog.Info}
 	c.checkFunc(file, prog.Info.Funcs[fn], fn.Body, false)
@@ -29,11 +31,30 @@ func CheckFunction(prog *resolve.Program, file string, fn *ast.FuncDecl) []diag.
 
 // CheckModules checks the declarations of the modules keep selects (every
 // module when keep is nil) of a resolved program: their diagnostics are
-// exactly those Check reports in their files, since a module's checking
-// reads only its own bodies and what resolution recorded about every
-// module (the per-module cache, compiler/incremental).
+// exactly those Check reports in their files. A module's checking reads
+// its own bodies, what resolution recorded about every module and, in a
+// program that declares a thread_local, the effects of every body (the
+// per-module cache, compiler/incremental).
 func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.Diagnostic {
-	c := &checker{prog: prog, info: prog.Info}
+	return NewModules(prog).Check(keep)
+}
+
+// Modules checks the modules of one program in several steps, which share
+// what its functions do to thread_locals.
+type Modules struct {
+	prog    *resolve.Program
+	effects callEffects
+}
+
+// NewModules prepares a resolved program for checking.
+func NewModules(prog *resolve.Program) *Modules {
+	return &Modules{prog, programEffects(prog)}
+}
+
+// Check is CheckModules for this program.
+func (ms *Modules) Check(keep func(module string) bool) []diag.Diagnostic {
+	prog := ms.prog
+	c := &checker{prog: prog, info: prog.Info, effects: ms.effects}
 	// every module: the prelude, the std modules the program imports, the
 	// imported user modules and the main module, in a fixed order
 	// (only the selected ones: a cache miss checks one module, and must
@@ -142,7 +163,7 @@ func CheckModules(prog *resolve.Program, keep func(module string) bool) []diag.D
 				localInfo.AssignDrop = map[*ast.Assign]bool{}
 				localInfo.TwoPhase = map[resolve.TwoPhaseArg]bool{}
 				localInfo.OwnedSubject = map[any]bool{}
-				wc := &checker{prog: prog, info: &localInfo}
+				wc := &checker{prog: prog, info: &localInfo, effects: c.effects}
 				for {
 					i := int(nextIdx.Add(1) - 1)
 					if i >= len(jobs) {
@@ -211,6 +232,9 @@ type checker struct {
 	prog  *resolve.Program
 	info  *resolve.Info
 	diags []diag.Diagnostic
+	// what callees do to thread_locals, and the graph while it is built
+	effects callEffects
+	graph   *callGraph
 }
 
 // interiorEscalation reports whether an edit through a view place is the
@@ -265,6 +289,7 @@ type fn struct {
 	parent       *fn          // enclosing function for a closure body
 	returned     []workerLoan // borrows surviving a callback invocation
 	globals      []*access    // what a closure body does to thread_locals
+	graphNode    *callNode    // the body's node while the call graph is built
 	outParams    []*resolve.Symbol
 	isDestructor bool
 	bindRoots    map[*resolve.Symbol]*result
@@ -286,6 +311,9 @@ type bindScope struct {
 	encl     int               // length of f.encl at scope entry
 	scopeSym *resolve.Symbol   // the Scope binding for `with s := thread.scope()`
 	isLoop   bool              // the scope of a loop (break/continue exit up to it)
+
+	release    []*access // what the release of the bound access does to thread_locals
+	releasePos ast.Pos
 }
 
 // exitSyms lists the symbols whose scope ends when control leaves the scopes
@@ -329,6 +357,9 @@ func (f *fn) tick() int { f.now++; return f.now }
 
 func (c *checker) checkFunc(file string, fd *resolve.FuncDecl, body *ast.Block, isDtor bool) {
 	f := &fn{c: c, file: file, fd: fd, params: map[string]*resolve.Symbol{}, isDestructor: isDtor}
+	if c.graph != nil {
+		f.graphNode = c.graph.funcs[fd]
+	}
 	st := newFlow()
 	// Parameters are symbols recorded by the resolver on the FuncDecl (self) and
 	// via Idents; we recover them by scanning Idents for SymParam of this

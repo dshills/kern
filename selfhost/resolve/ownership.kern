@@ -95,6 +95,8 @@ impl Typing {
             // A thread-local has no local slot, but a match, with or call
             // can borrow it. Compare the complete path so a disjoint field
             // does not look like a second access to the entire global.
+            self.node_effects(f, base, n, st, st.active.len(), errors)
+            if errors.len() != 0usize { return }
             root := self.constant_root(id)
             if root != 0usize && self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
                 if first != 0usize { self.flow_projection(f, n, base, mode, st, errors) }
@@ -255,7 +257,12 @@ impl Typing {
         inner := st.fork()
         inner.active.resize(mark, zero[Holding]())
         for capture in live.as_view() {
-            overlap := self.overlaps_active(f, st, capture.id, self.capture_path(capture), capture.mutable, mark)
+            overlap := zero[Overlap]()
+            if capture.expr >= EFFECT_PATH {
+                overlap = self.effect_overlap(f, st, capture.expr - EFFECT_PATH, mark)
+            } else {
+                overlap = self.overlaps_active(f, st, capture.id, self.capture_path(capture), capture.mutable, mark)
+            }
             if overlap.found {
                 self.conflict(f, n, overlap, "closure captures a borrowed place", errors)
                 // The call is invalid. Check the callback in isolation so
@@ -268,7 +275,7 @@ impl Typing {
         if argument {
             // Later arguments execute while the closure holds its captures.
             for capture in live.as_view() {
-                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, loop_view: false, binding: 0usize })
+                st.active.push(Holding { root: capture.id, path: capture.expr, write: capture.mutable, reserved: false, loop_view: false, shared: false, closure: true, binding: 0usize })
             }
         }
         inner.returns_access = false
@@ -361,6 +368,8 @@ impl Typing {
                 }
             }
         }
+        // Every argument is borrowed now, and so is the receiver.
+        self.call_effects(f, n, st, mark, errors)
         st.active.resize(mark, zero[Holding]())
         if outputs {
             if !self.result_call(n) || mode == TRY_CALL {

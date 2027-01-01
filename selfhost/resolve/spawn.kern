@@ -326,6 +326,11 @@ impl Typing {
 
     func loan_path(view self, f: view[Unit], expr: usize) -> Vec[LoanPart] {
         parts := Vec[LoanPart].new()
+        // A recorded access already has its constants expanded.
+        if expr >= EFFECT_PATH {
+            parts.extend(self.effects.accesses.get(expr - EFFECT_PATH).parts.as_view())
+            return parts
+        }
         root := self.path_parts(f, expr, parts, false)
         remaining := self.constant_loans.len()
         while remaining != 0usize {

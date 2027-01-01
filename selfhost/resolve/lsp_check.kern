@@ -80,6 +80,7 @@ impl LspSession {
             names := Vec[str.String].new()
             initializers := Vec[str.String].new()
             partial := g.can_recheck(names, initializers)
+            if partial { g.complete_effects() }
         }
         if !same && errors.len() == 0usize {
             idx := resolve_graph(g, errors)

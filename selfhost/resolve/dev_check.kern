@@ -539,8 +539,21 @@ impl DevCheckCache {
             }
         }
 
-        // Phase 3: Flow and ownership checks on dirty functions and destructors.
+        // Unchanged callers keep their verdict only while the thread-locals
+        // and functions this body can reach stay the same.
         typed := errors.len() == 0usize
+        if typed && self.typing.effects.present {
+            for w in work.as_view() {
+                if w.kind == syntax.N_GLOBAL { continue }
+                with f := changed.get(file_map.as_view()[w.file]) {
+                    self.typing.offset = w.offset
+                    if !self.typing.same_effects(f, w.node, w.scope) { self.rollback(saved_nodes, saved_loans); return false }
+                }
+            }
+        }
+
+        // Phase 3: Flow and ownership checks on dirty functions and destructors.
+        self.typing.effects.ready = self.typing.effects.present
         for w in work.as_view() {
             cu_idx := file_map.as_view()[w.file]
             with f := changed.get(cu_idx) {
@@ -561,6 +574,7 @@ impl DevCheckCache {
             }
         }
 
+        self.typing.effects.ready = false
         if errors.len() == 0usize && self.typing.check_instances && !same_instances {
             self.rollback(saved_nodes, saved_loans)
             return false
@@ -821,7 +835,7 @@ impl DevSession {
                         None => { return Ok(None) }
                         Some(old) => {
                             if !unit.changes(old, names, initializers, skip_instance_scan) {
-                                if extra.node != 0usize || cache.requires_instances { return Ok(None) }
+                                if extra.node != 0usize || cache.requires_instances || cache.typing.effects.present { return Ok(None) }
                                 dirty := Vec[usize].new()
                                 extra = Ref { file: file, node: scratch_function(unit, old, dirty) }
                                 if extra.node == 0usize || cache.idx.global(mid, unit.ast.spelling(extra.node)) != 0usize { return Ok(None) }
@@ -936,6 +950,7 @@ impl DevSession {
                 self.valid = c.errors.len() == 0usize
                 return
             }
+            c.graph.complete_effects()
         }
         idx := resolve_graph(c.graph, c.errors)
         if c.errors.len() == 0usize {

@@ -133,6 +133,7 @@ impl Typing {
             }
             st.slots.resize(mark, zero[Slot]())
             st.active.resize(held, zero[Holding]())
+            self.release_effects(f, b, st, errors)
         } else if k == syntax.N_PROVIDE {
             held := st.active.len()
             i := 0usize
@@ -233,6 +234,7 @@ impl Typing {
         for edge in jumps.as_view() {
             if edge.stop { st.merge(f, self.symbols.as_view(), n, edge.path, errors, self.ownership_issues) }
         }
+        if cond == 0usize { self.release_effects(f, iter, st, errors) }
     }
 
     func loop_paths(edit self, f: view[Unit], n: usize, st: view[Flow], first: usize, second: usize, nested: bool, sharing: bool, jumps: edit[Vec[LoopExit]], errors: edit[Diagnostics]) {
@@ -246,6 +248,7 @@ impl Typing {
                 if sharing { hold = LOOP_VIEW }
                 self.freeze(f, body, iter, iter, hold, st.active.len(), errors)
             }
+            self.node_effects(f, n, iter, body, st.active.len(), errors)
         }
         self.flow_statement(f, f.ast.child(n, 1usize), body, jumps, errors)
         jumps.push(LoopExit { stop: false, path: body })
@@ -326,5 +329,6 @@ impl Typing {
         }
         st.dead = true
         st.merge(f, self.symbols.as_view(), n, joined, errors, self.ownership_issues)
+        self.release_effects(f, subject, st, errors)
     }
 }

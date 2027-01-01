@@ -157,6 +157,9 @@ impl CheckCache {
         // A changed graph needs complete type facts when lowered for
         // budgets, capabilities or target availability checks.
         if g.freestanding || wasm_target(cfg.target.as_view()) || g.allowed.len() != 0usize { return }
+        // A callee's body can conflict with a borrow in another module.
+        // The key of the complete graph still covers every source.
+        if g.has_globals() { return }
         lib := str.String.new()
         for f in g.files.as_view() {
             if f.standard {

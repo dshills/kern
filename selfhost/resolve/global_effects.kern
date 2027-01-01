@@ -1,0 +1,742 @@
+// A function can reach a thread_local by name as well as through its
+// arguments. Record the places each body can access on its own thread,
+// so a call can be compared with every borrow live at the call site.
+// A spawned callback sees its worker's own instances and adds nothing.
+module resolve
+import "std/str"
+import "syntax"
+
+// Syntax nodes and types stay far below this. A larger path refers to a
+// recorded access, whose own syntax can belong to a different file.
+const EFFECT_PATH: usize = 1073741824usize
+
+// Calls name their target by graph node: a function, a method, a closure
+// literal, a constant or a parameter that holds one. An indirect call
+// through any other expression names its function type above these.
+const VALUES_OF: usize = EFFECT_PATH
+
+struct GlobalAccess nocopy { root: usize; write: bool; parts: Vec[LoanPart] }
+struct FunctionValue { target: usize; ty: usize }
+struct ValueFlow { param: usize; target: usize }
+struct PointerCall { ty: usize; body: usize }
+
+// Keep the direct facts apart from uses, which also contains everything
+// reached through calls. Warm checks compare an edit with the former.
+struct BodyEffects nocopy {
+    direct: Vec[usize]
+    calls: Vec[usize]
+    values: Vec[FunctionValue] // functions and closures used as values
+    flows: Vec[ValueFlow] // the values this body passes to parameters
+    params: Vec[usize] // graph nodes, including self
+    callers: Vec[usize]
+    uses: Vec[usize]
+}
+
+struct GlobalEffects nocopy {
+    present: bool
+    ready: bool
+    dead: bool // walking statements that cannot run
+    nodes: Vec[usize] // graph node to one-based body
+    scopes: Vec[usize] // declaration ID to graph node
+    bodies: Vec[BodyEffects]
+    accesses: Vec[GlobalAccess]
+    pointers: Vec[PointerCall]
+}
+
+func new_body_effects() -> BodyEffects {
+    return BodyEffects { direct: Vec[usize].new(), calls: Vec[usize].new(), values: Vec[FunctionValue].new(),
+        flows: Vec[ValueFlow].new(), params: Vec[usize].new(), callers: Vec[usize].new(), uses: Vec[usize].new() }
+}
+
+func new_global_effects() -> GlobalEffects {
+    return GlobalEffects { present: false, ready: false, dead: false, nodes: Vec[usize].new(), scopes: Vec[usize].new(),
+        bodies: Vec[BodyEffects].new(), accesses: Vec[GlobalAccess].new(), pointers: Vec[PointerCall].new() }
+}
+
+func add_once(list: edit[Vec[usize]], x: usize) {
+    for prev in list.as_view() { if prev == x { return } }
+    list.push(x)
+}
+
+func same_members(a: view[]usize, b: view[]usize) -> bool {
+    if len(a) != len(b) { return false }
+    for x in a {
+        found := false
+        for y in b { if x == y { found = true; break } }
+        if !found { return false }
+    }
+    return true
+}
+
+func same_part(a: LoanPart, b: LoanPart) -> bool {
+    return a.kind == b.kind && a.field == b.field && a.span.known == b.span.known && a.span.lo == b.span.lo && a.span.hi == b.span.hi
+}
+
+impl BodyEffects {
+    func add_value(edit self, v: FunctionValue) {
+        for prev in self.values.as_view() { if prev == v { return } }
+        self.values.push(v)
+    }
+
+    func add_flow(edit self, v: ValueFlow) {
+        for prev in self.flows.as_view() { if prev == v { return } }
+        self.flows.push(v)
+    }
+
+    func same(view self, old: view[BodyEffects]) -> bool {
+        if !same_members(self.direct.as_view(), old.direct.as_view()) || !same_members(self.calls.as_view(), old.calls.as_view()) ||
+            self.values.len() != old.values.len() || self.flows.len() != old.flows.len() { return false }
+        for a in self.values.as_view() {
+            found := false
+            for b in old.values.as_view() { if a == b { found = true; break } }
+            if !found { return false }
+        }
+        for a in self.flows.as_view() {
+            found := false
+            for b in old.flows.as_view() { if a == b { found = true; break } }
+            if !found { return false }
+        }
+        return true
+    }
+}
+
+impl GlobalEffects {
+    func access(edit self, root: usize, write: bool, parts: own Vec[LoanPart]) -> usize {
+        for i in 0usize..self.accesses.len() {
+            with a := self.accesses.get(i) {
+                if a.root != root || a.write != write || a.parts.len() != parts.len() { continue }
+                same := true
+                for j in 0usize..parts.len() {
+                    if !same_part(a.parts.as_view()[j], parts.as_view()[j]) { same = false; break }
+                }
+                if same { return i }
+            }
+        }
+        self.accesses.push(GlobalAccess { root: root, write: write, parts: parts })
+        return self.accesses.len() - 1usize
+    }
+
+    // One-based body of a call's target, or zero if it cannot name any.
+    func target(view self, call: usize) -> usize {
+        if call < VALUES_OF {
+            // Literals in a cached check's own bodies are past the table.
+            if call >= self.nodes.len() { return 0usize }
+            return self.nodes.as_view()[call]
+        }
+        for p in self.pointers.as_view() { if p.ty == call - VALUES_OF { return p.body } }
+        return 0usize
+    }
+
+    func pointer_body(edit self, ty: usize) -> usize {
+        found := self.target(VALUES_OF + ty)
+        if found != 0usize { return found }
+        self.bodies.push(new_body_effects())
+        self.pointers.push(PointerCall { ty: ty, body: self.bodies.len() })
+        return self.bodies.len()
+    }
+
+    func add_caller(edit self, callee: usize, caller: usize) {
+        if callee != 0usize { add_once(self.bodies.at(callee - 1usize).callers, caller - 1usize) }
+    }
+
+    // Visit each caller once per access. Recursive groups terminate
+    // here, and a function no access reaches costs nothing at its calls.
+    func spread(edit self) {
+        seen := Vec[usize].new()
+        seen.resize(self.bodies.len(), 0usize)
+        work := Vec[usize].new()
+        for i in 0usize..self.accesses.len() {
+            for j in 0usize..self.bodies.len() {
+                for x in self.bodies.get(j).direct.as_view() { if x == i { work.push(j); break } }
+            }
+            while work.len() != 0usize {
+                match work.pop() {
+                    None => break
+                    Some(at) => {
+                        if seen.as_view()[at] == i + 1usize { continue }
+                        with mark := seen.at(at) { mark = i + 1usize }
+                        with body := self.bodies.at(at) {
+                            body.uses.push(i)
+                            work.extend(body.callers.as_view())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Graph {
+    func has_globals(view self) -> bool {
+        for f in self.files.as_view() {
+            list := f.ast.declarations()
+            for i in 0usize..f.ast.child_count(list) {
+                if f.ast.kind(f.ast.child(list, i)) == syntax.N_GLOBAL { return true }
+            }
+        }
+        return false
+    }
+
+    // The verdict on an unchanged caller depends on what its callees can
+    // access. Without a retained summary, check every body again.
+    func complete_effects(edit self) {
+        if !self.has_globals() { return }
+        for f in self.files.as_edit() { f.partial = false }
+    }
+}
+
+// A callee does not know which function its own parameter, or which
+// method its own type parameter, stands for. Checks inside the body must
+// allow for every one (inside). Its summary leaves them out, since each
+// caller adds the values and types it passes.
+impl Typing {
+    func release_target(view self, accessor: usize, dst: edit[Vec[usize]]) {
+        for i in 0usize..self.releases.len() {
+            target := self.releases.as_view()[i]
+            if target.accessor == accessor { add_once(dst, target.scope) }
+        }
+    }
+
+    // All implementations of an interface can be behind an open type.
+    func implementations(view self, iface: usize, name: view[]u8, dst: edit[Vec[usize]]) {
+        for i in 0usize..self.impls.len() {
+            pair := self.impls.as_view()[i]
+            if pair.iface != iface { continue }
+            m := self.member_index(pair.owner, name, syntax.N_FUNC)
+            if m != self.members.len() { add_once(dst, self.members.get(m).scope) }
+        }
+    }
+
+    // The methods generic code can call on an argument through the bounds
+    // of its parameter, including those on the argument's own arguments.
+    func bound_targets(view self, variable: usize, actual: usize, scope: usize, inside: bool, depth: usize, dst: edit[Vec[usize]]) {
+        t := self.shape(actual)
+        if depth == 0usize || actual == 0usize { return }
+        if t.tag == ARRAY { self.bound_targets(variable, t.a, scope, inside, depth, dst); return }
+        for i in 0usize..self.bounds.len() {
+            b := self.bounds.as_view()[i]
+            if b.variable != variable || b.iface == 0usize || (b.scope != 0usize && b.scope != scope) { continue }
+            cursor := self.first_member(b.iface)
+            while cursor != 0usize {
+                at := self.advance_member(cursor)
+                if self.members.get(at).kind != syntax.N_FUNC { continue }
+                name := str.String.from(self.members.get(at).name.as_view())
+                if t.tag == PARAM {
+                    if inside { self.implementations(b.iface, name.as_view(), dst) }
+                    continue
+                }
+                m := self.member_index(self.owner_key(actual), name.as_view(), syntax.N_FUNC)
+                if m == self.members.len() { continue }
+                add_once(dst, self.members.get(m).scope)
+                self.list_targets(self.members.get(m).pattern, t.a, self.members.get(m).scope, inside, depth - 1usize, dst)
+            }
+        }
+        if t.tag == NAMED { self.list_targets(self.symbols.as_view()[t.key].params, t.a, 0usize, inside, depth - 1usize, dst) }
+    }
+
+    func list_targets(view self, variables: usize, actuals: usize, scope: usize, inside: bool, depth: usize, dst: edit[Vec[usize]]) {
+        v := variables
+        a := actuals
+        while v != 0usize && a != 0usize {
+            self.bound_targets(self.shape(v).a, self.shape(a).a, scope, inside, depth, dst)
+            v = self.shape(v).b
+            a = self.shape(a).b
+        }
+    }
+
+    // A declared function with its type arguments. Returns any arguments
+    // left over. Nesting past the depth limit would need another bound
+    // at every level to matter.
+    func instance_targets(view self, scope: usize, vars: usize, arguments: usize, inside: bool, dst: edit[Vec[usize]]) -> usize {
+        add_once(dst, scope)
+        tail := arguments
+        v := vars
+        while v != 0usize && tail != 0usize {
+            self.bound_targets(self.shape(v).a, self.shape(tail).a, scope, inside, 8usize, dst)
+            v = self.shape(v).b
+            tail = self.shape(tail).b
+        }
+        return tail
+    }
+
+    // Take the one-based member index a call records.
+    func method_targets(view self, method: usize, owner: usize, arguments: usize, inside: bool, dst: edit[Vec[usize]]) {
+        at := method - 1usize
+        scope := self.members.get(at).scope
+        tail := self.instance_targets(scope, self.members.get(at).params, arguments, inside, dst)
+        // A static call can infer its owner. Those arguments come last.
+        actuals := self.shape(owner).a
+        if actuals == 0usize { actuals = tail }
+        self.list_targets(self.members.get(at).pattern, actuals, scope, inside, 8usize, dst)
+    }
+
+    func member_targets(view self, owner: usize, name: view[]u8, inside: bool, dst: edit[Vec[usize]]) {
+        i := self.member_index(self.owner_key(owner), name, syntax.N_FUNC)
+        if i != self.members.len() { self.method_targets(i + 1usize, owner, 0usize, inside, dst) }
+    }
+
+    func named_function(view self, f: view[Unit], n: usize) -> bool {
+        k := f.ast.kind(n)
+        if k != syntax.N_IDENT && k != syntax.N_FIELDX && k != syntax.N_INDEX { return false }
+        if self.shape(self.fact(n)).tag != FUNCTION { return false }
+        return self.call_modes.read(self.offset + n).method != 0usize || self.symbol(self.call_name(f, n)).kind == syntax.N_FUNC
+    }
+
+    // What calling a function value can run.
+    func value_targets(view self, f: view[Unit], expr: usize, inside: bool, dst: edit[Vec[usize]]) {
+        n := ungroup(f, expr)
+        if f.ast.kind(n) == syntax.N_CLOSURE { add_once(dst, self.offset + n); return }
+        if self.named_function(f, n) {
+            mode := self.call_modes.read(self.offset + n)
+            if mode.method != 0usize {
+                self.method_targets(mode.method, mode.owner, mode.arguments, inside, dst)
+                return
+            }
+            id := self.id(self.call_name(f, n))
+            tail := self.instance_targets(self.effects.scopes.as_view()[id], self.symbols.as_view()[id].params, mode.arguments, inside, dst)
+            return
+        }
+        if f.ast.kind(n) == syntax.N_IDENT && self.symbol(n).kind == syntax.N_PARAM {
+            id := self.id(n)
+            if id < self.effects.scopes.len() && self.effects.target(self.effects.scopes.as_view()[id]) != 0usize {
+                if inside { add_once(dst, self.effects.scopes.as_view()[id]) }
+                return
+            }
+        }
+        ty := self.value(self.fact(n))
+        if self.shape(ty).tag == FUNCTION { add_once(dst, VALUES_OF + ty) }
+    }
+
+    // The declarations a single node can run on this thread. Written
+    // closures are left out. They are checked where they are written.
+    func node_calls(view self, f: view[Unit], n: usize, inside: bool, dst: edit[Vec[usize]]) {
+        k := f.ast.kind(n)
+        if k == syntax.N_IDENT || (k == syntax.N_FIELDX && self.qualified_place(f, n)) {
+            // A constant's initializer runs again at every use.
+            if self.symbol(n).kind == syntax.N_CONST { add_once(dst, self.effects.scopes.as_view()[self.id(n)]) }
+            return
+        }
+        if k == syntax.N_FOR {
+            iter := f.ast.child(n, 0usize)
+            if f.ast.kind(iter) == syntax.N_RANGE { return }
+            seq := self.value(self.fact(iter))
+            if self.shape(seq).tag != NAMED { return }
+            self.member_targets(seq, "cursor_first", inside, dst)
+            self.member_targets(seq, "cursor_next", inside, dst)
+            self.member_targets(seq, "cursor_end", inside, dst)
+            if len(f.ast.second(n)) != 0usize {
+                self.member_targets(seq, "cursor_entry", inside, dst)
+                self.member_targets(seq, "cursor_entry_mut", inside, dst)
+            } else {
+                self.member_targets(seq, "cursor_get", inside, dst)
+                self.member_targets(seq, "cursor_get_mut", inside, dst)
+            }
+            return
+        }
+        if k != syntax.N_CALL { return }
+        call := self.call_modes.read(self.offset + n)
+        if call.variant || call.spawn { return }
+        callee := f.ast.child(n, 0usize)
+        name := self.call_name(f, callee)
+        need := 0usize
+        if call.method != 0usize {
+            self.method_targets(call.method, call.owner, call.arguments, inside, dst)
+            if call.releases { self.release_target(self.members.get(call.method - 1usize).scope, dst) }
+            need = self.members.get(call.method - 1usize).needs_head
+        } else if call.owner != 0usize && self.shape(call.owner).tag == PARAM {
+            if inside {
+                // Specialization picks the implementation.
+                method := str.String.from(f.ast.spelling(applied_name(f, callee)))
+                for i in 0usize..self.bounds.len() {
+                    b := self.bounds.as_view()[i]
+                    if b.variable == call.owner && b.iface != 0usize { self.implementations(b.iface, method.as_view(), dst) }
+                }
+            }
+        } else if self.symbol(name).kind == syntax.N_FUNC {
+            sym := self.symbol(name)
+            scope := self.effects.scopes.as_view()[self.id(name)]
+            tail := self.instance_targets(scope, sym.params, call.arguments, inside, dst)
+            if call.releases { self.release_target(scope, dst) }
+            need = sym.needs_head
+        } else { self.value_targets(f, callee, inside, dst) }
+        // A provider's methods run through the callee's hidden parameter.
+        for j in 0usize..call.provider_count {
+            if need == 0usize { break }
+            binding := self.cap_uses.as_view()[call.provider_start + j].binding
+            self.bound_targets(self.symbols.as_view()[need].ty, self.symbols.as_view()[binding].ty, 0usize, inside, 8usize, dst)
+            need = self.symbols.as_view()[need].next_need
+        }
+        args := f.ast.child(n, 1usize)
+        for i in 0usize..f.ast.child_count(args) {
+            x := ungroup(f, f.ast.child(f.ast.child(args, i), 0usize))
+            if f.ast.kind(x) == syntax.N_CLOSURE || self.shape(self.value(self.fact(x))).tag != FUNCTION { continue }
+            self.value_targets(f, x, inside, dst)
+        }
+    }
+
+    // Each argument of function type becomes one of the values of the
+    // parameter it is passed to, on whichever thread the callee runs.
+    func value_flows(view self, f: view[Unit], n: usize, dst: edit[BodyEffects]) {
+        call := self.call_modes.read(self.offset + n)
+        args := f.ast.child(n, 1usize)
+        target := 0usize
+        first := 0usize
+        skip := 0usize
+        if call.spawn {
+            if f.ast.child_count(args) == 0usize { return }
+            direct := Vec[usize].new()
+            callback := ungroup(f, f.ast.child(f.ast.child(args, 0usize), 0usize))
+            if !self.named_function(f, callback) { return }
+            self.value_targets(f, callback, false, direct)
+            target = direct.as_view()[0usize]
+            first = 1usize
+        } else if call.method != 0usize {
+            target = self.members.get(call.method - 1usize).scope
+            if call.receiver != 0u8 { skip = 1usize }
+        } else {
+            name := self.call_name(f, f.ast.child(n, 0usize))
+            if self.symbol(name).kind != syntax.N_FUNC { return }
+            target = self.effects.scopes.as_view()[self.id(name)]
+        }
+        slot := self.effects.target(target)
+        if slot == 0usize { return }
+        for i in first..f.ast.child_count(args) {
+            at := i - first + skip
+            if at >= self.effects.bodies.get(slot - 1usize).params.len() { return }
+            param := self.effects.bodies.get(slot - 1usize).params.as_view()[at]
+            if self.effects.target(param) == 0usize { continue }
+            values := Vec[usize].new()
+            self.value_targets(f, f.ast.child(f.ast.child(args, i), 0usize), true, values)
+            for v in values.as_view() { dst.add_flow(ValueFlow { param: param, target: v }) }
+        }
+    }
+
+    func body_calls(edit self, f: view[Unit], n: usize, inside: bool, dst: edit[BodyEffects]) {
+        if n == 0usize { return }
+        self.node_calls(f, n, inside, dst.calls)
+        k := f.ast.kind(n)
+        if k == syntax.N_CLOSURE || self.named_function(f, n) {
+            values := Vec[usize].new()
+            self.value_targets(f, n, true, values)
+            for v in values.as_view() { dst.add_value(FunctionValue { target: v, ty: self.fact(n) }) }
+            if k != syntax.N_CLOSURE { return }
+            self.closure_body(f, n)
+        }
+        if k == syntax.N_CALL {
+            self.value_flows(f, n, dst)
+            // A direct callee is not used as a value, nor is the function
+            // a worker runs. A receiver can contain calls of its own.
+            callee := f.ast.child(n, 0usize)
+            call := self.call_modes.read(self.offset + n)
+            if call.spawn || self.named_function(f, callee) || call.owner != 0usize {
+                base := applied_name(f, callee)
+                if f.ast.kind(base) == syntax.N_FIELDX { self.body_calls(f, f.ast.child(base, 0usize), inside, dst) }
+            } else { self.body_calls(f, callee, inside, dst) }
+            args := f.ast.child(n, 1usize)
+            for i in 0usize..f.ast.child_count(args) {
+                x := f.ast.child(f.ast.child(args, i), 0usize)
+                if i == 0usize && call.spawn && self.named_function(f, ungroup(f, x)) { continue }
+                self.body_calls(f, x, inside, dst)
+            }
+            return
+        }
+        for i in 0usize..f.ast.child_count(n) {
+            self.body_calls(f, f.ast.child(n, i), inside, dst)
+            if self.leaves_block(f, k, f.ast.child(n, i)) { return }
+        }
+    }
+
+    // A literal is also the body its callee runs. It keeps the enclosing
+    // function's parameters, which that callee's callers do not pass.
+    func closure_body(edit self, f: view[Unit], n: usize) {
+        node := self.offset + n
+        if node >= self.effects.nodes.len() || self.effects.nodes.as_view()[node] != 0usize { return }
+        // Reserve the slot first. Nested literals add bodies of their own.
+        self.effects.bodies.push(new_body_effects())
+        slot := self.effects.bodies.len()
+        with x := self.effects.nodes.at(node) { x = slot }
+        dst := new_body_effects()
+        for i in 1usize..f.ast.child_count(n) { self.body_calls(f, f.ast.child(n, i), true, dst) }
+        self.direct_effects(f, n, dst)
+        with body := self.effects.bodies.at(slot - 1usize) { body = dst }
+    }
+
+    // Reuse the closure walk, with the whole body as the literal. It
+    // already follows aliases, access constants and edits to their place.
+    func direct_effects(edit self, f: view[Unit], body: usize, dst: edit[BodyEffects]) {
+        ignored := new_diagnostics()
+        live := Vec[Borrow].new()
+        self.captures(f, body, body, 0usize, live, ignored)
+        for b in live.as_view() {
+            if self.symbols.as_view()[b.id].kind != syntax.N_GLOBAL { continue }
+            parts := self.loan_path(f, b.expr)
+            add_once(dst.direct, self.effects.access(b.id, b.mutable, parts))
+        }
+    }
+
+    func body_effects(edit self, f: view[Unit], n: usize) -> BodyEffects {
+        dst := new_body_effects()
+        k := f.ast.kind(n)
+        body := f.ast.child(n, 5usize)
+        if k == syntax.N_DESTRUCTOR { body = f.ast.child(n, 0usize) }
+        if k == syntax.N_CONST { body = f.ast.child(n, 1usize) }
+        self.body_calls(f, body, false, dst)
+        // Uses of an access constant record its path with their own mode.
+        if k != syntax.N_CONST && body != 0usize { self.direct_effects(f, body, dst) }
+        return dst
+    }
+
+    func declare_effects(edit self, f: view[Unit], list: usize) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.declare_effects(f, f.ast.child(n, 3usize))
+                if f.ast.child(n, 4usize) != 0usize { self.declare_body(f.ast.child(n, 4usize)) }
+            } else if k == syntax.N_CONST || k == syntax.N_FUNC {
+                self.declare_body(n)
+                slot := self.effects.bodies.len()
+                if k == syntax.N_CONST { continue }
+                params := f.ast.child(n, 2usize)
+                for j in 0usize..f.ast.child_count(params) {
+                    param := f.ast.child(params, j)
+                    self.effects.bodies.at(slot - 1usize).params.push(self.offset + param)
+                    // Only a parameter passed by value has the caller's function.
+                    sym := self.symbol(param)
+                    if sym.convention == 0usize && self.shape(sym.ty).tag == FUNCTION { self.declare_body(param) }
+                }
+            }
+        }
+    }
+
+    func declare_body(edit self, n: usize) {
+        self.effects.bodies.push(new_body_effects())
+        slot := self.effects.bodies.len()
+        with x := self.effects.nodes.at(self.offset + n) { x = slot }
+    }
+
+    func collect_effects(edit self, f: view[Unit], list: usize) {
+        for i in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, i)
+            k := f.ast.kind(n)
+            if k == syntax.N_IMPL {
+                self.collect_effects(f, f.ast.child(n, 3usize))
+                if f.ast.child(n, 4usize) != 0usize { self.collect_body(f, f.ast.child(n, 4usize)) }
+            } else if k == syntax.N_CONST || k == syntax.N_FUNC { self.collect_body(f, n) }
+        }
+    }
+
+    func collect_body(edit self, f: view[Unit], n: usize) {
+        // Editor queries can leave out bodies. They have no facts.
+        if !f.check_body(n) { return }
+        next := self.body_effects(f, n)
+        slot := self.effects.target(self.offset + n)
+        with body := self.effects.bodies.at(slot - 1usize) {
+            next.params = take(body.params)
+            body = next
+        }
+    }
+
+    func build_effects(edit self, g: view[Graph], idx: view[Index]) {
+        if !g.has_globals() { return }
+        self.effects = new_global_effects()
+        self.effects.present = true
+        self.effects.nodes.resize(self.ids.len(), 0usize)
+        self.effects.scopes.resize(self.symbols.len(), 0usize)
+        for i in 0usize..idx.decls.len() {
+            at := idx.decls.as_view()[i].at
+            with x := self.effects.scopes.at(i + 1usize) { x = self.offsets.as_view()[at.file] + at.node }
+        }
+        // Calls refer to parameters of later functions, so declare all
+        // bodies before reading the first one.
+        for i in 0usize..g.files.len() {
+            self.offset = self.offsets.as_view()[i]
+            with f := g.files.get(i) { self.declare_effects(f, f.ast.declarations()) }
+        }
+        for i in 0usize..g.files.len() {
+            self.offset = self.offsets.as_view()[i]
+            with f := g.files.get(i) { self.collect_effects(f, f.ast.declarations()) }
+        }
+        self.link_effects()
+    }
+
+    // Generic code can store or call a pointer whose type still contains
+    // parameters. Match those with every value of the same arity.
+    func value_matches(view self, want: usize, got: usize) -> bool {
+        if want == got { return true }
+        a := self.shape(want)
+        b := self.shape(got)
+        return a.key == b.key && self.count(a.a) == self.count(b.a) && (self.uses_parameter(want) || self.uses_parameter(got))
+    }
+
+    func link_effects(edit self) {
+        fx := replace(self.effects, new_global_effects())
+        // A function called through a value or a bound hides its callers'
+        // arguments. Its parameters can then hold anything of their type.
+        hidden := Vec[bool].new()
+        hidden.resize(fx.bodies.len(), false)
+        for i in 0usize..fx.bodies.len() {
+            for j in 0usize..fx.bodies.get(i).values.len() {
+                v := fx.bodies.get(i).values.as_view()[j]
+                slot := fx.target(v.target)
+                if v.target < VALUES_OF && slot != 0usize { with flag := hidden.at(slot - 1usize) { flag = true } }
+            }
+        }
+        for i in 0usize..self.impls.len() {
+            pair := self.impls.as_view()[i]
+            cursor := self.first_member(pair.iface)
+            while cursor != 0usize {
+                at := self.advance_member(cursor)
+                m := self.member_index(pair.owner, self.members.get(at).name.as_view(), syntax.N_FUNC)
+                if m == self.members.len() { continue }
+                slot := fx.target(self.members.get(m).scope)
+                if slot != 0usize { with flag := hidden.at(slot - 1usize) { flag = true } }
+            }
+        }
+        for i in 0usize..hidden.len() {
+            if !hidden.as_view()[i] { continue }
+            for j in 0usize..fx.bodies.get(i).params.len() {
+                slot := fx.target(fx.bodies.get(i).params.as_view()[j])
+                if slot == 0usize { continue }
+                values := fx.pointer_body(self.facts.as_view()[fx.bodies.get(i).params.as_view()[j]])
+                fx.add_caller(values, slot)
+            }
+        }
+        for i in 0usize..hidden.len() {
+            for j in 0usize..fx.bodies.get(i).calls.len() {
+                call := fx.bodies.get(i).calls.as_view()[j]
+                if call >= VALUES_OF { ready := fx.pointer_body(call - VALUES_OF) }
+                fx.add_caller(fx.target(call), i + 1usize)
+            }
+            for j in 0usize..fx.bodies.get(i).flows.len() {
+                v := fx.bodies.get(i).flows.as_view()[j]
+                if v.target >= VALUES_OF { ready := fx.pointer_body(v.target - VALUES_OF) }
+                fx.add_caller(fx.target(v.target), fx.target(v.param))
+            }
+        }
+        for i in 0usize..hidden.len() {
+            for j in 0usize..fx.bodies.get(i).values.len() {
+                v := fx.bodies.get(i).values.as_view()[j]
+                for k in 0usize..fx.pointers.len() {
+                    p := fx.pointers.as_view()[k]
+                    if self.value_matches(p.ty, v.ty) { fx.add_caller(fx.target(v.target), p.body) }
+                }
+            }
+        }
+        fx.spread()
+        self.effects = fx
+    }
+
+    // A warm edit keeps every summary valid when the changed body makes
+    // the same accesses and the same calls as the one it replaces. New
+    // closure literals always differ, since each has its own body.
+    func same_effects(edit self, f: view[Unit], n: usize, scope: usize) -> bool {
+        at := scope
+        if at == 0usize { at = self.effects.scopes.as_view()[self.id(n)] }
+        slot := self.effects.target(at)
+        if slot == 0usize { return true }
+        known := self.effects.accesses.len()
+        next := self.body_effects(f, n)
+        same := self.effects.accesses.len() == known && next.same(self.effects.bodies.get(slot - 1usize))
+        while self.effects.accesses.len() > known { dropped := self.effects.accesses.pop() }
+        return same
+    }
+}
+
+impl Typing {
+    // A binding that only reads leaves its place readable by name. Any
+    // other freeze, or an edit argument of this call, is exclusive. A
+    // closure argument borrows nothing until the callee runs it, and the
+    // callee is checked against each closure it can receive.
+    func effect_overlap(view self, f: view[Unit], st: view[Flow], use: usize, mark: usize) -> Overlap {
+        root := self.effects.accesses.get(use).root
+        write := self.effects.accesses.get(use).write
+        for i in 0usize..st.active.len() {
+            held := st.active.as_view()[i]
+            if held.closure { continue }
+            exclusive := held.write && !held.shared && (!held.reserved || i >= mark)
+            if held.root == root && (write || exclusive) && self.paths_overlap(f, held.path, EFFECT_PATH + use) {
+                return Overlap { found: true, binding: held.binding }
+            }
+        }
+        return zero[Overlap]()
+    }
+
+    func check_effects(view self, f: view[Unit], calls: view[]usize, site: usize, st: view[Flow], mark: usize, errors: edit[Diagnostics]) {
+        if errors.len() != 0usize { return }
+        for call in calls {
+            slot := self.effects.target(call)
+            if slot == 0usize { continue }
+            for i in 0usize..self.effects.bodies.get(slot - 1usize).uses.len() {
+                use := self.effects.bodies.get(slot - 1usize).uses.as_view()[i]
+                root := self.effects.accesses.get(use).root
+                write := self.effects.accesses.get(use).write
+                if st.loans.len() != 0usize && self.worker_conflict(f, st, root, EFFECT_PATH + use, write) {
+                    f.error(site, "ACC_CONFLICT", "call accesses a thread-local borrowed by a scoped worker", errors)
+                    return
+                }
+                overlap := self.effect_overlap(f, st, use, mark)
+                if overlap.found {
+                    self.conflict(f, site, overlap, "call accesses a thread-local that is already borrowed", errors)
+                    return
+                }
+            }
+        }
+    }
+
+    func node_effects(view self, f: view[Unit], n: usize, site: usize, st: view[Flow], mark: usize, errors: edit[Diagnostics]) {
+        if !self.effects.ready { return }
+        calls := Vec[usize].new()
+        self.node_calls(f, n, true, calls)
+        self.check_effects(f, calls.as_view(), site, st, mark, errors)
+    }
+
+    // A capability can lend a thread-local to the callee for the call.
+    func call_effects(view self, f: view[Unit], n: usize, st: edit[Flow], mark: usize, errors: edit[Diagnostics]) {
+        if !self.effects.ready { return }
+        call := self.call_modes.read(self.offset + n)
+        for j in 0usize..call.provider_count {
+            use := self.cap_uses.as_view()[call.provider_start + j]
+            local := self.symbols.as_view()[use.binding]
+            if self.symbols.as_view()[local.origin].kind != syntax.N_GLOBAL { continue }
+            st.active.push(Holding { root: local.origin, path: local.source, write: use.mode == 2usize, reserved: false, loop_view: false, shared: false, closure: false, binding: 0usize })
+        }
+        self.node_effects(f, n, n, st, mark, errors)
+    }
+
+    // The release of a bound access runs after the block, when workers
+    // started inside it can still hold the storage it names.
+    func release_effects(view self, f: view[Unit], subject: usize, st: view[Flow], errors: edit[Diagnostics]) {
+        if !self.effects.ready || st.dead { return }
+        calls := Vec[usize].new()
+        n := ungroup(f, subject)
+        while f.ast.kind(n) == syntax.N_CALL && self.access_result(self.fact(n)) {
+            call := self.call_modes.read(self.offset + n)
+            if call.releases {
+                scope := 0usize
+                if call.method != 0usize { scope = self.members.get(call.method - 1usize).scope } else {
+                    scope = self.effects.scopes.as_view()[self.id(self.call_name(f, f.ast.child(n, 0usize)))]
+                }
+                self.release_target(scope, calls)
+            }
+            n = ungroup(f, self.projection_source(f, n))
+        }
+        self.check_effects(f, calls.as_view(), subject, st, st.active.len(), errors)
+    }
+
+    // A callback borrows everything its calls can reach, like a name
+    // written in the callback itself.
+    func effect_captures(view self, f: view[Unit], literal: usize, n: usize, live: edit[Vec[Borrow]]) {
+        calls := Vec[usize].new()
+        self.node_calls(f, n, true, calls)
+        for call in calls.as_view() {
+            slot := self.effects.target(call)
+            if slot == 0usize { continue }
+            for use in self.effects.bodies.get(slot - 1usize).uses.as_view() {
+                with a := self.effects.accesses.get(use) {
+                    live.push(Borrow { id: a.root, site: literal, expr: EFFECT_PATH + use, mutable: a.write, captured: true })
+                }
+            }
+        }
+    }
+}

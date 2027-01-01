@@ -304,7 +304,7 @@ impl Graph {
     }
 
     func isolated_function(edit self) -> bool {
-        if self.files.len() != self.prior.len() || self.reused == 0usize { return false }
+        if self.files.len() != self.prior.len() || self.reused == 0usize || self.has_globals() { return false }
         ignored := Vec[usize].new()
         name := str.String.new()
         retained := 0usize

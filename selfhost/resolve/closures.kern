@@ -223,12 +223,13 @@ impl Typing {
     // so other fields and disjoint literal intervals remain independent.
     func capture_place(edit self, f: view[Unit], literal: usize, n: usize, mode: usize, place: usize, live: edit[Vec[Borrow]], errors: edit[Diagnostics]) {
         if n == 0usize { return }
+        if self.effects.ready && !self.effects.dead { self.effect_captures(f, literal, n, live) }
         k := f.ast.kind(n)
         if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.qualified_place(f, n)) {
             id := self.id(n)
             if self.symbols.as_view()[id].kind == syntax.N_GLOBAL || self.symbols.as_view()[id].kind == syntax.N_CONST {
                 root := self.constant_root(id)
-                if self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
+                if self.symbols.as_view()[root].kind == syntax.N_GLOBAL && !self.effects.dead {
                     write := mode == 2usize || mode == 4usize || k == syntax.N_MOVE || k == syntax.N_DROP
                     live.push(Borrow { id: root, site: literal, expr: place, mutable: write, captured: true })
                 }
@@ -259,6 +260,9 @@ impl Typing {
             }
             return
         }
+        // Locals are captured even by statements that cannot run. Accesses
+        // by name happen only when they do, as in the ownership pass.
+        outer := self.effects.dead
         i := 0usize
         while i < f.ast.child_count(n) {
             child_mode := 0usize
@@ -271,7 +275,9 @@ impl Typing {
             path := child
             if i == 0usize && (k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX) { path = place }
             self.capture_place(f, literal, child, child_mode, path, live, errors)
+            if self.leaves_block(f, k, child) { self.effects.dead = true }
             i = i + 1usize
         }
+        self.effects.dead = outer
     }
 }

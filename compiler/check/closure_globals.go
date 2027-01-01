@@ -11,22 +11,31 @@ import (
 // or through an access constant. Its caller must still see those accesses
 // (Rule 5.4.4). Keep each path, so that constant ranges that are disjoint
 // from the other arguments stay usable inside the closure.
-func (f *fn) noteGlobal(pl place, kind accKind, pos ast.Pos) {
-	if f.parent == nil || pl.root == nil || pl.root.Kind != resolve.SymGlobal {
+func (f *fn) noteGlobal(pl place, kind accKind, pos ast.Pos, callee string) {
+	if f.parent == nil && f.graphNode == nil || pl.root == nil || pl.root.Kind != resolve.SymGlobal {
 		return
 	}
 	if kind != accView {
 		kind = accEdit
+	}
+	if f.graphNode != nil {
+		f.graphNode.add(&access{pl: pl, kind: kind, pos: pos})
+	}
+	if f.parent == nil {
+		return
 	}
 	for _, g := range f.globals {
 		if g.pl.root == pl.root && slices.Equal(g.pl.path, pl.path) {
 			if kind == accEdit {
 				g.kind = accEdit
 			}
+			if callee == "" {
+				g.callee = "" // the body itself also reaches the place
+			}
 			return
 		}
 	}
-	f.globals = append(f.globals, &access{pl: pl, kind: kind, pos: pos})
+	f.globals = append(f.globals, &access{pl: pl, kind: kind, pos: pos, callee: callee})
 }
 
 // globalAccs opens the accesses a closure's body makes to thread_locals for
@@ -39,7 +48,7 @@ func (f *fn) globalAccs(cl *ast.ClosureExpr, globals []*access) []*access {
 	start := f.tick()
 	accs := make([]*access, len(globals))
 	for i, g := range globals {
-		accs[i] = &access{pl: g.pl, kind: g.kind, start: start, end: forever, pos: cl.Pos, closure: cl}
+		accs[i] = &access{pl: g.pl, kind: g.kind, start: start, end: forever, pos: cl.Pos, closure: cl, callee: g.callee}
 	}
 	f.accs = append(f.accs, accs...)
 	return accs
@@ -53,11 +62,18 @@ func (f *fn) noteMatch(s *ast.Match, r *result) {
 	}
 	kind := accView
 	for _, arm := range s.Arms {
-		for i := range arm.BindPos {
-			if sym := f.c.info.Decls[&arm.BindPos[i]]; sym != nil && sym.Kind == resolve.SymAccess && sym.Conv == ast.ConvEdit {
-				kind = accEdit
-			}
+		if armEdits(f.c.info, arm) {
+			kind = accEdit
 		}
 	}
-	f.noteGlobal(r.pl, kind, s.Subject.Span())
+	f.noteGlobal(r.pl, kind, s.Subject.Span(), "")
+}
+
+func armEdits(info *resolve.Info, arm *ast.Arm) bool {
+	for i := range arm.BindPos {
+		if sym := info.Decls[&arm.BindPos[i]]; sym != nil && sym.Kind == resolve.SymAccess && sym.Conv == ast.ConvEdit {
+			return true
+		}
+	}
+	return false
 }

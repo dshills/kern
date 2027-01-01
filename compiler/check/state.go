@@ -151,6 +151,11 @@ type access struct {
 	// closure is the closure argument whose body makes this access to a
 	// thread_local, or nil. Accesses of one closure never conflict here.
 	closure *ast.ClosureExpr
+	// callee is the function whose call makes this access to a
+	// thread_local by name, or "" (call_globals.go)
+	callee string
+	// readOnly marks the freeze of a binding that is only a view
+	readOnly bool
 }
 
 const forever = math.MaxInt32
