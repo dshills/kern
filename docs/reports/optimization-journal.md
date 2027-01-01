@@ -6030,3 +6030,33 @@ on Linux. The kawk, krg and generated executables stayed byte-identical
 per host. No general build speed claim. Both hosts passed backend tests,
 hosted inventory and bootstrap. Local lint passed and bootstrap and
 inventory passed again on f9c1bc7a with the updated pin.
+
+### Linux release worker and job caps (experiments only)
+
+Adapted the forked release helper to Ubuntu LLVM 18.1.3 in scratch.
+Eight alternating pairs after warmup on saved IR, object generation
+only. Median wall / aggregate CPU ms, Clang → worker.
+
+| Workload | Units | Wall | CPU |
+|---|---:|---:|---:|
+| krg | 9 | 183 → 193 | 1291 → 1168 |
+| kawk | 16 | 272 → 250 | 3125 → 2758 |
+| Generated scale 1 | 16 | 249 → 227 | 3502 → 3168 |
+
+All 41 disassemblies including relocations agreed. Objects differed.
+The first krg object lacked Clang's .llvm_addrsig section and matched
+only when Clang omitted it in a diagnostic comparison. Keep Clang's
+normal metadata. No Linux release worker integration or runtime claim.
+
+Also tested full release builds with the worker qualification snapshot,
+warm runtime and no app cache. Four rotating rounds after two warmups.
+All executable digests were stable per setting, and every generated
+checksum, kawk demo and krg search oracle passed. Median wall ms.
+
+| Host and job caps | Generated | kawk | krg |
+|---|---|---|---|
+| M4 worker 8/10/12/14 | 422/326/271/275 | 240/221/202/210 | 206/180/175/171 |
+| Linux Clang 8/10/12/16 | 503/462/345/290 | 328/350/309/296 | 205/205/216/219 |
+
+No default change. Reducing concurrency saved CPU but missed 250 ms
+on the generated build. krg used identical binaries at 10 and above.
