@@ -270,6 +270,20 @@ func rejects_uuid(s: view[]u8) -> bool {
     }
 }
 
+contract { requires "ptr addresses n readable bytes" }
+func parse_uuid_bytes(ptr: RawPtr[u8], n: usize) -> u32 {
+    unsafe {
+        with text := ptr_view_seq(ptr, n) {
+            match uuid.parse(text) {
+                Some(id) => return u32(id.version())
+                None => return 16u32
+            }
+        }
+    }
+}
+
+extern "C" func uuid_version(ptr: RawPtr[u8], n: usize) -> u32 { return parse_uuid_bytes(ptr, n) }
+
 extern "C" func uuid_check(hi: u64, lo: u64) -> u32 {
     z := uuid.nil()
     zf := z.format()
@@ -365,6 +379,7 @@ const lib = openLibrary(
     noise_signed: ["u64", "f64", "f64"],
     noise_lattice: ["u64", "i64", "i64"],
     spatial_check: ["f64", "f64", "f64", "f64"],
+    uuid_version: ["usize", "usize"],
     uuid_check: ["u64", "u64"],
   },
   arch,
@@ -383,6 +398,7 @@ const lib = openLibrary(
     noise_signed: "f64",
     noise_lattice: "f64",
     spatial_check: "u32",
+    uuid_version: "u32",
     uuid_check: "u32",
   },
 );
@@ -477,6 +493,24 @@ for (const [x, y, want] of [[edge, -edge, 0.3394749490829666], [-edge, edge, 0.8
   assert.equal(lib.call("noise_signed", 42n, x, y), 2 * want - 1, "noise_signed " + x);
 }
 assert.equal(lib.call("noise_lattice", 42n, -(2n ** 63n), 2n ** 63n - 1n), 0.6291304784433877, "noise_lattice i64");
+
+// Place the final digit at the end of linear memory. Mutate each byte
+// independently so the parser sees arbitrary host input in release builds.
+const word = arch === "wasm64" ? BigInt : Number;
+const text = "550E8400-e29b-41D4-a716-446655440000";
+const ptr = lib.reserve(65536) + word(65536 - text.length);
+const input = lib.view(ptr, text.length);
+input.set(new TextEncoder().encode(text));
+for (let i = 0; i < text.length; i++) {
+  for (let b = 0; b < 256; b++) {
+    input[i] = b;
+    const digit = String.fromCharCode(b);
+    const valid = text[i] === "-" ? digit === "-" : /[a-fA-F0-9]/.test(digit);
+    const expected = !valid ? 16 : i === 14 ? parseInt(digit, 16) : 4;
+    assert.equal(lib.call("uuid_version", ptr, word(text.length)), expected, "UUID byte " + i + " = " + b);
+  }
+  input[i] = text.charCodeAt(i);
+}
 
 for (const [hi, lo] of [
   [0n, 0n],

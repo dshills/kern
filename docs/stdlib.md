@@ -611,6 +611,9 @@ leading spaces.
 `Uuid.format` returns lowercase text. Use `from_slice` for 16 bytes in
 network order. All bit patterns are accepted. `version` reads the high
 nibble of byte six without validating the variant.
+For the same ordering as lowercase canonical text, compare the underlying
+bytes with `bytes.compare(a.as_bytes(), b.as_bytes())`. This avoids
+formatting either UUID.
 
 ## Scalar math and 3D geometry
 
