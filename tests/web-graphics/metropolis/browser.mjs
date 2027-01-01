@@ -15,7 +15,7 @@ async function test(browser, mode, suffix, touch, release) {
   const errors = [];
   page.on('pageerror',e=>errors.push(e.message));
   page.on('request',r=>{if(/^https?:/.test(r.url())) errors.push(r.url());});
-  const click = selector=>touch ? page.tap(selector) : page.click(selector);
+  const click = (selector, options)=>touch ? page.tap(selector, options) : page.click(selector, options);
   const ready = async()=>{
     await page.waitForFunction(()=>document.documentElement.dataset.ready || !document.querySelector('#failure').hidden);
     assert.equal(await page.locator('#failure p').textContent(),'');
@@ -136,8 +136,13 @@ async function test(browser, mode, suffix, touch, release) {
       await wait('seq',1);
       await click('#pause');
       await page.waitForFunction(()=>metro.host.stats.summary.tick>=2);
-      await click('#pause');
+      // With software rendering, dispatching input during continuous
+      // redraws can take longer than Playwright's default action timeout.
+      await click('#pause',{timeout:90000});
+      assert.equal(await page.getAttribute('#pause','aria-label'),'Resume');
       const tick = await page.evaluate(()=>metro.host.stats.summary.tick);
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+      assert.equal(await page.evaluate(()=>metro.host.stats.summary.tick),tick,'simulation advanced while paused');
       await click('#step');
       await wait('tick',tick+1);
       if (mode==='auto') {
