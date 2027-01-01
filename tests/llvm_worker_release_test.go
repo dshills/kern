@@ -33,15 +33,23 @@ func TestLLVMWorkerReleaseBatch(t *testing.T) {
 	invalidFeatures := ""
 	linux := runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && os.Getenv("KERN_LLVM_LINUX_RELEASE") == "1"
 	if linux {
-		if os.Getenv("KERN_LLVM_JEMALLOC") == "1" {
-			f, err := elf.Open(worker)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			libs, err := f.ImportedLibraries()
-			if err != nil || len(libs) == 0 || libs[0] != "libjemalloc.so.2" {
-				t.Fatalf("expected jemalloc first in worker dependencies, got %v (%v)", libs, err)
+		f, err := elf.Open(worker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		libs, err := f.ImportedLibraries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv("KERN_LLVM_JEMALLOC") == "1" && (len(libs) == 0 || libs[0] != "libjemalloc.so.2") {
+			t.Fatalf("expected jemalloc first in worker dependencies, got %v", libs)
+		}
+		if os.Getenv("KERN_LLVM_STATIC") == "1" {
+			for _, lib := range libs {
+				if strings.HasPrefix(lib, "libLLVM") {
+					t.Fatalf("static LLVM worker depends on %s", lib)
+				}
 			}
 		}
 		module, otherModule = otherModule, module

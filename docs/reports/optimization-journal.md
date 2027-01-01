@@ -7223,3 +7223,38 @@ Checks covered the generated checksum, field extraction and search.
 Held out the cost change. Both worker configurations regressed on krg,
 and generated remained above 250 ms. The instruction estimate was useful
 for screening candidates but failed to predict the krg result.
+
+### Linux LLVM linkage and line table experiments
+
+Escaped byte strings for large line tables reduced isolated parsing time
+in a Clang 23 proxy but failed to improve Ubuntu LLVM 18 clean builds.
+Sixteen pairs with identical executables, baseline to trial, yielded
+257.83 to 259.86 ms generated, 277.87 to 277.93 kawk and 205.91 to
+204.27 krg. Kept the existing emission.
+
+Linking native LLVM components into the worker is optional. The worker
+grew to about 51 MiB. On this Ryzen machine the first 12 rotating rounds
+gave an unusually low 181.03 ms krg median with static LLVM. A second
+16-round four-way rotation produced the following release wall times,
+with one warmup, warm runtime cache and no application cache. Each build
+used the same compiler and inputs within the rotation. All executables
+matched byte for byte and passed the checksum, extraction and search checks.
+
+| Workload (ms) | Shared | Static LLVM | Shared + jemalloc | Static LLVM + jemalloc |
+| --- | ---: | ---: | ---: | ---: |
+| Generated | 262.75 | 261.90 | 256.01 | 256.19 |
+| kawk | 278.00 | 273.98 | 270.74 | 265.45 |
+| krg | 206.66 | 202.11 | 203.15 | 196.78 |
+
+Using build.sh with both options, a direct 16-object batch matched all
+ELF bytes and reduced median worker time from 210.80 to 197.20 ms
+(12/12 pairs against shared system allocator). Missing-input cleanup
+and driver acceptance passed. Static archives came from LLVM 18.1.3.
+Private library links supplied the installed system dependencies on
+this host without changing its packages.
+
+Independent 11-round realworld.py run after the checker changes through
+09f988f4 with both options measured krg release 196.99 ms and shifted
+fail/repair 9.40/9.28 ms. Generated debug/release took 97.36/258.02 ms
+vs Go 213.13/411.31. The direct batch result does not establish a
+generated build below 250 ms.

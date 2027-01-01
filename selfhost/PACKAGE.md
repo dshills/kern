@@ -231,6 +231,13 @@ KERN_LLVM_LINUX_RELEASE=1 LLVM_CONFIG=llvm-config-18 tools/kern-llvm-worker/buil
 KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=release -o ./kern-release selfhost/main.kern
 ```
 
+To link the required LLVM components into the Ubuntu worker, add
+`KERN_LLVM_STATIC=1` to the worker build command. This needs the matching
+LLVM component archives and the development libraries listed by
+`llvm-config-18 --link-static --system-libs core native irreader passes`.
+The worker remains dynamically linked to system libraries. Rebuild it to
+pick up LLVM updates.
+
 To use jemalloc for LLVM allocations on this Ubuntu configuration, install
 `libjemalloc2` and add `KERN_LLVM_JEMALLOC=1` to the worker build command.
 The resulting worker needs `libjemalloc.so.2` wherever it runs. This option

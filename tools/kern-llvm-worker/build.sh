@@ -13,6 +13,10 @@ if [ "${KERN_LLVM_JEMALLOC:-0}" = 1 ] && [ "${KERN_LLVM_LINUX_RELEASE:-0}" != 1 
     echo "$0: KERN_LLVM_JEMALLOC requires KERN_LLVM_LINUX_RELEASE=1" >&2
     exit 2
 fi
+if [ "${KERN_LLVM_STATIC:-0}" = 1 ] && [ "${KERN_LLVM_LINUX_RELEASE:-0}" != 1 ]; then
+    echo "$0: KERN_LLVM_STATIC requires KERN_LLVM_LINUX_RELEASE=1" >&2
+    exit 2
+fi
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/worker.c
 
 config=${LLVM_CONFIG:-}
@@ -27,7 +31,13 @@ if [ -z "$config" ]; then
 fi
 
 libdir=$("$config" --libdir)
-libs=$("$config" --link-shared --libs)
+if [ "${KERN_LLVM_STATIC:-0}" = 1 ]; then
+    # Only the host target is initialized. Keep the C API parser and
+    # optimization pipelines, with their system dependencies last.
+    libs=$("$config" --link-static --libs --system-libs core native irreader passes)
+else
+    libs=$("$config" --link-shared --libs)
+fi
 # Optional ELF address significance tables require a matching C++ header.
 if [ "${KERN_LLVM_LINUX_RELEASE:-0}" = 1 ]; then
     tmp=$(mktemp -d)
