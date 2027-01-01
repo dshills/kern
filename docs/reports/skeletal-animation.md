@@ -166,8 +166,10 @@ and [WebGL 2](../../tests/skeletal-animation/palette-webgl-render/README.md)
 color and moving-shadow tests. Those tests draw controlled fixtures.
 The [player](../../examples/web-graphics/direct/palette-player.mjs) tests
 use simulated transactions to check failure before commit, redraw after
-submission loss and disposal during preparation. Real device recovery and
-Safari remain unqualified.
+submission loss and disposal during preparation. The [WebGPU transaction test](../../tests/skeletal-animation/webgpu-transaction/transaction.test.mjs)
+also destroys a Chrome hardware device during submission and verifies the
+new pose through picking after recovery on a fresh device. Safari and
+spontaneous hardware resets remain untested.
 
 The [Wildlife variant comparison](../../tests/skeletal-animation/wildlife-palette/wildlife-palette.test.mjs)
 replays the same 60 Hz motion in debug and release. Setup grows from

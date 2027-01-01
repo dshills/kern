@@ -22,9 +22,10 @@
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size. A list of shadows has a map for each.
 //
-// Any failure releases every GPU resource and is final for this renderer. Call
-// createRenderer again on the same canvas to recover, from a lost device too.
-// WebGPU reports its own errors late, so the next draw throws those.
+// For transactional publication await prepare(frame), commit the CPU revision,
+// then await ticket.submit(). Call ticket.discard() instead on stale work.
+// One outstanding ticket. Only draw, submit and device failures are terminal.
+// Completion covers WebGPU queue work, not compositor display acknowledgement.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
 import {wgslShadow, wgslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, wgslTone} from './tone.mjs';
@@ -160,17 +161,20 @@ export async function createRenderer(canvas, {profile} = {}) {
   // Scene IDs to GPU buffers. The registry replaces an array when its content
   // changes, so array identity decides what to upload. Only indices are
   // compared by content too.
-  const vertices = new Map(), indices = new Map(), instances = new Map();
-  const joints = new Map(), weights = new Map(), palettes = new Map();
-  let context, failure, released = false, values, uniforms, bindings, targets, maps = [], reading;
+  const caches = ['vertices','indices','instances','joints','weights','palettes','shaded','layouts'];
+  function snapshot(base) {
+    const state = {maps:base?.maps ?? [],caster:base?.caster};
+    for (const name of caches) state[name] = new Map(base?.[name]);
+    return state;
+  }
+  let live = snapshot(), context, failure, released = false, busy = false, interrupt;
 
   function dispose() {
     if (released) return;
     released = true;
     failure ??= Error('The WebGPU renderer is disposed');
-    for (const cache of [vertices,indices,instances,joints,weights,palettes]) cache.clear();
-    values = uniforms = bindings = targets = reading = undefined;
-    maps = [];
+    interrupt?.(failure);
+    live = undefined;
     context?.unconfigure();
     device.destroy(); // This frees every buffer and texture.
   }
@@ -182,11 +186,37 @@ export async function createRenderer(canvas, {profile} = {}) {
   device.onuncapturederror = e => fail(Error('WebGPU: '+e.error.message));
   device.lost.then(({message}) => fail(Error('The WebGPU device was lost. '+message)));
 
+  // Pop every scope even on a synchronous exception. Race outstanding work
+  // against loss/disposal without accumulating callbacks on device.lost.
+  async function checked(run) {
+    const stopped = new Promise((_,reject) => { interrupt = reject; });
+    const filters = ['internal','out-of-memory','validation'];
+    const pending = [];
+    let count = 0, result, error;
+    try {
+      for (const filter of filters) { device.pushErrorScope(filter); count++; }
+      result = run();
+      pending.push(device.queue.onSubmittedWorkDone());
+    } catch (e) { error = e; }
+    while (count--) {
+      try { pending.push(device.popErrorScope()); }
+      catch (e) { error ??= e; }
+    }
+    try {
+      const outcomes = await Promise.race([Promise.all(pending),stopped]);
+      if (failure || error) throw failure ?? error;
+      const diagnostic = outcomes.find(Boolean);
+      if (diagnostic) throw Error('WebGPU: '+diagnostic.message);
+      return result;
+    } finally { interrupt = undefined; }
+  }
+
   try {
     context = canvas.getContext('webgpu');
     if (!context) throw Error('WebGPU cannot draw to this canvas');
     const format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({device,format,alphaMode:'opaque'});
+    context.configure({device,format,alphaMode:'opaque',
+      usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST});
     const module = device.createShaderModule({code:code(false)});
     const layout = device.createBindGroupLayout({entries:[
       {binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
@@ -224,21 +254,21 @@ export async function createRenderer(canvas, {profile} = {}) {
     });
     const diffuse = new Map(await Promise.all(STRIDES.map(async stride =>
       [stride,await device.createRenderPipelineAsync(pipeline(module,stride))])));
-    const shaded = new Map([['diffuse,false,false,false',diffuse]]);
-    let caster;
     if (failure) throw failure;
+    live.shaded.set('diffuse,false,false,false',diffuse);
 
     // The first frame that needs a shader compiles it.
-    function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none', openness}, skin = false) {
+    function pipelinesFor(state, {shading = 'diffuse', shadow, toneMapping = 'none', openness}, skin = false) {
+      const {shaded,caster} = state;
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
       const tone = toneMapping !== 'none', filter = shadowFilter(shadow);
       const open = !!openness, key = [shading,filter,tone,open].join()+(skin ? ',skin' : '');
       if (!shaded.has(key)) {
         // Geometry without texture coordinates looks the same in both frames.
-        const plain = open ? pipelinesFor({shading,shadow,toneMapping},skin) : new Map();
+        const plain = open ? pipelinesFor(state,{shading,shadow,toneMapping},skin) : new Map();
         const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open,skin)});
-        const reads = shadow && caster.reads(shadowList(shadow).length);
+        const reads = shadow && caster.reads(state.layouts,shadowList(shadow).length);
         const colorLayout = skin ? withPalette(reads ? [layout,reads.settings,reads.read] : [layout])
           : reads ? reads.colorLayout : pipelineLayout;
         shaded.set(key,new Map(STRIDES.map(stride => [stride,open && stride === 6 ? plain.get(6) :
@@ -250,7 +280,7 @@ export async function createRenderer(canvas, {profile} = {}) {
     function createCaster() {
       const settingsFor = count => device.createBindGroupLayout({entries:Array.from({length:count},(_,binding) =>
         ({binding,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*SHADOW_FLOATS}}))});
-      const settings = settingsFor(1), layouts = new Map();
+      const settings = settingsFor(1);
       function depthPipelines(skin) {
         const module = device.createShaderModule({code:depthCode(skin)});
         const depthLayout = skin ? withPalette([layout,settings]) : device.createPipelineLayout({bindGroupLayouts:[layout,settings]});
@@ -263,7 +293,7 @@ export async function createRenderer(canvas, {profile} = {}) {
       }
       // What the color pass needs for this many shadows: their settings in one
       // group, and in another their maps followed by the sampler.
-      function reads(count) {
+      function reads(layouts,count) {
         let item = layouts.get(count);
         if (!item) {
           const all = count === 1 ? settings : settingsFor(count);
@@ -278,87 +308,110 @@ export async function createRenderer(canvas, {profile} = {}) {
       }
       return {
         settings, reads,
-        values:new Float32Array(SHADOW_FLOATS),
         sampler:device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear'}),
         depth:depthPipelines(false),
         skinned:paletteLayout && depthPipelines(true),
       };
     }
-    function createMap(size) {
+    // Track allocations immediately, including partially built attachments.
+    function own(state, resource) {
+      state.created?.push(resource);
+      return resource;
+    }
+    function retire(state, resource) {
+      if (!resource) return;
+      if (state.retired) state.retired.push(resource);
+      else resource.destroy();
+    }
+    function createMap(state, size, shared) {
       const limit = device.limits.maxTextureDimension2D;
       if (size > limit) throw Error('WebGPU cannot draw a shadow map of size '+size+'. The limit is '+limit);
-      const texture = device.createTexture({size:[size,size],format:MAP,
-        usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
-      const buffer = device.createBuffer({size:4*SHADOW_FLOATS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
-      return {size,texture,buffer,view:texture.createView(),
-        bindings:device.createBindGroup({layout:caster.settings,entries:[{binding:0,resource:{buffer}}]})};
+      const texture = shared?.texture ?? own(state,device.createTexture({size:[size,size],format:MAP,
+        usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING}));
+      const buffer = own(state,device.createBuffer({size:4*SHADOW_FLOATS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}));
+      return {size,texture,buffer,view:texture.createView(),content:shared?.content,
+        bindings:device.createBindGroup({layout:state.caster.settings,entries:[{binding:0,resource:{buffer}}]})};
     }
-    // Leaves maps in the order of the shadows. Returns what each must show.
-    function syncMaps({draws}, shadows) {
+    function syncMaps(state, {draws}, shadows) {
+      const {caster,maps:before} = state;
       const contents = shadows.map(shadow => mapContent({draws,shadow}));
-      const {taken, unused} = reuseMaps(maps,shadows,contents);
-      for (const {texture,buffer} of unused) { texture.destroy(); buffer.destroy(); }
-      const before = maps;
-      maps = shadows.map(({size},i) => taken[i] ?? createMap(size));
-      if (!maps.length) reading = undefined;
-      else if (!reading || before.length !== maps.length || maps.some((map,i) => map !== before[i])) {
-        const {settings, read} = caster.reads(maps.length);
-        reading = {
+      const {taken, unused} = reuseMaps(before,shadows,contents);
+      for (const {texture,buffer} of unused) { retire(state,texture); retire(state,buffer); }
+      const maps = state.maps = shadows.map(({size},i) => {
+        const old = taken[i];
+        if (!old) return createMap(state,size);
+        if (!state.created) return old;
+        // Even a clean depth texture can have different bias or softness.
+        retire(state,old.buffer);
+        if (sameContent(old.content,contents[i])) return createMap(state,size,old);
+        retire(state,old.texture);
+        return createMap(state,size);
+      });
+      if (!maps.length) state.reading = undefined;
+      else if (!state.reading || before.length !== maps.length || maps.some((map,i) => map !== before[i])) {
+        const {settings, read} = caster.reads(state.layouts,maps.length);
+        state.reading = {
           settings:device.createBindGroup({layout:settings,entries:maps.map(({buffer},binding) => ({binding,resource:{buffer}}))}),
           maps:device.createBindGroup({layout:read,entries:[...maps.map(({view},binding) => ({binding,resource:view})),
             {binding:maps.length,resource:caster.sampler}]}),
         };
       }
+      if (!maps.length) return contents;
+      const values = new Float32Array(SHADOW_FLOATS);
       shadows.forEach(({size, bias, sun, matrix, depth, softness = 0},i) => {
-        caster.values.set(matrix);
-        caster.values.set([...depth,size,bias,sun,softness],16);
-        device.queue.writeBuffer(maps[i].buffer,0,caster.values);
+        values.set(matrix);
+        values.set([...depth,size,bias,sun,softness],16);
+        device.queue.writeBuffer(maps[i].buffer,0,values);
       });
       return contents;
     }
-    const single = sync(new Map(),0,GPUBufferUsage.VERTEX,new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));
+    const createSingle = () => sync(live,new Map(),0,GPUBufferUsage.VERTEX,
+      new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));
+    const single = profile === 'PAL1' ? await checked(createSingle) : createSingle();
 
-    function sync(cache, id, usage, data) {
+    function sync(state, cache, id, usage, data) {
       let item = cache.get(id);
       if (item?.data === data) return item.buffer;
       if (usage === GPUBufferUsage.INDEX && sameIndices(item?.data,data)) {
-        item.data = data; // The next frame finds it by identity again.
+        cache.set(id,{...item,data}); // The next frame finds it by identity again.
         return item.buffer;
       }
-      if (item?.buffer.size !== data.byteLength) {
-        item?.buffer.destroy();
-        item = {buffer:device.createBuffer({size:data.byteLength,usage:usage|GPUBufferUsage.COPY_DST})};
+      if (state.created || item?.buffer.size !== data.byteLength) {
+        retire(state,item?.buffer);
+        item = {buffer:own(state,device.createBuffer({size:data.byteLength,usage:usage|GPUBufferUsage.COPY_DST}))};
         cache.set(id,item);
       }
       device.queue.writeBuffer(item.buffer,0,data);
       item.data = data;
       return item.buffer;
     }
-    function paletteBinding({revision,rows}) {
+    function paletteBinding(state, {revision,rows}) {
+      const {palettes} = state;
       if (!palettes.has(revision)) {
-        const buffer = sync(palettes,revision,GPUBufferUsage.STORAGE,rows);
+        const buffer = sync(state,palettes,revision,GPUBufferUsage.STORAGE,rows);
         palettes.get(revision).group = device.createBindGroup({layout:paletteLayout,entries:[{binding:0,resource:{buffer}}]});
       }
       return palettes.get(revision).group;
     }
-    function sweep(cache, live) {
+    function sweep(state, cache, live) {
       for (const [id,{buffer}] of cache) if (!live.has(id)) {
-        buffer.destroy();
+        retire(state,buffer);
         cache.delete(id);
       }
     }
 
     // One aligned block for the frame, then one for each draw, in one write.
-    function writeUniforms({draws, ambient, toSun, sun, viewProjection, eye, shading}) {
+    function writeUniforms(state, {draws, ambient, toSun, sun, viewProjection, eye, shading}) {
+      let {values,uniforms} = state;
       const align = device.limits.minUniformBufferOffsetAlignment/4;
       const block = floats => Math.ceil(floats/align)*align;
       const start = block(FRAME_FLOATS), stride = block(NODE_FLOATS);
       const length = start+stride*Math.max(1,draws.length);
       if (!(values?.length >= length)) {
-        uniforms?.destroy();
-        values = new Float32Array(Math.max(length,2*(values?.length ?? 0)));
-        uniforms = device.createBuffer({size:values.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
-        bindings = device.createBindGroup({layout,entries:[
+        retire(state,uniforms);
+        state.values = values = new Float32Array(Math.max(length,2*(values?.length ?? 0)));
+        state.uniforms = uniforms = own(state,device.createBuffer({size:values.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}));
+        state.bindings = device.createBindGroup({layout,entries:[
           {binding:0,resource:{buffer:uniforms,size:4*FRAME_FLOATS}},
           {binding:1,resource:{buffer:uniforms,size:4*NODE_FLOATS}},
         ]});
@@ -383,29 +436,39 @@ export async function createRenderer(canvas, {profile} = {}) {
       return i => 4*(start+stride*i);
     }
 
-    function attachments([r,g,b]) {
+    function attachments(state, [r,g,b]) {
+      let {targets} = state;
       const {width,height} = canvas, limit = device.limits.maxTextureDimension2D;
       if (!width || !height || width > limit || height > limit) {
         throw Error('WebGPU cannot draw a '+width+' by '+height+' canvas. The limit is '+limit);
       }
       if (targets?.color.width !== width || targets.color.height !== height) {
-        targets?.color.destroy();
-        targets?.depth.destroy();
-        const target = format => device.createTexture({size:[width,height],format,
-          sampleCount:SAMPLES,usage:GPUTextureUsage.RENDER_ATTACHMENT});
-        targets = {color:target(format),depth:target(DEPTH)};
+        retire(state,targets?.color);
+        retire(state,targets?.depth);
+        const target = format => own(state,device.createTexture({size:[width,height],format,
+          sampleCount:SAMPLES,usage:GPUTextureUsage.RENDER_ATTACHMENT}));
+        state.targets = targets = {color:target(format),depth:target(DEPTH)};
       }
+      // Canvas textures expire at the end of a browser frame. Resolve to
+      // private storage so even finish() can be checked before CPU commit.
+      if (state.created) {
+        state.output = own(state,device.createTexture({size:[width,height],format,
+          usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC}));
+      }
+      const resolve = state.output ?? context.getCurrentTexture();
       return {
-        colorAttachments:[{view:targets.color.createView(),resolveTarget:context.getCurrentTexture().createView(),
+        colorAttachments:[{view:targets.color.createView(),resolveTarget:resolve.createView(),
           clearValue:{r,g,b,a:1},loadOp:'clear',storeOp:'discard'}],
         depthStencilAttachment:{view:targets.depth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'discard'},
       };
     }
 
-    function render(frame) {
+    function render(state, frame) {
+      const {vertices,indices,instances,joints,weights,palettes} = state;
       const {draws, shadow} = frame, shadows = shadowList(shadow), shapes = new Set(), batches = new Set();
-      if (shadow) caster ??= createCaster();
-      const pipelines = pipelinesFor(frame);
+      if (shadow) state.caster ??= createCaster();
+      const {caster} = state;
+      const pipelines = pipelinesFor(state,frame);
       const skins = new Set(), revisions = new Set();
       for (const {node,skin,palette,geometry,instances} of draws) {
         if (!pipelines.has(geometry.stride)) throw Error('Unknown vertex stride '+geometry.stride+' (ID '+geometry.id+')');
@@ -423,27 +486,28 @@ export async function createRenderer(canvas, {profile} = {}) {
         skins.add(skin);
         revisions.add(palette.revision);
       }
-      const skinned = skins.size && pipelinesFor(frame,true);
-      // Free what this frame no longer draws before it uploads more.
-      sweep(vertices,shapes);
-      sweep(indices,shapes);
-      sweep(instances,batches);
-      sweep(joints,skins);
-      sweep(weights,skins);
-      sweep(palettes,revisions);
-      const contents = syncMaps(frame,shadows);
-      const offset = writeUniforms(frame), encoder = device.createCommandEncoder();
+      const skinned = skins.size && pipelinesFor(state,frame,true);
+      // Transactional sweeps defer destruction until submission completes.
+      sweep(state,vertices,shapes);
+      sweep(state,indices,shapes);
+      sweep(state,instances,batches);
+      sweep(state,joints,skins);
+      sweep(state,weights,skins);
+      sweep(state,palettes,revisions);
+      const contents = syncMaps(state,frame,shadows);
+      const {maps,reading} = state;
+      const offset = writeUniforms(state,frame), encoder = device.createCommandEncoder();
       const record = (pass, pipelines, posed, group, casters) => draws.forEach(({node,geometry,skin,palette,instances:count},i) => {
         if (casters && !casters.has(node.id)) return;
         pass.setPipeline((skin ? posed : pipelines).get(geometry.stride));
-        pass.setBindGroup(0,bindings,[offset(i)]);
-        pass.setVertexBuffer(0,sync(vertices,geometry.id,GPUBufferUsage.VERTEX,geometry.vertices));
+        pass.setBindGroup(0,state.bindings,[offset(i)]);
+        pass.setVertexBuffer(0,sync(state,vertices,geometry.id,GPUBufferUsage.VERTEX,geometry.vertices));
         if (skin) {
-          pass.setBindGroup(group,paletteBinding(palette));
-          pass.setVertexBuffer(1,sync(joints,skin,GPUBufferUsage.VERTEX,skin.joints));
-          pass.setVertexBuffer(2,sync(weights,skin,GPUBufferUsage.VERTEX,skin.weights));
-        } else pass.setVertexBuffer(1,node.matrices ? sync(instances,node.id,GPUBufferUsage.VERTEX,node.matrices) : single);
-        pass.setIndexBuffer(sync(indices,geometry.id,GPUBufferUsage.INDEX,geometry.indices),'uint32');
+          pass.setBindGroup(group,paletteBinding(state,palette));
+          pass.setVertexBuffer(1,sync(state,joints,skin,GPUBufferUsage.VERTEX,skin.joints));
+          pass.setVertexBuffer(2,sync(state,weights,skin,GPUBufferUsage.VERTEX,skin.weights));
+        } else pass.setVertexBuffer(1,node.matrices ? sync(state,instances,node.id,GPUBufferUsage.VERTEX,node.matrices) : single);
+        pass.setIndexBuffer(sync(state,indices,geometry.id,GPUBufferUsage.INDEX,geometry.indices),'uint32');
         pass.drawIndexed(geometry.indices.length,count);
       });
       shadows.forEach((shadow,i) => {
@@ -456,21 +520,73 @@ export async function createRenderer(canvas, {profile} = {}) {
         pass.end();
         map.content = contents[i];
       });
-      const pass = encoder.beginRenderPass(attachments(frame.background));
+      const pass = encoder.beginRenderPass(attachments(state,frame.background));
       if (shadow) {
         pass.setBindGroup(1,reading.settings);
         pass.setBindGroup(2,reading.maps);
       }
       record(pass,pipelines,skinned,shadow ? 3 : 1);
       pass.end();
-      device.queue.submit([encoder.finish()]);
+      return encoder.finish();
+    }
+
+    function available() {
+      if (failure) throw failure;
+      if (busy) throw Error('WebGPU frame already pending');
+    }
+    async function prepare(frame) {
+      available();
+      let state = snapshot(live), commands;
+      state.created = [];
+      state.retired = [live.uniforms,live.targets?.color,live.targets?.depth].filter(Boolean);
+      busy = true;
+      let pending = true;
+      function discard() {
+        if (!pending) return;
+        pending = false;
+        busy = false;
+        for (const resource of state.created) resource.destroy();
+        state = commands = undefined;
+      }
+      try {
+        commands = await checked(() => render(state,frame));
+        if (failure) throw failure;
+      } catch (error) {
+        discard();
+        throw error;
+      }
+      return {discard,async submit() {
+        if (failure) throw failure;
+        if (!pending) throw Error('WebGPU frame already consumed');
+        pending = false;
+        try {
+          await checked(() => {
+            const {width,height} = state.output;
+            if (width !== canvas.width || height !== canvas.height) throw Error('WebGPU canvas resized after prepare');
+            const encoder = device.createCommandEncoder();
+            encoder.copyTextureToTexture({texture:state.output},{texture:context.getCurrentTexture()},[width,height]);
+            device.queue.submit([commands,encoder.finish()]);
+          });
+          if (failure) throw failure;
+          for (const resource of state.retired) resource.destroy();
+          state.output.destroy();
+          state.created = state.retired = state.output = undefined;
+          live = state;
+        } catch (error) {
+          fail(error);
+          throw failure;
+        } finally {
+          state = commands = undefined;
+          busy = false;
+        }
+      }};
     }
 
     return {
-      backend:'webgpu',
+      backend:'webgpu',prepare,
       draw(frame) {
-        if (failure) throw failure;
-        try { render(frame); }
+        available();
+        try { device.queue.submit([render(live,frame)]); }
         catch (error) { fail(error); throw error; }
       },
       dispose,

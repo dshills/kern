@@ -22,7 +22,7 @@ traffic or peak driver memory.
 Import `createRenderer` from
 [direct/webgpu.mjs](../../../examples/web-graphics/direct/webgpu.mjs) and call
 `await createRenderer(canvas, {profile:'PAL1'})`. The default rejects skinned
-draws. Use the ordinary synchronous `draw(frame)` and `dispose()` interface.
+draws. The standalone pixel test uses synchronous `draw(frame)` and `dispose()`.
 The caller must supply a complete, validated frame from one registry snapshot.
 
 * Resolve every op 20 against the candidate registry using
@@ -48,7 +48,12 @@ The caller must supply a complete, validated frame from one registry snapshot.
   A 64-joint change writes 3,072 palette bytes once. Geometry stays shared by
   ID, influences by skin identity. A renderer failure is terminal.
 
-This is a backend test. The renderer still creates variants lazily and can
-receive asynchronous device errors. The caller owns descriptor qualification,
-transactional preparation, publication, presentation and recovery under the
-[PAL1 contract](../../../specs/skeletal-animation/palette/README.md).
+For playback use [palettePlayer](../../../examples/web-graphics/direct/palette-player.mjs)
+with a qualified renderer. It calls `await renderer.prepare(frame)` before
+CPU publication. Only one ticket may be outstanding. Discard it on failed
+commit, otherwise call `await ticket.submit()`. The queue fence confirms GPU
+completion. The browser compositor controls when the result becomes visible.
+
+The [transaction test](../webgpu-transaction/transaction.test.mjs) destroys
+the WebGPU device during submission and rebuilds the committed pose on a
+fresh device. It checks posed picks on both sides of the loss.
