@@ -53,3 +53,5 @@ observable buffer contents and does not establish device bandwidth or
 predict rendered frame times. Other browsers and backends remain untested.
 
 See [instanced draw measurements](draw.md) for CPU and GPU timing with a draw after each update.
+
+Compare the same workloads with [WebGPU instanced draws](webgpu.md).
