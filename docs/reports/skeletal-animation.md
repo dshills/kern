@@ -122,3 +122,20 @@ cast shadows, pause, picking and exact mesh restoration after replay.
 Run `node tests/skeletal-animation/attachments/check.mjs` for the 32-pose
 standing gesture. The seams stayed closed and no triangle flipped. This
 check does not measure hoof contact during the walk.
+
+## P6 · Palette transport
+
+The Go and self-hosted drivers produced identical [PAL1 fixture bytes](../../specs/skeletal-animation/palette/README.md)
+in wasm32 debug and release builds. The writer test passes its first five
+frames directly through the registry. The 64-joint update uses 3,108 bytes
+and the final release leaves zero retained payload bytes.
+
+```sh
+node --test tests/skeletal-animation/palette-writer/writer.test.mjs
+node --test tests/web-graphics/palette-*.test.mjs
+```
+
+These tests cover wire validation, stale commits, failed preparation,
+CPU picking against the posed mesh and numeric bounds. The view checks
+run independently of device preparation. They do not establish that
+either browser backend renders a PAL1 draw or recovers after submission.
