@@ -191,7 +191,7 @@ func magnitude(v: u64, mask: u64, negative: bool) -> u64 {
 struct PendingCase nocopy { tape: Vec[u64]; worker: CompilerChild }
 
 func next_case(p: view[Property], k: usize, runner: view[]u8, depth: usize,
-               queue: edit[Vec[PendingCase]]) -> Option[PendingCase] {
+               frame: view[]u8, queue: edit[Vec[PendingCase]]) -> Option[PendingCase] {
     // Each tape depends only on its index, seed and declared inputs.
     // Keep the tape with its child so fallback uses exactly that input.
     while queue.len() < depth && k + queue.len() < p.cases {
@@ -200,7 +200,15 @@ func next_case(p: view[Property], k: usize, runner: view[]u8, depth: usize,
         if text.len() == 0usize { break }
         match standby(runner, text.as_view()) {
             Err(e) => break
-            Ok(worker) => queue.push(PendingCase { tape: tape, worker: worker })
+            Ok(worker) => {
+                if len(frame) != 0usize {
+                    match worker.pipes.at(0usize).write_all(frame) {
+                        Err(e) => break
+                        Ok(done) => {}
+                    }
+                }
+                queue.push(PendingCase { tape: tape, worker: worker })
+            }
         }
     }
     // Oldest first. At most four slots, including the case being run.
@@ -285,6 +293,10 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         if depth > 4usize { depth = 4usize }
         runner = jit_runner()
     }
+    frame := Vec[u8].new()
+    if cfg.jit_tests && depth != 0usize && len(debug) <= 4080usize {
+        frame = trial_frame(debug, test.ordinal, true, true)
+    }
     for k in 0usize..(test.property.cases + extra) {
         tape := Vec[u64].new()
         rows := Vec[Observation].new()
@@ -294,12 +306,12 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
         } else if cfg.guided {
             tape = guide.next(test.property, k - extra)
         } else if depth != 0usize {
-            match next_case(test.property, k - extra, runner.as_view(), depth, queue) {
+            match next_case(test.property, k - extra, runner.as_view(), depth, frame.as_view(), queue) {
                 None => { depth = 0usize; tape = test.property.trial(k - extra) }
                 Some(next) => {
                     tape = take(next.tape)
                     discard_file(trials.paths.get(0usize).as_view())
-                    match dispatch_trial(cfg, next.worker, debug, test.ordinal)? {
+                    match dispatch_trial(cfg, next.worker, debug, test.ordinal, frame.len() != 0usize)? {
                         Some(run) => rows.push(run)
                         None => {
                             queue.clear()

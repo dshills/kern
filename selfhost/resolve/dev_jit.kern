@@ -233,9 +233,25 @@ func fill_spares(children: edit[Vec[CompilerChild]], path: view[]u8, count: usiz
     }
 }
 
+// The top bit requests linking only. Older helpers reject this length,
+// so dropping an uncommitted frame can never start an old guest.
+func trial_frame(binary: view[]u8, ordinal: usize, jit: bool, prepare: bool) -> Vec[u8] {
+    frame := Vec[u8].new()
+    frame.resize(16usize, 0u8)
+    store_le(frame.as_edit(), 0usize, u64(ordinal))
+    // Only the JIT loads a bundle. A native test requires a zero path length.
+    if jit {
+        length := u64(len(binary))
+        if prepare { length = length | (1u64 << 63u32) }
+        store_le(frame.as_edit(), 8usize, length)
+        frame.extend(binary)
+    }
+    return frame
+}
+
 // Older helpers, dead children and exhausted pipes can be discarded
 // until we submit a complete frame. An incomplete frame cannot run.
-func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: view[]u8, ordinal: usize, end: time.Deadline, jit: bool) -> Result[bool, io.IoErr] {
+func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: view[]u8, ordinal: usize, end: time.Deadline, jit: bool, prepared: bool) -> Result[bool, io.IoErr] {
     var hello: [1]u8 = zero()
     // A helper unaware of the protocol may itself be waiting on stdin.
     wait := end.remaining()
@@ -245,24 +261,28 @@ func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: vi
         None => return Ok(false)
     }
     if jit && len(binary) > 4080usize { return Ok(false) }
-    frame := Vec[u8].new()
-    frame.resize(16usize, 0u8)
-    store_le(frame.as_edit(), 0usize, u64(ordinal))
-    // Only the JIT loads a bundle. A native test requires a zero path length.
-    if jit {
-        store_le(frame.as_edit(), 8usize, u64(len(binary)))
-        frame.extend(binary)
+    if prepared {
+        // The child has the bundle and ordinal already. An old helper
+        // waits for EOF instead of acknowledging the speculative link.
+        match so.read_timeout(hello, wait)? {
+            Some(n) => { if n != 1usize || hello[0usize] != 50u8 { return Ok(false) } }
+            None => return Ok(false)
+        }
+        worker.pipes.at(0usize).write_all("G")?
+        worker.pipes.clear()
+        return Ok(true)
     }
+    frame := trial_frame(binary, ordinal, jit, false)
     worker.pipes.at(0usize).write_all(frame.as_view())?
     worker.pipes.clear()
     return Ok(true)
 }
 
-func dispatch_trial(cfg: view[Driver], worker: edit[CompilerChild], binary: view[]u8, ordinal: usize) -> Result[Option[Observation], io.IoErr] {
+func dispatch_trial(cfg: view[Driver], worker: edit[CompilerChild], binary: view[]u8, ordinal: usize, prepared: bool) -> Result[Option[Observation], io.IoErr] {
     started := time.now()
     end := time.after(time.seconds(cfg.timeout))
     so := worker.child.take_stdout()?
-    match offer_trial(worker, so, binary, ordinal, end, cfg.jit_tests) {
+    match offer_trial(worker, so, binary, ordinal, end, cfg.jit_tests, prepared) {
         Err(e) => return Ok(None)
         Ok(sent) => { if !sent { return Ok(None) } }
     }

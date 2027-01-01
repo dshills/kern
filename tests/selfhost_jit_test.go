@@ -991,12 +991,23 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 				binary.LittleEndian.PutUint64(header[8:], uint64(len(path)))
 				return string(header) + path
 			}
+			prepare := func(path string) string {
+				data := []byte(frame(path))
+				data[15] |= 0x80
+				return string(data)
+			}
 			// No request means the session closed before dispatch.
 			for _, tc := range []struct {
 				name, frame, stdout, stderr string
 				status                      int
 			}{
 				{"idle", "", "", "", 0},
+				{"cancel prepared", prepare(path), "2", "", 0},
+				{"prepared dispatch", prepare(path) + "G", "21", "kern-test-ready\n", 4},
+				{"invalid dispatch", prepare(path) + "X", "2", "invalid test dispatch", 125},
+				{"trailing dispatch", prepare(path) + "GG", "2", "invalid test dispatch", 125},
+				{"partial preparation", prepare(path)[:18], "", "invalid test request", 125},
+				{"missing preparation", prepare(path + "-missing"), "", "cannot open", 125},
 				{"partial", frame(path)[:17], "", "invalid test request", 125},
 				{"truncated", "short", "", "invalid test request", 125},
 				{"relative", frame("relative"), "", "invalid test request", 125},
@@ -1011,6 +1022,11 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 				err := cmd.Run()
 				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.status || stdout.String() != "1"+tc.stdout || (tc.status == 125 && !strings.Contains(stderr.String(), tc.stderr)) || (tc.status != 125 && stderr.String() != tc.stderr) {
 					t.Errorf("%s: %v %q %q", tc.name, err, stdout.String(), stderr.String())
+				}
+			}
+			for _, name := range []string{path, path + "-missing"} {
+				if _, err := os.Stat(name + ".failed"); !os.IsNotExist(err) {
+					t.Errorf("speculative failure escaped: %v", err)
 				}
 			}
 		})

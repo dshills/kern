@@ -2539,3 +2539,38 @@ native sessions, including cancellation, partial output at timeout,
 descendant cleanup, stale runner fallback, shrinking and retries.
 The Mac JIT and matrix tests passed. The rebuilt local compiler ran
 both requests in the documented example with 100 cases each.
+
+### Overlap linking for queued JIT property cases on Apple silicon
+
+The M4 dev comparison showed that starting helpers early still left JIT
+property reruns behind prewarmed native execution (66.42 vs 52.76 ms
+for four 25-case properties). An opt-in JIT standby can now link its
+bundle within the current request, then wait for explicit dispatch.
+An unused helper cannot execute a case or publish a suite failure.
+Each case still has its own process. The queue stays bounded at four.
+
+The first 16 pairs cut property_lab from 298.057 to 189.607 ms.
+For the final run I reversed the compiler and helper arguments in
+`bench/dev/jit_standby.py` with the LLVM worker, five rounds and the
+workloads below. Medians in ms, shown in chronological implementation
+order. Replies and case counts matched.
+
+| Workload | Action | Previous | Prelink | Prelink wins |
+| --- | --- | ---: | ---: | ---: |
+| properties, 100 cases | Rerun | 64.819 | 46.714 | 15/20 |
+| property_lab, 400 cases | Rerun | 267.996 | 191.600 | 20/20 |
+| Four properties, 25 cases each | Edit | 72.876 | 54.635 | 20/20 |
+| Four properties, 25 cases each | Rerun | 69.825 | 50.864 | 20/20 |
+| krg | Repair | 16.239 | 16.062 | 16/20 |
+| krg | Rerun | 5.085 | 5.046 | 12/20 |
+| Four ordinary tests | Edit | 4.486 | 4.546 | 10/20 |
+| Four ordinary tests | Rerun | 2.467 | 2.457 | 10/20 |
+
+Ordinary edits were slightly slower with evenly split wins. No reliable
+improvement there. krg reruns remain above 3 ms. Old/new driver and
+helper combinations both completed two 100-case runs. The older helper
+cannot acknowledge a prepared link, so the session disables prewarming.
+Mac protocol, order, fallback, isolation and matrix tests passed.
+Mac and Linux produced identical successive stages on each host and
+passed 191 compiler tests. Linux exercised shared driver paths only.
+The rebuilt Mac launcher ran both 100-case requests. No M1 Pro run.

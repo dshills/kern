@@ -299,7 +299,7 @@ func test_worker(cfg: view[Driver], binary: view[]u8, debug: view[]u8, mode: Tes
         }
         match move worker {
             Some(w) => {
-                match dispatch_trial(cfg, w, binary, tests.get(i).ordinal) {
+                match dispatch_trial(cfg, w, binary, tests.get(i).ordinal, false) {
                     Ok(result) => {
                         match move result {
                             Some(run) => { with q := pool.lock() { q.rows.at(i).push(run) }; continue }

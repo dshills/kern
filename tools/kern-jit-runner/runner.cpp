@@ -781,10 +781,23 @@ extern "C" char *kern_jit_tls_init(void) {
     return kern_jit_tls = p;
 }
 
-static char *beside(const char *suffix) {
-    char *path = allocate<char>(strlen(self) + strlen(suffix) + 1);
-    strcat(strcpy(path, self), suffix);
+static char *beside(const char *base, const char *suffix) {
+    char *path = allocate<char>(strlen(base) + strlen(suffix) + 1);
+    strcat(strcpy(path, base), suffix);
     return path;
+}
+
+// Read through EOF or the frame boundary, including on short pipe reads.
+static size_t receive_frame(char *frame, size_t size) {
+    size_t used = 0;
+    while (used < size) {
+        ssize_t n = read(STDIN_FILENO, frame + used, size - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) fail("cannot receive test request");
+        if (!n) break;
+        used += (size_t)n;
+    }
+    return used;
 }
 
 int main(int argc, char **argv) {
@@ -798,27 +811,29 @@ int main(int argc, char **argv) {
     const char *warm = getenv("KERN_DEV_JIT_PREWARM");
     bool standby = argc == 2 && !strcmp(argv[1], "--kern-standby") && warm && !strcmp(warm, "1") &&
                    runner && !strcmp(runner, argv[0]) && !strcmp(runner, path);
+    bool prepare = false;
     char *args[4] = {};
     char index[32];
     if (standby) {
-        // Protocol 1. Only a complete request followed by EOF may run.
-        // The driver consumes the greeting before capturing guest output.
+        // Ordinary requests end with EOF. A high-bit length instead asks
+        // for a speculative link, followed by a separate dispatch byte.
+        // No guest executes until its complete request and EOF arrive.
         if (write(STDOUT_FILENO, "1", 1) != 1) return 125;
         char frame[4097];
-        size_t used = 0;
-        while (used < sizeof frame) {
-            ssize_t n = read(STDIN_FILENO, frame + used, sizeof frame - used);
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) fail("cannot receive test request");
-            if (!n) break;
-            used += (size_t)n;
-        }
+        size_t used = receive_frame(frame, 16);
         if (!used) return 0;
-        if (used <= 16 || used == sizeof frame) fail("invalid test request");
+        if (used != 16) fail("invalid test request");
         uint64_t length;
         memcpy(&length, frame + 8, 8);
-        if (length != used - 16 || frame[16] != '/' || memchr(frame + 16, 0, used - 16))
+        // An old runner rejects this length, including on cancellation.
+        constexpr uint64_t speculative = UINT64_C(1) << 63;
+        prepare = (length & speculative) != 0;
+        length &= ~speculative;
+        if (!length || length > 4080 ||
+            receive_frame(frame + 16, length + (prepare ? 0 : 1)) != length ||
+            frame[16] != '/' || memchr(frame + 16, 0, length))
             fail("invalid test request");
+        used += length;
         uint64_t ordinal;
         memcpy(&ordinal, frame, 8);
         snprintf(index, sizeof index, "%llu", (unsigned long long)ordinal);
@@ -831,8 +846,9 @@ int main(int argc, char **argv) {
         argv = args;
         argc = 3;
     }
-    self = path;
-    Bytes bundle = read_bundle(beside(".objects"));
+    // Only committed cases can publish a failure for this suite.
+    if (!prepare) self = path;
+    Bytes bundle = read_bundle(beside(path, ".objects"));
     bool testing = bundle.size >= 9 && !memcmp(bundle.data, "KERNTST1\n", 9);
     if (standby && !testing) fail("expected a test bundle");
     if (!testing && (bundle.size < 9 || memcmp(bundle.data, "KERNJIT1\n", 9))) fail("not a Kern object bundle");
@@ -840,6 +856,14 @@ int main(int argc, char **argv) {
     linker.read({bundle.data + 9, bundle.size - 9});
     int (*program)(int, char **) = linker.link();
     if (thread_source && pthread_key_create(&thread_key, free) != 0) fail("cannot create a thread key");
+    if (prepare) {
+        if (write(STDOUT_FILENO, "2", 1) != 1) return 125;
+        char commit[2];
+        size_t n = receive_frame(commit, sizeof commit);
+        if (!n) return 0;
+        if (n != 1 || commit[0] != 'G') fail("invalid test dispatch");
+        self = path;
+    }
     if (testing) {
         static const char ready[] = "kern-test-ready\n";
         if (argc == 3 && strcmp(argv[1], "--kern-observed") == 0) {
@@ -849,7 +873,7 @@ int main(int argc, char **argv) {
                 fail("cannot start a test: %s", strerror(errno));
         }
     } else {
-        int fd = open(beside(".entered"), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd = open(beside(path, ".entered"), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) fail("cannot record the start: %s", strerror(errno));
         close(fd);
     }

@@ -333,15 +333,17 @@ starts the test normally. After dispatch it never retries. Closing the
 session reaps idle helpers. Restart the session if you replace the runner.
 
 For generated properties, Kern can start up to four runners within the
-same job limit, including the current case. They receive their inputs
-at startup, but only the next case gets the program. Cases execute in
-seed order. On the first failure, Kern discards unused runners before
+same job limit, including the current case. Each can link the current program
+while earlier cases run. Only the next runner receives permission to
+execute, preserving seed order. Older runners fall back to one process
+at a time. Run `scripts/setup-dev.sh --jit` to update the helper. On the first failure, Kern discards unused runners before
 shrinking. Saved cases, retries, explicit replays and shrinking still
 start one process at a time. Application runs are unchanged.
 
 Each test gets a fresh process and links the program again, so a crash,
 an exit or a leaked thread stays with its test. The `--timeout` deadline
-includes linking and ends the test's whole process group. A monitor
+includes any linking still outstanding at dispatch and ends the test's
+whole process group. A monitor
 thread checks every 100 ms for driver exit so an interrupted session
 does not leave a running test behind. If any helper
 process fails to load the program, the request reports a diagnostic and no

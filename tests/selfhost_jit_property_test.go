@@ -103,7 +103,8 @@ func TestSelfhostJITPropertyHandoff(t *testing.T) {
 	}{
 		{"unsupported", "exit 125", false},
 		{"dead", "kill -9 $$", false},
-		{"submitted", "printf 1; cat >> received; exit 125", true},
+		{"legacy", "printf 1; cat >/dev/null; exit 125", false},
+		{"submitted", "printf 12; tail -c 1 >> received; exit 125", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := filepath.Join(t.TempDir(), "runner")
@@ -130,7 +131,7 @@ exit 0
 				if err != nil && !os.IsNotExist(err) {
 					t.Fatal(err)
 				}
-				if len(data) == 0 {
+				if !strings.Contains(string(data), "G") {
 					if !r.OK || r.Result.Cases != 5 {
 						t.Fatal(r)
 					}
