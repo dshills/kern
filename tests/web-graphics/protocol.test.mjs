@@ -141,6 +141,31 @@ test('geometry, lighting, camera and instance data', () => {
   r.stage(frame(rotated, mesh)).commit();
 });
 
+test('instance decoding preserves near-limit axes, byte offsets and owned data', () => {
+  const r = setup(frame(camera, triangle, material, record(5,5,words(0,2,3,2),matrices(2,0))));
+  const update = data => frame(record(12,5,words(2),data));
+  const second = 16 + 16 + 4 + 64;
+  // With the Y axis tilted toward X, the normalized dot is x / sqrt(1 + x*x).
+  const good = update(changed(matrices(2,0),64+16,.0009999,true));
+  const bytes = Buffer.concat([words(0),good]).subarray(4);
+  const staged = r.stage(bytes);
+  bytes.fill(0);
+  staged.commit();
+  assert.equal(r.objects.get(5).matrices[20], Math.fround(.0009999));
+  assert.throws(() => r.stage(changed(good,second+16,.0010001,true)),
+    {code:'FRAME', id:5, offset:second});
+  for (let j = 0; j < 16; j++) {
+    const offset = second + 4*j;
+    for (const n of [NaN, Infinity, -Infinity]) {
+      assert.throws(() => r.stage(changed(good,offset,n,true)),
+        {code:'FRAME', id:5, offset, message:/Nonfinite value/});
+    }
+  }
+  const reflected = changed(good,second-64,-1,true);
+  assert.throws(() => r.stage(changed(reflected,second,NaN,true)),
+    {code:'FRAME', id:5, offset:second-64, message:/Invalid instance matrix/});
+});
+
 test('seeded random scalar mutations and truncated records remain atomic', () => {
   let seed = 0x7cd18e32;
   const r = setup();

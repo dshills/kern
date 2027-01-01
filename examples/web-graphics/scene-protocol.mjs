@@ -1,6 +1,7 @@
 // Scene protocol v1. All offsets, counts and byte products stay exact in
 // Number even at the largest u32 counts. Never narrow a range with bit ops.
 export const MAX_BYTES = 16 * 1024 * 1024;
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const MAX_COUNT = 65535, NONE = 0xffffffff;
 const MAX_TEXTURE_SIZE = 8192; // WebGPU's default limit for a 2D texture
 const MAX_ENVIRONMENT_HEIGHT = 128;
@@ -69,6 +70,27 @@ function validMatrix(m, i) {
   const cross = [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
   return Math.abs(dot(a,b)) <= 0.001 && Math.abs(dot(a,c)) <= 0.001 &&
     Math.abs(dot(b,c)) <= 0.001 && dot(cross,c) > 0;
+}
+
+// Products of up to three finite f32 components fit in a JS double. Compare
+// unnormalized axes with a guard band inside validMatrix's 0.001 tolerance.
+// Borderline inputs still go through the original normalized-axis check.
+function clearlyValidMatrix(m, i) {
+  if (m[i+3] !== 0 || m[i+7] !== 0 || m[i+11] !== 0 || m[i+15] !== 1) return false;
+  if (!Number.isFinite(m[i+12]) || !Number.isFinite(m[i+13]) || !Number.isFinite(m[i+14])) return false;
+  const ax = m[i], ay = m[i+1], az = m[i+2];
+  const bx = m[i+4], by = m[i+5], bz = m[i+6];
+  const cx = m[i+8], cy = m[i+9], cz = m[i+10];
+  const a = Math.sqrt(ax*ax + ay*ay + az*az);
+  const b = Math.sqrt(bx*bx + by*by + bz*bz);
+  const c = Math.sqrt(cx*cx + cy*cy + cz*cz);
+  const det = (ay*bz - az*by)*cx + (az*bx - ax*bz)*cy + (ax*by - ay*bx)*cz;
+  // A right-handed orthogonal basis has determinant a*b*c. Require a
+  // positive margin and finite lengths to exclude degenerate axes.
+  return Number.isFinite(a*b*c) && det > 0.5*a*b*c &&
+    Math.abs(ax*bx + ay*by + az*bz) <= 0.000999*a*b &&
+    Math.abs(ax*cx + ay*cy + az*cz) <= 0.000999*a*c &&
+    Math.abs(bx*cx + by*cy + bz*cz) <= 0.000999*b*c;
 }
 
 const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
@@ -147,9 +169,18 @@ function decodeRecord(view, start, end, op, id) {
     const count = word();
     require(count > 0 && count <= MAX_COUNT && end - cursor === count * 64, 'Invalid matrix count');
     const matrices = new Float32Array(count * 16);
+    // Frames are four-byte aligned. Own the snapshot before Wasm reuses it.
+    if (LITTLE_ENDIAN) {
+      matrices.set(new Float32Array(view.buffer, view.byteOffset + cursor, matrices.length));
+    } else {
+      for (let i = 0; i < matrices.length; i++) matrices[i] = view.getFloat32(cursor + 4*i, true);
+    }
     for (let i = 0; i < matrices.length; i += 16) {
-      for (let j = 0; j < 16; j++) matrices[i+j] = number();
-      if (!validMatrix(matrices, i)) fail('Invalid instance matrix', cursor - 64, id);
+      if (clearlyValidMatrix(matrices, i)) continue;
+      for (let j = i; j < i + 16; j++) {
+        if (!Number.isFinite(matrices[j])) fail('Nonfinite value', cursor + 4*j, id);
+      }
+      if (!validMatrix(matrices, i)) fail('Invalid instance matrix', cursor + 4*i, id);
     }
     return matrices;
   }
