@@ -64,6 +64,13 @@ func main() -> i32 {
         21u64, 20u64, 19u64, 18u64, 17u64, 16u64, 15u64, 14u64]
     if !check_u64(skewed, false) { ok = false }
 
+    // Force a fallback where the final right child wins a sift comparison.
+    last_child := [0u64, 28u64, 29u64, 27u64, 23u64, 26u64, 32u64, 25u64,
+        31u64, 24u64, 2u64, 4u64, 33u64, 6u64, 8u64, 30u64, 10u64,
+        1u64, 3u64, 5u64, 7u64, 9u64, 11u64, 22u64, 21u64, 20u64,
+        19u64, 33u64, 17u64, 16u64, 15u64, 14u64, 13u64, 12u64, 18u64]
+    if !check_u64(last_child, false) { ok = false }
+
     // Already partitioned around 32. Only the right half finishes within
     // the partial insertion budget, so the left still needs sorting.
     var split: [64]u64 = zero()
