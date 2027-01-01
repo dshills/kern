@@ -32,7 +32,10 @@ func walkValue(v reflect.Value, visit func(any) bool, seen map[uintptr]bool) boo
 		return walkValue(v.Elem(), visit, seen)
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
-			if v.Type().Field(i).IsExported() && walkValue(v.Field(i), visit, seen) {
+			// Only exported fields are accessible from the root. Asking the
+			// value directly avoids constructing StructField metadata per node.
+			field := v.Field(i)
+			if field.CanInterface() && walkValue(field, visit, seen) {
 				return true
 			}
 		}

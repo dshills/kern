@@ -6983,3 +6983,35 @@ identical LLVM and 19 retained diagnostics. Only B-tree, fs_walk,
 path_ops and the compiler changed. Both affected run fixtures and
 235 internal tests in each build mode passed. Mac checked-loop tests
 passed, timings omitted under heavy load.
+
+## 2027-01-01 · Account for transitive global access checks
+
+26fa4a87 tracks calls and callbacks while a scoped worker or binding holds
+a thread-local. The seed compiler invalidates more conservatively in a
+program that declares thread-locals. Mac and Linux passed the two edit
+fixtures including a change to a slice index in an imported function.
+The self-hosted checker agreed with 83 Go case expectations, including a
+call after return. Unresolved indirect calls can still be conservative.
+
+Linux, kcache expiry predicate toggled between >= and >, with parsing
+inputs preloaded for Go. Six alternating pairs of 40 warm requests per
+binary, median of block medians. Go Session.Check went from 9.99 to
+11.16 ms with effect analysis. In separate self-hosted dev sessions
+(100 alternating check pairs including protocol), 0.254 to 0.261 ms.
+Neither experiment executes kcache. No diagnostics in any timed run.
+
+Walk now uses the reflected field value's accessibility directly rather
+than reconstructing StructField metadata for every visited node. On
+the same Go test, 11.20 to 10.38 ms with 6/6 faster blocks. The traversal
+test covers private and embedded fields, sharing, cycles and early stop.
+
+## 2027-01-01 · Reject splitting one-byte tagged results
+
+Tried freezing the payload of a two-byte union with a unit arm separately
+from its tag. The Linux page allocator (10M operations) improved 59.49 to
+58.97 ms, 30/32 pairs. The failure twin regressed 57.30 to 58.48, 2/32
+wins. Reversing workload order gave 59.40 to 69.17 on the failure twin
+(4/24 wins) and 60.25 to 59.76 on success. Checksums and all 5,842
+expected failures matched. Keep the original lowering. Widening the
+empty-scan rule to literal or argument returns also found no additional
+eligible loops across 31 programs.
