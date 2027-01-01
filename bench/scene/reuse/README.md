@@ -243,6 +243,30 @@ in the remaining WebGPU view, within the variation seen on repeat renders.
 Simulation digests, draw counts, spheres, final boxes and picks matched.
 The pick grid covered 360 points in each of 15 views per backend.
 
+### Metropolis after the matrix decoder change
+
+The [decoder comparison](metropolis-decoder-m4-pro.csv) used the same
+release wasm32 module with the host at `7892d362` and its parent. Both
+already computed boxes on demand. Offline headless Chrome 159 ran at
+1440 × 900 on an M4 Pro with a fixed 1/60 s simulation step.
+
+| Backend | Stage saving | Update + submit saving | Page main-thread saving | Faster main-thread pairs |
+|---|---:|---:|---:|---:|
+| WebGPU | 0.754 ms | 0.500 ms | 0.491 ms | 15/18 |
+| WebGL 2 | 0.439 ms | 0.410 ms | 0.370 ms | 18/18 |
+
+Each row in the CSV averages 48 frames. Three launches interleaved six
+cycles of old, new and a second old page (`ctl`) per backend. Savings
+are median paired differences per frame. The columns overlap. Staging
+includes validation and summary decoding, and the page thread includes
+UI work. WebGPU main-thread differences ranged from −0.35 to +1.76 ms.
+These measurements do not establish a GPU or power saving.
+
+Frame intervals stayed at a median of 16.665 ms on both backends. Every
+timed simulation digest matched. Pixels, matrices, spheres and summaries
+matched at all 19 checkpoints per backend, including a bridge closure,
+overlay, speed change and camera move.
+
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.
