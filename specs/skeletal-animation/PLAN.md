@@ -106,13 +106,15 @@ common times across 24, 48 and 60 fps and irregular steps.
 - [x] Add a terrain and contact test driver with a flat surface, a ramp,
   a step and a deliberately unreachable target. Track toe position, bend
   direction, link length and residual distance over complete strides.
-- [ ] Compare against the [Des Moines walk](../../examples/web-graphics/des-moines/README.md)
+- [x] Compare against the [Des Moines walk](../../examples/web-graphics/des-moines/README.md)
   as a behavioral reference. Leave the existing film and its timing
   intact. Keep contact scheduling in the demo until a second use proves
   the shared API.
 
 The [solver results](../../docs/reports/skeletal-animation.md#p4--two-link-contacts)
-cover synthetic terrain. The film comparison remains undocumented.
+cover synthetic terrain. The [film comparison](../../tests/skeletal-animation/walk-comparison/README.md)
+checks straight walking on level ground at 120 Hz. Both demos can share
+the two-link solver while keeping their own contact schedules.
 
 **Gate.** Meet R7 contact bounds, detect a deliberately sliding foot,
 and show continuous knees through a pole singularity. Unreachable

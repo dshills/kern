@@ -1,0 +1,23 @@
+// Appended to the film's leg calculation in a temporary wasm32 build.
+// Compare in the unscaled sagittal plane, with the hip at the origin.
+    joints := rig(0.443f64, 0.443f64)
+    var pose: [4]skeleton.Local = [joints[0].bind, joints[1].bind, joints[2].bind, joints[3].bind]
+    target := v(f64(foot), -f64(dy), 0.0f64)
+    forward := v(1.0f64, 0.0f64, 0.0f64)
+    match ik.solve_two_bone(joints, pose, chain, geometry.Transform.identity(), target, forward, zero()) {
+        Err(e) => return -1.0f64
+        Ok(s) => {
+            mid := compose(pose[1], pose[2])
+            tip := compose(mid, pose[3])
+            shoe := parts[4][j].values
+            if field == 0usize { return f64(p) }
+            if field == 1usize { return f64(shoe[12]) }
+            if field == 2usize { return f64(shoe[13]) }
+            if field == 3usize { return f64(shoe[14]) }
+            if field == 4usize { return mid.translation.subtract(v(f64(knee), f64(ky) - f64(hip), 0.0f64)).length() }
+            if field == 5usize { return tip.translation.subtract(target).length() }
+            if field == 6usize { return f64(x) }
+            return f64(heading)
+        }
+    }
+}
