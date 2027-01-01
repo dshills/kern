@@ -44,11 +44,23 @@ impl Bounds {
         if a == b { return }
         e := Limit { left: a, right: b, gap: gap }
         if self.contains(e) { return }
+        self.insert(e)
+    }
+
+    func insert(edit self, e: Limit) {
         // A long straight-line prefix must not lock out all later guards.
         // Discard a batch of facts under pressure. Only known facts are
         // ever used, so losing either direction of an equality is safe.
         if self.edges.len() >= 256usize { self.edges.remove_prefix(32usize) }
         self.edges.push(e)
+    }
+
+    // Only for a new result or a slot just cleared by forget. Neither
+    // direction can already exist. Insert separately to preserve eviction
+    // order even if the first edge fills the buffer.
+    func fresh_pair(edit self, a: usize, b: usize, gap: i64) {
+        self.insert(Limit { left: a, right: b, gap: gap })
+        self.insert(Limit { left: b, right: a, gap: -gap })
     }
 
     func same(edit self, a: usize, b: usize, gap: i64) {
@@ -188,15 +200,15 @@ impl Function {
         if s.op == Store {
             id := self.code.len() + s.x
             facts.forget(id, id)
-            if !exposed[s.x] && unsigned(self.step_type(s.y)) { facts.same(id, s.y, 0i64) }
+            if !exposed[s.x] && unsigned(self.step_type(s.y)) { facts.fresh_pair(id, s.y, 0i64) }
         } else if s.op == Load && !exposed[s.x] && (unsigned(s.ty) || sequence(layouts, s.ty)) {
-            facts.same(pos, self.code.len() + s.x, 0i64)
+            facts.fresh_pair(pos, self.code.len() + s.x, 0i64)
         } else if s.op == Length {
-            facts.same(pos, s.x, 0i64)
+            facts.fresh_pair(pos, s.x, 0i64)
         } else if s.op == Literal && unsigned(s.ty) && s.magnitude < UnknownLimit {
-            facts.same(pos, 0usize, i64(s.magnitude))
+            facts.fresh_pair(pos, 0usize, i64(s.magnitude))
         } else if s.op == Widen && unsigned(s.ty) && unsigned(self.step_type(s.x)) {
-            facts.same(pos, s.x, 0i64)
+            facts.fresh_pair(pos, s.x, 0i64)
         } else if unsigned(s.ty) && (s.op == Add || s.op == Sub || s.op == BitAnd || s.op == Rem) {
             rhs := self.code.as_view()[s.y]
             if s.op == BitAnd { facts.add(pos, s.y, 0i64); facts.add(pos, s.x, 0i64) }
@@ -450,8 +462,12 @@ impl Function {
                     }
                     break
                 }
-                // The same instruction can execute again on another iteration.
-                facts.forget(pos, pos)
+                // A block is first reached along a path that has never
+                // executed this definition. Validated operands must have
+                // executed before use, so that first input cannot mention
+                // pos. Later joins only remove facts, even on back edges.
+                // Slot and vector identities live above the instruction
+                // range and still require explicit invalidation.
                 facts.forget_terms(self.code.as_view(), pos)
                 if vectors { self.vector_facts(facts, pos, s) }
                 if bounds_check(s.op) {

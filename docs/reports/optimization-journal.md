@@ -6093,3 +6093,44 @@ repeated workload link job ten pairs after warmup took 24.03 ms with
 Xcode ld and 28.14 with ld64.lld. Omitting the outlining option on
 Xcode ld gave identical executables in 23.28 vs 22.96 ms over 16 pairs.
 Keep Xcode ld and its normal flags.
+
+### Avoid scanning bounds facts for a newly defined value
+
+In a Linux sampling build, 343 of 4,978 instruction samples during
+compiler emission landed in send_bounds, 337 in solve_bounds and 159
+in Bounds.add. The sampled compiler emitted identical LLVM to the
+unmodified one on selfhost/main.kern.
+
+An instruction's first incoming path cannot have evaluated that same
+definition. Later joins only intersect the initial facts. Skip scanning
+for the definition before each step. Insert both directions of simple
+fresh equalities directly, preserving edge order and the 256-edge cap.
+Stores still invalidate the slot before insertion. Keep vector alias
+invalidation and expression recipe invalidation.
+
+On 432474be, release LLVM emission wall medians in ms, twelve alternating
+pairs after two warmups. Identical output in every pair. The initial krg
+file-only invocation failed on unresolved names. Measured the full project.
+
+| Input | M4 Pro | Linux x86-64 |
+|---|---:|---:|
+| Compiler | 233.33 → 219.20 | 241.28 → 227.52 |
+| krg | 23.50 → 21.48 | 18.92 → 17.81 |
+| kawk | 30.73 → 29.72 | 29.09 → 27.73 |
+| Generated | 41.06 → 41.01 | 41.04 → 41.22 |
+
+The compiler won 12/12 on both. Existing proof reuse limits the effect
+on edited tests. Ten alternating structural edit pairs with clean checks,
+LLVM workers and M4 JIT / Linux LLD gave self-live 92.75 → 92.60 /
+108.66 → 108.14 ms and krg helper 12.84 → 12.71 / 13.71 → 13.68.
+Self-body rose 93.10 → 93.41 / 108.61 → 108.90. Same tests and object hits.
+
+An assertion build checked every skipped removal and fresh endpoint
+during 611 corpus invocations plus the compiler, generated and mesh
+inputs. That build and the final compiler matched baseline exit status,
+stdout and stderr on both hosts. 595 produced LLVM, 16 lacked a main
+and three had Wasm entry diagnostics. Two successive rebuilds matched
+on each host. All 230 debug and release self-tests passed, as did
+focused bounds, budgets, checked loops, inlining and trap tests. The
+Mac-only JIT standby budget test passed separately with its runner.
+No M1 Pro rerun.

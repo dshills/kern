@@ -107,3 +107,22 @@ func test_bounds_indexed_join() {
     for i in 0usize..254usize { expect(join.facts.edges.as_view()[i] == first.edges.as_view()[i]) }
     expect(!join.merge(incoming))
 }
+
+// A loop can bring a result back to its own block, but the first input
+// did not know that result. The join must not introduce it on a revisit.
+func test_bounds_fresh_result() {
+    initial := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    for i in 1usize..256usize { initial.add(i, 0usize, i64(i)) }
+    join := JoinBounds { seen: false, facts: initial.fork() }
+    expect(join.merge(initial))
+    back := initial.fork()
+    checked := initial.fork()
+    back.fresh_pair(300usize, 7usize, 2i64)
+    checked.same(300usize, 7usize, 2i64)
+    expect(back.edges.len() == 225usize && checked.edges.len() == back.edges.len())
+    for i in 0usize..back.edges.len() { expect(back.edges.as_view()[i] == checked.edges.as_view()[i]) }
+    expect(join.merge(back))
+    expect(join.facts.edges.len() == 223usize)
+    for e in join.facts.edges.as_view() { expect(e.left != 300usize && e.right != 300usize) }
+    expect(!join.merge(back))
+}
