@@ -6,15 +6,20 @@
 //   renderer.dispose();
 //
 // Shading is Lambert in linear light, clamped and then encoded as sRGB. The
-// background is sRGB already. Roughness, metalness, maps and eye have no effect.
+// background is sRGB already. Roughness, metalness and eye have no effect,
+// unless the frame has shading:'pbr'. Then a GGX highlight and a reflection of
+// the ambient light share the energy with the diffuse part. The first such
+// frame compiles the shaders. Maps have no effect in either.
 //
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
+import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
+
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
-const vertexSource = `#version 300 es
+const vertexSource = pbr => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
@@ -22,9 +27,12 @@ layout(location=2) in mat4 instance;
 uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
 out vec3 shadingNormal;
-float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
+${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
 void main() {
-  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));
+${pbr ? `  vec4 p = world*(instance*vec4(position,1.));
+  toEye = eye-p.xyz;
+  gl_Position = viewProjection*p;` :
+'  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));'}
   // Instances are right-handed, so cofactors are the inverse transpose up to
   // a positive factor. Rescale first to keep tiny and huge scales in range.
   mat3 m = mat3(instance);
@@ -34,18 +42,69 @@ void main() {
   shadingNormal = worldNormal*(n*normal);
 }`;
 
-const fragmentSource = `#version 300 es
+const fragmentSource = pbr => `#version 300 es
 precision highp float;
 in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-void main() {
-  vec3 n = normalize(shadingNormal), light = ambient;
+${pbr ? pbrLight : ''}void main() {
+${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
+  vec3 c = min(shade(normalize(shadingNormal),normalize(toEye/far)),1.);` : `  vec3 n = normalize(shadingNormal), light = ambient;
   for (int i = 0; i < ${MAX_SUNS}; i++) light += sun[i]*max(dot(n,toSun[i]),0.);
-  vec3 c = min(albedo*light,1.);
+  vec3 c = min(albedo*light,1.);`}
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
 }`;
+
+// GLSL needs a decimal point in every number.
+const glsl = numbers => numbers.map(x => Number.isInteger(x) ? x+'.' : x);
+// Keep in step with the WGSL in webgpu.mjs. The lights are irradiance over pi,
+// so the pi in the GGX distribution and in the diffuse term cancels.
+const pbrLight = `
+in vec3 toEye;
+uniform float metalness, roughness;
+// Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
+vec2 bounce(float c, float r) {
+  float s = c/(c+1.2*r*r+.002);
+  vec4 powers = vec4(1.,s,s*s,s*s*s), rough = vec4(1.,r,r*r,r*r*r);
+  float total = clamp(dot(powers,mat4(${glsl(ggxTotal)})*rough),.01,1.);
+  return vec2(total,clamp(pow(1.-c,5.)*dot(powers,mat4(${glsl(ggxEdge)})*rough),0.,total));
+}
+// Light that leaves after more bounces has met the surface color more often.
+vec3 rebound(vec3 f0, float total) { return 1.+f0*(1./total-1.); }
+vec3 reflectance(vec3 f0, vec2 e) { return (f0*e.x+(1.-f0)*e.y)*rebound(f0,e.x); }
+
+vec3 shade(vec3 n, vec3 v) {
+  float r = max(roughness,${glsl([MIN_ROUGHNESS])}), a = r*r, a2 = a*a;
+  vec3 f0 = mix(vec3(.04),albedo,metalness);
+  // Interpolated normals can lean away from the eye along an outline.
+  float nv = clamp(dot(n,v),.0001,1.);
+  vec2 e = bounce(nv,r);
+  vec3 mirror = reflectance(f0,e);
+  // A material mixes a metal with a dielectric, and only the latter has a
+  // diffuse layer. What its coat reflects, both ways, never gets there.
+  vec3 diffuse = albedo*(1.-metalness)*(1.-reflectance(vec3(.04),e).x);
+  // Ambient light is uniform, so its reflection needs no direction.
+  vec3 light = ambient*(diffuse+mirror);
+  for (int i = 0; i < ${MAX_SUNS}; i++) {
+    vec3 l = toSun[i];
+    float nl = min(dot(n,l),1.);
+    if (nl <= 0.) continue;
+    vec3 h = l+v;
+    h /= max(length(h),.0001);
+    // 1-dot(n,h)^2 loses every digit in the middle of a sharp highlight.
+    float nh = dot(n,h);
+    vec3 off = cross(n,h);
+    float d = a2*nh*nh+dot(off,off);
+    float masking = .5/(nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2));
+    vec3 fresnel = f0+(1.-f0)*pow(1.-clamp(dot(v,h),0.,1.),5.);
+    light += sun[i]*nl*(diffuse*(1.-reflectance(vec3(.04),bounce(nl,r)).x)
+      +fresnel*rebound(f0,e.x)*(a2/(d*d)*masking));
+  }
+  return light;
+}
+`;
+const UNIFORMS = ['viewProjection','world','worldNormal','albedo','ambient','toSun','sun'];
 
 // The browser restores a lost context only if a listener asks it to. This one
 // outlives its renderer, and adding it to a canvas twice has no effect.
@@ -69,18 +128,17 @@ export async function createRenderer(canvas) {
   if (gl.isContextLost()) await restored(canvas);
   // Scene IDs to GPU objects. The registry replaces a record or its matrices
   // when they change, so their identity decides what to upload.
-  const geometries = new Map(), nodes = new Map();
-  let program, uniforms, single, tick = 0, allocated = false, failure;
+  const geometries = new Map(), nodes = new Map(), programs = new Map();
+  let single, tick = 0, allocated = false, failure;
 
   function alive(object) {
     if (!object) throw Error('WebGL 2 could not create a resource');
     return object;
   }
-  function link() {
-    program = alive(gl.createProgram());
+  function link(program, pbr) {
     const shaders = [];
     try {
-      for (const [type,source] of [[gl.VERTEX_SHADER,vertexSource],[gl.FRAGMENT_SHADER,fragmentSource]]) {
+      for (const [type,source] of [[gl.VERTEX_SHADER,vertexSource(pbr)],[gl.FRAGMENT_SHADER,fragmentSource(pbr)]]) {
         const shader = alive(gl.createShader(type));
         shaders.push(shader);
         gl.shaderSource(shader,source);
@@ -96,14 +154,26 @@ export async function createRenderer(canvas) {
       for (const shader of shaders) gl.deleteShader(shader);
     }
   }
+  // Select the program for a kind of shading. The first use compiles it.
+  function use(shading = 'diffuse') {
+    const pbr = shading === 'pbr';
+    if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
+    let item = programs.get(shading);
+    if (!item) {
+      item = {program:alive(gl.createProgram())};
+      programs.set(shading,item);
+      link(item.program,pbr);
+      item.uniforms = Object.fromEntries([...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : []]
+        .map(name => [name,gl.getUniformLocation(item.program,name)]));
+    }
+    gl.useProgram(item.program);
+    return item.uniforms;
+  }
   function build() {
     while (gl.getError()); // An earlier renderer may have left some.
-    link();
-    uniforms = Object.fromEntries(['viewProjection','world','worldNormal','albedo','ambient','toSun','sun']
-      .map(name => [name,gl.getUniformLocation(program,name)]));
+    use();
     single = alive(gl.createBuffer());
     allocate(gl.ARRAY_BUFFER,single,IDENTITY);
-    gl.useProgram(program);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.disable(gl.DITHER);
@@ -199,7 +269,7 @@ export async function createRenderer(canvas) {
     sweep(true);
     gl.useProgram(null); // WebGL keeps a deleted program that is in use.
     gl.deleteBuffer(single ?? null);
-    gl.deleteProgram(program ?? null);
+    for (const {program} of programs.values()) gl.deleteProgram(program);
   }
   // A context can be lost and restored between draws, so remember the event.
   function lost() { close(Error('The WebGL 2 context was lost')); }
@@ -214,8 +284,9 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function render({draws, ambient, toSun, sun, viewProjection, background}) {
+  function render({draws, ambient, toSun, sun, viewProjection, eye, background, shading}) {
     if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
+    const uniforms = use(shading), pbr = shading === 'pbr';
     tick++;
     // The browser may give a very large canvas a smaller drawing buffer.
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
@@ -225,11 +296,16 @@ export async function createRenderer(canvas) {
     gl.uniform3fv(uniforms.ambient,ambient);
     gl.uniform3fv(uniforms.toSun,toSun);
     gl.uniform3fv(uniforms.sun,sun);
-    for (const {node,geometry,instances,world,worldNormal,albedo} of draws) {
+    if (pbr) gl.uniform3fv(uniforms.eye,eye);
+    for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
       syncNode(node,syncGeometry(geometry));
       gl.uniformMatrix4fv(uniforms.world,false,world);
       gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
       gl.uniform3fv(uniforms.albedo,albedo);
+      if (pbr) {
+        gl.uniform1f(uniforms.metalness,metalness);
+        gl.uniform1f(uniforms.roughness,roughness);
+      }
       gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
     }
     gl.bindVertexArray(null);

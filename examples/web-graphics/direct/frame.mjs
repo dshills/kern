@@ -33,9 +33,11 @@ export function project({eye, target, fov, near, far}, aspect, backend) {
   return matrix;
 }
 
-// The initial direct path uses diffuse lighting only. Reject resources
-// that require a separate texture or environment pass.
-export function directFrame({objects, camera, environment}, width, height, backend) {
+// Diffuse shading is the default. Pass {shading:'pbr'} to light materials by
+// their metalness and roughness too. Reject resources that require a separate
+// texture or environment pass.
+export function directFrame({objects, camera, environment}, width, height, backend, {shading = 'diffuse'} = {}) {
+  if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
   if (!camera) throw Error('Commit the scene before drawing');
   if (environment) throw Error('Direct lighting does not support HDR environments');
   if (!(width > 0 && height > 0)) throw Error('Invalid viewport');
@@ -43,6 +45,6 @@ export function directFrame({objects, camera, environment}, width, height, backe
   for (const {node} of frame.draws) {
     if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
   }
-  return {...frame, ...collectLights(objects), background, eye:camera.eye,
+  return {...frame, ...collectLights(objects), background, shading, eye:camera.eye,
     viewProjection:project(camera, width/height, backend)};
 }

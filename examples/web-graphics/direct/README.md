@@ -54,6 +54,11 @@ renderer and redraw from the last committed registry before advancing.
 The diffuse pass uses linear albedo, ambient lighting and up to four
 directional lights. It accepts indexed geometry and instances, including
 UV and tangent layouts, but ignores UVs, tangents, metalness and roughness.
+For physically based shading, pass `{shading:'pbr'}` as the fifth argument
+to `directFrame`. It adds GGX highlights and uniform ambient reflections
+using the scene's metalness and roughness. Roughness is clamped to at least
+0.05. The first use compiles the shaders. Bright highlights clip to white.
+
 Model assets, normal maps on drawn materials and HDR environments are
 unsupported. The [Orbital diagnostic](../orbital/diagnostic/README.md) uses
 the same draw list with its own projection and specialized shading.
@@ -66,4 +71,5 @@ compares both backends and exercises fallback after a failed WebGPU setup.
 ```sh
 node --test tests/web-graphics/direct*.test.mjs
 node tests/web-graphics/direct.browser.mjs
+node tests/web-graphics/direct-material.browser.mjs
 ```

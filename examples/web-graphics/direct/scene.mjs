@@ -3,6 +3,26 @@
 export const MAX_SUNS = 4;
 export const background = [.13,.17,.23]; // sRGB. Dark hardware must still have an outline.
 
+// How much uniform light a GGX surface with height-correlated Smith masking
+// reflects in one bounce. Both are cubics in roughness r and in
+// s = c/(c+1.2*r*r+.002), where c is the cosine of the view angle. Each row
+// holds the powers of s for one power of r, which is a mat4 column.
+// ggxTotal is for a surface with Fresnel reflectance 1. It is fitted 2% high,
+// so that the error loses energy and does not create it. ggxEdge, times
+// (1-c)^5, is the part that Schlick's Fresnel term adds at grazing angles.
+// The fit covers r from .05, and direct-material.test.mjs integrates both.
+export const MIN_ROUGHNESS = .05;
+export const ggxTotal = [
+  1.1084, -1.6691, 3.3270, -1.6697,
+  -0.6527, 7.3442, -14.5027, 6.2824,
+  1.2328, -10.9558, 14.5301, 2.5422,
+  -0.7192, 2.6081, 0.8656, -10.5595];
+export const ggxEdge = [
+  1.2750, -1.9399, 3.2699, -1.5722,
+  -4.2267, 12.8437, -13.5784, 4.6022,
+  5.1477, -20.4280, -0.8193, 14.5263,
+  -2.1604, 9.2934, 10.8801, -1.7442];
+
 export const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 export const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
 const unit = v => v.map(x => x/Math.hypot(...v));
