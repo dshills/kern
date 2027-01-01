@@ -1,6 +1,6 @@
-// A shadow map for one directional light. This file places the map over the
-// scene and holds the shader code that reads it. The backends own the GPU
-// resources. See shadow.md.
+// A shadow map for each directional light that casts. This file places the maps
+// over the scene and holds the shader code that reads them. The backends own the
+// GPU resources. See shadow.md.
 //
 // Light space has its z axis toward the sun and one scale for all three axes.
 // The map covers x and y from -1 to 1. Stored depth is offset-scale*z, which
@@ -77,8 +77,8 @@ export function sceneBox(draws) {
 
 // Options are true or {casters, light, size, bias, softness,
 // bounds:{center,radius}}. Without a sun or anything to draw there is no shadow,
-// and the result is undefined.
-export function directionalShadow(objects, draws, options) {
+// and the result is undefined. Callers with several lights share one scene box.
+export function directionalShadow(objects, draws, options, wholeScene = () => sceneBox(draws)) {
   const {light, size = 2048, bias = .5, softness = 0, bounds} = options === true ? {} : options;
   if (!Number.isInteger(size) || size < 64 || size > 8192) throw Error('A shadow map size is an integer from 64 to 8192');
   if (!(bias >= 0 && Number.isFinite(bias))) throw Error('Invalid shadow bias');
@@ -90,7 +90,7 @@ export function directionalShadow(objects, draws, options) {
   if (sun < 0) throw Error('No directional light has ID '+light);
   const casters = options.casters === undefined ? undefined : new Set(options.casters);
   if (casters && !draws.some(({node}) => casters.has(node.id))) return;
-  const scene = sceneBox(draws);
+  const scene = wholeScene();
   if (!suns.length || !scene || !scene[1].some(x => x > 0)) return;
 
   const z = unit(suns[sun].direction.map(x => -x));
@@ -116,6 +116,37 @@ export function directionalShadow(objects, draws, options) {
   // it in texels, and no less than the default filter reaches.
   return {sun,size,bias,matrix,depth,casters,
     ...softness && {softness:Math.min(Math.max(softness/(2*texel),REACH),TAPS)}};
+}
+
+// A list of options gives each light a map of its own. The result is undefined,
+// one shadow as above, or a list of at least two in the order of the lights. One
+// shadow in a list thus draws exactly like one without.
+export function directionalShadows(objects, draws, options) {
+  if (!Array.isArray(options)) return directionalShadow(objects, draws, options);
+  let scene, known = false;
+  const once = () => { if (!known) { known = true; scene = sceneBox(draws); } return scene; };
+  const cast = options.map(o => directionalShadow(objects, draws, o, once)).filter(Boolean).sort((a,b) => a.sun-b.sun);
+  if (cast.some(({sun},i) => i && sun === cast[i-1].sun)) throw Error('Two shadows of one directional light');
+  return cast.length > 1 ? cast : cast[0];
+}
+export const shadowList = shadow => Array.isArray(shadow) ? shadow : shadow ? [shadow] : [];
+
+// The program variant that a frame needs: false, 'hard' or 'soft' for one
+// shadow, and a list such as 'hard+soft' for more.
+export const shadowFilter = shadow => shadowList(shadow).map(s => s.softness ? 'soft' : 'hard').join('+') || false;
+
+// Which of the kept maps each shadow takes over: one that already shows its
+// content if possible, or else any of the same size. The rest is no longer
+// needed. Turning off one light or adding another leaves the other maps alone.
+export function reuseMaps(maps, shadows, contents) {
+  const free = new Set(maps), taken = [];
+  const take = fits => shadows.forEach(({size},i) => {
+    if (taken[i]) return;
+    for (const map of free) if (map.size === size && fits(map,i)) { taken[i] = map; free.delete(map); return; }
+  });
+  take((map,i) => sameContent(map.content,contents[i]));
+  take(() => true);
+  return {taken,unused:[...free]};
 }
 
 // Everything that the depth pass reads. A map with the same content needs no new
@@ -152,8 +183,7 @@ export const sameContent = (a, b) => !!a && equal(a.numbers,b.numbers) && equal(
 // Filter: nine bilinear comparisons weigh 5 by 5 texels as 1 3 4 3 1 along
 // each axis when the receiver is at a texel center. In between, the weights
 // change smoothly. (Ignacio Castano, Shadow Mapping Summary.)
-const glslHard = `float seen() {
-  vec3 n = cross(dFdx(inLight),dFdy(inLight));
+const glslHard = head => `${head}
   n /= max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
   n /= max(length(n),.5);
   vec3 p = inLight+n*((${REACH}.*(abs(n.x)+abs(n.y))+shadow.w)*2./shadow.z);
@@ -186,12 +216,11 @@ const glslHard = `float seen() {
 //
 // The blur fades out over the last TAPS texels of the map. There it would need
 // texels from outside. These all lie in the margin around the covered sphere.
-const glslSoft = `vec2 tent(float near) { // the weight of two texels, and where to read both
+const glslSoft = head => `vec2 tent(float near) { // the weight of two texels, and where to read both
   float a = max(1.-abs(near)/softness,0.), b = max(1.-abs(near+1.)/softness,0.);
   return vec2(a+b,near+b/max(a+b,1e-6));
 }
-float seen() {
-  vec3 n = cross(dFdx(inLight),dFdy(inLight));
+${head}
   n /= max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
   n /= max(length(n),.5);
   float texel = 2./shadow.z;
@@ -221,10 +250,9 @@ uniform vec4 shadow; // depth offset and scale, map size, bias
 uniform int shadowSun;
 ${soft ? 'uniform float softness; // reach of the filter in texels\n' : ''}float visibility;
 vec3 lit(int i) { return i == shadowSun ? sun[i]*visibility : sun[i]; }
-${soft ? glslSoft : glslHard}`;
-const wgslHard = `fn seen(inLight: vec3f) -> f32 {
-  // Pixel rows run downward here, and upward in GLSL.
-  var n = cross(dpdy(inLight),dpdx(inLight));
+${(soft ? glslSoft : glslHard)(`float seen() {
+  vec3 n = cross(dFdx(inLight),dFdy(inLight));`)}`;
+const wgslHard = head => `${head}
   n /= max(largest(n),1e-30);
   n /= max(length(n),.5);
   let size = shadow.settings.z;
@@ -242,12 +270,11 @@ const wgslHard = `fn seen(inLight: vec3f) -> f32 {
   return sum/144;
 }
 `;
-const wgslSoft = `fn tent(near: f32) -> vec2f { // the weight of two texels, and where to read both
+const wgslSoft = head => `fn tent(near: f32) -> vec2f { // the weight of two texels, and where to read both
   let a = max(1-abs(near)/shadow.softness,0); let b = max(1-abs(near+1)/shadow.softness,0);
   return vec2f(a+b,near+b/max(a+b,1e-6));
 }
-fn seen(inLight: vec3f) -> f32 {
-  var n = cross(dpdy(inLight),dpdx(inLight));
+${head}
   n /= max(largest(n),1e-30);
   n /= max(length(n),.5);
   let size = shadow.settings.z; let texel = 2/size;
@@ -278,4 +305,40 @@ struct Shadow { toLight: mat4x4f, settings: vec4f, sun: f32${soft ? ', softness:
 @group(2) @binding(1) var shadowSampler: sampler_comparison;
 var<private> visibility: f32;
 fn lit(i: i32) -> vec3f { return frame.sun[i].xyz*select(1,visibility,i == i32(shadow.sun)); }
-${soft ? wgslSoft : wgslHard}`;
+${soft ? wgslSoft(`fn seen(inLight: vec3f) -> f32 {
+  var n = cross(dpdy(inLight),dpdx(inLight));`) : wgslHard(`fn seen(inLight: vec3f) -> f32 {
+  // Pixel rows run downward here, and upward in GLSL.
+  var n = cross(dpdy(inLight),dpdx(inLight));`)}`;
+
+// Several shadows use the same filters, once for each light. The names of light
+// k end in k. Each filter starts from the cross product of the derivatives of
+// its light space position, which main takes before anything branches, and it
+// reads no texels for a surface that faces away from its light.
+const numbered = (text, k) => text.replace(/(?<![.\w])(shadow|shadowMap|shadowSun|softness|seen|tent|inLight)\b/g,'$1'+k);
+const filters = filter => filter.split('+').map(f => f === 'soft');
+export const glslShadows = filter => `
+${filters(filter).map((soft,k) => numbered(`in vec3 inLight;
+uniform highp sampler2DShadow shadowMap;
+uniform vec4 shadow;
+uniform int shadowSun;
+${soft ? 'uniform float softness;\n' : ''}`,k)).join('')}vec4 visibility;
+vec3 lit(int i) { return sun[i]*visibility[i]; }
+${filters(filter).map((soft,k) => numbered((soft ? glslSoft : glslHard)(`float seen(vec3 n) {
+  if (dot(shadingNormal,toSun[shadowSun]) <= 0.) return 1.;`),k)).join('')}void look() {
+${filters(filter).map((_,k) => `  vec3 n${k} = cross(dFdx(inLight${k}),dFdy(inLight${k}));\n`).join('')}  visibility = vec4(1.);
+${filters(filter).map((_,k) => `  visibility[shadowSun${k}] = seen${k}(n${k});\n`).join('')}}
+`;
+export const wgslShadows = filter => `
+struct Shadow { toLight: mat4x4f, settings: vec4f, sun: f32, softness: f32 }
+${filters(filter).map((_,k) => `@group(1) @binding(${k}) var<uniform> shadow${k}: Shadow;
+@group(2) @binding(${k}) var shadowMap${k}: texture_depth_2d;
+`).join('')}@group(2) @binding(${filters(filter).length}) var shadowSampler: sampler_comparison;
+var<private> visibility: vec4f;
+fn lit(i: i32) -> vec3f { return frame.sun[i].xyz*visibility[i]; }
+${filters(filter).map((soft,k) => numbered((soft ? wgslSoft : wgslHard)(`fn seen(inLight: vec3f, facet: vec3f, normal: vec3f) -> f32 {
+  if (dot(normal,frame.toSun[i32(shadow.sun)].xyz) <= 0) { return 1; }
+  var n = facet;`),k)).join('')}fn look(in: Varyings) {
+  // Pixel rows run downward here, and upward in GLSL.
+${filters(filter).map((_,k) => `  let n${k} = cross(dpdy(in.inLight${k}),dpdx(in.inLight${k}));\n`).join('')}  visibility = vec4f(1);
+${filters(filter).map((_,k) => `  visibility[i32(shadow${k}.sun)] = seen${k}(in.inLight${k},n${k},in.normal);\n`).join('')}}
+`;

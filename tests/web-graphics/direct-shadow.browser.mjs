@@ -3,7 +3,7 @@
 // which are in full shadow. Both must have the exact shaded color.
 //
 //   npm --prefix examples/web-graphics ci
-//   node tests/web-graphics/direct-shadow.browser.mjs [pictures] [reuse] [acne] [soft]
+//   node tests/web-graphics/direct-shadow.browser.mjs [pictures] [reuse] [acne] [soft] [several] [kept]
 //   node tests/web-graphics/direct-shadow.browser.mjs --measure
 //
 // Names select parts, which can run side by side. The default is all of them.
@@ -58,6 +58,7 @@ if (window.GPUDevice) {
   }
   watch(GPUDevice.prototype,'destroy',() => live.clear());
 }
+const plainShadow = s => Array.isArray(s) ? s.map(plainShadow) : s && {...s,matrix:[...s.matrix]};
 export const supported = async () => !!await navigator.gpu?.requestAdapter();
 export async function open(mode, width, height) {
   const canvas = Object.assign(document.createElement('canvas'),{width,height});
@@ -111,7 +112,7 @@ export async function open(mode, width, height) {
       copy.drawImage(canvas,0,0);
       const pixels = Array.from(copy.getImageData(0,0,width,height).data,x => String.fromCharCode(x)).join('');
       return {pixels:btoa(pixels),png:canvas.toDataURL(),frame:{...frame,sun:[...frame.sun],toSun:[...frame.toSun],
-        shadow:frame.shadow && {...frame.shadow,matrix:[...frame.shadow.matrix]},draws:frame.draws.map(d => ({world:[...d.world],
+        shadow:plainShadow(frame.shadow),draws:frame.draws.map(d => ({world:[...d.world],
           albedo:d.albedo,metalness:d.metalness,roughness:d.roughness,stride:d.geometry.stride,
           vertices:[...d.geometry.vertices],indices:[...d.geometry.indices],matrices:d.node.matrices && [...d.node.matrices]}))}};
     },
@@ -640,6 +641,124 @@ async function checkSoft(mode, host) {
   }
 }
 
+// Several lights cast, each into a map of its own. The CPU decides for every
+// light on its own which pixels it reaches.
+const four = [sun(53,[.6,1,.5],1.1,[-.8,-1,.3]),sun(54,[1,.6,.9],.7,[.1,-1,.9])];
+const casting = [52,51,53,54].map(light => ({light,size:SIZE})), list = (...shadow) => ({shadow});
+const masked = new Map();
+// Both backends and several pictures of the same scene share references.
+function remember(key, make) {
+  if (!masked.has(key)) masked.set(key,make());
+  return masked.get(key);
+}
+function compareSeveral(name, result, camera) {
+  const {frame} = result, paint = mask => remember(frame.shading+mask,() =>
+    picture({...frame,sun:frame.sun.map((x,i) => mask>>Math.floor(i/3)&1 ? 0 : x)},camera,WIDTH,HEIGHT));
+  const reference = remember(name,() => {
+    const {ids} = paint(0), groups = new Map();
+    const seen = frame.shadow.map(shadow => remember([shadow.sun,shadow.size,shadow.softness].join(),
+      () => shadows({...frame,shadow},camera,ids)));
+    for (let at = 0; at < ids.length; at++) {
+      if (seen.some(s => s[at] < 0)) continue;
+      const mask = seen.reduce((m,s,i) => s[at] ? m : m|1<<frame.shadow[i].sun,0);
+      if (!groups.has(mask)) groups.set(mask,[]);
+      groups.get(mask).push(at);
+    }
+    return [...groups].map(([mask,places]) => ({mask,places,colors:paint(mask).colors}));
+  });
+  const pixels = decode(result), errors = reference.map(({colors,places}) => worst(pixels,colors,places,3));
+  const dark = frame.shadow.map(({sun}) =>
+    reference.reduce((n,{mask,places}) => n+(mask>>sun&1 ? places.length : 0),0));
+  console.log('  '+name+': '+reference.reduce((n,r) => n+r.places.length,0)+' pixels in '+reference.length+
+    ' combinations of lights within '+Math.max(...errors).toFixed(2)+' of 255, dark pixels for each light '+dark.join(', '));
+  assert.ok(Math.max(...errors) <= 2,name+' differs by '+errors);
+  assert.ok(reference.length >= 2**frame.shadow.length/2 && Math.min(...dark) > 300,name+' shows too little');
+}
+async function checkSeveral(mode, host) {
+  const commit = (...records) => host.evaluate((h,b) => h.commit(b),frame(...records).toString('base64'));
+  const draw = async (name, options) => {
+    const result = await host.evaluate((h,o) => h.draw(o),options);
+    if (name) capture(name+'-'+mode,result);
+    return result;
+  };
+  const taken = {};
+  await host.evaluate((h,b) => h.commit(b),scene.toString('base64'));
+  await commit(...four);
+  const [a,b,c,d] = casting;
+  const same = async (x, y, name) => assert.ok(decode(await draw('',x)).equals(decode(await draw('',y))),name);
+  await same(list(a),{shadow:a},'A list of one differs from one shadow');
+  await same(list(),{},'An empty list casts');
+  await same(list(a,{...b,casters:[]}),{shadow:a},'A light without casters counts');
+  await same(list(a,b,c),list(c,a,b),'The order of the list matters');
+
+  for (const [name,options] of [['two lights',list(a,b)],['three lights, pbr',{shading:'pbr',shadow:[a,b,c]}],
+    ['four lights',list(a,b,c,d)],['four lights, pbr',{shading:'pbr',shadow:[a,b,c,d]}],
+    ['mixed filters, pbr',{shading:'pbr',shadow:[a,{...b,softness:.1},{light:53,size:512},{...d,softness:.06}]}]]) {
+    compareSeveral(name,taken[name] = await draw(name,options),still);
+  }
+  return taken;
+}
+async function checkSeveralKept(mode, host) {
+  const commit = (...records) => host.evaluate((h,b) => h.commit(b),frame(...records).toString('base64'));
+  const draw = options => host.evaluate((h,o) => h.draw(o),options);
+  const textures = () => host.evaluate(h => h.textures()), all = 5;
+  await host.evaluate((h,b) => h.commit(b),scene.toString('base64'));
+  await commit(...four);
+  const [a,b,c,d] = casting;
+
+  // One texture for each light, and none when they are off.
+  const count = async options => { await draw(options); return (await textures()).split(',').filter(Boolean).length; };
+  const rest = await count({});
+  for (const lights of [[a],[a,b,c,d],[a,b],[{...a,size:256},b,c],[]]) assert.equal(await count(list(...lights))-rest,lights.length);
+
+  // Each light keeps its map while the others change. Every picture equals that
+  // of a new renderer.
+  async function expect(name, draws, options, shows = true) {
+    const first = await host.evaluate((h,o) => h.probe(o),options);
+    assert.deepEqual([first.draws,first.wrong],[draws,0],name+': depth draws and wrong values');
+    if (shows) assert.ok(first.changed > 50,name+' changes only '+first.changed+' values');
+    assert.deepEqual(await host.evaluate((h,o) => h.probe(o),options),{draws:0,wrong:0,changed:0},name+', repeated');
+  }
+  await expect('no shadow',0,{},false);
+  await expect('first of four',4*all,list(a,b,c,d));
+  await commit(orbited.record);
+  await expect('orbit',0,list(a,b,c,d));
+  await commit(still.record,material(20,[.3,.6,.4],.6,0));
+  await expect('material',0,list(a,b,c,d));
+  await expect('softness of one',0,list(a,{...b,softness:.1},c,d));
+  await expect('without the second',0,list(a,c,d));
+  await expect('one left',0,list(d));
+  await expect('two more',2*all,list(a,b,d));
+  await commit(sun(51,[.4,.5,1],.8,[.8,-.7,.3]));
+  await expect('one light turns',all,list(a,b,d));
+  await expect('casters of one',1,list({...a,casters:[31]},b,d));
+  await expect('size of one',all,list({...a,casters:[31]},{...b,size:512},d));
+  await commit(transform(31,[-1.2,1,-.9],[.4,1,.4]));
+  await expect('a caster of all moves',1+2*all,list({...a,casters:[31]},{...b,size:512},d));
+
+  await draw(list(a,b,c,d));
+  await host.evaluate(h => h.lose());
+  await assert.rejects(draw(list(a,b)),/lost/);
+  assert.equal(await host.evaluate(h => h.live()),'');
+  await host.evaluate(h => h.recreate());
+  await expect('recovery',2*all,list(a,b),false);
+  // Without the first light, every other one has a new place in the frame.
+  await commit(record(11,51));
+  await expect('a light is gone',0,list(a),false);
+
+  // Nothing occludes a floor, whatever the number of lights.
+  await host.evaluate(h => h.reset());
+  await commit(faces(10,2,cube),material(20,[.8,.8,.8],.5,0),mesh(30,10,20),transform(30,[0,0,0],[2.5,.1,2.5]),
+    record(7,50,floats(1,1,1,.3)),sun(51,[1,1,1],.5,[1,-.2,.3]),sun(52,[1,1,1],.5,[-.4,-1,.2]),
+    sun(53,[1,1,1],.5,[.2,-.4,-1]),sun(54,[1,1,1],.5,[0,-1,0]),view([1,3,7],[0,0,0]).record);
+  const open = decode(await draw({}));
+  for (const softness of [0,.1]) {
+    const shaded = decode(await draw(list(...[a,b,c,d].map(s => ({...s,softness})))));
+    assert.ok(worst(shaded,open,[...Array(WIDTH*HEIGHT).keys()]) <= 1,'Four shadows show acne');
+  }
+  console.log('  '+mode+' keeps one map for each light and redraws only those that change');
+}
+
 async function measure(mode, host) {
   const count = 4096, scatter = floats(...Array.from({length:count},(_,i) => [.03,0,0,0, 0,.05,0,0, 0,0,.03,0,
     (i%64)*.12-3.8,.05,Math.floor(i/64)*.12-3.8,1]).flat());
@@ -661,7 +780,7 @@ async function measure(mode, host) {
 
 async function check(browser, args) {
   const {build} = createRequire(new URL('package.json',base))('esbuild'), measuring = args.includes('--measure');
-  const parts = ['pictures','reuse','acne','soft'], named = args.filter(a => a !== '--measure');
+  const parts = ['pictures','reuse','acne','soft','several','kept'], named = args.filter(a => a !== '--measure');
   for (const name of named) assert.ok(parts.includes(name),'Unknown part '+name+'. Choose from '+parts.join(', '));
   const wants = name => !named.length || named.includes(name), both = body => Promise.all(['webgl2','webgpu'].map(mode => run(mode,body)));
   const bundle = await build({stdin:{contents:entry,resolveDir:fileURLToPath(base)},
@@ -704,6 +823,15 @@ async function check(browser, args) {
     if (wants('reuse')) await both(checkReuse);
     if (wants('acne')) await both(checkAcne);
     if (wants('soft')) await both(checkSoft);
+    if (wants('several')) {
+      const [gl,gpu] = [await run('webgl2',checkSeveral),await run('webgpu',checkSeveral)];
+      for (const name in gpu) {
+        const most = worst(decode(gpu[name]),decode(gl[name]),inner(masked.get(gl[name].frame.shading+0).ids));
+        console.log('  '+name+' on WebGPU and WebGL 2, penumbras included: worst '+most+' of 255');
+        assert.ok(most <= 3,name+' differs between backends by '+most);
+      }
+    }
+    if (wants('kept')) await both(checkSeveralKept);
     assert.deepEqual(errors,[]);
   } finally {
     rmSync(dir,{recursive:true,force:true});

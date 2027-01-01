@@ -214,7 +214,7 @@ async function checkBaseline(browser, modes, blank) {
         const host = await page[name].evaluateHandle(([m,w,h]) => fixture.open(m,w,h),[mode,WIDTH,HEIGHT]);
         taken[name] = [];
         for (const bytes of [scenes.materials,scenes.instances,ceramic,furnace]) {
-          for (const shading of ['diffuse','pbr']) for (const shadow of [undefined,{size:1024},{size:1024,softness:.1}]) {
+          for (const shading of ['diffuse','pbr']) for (const shadow of [undefined,{size:1024},{size:1024,softness:.2}]) {
             for (const toneMapping of ['none','neutral']) {
               const result = await host.evaluate((h,[b,o]) => h.draw(b,o),[bytes.toString('base64'),{shading,shadow,toneMapping}]);
               taken[name].push(result.pixels);

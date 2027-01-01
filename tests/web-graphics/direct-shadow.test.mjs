@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
 import {directFrame} from '../../examples/web-graphics/direct/frame.mjs';
-import {mapContent, sameContent} from '../../examples/web-graphics/direct/shadow.mjs';
+import {mapContent, reuseMaps, sameContent, shadowFilter} from '../../examples/web-graphics/direct/shadow.mjs';
 import {camera, floats, frame, material, matrices, record, triangle, words} from './protocol-fixtures.mjs';
 
 const sun = (id, ...direction) => record(8,id,floats(1,1,1,2,...direction));
@@ -167,6 +167,39 @@ test('softness is a width in the world, within what the filter can reach', () =>
   step(sun(20,0,-.6,-.8));
   assert.ok(Math.abs(reach(10*texel(2048))-5) < 1e-9);
   assert.deepEqual(draw({softness:.1},64,'webgl2').shadow,draw({softness:.1}).shadow);
+});
+
+test('a list gives each light its own shadow, in the order of the lights', () => {
+  const {step,draw} = scene(sun(21,0,-1,0),sun(22,-1,0,0)), one = draw({light:21,size:512}).shadow;
+  const list = draw([{light:22,softness:.1},{light:21,size:512},true]).shadow;
+  assert.deepEqual(list.map(s => [s.sun,s.size]),[[0,2048],[1,512],[2,2048]]);
+  assert.deepEqual(list[1],one);
+  assert.equal(shadowFilter(list),'hard+hard+soft');
+  assert.deepEqual([undefined,true,{softness:1}].map(s => shadowFilter(draw(s).shadow)),[false,'hard','soft']);
+  // Whatever casts nothing leaves the list, and one shadow is never a list.
+  assert.deepEqual(draw([{light:21,size:512}]).shadow,one);
+  assert.deepEqual(draw([{light:20,casters:[]},{light:21,size:512}]).shadow,one);
+  assert.ok(!('shadow' in draw([])) && !('shadow' in draw([{casters:[]}])));
+  assert.throws(() => draw([{light:21},{light:21,size:512}]),/Two shadows/);
+  assert.throws(() => draw([true,{light:20}]),/Two shadows/);
+  assert.throws(() => draw([true,{light:4}]),/No directional light has ID 4/);
+  assert.throws(() => draw([true,{light:21,size:1}]),/map size/);
+  step(record(11,4),record(11,5));
+  assert.ok(!('shadow' in draw([true,{light:21}])));
+});
+
+test('kept maps go to the shadows that they already show', () => {
+  const {draw} = scene(sun(21,0,-1,0),sun(22,-1,0,0));
+  const frame = draw([20,21,22].map(light => ({light}))), contents = frame.shadow.map(shadow => mapContent({...frame,shadow}));
+  const maps = contents.map(content => ({size:2048,content})), [a,b,c] = maps, pick = (have, ...want) =>
+    reuseMaps(have,want.map(i => frame.shadow[i]),want.map(i => contents[i]));
+  assert.deepEqual(pick(maps,0,1,2),{taken:[a,b,c],unused:[]});
+  assert.deepEqual(pick(maps,1,2),{taken:[b,c],unused:[a]});
+  assert.deepEqual(pick(maps),{taken:[],unused:[a,b,c]});
+  // A match comes before any other map of the same size.
+  assert.deepEqual(pick([c,b],0,2).taken,[b,c]);
+  assert.deepEqual(pick([{...a,size:512}],0),{taken:[],unused:[{...a,size:512}]});
+  assert.deepEqual(pick([],0),{taken:[],unused:[]});
 });
 
 test('rejects bad options and scales that f32 cannot hold', () => {

@@ -17,19 +17,21 @@
 //
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
 // draws comes first, unless the map already shows them. The map lives until a
-// frame has none or another size.
+// frame has none or another size. A list of shadows has a map for each.
 //
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
-import {glslShadow, mapContent, sameContent} from './shadow.mjs';
+import {glslShadow, glslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, glslTone} from './tone.mjs';
 
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
-// Shadow is false, 'hard' or 'soft'. Open says that vertices have an openness.
+// Shadow is a shadowFilter. Several shadows number their variables from 0.
+const several = shadow => shadow && shadow.includes('+');
+const each = (shadow, text) => shadow ? several(shadow) ? shadow.split('+').map((_,k) => text(k)).join('') : text('') : '';
 const vertexSource = (pbr, shadow, open) => `#version 300 es
 precision highp float;
 layout(location=0) in vec3 position;
@@ -38,10 +40,10 @@ layout(location=2) in mat4 instance;
 ${open ? 'layout(location=6) in float vertexOpenness;\nout float openness;\n' : ''}uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
 out vec3 shadingNormal;
-${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}${shadow ? 'uniform mat4 toLight;\nout vec3 inLight;\n' : ''}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
+${pbr ? 'uniform vec3 eye;\nout vec3 toEye;\n' : ''}${each(shadow,k => `uniform mat4 toLight${k};\nout vec3 inLight${k};\n`)}float largest(vec3 v) { v = abs(v); return max(v.x,max(v.y,v.z)); }
 void main() {
 ${open ? '  openness = vertexOpenness;\n' : ''}${pbr || shadow ? `  vec4 p = world*(instance*vec4(position,1.));
-${pbr ? '  toEye = eye-p.xyz;\n' : ''}${shadow ? '  inLight = (toLight*p).xyz;\n' : ''}  gl_Position = viewProjection*p;` :
+${pbr ? '  toEye = eye-p.xyz;\n' : ''}${each(shadow,k => `  inLight${k} = (toLight${k}*p).xyz;\n`)}  gl_Position = viewProjection*p;` :
 '  gl_Position = viewProjection*(world*(instance*vec4(position,1.)));'}
   // Instances are right-handed, so cofactors are the inverse transpose up to
   // a positive factor. Rescale first to keep tiny and huge scales in range.
@@ -61,8 +63,8 @@ in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${open ? 'in float openness;\n' : ''}${shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? glslTone : ''}void main() {
-${shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
+${open ? 'in float openness;\n' : ''}${several(shadow) ? glslShadows(shadow) : shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? glslTone : ''}void main() {
+${several(shadow) ? '  look();\n' : shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
   vec3 c = ${limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ${ambientLight(open)};
   for (int i = 0; i < ${MAX_SUNS}; i++) light += ${shadow ? 'lit(i)' : 'sun[i]'}*max(dot(n,toSun[i]),0.);
   vec3 c = ${limit('albedo*light',tone)};`}
@@ -156,7 +158,7 @@ export async function createRenderer(canvas) {
   // Scene IDs to GPU objects. The registry replaces a record or its matrices
   // when they change, so their identity decides what to upload.
   const geometries = new Map(), nodes = new Map(), programs = new Map();
-  let single, map, tick = 0, allocated = false, failure;
+  let single, maps = [], tick = 0, allocated = false, failure;
 
   function alive(object) {
     if (!object) throw Error('WebGL 2 could not create a resource');
@@ -199,7 +201,8 @@ export async function createRenderer(canvas) {
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
     return select([shading,shadow,tone,open].join(),() => [vertexSource(pbr,shadow,open),fragmentSource(pbr,shadow,tone,open)],
-      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? ['toLight','shadow','shadowSun'] : [],...shadow === 'soft' ? ['softness'] : []]);
+      [...UNIFORMS,...pbr ? ['eye','metalness','roughness'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
+        ['toLight','shadow','shadowSun','shadowMap',...filter === 'soft' ? ['softness'] : []].map(name => name+(several(shadow) ? k : ''))) : []]);
   }
   function build() {
     while (gl.getError()); // An earlier renderer may have left some.
@@ -288,41 +291,44 @@ export async function createRenderer(canvas) {
     gl.vertexAttribPointer(location,size,gl.FLOAT,false,4*stride,4*offset);
   }
 
-  function dropMap() {
-    gl.deleteFramebuffer(map?.target ?? null);
-    gl.deleteTexture(map?.texture ?? null);
-    map = undefined;
+  function dropMap(map) {
+    gl.deleteFramebuffer(map.target ?? null);
+    gl.deleteTexture(map.texture ?? null);
   }
-  // Leaves the map bound for the color pass.
-  function drawMap(frame) {
-    const {draws, shadow} = frame, {size} = shadow, content = mapContent(frame);
-    if (map?.size === size && sameContent(map.content,content)) {
-      gl.bindTexture(gl.TEXTURE_2D,map.texture);
-      return;
+  function createMap(size) {
+    const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (size > limit) throw Error('WebGL 2 cannot draw a shadow map of size '+size+'. The limit is '+limit);
+    const map = {size};
+    maps.push(map); // Even if the rest fails, close can find it.
+    map.texture = alive(gl.createTexture());
+    gl.bindTexture(gl.TEXTURE_2D,map.texture);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT32F,size,size);
+    allocated = true;
+    for (const [name,value] of [['COMPARE_MODE','COMPARE_REF_TO_TEXTURE'],['COMPARE_FUNC','LEQUAL'],
+      ['MIN_FILTER','LINEAR'],['MAG_FILTER','LINEAR'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE']]) {
+      gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+name],gl[value]);
     }
-    if (map?.size !== size) {
-      dropMap();
-      const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-      if (size > limit) throw Error('WebGL 2 cannot draw a shadow map of size '+size+'. The limit is '+limit);
-      map = {size};
-      map.texture = alive(gl.createTexture());
-      gl.bindTexture(gl.TEXTURE_2D,map.texture);
-      gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT32F,size,size);
-      allocated = true;
-      for (const [name,value] of [['COMPARE_MODE','COMPARE_REF_TO_TEXTURE'],['COMPARE_FUNC','LEQUAL'],
-        ['MIN_FILTER','LINEAR'],['MAG_FILTER','LINEAR'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE']]) {
-        gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+name],gl[value]);
-      }
-      map.target = alive(gl.createFramebuffer());
-      gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map.texture,0);
-      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-      if (status !== gl.FRAMEBUFFER_COMPLETE) throw Error('WebGL 2 cannot draw a shadow map. Status '+status);
-    }
+    map.target = alive(gl.createFramebuffer());
+    gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map.texture,0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) throw Error('WebGL 2 cannot draw a shadow map. Status '+status);
+    return map;
+  }
+  // Leaves maps in the order of the shadows, and all of them up to date.
+  function syncMaps({draws}, shadows) {
+    const contents = shadows.map(shadow => mapContent({draws,shadow}));
+    const {taken, unused} = reuseMaps(maps,shadows,contents);
+    unused.forEach(dropMap);
+    maps = maps.filter(map => !unused.includes(map));
+    maps = shadows.map(({size},i) => taken[i] ?? createMap(size));
+    shadows.forEach((shadow,i) => { if (!sameContent(maps[i].content,contents[i])) drawMap(draws,shadow,maps[i],contents[i]); });
+  }
+  function drawMap(draws, shadow, map, content) {
     const uniforms = select('depth',() => [depthVertexSource,depthFragmentSource],['toLight','world','shadow']);
     gl.bindTexture(gl.TEXTURE_2D,null);
     gl.bindFramebuffer(gl.FRAMEBUFFER,map.target);
-    gl.viewport(0,0,size,size);
+    gl.viewport(0,0,map.size,map.size);
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     setShadow(uniforms,shadow);
@@ -334,12 +340,11 @@ export async function createRenderer(canvas) {
     }
     gl.enable(gl.CULL_FACE);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-    gl.bindTexture(gl.TEXTURE_2D,map.texture);
     map.content = content;
   }
-  function setShadow(uniforms, {matrix, depth, size, bias}) {
-    gl.uniformMatrix4fv(uniforms.toLight,false,matrix);
-    gl.uniform4f(uniforms.shadow,...depth,size,bias);
+  function setShadow(uniforms, {matrix, depth, size, bias}, k = '') {
+    gl.uniformMatrix4fv(uniforms['toLight'+k],false,matrix);
+    gl.uniform4f(uniforms['shadow'+k],...depth,size,bias);
   }
 
   // Deleting null or an object of a lost context does nothing.
@@ -360,7 +365,8 @@ export async function createRenderer(canvas) {
     failure = reason;
     canvas.removeEventListener('webglcontextlost',lost);
     sweep(true);
-    dropMap();
+    maps.forEach(dropMap);
+    maps = [];
     gl.useProgram(null); // WebGL keeps a deleted program that is in use.
     gl.deleteBuffer(single ?? null);
     for (const {program} of programs.values()) gl.deleteProgram(program);
@@ -382,9 +388,9 @@ export async function createRenderer(canvas) {
     const {draws, ambient, toSun, sun, viewProjection, eye, background, shading, shadow, toneMapping, openness = false} = frame;
     if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
     tick++;
-    if (shadow) drawMap(frame);
-    else if (map) dropMap();
-    const filter = shadow ? shadow.softness ? 'soft' : 'hard' : false, pbr = shading === 'pbr';
+    const shadows = shadowList(shadow);
+    syncMaps(frame,shadows);
+    const filter = shadowFilter(shadow), pbr = shading === 'pbr';
     const isOpen = draw => !!openness && draw?.geometry.stride > 6, ready = new Set();
     let open = isOpen(draws[0]), uniforms = use(shading,filter,toneMapping,open);
     // The browser may give a very large canvas a smaller drawing buffer.
@@ -399,11 +405,15 @@ export async function createRenderer(canvas) {
       gl.uniform3fv(uniforms.toSun,toSun);
       gl.uniform3fv(uniforms.sun,sun);
       if (pbr) gl.uniform3fv(uniforms.eye,eye);
-      if (shadow) { // The sampler reads texture unit 0, like every new sampler.
-        setShadow(uniforms,shadow);
-        gl.uniform1i(uniforms.shadowSun,shadow.sun);
-        if (shadow.softness) gl.uniform1f(uniforms.softness,shadow.softness);
-      }
+      shadows.forEach((shadow,unit) => { // Each sampler reads its own texture unit.
+        const k = shadows.length > 1 ? unit : '';
+        gl.activeTexture(gl.TEXTURE0+unit);
+        gl.bindTexture(gl.TEXTURE_2D,maps[unit].texture);
+        gl.uniform1i(uniforms['shadowMap'+k],unit);
+        setShadow(uniforms,shadow,k);
+        gl.uniform1i(uniforms['shadowSun'+k],shadow.sun);
+        if (shadow.softness) gl.uniform1f(uniforms['softness'+k],shadow.softness);
+      });
     }
     begin();
     for (const draw of draws) {
@@ -424,7 +434,10 @@ export async function createRenderer(canvas) {
       gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
     }
     gl.bindVertexArray(null);
-    if (shadow) gl.bindTexture(gl.TEXTURE_2D,null);
+    for (let unit = shadows.length-1; unit >= 0; unit--) { // Unit 0 stays active.
+      gl.activeTexture(gl.TEXTURE0+unit);
+      gl.bindTexture(gl.TEXTURE_2D,null);
+    }
     sweep(false);
     // Reading the error waits for the GPU process. Do so only after new
     // allocations, which can run out of memory. WebGL keeps other errors.

@@ -17,13 +17,13 @@
 //
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
 // draws comes first, unless the map already shows them. The map lives until a
-// frame has none or another size.
+// frame has none or another size. A list of shadows has a map for each.
 //
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover, from a lost device too.
 // WebGPU reports its own errors late, so the next draw throws those.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
-import {wgslShadow, mapContent, sameContent} from './shadow.mjs';
+import {wgslShadow, wgslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, wgslTone} from './tone.mjs';
 
 const MAX_SUNS = 4, SAMPLES = 4, DEPTH = 'depth24plus', MAP = 'depth32float';
@@ -33,7 +33,9 @@ const FRAME_FLOATS = 24+8*MAX_SUNS, NODE_FLOATS = 36, SHADOW_FLOATS = 24;
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},vec3f(1))`;
 // Multisampling can extrapolate past the values at the vertices, so clamp here.
 const ambientLight = open => open ? 'frame.ambient*clamp(openness,0,1)' : 'frame.ambient';
-// Shadow is false, 'hard' or 'soft'. Open says that vertices have an openness.
+// Shadow is a shadowFilter. Several shadows number their variables from 0.
+const several = shadow => shadow && shadow.includes('+');
+const each = (shadow, text) => shadow ? several(shadow) ? shadow.split('+').map((_,k) => text(k,k)).join('') : text('',0) : '';
 const code = (pbr, shadow, tone, open) => `
 struct Frame {
   viewProjection: mat4x4f,
@@ -45,7 +47,7 @@ struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f${pbr ? ', meta
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> node: Node;
 
-struct Varyings { @builtin(position) clip: vec4f, @location(0) normal: vec3f${pbr ? ', @location(1) toEye: vec3f' : ''}${shadow ? ', @location(2) inLight: vec3f' : ''}${open ? ', @location(3) openness: f32' : ''} }
+struct Varyings { @builtin(position) clip: vec4f, @location(0) normal: vec3f${pbr ? ', @location(1) toEye: vec3f' : ''}${each(shadow,(k,i) => `, @location(${2+i}) inLight${k}: vec3f`)}${open ? ', @location(6) openness: f32' : ''} }
 fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
 
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
@@ -56,10 +58,10 @@ fn largest(v: vec3f) -> f32 { return max(max(abs(v.x),abs(v.y)),abs(v.z)); }
   let a = i0.xyz/size; let b = i1.xyz/size; let c = i2.xyz/size;
   let n = cross(b,c)*normal.x+cross(c,a)*normal.y+cross(a,b)*normal.z;
   let p = node.world*(mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
-  return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${shadow ? ',(shadow.toLight*p).xyz' : ''}${open ? ',vertexOpenness' : ''});
+  return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${each(shadow,k => `,(shadow${k}.toLight*p).xyz`)}${open ? ',vertexOpenness' : ''});
 }
-${open ? 'var<private> openness: f32;\n' : ''}${shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
-${shadow ? '  visibility = seen(in.inLight);\n' : ''}${open ? '  openness = in.openness;\n' : ''}  let n = normalize(in.normal);
+${open ? 'var<private> openness: f32;\n' : ''}${several(shadow) ? wgslShadows(shadow) : shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+${several(shadow) ? '  look(in);\n' : shadow ? '  visibility = seen(in.inLight);\n' : ''}${open ? '  openness = in.openness;\n' : ''}  let n = normalize(in.normal);
 ${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = ${ambientLight(open)};
   for (var i = 0; i < ${MAX_SUNS}; i++) { light += ${shadow ? 'lit(i)' : 'frame.sun[i].xyz'}*max(dot(n,frame.toSun[i].xyz),0); }
   let c = ${limit('node.albedo*light',tone)};`}
@@ -129,14 +131,15 @@ export async function createRenderer(canvas) {
   // Scene IDs to GPU buffers. The registry replaces an array when its content
   // changes, so array identity decides what to upload.
   const vertices = new Map(), indices = new Map(), instances = new Map();
-  let context, failure, released = false, values, uniforms, bindings, targets, map;
+  let context, failure, released = false, values, uniforms, bindings, targets, maps = [], reading;
 
   function dispose() {
     if (released) return;
     released = true;
     failure ??= Error('The WebGPU renderer is disposed');
     for (const cache of [vertices,indices,instances]) cache.clear();
-    values = uniforms = bindings = targets = map = undefined;
+    values = uniforms = bindings = targets = reading = undefined;
+    maps = [];
     context?.unconfigure();
     device.destroy(); // This frees every buffer and texture.
   }
@@ -184,13 +187,13 @@ export async function createRenderer(canvas) {
     function pipelinesFor({shading = 'diffuse', shadow, toneMapping = 'none', openness}) {
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
-      const tone = toneMapping !== 'none', filter = shadow ? shadow.softness ? 'soft' : 'hard' : false;
+      const tone = toneMapping !== 'none', filter = shadowFilter(shadow);
       const open = !!openness, key = [shading,filter,tone,open].join();
       if (!shaded.has(key)) {
         // Geometry without texture coordinates looks the same in both frames.
         const plain = open ? pipelinesFor({shading,shadow,toneMapping}) : new Map();
         const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open)});
-        const layout = shadow ? caster.colorLayout : pipelineLayout;
+        const layout = shadow ? caster.reads(shadowList(shadow).length).colorLayout : pipelineLayout;
         shaded.set(key,new Map(STRIDES.map(stride => [stride,open && stride === 6 ? plain.get(6) :
           device.createRenderPipeline(pipeline(module,stride,layout,open))])));
       }
@@ -198,20 +201,29 @@ export async function createRenderer(canvas) {
     }
     // Everything that only shadows need. The first frame with one creates it.
     function createCaster() {
-      const entry = {binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*SHADOW_FLOATS}};
-      const settings = device.createBindGroupLayout({entries:[entry]});
-      const read = device.createBindGroupLayout({entries:[
-        {binding:0,visibility:GPUShaderStage.FRAGMENT,texture:{sampleType:'depth'}},
-        {binding:1,visibility:GPUShaderStage.FRAGMENT,sampler:{type:'comparison'}},
-      ]});
-      const buffer = device.createBuffer({size:4*SHADOW_FLOATS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      const settingsFor = count => device.createBindGroupLayout({entries:Array.from({length:count},(_,binding) =>
+        ({binding,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*SHADOW_FLOATS}}))});
+      const settings = settingsFor(1), layouts = new Map();
       const module = device.createShaderModule({code:depthCode});
       const depthLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings]});
-      const colorLayout = device.createPipelineLayout({bindGroupLayouts:[layout,settings,read]});
+      // What the color pass needs for this many shadows: their settings in one
+      // group, and in another their maps followed by the sampler.
+      function reads(count) {
+        let item = layouts.get(count);
+        if (!item) {
+          const all = count === 1 ? settings : settingsFor(count);
+          const read = device.createBindGroupLayout({entries:[
+            ...Array.from({length:count},(_,binding) => ({binding,visibility:GPUShaderStage.FRAGMENT,texture:{sampleType:'depth'}})),
+            {binding:count,visibility:GPUShaderStage.FRAGMENT,sampler:{type:'comparison'}},
+          ]});
+          item = {settings:all,read,colorLayout:device.createPipelineLayout({bindGroupLayouts:[layout,all,read]})};
+          layouts.set(count,item);
+        }
+        return item;
+      }
       return {
-        buffer, read, colorLayout,
+        settings, reads,
         values:new Float32Array(SHADOW_FLOATS),
-        bindings:device.createBindGroup({layout:settings,entries:[{binding:0,resource:{buffer}}]}),
         sampler:device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear'}),
         depth:new Map(STRIDES.map(stride => [stride,device.createRenderPipeline({
           layout:depthLayout,
@@ -221,24 +233,37 @@ export async function createRenderer(canvas) {
         })])),
       };
     }
-    function syncMap(shadow) {
-      if (map && map.texture.width !== shadow?.size) {
-        map.texture.destroy();
-        map = undefined;
-      }
-      if (!shadow) return;
-      const {size, bias, sun, matrix, depth, softness = 0} = shadow, limit = device.limits.maxTextureDimension2D;
+    function createMap(size) {
+      const limit = device.limits.maxTextureDimension2D;
       if (size > limit) throw Error('WebGPU cannot draw a shadow map of size '+size+'. The limit is '+limit);
-      if (!map) {
-        const texture = device.createTexture({size:[size,size],format:MAP,
-          usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
-        const view = texture.createView();
-        map = {texture,view,bindings:device.createBindGroup({layout:caster.read,entries:[
-          {binding:0,resource:view},{binding:1,resource:caster.sampler}]})};
+      const texture = device.createTexture({size:[size,size],format:MAP,
+        usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+      const buffer = device.createBuffer({size:4*SHADOW_FLOATS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      return {size,texture,buffer,view:texture.createView(),
+        bindings:device.createBindGroup({layout:caster.settings,entries:[{binding:0,resource:{buffer}}]})};
+    }
+    // Leaves maps in the order of the shadows. Returns what each must show.
+    function syncMaps({draws}, shadows) {
+      const contents = shadows.map(shadow => mapContent({draws,shadow}));
+      const {taken, unused} = reuseMaps(maps,shadows,contents);
+      for (const {texture,buffer} of unused) { texture.destroy(); buffer.destroy(); }
+      const before = maps;
+      maps = shadows.map(({size},i) => taken[i] ?? createMap(size));
+      if (!maps.length) reading = undefined;
+      else if (!reading || before.length !== maps.length || maps.some((map,i) => map !== before[i])) {
+        const {settings, read} = caster.reads(maps.length);
+        reading = {
+          settings:device.createBindGroup({layout:settings,entries:maps.map(({buffer},binding) => ({binding,resource:{buffer}}))}),
+          maps:device.createBindGroup({layout:read,entries:[...maps.map(({view},binding) => ({binding,resource:view})),
+            {binding:maps.length,resource:caster.sampler}]}),
+        };
       }
-      caster.values.set(matrix);
-      caster.values.set([...depth,size,bias,sun,softness],16);
-      device.queue.writeBuffer(caster.buffer,0,caster.values);
+      shadows.forEach(({size, bias, sun, matrix, depth, softness = 0},i) => {
+        caster.values.set(matrix);
+        caster.values.set([...depth,size,bias,sun,softness],16);
+        device.queue.writeBuffer(maps[i].buffer,0,caster.values);
+      });
+      return contents;
     }
     const single = sync(new Map(),0,GPUBufferUsage.VERTEX,new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));
 
@@ -316,7 +341,7 @@ export async function createRenderer(canvas) {
     }
 
     function render(frame) {
-      const {draws, shadow} = frame, shapes = new Set(), batches = new Set();
+      const {draws, shadow} = frame, shadows = shadowList(shadow), shapes = new Set(), batches = new Set();
       if (shadow) caster ??= createCaster();
       const pipelines = pipelinesFor(frame);
       for (const {node,geometry} of draws) {
@@ -328,7 +353,7 @@ export async function createRenderer(canvas) {
       sweep(vertices,shapes);
       sweep(indices,shapes);
       sweep(instances,batches);
-      syncMap(shadow);
+      const contents = syncMaps(frame,shadows);
       const offset = writeUniforms(frame), encoder = device.createCommandEncoder();
       const record = (pass, pipelines, casters) => draws.forEach(({node,geometry,instances:count},i) => {
         if (casters && !casters.has(node.id)) return;
@@ -339,19 +364,20 @@ export async function createRenderer(canvas) {
         pass.setIndexBuffer(sync(indices,geometry.id,GPUBufferUsage.INDEX,geometry.indices),'uint32');
         pass.drawIndexed(geometry.indices.length,count);
       });
-      const content = shadow && mapContent(frame);
-      if (shadow && !sameContent(map.content,content)) {
+      shadows.forEach((shadow,i) => {
+        const map = maps[i];
+        if (sameContent(map.content,contents[i])) return;
         const pass = encoder.beginRenderPass({colorAttachments:[],
           depthStencilAttachment:{view:map.view,depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
-        pass.setBindGroup(1,caster.bindings);
+        pass.setBindGroup(1,map.bindings);
         record(pass,caster.depth,shadow.casters);
         pass.end();
-        map.content = content;
-      }
+        map.content = contents[i];
+      });
       const pass = encoder.beginRenderPass(attachments(frame.background));
       if (shadow) {
-        pass.setBindGroup(1,caster.bindings);
-        pass.setBindGroup(2,map.bindings);
+        pass.setBindGroup(1,reading.settings);
+        pass.setBindGroup(2,reading.maps);
       }
       record(pass,pipelines);
       pass.end();

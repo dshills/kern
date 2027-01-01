@@ -1,7 +1,7 @@
 // A camera record uses a right-handed world with +Y up, looking down -Z
 // in view space. The two browser APIs disagree on the near clip plane.
 import {background, collectDraws, collectLights, cross, multiply} from './scene.mjs';
-import {directionalShadow} from './shadow.mjs';
+import {directionalShadows} from './shadow.mjs';
 import {TONES} from './tone.mjs';
 
 function unit(v) {
@@ -37,7 +37,8 @@ export function project({eye, target, fov, near, far}, aspect, backend) {
 
 // Diffuse shading is the default. Pass {shading:'pbr'} to light materials by
 // their metalness and roughness too, and {shadow:true} to let one directional
-// light cast shadows, as in shadow.md. {toneMapping:'neutral'} rolls off bright
+// light cast shadows, as in shadow.md. Pass a list for multiple lights.
+// {toneMapping:'neutral'} rolls off bright
 // light instead of clipping it. {openness:true} dims ambient light by the first
 // texture coordinate of each vertex, where 0 is dark and 1 is open. Reject
 // resources that require a separate texture or environment pass.
@@ -52,7 +53,7 @@ export function directFrame({objects, camera, environment}, width, height, backe
   for (const {node} of frame.draws) {
     if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
   }
-  const lights = collectLights(objects), cast = shadow && directionalShadow(objects, frame.draws, shadow);
+  const lights = collectLights(objects), cast = shadow && directionalShadows(objects, frame.draws, shadow);
   return {...frame, ...lights, background, shading, toneMapping, eye:camera.eye,
     viewProjection:project(camera, width/height, backend), ...cast && {shadow:cast}, ...openness && {openness}};
 }
