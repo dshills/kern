@@ -82,6 +82,12 @@ func check(camera: Camera, center: geometry.Vec3, radius: f64) -> Result[(), Err
     return Ok(())
 }
 
+func check_limits(limits: Limits) -> Result[(), Error] {
+    if limits.most > icosphere.max_level || limits.least > limits.most { return Err(Error.Levels) }
+    if !math.is_finite(limits.tolerance) || limits.tolerance <= 0.0f64 { return Err(Error.Tolerance) }
+    return Ok(())
+}
+
 // bound is `error` for checked input. The near plane counts as thicker by
 // margin on both sides.
 func bound(camera: Camera, center: geometry.Vec3, radius: f64, level: u32, margin: f64) -> f64 {
@@ -136,7 +142,9 @@ func first(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits, t
 // choose returns the coarsest level whose error is within the tolerance. If
 // there is none up to limits.most, it returns that.
 func choose(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits) -> Result[u32, Error] {
-    return update(camera, center, radius, limits, limits.most, 0.0f64)
+    check(camera, center, radius)?
+    check_limits(limits)?
+    return Ok(first(camera, center, radius, limits, limits.tolerance, 0.0f64))
 }
 
 // update is `choose` for a sphere that was drawn at level previous. It
@@ -149,8 +157,7 @@ func choose(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits) 
 // any number, and the result is always within the limits.
 func update(camera: Camera, center: geometry.Vec3, radius: f64, limits: Limits, previous: u32, slack: f64) -> Result[u32, Error] {
     check(camera, center, radius)?
-    if limits.most > icosphere.max_level || limits.least > limits.most { return Err(Error.Levels) }
-    if !math.is_finite(limits.tolerance) || limits.tolerance <= 0.0f64 { return Err(Error.Tolerance) }
+    check_limits(limits)?
     if !(slack >= 0.0f64 && slack < 1.0f64) { return Err(Error.Tolerance) }
 
     coarsest := first(camera, center, radius, limits, limits.tolerance, 0.0f64)

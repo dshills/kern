@@ -13,6 +13,9 @@ camera: camera camera camera camera camera camera camera camera camera camera ca
 sphere: sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere sphere
 levels: levels levels levels levels
 tolerance: tolerance tolerance tolerance tolerance tolerance tolerance tolerance tolerance
+choose is update without slack true
+first error: camera sphere levels tolerance
+same errors true
 any unit of length true
 grazing true
 tiny true

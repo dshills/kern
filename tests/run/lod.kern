@@ -144,6 +144,45 @@ func rejected() {
     println()
 }
 
+// same tells whether choose gives what update does with no slack, from any
+// previous level.
+func same(camera: lod.Camera, center: geometry.Vec3, radius: f64, allowed: lod.Limits) -> bool {
+    chosen := lod.choose(camera, center, radius, allowed)
+    for previous in [0u32, 3u32, allowed.most, 4294967295u32] {
+        if lod.update(camera, center, radius, allowed, previous, 0.0f64) != chosen { return false }
+    }
+    return true
+}
+
+// choose walks the levels by itself, so it must keep to update's answers and
+// to the order of its errors.
+func agreement() {
+    levels := true
+    for camera in [lod.perspective(1000.0f64, 0.1f64), lod.orthographic(40.0f64, -0.5f64)] {
+        for allowed in [limits(0.5f64, 0u32, 13u32), limits(0.01f64, 2u32, 5u32), limits(3.0f64, 4u32, 4u32)] {
+            // through the near plane, on and off the axis
+            for i in 0u32..60u32 {
+                z := 3.0f64 - f64(i) * 0.25f64
+                levels = levels && same(camera, at(0.0f64, 0.0f64, z), 1.0f64, allowed) && same(camera, at(7.0f64, -2.0f64, z), 1.0f64, allowed)
+            }
+            for z in [-1.1f64, 0.9f64] { levels = levels && same(camera, at(0.0f64, 0.0f64, z), 1.0f64, allowed) }
+        }
+    }
+    check("choose is update without slack", levels)
+
+    c := at(0.0f64, 0.0f64, -9.0f64)
+    fine := lod.perspective(1000.0f64, 0.1f64)
+    bad := lod.perspective(nan, 0.1f64)
+    worst := limits(nan, 3u32, 2u32)
+    print_str("first error:")
+    show(lod.choose(bad, c, -1.0f64, worst))
+    show(lod.choose(fine, c, -1.0f64, worst))
+    show(lod.choose(fine, c, 1.0f64, worst))
+    show(lod.choose(fine, c, 1.0f64, limits(nan, 2u32, 3u32)))
+    println()
+    check("same errors", same(bad, c, -1.0f64, worst) && same(fine, c, -1.0f64, worst) && same(fine, c, 1.0f64, worst) && same(fine, c, 1.0f64, limits(nan, 2u32, 3u32)))
+}
+
 // Sizes that an f64 holds but whose squares it does not.
 func extremes() {
     big := 10000000000.0f64
@@ -235,6 +274,7 @@ func main() -> i32 {
     near_plane()
     caps()
     rejected()
+    agreement()
     extremes()
     motion()
     return 0i32
