@@ -1,0 +1,307 @@
+// Tries other weights for the average of mesh.smooth_tangents, on the
+// surfaces and with the measurements of bench/mesh/seams. README.md explains
+// it. This is a second file of module seams: run.sh puts seams.kern beside it.
+//
+//     weights    one CSV row for each mesh and rule
+//
+// Every angle printed is in degrees.
+module seams
+import "std/geometry"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/str"
+
+// ---- the prototype ----
+
+// Rule is what the angle of a triangle at a vertex is divided by.
+union Rule {
+    Angle  // nothing, as in std
+    Texture  // the triangle's width in u
+    World  // the same line across the triangle, measured in space
+    Line  // that line through the vertex itself, in space; one for each copy
+}
+
+// Width is the longest line of constant v across a triangle.
+struct Width { texture: f64; world: f64 }
+
+// offsets are the edges from corner a to b and to c.
+struct Offsets { ab: geometry.Vec3; ac: geometry.Vec3; bu: f64; bv: f64; cu: f64; cv: f64 }
+
+func offsets(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, a: usize, b: usize, c: usize) -> Offsets {
+    p := mesh.wide(vertices[a].position)
+    u := f64(uvs[a].x)
+    v := f64(uvs[a].y)
+    return Offsets {
+        ab: mesh.wide(vertices[b].position).subtract(p),
+        ac: mesh.wide(vertices[c].position).subtract(p),
+        bu: f64(uvs[b].x) - u,
+        bv: f64(uvs[b].y) - v,
+        cu: f64(uvs[c].x) - u,
+        cv: f64(uvs[c].y) - v,
+    }
+}
+
+// width needs a triangle that mesh.along accepts, whose v then varies.
+func width(o: Offsets) -> Width {
+    height := math.max(0.0f64, math.max(o.bv, o.cv)) - math.min(0.0f64, math.min(o.bv, o.cv))
+    return Width {
+        texture: math.abs(o.bu * o.cv - o.cu * o.bv) / height,
+        world: o.ab.scale(o.cv).subtract(o.ac.scale(o.bv)).over(height).length(),
+    }
+}
+
+// line is how far the triangle reaches from corner a along constant v: 0
+// if it only touches that line.
+func line(o: Offsets) -> f64 {
+    if o.bv * o.cv > 0.0f64 || o.bv == o.cv { return 0.0f64 }
+    t := o.bv / (o.bv - o.cv)
+    return o.ab.scale(1.0f64 - t).add(o.ac.scale(t)).length()
+}
+
+func empty() -> mesh.Sum { return mesh.Sum { direction: geometry.vec3(0.0f64, 0.0f64, 0.0f64), weight: 0.0f64 } }
+
+// weighted_tangents is mesh.smooth_tangents with another weight. std still
+// checks the input and chooses w. Unless everywhere is set, vertices that
+// share no group keep the tangents of std. So does a group that cancels, or
+// for Line one with a copy that no such line leaves.
+func weighted_tangents(vertices: view[]scene.Vertex, uvs: view[]scene.Vec2, indices: view[]u32, groups: view[]u32, rule: Rule, everywhere: bool, results: edit[]scene.Tangent) -> Result[mesh.Report, mesh.Error] {
+    n := len(vertices)
+    var sums: Vec[mesh.Sum] = Vec[mesh.Sum].new()
+    sums.resize(4usize * n, empty())
+    report := mesh.smooth_tangents(vertices, uvs, indices, groups, results, sums.as_edit())?
+    // A pair of sums for each vertex and then for each group: w = 1 and w = -1.
+    for i in 0usize..4usize * n { sums.as_edit()[i] = empty() }
+    var reach: Vec[f64] = Vec[f64].new()
+    reach.resize(n, 0.0f64)
+    for t in 0usize..len(indices) / 3usize {
+        k := [usize(indices[3usize * t]), usize(indices[3usize * t + 1usize]), usize(indices[3usize * t + 2usize])]
+        match mesh.triangle(vertices[k[0usize]].position, vertices[k[1usize]].position, vertices[k[2usize]].position) {
+            Some(face) => {
+                match mesh.along(face, uvs[k[0usize]], uvs[k[1usize]], uvs[k[2usize]]) {
+                    Some(d) => {
+                        side := 0usize
+                        match d.side {
+                            Positive => { }
+                            Negative => side = 1usize
+                        }
+                        wide := width(offsets(vertices, uvs, k[0usize], k[1usize], k[2usize]))
+                        for j in 0usize..3usize {
+                            normal := mesh.unit_normal(vertices[k[j]])
+                            p := d.direction.subtract(normal.scale(d.direction.dot(normal)))
+                            weight := face.angles[j]
+                            match rule {
+                                Angle => { }
+                                Texture => weight = weight / wide.texture
+                                World => weight = weight / wide.world
+                                Line => reach.as_edit()[k[j]] = math.max(reach.as_view()[k[j]], line(offsets(vertices, uvs, k[j], k[(j + 1usize) % 3usize], k[(j + 2usize) % 3usize])))
+                            }
+                            size := p.length()
+                            if size > mesh.flat { mesh.accumulate(sums.as_edit()[2usize * k[j] + side], p.over(size), weight) }
+                        }
+                    }
+                    None => { }
+                }
+            }
+            None => { }
+        }
+    }
+    var members: Vec[usize] = Vec[usize].new()
+    members.resize(n, 0usize)
+    var usable: Vec[bool] = Vec[bool].new()
+    usable.resize(n, true)
+    for i in 0usize..n {
+        g := usize(groups[i])
+        members.as_edit()[g] = members.as_view()[g] + 1usize
+        side := 0usize
+        if results[i].w < 0.0f32 { side = 1usize }
+        mine := sums.as_view()[2usize * i + side]
+        match rule {
+            Line => {
+                r := reach.as_view()[i]
+                if r > 0.0f64 { mine = mesh.Sum { direction: mine.direction.over(r), weight: mine.weight / r } } else { usable.as_edit()[g] = false }
+            }
+            _ => { }
+        }
+        at := 2usize * (n + g) + side
+        sum := sums.as_view()[at]
+        sums.as_edit()[at] = mesh.Sum { direction: sum.direction.add(mine.direction), weight: sum.weight + mine.weight }
+    }
+    for i in 0usize..n {
+        g := usize(groups[i])
+        side := 0usize
+        if results[i].w < 0.0f32 { side = 1usize }
+        if (everywhere || members.as_view()[g] > 1usize) && usable.as_view()[g] {
+            match mesh.settled(sums.as_view()[2usize * (n + g) + side]) {
+                Some(d) => results[i] = scene.Tangent { x: f32(d.x), y: f32(d.y), z: f32(d.z), w: results[i].w }
+                None => { }
+            }
+        }
+    }
+    return Ok(report)
+}
+
+// ---- meshes ----
+
+// Change is what is done to a mesh of seams.kern.
+union Change {
+    Same
+    EvenU  // every column gets the same share of u, however wide it is
+    Cut  // the cells right of the seam are cut in two without bending them
+}
+
+struct Trial { shape: Case; change: Change }
+
+// Mesh keeps the indices for measuring apart from those for averaging, since
+// seams.kern finds the cells of the grid by their place in the first.
+struct Mesh nocopy { model: Model; indices: Vec[u32]; std: Vec[scene.Tangent] }
+
+// midpoint adds a vertex halfway along the chord from a to b.
+func midpoint(m: edit[Model], a: usize, b: usize) {
+    va := m.vertices.as_view()[a]
+    vb := m.vertices.as_view()[b]
+    p := mesh.wide(va.position).add(mesh.wide(vb.position)).scale(0.5f64)
+    normal := unit(mesh.wide(va.normal).add(mesh.wide(vb.normal)))
+    ta := m.uvs.as_view()[a]
+    tb := m.uvs.as_view()[b]
+    i := u32(m.vertices.len())
+    m.vertices.push(scene.vertex(mesh.narrow(p), mesh.narrow(normal)))
+    m.uvs.push(scene.vec2(0.5f32 * (ta.x + tb.x), 0.5f32 * (ta.y + tb.y)))
+    m.groups.push(i)
+}
+
+func mesh_of(t: Trial) -> Mesh {
+    var m: Mesh = Mesh { model: model(t.shape), indices: Vec[u32].new(), std: Vec[scene.Tangent].new() }
+    columns := t.shape.segments + 1usize
+    first := u32(m.model.vertices.len())
+    cut := false
+    match t.change {
+        Same => { }
+        EvenU => {
+            for i in 0usize..m.model.uvs.len() { m.model.uvs.as_edit()[i].x = f32(f64(i % columns) / f64(t.shape.segments)) }
+        }
+        Cut => {
+            cut = true
+            for j in 0usize..rows(t.shape) + 1usize { midpoint(m.model, j * columns, j * columns + 1usize) }
+        }
+    }
+    for k in 0usize..m.model.indices.len() {
+        cell := k / 6usize
+        if !cut || cell % t.shape.segments != 0usize {
+            i := m.model.indices.as_view()[k]
+            m.indices.push(i)
+        } else if k % 6usize == 0usize {
+            j := cell / t.shape.segments
+            a := u32(j * columns)
+            b := a + 1u32
+            d := a + u32(columns)
+            e := d + 1u32
+            p := first + u32(j)
+            q := p + 1u32
+            for i in [a, p, q, a, q, d, p, b, e, p, e, q] { m.indices.push(i) }
+        }
+    }
+    n := m.model.vertices.len()
+    var sums: Vec[mesh.Sum] = Vec[mesh.Sum].new()
+    sums.resize(4usize * n, empty())
+    m.model.before.resize(n, zero())
+    m.model.after.resize(n, zero())
+    m.std.resize(n, zero())
+    match mesh.tangents(m.model.vertices.as_view(), m.model.uvs.as_view(), m.indices.as_view(), m.model.before.as_edit(), sums.as_edit()) {
+        Ok(r) => { if r.skipped + r.fallbacks + r.mixed != 0usize { trap() } }
+        Err(e) => trap()
+    }
+    match mesh.smooth_tangents(m.model.vertices.as_view(), m.model.uvs.as_view(), m.indices.as_view(), m.model.groups.as_view(), m.std.as_edit(), sums.as_edit()) {
+        Ok(r) => { if r.skipped + r.fallbacks + r.mixed != 0usize { trap() } }
+        Err(e) => trap()
+    }
+    return m
+}
+
+// average replaces the smoothed tangents of the model.
+func average(m: edit[Mesh], rule: Rule, everywhere: bool) {
+    match weighted_tangents(m.model.vertices.as_view(), m.model.uvs.as_view(), m.indices.as_view(), m.model.groups.as_view(), rule, everywhere, m.model.after.as_edit()) {
+        Ok(r) => { if r.skipped + r.fallbacks + r.mixed != 0usize { trap() } }
+        Err(e) => trap()
+    }
+}
+
+// moved is the largest turn of any tangent from that of smooth_tangents.
+func moved(m: view[Mesh]) -> f64 {
+    most := 0.0f64
+    for i in 0usize..m.std.len() {
+        a := m.std.as_view()[i]
+        b := m.model.after.as_view()[i]
+        most = math.max(most, degrees_apart(mesh.wide(scene.xyz(a.x, a.y, a.z)), mesh.wide(scene.xyz(b.x, b.y, b.z))))
+    }
+    return most
+}
+
+// ---- output ----
+
+// trials adds to the meshes of seams.kern uneven ones that are mirrored, and
+// two that are hard on a weight by width.
+func trials(segments: usize) -> Vec[Trial] {
+    var all: Vec[Trial] = Vec[Trial].new()
+    for c in cases(segments) { all.push(Trial { shape: c, change: Change.Same }) }
+    all.push(Trial { shape: Case { shape: Shape.Uneven, texture: Texture.Flipped, segments: segments }, change: Change.Same })
+    all.push(Trial { shape: Case { shape: Shape.Uneven, texture: Texture.HalvesV, segments: segments }, change: Change.Same })
+    all.push(Trial { shape: Case { shape: Shape.Uneven, texture: Texture.Plain, segments: segments }, change: Change.EvenU })
+    all.push(Trial { shape: Case { shape: Shape.Sphere, texture: Texture.Plain, segments: segments }, change: Change.Cut })
+    return all
+}
+
+func change_name(c: Change) -> str.String {
+    match c {
+        Same => return str.String.from("none")
+        EvenU => return str.String.from("even u")
+        Cut => return str.String.from("cut")
+    }
+}
+
+func rule_name(r: Rule) -> str.String {
+    match r {
+        Angle => return str.String.from("angle")
+        Texture => return str.String.from("texture")
+        World => return str.String.from("world")
+        Line => return str.String.from("line")
+    }
+}
+
+func print_rule(m: edit[Mesh], t: Trial, rule: Rule, everywhere: bool) {
+    average(m, rule, everywhere)
+    s := str.String.new()
+    push_case(s, t.shape)
+    s.push_str(",")
+    s.push_str(change_name(t.change).as_view())
+    s.push_str(",")
+    s.push_str(rule_name(rule).as_view())
+    if everywhere { s.push_str(",all") } else { s.push_str(",seam") }
+    for map in [Map.Tilt, Map.Bumps] {
+        r := measure(m.model, true, map)
+        for x in [r.jump.after.most, r.error.after.most, r.error.after.mean(), r.band.after.most] { push_fixed(s, x) }
+    }
+    h := hands(m.model)
+    push_fixed(s, h.bitangent.after.most)
+    push_fixed(s, h.bitangent.after.mean())
+    push_fixed(s, moved(m))
+    for n in [h.mirrored, h.changed, h.wrong, h.split] {
+        s.push_str(",")
+        s.push_u64(u64(n))
+    }
+    print_str(s.as_view())
+    println()
+}
+
+func main() -> i32 {
+    print_str("shape,texture,segments,change,rule,averaged,tilt_jump_max,tilt_error_max,tilt_error_mean,tilt_band_max,bumps_jump_max,bumps_error_max,bumps_error_mean,bumps_band_max,bitangent_max,bitangent_mean,moved_max,mirrored,w_changed,w_wrong,group_split\n")
+    for segments in [12usize, 24usize, 48usize, 96usize] {
+        all := trials(segments)
+        for t in all.as_view() {
+            m := mesh_of(t)
+            for rule in [Rule.Angle, Rule.Texture, Rule.World, Rule.Line] { print_rule(m, t, rule, false) }
+            print_rule(m, t, Rule.Texture, true)
+        }
+    }
+    return 0i32
+}

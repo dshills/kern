@@ -1,0 +1,228 @@
+module seams
+import "std/geometry"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+func within(a: f64, b: f64, most: f64) -> bool { return math.abs(a - b) <= most }
+
+func trial(shape: Shape, texture: Texture, segments: usize, change: Change) -> Trial {
+    return Trial { shape: Case { shape: shape, texture: texture, segments: segments }, change: change }
+}
+
+func uneven(c: Case) -> bool {
+    match c.shape {
+        Uneven => return true
+        _ => return false
+    }
+}
+
+func unchanged(t: Trial) -> bool {
+    match t.change {
+        Same => return true
+        _ => return false
+    }
+}
+
+// A triangle twice as wide in u as it is high, three times as large in space.
+func test_widths() {
+    n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+    vertices := [scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(6.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(3.0f32, 3.0f32, 0.0f32), n)]
+    uvs := [scene.vec2(0.0f32, 0.0f32), scene.vec2(2.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32)]
+    w := width(offsets(vertices, uvs, 0usize, 1usize, 2usize))
+    expect(w.texture == 2.0f64 && w.world == 6.0f64)
+    expect(line(offsets(vertices, uvs, 0usize, 1usize, 2usize)) == 6.0f64)
+    expect(line(offsets(vertices, uvs, 1usize, 2usize, 0usize)) == 6.0f64)
+    expect(line(offsets(vertices, uvs, 2usize, 0usize, 1usize)) == 0.0f64)
+}
+
+// The meshes of trials, by number: 0 to 6 are those of seams.kern, 7 and 8
+// the mirrored uneven ones, 9 has even u and 10 is cut. The interpreter takes
+// seconds for each, so every test has only a few.
+func numbered(k: usize) -> Trial {
+    all := trials(12usize)
+    return all.as_view()[k]
+}
+
+// With std's own weights the prototype gives the bits of std, so that only
+// the weights can explain any other result.
+func angle_is_std(from: usize, to: usize) {
+    for k in from..to {
+        m := mesh_of(numbered(k))
+        average(m, Rule.Angle, true)
+        for i in 0usize..m.std.len() { expect(same(m.model.after.as_view()[i], m.std.as_view()[i])) }
+    }
+}
+
+func test_angle_is_std_even() { angle_is_std(0usize, 4usize) }
+
+func test_angle_is_std_torus() { angle_is_std(4usize, 7usize) }
+
+func test_angle_is_std_added() { angle_is_std(7usize, 11usize) }
+
+func error_falls(texture: Texture, segments: usize, map: Map) {
+    m := mesh_of(trial(Shape.Uneven, texture, segments, Change.Same))
+    average(m, Rule.Angle, false)
+    old := measure(m.model, true, map)
+    for rule in [Rule.Texture, Rule.Line] {
+        average(m, rule, false)
+        r := measure(m.model, true, map)
+        expect(r.jump.after.most < 0.000001f64)
+        expect(r.error.after.most < 0.11f64 * old.error.after.most && r.error.after.mean() < 0.04f64 * old.error.after.mean())
+        expect(r.band.after.most < old.band.after.most)
+    }
+}
+
+func test_uneven_plain_tilt() { error_falls(Texture.Plain, 12usize, Map.Tilt) }
+
+func test_uneven_plain_bumps() { error_falls(Texture.Plain, 12usize, Map.Bumps) }
+
+func test_uneven_flipped_tilt() { error_falls(Texture.Flipped, 12usize, Map.Tilt) }
+
+func test_uneven_flipped_bumps() { error_falls(Texture.Flipped, 12usize, Map.Bumps) }
+
+func test_uneven_halves_tilt() { error_falls(Texture.HalvesV, 12usize, Map.Tilt) }
+
+func test_uneven_halves_bumps() { error_falls(Texture.HalvesV, 12usize, Map.Bumps) }
+
+func test_uneven_finer_tilt() { error_falls(Texture.Plain, 24usize, Map.Tilt) }
+
+func test_uneven_finer_bumps() { error_falls(Texture.Plain, 24usize, Map.Bumps) }
+
+// What is left is at the two open edges, where the corner angles of one
+// narrow and one wide cell do not add up to the same on both sides.
+func test_rest_is_at_open_edges() {
+    c := trial(Shape.Uneven, Texture.Plain, 12usize, Change.Same)
+    m := mesh_of(c)
+    average(m, Rule.Texture, false)
+    for j in 0usize..rows(c.shape) + 1usize {
+        t := m.model.after.as_view()[j * 13usize]
+        off := degrees_apart(mesh.wide(scene.xyz(t.x, t.y, t.z)), exact(c.shape, 0.0f64, along(c.shape, j), 1.0f64, 1.0f64).tangent)
+        if j == 0usize || j == rows(c.shape) { expect(off > 0.5f64) } else { expect(off < 0.15f64) }
+    }
+}
+
+func uniform_stays(from: usize, to: usize) {
+    for k in from..to {
+        t := numbered(k)
+        expect(!uneven(t.shape) && unchanged(t))
+        m := mesh_of(t)
+        for rule in [Rule.Texture, Rule.Line] {
+            average(m, rule, true)
+            expect(moved(m) < 0.0001f64)
+        }
+    }
+}
+
+func test_uniform_cylinder_sphere() { uniform_stays(0usize, 2usize) }
+
+func test_uniform_mirrored_spheres() { uniform_stays(2usize, 4usize) }
+
+func test_uniform_torus() { uniform_stays(5usize, 6usize) }
+
+func test_uniform_mirrored_torus() { uniform_stays(6usize, 7usize) }
+
+// That check can fail: widths in space depend on the diagonal of a cell.
+func test_world_moves_uniform() {
+    m := mesh_of(numbered(1usize))
+    average(m, Rule.World, false)
+    expect(moved(m) > 2.0f64)
+}
+
+func handedness_stays(k: usize) {
+    t := numbered(k)
+    m := mesh_of(t)
+    want := 0usize
+    match t.shape.texture {
+        Plain => { }
+        Flipped => want = m.std.len()
+        HalvesU => want = 7usize * (rows(t.shape) + 1usize)
+        HalvesV => want = (rows(t.shape) / 2usize + 1usize) * 13usize
+    }
+    // The seam alone is a part of what everywhere does, except for stray.
+    for everywhere in [false, true] {
+        rule := Rule.Line
+        if everywhere { rule = Rule.Texture }
+        average(m, rule, everywhere)
+        h := hands(m.model)
+        expect(h.changed == 0usize && h.wrong == 0usize && h.split == 0usize && h.mirrored == want)
+        expect(everywhere || h.stray == 0usize)
+    }
+}
+
+func test_handedness_cylinder() { handedness_stays(0usize) }
+
+func test_handedness_sphere() { handedness_stays(1usize) }
+
+func test_handedness_flipped() { handedness_stays(2usize) }
+
+func test_handedness_halves_u() { handedness_stays(3usize) }
+
+func test_handedness_uneven() { handedness_stays(4usize) }
+
+func test_handedness_torus() { handedness_stays(5usize) }
+
+func test_handedness_torus_halves() { handedness_stays(6usize) }
+
+func test_handedness_uneven_flipped() { handedness_stays(7usize) }
+
+func test_handedness_uneven_halves() { handedness_stays(8usize) }
+
+func test_handedness_even_u() { handedness_stays(9usize) }
+
+func test_handedness_cut() { handedness_stays(10usize) }
+
+// Where the uneven wrap crosses a mirror line, both pairs are corrected and
+// each keeps its own w.
+func test_uneven_crossing() {
+    m := mesh_of(trial(Shape.Uneven, Texture.HalvesV, 12usize, Change.Same))
+    middle := rows(m.model.shape) / 2usize
+    below := [corner(m.model, 11usize, middle - 1usize, true, true), corner(m.model, 0usize, middle - 1usize, false, true)]
+    above := [corner(m.model, 11usize, middle, true, false), corner(m.model, 0usize, middle, false, false)]
+    g := m.model.groups.as_view()[below[0usize]]
+    average(m, Rule.Texture, false)
+    for p in [below, above] {
+        expect(p[0usize] != p[1usize] && m.model.groups.as_view()[p[0usize]] == g && m.model.groups.as_view()[p[1usize]] == g)
+        expect(same(m.model.after.as_view()[p[0usize]], m.model.after.as_view()[p[1usize]]))
+    }
+    expect(m.model.after.as_view()[below[0usize]].w == 1.0f32 && m.model.after.as_view()[above[0usize]].w == -1.0f32)
+}
+
+// Width in u sees only the texture. The line is measured in space.
+func test_even_u_hides_uneven_columns() {
+    m := mesh_of(trial(Shape.Uneven, Texture.Plain, 12usize, Change.EvenU))
+    average(m, Rule.Texture, false)
+    expect(moved(m) < 0.0001f64 && measure(m.model, true, Map.Tilt).error.after.most > 3.0f64)
+    average(m, Rule.Line, false)
+    expect(measure(m.model, true, Map.Tilt).error.after.most < 0.5f64)
+}
+
+// Angles do not notice a cut that leaves the surface as it was. Widths do.
+func test_flat_cut_costs() {
+    m := mesh_of(trial(Shape.Sphere, Texture.Plain, 12usize, Change.Cut))
+    average(m, Rule.Angle, false)
+    expect(measure(m.model, true, Map.Tilt).error.after.most < 0.02f64)
+    for rule in [Rule.Texture, Rule.Line] {
+        average(m, rule, false)
+        expect(within(measure(m.model, true, Map.Tilt).error.after.most, 2.465f64, 0.01f64))
+    }
+}
+
+// Slanting the texture moves no line of constant v, so no width changes.
+func test_slant_changes_nothing() {
+    m := mesh_of(trial(Shape.Uneven, Texture.Plain, 12usize, Change.Same))
+    for rule in [Rule.Texture, Rule.World, Rule.Line] {
+        average(m, rule, false)
+        for i in 0usize..m.std.len() { m.std.as_edit()[i] = m.model.after.as_view()[i] }
+        for i in 0usize..m.model.uvs.len() {
+            uv := m.model.uvs.as_view()[i]
+            m.model.uvs.as_edit()[i].x = uv.x + uv.y
+        }
+        average(m, rule, false)
+        expect(moved(m) < 0.001f64)
+        for i in 0usize..m.model.uvs.len() {
+            uv := m.model.uvs.as_view()[i]
+            m.model.uvs.as_edit()[i].x = uv.x - uv.y
+        }
+    }
+}
