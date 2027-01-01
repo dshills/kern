@@ -9,6 +9,7 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
+  title:{type:'string'}, guide:{type:'string'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
@@ -24,6 +25,10 @@ let kern = process.env.KERN;
 if (!kern && !args.module) {
   kern = resolve(root,'dist/kern-scenes');
   execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
+}
+
+function escapeText(value) {
+  return value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 }
 
 async function pack(name,title,guide) {
@@ -47,8 +52,9 @@ async function pack(name,title,guide) {
       define:{SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
         SCENE_MODELS:JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
     });
-    const page = template.replace('<button id="play"',name==='box'?'<button hidden id="play"':'<button id="play"').replaceAll('SCENE_TITLE',title).replace('SCENE_GUIDE',guide)
-      .replace('/*BUNDLE*/',()=>result.outputFiles[0].text) + '\n<!-- Three.js\n'+license+'-->\n';
+    const page = template.replace('<button id="play"',name==='box'?'<button hidden id="play"':'<button id="play"')
+      .replace(/SCENE_TITLE|SCENE_GUIDE|\/\*BUNDLE\*\//g, key =>
+        key === 'SCENE_TITLE' ? escapeText(title) : key === 'SCENE_GUIDE' ? escapeText(guide) : result.outputFiles[0].text) + '\n<!-- Three.js\n'+license+'-->\n';
     const path = base+(test?'-test':'')+'.html';
     writeFileSync(path,page);
     console.log(path);
@@ -65,7 +71,7 @@ async function pack(name,title,guide) {
 
 if (args.project || args.module) {
   if (!args.project) args.project = process.cwd();
-  await pack('scene','Kern scene','Drag to orbit. Tap an object to select it.');
+  await pack('scene',args.title ?? 'Kern scene',args.guide ?? 'Drag to orbit. Tap an object to select it.');
 } else {
   await pack('sculpture','Kinetic knot','Tap the knot to change its finish. Lift a gold pin or tap the base to reshape the dial.');
   if (!args.serve) await pack('box','First light','Tap the box to change its finish. Drag to see how the light falls across each face.');

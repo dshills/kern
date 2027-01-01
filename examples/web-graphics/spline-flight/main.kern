@@ -1,0 +1,704 @@
+// Spline Flight: a camera flying smoothly through 36 illuminated sculptural
+// architectural arches along a closed 3D centripetal Catmull-Rom loop.
+// Uses std/spline arc-length sampling and closed-loop parallel transport for
+// constant-speed camera motion, twist-free arch framing, and swept guide rails.
+// Tap any arch or rail to cycle architectural lighting palettes.
+module splineflight
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spline"
+
+// Path & framing resolution
+const NUM_WAYPOINTS: usize = 12usize
+const STEPS_PER_SEG: usize = 16usize
+const ARC_TABLE_LEN: usize = 193usize // 12 * 16 + 1
+const NUM_FRAMES: usize = 144usize
+const NUM_ARCHES: usize = 36usize
+const ARCH_SEGS: usize = 36usize
+
+// Flight cadence (exact periodic loop)
+const LOOP_SECONDS: f64 = 24.0f64
+const LOOKAHEAD_DIST: f64 = 11.5f64
+const CAMERA_EYE_UP: f64 = 0.28f64
+const CAMERA_AIM_UP: f64 = 0.42f64
+const CAMERA_FOV: f32 = 0.92f32
+const CAMERA_NEAR: f32 = 0.15f32
+const CAMERA_FAR: f32 = 220.0f32
+
+// Scene resource IDs (all unique, positive u32)
+const ID_WORLD: u32 = 1u32
+const ID_CAMERA: u32 = 2u32
+
+// Geometries
+const GEO_ARCH_OUTER: u32 = 10u32
+const GEO_ARCH_COVE: u32 = 11u32
+const GEO_ARCH_ACCENT: u32 = 12u32
+const GEO_DECK: u32 = 13u32
+const GEO_RAIL_LEFT: u32 = 14u32
+const GEO_RAIL_RIGHT: u32 = 15u32
+const GEO_RAIL_CENTER: u32 = 16u32
+const GEO_CROWN_SPINE: u32 = 17u32
+const GEO_STRINGER_LEFT: u32 = 18u32
+const GEO_STRINGER_RIGHT: u32 = 19u32
+
+// Materials
+const MAT_ARCH_STONE: u32 = 20u32
+const MAT_ARCH_COVE: u32 = 21u32
+const MAT_ARCH_ACCENT: u32 = 22u32
+const MAT_DECK_STONE: u32 = 23u32
+const MAT_RAIL_GLOW: u32 = 24u32
+const MAT_CROWN_GLOW: u32 = 25u32
+
+// Scene nodes
+const NODE_ARCH_OUTER: u32 = 30u32
+const NODE_ARCH_COVE: u32 = 31u32
+const NODE_ARCH_ACCENT: u32 = 32u32
+const NODE_DECK: u32 = 33u32
+const NODE_RAIL_LEFT: u32 = 34u32
+const NODE_RAIL_RIGHT: u32 = 35u32
+const NODE_RAIL_CENTER: u32 = 36u32
+const NODE_CROWN_SPINE: u32 = 37u32
+const NODE_STRINGER_LEFT: u32 = 38u32
+const NODE_STRINGER_RIGHT: u32 = 39u32
+
+// Lights
+const LIGHT_AMBIENT: u32 = 40u32
+const LIGHT_KEY: u32 = 41u32
+const LIGHT_RIM: u32 = 42u32
+const LIGHT_UPLIGHT: u32 = 43u32
+
+// Persistent application state (pointer-free Copy, zero-initialized by host).
+struct State {
+    waypoints: [12]geometry.Vec3
+    arc_buf: [193]f64
+    table: spline.ArcTable
+    frame_pos: [144]geometry.Vec3
+    frame_tan: [144]geometry.Vec3
+    frame_up: [144]geometry.Vec3
+    distance: f64
+    palette: u32
+}
+
+// ---- Vector & frame helpers ----
+
+func to_scene_vec3(v: geometry.Vec3) -> scene.Vec3 {
+    return scene.xyz(f32(v.x), f32(v.y), f32(v.z))
+}
+
+func transform_to_matrix(t: geometry.Transform) -> scene.Matrix {
+    return scene.Matrix { values: [
+        f32(t.x_axis.x), f32(t.x_axis.y), f32(t.x_axis.z), 0.0f32,
+        f32(t.y_axis.x), f32(t.y_axis.y), f32(t.y_axis.z), 0.0f32,
+        f32(t.z_axis.x), f32(t.z_axis.y), f32(t.z_axis.z), 0.0f32,
+        f32(t.origin.x), f32(t.origin.y), f32(t.origin.z), 1.0f32
+    ] }
+}
+
+func vec3_lerp(a: geometry.Vec3, b: geometry.Vec3, t: f64) -> geometry.Vec3 {
+    return geometry.vec3(
+        math.lerp(a.x, b.x, t),
+        math.lerp(a.y, b.y, t),
+        math.lerp(a.z, b.z, t)
+    )
+}
+
+// Rotate unit vector v around unit axis k by angle radians (Rodrigues).
+func rotate_around_axis(v: geometry.Vec3, axis: geometry.Vec3, angle: f64) -> geometry.Vec3 {
+    sc := linalg.sin_cos(angle)
+    kv := axis.cross(v)
+    dot := axis.dot(v)
+    res := v.scale(sc.cos).add(kv.scale(sc.sin)).add(axis.scale(dot * (1.0f64 - sc.cos)))
+    match res.normalized() {
+        Some(u) => return u
+        None => return v
+    }
+}
+
+// Sculpted closed 3D loop waypoints: elongated harmonic oval with dual
+// elevation crests and sweeping valleys so curvature and chord lengths vary
+// meaningfully around the circuit.
+func build_waypoints(dst: edit[]geometry.Vec3) {
+    two_pi := 2.0f64 * math.pi
+    for i in 0usize..NUM_WAYPOINTS {
+        a := two_pi * f64(i) / f64(NUM_WAYPOINTS)
+        sc1 := linalg.sin_cos(a)
+        sc2 := linalg.sin_cos(2.0f64 * a)
+        sc3 := linalg.sin_cos(3.0f64 * a)
+        x := 26.0f64 * sc1.cos - 1.0f64 * sc3.cos
+        y := 4.4f64 * sc2.sin
+        z := 19.5f64 * sc1.sin + 0.9f64 * sc3.sin
+        dst[i] = geometry.vec3(x, y, z)
+    }
+}
+
+// Build the arc-length lookup table and closed-loop parallel-transported
+// Bishop frames around the circuit. Any residual discrete holonomy is closed
+// smoothly around the loop so frame[NUM_FRAMES] matches frame[0] exactly.
+func init_path(st: edit[State]) -> Result[(), scene.Error] {
+    build_waypoints(st.waypoints)
+    match spline.build_catmull_rom_arc_table_into(st.waypoints, true, STEPS_PER_SEG, st.arc_buf) {
+        Ok(tbl) => st.table = tbl
+        Err(e) => return Err(scene.Error.Application)
+    }
+    total := st.table.total_length
+    if total <= 0.0f64 { return Err(scene.Error.Application) }
+
+    // Sample uniform arc-length stations around the closed loop.
+    for i in 0usize..NUM_FRAMES {
+        dist := total * f64(i) / f64(NUM_FRAMES)
+        match spline.catmull_rom_path_sample_at_distance(st.waypoints, true, st.table, st.arc_buf, dist) {
+            Ok(sample) => {
+                st.frame_pos[i] = sample.position
+                match sample.tangent {
+                    Some(tan) => st.frame_tan[i] = tan
+                    None => return Err(scene.Error.Application)
+                }
+            }
+            Err(e) => return Err(scene.Error.Application)
+        }
+    }
+
+    // Seed initial up vector from world +Y orthogonalized to tangent[0].
+    world_up := geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    t0 := st.frame_tan[0usize]
+    init_up_raw := world_up.subtract(t0.scale(world_up.dot(t0)))
+    match init_up_raw.normalized() {
+        Some(u0) => st.frame_up[0usize] = u0
+        None => return Err(scene.Error.Application)
+    }
+
+    // Propagate via std/spline.parallel_transport around all 144 intervals.
+    for i in 1usize..NUM_FRAMES {
+        match spline.parallel_transport(st.frame_tan[i - 1usize], st.frame_tan[i], st.frame_up[i - 1usize]) {
+            Ok(u) => st.frame_up[i] = u
+            Err(e) => return Err(scene.Error.Application)
+        }
+    }
+
+    // Transport across the closing seam (NUM_FRAMES - 1 -> 0) and measure holonomy.
+    var up_end: geometry.Vec3 = st.frame_up[0usize]
+    match spline.parallel_transport(st.frame_tan[NUM_FRAMES - 1usize], t0, st.frame_up[NUM_FRAMES - 1usize]) {
+        Ok(u) => up_end = u
+        Err(e) => return Err(scene.Error.Application)
+    }
+    u0 := st.frame_up[0usize]
+    right0 := t0.cross(u0)
+    // In basis (u0, t0 x u0), rotating u0 around t0 by +phi yields
+    // u0 * cos(phi) + (t0 x u0) * sin(phi), so sin_h = up_end . (t0 x u0).
+    holonomy := linalg.atan2_f64(up_end.dot(right0), up_end.dot(u0))
+
+    // Distribute -holonomy uniformly across the loop for exact C1 closure.
+    for i in 1usize..NUM_FRAMES {
+        corr := -holonomy * f64(i) / f64(NUM_FRAMES)
+        rotated := rotate_around_axis(st.frame_up[i], st.frame_tan[i], corr)
+        // Re-orthogonalize against frame_tan[i] to eliminate rounding drift.
+        ortho := rotated.subtract(st.frame_tan[i].scale(rotated.dot(st.frame_tan[i])))
+        match ortho.normalized() {
+            Some(u) => st.frame_up[i] = u
+            None => return Err(scene.Error.Application)
+        }
+    }
+    return Ok(())
+}
+
+// Evaluate the continuous closed-loop parallel-transported right-handed
+// camera_frame at arbitrary arc-length distance s along the circuit.
+func frame_at_distance(st: view[State], distance: f64) -> Result[geometry.Transform, scene.Error] {
+    total := st.table.total_length
+    s := spline.wrap_distance(distance, total)
+    var pos: geometry.Vec3 = geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    var tan: geometry.Vec3 = geometry.vec3(0.0f64, 0.0f64, -1.0f64)
+    match spline.catmull_rom_path_sample_at_distance(st.waypoints, true, st.table, st.arc_buf, s) {
+        Ok(sample) => {
+            pos = sample.position
+            match sample.tangent {
+                Some(tv) => tan = tv
+                None => return Err(scene.Error.Application)
+            }
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+
+    // Locate bracketing frame stations and parallel-transport both into `tan`.
+    scaled := (s / total) * f64(NUM_FRAMES)
+    var idx: usize = usize(i64(math.floor(scaled)))
+    if idx >= NUM_FRAMES { idx = 0usize }
+    next := (idx + 1usize) % NUM_FRAMES
+    alpha := math.clamp(scaled - f64(idx), 0.0f64, 1.0f64)
+
+    var up_a: geometry.Vec3 = st.frame_up[idx]
+    var up_b: geometry.Vec3 = st.frame_up[next]
+    match spline.parallel_transport(st.frame_tan[idx], tan, st.frame_up[idx]) {
+        Ok(v) => up_a = v
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match spline.parallel_transport(st.frame_tan[next], tan, st.frame_up[next]) {
+        Ok(v) => up_b = v
+        Err(e) => return Err(scene.Error.Application)
+    }
+    blended := vec3_lerp(up_a, up_b, alpha)
+    ortho := blended.subtract(tan.scale(blended.dot(tan)))
+    var up: geometry.Vec3 = up_a
+    match ortho.normalized() {
+        Some(v) => up = v
+        None => return Err(scene.Error.Application)
+    }
+
+    match spline.camera_frame(pos, tan, up) {
+        Ok(tf) => return Ok(tf)
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+// ---- Procedural mesh builder (flat-faceted architectural normals) ----
+
+struct MeshCursor {
+    v_count: usize
+    i_count: usize
+}
+
+// Append a counter-clockwise quad (p0, p1, p2, p3) with crisp outward normal.
+func push_quad(
+    verts: edit[]scene.Vertex,
+    inds: edit[]u32,
+    cur: edit[MeshCursor],
+    p0: geometry.Vec3,
+    p1: geometry.Vec3,
+    p2: geometry.Vec3,
+    p3: geometry.Vec3
+) {
+    e1 := p1.subtract(p0)
+    e2 := p2.subtract(p0)
+    e3 := p3.subtract(p0)
+    raw := e1.cross(e2).add(e2.cross(e3))
+    var n: geometry.Vec3 = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    match raw.normalized() {
+        Some(unit_n) => n = unit_n
+        None => return
+    }
+    sn := to_scene_vec3(n)
+    base := cur.v_count
+    verts[base] = scene.vertex(to_scene_vec3(p0), sn)
+    verts[base + 1usize] = scene.vertex(to_scene_vec3(p1), sn)
+    verts[base + 2usize] = scene.vertex(to_scene_vec3(p2), sn)
+    verts[base + 3usize] = scene.vertex(to_scene_vec3(p3), sn)
+    b := u32(base)
+    ic := cur.i_count
+    inds[ic] = b
+    inds[ic + 1usize] = b + 1u32
+    inds[ic + 2usize] = b + 2u32
+    inds[ic + 3usize] = b
+    inds[ic + 4usize] = b + 2u32
+    inds[ic + 5usize] = b + 3u32
+    cur.v_count = base + 4usize
+    cur.i_count = ic + 6usize
+}
+
+// Append a box centered at `center` with extents `(wx, hy, dz)`.
+func push_box(
+    verts: edit[]scene.Vertex,
+    inds: edit[]u32,
+    cur: edit[MeshCursor],
+    cx: f64, cy: f64, cz: f64,
+    wx: f64, hy: f64, dz: f64
+) {
+    hx := 0.5f64 * wx
+    hh := 0.5f64 * hy
+    hz := 0.5f64 * dz
+    p000 := geometry.vec3(cx - hx, cy - hh, cz - hz)
+    p100 := geometry.vec3(cx + hx, cy - hh, cz - hz)
+    p110 := geometry.vec3(cx + hx, cy + hh, cz - hz)
+    p010 := geometry.vec3(cx - hx, cy + hh, cz - hz)
+    p001 := geometry.vec3(cx - hx, cy - hh, cz + hz)
+    p101 := geometry.vec3(cx + hx, cy - hh, cz + hz)
+    p111 := geometry.vec3(cx + hx, cy + hh, cz + hz)
+    p011 := geometry.vec3(cx - hx, cy + hh, cz + hz)
+    // +Z front, -Z back, +X right, -X left, +Y top, -Y bottom
+    push_quad(verts, inds, cur, p001, p101, p111, p011)
+    push_quad(verts, inds, cur, p100, p000, p010, p110)
+    push_quad(verts, inds, cur, p101, p100, p110, p111)
+    push_quad(verts, inds, cur, p000, p001, p011, p010)
+    push_quad(verts, inds, cur, p011, p111, p110, p010)
+    push_quad(verts, inds, cur, p000, p100, p101, p001)
+}
+
+// Pointed-catenary sculptural arch centerline in arch-local space
+// (x = right, y = up, z = -forward).
+func arch_point(u: f64) -> geometry.Vec3 {
+    theta := (1.0f64 - u) * math.pi
+    sc := linalg.sin_cos(theta)
+    s := sc.sin
+    x := 3.30f64 * sc.cos
+    y := -2.28f64 + 6.00f64 * s + 0.55f64 * s * s * s
+    z := -0.24f64 * s * s
+    return geometry.vec3(x, y, z)
+}
+
+struct ArchFrame {
+    pos: geometry.Vec3
+    outward: geometry.Vec3
+    depth: geometry.Vec3
+    taper: f64
+}
+
+func arch_frame_at(u: f64) -> ArchFrame {
+    eps := 0.002f64
+    u0 := math.clamp(u - eps, 0.0f64, 1.0f64)
+    u1 := math.clamp(u + eps, 0.0f64, 1.0f64)
+    pos := arch_point(u)
+    var ta: geometry.Vec3 = geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+    match arch_point(u1).subtract(arch_point(u0)).normalized() {
+        Some(v) => ta = v
+        None => {}
+    }
+    z_ref := geometry.vec3(0.0f64, 0.0f64, 1.0f64)
+    var depth: geometry.Vec3 = z_ref
+    match z_ref.subtract(ta.scale(z_ref.dot(ta))).normalized() {
+        Some(v) => depth = v
+        None => {}
+    }
+    var outward: geometry.Vec3 = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    match depth.cross(ta).normalized() {
+        Some(v) => outward = v
+        None => {}
+    }
+    s := linalg.sin_cos((1.0f64 - u) * math.pi).sin
+    // Broad haunches near the plinths tapering to a sleek vaulted crown blade.
+    taper := 1.0f64 - 0.34f64 * s
+    return ArchFrame { pos: pos, outward: outward, depth: depth, taper: taper }
+}
+
+// Geometry 1: Chamfered 8-sided outer structural arch rib.
+func emit_arch_outer(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [1200]scene.Vertex = zero()
+    var inds: [1800]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    // CCW octagon in (outward, depth) plane
+    px := [-0.14f64, 0.14f64, 0.42f64, 0.62f64, 0.62f64, 0.42f64, 0.14f64, -0.14f64]
+    pz := [-0.34f64, -0.44f64, -0.38f64, -0.16f64, 0.16f64, 0.38f64, 0.44f64, 0.34f64]
+
+    var prev_ring: [8]geometry.Vec3 = zero()
+    var next_ring: [8]geometry.Vec3 = zero()
+    f0 := arch_frame_at(0.0f64)
+    for j in 0usize..8usize {
+        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j] * f0.taper)).add(f0.depth.scale(pz[j] * (0.85f64 + 0.15f64 * f0.taper)))
+    }
+    // Cap start plinth (facing -ta, so reverse CCW order)
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[4usize], prev_ring[3usize], prev_ring[7usize])
+    push_quad(verts, inds, cur, prev_ring[4usize], prev_ring[6usize], prev_ring[5usize], prev_ring[7usize])
+
+    for k in 1usize..(ARCH_SEGS + 1usize) {
+        u := f64(k) / f64(ARCH_SEGS)
+        fk := arch_frame_at(u)
+        for j in 0usize..8usize {
+            next_ring[j] = fk.pos.add(fk.outward.scale(px[j] * fk.taper)).add(fk.depth.scale(pz[j] * (0.85f64 + 0.15f64 * fk.taper)))
+        }
+        for j in 0usize..8usize {
+            jn := (j + 1usize) % 8usize
+            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
+        }
+        for j in 0usize..8usize { prev_ring[j] = next_ring[j] }
+    }
+    // Cap end plinth
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[7usize], prev_ring[3usize], prev_ring[4usize])
+    push_quad(verts, inds, cur, prev_ring[4usize], prev_ring[7usize], prev_ring[5usize], prev_ring[6usize])
+
+    return s.indexed(scene.geometry(GEO_ARCH_OUTER), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// Geometry 2: Illuminated recessed inner soffit cove arch.
+func emit_arch_cove(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [600]scene.Vertex = zero()
+    var inds: [900]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    // Faceted 4-sided glowing intrados band tucked inside the structural rib
+    px := [-0.30f64, -0.06f64, -0.06f64, -0.30f64]
+    pz := [-0.18f64, -0.26f64, 0.26f64, 0.18f64]
+
+    var prev_ring: [4]geometry.Vec3 = zero()
+    var next_ring: [4]geometry.Vec3 = zero()
+    // Stop slightly above plinths so the cove terminates cleanly on the piers
+    u_start := 0.04f64
+    u_end := 0.96f64
+    f0 := arch_frame_at(u_start)
+    for j in 0usize..4usize {
+        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j])).add(f0.depth.scale(pz[j]))
+    }
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
+
+    for k in 1usize..(ARCH_SEGS + 1usize) {
+        u := math.lerp(u_start, u_end, f64(k) / f64(ARCH_SEGS))
+        fk := arch_frame_at(u)
+        for j in 0usize..4usize {
+            next_ring[j] = fk.pos.add(fk.outward.scale(px[j])).add(fk.depth.scale(pz[j]))
+        }
+        for j in 0usize..4usize {
+            jn := (j + 1usize) % 4usize
+            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
+        }
+        for j in 0usize..4usize { prev_ring[j] = next_ring[j] }
+    }
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
+
+    return s.indexed(scene.geometry(GEO_ARCH_COVE), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// Append a curve-hugging sculpted luminaire fin along arch parameter [u0, u1].
+func push_arch_sconce(
+    verts: edit[]scene.Vertex,
+    inds: edit[]u32,
+    cur: edit[MeshCursor],
+    u0: f64,
+    u1: f64
+) {
+    segs := 6usize
+    px := [-0.42f64, -0.22f64, -0.22f64, -0.42f64]
+    pz := [-0.11f64, -0.15f64, 0.15f64, 0.11f64]
+    var prev_ring: [4]geometry.Vec3 = zero()
+    var next_ring: [4]geometry.Vec3 = zero()
+    f0 := arch_frame_at(u0)
+    for j in 0usize..4usize {
+        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j])).add(f0.depth.scale(pz[j]))
+    }
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
+    for k in 1usize..(segs + 1usize) {
+        u := math.lerp(u0, u1, f64(k) / f64(segs))
+        fk := arch_frame_at(u)
+        for j in 0usize..4usize {
+            next_ring[j] = fk.pos.add(fk.outward.scale(px[j])).add(fk.depth.scale(pz[j]))
+        }
+        for j in 0usize..4usize {
+            jn := (j + 1usize) % 4usize
+            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
+        }
+        for j in 0usize..4usize { prev_ring[j] = next_ring[j] }
+    }
+    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
+}
+
+// Geometry 3: Curve-hugging pier lantern fins, structural plinth anchors,
+// and a crisp geometric crown keystone luminaire aligned with the crown spine.
+func emit_arch_accent(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [320]scene.Vertex = zero()
+    var inds: [480]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    // Left & right curve-hugging glowing pier sconce fins (zero clipping)
+    push_arch_sconce(verts, inds, cur, 0.04f64, 0.19f64)
+    push_arch_sconce(verts, inds, cur, 0.81f64, 0.96f64)
+    // Lower illuminated plinth anchor bars connecting arches to the deck kerbs
+    push_box(verts, inds, cur, -3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
+    push_box(verts, inds, cur, 3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
+    // Crown keystone luminaire fin aligned directly with the swept crown spine
+    push_box(verts, inds, cur, 0.0f64, 4.10f64, -0.22f64, 0.38f64, 0.46f64, 0.66f64)
+
+    return s.indexed(scene.geometry(GEO_ARCH_ACCENT), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// Sweep a closed 6-vertex sculptural bridge deck along the 144 parallel-
+// transported spline stations, closing seamlessly across station 143 -> 0.
+func emit_swept_deck(s: edit[scene.Writer], st: view[State]) -> Result[(), scene.Error] {
+    var verts: [3456]scene.Vertex = zero()
+    var inds: [5184]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    // CCW chamfered bridge deck profile in (right, up) plane
+    px := [-2.85f64, 2.85f64, 3.05f64, 2.40f64, -2.40f64, -3.05f64]
+    py := [-2.12f64, -2.12f64, -2.32f64, -2.72f64, -2.72f64, -2.32f64]
+
+    var ring_a: [6]geometry.Vec3 = zero()
+    var ring_b: [6]geometry.Vec3 = zero()
+    for i in 0usize..NUM_FRAMES {
+        inext := (i + 1usize) % NUM_FRAMES
+        ta := st.frame_tan[i]
+        ua := st.frame_up[i]
+        ra := ta.cross(ua)
+        tb := st.frame_tan[inext]
+        ub := st.frame_up[inext]
+        rb := tb.cross(ub)
+        for j in 0usize..6usize {
+            ring_a[j] = st.frame_pos[i].add(ra.scale(px[j])).add(ua.scale(py[j]))
+            ring_b[j] = st.frame_pos[inext].add(rb.scale(px[j])).add(ub.scale(py[j]))
+        }
+        for j in 0usize..6usize {
+            jn := (j + 1usize) % 6usize
+            // Sweeping forward along +T: outward CCW order is (a[j], b[j], b[jn], a[jn])
+            push_quad(verts, inds, cur, ring_a[j], ring_b[j], ring_b[jn], ring_a[jn])
+        }
+    }
+    return s.indexed(scene.geometry(GEO_DECK), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// Sweep a closed rectangular luminous ribbon along the 144 parallel-transported
+// stations at cross-section offset (ox, oy) with half-extents (hx, hy).
+func emit_swept_ribbon(
+    s: edit[scene.Writer],
+    st: view[State],
+    geo_id: u32,
+    ox: f64, oy: f64,
+    hx: f64, hy: f64
+) -> Result[(), scene.Error] {
+    var verts: [2304]scene.Vertex = zero()
+    var inds: [3456]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    // CCW rectangle in (right, up) plane
+    px := [ox - hx, ox + hx, ox + hx, ox - hx]
+    py := [oy - hy, oy - hy, oy + hy, oy + hy]
+
+    var ring_a: [4]geometry.Vec3 = zero()
+    var ring_b: [4]geometry.Vec3 = zero()
+    for i in 0usize..NUM_FRAMES {
+        inext := (i + 1usize) % NUM_FRAMES
+        ta := st.frame_tan[i]
+        ua := st.frame_up[i]
+        ra := ta.cross(ua)
+        tb := st.frame_tan[inext]
+        ub := st.frame_up[inext]
+        rb := tb.cross(ub)
+        for j in 0usize..4usize {
+            ring_a[j] = st.frame_pos[i].add(ra.scale(px[j])).add(ua.scale(py[j]))
+            ring_b[j] = st.frame_pos[inext].add(rb.scale(px[j])).add(ub.scale(py[j]))
+        }
+        for j in 0usize..4usize {
+            jn := (j + 1usize) % 4usize
+            push_quad(verts, inds, cur, ring_a[j], ring_b[j], ring_b[jn], ring_a[jn])
+        }
+    }
+    return s.indexed(scene.geometry(geo_id), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// ---- Architectural palettes & lighting ----
+
+func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Error] {
+    if palette == 0u32 {
+        // Palette 0: Nocturne Amber & Cyan
+        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.12f32, 0.17f32), 0.32f32, 0.62f32)?
+        s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.70f32, 0.28f32), 0.22f32, 0.02f32)?
+        s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.28f32, 0.88f32, 0.98f32), 0.20f32, 0.08f32)?
+        s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.07f32, 0.09f32, 0.13f32), 0.62f32, 0.28f32)?
+        s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.24f32, 0.84f32, 0.94f32), 0.20f32, 0.10f32)?
+        s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.78f32, 0.38f32), 0.20f32, 0.04f32)?
+        s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.42f32, 0.54f32, 0.70f32), 1.20f32)?
+        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.82f32, 0.54f32), 3.3f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.38f32, 0.82f32, 1.0f32), 2.7f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.66f32, 0.32f32), 2.3f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+    }
+    if palette == 1u32 {
+        // Palette 1: Solstice Terracotta & Alabaster
+        s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.15f32, 0.11f32, 0.10f32), 0.36f32, 0.50f32)?
+        s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.46f32, 0.22f32), 0.20f32, 0.04f32)?
+        s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(1.0f32, 0.93f32, 0.78f32), 0.20f32, 0.06f32)?
+        s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.10f32, 0.08f32, 0.09f32), 0.62f32, 0.26f32)?
+        s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(1.0f32, 0.54f32, 0.26f32), 0.20f32, 0.08f32)?
+        s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.92f32, 0.76f32), 0.18f32, 0.05f32)?
+        s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.60f32, 0.48f32, 0.58f32), 1.25f32)?
+        s.directional(scene.node(LIGHT_KEY), scene.rgb(1.0f32, 0.74f32, 0.50f32), 3.4f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+        s.directional(scene.node(LIGHT_RIM), scene.rgb(0.68f32, 0.58f32, 1.0f32), 2.7f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+        return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(1.0f32, 0.52f32, 0.30f32), 2.2f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+    }
+    // Palette 2: Glacier Cobalt & Mint
+    s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.13f32, 0.21f32), 0.30f32, 0.64f32)?
+    s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(0.42f32, 0.98f32, 0.78f32), 0.18f32, 0.04f32)?
+    s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.38f32, 0.70f32, 1.0f32), 0.20f32, 0.10f32)?
+    s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.06f32, 0.09f32, 0.15f32), 0.60f32, 0.32f32)?
+    s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.48f32, 0.98f32, 0.82f32), 0.16f32, 0.10f32)?
+    s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(0.62f32, 0.86f32, 1.0f32), 0.16f32, 0.08f32)?
+    s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.44f32, 0.64f32, 0.76f32), 1.30f32)?
+    s.directional(scene.node(LIGHT_KEY), scene.rgb(0.84f32, 0.96f32, 1.0f32), 3.3f32, scene.normalized(scene.xyz(0.55f32, -0.68f32, -0.48f32)))?
+    s.directional(scene.node(LIGHT_RIM), scene.rgb(0.36f32, 0.92f32, 0.76f32), 2.9f32, scene.normalized(scene.xyz(-0.72f32, -0.35f32, 0.60f32)))?
+    return s.directional(scene.node(LIGHT_UPLIGHT), scene.rgb(0.44f32, 0.94f32, 0.86f32), 2.0f32, scene.normalized(scene.xyz(0.18f32, 0.92f32, -0.34f32)))
+}
+
+// Emit the spline-guided flight camera at arc-length st.distance.
+func emit_camera(s: edit[scene.Writer], st: view[State]) -> Result[(), scene.Error] {
+    eye_tf := frame_at_distance(st, st.distance)?
+    ahead_tf := frame_at_distance(st, st.distance + LOOKAHEAD_DIST)?
+    eye := eye_tf.point(geometry.vec3(0.0f64, CAMERA_EYE_UP, 0.0f64))
+    target := ahead_tf.point(geometry.vec3(0.0f64, CAMERA_AIM_UP, 0.0f64))
+    return s.camera(
+        scene.node(ID_CAMERA),
+        to_scene_vec3(eye),
+        to_scene_vec3(target),
+        CAMERA_FOV,
+        CAMERA_NEAR,
+        CAMERA_FAR
+    )
+}
+
+func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    init_path(st)?
+    st.distance = 0.0f64
+    st.palette = 0u32
+
+    s.group(scene.node(ID_WORLD), scene.root())?
+    apply_palette(s, 0u32)?
+
+    // Procedural architectural arch geometries (instanced 36 times along loop)
+    emit_arch_outer(s)?
+    emit_arch_cove(s)?
+    emit_arch_accent(s)?
+
+    // Continuous swept deck and illuminated guide ribbons along the closed spline
+    emit_swept_deck(s, st)?
+    emit_swept_ribbon(s, st, GEO_RAIL_LEFT, -2.52f64, -2.01f64, 0.14f64, 0.10f64)?
+    emit_swept_ribbon(s, st, GEO_RAIL_RIGHT, 2.52f64, -2.01f64, 0.14f64, 0.10f64)?
+    emit_swept_ribbon(s, st, GEO_RAIL_CENTER, 0.0f64, -2.08f64, 0.16f64, 0.05f64)?
+    emit_swept_ribbon(s, st, GEO_CROWN_SPINE, 0.0f64, 4.10f64, 0.10f64, 0.08f64)?
+    emit_swept_ribbon(s, st, GEO_STRINGER_LEFT, -3.02f64, 1.36f64, 0.10f64, 0.10f64)?
+    emit_swept_ribbon(s, st, GEO_STRINGER_RIGHT, 3.02f64, 1.36f64, 0.10f64, 0.10f64)?
+
+    // Place 36 sculptural arches at exact uniform arc-length intervals using
+    // the closed-loop parallel-transported frames.
+    var arch_mats: [36]scene.Matrix = zero()
+    total := st.table.total_length
+    for i in 0usize..NUM_ARCHES {
+        dist := total * f64(i) / f64(NUM_ARCHES)
+        tf := frame_at_distance(st, dist)?
+        arch_mats[i] = transform_to_matrix(tf)
+    }
+
+    s.instances(scene.node(NODE_ARCH_OUTER), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_OUTER), scene.material(MAT_ARCH_STONE), arch_mats)?
+    s.instances(scene.node(NODE_ARCH_COVE), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_COVE), scene.material(MAT_ARCH_COVE), arch_mats)?
+    s.instances(scene.node(NODE_ARCH_ACCENT), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_ACCENT), scene.material(MAT_ARCH_ACCENT), arch_mats)?
+
+    s.mesh(scene.node(NODE_DECK), scene.node(ID_WORLD), scene.geometry(GEO_DECK), scene.material(MAT_DECK_STONE))?
+    s.mesh(scene.node(NODE_RAIL_LEFT), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_LEFT), scene.material(MAT_RAIL_GLOW))?
+    s.mesh(scene.node(NODE_RAIL_RIGHT), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_RIGHT), scene.material(MAT_RAIL_GLOW))?
+    s.mesh(scene.node(NODE_RAIL_CENTER), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_CENTER), scene.material(MAT_CROWN_GLOW))?
+    s.mesh(scene.node(NODE_CROWN_SPINE), scene.node(ID_WORLD), scene.geometry(GEO_CROWN_SPINE), scene.material(MAT_CROWN_GLOW))?
+    s.mesh(scene.node(NODE_STRINGER_LEFT), scene.node(ID_WORLD), scene.geometry(GEO_STRINGER_LEFT), scene.material(MAT_ARCH_STONE))?
+    s.mesh(scene.node(NODE_STRINGER_RIGHT), scene.node(ID_WORLD), scene.geometry(GEO_STRINGER_RIGHT), scene.material(MAT_ARCH_STONE))?
+
+    return emit_camera(s, st)
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup {
+        return setup(s, st)
+    }
+    if frame.pick && frame.pick_node != 0u32 {
+        st.palette = (st.palette + 1u32) % 3u32
+        apply_palette(s, st.palette)?
+    }
+    if frame.delta > 0.0f32 {
+        speed := st.table.total_length / LOOP_SECONDS
+        st.distance = spline.wrap_distance(st.distance + speed * f64(frame.delta), st.table.total_length)
+        emit_camera(s, st)?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 850000u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
