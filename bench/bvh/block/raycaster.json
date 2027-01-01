@@ -1,14 +1,14 @@
 {
- "revision": "ee3f50d056faee6441a415b63689e412b09fd940",
+ "revision": "8c2cab976a8ab18283513a069737527ee7c73ced",
  "sources_sha256": {
-  "std/bvh.kern": "a5c84af22ba1b795affe03d7b8f3479dd8304b8a52ae7aef8c8f9097540d4f8c",
+  "std/bvh.kern": "b79039949d3ceb2ac0b5a390f346fe305a9838ca19e7bf9e27d666fd98348620",
   "examples/web-graphics/scene-view.mjs": "157f12be59f243b3c6c871f4e7b4a2b221206fde1c9f1f976a10dbbe3eab2f04",
   "bench/bvh/block/extract.mjs": "2e06edb1604bc2a9e710fe3e2b8995ee29e43bbb864e8a78a0ddc1a2feade14d",
   "bench/bvh/block/raycaster.mjs": "c34f892c67ddf71a03881715958c239a349c8ce108913c3c9d28291bae91114e",
-  "bench/bvh/block/raycaster.kern": "bf47f2546886b87e379f8a1f1988894b7145f946fada0ffb784cdf4e94959ccf"
+  "bench/bvh/block/raycaster.kern": "3f4e523ab2bda6f96b4c63a040c64dfcd1e8217c0b3702c96336c979b504c875"
  },
  "three": "0.188.0",
- "node": "v22.23.4",
+ "node": "v26.15.1",
  "city": {
   "wasm_sha256": "07d38ccb7d9ff7c5b1c03ace4a1a8dc52fac8c22767a813c20f60b83a983cead",
   "data_sha256": "58022a9c48ddb7e62dcb827ab6056563caee72b237d6786e889a38368d94633a",

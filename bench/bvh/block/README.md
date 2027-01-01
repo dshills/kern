@@ -220,7 +220,7 @@ difference falls outside these categories:
 *Equal* and *on* mean within 1e-9. The largest distances found were 4e-14 from
 an edge and 3e-13 in depth on overlaps. A pixel covers about 0.02.
 
-With three 0.188.0, Node 22.23.4 and `std/bvh` at `ee3f50d0`:
+With three 0.188.0, Node 26.15.1 and `std/bvh` at `8c2cab97`:
 
 | Two-sided, the same ray | Picks | Hit | Same triangle | Seam | Overlap | Edge | Clip | Unexplained |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -277,10 +277,11 @@ What stands out:
   seen from behind past the wall's corner. From inside a building, below
   ground or with the near plane through a wall they are common, and there the
   host looks through the wall.
-- **Matching the host takes a loop or another mesh.** `Hit.front` tells a
-  back, but `nearest` cannot be told to skip it. raycaster.kern tests every
-  triangle then. An application could search again from just beyond the back,
-  at the risk of passing over a front at the same depth.
+- **Use `tree.nearest_facing(ray, limits, bvh.Facing.Front)` to match the
+  host.** The tree ignores backs while searching, so a front at the same
+  depth still counts. This benchmark also needs the two-sided answer. It
+  reuses that result unless it hits a back, then queries the same tree
+  for the nearest front.
 
 Both programs use the triangle test of Woop, Benthin and Wald, written
 separately. Three.js runs it on each instance in its own space, after tests

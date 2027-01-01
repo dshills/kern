@@ -18,21 +18,6 @@ import "std/io"
 import "std/spatial"
 import "std/str"
 
-// nearest_front tests every triangle, and passes over hits from behind.
-func nearest_front(triangles: view[]bvh.Triangle, box: spatial.Aabb, ray: spatial.Ray, limits: spatial.Interval) -> Option[bvh.Hit] {
-    probe := bvh.Probe.aim(ray, box)
-    var best: bvh.Hit = bvh.Hit { triangle: 0usize, t: bvh.infinity, a: 0.0f64, b: 0.0f64, c: 0.0f64, front: false }
-    for triangle in triangles {
-        match probe.meet(triangle) {
-            // later triangles have higher numbers, so < keeps the lowest
-            Some(hit) => { if hit.front && hit.t >= limits.start && hit.t <= limits.end && hit.t < best.t { best = hit } }
-            None => { }
-        }
-    }
-    if best.front { return Some(best) }
-    return None
-}
-
 func push_hit(line: edit[str.String], found: Option[bvh.Hit]) {
     match found {
         Some(hit) => {
@@ -46,9 +31,6 @@ func push_hit(line: edit[str.String], found: Option[bvh.Hit]) {
 
 func answer(city: view[City], bytes: view[]u8) -> i32 {
     if len(bytes) == 0usize || len(bytes) % 64usize != 0usize { return fail("not a file of rays") }
-    triangles := Vec[bvh.Triangle].new()
-    for i in 0usize..city.mesh.len() { triangles.push(city.mesh.triangle(i)) }
-    box := box_of(city.mesh)
     match bvh.Bvh.build(city.mesh.positions.as_view(), city.mesh.indices.as_view()) {
         Ok(tree) => {
             var words: Words = Words.new()
@@ -64,7 +46,7 @@ func answer(city: view[City], bytes: view[]u8) -> i32 {
                     Some(hit) => {
                         if !hit.front {
                             line.push_str(" back ")
-                            push_hit(line, nearest_front(triangles.as_view(), box, ray, limits))
+                            push_hit(line, tree.nearest_facing(ray, limits, bvh.Facing.Front))
                         }
                     }
                     None => { }
