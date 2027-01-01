@@ -1,0 +1,578 @@
+// Times the three sweeps of std/sweep on shapes of Spline Flight.
+// run.py builds and runs it; README.md explains the measurement.
+//
+//     sweeping SHAPE ROUNDS CALLS CLOCK
+//
+// CLOCK is this system's number for CLOCK_THREAD_CPUTIME_ID. Times are the
+// thread's processor time in nanoseconds, for CALLS calls in a row. It prints
+// one record a line:
+//
+//     shape SHAPE STATIONS CLOSED CORNERS VERTICES INDICES SCRATCH
+//     sizes FRAME VERTEX UV
+//     normals KIND DIFFERENCE
+//     path STAGE ROUND NS
+//     mesh KIND ROUND NS
+//     done
+//
+// SCRATCH counts u32 elements and sizes are in bytes. DIFFERENCE is the
+// largest distance between normals of KIND and of the kind that it must
+// equal, times 1e12. A wrong mesh prints an error line and exits 1.
+module sweeping
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spline"
+import "std/str"
+import "std/sweep"
+
+extern "C" func clock_gettime(id: i32, out_time: RawPtr[i64]) -> i32
+
+func fail(why: view[]u8) -> bool {
+    print_str("error ")
+    print_str(why)
+    println()
+    return false
+}
+
+func field(n: u64) { print_str(" "); print_u64(n) }
+
+// ---- time ----
+
+// Clock reads the processor time of this thread. time is a struct timespec,
+// two 64-bit words on every 64-bit host; it lives as long as the program.
+struct Clock { id: i32; time: RawPtr[i64] }
+
+impl Clock {
+    contract { ensures "time addresses 16 writable bytes, aligned to 8, that are never freed" }
+    func new(id: i32) -> Clock {
+        unsafe { return Clock { id: id, time: ptr_cast[i64, u8](heap_alloc(16usize, 8usize)) } }
+    }
+
+    contract { ensures "the thread's processor time in nanoseconds" }
+    func now(view self) -> u64 {
+        unsafe {
+            if clock_gettime(self.id, self.time) != 0i32 { trap_kind(explicit) }
+            return u64(ptr_load(self.time)) * 1000000000u64 + u64(ptr_load(ptr_offset(self.time, 1isize)))
+        }
+    }
+}
+
+// ---- the kinds of sweep ----
+
+const plain: usize = 0usize       // sweep_into
+const uniform_one: usize = 1usize // sweep_scaled_into, scales of 1
+const axes_one: usize = 2usize    // sweep_scaled_xy_into, scales of 1
+const uniform: usize = 3usize     // sweep_scaled_into with a taper
+const axes_equal: usize = 4usize  // sweep_scaled_xy_into, that taper on both axes
+const axes: usize = 5usize        // sweep_scaled_xy_into, a taper for each axis
+const kinds: usize = 6usize
+
+func print_kind(kind: usize) {
+    if kind == plain { print_str("plain") }
+    if kind == uniform_one { print_str("uniform-one") }
+    if kind == axes_one { print_str("axes-one") }
+    if kind == uniform { print_str("uniform") }
+    if kind == axes_equal { print_str("axes-equal") }
+    if kind == axes { print_str("axes") }
+}
+
+// Shape is everything that goes into a sweep.
+struct Shape nocopy {
+    points: Vec[geometry.Vec3] // of the arch, or the loop's waypoints
+    frames: Vec[sweep.Frame]
+    path: sweep.Path
+    profile: Vec[linalg.Vec2]
+    surface: sweep.Surface
+    ones: Vec[f64]
+    pairs_of_ones: Vec[linalg.Vec2]
+    taper: Vec[f64]
+    pairs: Vec[linalg.Vec2]
+    both: Vec[linalg.Vec2]
+}
+
+// Mesh is what comes mesh, and the scratch.
+struct Mesh nocopy {
+    scratch: Vec[u32]
+    vertices: Vec[scene.Vertex]
+    uvs: Vec[scene.Vec2]
+    indices: Vec[u32]
+}
+
+const untouched: f32 = 12345.0f32
+
+func blank_vertex() -> scene.Vertex {
+    v := scene.xyz(untouched, untouched, untouched)
+    return scene.Vertex { position: v, normal: v }
+}
+
+impl Mesh {
+    func new(scratch: usize, vertices: usize, uvs: usize, indices: usize) -> Mesh {
+        var m: Mesh = Mesh { scratch: Vec[u32].new(), vertices: Vec[scene.Vertex].new(), uvs: Vec[scene.Vec2].new(), indices: Vec[u32].new() }
+        for i in 0usize..scratch { m.scratch.push(0u32) }
+        for i in 0usize..vertices { m.vertices.push(blank_vertex()) }
+        for i in 0usize..uvs { m.uvs.push(scene.vec2(untouched, untouched)) }
+        for i in 0usize..indices { m.indices.push(4294967295u32) }
+        return m
+    }
+
+    // blank_from says that nothing was written from these places on.
+    func blank_from(view self, vertices: usize, indices: usize) -> bool {
+        for i in vertices..self.vertices.len() { if self.vertices.as_view()[i] != blank_vertex() { return false } }
+        for i in vertices..self.uvs.len() { if self.uvs.as_view()[i] != scene.vec2(untouched, untouched) { return false } }
+        for i in indices..self.indices.len() { if self.indices.as_view()[i] != 4294967295u32 { return false } }
+        return true
+    }
+}
+
+func plainly(made: Result[sweep.Size, sweep.ScaledError]) -> Result[sweep.Size, sweep.Error] {
+    match made {
+        Ok(size) => return Ok(size)
+        Err(e) => {
+            match e {
+                Mesh(inner) => return Err(inner)
+                // the scales are counted and checked where they are made
+                _ => trap_kind(explicit)
+            }
+        }
+    }
+}
+
+func make(kind: usize, s: view[Shape], mesh: edit[Mesh]) -> Result[sweep.Size, sweep.Error] {
+    if kind == plain {
+        return sweep.sweep_into(s.frames.as_view(), s.path, s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit())
+    }
+    if kind == uniform_one {
+        return plainly(sweep.sweep_scaled_into(s.frames.as_view(), s.path, s.ones.as_view(), s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit()))
+    }
+    if kind == uniform {
+        return plainly(sweep.sweep_scaled_into(s.frames.as_view(), s.path, s.taper.as_view(), s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit()))
+    }
+    if kind == axes_one {
+        return plainly(sweep.sweep_scaled_xy_into(s.frames.as_view(), s.path, s.pairs_of_ones.as_view(), s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit()))
+    }
+    if kind == axes_equal {
+        return plainly(sweep.sweep_scaled_xy_into(s.frames.as_view(), s.path, s.pairs.as_view(), s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit()))
+    }
+    return plainly(sweep.sweep_scaled_xy_into(s.frames.as_view(), s.path, s.both.as_view(), s.profile.as_view(), s.surface, mesh.scratch.as_edit(), mesh.vertices.as_edit(), mesh.uvs.as_edit(), mesh.indices.as_edit()))
+}
+
+// scale_of is the size of the profile of this kind at station i.
+func scale_of(kind: usize, s: view[Shape], i: usize) -> linalg.Vec2 {
+    if kind == axes { return s.both.as_view()[i] }
+    if kind == uniform || kind == axes_equal { return linalg.vec2(s.taper.as_view()[i], s.taper.as_view()[i]) }
+    return linalg.vec2(1.0f64, 1.0f64)
+}
+
+// ---- the shapes of examples/web-graphics/spline-flight ----
+
+const arch_stations: usize = 37usize // ARCH_SEGS + 1
+const loop_stations: usize = 144usize // NUM_FRAMES
+const waypoints: usize = 12usize
+const steps: usize = 16usize
+const table_len: usize = 193usize
+
+// arch_point is the demo's, in its arch-local space.
+func arch_point(u: f64) -> geometry.Vec3 {
+    sc := linalg.sin_cos((1.0f64 - u) * math.pi)
+    s := sc.sin
+    return geometry.vec3(3.30f64 * sc.cos, -2.28f64 + 6.00f64 * s + 0.55f64 * s * s * s, -0.24f64 * s * s)
+}
+
+// waypoint is build_waypoints of the demo.
+func waypoint(i: usize) -> geometry.Vec3 {
+    a := 2.0f64 * math.pi * f64(i) / f64(waypoints)
+    sc1 := linalg.sin_cos(a)
+    sc2 := linalg.sin_cos(2.0f64 * a)
+    sc3 := linalg.sin_cos(3.0f64 * a)
+    return geometry.vec3(26.0f64 * sc1.cos - 1.0f64 * sc3.cos, 4.4f64 * sc2.sin, 19.5f64 * sc1.sin + 0.9f64 * sc3.sin)
+}
+
+// Room is what the path of the loop is made in.
+struct Room { table: [193]f64; arc: spline.ArcTable; samples: [144]spline.PathSample }
+
+const stages: usize = 3usize // table and samples are for the loop only
+const stage_table: usize = 0usize
+const stage_samples: usize = 1usize
+const stage_frames: usize = 2usize
+
+func print_stage(stage: usize) {
+    if stage == stage_table { print_str("table") }
+    if stage == stage_samples { print_str("samples") }
+    if stage == stage_frames { print_str("frames") }
+}
+
+// run_stage does one step from points to frames. False means an error.
+func run_stage(stage: usize, closed: bool, s: edit[Shape], room: edit[Room]) -> bool {
+    if stage == stage_table {
+        match spline.build_catmull_rom_arc_table_into(s.points.as_view(), true, steps, room.table) {
+            Ok(arc) => room.arc = arc
+            Err(e) => return false
+        }
+        return true
+    }
+    if stage == stage_samples {
+        match spline.catmull_rom_path_sample_uniform_into(s.points.as_view(), true, room.arc, room.table, false, room.samples) {
+            Ok(n) => return n == loop_stations
+            Err(e) => return false
+        }
+    }
+    if closed {
+        match sweep.frames_from_samples_into(room.samples, true, Some(geometry.vec3(0.0f64, 1.0f64, 0.0f64)), s.frames.as_edit()) {
+            Ok(path) => s.path = path
+            Err(e) => return false
+        }
+        return true
+    }
+    // At the left foot the demo's outward is -x. That is the profile's y.
+    match sweep.frames_from_points_into(s.points.as_view(), false, Some(geometry.vec3(-1.0f64, 0.0f64, 0.0f64)), s.frames.as_edit()) {
+        Ok(path) => s.path = path
+        Err(e) => return false
+    }
+    return true
+}
+
+func first_stage(closed: bool) -> usize {
+    if closed { return stage_table }
+    return stage_frames
+}
+
+// shape_of is the named shape, without its frames. No corners means that
+// there is no such shape.
+func shape_of(name: view[]u8) -> Shape {
+    arch := str.equal(name, "rib")
+    var s: Shape = Shape {
+        points: Vec[geometry.Vec3].new(), frames: Vec[sweep.Frame].new(), path: sweep.Path { closed: !arch, length: 0.0f64, twist: 0.0f64 },
+        profile: Vec[linalg.Vec2].new(),
+        surface: sweep.Surface { ring: true, caps: arch, crease: 0.0f64, tile: linalg.vec2(1.0f64, 1.0f64) },
+        ones: Vec[f64].new(), pairs_of_ones: Vec[linalg.Vec2].new(), taper: Vec[f64].new(), pairs: Vec[linalg.Vec2].new(), both: Vec[linalg.Vec2].new()
+    }
+    var stations: usize = loop_stations
+    if arch {
+        stations = arch_stations
+        px := [-0.14f64, 0.14f64, 0.42f64, 0.62f64, 0.62f64, 0.42f64, 0.14f64, -0.14f64]
+        pz := [-0.34f64, -0.44f64, -0.38f64, -0.16f64, 0.16f64, 0.38f64, 0.44f64, 0.34f64]
+        // the demo's depth is the profile's x, and its outward y
+        for j in 0usize..8usize { s.profile.push(linalg.vec2(pz[j], px[j])) }
+        for i in 0usize..stations { s.points.push(arch_point(f64(i) / f64(stations - 1usize))) }
+    }
+    if str.equal(name, "deck") {
+        xs := [-2.85f64, 2.85f64, 3.05f64, 2.40f64, -2.40f64, -3.05f64]
+        ys := [-2.12f64, -2.12f64, -2.32f64, -2.72f64, -2.72f64, -2.32f64]
+        for j in 0usize..6usize { s.profile.push(linalg.vec2(xs[j], ys[j])) }
+    }
+    if str.equal(name, "rail") {
+        // emit_ribbon of the left rail
+        xs := [-2.52f64 - 0.14f64, -2.52f64 + 0.14f64, -2.52f64 + 0.14f64, -2.52f64 - 0.14f64]
+        ys := [-2.01f64 - 0.10f64, -2.01f64 - 0.10f64, -2.01f64 + 0.10f64, -2.01f64 + 0.10f64]
+        for j in 0usize..4usize { s.profile.push(linalg.vec2(xs[j], ys[j])) }
+    }
+    if !arch { for i in 0usize..waypoints { s.points.push(waypoint(i)) } }
+    for i in 0usize..stations {
+        // How far the taper has come: the demo's own for the arch. Its track
+        // has one size, so the loop gets the same amounts, once around.
+        var far: f64 = 0.0f64
+        if arch {
+            far = linalg.sin_cos((1.0f64 - f64(i) / f64(stations - 1usize)) * math.pi).sin
+        } else {
+            far = 0.5f64 - 0.5f64 * linalg.sin_cos(2.0f64 * math.pi * f64(i) / f64(stations)).cos
+        }
+        t := 1.0f64 - 0.34f64 * far
+        s.ones.push(1.0f64)
+        s.pairs_of_ones.push(linalg.vec2(1.0f64, 1.0f64))
+        s.taper.push(t)
+        s.pairs.push(linalg.vec2(t, t))
+        s.both.push(linalg.vec2(0.85f64 + 0.15f64 * t, t))
+        s.frames.push(sweep.Frame {
+            position: geometry.vec3(0.0f64, 0.0f64, 0.0f64), tangent: geometry.vec3(0.0f64, 0.0f64, 0.0f64),
+            right: geometry.vec3(0.0f64, 0.0f64, 0.0f64), up: geometry.vec3(0.0f64, 0.0f64, 0.0f64), distance: 0.0f64
+        })
+    }
+    return s
+}
+
+// ---- checks ----
+
+func wide(v: scene.Vec3) -> geometry.Vec3 { return geometry.vec3(f64(v.x), f64(v.y), f64(v.z)) }
+
+func narrow(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+// Expected is the exact room that a mesh needs, counted here by hand.
+struct Expected { vertices: usize; indices: usize; scratch: usize }
+
+func expected(s: view[Shape]) -> Expected {
+    n := s.frames.len()
+    m := s.profile.len()
+    if s.path.closed { return Expected { vertices: 2usize * (n + 1usize) * m, indices: 6usize * n * m, scratch: 0usize } }
+    return Expected { vertices: 2usize * n * m + 2usize * m, indices: 6usize * (n - 1usize) * m + 6usize * (m - 2usize), scratch: 3usize * m }
+}
+
+// placed holds each position to the frame, the profile and the scale.
+func placed(kind: usize, s: view[Shape], mesh: view[Mesh]) -> bool {
+    n := s.frames.len()
+    m := s.profile.len()
+    var twice_area: f64 = 0.0f64
+    for j in 0usize..m { twice_area = twice_area + s.profile.as_view()[j].perp_dot(s.profile.as_view()[(j + 1usize) % m]) }
+    var rings: usize = n
+    if s.path.closed { rings = n + 1usize }
+    for i in 0usize..rings {
+        f := s.frames.as_view()[i % n]
+        z := scale_of(kind, s, i % n)
+        for k in 0usize..m {
+            for side in 0usize..2usize {
+                // counter-clockwise from corner 0
+                var j: usize = (k + side) % m
+                if twice_area < 0.0f64 { j = (m - j) % m }
+                p := s.profile.as_view()[j]
+                want := narrow(f.place(linalg.vec2(p.x * z.x, p.y * z.y)))
+                if mesh.vertices.as_view()[2usize * (i * m + k) + side].position != want { return false }
+            }
+        }
+    }
+    if s.path.closed { return true }
+    for j in 0usize..m {
+        p := s.profile.as_view()[j]
+        for end in 0usize..2usize {
+            i := end * (n - 1usize)
+            z := scale_of(kind, s, i)
+            want := narrow(s.frames.as_view()[i].place(linalg.vec2(p.x * z.x, p.y * z.y)))
+            if mesh.vertices.as_view()[2usize * n * m + end * m + j].position != want { return false }
+        }
+    }
+    return true
+}
+
+// sound holds triangles to their normals: each has an area and faces the way
+// its vertices do. The whole encloses a positive volume.
+func sound(vertices: view[]scene.Vertex, indices: view[]u32) -> bool {
+    for i in 0usize..len(vertices) {
+        if math.abs(wide(vertices[i].normal).length() - 1.0f64) > 0.000001f64 { return false }
+    }
+    var volume: f64 = 0.0f64
+    for t in 0usize..len(indices) / 3usize {
+        for c in 0usize..3usize { if usize(indices[3usize * t + c]) >= len(vertices) { return false } }
+        a := wide(vertices[usize(indices[3usize * t])].position)
+        b := wide(vertices[usize(indices[3usize * t + 1usize])].position)
+        c := wide(vertices[usize(indices[3usize * t + 2usize])].position)
+        across := b.subtract(a).cross(c.subtract(a))
+        for k in 0usize..3usize {
+            if !(across.dot(wide(vertices[usize(indices[3usize * t + k])].normal)) > 0.0f64) { return false }
+        }
+        volume = volume + a.dot(b.cross(c))
+    }
+    return volume > 0.0f64
+}
+
+// same_layout compares texture coordinates and indices, number by number.
+func same_layout(a: view[Mesh], b: view[Mesh]) -> bool {
+    for i in 0usize..a.uvs.len() { if a.uvs.as_view()[i] != b.uvs.as_view()[i] { return false } }
+    for i in 0usize..a.indices.len() { if a.indices.as_view()[i] != b.indices.as_view()[i] { return false } }
+    return true
+}
+
+// same compares all but the normals.
+func same(a: view[Mesh], b: view[Mesh]) -> bool {
+    for i in 0usize..a.vertices.len() { if a.vertices.as_view()[i].position != b.vertices.as_view()[i].position { return false } }
+    return same_layout(a, b)
+}
+
+// normals_apart is the largest distance between two normals of a vertex.
+func normals_apart(a: view[Mesh], b: view[Mesh]) -> f64 {
+    var worst: f64 = 0.0f64
+    for i in 0usize..a.vertices.len() {
+        worst = math.max(worst, wide(a.vertices.as_view()[i].normal).subtract(wide(b.vertices.as_view()[i].normal)).length())
+    }
+    return worst
+}
+
+// refused gives each slice one element too few in turn.
+func refused(kind: usize, s: view[Shape], e: Expected) -> bool {
+    for short in 0usize..4usize {
+        var scratch: usize = e.scratch
+        var vertices: usize = e.vertices
+        var uvs: usize = e.vertices
+        var indices: usize = e.indices
+        if short == 0usize {
+            if scratch == 0usize { continue }
+            scratch = scratch - 1usize
+        }
+        if short == 1usize { vertices = vertices - 1usize }
+        if short == 2usize { uvs = uvs - 1usize }
+        if short == 3usize { indices = indices - 1usize }
+        var mesh: Mesh = Mesh.new(scratch, vertices, uvs, indices)
+        match make(kind, s, mesh) {
+            Ok(made) => return false
+            Err(why) => {
+                var named: bool = false
+                match why {
+                    ScratchTooSmall(need) => named = short == 0usize && need == e.scratch
+                    VerticesTooSmall(need) => named = short == 1usize && need == e.vertices
+                    UvsTooSmall(need) => named = short == 2usize && need == e.vertices
+                    IndicesTooSmall(need) => named = short == 3usize && need == e.indices
+                    _ => { }
+                }
+                if !named { return false }
+            }
+        }
+        if !mesh.blank_from(0usize, 0usize) { return false }
+    }
+    return true
+}
+
+// alike holds the mesh of kind to that of an equivalent kind, and prints how
+// far the normals are apart.
+func alike(kind: usize, other: usize, meshes: view[]Mesh, most: f64) -> bool {
+    if !same(meshes[kind], meshes[other]) { return fail("equal scales give different meshes") }
+    far := normals_apart(meshes[kind], meshes[other])
+    if !(far <= most) { return fail("equal scales give different normals") }
+    print_str("normals ")
+    print_kind(kind)
+    field(u64(far * 1000000000000.0f64))
+    println()
+    return true
+}
+
+// check makes the reference mesh of each kind and tests it.
+func check(s: view[Shape], e: Expected, meshes: edit[Vec[Mesh]]) -> bool {
+    match sweep.size(s.frames.len(), s.path.closed, s.profile.len(), s.surface) {
+        Some(size) => { if size.vertices != e.vertices || size.indices != e.indices { return fail("sweep.size is wrong") } }
+        None => return fail("sweep.size gives nothing")
+    }
+    if s.surface.caps && sweep.scratch_len(s.profile.len()) != e.scratch { return fail("sweep.scratch_len is wrong") }
+    for kind in 0usize..kinds {
+        // one element too many of each output, which must stay as it is
+        var mesh: Mesh = Mesh.new(e.scratch, e.vertices + 1usize, e.vertices + 1usize, e.indices + 1usize)
+        match make(kind, s, mesh) {
+            Ok(made) => {
+                if made.vertices != e.vertices || made.indices != e.indices { return fail("the mesh has another size") }
+                if !mesh.blank_from(made.vertices, made.indices) { return fail("a sweep wrote past its mesh") }
+                if !placed(kind, s, mesh) { return fail("a position is wrong") }
+                if !sound(mesh.vertices.as_view()[0usize:made.vertices], mesh.indices.as_view()[0usize:made.indices]) { return fail("a triangle or normal is wrong") }
+            }
+            Err(why) => return fail("a sweep failed")
+        }
+        if !refused(kind, s, e) { return fail("a short slice was not refused") }
+        meshes.push(mesh)
+    }
+    if !alike(uniform_one, plain, meshes.as_view(), 0.0f64) { return false }
+    if !alike(axes_one, plain, meshes.as_view(), 0.000001f64) { return false }
+    if !alike(axes_equal, uniform, meshes.as_view(), 0.000001f64) { return false }
+    for kind in 0usize..kinds {
+        if !same_layout(meshes.as_view()[kind], meshes.as_view()[plain]) { return fail("a taper moves the texture or the triangles") }
+    }
+    // and the tapers are really there
+    if same(meshes.as_view()[uniform], meshes.as_view()[plain]) || same(meshes.as_view()[axes], meshes.as_view()[uniform]) {
+        return fail("a taper changes nothing")
+    }
+    return true
+}
+
+// ---- timing ----
+
+// turn is the place of step i in a round. Each round starts one further on,
+// and every second one goes backwards.
+func turn(round: usize, i: usize, n: usize) -> usize {
+    if round % 2usize == 0usize { return (round + i) % n }
+    return (round + n - i) % n
+}
+
+func time_path(s: edit[Shape], room: edit[Room], round: usize, calls: usize, clock: Clock) -> bool {
+    closed := s.path.closed
+    for stage in first_stage(closed)..stages {
+        var good: bool = true
+        begun := clock.now()
+        for call in 0usize..calls { if !run_stage(stage, closed, s, room) { good = false } }
+        spent := clock.now() - begun
+        if !good { return fail("a timed path failed") }
+        print_str("path ")
+        print_stage(stage)
+        field(u64(round))
+        field(spent)
+        println()
+    }
+    return true
+}
+
+func time_mesh(kind: usize, s: view[Shape], want: view[Mesh], e: Expected, round: usize, calls: usize, clock: Clock) -> bool {
+    // new slices, so that the mesh compared below was written here
+    var mesh: Mesh = Mesh.new(e.scratch, e.vertices + 1usize, e.vertices + 1usize, e.indices + 1usize)
+    // one call outside the clock, for the caches and the pages
+    match make(kind, s, mesh) {
+        Ok(made) => { }
+        Err(why) => return fail("a timed sweep failed")
+    }
+    // what each call wrote at a place of its own, so that none can be dropped
+    var sum: f64 = 0.0f64
+    begun := clock.now()
+    for call in 0usize..calls {
+        match make(kind, s, mesh) {
+            Ok(made) => sum = sum + f64(mesh.vertices.as_view()[call % made.vertices].position.x)
+            Err(why) => return fail("a timed sweep failed")
+        }
+    }
+    spent := clock.now() - begun
+    var wanted: f64 = 0.0f64
+    for call in 0usize..calls { wanted = wanted + f64(want.vertices.as_view()[call % e.vertices].position.x) }
+    if sum != wanted || !same(mesh, want) || normals_apart(mesh, want) != 0.0f64 { return fail("a timed sweep differs") }
+    print_str("mesh ")
+    print_kind(kind)
+    field(u64(round))
+    field(spent)
+    println()
+    return true
+}
+
+func measure(name: view[]u8, rounds: usize, calls: usize, clock: Clock) -> bool {
+    var s: Shape = shape_of(name)
+    if s.profile.len() == 0usize { return fail("no such shape") }
+    var room: Room = zero()
+    closed := s.path.closed
+    for stage in first_stage(closed)..stages { if !run_stage(stage, closed, s, room) { return fail("the path failed") } }
+    e := expected(s)
+    var meshes: Vec[Mesh] = Vec[Mesh].new()
+    print_str("shape ")
+    print_str(name)
+    field(u64(s.frames.len()))
+    if closed { field(1u64) } else { field(0u64) }
+    for n in [s.profile.len(), e.vertices, e.indices, e.scratch] { field(u64(n)) }
+    println()
+    print_str("sizes")
+    for n in [size_of[sweep.Frame](), size_of[scene.Vertex](), size_of[scene.Vec2]()] { field(u64(n)) }
+    println()
+    if !check(s, e, meshes) { return false }
+    for round in 0usize..rounds {
+        // Frames made again are the same, which the meshes show.
+        if !time_path(s, room, round, calls, clock) { return false }
+        for i in 0usize..kinds {
+            kind := turn(round, i, kinds)
+            if !time_mesh(kind, s, meshes.as_view()[kind], e, round, calls, clock) { return false }
+        }
+    }
+    print_str("done")
+    println()
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> usize {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => return usize(n)
+        None => return 0usize
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 5usize {
+        fail("usage: sweeping SHAPE ROUNDS CALLS CLOCK")
+        return 1i32
+    }
+    rounds := number(args, 2usize)
+    calls := number(args, 3usize)
+    if rounds == 0usize || calls == 0usize {
+        fail("ROUNDS and CALLS must be 1 or more")
+        return 1i32
+    }
+    if !measure(args.as_view()[1usize].as_view(), rounds, calls, Clock.new(i32(number(args, 4usize)))) { return 1i32 }
+    return 0i32
+}

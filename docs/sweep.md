@@ -11,6 +11,9 @@ texture coordinate and index types that
 works in the interpreter, native builds, freestanding images and
 WebAssembly.
 
+The [sweep benchmark](../bench/sweep/README.md) compares generation time,
+output size and scratch space for three profiles from Spline Flight.
+
 ```kern
 module demo
 import "std/geometry"
