@@ -45,20 +45,25 @@ each facade into bays and storeys.
 
 **Shadows.** The host has no shadow maps, so Kern draws the shadows as
 geometry, once, during setup. A first pass over the city collects the sunlit
-faces of the large solids. Each sunlit face drawn later clips those casters to
-the space in front of it, projects them along the sun and clips them to its
-own outline. What is left is drawn 0.005 above the face in the same material,
-with a normal turned square to the sun. It loses the sunlight and keeps the
-sky, and when a pick changes the material the shadow follows.
+faces of the large solids, about 4,200 of them. For each sunlit face drawn
+later, bounds across the light and the planes along the sun through the edges
+of both shapes rule out nearly every caster that cannot shade it.
+[`std/projectshadow`](../../../docs/projectshadow.md) finds the shadow of each
+one left. It is drawn 0.005 above the face in the same material, with a normal
+turned square to the sun. It loses the sunlight and keeps the sky, and when a
+pick changes the material the shadow follows. If storage runs out, or a face
+is not flat and convex, setup reports an error and draws nothing.
 
 **Glass.** Windows lie behind their piers and bands, which shade them. Each
 pane has slightly different normals that tilt up toward its head, so the
 glass is uneven and catches the sun one pane at a time.
 
-**Cost.** Setup writes about 180,000 triangles in 11 MB, in roughly 0.15 s on
-the desktop described below. After that a frame in flight is one 52-byte
-camera record. A pick changes materials only. Nothing but uniforms is
-uploaded.
+**Cost.** Setup writes about 207,000 triangles in 12.5 MB. In 40 interleaved
+Node runs on an Apple silicon Mac, the fastest setup took 99.6 ms with the
+original clipper and 103.2 ms with `std/projectshadow` for the same casters.
+Including the end piers brought that to 121.5 ms. These are best-case times.
+Each subsequent flight frame sends one camera record, 68 bytes including
+the frame header. Picking changes materials without uploading geometry.
 
 ## Verify
 
@@ -70,7 +75,7 @@ node tests/web-graphics/block-study.browser.mjs
 ```
 
 The first test runs without a browser. It compares the shadows on the ground
-with an independent ray tracer, looks down through the concave footprints,
+and on the buildings with an independent ray tracer, looks down through the concave footprints,
 flies a whole loop, takes the camera and gives it back, and picks every
 building. The second opens the pages from disk, offline, in auto, WebGPU and
 WebGL 2 mode. It drags, picks each building with the mouse, counts uploads
@@ -84,10 +89,10 @@ tested.
 
 - The sun cannot move: the shadows belong to the setup frame. A new sun
   would mean sending the geometry again.
-- Piers, window bands and the blocks under cornices shade the glass behind
-  them but throw no shadow on the ground or on other buildings. The edge of
-  a building's shadow can therefore be off by a pier's depth, about 0.1. Of
-  329 points the test compares, 3 differ, all on the shadow of a corner.
+- The piers at the ends of a wall throw shadows. Those between them, window
+  bands and the blocks under cornices shade only the glass behind them. On
+  open ground none of 329 points the test compares differ. On the buildings
+  11 of 339 do.
 - Tree shadows are octagons, and a tree is entirely in sun or in shade.
 - The glass has no reflections of the city. The host offers no environment
   map or transparency.

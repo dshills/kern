@@ -169,9 +169,21 @@ func bar(p: edit[Pen], w: view[Wall], x0: f64, x1: f64, y0: f64, y1: f64, d: f64
 func whole(x: f64) -> usize { return usize(i64(math.max(1.0f64, math.round(x)))) }
 
 func facade(p: edit[Pen], w: view[Wall], skin: Skin) {
-    // The bare wall casts the shadow. Short returns stay bare as well.
-    if p.collecting || skin.bay == 0.0f64 || w.width < 0.6f64 * skin.bay {
-        panel(p, w, 0.0f64, w.width, 0.0f64, w.height, 0.0f64, skin.wall)
+    // Short returns stay bare.
+    bare := skin.bay == 0.0f64 || w.width < 0.6f64 * skin.bay
+    if p.collecting || bare { panel(p, w, 0.0f64, w.width, 0.0f64, w.height, 0.0f64, skin.wall) }
+    if bare { return }
+    if p.collecting {
+        // The bare wall casts the shadow, and the front and the outer side of
+        // the pier at each end, which stand out from the corners of the
+        // building. The other piers only shade what is right behind them, and
+        // window draws that.
+        half := 0.5f64 * skin.pier
+        d := skin.pier_depth
+        panel(p, w, 0.0f64, half, 0.0f64, w.height, d, skin.wall)
+        panel(p, w, w.width - half, w.width, 0.0f64, w.height, d, skin.wall)
+        quad(p, on(w, 0.0f64, 0.0f64, 0.0f64), on(w, 0.0f64, 0.0f64, d), on(w, 0.0f64, w.height, d), on(w, 0.0f64, w.height, 0.0f64), skin.wall)
+        quad(p, on(w, w.width, 0.0f64, d), on(w, w.width, 0.0f64, 0.0f64), on(w, w.width, w.height, 0.0f64), on(w, w.width, w.height, d), skin.wall)
         return
     }
     bays := whole(w.width / skin.bay)

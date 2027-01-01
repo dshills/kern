@@ -1,6 +1,7 @@
 // The board the city stands on: streets, pavements, a garden and traffic.
 module blockstudy
 
+import "std/linalg"
 import "std/math"
 
 // Materials of the ground, numbered like the parts of a building.
@@ -24,7 +25,7 @@ func ground(p: edit[Pen]) {
     solid(p, board, -1.3f64, 1.05f64, plain(TIMBER), TIMBER)
     rim(p, board, 0.03f64, -0.05f64, -0.42f64, -0.34f64, BRASS)
     solid(p, offset(board, -0.4f64), -0.3f64, 0.3f64, plain(ASPHALT), ASPHALT)
-    rim(p, board, -0.06f64, -1.5f64, -0.2f64, GROUND, PAVING)
+    pavement(p, offset(board, -0.06f64), 18.5f64, 14.5f64)
     island := rounded_rect(15.7f64, 11.7f64, 1.4f64)
     solid(p, island, -0.1f64, GROUND + 0.1f64, plain(PAVING), PAVING)
 
@@ -32,6 +33,35 @@ func ground(p: edit[Pen]) {
     garden(p)
     traffic(p)
     planting(p)
+}
+
+// The pavement along the edge of the board, from a rounded outline in to a
+// rectangle. The street is wider than the corners are round, so that an
+// offset of the outline would cross itself there.
+func pavement(p: edit[Pen], outline: Ring, x: f64, y: f64) {
+    if !wants(p, PAVING) { return }
+    base := -0.2f64
+    for i in 0usize..outline.n {
+        a := outline.at[i]
+        b := outline.at[(i + 1usize) % outline.n]
+        c := corner_toward(a, x, y)
+        d := corner_toward(b, x, y)
+        quad(p, stand(a, base), stand(b, base), stand(b, GROUND), stand(a, GROUND), PAVING)
+        if c.x == d.x && c.y == d.y {
+            triangle(p, stand(a, GROUND), stand(b, GROUND), stand(c, GROUND), PAVING)
+        } else {
+            quad(p, stand(a, GROUND), stand(b, GROUND), stand(d, GROUND), stand(c, GROUND), PAVING)
+            quad(p, stand(d, base), stand(c, base), stand(c, GROUND), stand(d, GROUND), PAVING)
+        }
+    }
+}
+
+// The corner of a rectangle about the middle that is in q's quarter.
+func corner_toward(q: linalg.Vec2, x: f64, y: f64) -> linalg.Vec2 {
+    c := v2(x, y)
+    if q.x < 0.0f64 { c.x = -x }
+    if q.y < 0.0f64 { c.y = -y }
+    return c
 }
 
 // A flat piece just above the ground, without sides.

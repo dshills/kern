@@ -41,42 +41,55 @@ function open() {
   return host;
 }
 
-// Triangles of a set of nodes in cells of a grid, to trace rays through.
+// Traces rays through the triangles of a set of nodes. They are packed 15
+// numbers each, a corner, two edges, the shading normal and the true one, for
+// a test may look at all 200,000 for every ray.
 function tracer(view, ids) {
-  const triangles = [];
+  const packed = [], owner = [];
   for (const id of ids) {
     const mesh = view.get(id);
     if (!mesh) continue;
     const {data} = mesh.geometry.attributes.position, {array, stride} = data, index = mesh.geometry.index.array;
     const corner = i => [...array.subarray(i*stride, i*stride + 3)];
     for (let i = 0; i < index.length; i += 3) {
-      const a = corner(index[i]), b = corner(index[i+1]), c = corner(index[i+2]);
-      triangles.push({a, u: sub(b, a), v: sub(c, a), id,
-        normal: [...array.subarray(index[i]*stride + 3, index[i]*stride + 6)]});
+      const a = corner(index[i]), u = sub(corner(index[i+1]), a), v = sub(corner(index[i+2]), a);
+      packed.push(...a, ...u, ...v, ...array.subarray(index[i]*stride + 3, index[i]*stride + 6),
+        u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]);
+      owner.push(id);
     }
   }
+  const t = Float64Array.from(packed), stride = 15;
   // Every triangle the ray meets beyond `near`, nearest first (Moller and Trumbore).
-  return (from, along, near = 1e-4) => {
+  return ([ox, oy, oz], [lx, ly, lz], near = 1e-4) => {
     const hits = [];
-    for (const t of triangles) {
-      const {u, v} = t;
-      const px = along[1]*v[2] - along[2]*v[1], py = along[2]*v[0] - along[0]*v[2], pz = along[0]*v[1] - along[1]*v[0];
-      const det = u[0]*px + u[1]*py + u[2]*pz;
+    for (let i = 0; i < t.length; i += stride) {
+      const ux = t[i+3], uy = t[i+4], uz = t[i+5], vx = t[i+6], vy = t[i+7], vz = t[i+8];
+      const px = ly*vz - lz*vy, py = lz*vx - lx*vz, pz = lx*vy - ly*vx;
+      const det = ux*px + uy*py + uz*pz;
       if (Math.abs(det) < 1e-12) continue;
-      const sx = from[0] - t.a[0], sy = from[1] - t.a[1], sz = from[2] - t.a[2];
+      const sx = ox - t[i], sy = oy - t[i+1], sz = oz - t[i+2];
       const p = (sx*px + sy*py + sz*pz) / det;
       if (p < 0 || p > 1) continue;
-      const qx = sy*u[2] - sz*u[1], qy = sz*u[0] - sx*u[2], qz = sx*u[1] - sy*u[0];
-      const q = (along[0]*qx + along[1]*qy + along[2]*qz) / det;
+      const qx = sy*uz - sz*uy, qy = sz*ux - sx*uz, qz = sx*uy - sy*ux;
+      const q = (lx*qx + ly*qy + lz*qz) / det;
       if (q < 0 || p + q > 1) continue;
-      const d = (v[0]*qx + v[1]*qy + v[2]*qz) / det;
-      if (d > near) hits.push({d, det, id: t.id, normal: t.normal});
+      const d = (vx*qx + vy*qy + vz*qz) / det;
+      if (d > near) hits.push({d, id: owner[i / stride], normal: [...t.subarray(i + 9, i + 12)], face: [...t.subarray(i + 12, i + 15)]});
     }
     return hits.sort((a, b) => a.d - b.d);
   };
 }
 
 const nodes = first => Array.from({length: 11}, (_, i) => 300 + first + i);
+// Trees throw the shadow of a round crown, which a mesh crown is not.
+function treeShade(setup, sun) {
+  const crowns = setup.records.filter(r => r.op === 5).flatMap(r =>
+    Array.from({length: r.matrices.length / 16}, (_, i) => ({at: [...r.matrices.subarray(16*i + 12, 16*i + 15)], radius: r.matrices[16*i]})));
+  return at => crowns.some(c => {
+    const d = sub(c.at, at), s = dot(d, sun);
+    return s > 0 && Math.hypot(...d.map((v, k) => v - s*sun[k])) < 1.3 * c.radius;
+  });
+}
 const buildingNodes = Array.from({length: BUILDINGS}, (_, b) => nodes(10 * b).slice(0, 6)).flat();
 
 test('the setup frame fits and has every building, each made of several materials', t => {
@@ -96,8 +109,7 @@ test('shadow geometry agrees with a ray tracer', t => {
   const {view, setup} = open();
   const sun = unit(setup.records.find(r => r.op === 8 && r.id === 3).direction).map(x => -x);
   const ground = tracer(view, nodes(GROUND)), city = tracer(view, buildingNodes);
-  const crowns = setup.records.filter(r => r.op === 5).flatMap(r =>
-    Array.from({length: r.matrices.length / 16}, (_, i) => ({at: [...r.matrices.subarray(16*i + 12, 16*i + 15)], radius: r.matrices[16*i]})));
+  const underTree = treeShade(setup, sun);
   let seed = 20261231, dark = 0, lit = 0;
   const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2**32;
   const wrong = [];
@@ -108,16 +120,58 @@ test('shadow geometry agrees with a ray tracer', t => {
     if (city(above, down).length) continue;
     const top = ground(above, down)[0];
     const at = [x, 60 - top.d, z];
-    // Trees throw the shadow of a round crown, which a mesh crown is not.
-    if (crowns.some(c => { const d = sub(c.at, at), s = dot(d, sun); return s > 0 && Math.hypot(...d.map((v, k) => v - s*sun[k])) < 1.3 * c.radius; })) continue;
+    if (underTree(at)) continue;
     const drawn = dot(top.normal, sun) < 0;
     const traced = city(at, sun, 0.02).length > 0 || ground(at, sun, 0.05).length > 0;
     if (traced) dark++; else lit++;
     if (drawn !== traced) wrong.push(at.map(v => v.toFixed(2)).join(' '));
   }
   assert.ok(dark > 60 && lit > 60, `samples on both sides: ${dark} dark, ${lit} lit`);
-  assert.ok(wrong.length <= 0.02 * (dark + lit), `${wrong.length} of ${dark + lit} differ: ${wrong.join('; ')}`);
+  assert.ok(wrong.length <= 0.004 * (dark + lit), `${wrong.length} of ${dark + lit} differ: ${wrong.join('; ')}`);
   t.diagnostic(`${dark} dark and ${lit} lit points, ${wrong.length} differ`);
+});
+
+// The same on what a visitor sees of the buildings: walls, glass, roofs and
+// slopes. Piers in the middle of a wall, bands and the blocks under cornices
+// throw no shadow, so more points differ here than on the ground.
+test('shadows on the buildings agree with a ray tracer', t => {
+  const {view, setup} = open();
+  const sun = unit(setup.records.find(r => r.op === 8 && r.id === 3).direction).map(x => -x);
+  const all = tracer(view, [...nodes(GROUND), ...buildingNodes]);
+  const underTree = treeShade(setup, sun);
+  let seed = 7, dark = 0, lit = 0, sloped = 0, wrong = 0;
+  const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2**32;
+  for (let i = 0; i < 700; i++) {
+    const angle = 2 * Math.PI * random(), eye = [40 * Math.cos(angle), 8 + 25 * random(), 40 * Math.sin(angle)];
+    const along = unit(sub([24 * random() - 12, 9 * random(), 18 * random() - 9], eye));
+    const seen = all(eye, along)[0];
+    if (!seen || seen.id >= 300 + GROUND) continue;
+    const face = unit(seen.face);
+    if (dot(face, sun) < 0.1) continue;
+    const at = eye.map((v, k) => v + seen.d * along[k]);
+    if (underTree(at)) continue;
+    const drawn = dot(seen.normal, sun) < 0, traced = all(at, sun, 0.02).length > 0;
+    if (traced) dark++; else lit++;
+    if (Math.abs(face[1]) > 0.05 && Math.abs(face[1]) < 0.95) sloped++;
+    if (drawn !== traced) wrong++;
+  }
+  assert.ok(dark > 40 && lit > 40 && sloped > 5, `${dark} dark, ${lit} lit, ${sloped} sloped`);
+  assert.ok(wrong <= 0.05 * (dark + lit), `${wrong} of ${dark + lit} differ`);
+  t.diagnostic(`${dark} dark and ${lit} lit points, ${sloped} on slopes, ${wrong} differ`);
+});
+
+test('the pavement turns the corners of the board without folding over', () => {
+  const {view} = open();
+  const ground = tracer(view, nodes(GROUND));
+  for (const x of [-1, 1]) for (const z of [-1, 1]) {
+    for (const [dx, dz] of [[18.7, 14.7], [18.9, 14.6], [18.6, 14.9], [19.3, 15.3], [19.6, 14.8]]) {
+      const [top] = ground([x * dx, 60, z * dz], [0, -1, 0]);
+      assert.equal(top.id, 381);
+      assert.ok(top.face[1] > 0, `faces up at ${x * dx} ${z * dz}`);
+    }
+    // the street inside the corner is open
+    assert.equal(ground([x * 18.3, 60, z * 14.3], [0, -1, 0])[0].id, 380);
+  }
 });
 
 test('concave footprints stay open to the sky', () => {
