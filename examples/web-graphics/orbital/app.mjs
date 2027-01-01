@@ -91,6 +91,7 @@ const host=mountScene($('space'),decode(SCENE_BYTES),{
   mode:new URLSearchParams(location.search).get('renderer')||'auto',
   onStatus({backend}){text('backend',backend+' · '+SCENE_TARGET)},
   configureRenderer(r){r.shadowMap.enabled=true},
+  measure: TESTING ? window.orbitalMeasure : null,
   readControls:controls,
   onView(v){update=finishes(v);camera=v.camera},
   onSummary(t){

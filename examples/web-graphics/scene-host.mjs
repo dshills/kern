@@ -40,10 +40,12 @@ export function mountScene(element, bytes, {
     return true;
   }
   function focus(eye, target) {
-    if (!controls || !eye || !target) return;
+    if (!renderer || !eye || !target) return;
     camera.position.fromArray(eye);
-    controls.target.fromArray(target);
-    controls.update();
+    const aim = controls?.target ?? view.target;
+    aim.fromArray(target);
+    if (controls) controls.update();
+    else camera.lookAt(aim);
     invalidate();
   }
   function suspend() {
@@ -132,15 +134,17 @@ export function mountScene(element, bytes, {
         width:size.width,height:size.height,delta,
         controls:profile === 'ORB1' && summary ? readControls?.() : undefined,
         pointer,pick:next ? undefined : pick,command:next,resize:resized,
-        eye:camera.position.toArray(),target:controls.target.toArray(),
+        eye:camera.position.toArray(),target:(controls?.target ?? view.target).toArray(),
       }, timing);
       const cameraChanged = view.apply(staged.records);
       staged.commit();
       if (cameraChanged) {
         homeEye = camera.position.toArray();
-        controls.target.copy(view.target);
-        controls.update();
-        controls.saveState();
+        if (controls) {
+          controls.target.copy(view.target);
+          controls.update();
+          controls.saveState();
+        }
       }
       if (!frameCount) onView(view);
       if (staged.records.length) changed = true;
@@ -227,16 +231,18 @@ export function mountScene(element, bytes, {
     element.replaceChildren(canvas);
     events = new AbortController();
     size = undefined;
-    controls = new OrbitControls(camera,canvas);
-    controls.enabled = orbit.enabled ?? true;
-    controls.enablePan = orbit.enablePan ?? false;
-    for (const name of ['minDistance','maxDistance','maxPolarAngle']) {
-      if (orbit[name] !== undefined) controls[name] = orbit[name];
+    // A scripted camera already has its pose from view.apply().
+    if (orbit.enabled !== false) {
+      controls = new OrbitControls(camera,canvas);
+      controls.enablePan = orbit.enablePan ?? false;
+      for (const name of ['minDistance','maxDistance','maxPolarAngle']) {
+        if (orbit[name] !== undefined) controls[name] = orbit[name];
+      }
+      controls.target.copy(orbitTarget);
+      controls.update();
+      controls.saveState();
+      controls.addEventListener('change',invalidate);
     }
-    controls.target.copy(orbitTarget);
-    controls.update();
-    controls.saveState();
-    controls.addEventListener('change',invalidate);
     listen(canvas);
     renderer.onError = e => { if (active()) fail(e,'RENDERER'); };
     // Three's WebGL backend forwards webglcontextlost to onDeviceLost.

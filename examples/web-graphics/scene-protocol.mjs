@@ -82,7 +82,11 @@ function localMatrix({translation, rotation, scale}) {
 
 // Parents must be defined before children. Map insertion order therefore
 // gives a topological walk, even when an existing object's TRS is replaced.
-function validateWorld(objects, offset) {
+function validateWorld(objects, previous, offset) {
+  // Records are immutable and parents precede children. Recompute group
+  // worlds for changed descendants, but skip an unchanged leaf's entire
+  // batch when its ancestor chain was already validated at commit.
+  const changed = new Set();
   const worlds = new Map([[0, identity]]);
   function multiply(a, b, start, id, out) {
     for (let k = 0; k < 16; k += 4) {
@@ -97,6 +101,10 @@ function validateWorld(objects, offset) {
   }
   for (const r of objects.values()) {
     if (r.parent === undefined) continue;
+    const dirty = previous.get(r.id) !== r || changed.has(r.parent);
+    if (r.op === 1) {
+      if (dirty) changed.add(r.id);
+    } else if (!dirty) continue;
     const parent = worlds.get(r.parent);
     const world = r.transform ? multiply(parent, localMatrix(r.transform), 0, r.id, [...identity]) : parent;
     if (r.op === 1) worlds.set(r.id, world);
@@ -322,7 +330,7 @@ export class SceneRegistry {
     }
     if (offset !== bytes.length) fail('Trailing scene bytes', offset);
     if (!camera) fail('Missing active camera', offset);
-    if (worldChanged) validateWorld(objects, offset);
+    if (worldChanged) validateWorld(objects, this.objects, offset);
 
     return {records, bytes: bytes.length, commit: () => {
       if (revision !== this.#revision) fail('Stale scene transaction', 0);

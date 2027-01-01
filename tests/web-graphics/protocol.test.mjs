@@ -251,3 +251,16 @@ test('UV geometry replaces plain geometry with the same ID and rejects nonfinite
   assert.equal(r.retainedBytes, initial);
   assert.equal(r.objects.get(2).stride, 6);
 });
+
+test('a changed ancestor or batch revalidates the composed instance even after a rejected frame', () => {
+  const batch = record(5, 5, words(40,2,3,1), matrices(1,0));
+  const scale = changed(transform,44,2,true);
+  const huge = changed(matrices(1,0),48,3e38,true);
+  const update = record(12,5,words(1),huge);
+  const r = setup(frame(record(1,1,words(0)), record(1,40,words(1)), triangle, material, batch, camera));
+  r.stage(frame(update)).commit();
+  reject(r, frame(scale));
+  r.stage(frame(record(12,5,words(1),matrices(1,0)), scale)).commit();
+  reject(r, frame(update));
+  reject(r, frame(changed(scale,8,40),update));
+});
