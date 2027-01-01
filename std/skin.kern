@@ -54,6 +54,11 @@ const rigid_tolerance: f64 = 0.00001f64
 // useful direction left.
 const cancelled: f64 = 0.000001f64
 
+// plain_square is the least squared length whose square root is used as it
+// is. It is well above the squares of cancelled and of the lengths that
+// Vec3.length rescales, so above it both give the same bits.
+const plain_square: f64 = 0.0001f64
+
 const f32_max: f64 = 340282346638528859811704183484516925440.0f64
 
 // ---- validation ----
@@ -83,9 +88,8 @@ func check_palette(palette: view[]geometry.Transform) -> Result[(), Error] {
 
 // weight_sum adds the weights in f64.
 func weight_sum(influence: Influence4) -> f64 {
-    sum := 0.0f64
-    for w in influence.weights { sum = sum + f64(w) }
-    return sum
+    w := influence.weights
+    return f64(w[0usize]) + f64(w[1usize]) + f64(w[2usize]) + f64(w[3usize])
 }
 
 func check_weight(w: f32) -> Result[(), Error] {
@@ -94,8 +98,11 @@ func check_weight(w: f32) -> Result[(), Error] {
 }
 
 func check_influence(influence: Influence4, joint_count: usize) -> Result[(), Error] {
-    for j in influence.joints { if usize(j) >= joint_count { return Err(Error.Index) } }
-    for w in influence.weights { check_weight(w)? }
+    j := influence.joints
+    if usize(j[0usize]) >= joint_count || usize(j[1usize]) >= joint_count || usize(j[2usize]) >= joint_count || usize(j[3usize]) >= joint_count { return Err(Error.Index) }
+    w := influence.weights
+    // No NaN is at least zero, and an infinity spoils the sum.
+    if !(w[0usize] >= 0.0f32 && w[1usize] >= 0.0f32 && w[2usize] >= 0.0f32 && w[3usize] >= 0.0f32) { return Err(Error.Weight) }
     if math.abs(weight_sum(influence) - 1.0f64) > weight_tolerance { return Err(Error.Weight) }
     return Ok(())
 }
@@ -202,6 +209,38 @@ func blend(influence: Influence4, palette: view[]geometry.Transform) -> geometry
     return m
 }
 
+// blend_into sets m to the weighted mean of the joints' matrices. It is generally
+// not rigid, which is why a twist loses volume.
+//
+// This is the hot path. Unused slots are added like the others, because a
+// finite transform times zero changes nothing and costs less than a branch
+// the processor cannot predict. Each sum starts from zero so that none is
+// -0. The sums are written out, and m is a parameter, because helper calls
+// stay calls on wasm32 and LLVM vectorizes stores but not a returned struct.
+func blend_into(influence: view[Influence4], palette: view[]geometry.Transform, m: edit[geometry.Transform]) {
+    sum := weight_sum(influence)
+    wa := f64(influence.weights[0usize]) / sum
+    wb := f64(influence.weights[1usize]) / sum
+    wc := f64(influence.weights[2usize]) / sum
+    wd := f64(influence.weights[3usize]) / sum
+    a := palette[usize(influence.joints[0usize])]
+    b := palette[usize(influence.joints[1usize])]
+    c := palette[usize(influence.joints[2usize])]
+    d := palette[usize(influence.joints[3usize])]
+    m.x_axis.x = 0.0f64 + a.x_axis.x * wa + b.x_axis.x * wb + c.x_axis.x * wc + d.x_axis.x * wd
+    m.x_axis.y = 0.0f64 + a.x_axis.y * wa + b.x_axis.y * wb + c.x_axis.y * wc + d.x_axis.y * wd
+    m.x_axis.z = 0.0f64 + a.x_axis.z * wa + b.x_axis.z * wb + c.x_axis.z * wc + d.x_axis.z * wd
+    m.y_axis.x = 0.0f64 + a.y_axis.x * wa + b.y_axis.x * wb + c.y_axis.x * wc + d.y_axis.x * wd
+    m.y_axis.y = 0.0f64 + a.y_axis.y * wa + b.y_axis.y * wb + c.y_axis.y * wc + d.y_axis.y * wd
+    m.y_axis.z = 0.0f64 + a.y_axis.z * wa + b.y_axis.z * wb + c.y_axis.z * wc + d.y_axis.z * wd
+    m.z_axis.x = 0.0f64 + a.z_axis.x * wa + b.z_axis.x * wb + c.z_axis.x * wc + d.z_axis.x * wd
+    m.z_axis.y = 0.0f64 + a.z_axis.y * wa + b.z_axis.y * wb + c.z_axis.y * wc + d.z_axis.y * wd
+    m.z_axis.z = 0.0f64 + a.z_axis.z * wa + b.z_axis.z * wb + c.z_axis.z * wc + d.z_axis.z * wd
+    m.origin.x = 0.0f64 + a.origin.x * wa + b.origin.x * wb + c.origin.x * wc + d.origin.x * wd
+    m.origin.y = 0.0f64 + a.origin.y * wa + b.origin.y * wb + c.origin.y * wc + d.origin.y * wd
+    m.origin.z = 0.0f64 + a.origin.z * wa + b.origin.z * wb + c.origin.z * wc + d.origin.z * wd
+}
+
 // dominant is the joint with the most weight, counting every slot that names
 // it, and the lowest such joint on a tie.
 func dominant(influence: Influence4) -> usize {
@@ -229,6 +268,66 @@ func turned(d: geometry.Vec3, m: geometry.Transform, influence: Influence4, pale
     return palette[dominant(influence)].direction(d)
 }
 
+// Turned is a direction and its length.
+struct Turned { direction: geometry.Vec3; length: f64 }
+
+// turned_short is a unit bind direction d whose blend is shorter than the
+// square root of plain_square. It follows the dominant joint alone where
+// the joints cancel. Its length is at least cancelled.
+func turned_short(blended: geometry.Vec3, d: geometry.Vec3, influence: view[Influence4], palette: view[]geometry.Transform) -> Turned {
+    size := blended.length()
+    if size >= cancelled { return Turned { direction: blended, length: size } }
+    followed := palette[dominant(influence)].direction(d)
+    return Turned { direction: followed, length: followed.length() }
+}
+
+// posed is one bind vertex in the pose of the palette.
+func posed(v: view[scene.Vertex], influence: view[Influence4], palette: view[]geometry.Transform) -> scene.Vertex {
+    var m: geometry.Transform = zero()
+    blend_into(influence, palette, m)
+    d := mesh.wide(v.normal)
+    n := m.direction(d)
+    square := n.dot(n)
+    var size: f64 = sqrt(square)
+    if !(square >= plain_square) {
+        t := turned_short(n, d, influence, palette)
+        n = t.direction
+        size = t.length
+    }
+    return scene.vertex(mesh.narrow(m.point(mesh.wide(v.position))), mesh.narrow(n.over(size)))
+}
+
+// posed_tangent is one bind tangent in the pose of the palette, laid into
+// the plane of the vertex's new normal.
+func posed_tangent(t: view[scene.Tangent], influence: view[Influence4], palette: view[]geometry.Transform, vertex: view[scene.Vertex]) -> scene.Tangent {
+    var m: geometry.Transform = zero()
+    blend_into(influence, palette, m)
+    bind := mesh.wide(scene.xyz(t.x, t.y, t.z))
+    d := m.direction(bind)
+    if !(d.dot(d) >= plain_square) { d = turned_short(d, bind, influence, palette).direction }
+    // The normal was accepted as a unit vector, so its length is plain.
+    wide := mesh.wide(vertex.normal)
+    n := wide.over(sqrt(wide.dot(wide)))
+    flat := d.subtract(n.scale(d.dot(n)))
+    square := flat.dot(flat)
+    if square >= plain_square { flat = flat.over(sqrt(square)) } else { flat = flattened(flat, n) }
+    return scene.tangent(f32(flat.x), f32(flat.y), f32(flat.z), t.w)
+}
+
+// flattened is the unit vector along a short remainder of a tangent, or
+// some tangent to n if nearly nothing remains.
+func flattened(flat: geometry.Vec3, n: geometry.Vec3) -> geometry.Vec3 {
+    size := flat.length()
+    if size >= cancelled { return flat.over(size) }
+    return mesh.any_perpendicular(n)
+}
+
+// within reports whether no component of v is further than reach from zero.
+// It is false for a NaN, and for every v if reach is negative.
+func within(v: geometry.Vec3, reach: f64) -> bool {
+    return v.x <= reach && v.x >= -reach && v.y <= reach && v.y >= -reach && v.z <= reach && v.z >= -reach
+}
+
 // deform_into moves bind vertices to the pose of the palette. Normals come
 // out as unit vectors. Where the blend of a normal cancels, it follows the
 // joint with the most weight.
@@ -239,24 +338,18 @@ func deform_into(vertices: view[]scene.Vertex, influences: view[]Influence4, pal
     check_palette(palette)?
     shift := 0.0f64
     for t in palette { shift = math.max(shift, t.origin.largest()) }
+    // A rotation makes the largest component at most sqrt(3) times as
+    // large, so only coordinates past reach need the result itself.
+    reach := (f32_max - shift) / 2.0f64
     for i in 0usize..count {
         v := vertices[i]
-        if !scene.finite3(v.position) { return Err(Error.NonFinite) }
+        near_enough := within(mesh.wide(v.position), reach)
+        if !near_enough && !scene.finite3(v.position) { return Err(Error.NonFinite) }
         if !scene.unit(v.normal) { return Err(Error.Normal) }
         check_influence(influences[i], len(palette))?
-        // A rotation makes the largest component at most sqrt(3) times as
-        // large, so only enormous coordinates need the result itself.
-        p := mesh.wide(v.position)
-        if 2.0f64 * p.largest() + shift > f32_max {
-            if !scene.finite3(mesh.narrow(blend(influences[i], palette).point(p))) { return Err(Error.NonFinite) }
-        }
+        if !near_enough && !scene.finite3(posed(vertices[i], influences[i], palette).position) { return Err(Error.NonFinite) }
     }
-    for i in 0usize..count {
-        v := vertices[i]
-        m := blend(influences[i], palette)
-        n := turned(mesh.wide(v.normal), m, influences[i], palette)
-        dst[i] = scene.vertex(mesh.narrow(m.point(mesh.wide(v.position))), mesh.narrow(n.over(n.length())))
-    }
+    for i in 0usize..count { dst[i] = posed(vertices[i], influences[i], palette) }
     return Ok(())
 }
 
@@ -279,19 +372,6 @@ func deform_tangents_into(tangents: view[]scene.Tangent, influences: view[]Influ
         if !scene.unit(deformed[i].normal) { return Err(Error.Normal) }
         check_influence(influences[i], len(palette))?
     }
-    for i in 0usize..count {
-        t := tangents[i]
-        m := blend(influences[i], palette)
-        d := turned(mesh.wide(scene.xyz(t.x, t.y, t.z)), m, influences[i], palette)
-        n := mesh.unit_normal(deformed[i])
-        flat := d.subtract(n.scale(d.dot(n)))
-        size := flat.length()
-        if size >= cancelled {
-            flat = flat.over(size)
-        } else {
-            flat = mesh.any_perpendicular(n)
-        }
-        dst[i] = scene.tangent(f32(flat.x), f32(flat.y), f32(flat.z), t.w)
-    }
+    for i in 0usize..count { dst[i] = posed_tangent(tangents[i], influences[i], palette, deformed[i]) }
     return Ok(())
 }

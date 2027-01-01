@@ -520,3 +520,19 @@ measured median submit times of 0.530 → 0.072 ms native and 0.955 → 0.119 ms
 wasm32 with the installed driver, before and after the writer change alone.
 These are eight-sample smoke runs under concurrent load. Use the full
 protocol for release comparisons.
+
+### Combined replay with CPU skinning
+
+The [skin benchmark](../../bench/skeletal-animation/skin/README.md) isolates
+matrix blending and direction normalization. In the complete Wildlife
+replay, the prepared clips, bulk writer and faster skinning together gave
+these median and p95 scene generation times in microseconds against
+`c034e5f4` on the M4 Pro. Each row compares two builds in the same run.
+All packets matched byte for byte. Neither profile grew linear memory.
+
+| Driver | Profile | Median before | Median after | p95 before | p95 after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Go seed | CPU | 230.54 | 142.25 | 249.08 | 156.13 |
+| Installed rc.2 | CPU | 554.42 | 255.29 | 597.63 | 272.54 |
+| Go seed | PAL1 | 12.13 | 6.42 | 17.21 | 9.92 |
+| Installed rc.2 | PAL1 | 20.54 | 12.42 | 28.13 | 17.63 |

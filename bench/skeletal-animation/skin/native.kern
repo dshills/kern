@@ -1,0 +1,4 @@
+module skin_bench
+extern "C" func measure() -> i32
+contract { requires "measure is linked from driver.c" }
+func main() -> i32 { unsafe { return measure() } }

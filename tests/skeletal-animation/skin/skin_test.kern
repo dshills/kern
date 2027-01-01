@@ -149,6 +149,52 @@ func test_dominant_counts_every_slot() {
     expect(is(got[0usize].normal, 0.0f32, -1.0f32, 0.0f32))
 }
 
+func test_unused_slots_change_nothing() {
+    // The unused joints are far away and turned. Zeros have either sign.
+    palette := [at(0.0f64, 0.0f64, 0.0f64), turn(0.0f64, 1.0f64, geometry.vec3(-1000000.0f64, 1000000.0f64, 3.0f64))]
+    v := scene.vertex(scene.xyz(0.0f32, -2.5f32, 0.1f32), scene.xyz(0.0f32, -1.0f32, 0.0f32))
+    for zero_weight in [0.0f32, -0.0f32] {
+        for k in 0usize..4usize {
+            w := inf4([1u16, 1u16, 1u16, 1u16], [zero_weight, zero_weight, zero_weight, zero_weight])
+            w.joints[k] = 0u16
+            w.weights[k] = 1.0f32
+            a1 := [v]
+            a2 := [w]
+            var got: [1]scene.Vertex = zero()
+            expect(code(skin.deform_into(a1, a2, palette, got)) == 0u32)
+            expect(got[0usize] == v)
+            // No zero in the result is negative.
+            expect(1.0f32 / got[0usize].position.x > 0.0f32 && 1.0f32 / got[0usize].normal.z > 0.0f32)
+        }
+    }
+}
+
+func test_short_blends() {
+    // Two joints, s short of half a turn apart, blend a direction to a
+    // length of s / 2 and a right angle less s / 2. Below 1e-6 the lower
+    // joint decides instead.
+    for s in [0.03f64, 0.021f64, 0.019f64, 0.0001f64, 0.0000021f64, 0.0000019f64] {
+        palette := [at(0.0f64, 0.0f64, 0.0f64), turn(-sqrt(1.0f64 - s * s), s, origin)]
+        a1 := [up(0.0f32, 0.0f32, 0.0f32)]
+        a2 := [pair(0.5f32, 0.5f32)]
+        var got: [1]scene.Vertex = zero()
+        expect(code(skin.deform_into(a1, a2, palette, got)) == 0u32)
+        x := scene.tangent(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        a3 := [x]
+        var along: [1]scene.Tangent = zero()
+        expect(code(skin.deform_tangents_into(a3, a2, palette, got, along)) == 0u32)
+        if s > 0.000002f64 {
+            half := f32(s / 2.0f64)
+            long := f32(1.0f64 - s * s / 8.0f64)
+            expect(is(got[0usize].normal, -long, half, 0.0f32))
+            expect(xt(along[0usize], half, long, 0.0f32, 1.0f32))
+        } else {
+            expect(is(got[0usize].normal, 0.0f32, 1.0f32, 0.0f32))
+            expect(xt(along[0usize], 1.0f32, 0.0f32, 0.0f32, 1.0f32))
+        }
+    }
+}
+
 func test_tangents() {
     var palette: [3]geometry.Transform = zero()
     elbow(palette[0usize:2usize])

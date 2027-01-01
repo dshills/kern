@@ -1,0 +1,133 @@
+// The calls of std/skin that run every frame, as exports that a host can
+// time one at a time. bench.mjs builds this file against two copies of std.
+module skin_bench
+
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/skin"
+
+const JOINTS: usize = 64usize
+const VERTICES: usize = 20000usize
+
+struct State {
+    globals: [64]geometry.Transform
+    inverse: [64]geometry.Transform
+    palette: [64]geometry.Transform
+    bind: [20000]scene.Vertex
+    tangents: [20000]scene.Tangent
+    influences: [20000]skin.Influence4
+    posed: [20000]scene.Vertex
+    turned: [20000]scene.Tangent
+}
+
+// Draws are from the minimal standard generator, in [-1, 1].
+struct Draw { seed: u64 }
+
+impl Draw {
+    func next(edit self) -> f64 {
+        self.seed = self.seed * 48271u64 % 2147483647u64
+        return f64(self.seed) / 1073741823.5f64 - 1.0f64
+    }
+    func vector(edit self) -> geometry.Vec3 {
+        x := self.next()
+        y := self.next()
+        return geometry.vec3(x, y, self.next())
+    }
+    func unit(edit self) -> geometry.Vec3 {
+        match self.vector().normalized() {
+            Some(u) => return u
+            None => trap()
+        }
+    }
+}
+
+func placed(axis: geometry.Vec3, angle: f64, origin: geometry.Vec3) -> geometry.Transform {
+    match linalg.Quat.from_axis_angle(axis, angle) {
+        Ok(q) => {
+            match linalg.transform_from_trs(linalg.Trs { translation: origin, rotation: q, scale: geometry.vec3(1.0f64, 1.0f64, 1.0f64) }) {
+                Ok(t) => return t
+                Err(e) => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func f32s(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+
+// make builds the mesh. kind 1 binds every vertex to one joint and 4 to
+// four, with weights that add up to exactly 1. kind 0 is a mixture of one to
+// four, with the rounded weights that prepare returns.
+func make(s: edit[State], kind: u32) -> bool {
+    d := Draw { seed: 20270101u64 }
+    for j in 0usize..JOINTS {
+        bind := placed(d.unit(), 3.0f64 * d.next(), d.vector())
+        match linalg.transform_inverse(bind) {
+            Ok(t) => s.inverse[j] = t
+            Err(e) => return false
+        }
+        s.globals[j] = placed(d.unit(), 0.7f64 * d.next(), d.vector().scale(0.3f64)).compose(bind)
+    }
+    for i in 0usize..VERTICES {
+        n := d.unit()
+        t := d.unit()
+        match t.subtract(n.scale(t.dot(n))).normalized() {
+            Some(u) => t = u
+            None => trap()
+        }
+        s.bind[i] = scene.vertex(f32s(d.vector().scale(2.0f64)), f32s(n))
+        s.tangents[i] = scene.tangent(f32(t.x), f32(t.y), f32(t.z), 1.0f32)
+        first := i * JOINTS / VERTICES
+        var joints: [4]u16 = zero()
+        for k in 0usize..4usize { joints[k] = u16((first + k) % JOINTS) }
+        if kind == 1u32 {
+            s.influences[i] = skin.Influence4 { joints: [joints[0usize], 0u16, 0u16, 0u16], weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        } else if kind == 4u32 {
+            s.influences[i] = skin.Influence4 { joints: joints, weights: [0.125f32, 0.375f32, 0.375f32, 0.125f32] }
+        } else {
+            var weights: [4]f32 = zero()
+            used := usize(1.999f64 * (d.next() + 1.0f64)) + 1usize
+            for k in 0usize..used { weights[k] = f32(d.next() + 1.1f64) }
+            match skin.prepare(joints, weights, JOINTS) {
+                Ok(p) => s.influences[i] = p.influence
+                Err(e) => return false
+            }
+        }
+    }
+    return true
+}
+
+// Host pointers always refer to the same exclusive zero-initialized State.
+extern "C" func state_bytes() -> u32 { return u32(size_of[State]()) }
+// The results are the palette, then the last two fields.
+extern "C" func palette_at() -> u32 { return u32(2usize * JOINTS * size_of[geometry.Transform]()) }
+extern "C" func posed_bytes() -> u32 { return u32(VERTICES * (size_of[scene.Vertex]() + size_of[scene.Tangent]())) }
+
+extern "C" func init(raw: RawPtr[u8], kind: u32) -> i32 { return init_state(raw, kind) }
+contract { requires "raw points to aligned exclusive zeroed State storage" }
+func init_state(raw: RawPtr[u8], kind: u32) -> i32 {
+    unsafe { with s := ptr_edit(ptr_cast[State, u8](raw)) { if make(s, kind) { return 0i32 } } }
+    return -1i32
+}
+
+// call runs one stage: 0 the palette, 1 the vertices, 2 the tangents.
+extern "C" func call(raw: RawPtr[u8], stage: u32) -> i32 { return call_state(raw, stage) }
+contract { requires "raw points to aligned exclusive State storage that init filled" }
+func call_state(raw: RawPtr[u8], stage: u32) -> i32 {
+    unsafe { with s := ptr_edit(ptr_cast[State, u8](raw)) { if run(s, stage) { return 0i32 } } }
+    return -1i32
+}
+
+func run(s: edit[State], stage: u32) -> bool {
+    if stage == 0u32 { return done(skin.palette_into(s.globals, s.inverse, s.palette)) }
+    if stage == 1u32 { return done(skin.deform_into(s.bind, s.influences, s.palette, s.posed)) }
+    return done(skin.deform_tangents_into(s.tangents, s.influences, s.palette, s.posed, s.turned))
+}
+
+func done(r: Result[(), skin.Error]) -> bool {
+    match r {
+        Ok(u) => return true
+        Err(e) => return false
+    }
+}
