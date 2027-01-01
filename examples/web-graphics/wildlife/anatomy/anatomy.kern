@@ -40,13 +40,19 @@ func Joint(i: usize) -> Landmark {
 
 // Elliptical sections in mm. The ventral arc extends from -bib to +bib
 // degrees. Horizontal slices run downwards, transverse slices rearwards.
-struct Ring { x: f32; y: f32; z: f32; width: f32; depth: f32; bib: f32 }
+// wrap carries the front and rear edges sideways around the body.
+struct Ring { x: f32; y: f32; z: f32; width: f32; depth: f32; bib: f32; wrap: f32 }
 func r(x: i32, y: i32, z: i32, w: i32, d: i32, bib: i32) -> Ring {
-    return Ring { x: f32(x), y: f32(y), z: f32(z), width: f32(w), depth: f32(d), bib: f32(bib) }
+    return Ring { x: f32(x), y: f32(y), z: f32(z), width: f32(w), depth: f32(d), bib: f32(bib), wrap: 0.0f32 }
+}
+// A shoulder section, with its edges set wrap mm towards the midline so that
+// they run into the ribs at a shallow angle.
+func blade(side: i32, x: i32, y: i32, z: i32, w: i32, d: i32, wrap: i32) -> Ring {
+    return Ring { x: f32(side*x), y: f32(y), z: f32(z), width: f32(w), depth: f32(d), bib: 0.0f32, wrap: f32(-side*wrap) }
 }
 func point(a: Ring, down: bool, angle: f32, ear: bool) -> scene.Vec3 {
     t := linalg.sin_cos(f64(angle)*0.017453292519943295f64)
-    x := a.x + a.width*f32(t.sin)
+    x := a.x + a.width*f32(t.sin) + a.wrap*f32(t.cos*t.cos)
     h := a.depth*f32(t.cos)
     // Hollow the forward face of the pinna inside its rolled rim.
     if ear && t.cos > 0.0f64 {
@@ -190,9 +196,10 @@ func limbs(m: edit[Mesh], side: i32, fore: u8, hind: u8) {
     x := side*104
     front := [
         r(side*68,927,-305,0,0,0), r(side*78,886,-330,42,65,0),
-        r(side*88,818,-349,59,89,0), r(side*96,743,-357,65,97,0),
-        r(x,690,-344,62,98,0), r(x,624,-313,54,91,0), r(x,571,-294,46,76,0),
-        r(x,528,-296,41,63,0), r(x,472,-309,35,49,0), r(x,408,-329,27,35,0),
+        blade(side,88,818,-351,59,88,24), blade(side,96,743,-353,65,92,32),
+        blade(side,102,682,-336,62,88,24), blade(side,104,624,-309,54,77,10),
+        r(x,576,-286,47,63,0), r(x,542,-279,42,54,0), r(x,518,-281,39,50,0),
+        r(x,472,-297,34,43,0),
         r(x,354,-344,22,27,0), r(x,325,-351,24,29,0), r(x,302,-353,25,31,0),
         r(x,280,-352,21,26,0), r(x,249,-350,17,21,0), r(x,170,-346,15,19,0),
         r(x,124,-343,17,21,0), r(x,99,-340,22,26,0), r(x,84,-342,21,25,0),

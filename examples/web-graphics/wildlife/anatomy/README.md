@@ -50,6 +50,12 @@ The body, limbs, neck and facial details are overlapping closed shells.
 Blend the upper legs toward the trunk and the neck ends toward chest
 and head to keep the attachments together during movement.
 
+Fore shoulder sections curve around the ribs, so their front and rear edges
+sink in at a shallow angle. At the elbow the front of the skin lies about
+55 mm ahead of the joint and four rings share the bend. Keep both when
+reshaping the leg: a deeper fold cannot fit in the 140 mm weight blend and
+creases flat in mid swing.
+
 Run `tests/skeletal-animation/anatomy/run.sh` from the repository root
 with Kern, the wasm32 toolchain and Node installed. It builds a disposable
 wasm32 consumer and checks the actual buffers including winding, closed

@@ -286,3 +286,13 @@ both paths met the one-actor p95 goal through observed queue completion.
 With four actors the median of the five p95 measurements fell from 8.545
 to 3.150 ms on WebGPU and from 8.005 to 3.275 ms on WebGL 2. These detached
 canvases measure neither display cadence nor isolated shader execution.
+
+### Foreleg revision
+
+In Wildlife wasm32 build `961af643`, four rings share the elbow bend and
+the front and back of each shoulder follow the ribs. The dark slit at
+full flexion and the pointed shoulder spur visible in `2110d39c` cleared
+in the comparison views. A soft seam remains between the shoulder and
+the separate torso shell. Across 781 poses the left and right shoulder
+ridges peaked at 28.7 and 28.3 mm. The rebuilt CPU and PAL1 variants
+passed the Wildlife render comparison on WebGL 2 and WebGPU in Chrome 159.
