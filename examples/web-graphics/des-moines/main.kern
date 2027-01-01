@@ -1068,6 +1068,7 @@ func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
         beam(b, soffit, scene.xyz(x, 0.35f32, z), scene.xyz(xx, 0.35f32, zz), 1.27f32, 2.68f32)
         beam(b, chalk, scene.xyz(x, 0.94f32, z), scene.xyz(xx, 0.94f32, zz), 0.15f32, 2.96f32)
     }
+    b.send(s, 0u32)?
     // Ribbed barrel roof of the events arena.
     site(s, 34u32, -88.0f32, 6.0f32, -577.0f32, 0.04f32)?
     for j in 0usize..30usize {

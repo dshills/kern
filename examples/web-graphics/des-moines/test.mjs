@@ -97,6 +97,30 @@ for (let i = 0; i < signs.length; i += 2) {
 }
 const skywalk = boxes(37, 12);
 for (const x of [52.5, 57.5]) assert.equal(skywalk.filter((m) => m[12] === x && m[0] < 0.06).length, 23);
+// The Center Street Dam uses world coordinates and must flush under root
+// before embankment() switches to the events arena site (node 34).
+const damBody = boxes(0, 16).filter((m) => Math.abs(m[13] - 0.35) < 0.01 && Math.abs(m[5] - 1.27) < 0.01);
+const damCrest = boxes(0, 18);
+assert.equal(damBody.length, 24);
+assert.equal(damCrest.length, 24);
+for (let i = 0; i < 24; i++) {
+  const body = damBody[i],
+    crest = damCrest[i];
+  const x = 58 + 5.4 * (i + 0.5);
+  const zAt = (u) => -451 - (u - 120) * 0.137 + (u - 120) ** 2 * 0.00235;
+  const z = (zAt(x - 2.7) + zAt(x + 2.7)) / 2;
+  assert.ok(Math.abs(body[12] - x) < 0.01 && Math.abs(body[14] - z) < 0.01, 'Dam body position');
+  assert.ok(Math.abs(crest[12] - x) < 0.01 && Math.abs(crest[14] - z) < 0.01, 'Dam crest position');
+  assert.ok(Math.abs(crest[13] - 0.94) < 0.01 && Math.abs(crest[5] - 0.15) < 0.01, 'Dam crest height');
+}
+const arena = first.filter((r) => r.op === 5 && r.parent === 34);
+assert.deepEqual(
+  arena.map((r) => [r.material, r.matrices.length / 16]),
+  [
+    [15, 30],
+    [17, 30],
+  ],
+);
 // Check the Statehouse against the published heights of the five
 // finials, using actual transformed vertices rather than keyframe data.
 const capitolMeshes = first.filter((r) => r.op === 4 && r.parent === 31);
