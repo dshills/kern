@@ -3428,3 +3428,29 @@ A separate 12-triplet run measured median child system CPU time of
 one worker, two workers). Voluntary context switches for krg rose from
 1,615 to 5,228 and 5,715. The offline head start yielded no consistent
 end-to-end gain. Keep file inputs and avoid extra child cleanup paths.
+
+### Linux feedback loop and cache granularity
+
+Ryzen 7 9800X3D, Clang 18.1.3, Go 1.27.3, compiler 0469fe79.
+Five measured realworld.py rounds after one warmup gave krg clean
+release 243.55 ms (238.00–270.03). Generated scale one debug/release
+took Kern 106.51/308.31 ms and Go 210.17/414.88 ms. Search output
+and generated checksums passed. Plain native krg shifted failure/repair
+took 64.53/64.77 ms. In a separate traced repair Clang ran for 45 ms
+before linking. With the LLVM worker alone, 12 rounds after two warmups
+gave 30.56/30.70 ms. The arm64 macOS JIT is unavailable here.
+
+With both LLVM and LLD helpers, compared 32 and 56 units in four
+alternating pairs of fresh sessions, two warmups and ten measured
+failure/repair cycles per session. Median of session medians in ms.
+
+| Units | Initial suite | Failure | Repair | Objects reused |
+| --- | ---: | ---: | ---: | ---: |
+| 32 | 112.30 | 26.77 | 26.82 | 31/32 |
+| 56 | 119.48 | 31.05 | 31.19 | 54/56 |
+
+Both omitted eight unaffected tests. More partitions made two objects
+dirty and lost every pair. A 64-unit scratch variant trapped before
+timing because the all-units destructor mask shifts 1usize by the unit
+count. Keep 32. A future 64-unit experiment needs a full-width mask.
+The 25 ms edit target remains open even with both helpers.
