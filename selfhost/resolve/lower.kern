@@ -261,13 +261,25 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         libraries := Vec[bool].new()
         for file in 1usize..g.files.len() { libraries.push(g.files.get(file).standard) }
         libraries.push(true)
-        // Debug builds keep all bodies. A rename of an unreachable
-        // helper must not change the executable's location table.
+        // Keep unreachable helpers out of the location table. In dev,
+        // also skip emitting their bodies so absolute trap offsets in
+        // unused code cannot invalidate otherwise unchanged objects.
         if debug_native {
+            omit_dead := split && !g.debugger && !g.profile && !g.guided && !wasm && !g.freestanding
+            // Even an unused caller can expose an unresolved C import
+            // at link time. Preserve the clean debug build's diagnostics.
+            if omit_dead {
+                for fn in program.Funcs.as_view() {
+                    if fn.Imported { omit_dead = false; break }
+                }
+            }
             live := program.live_functions(libraries.as_view(), true)
             for i in 0usize..live.len() {
                 if !live.as_view()[i] {
-                    with fn := program.Funcs.at(i) { fn.Declaration = zero[ir.Span]() }
+                    with fn := program.Funcs.at(i) {
+                        fn.Declaration = zero[ir.Span]()
+                        if omit_dead { fn.Omitted = true }
+                    }
                 }
             }
         }

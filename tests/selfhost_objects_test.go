@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -368,4 +369,47 @@ func answer() -> u32 { n := 40u32; return n + 2u32 }
 	dev("run", true, 8, 0, 0)
 	write("app.kern", strings.ReplaceAll(src.String(), "u32", "u16"))
 	dev("run", true, 8, 6, 1)
+}
+
+func TestSelfhostDevDeadHelper(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	source := func(value, expr string) {
+		write("app.kern", fmt.Sprintf(`module app
+func main() { print_u64(%s) }
+func apply(f: func() -> u64) -> u64 { return f() }
+func helper() -> u64 { return %s }
+`, expr, value))
+	}
+	run := func(value, expr, want string, reused bool) {
+		t.Helper()
+		source(value, expr)
+		r := dev("run")
+		if !r.OK || r.Result == nil || r.Result.Run == nil || r.Result.Run.Stdout != want || r.Result.Reused != reused {
+			t.Fatalf("%s %s: %+v %+v", value, expr, r.Result, r.Diagnostics)
+		}
+	}
+	run("42u64", "1u64", "1", false)
+	run("43u64", "1u64", "1", true)
+	source("true", "1u64")
+	r := dev("run")
+	want := clean(2, &struct{}{}, "check", "app.kern")
+	if r.OK || len(want) == 0 || !reflect.DeepEqual(r.Diagnostics, want) {
+		t.Fatalf("invalid unused body: %+v, clean %+v", r.Diagnostics, want)
+	}
+	run("43u64", "apply(helper)", "43", false)
+	run("44u64", "apply(helper)", "44", false)
+	run("44u64", "1u64", "1", false)
+	run("45u64", "1u64", "1", true)
+}
+
+func TestSelfhostDevUnusedImportCaller(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("app.kern", `module app
+extern "C" func kern_missing_dev_symbol()
+contract { requires "a linked C implementation" }
+func unused() { unsafe { kern_missing_dev_symbol() } }
+func main() {}
+`)
+	objectSession(t, dir, "app.kern")("build", false, 1, 0, 0)
 }

@@ -19,8 +19,7 @@ func TestSelfhostDevReuseMatchesClean(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		fmt.Fprintf(&pad, "func pad%d(x: u64) -> u64 { return x + %du64 }\n", i, i)
 	}
-	// Unreachable functions keep absolute trap spans, so a longer name above
-	// them would rebuild their objects. Call every one.
+	// Keep the padding reachable so every object contains real code.
 	pad.WriteString("func pads() -> u64 {\n    n := 0u64\n")
 	for i := 0; i < 200; i++ {
 		fmt.Fprintf(&pad, "    n = n + pad%d(1u64)\n", i)

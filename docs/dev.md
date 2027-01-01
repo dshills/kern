@@ -223,8 +223,12 @@ removals and renames. Where possible, functions and types keep their previous
 numbers so unrelated LLVM instructions stay identical. Some edits
 still recompile every object. Examples are the first heap allocation in a
 program, adding or removing a destructor, and changing what a closure
-captures. Functions that no test or `main` can reach record absolute source
-positions, so moving one in its file also recompiles its object.
+captures. Native debug sessions still check unused helpers but can leave
+their bodies out of the executable. Calling one again brings it back on
+the next build. Kern keeps exported functions, callbacks, destructors
+and library code. It keeps all bodies for debugging with symbols,
+profiling, guided tests and programs with C imports so that a missing
+C symbol still produces a link error.
 [structural_edits.py](../bench/dev/structural_edits.py) compares two
 compilers on such edits and checks that their replies agree.
 

@@ -4770,3 +4770,48 @@ LLD, object, source location, structural edit and warm versus fresh reuse
 tests passed. The worker tests exercise the two-job override and the
 eight-worker ceiling, including a one-unit follow-up with no new process.
 Go seed checking and test package lint passed.
+
+## 2027-01-01 · Keep unused user bodies out of dev objects
+
+Baseline `e2d6a406`. Adding a field to krg's Page changed 13 of 32
+objects. Several contained unused functions with absolute trap offsets
+that moved when text above them changed. More workers could only hide
+part of that cost. Instead reuse the existing live-function walk after
+checking and IR validation, preserving function slots. Native debug dev
+sessions omit unreachable bodies unless debugging with symbols, profiling,
+running guided tests or importing C functions. Even an unused C caller
+can be the only reference to a missing symbol. Keep that link error.
+
+Twelve alternating pairs in bench/dev/structural_edits.py with --clean,
+one warmup and a fresh session check on the first measured apply and
+revert. Wall medians in ms for applied edits, persistent LLVM workers,
+Linux x86-64 native with LLD and M4 Pro with JIT.
+
+| krg edit | Linux | M4 |
+| --- | ---: | ---: |
+| Body | 16.87 → 15.37 | 15.19 → 13.97 |
+| Helper | 23.68 → 18.56 | 18.56 → 15.69 |
+| Page field | 33.36 → 16.14 | 24.51 → 14.74 |
+| Pattern field | 29.07 → 22.33 | 22.34 → 18.41 |
+| Closure | 24.27 → 19.02 | 18.62 → 15.67 |
+| New test | 23.71 → 18.55 | 20.36 → 17.22 |
+| Delete | 22.68 → 18.28 | 17.78 → 15.21 |
+| Generic | 23.40 → 18.48 | 20.59 → 17.53 |
+| Record | 17.47 → 16.07 | 17.80 → 16.64 |
+| Failing test | 16.82 → 15.38 | 15.24 → 14.25 |
+| Invalid helper (diagnostic only) | 3.14 → 3.11 | 3.61 → 3.51 |
+
+Page is scanner code outside the tests. Its edit reused 31 objects
+instead of 19. A first attempt at a live layout change used Hit, but
+first() returns regex.Span. The new live-field case prepends a field to
+Pattern, which the tests construct and read. This reused 27 objects
+instead of 23 and improved in every pair on both machines. Both field
+edits ran all 12 tests. All ten executable edits cleared 25 ms but
+none reached 10 ms. A separate Linux Forge run with 20 tests showed
+little movement (helper 544.56 → 544.14, record 544.16 → 544.06 ms).
+
+Both hosts reproduced the compiler byte for byte, passed 213 compiler
+tests each in debug and release, and passed focused dev, location,
+worker and LLD checks. Regressions cover callbacks becoming reachable,
+invalid unused helpers and missing C symbols. Local Go seed check,
+test lint and 17 benchmark harness tests passed.

@@ -47,8 +47,16 @@ def unpair(text, n):
     return "".join(parts)
 
 
+def live_field(text, n):
+    """Move the regex and boundary flags used by accepts() and first()."""
+    return swap(text,
+                ("struct Pattern {", "struct Pattern {\n    extra: u64"),
+                ("Pattern { re: re,", f"Pattern {{ extra: {n}u64, re: re,"))
+
+
 # Name, project, file and edit. The number makes each round's text unique.
 EDITS = {
+    "live-field": ("krg", "pattern.kern", live_field),
     "body": ("krg", "literal.kern", lambda t, n: swap(t, (KRG_ANCHOR, f"    if u64(b) == {n}u64 {{ return 0u8 }}\n" + KRG_ANCHOR))),
     "body-2": ("krg", "literal.kern", lambda t, n: swap(t, (MASK, f"    if head == {n}00000000000007u64 {{ return 0u64 }}\n{MASK}"))),
     "fail": ("krg", "literal.kern", lambda t, n: swap(t, (KRG_ANCHOR, KRG_ANCHOR.replace("b | 32u8", f"b | truncate[u8]({n}u64 - {n}u64)")))),
