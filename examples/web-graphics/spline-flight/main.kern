@@ -48,6 +48,7 @@ const GEO_RAIL_CENTER: u32 = 16u32
 const GEO_CROWN_SPINE: u32 = 17u32
 const GEO_STRINGER_LEFT: u32 = 18u32
 const GEO_STRINGER_RIGHT: u32 = 19u32
+const GEO_ARCH_PLINTH: u32 = 27u32
 
 // Materials
 const MAT_ARCH_STONE: u32 = 20u32
@@ -56,6 +57,7 @@ const MAT_ARCH_ACCENT: u32 = 22u32
 const MAT_DECK_METAL: u32 = 23u32
 const MAT_RAIL_GLOW: u32 = 24u32
 const MAT_CROWN_GLOW: u32 = 25u32
+const MAT_ARCH_PLINTH: u32 = 26u32
 
 // Scene nodes
 const NODE_ARCH_OUTER: u32 = 30u32
@@ -68,6 +70,7 @@ const NODE_RAIL_CENTER: u32 = 36u32
 const NODE_CROWN_SPINE: u32 = 37u32
 const NODE_STRINGER_LEFT: u32 = 38u32
 const NODE_STRINGER_RIGHT: u32 = 39u32
+const NODE_ARCH_PLINTH: u32 = 44u32
 
 // Lights
 const LIGHT_STUDIO: u32 = 40u32
@@ -420,23 +423,34 @@ func push_arch_sconce(
     return Ok(())
 }
 
-// Geometry 3: Curve-hugging pier lantern fins, structural plinth anchors,
-// and a crisp geometric crown keystone luminaire aligned with the crown spine.
+// Geometry 3: Curve-hugging pier lantern fins and a crisp geometric crown
+// keystone luminaire aligned with the crown spine.
 func emit_arch_accent(s: edit[scene.Writer]) -> Result[(), scene.Error] {
-    var verts: [200]scene.Vertex = zero()
-    var inds: [420]u32 = zero()
+    var verts: [152]scene.Vertex = zero()
+    var inds: [348]u32 = zero()
     var cur: MeshCursor = zero()
 
     // Left & right curve-hugging glowing pier sconce fins (zero clipping)
     push_arch_sconce(verts, inds, cur, 0.04f64, 0.19f64)?
     push_arch_sconce(verts, inds, cur, 0.81f64, 0.96f64)?
-    // Lower illuminated plinth anchor bars connecting arches to the deck kerbs
-    push_box(verts, inds, cur, -3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
-    push_box(verts, inds, cur, 3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
     // Crown keystone luminaire fin aligned directly with the swept crown spine
     push_box(verts, inds, cur, 0.0f64, 4.10f64, -0.22f64, 0.38f64, 0.46f64, 0.66f64)
 
     return s.indexed(scene.geometry(GEO_ARCH_ACCENT), verts[:cur.v_count], inds[:cur.i_count])
+}
+
+// Geometry 4: Lower illuminated plinth anchor bars connecting arches to the
+// deck kerbs. They are apart from the fins so that they can have a finish of
+// their own: their broad flat tops mirror the key strip where the track bends.
+func emit_arch_plinth(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [48]scene.Vertex = zero()
+    var inds: [72]u32 = zero()
+    var cur: MeshCursor = zero()
+
+    push_box(verts, inds, cur, -3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
+    push_box(verts, inds, cur, 3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
+
+    return s.indexed(scene.geometry(GEO_ARCH_PLINTH), verts[:cur.v_count], inds[:cur.i_count])
 }
 
 // Sweep a ring of up to 6 corners in the (right, up) plane around the loop.
@@ -684,8 +698,10 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
         s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.12f32, 0.17f32), 0.28f32, 0.84f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.70f32, 0.28f32), 0.22f32, 0.02f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.28f32, 0.88f32, 0.98f32), 0.20f32, 0.08f32)?
+        // Satin, so the key strip and lights do not burn the cool plinths and
+        // rails to white.
+        s.standard(scene.material(MAT_ARCH_PLINTH), scene.rgb(0.238f32, 0.748f32, 0.833f32), 0.60f32, 0.08f32)?
         deck_finish(s, scene.rgb(0.09f32, 0.115f32, 0.155f32), 0.46f32, 0.74f32)?
-        // Satin, so the key strip and lights do not burn the cool rails to white.
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.204f32, 0.714f32, 0.80f32), 0.60f32, 0.10f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.78f32, 0.38f32), 0.20f32, 0.04f32)?
         look := Studio {
@@ -706,6 +722,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
         s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.15f32, 0.11f32, 0.10f32), 0.28f32, 0.84f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.46f32, 0.22f32), 0.20f32, 0.04f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(1.0f32, 0.93f32, 0.78f32), 0.20f32, 0.06f32)?
+        s.standard(scene.material(MAT_ARCH_PLINTH), scene.rgb(1.0f32, 0.93f32, 0.78f32), 0.20f32, 0.06f32)?
         deck_finish(s, scene.rgb(0.135f32, 0.105f32, 0.11f32), 0.46f32, 0.74f32)?
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(1.0f32, 0.54f32, 0.26f32), 0.20f32, 0.08f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.92f32, 0.76f32), 0.18f32, 0.05f32)?
@@ -726,6 +743,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
     s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.13f32, 0.21f32), 0.28f32, 0.84f32)?
     s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(0.42f32, 0.98f32, 0.78f32), 0.18f32, 0.04f32)?
     s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.38f32, 0.70f32, 1.0f32), 0.20f32, 0.10f32)?
+    s.standard(scene.material(MAT_ARCH_PLINTH), scene.rgb(0.323f32, 0.595f32, 0.85f32), 0.60f32, 0.10f32)?
     deck_finish(s, scene.rgb(0.08f32, 0.12f32, 0.18f32), 0.46f32, 0.74f32)?
     s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.408f32, 0.833f32, 0.697f32), 0.60f32, 0.10f32)?
     s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(0.62f32, 0.86f32, 1.0f32), 0.16f32, 0.08f32)?
@@ -772,6 +790,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     emit_arch_outer(s)?
     emit_arch_cove(s)?
     emit_arch_accent(s)?
+    emit_arch_plinth(s)?
 
     // Continuous swept deck and illuminated guide ribbons along the closed spline
     emit_deck(s, st, path)?
@@ -795,6 +814,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     s.instances(scene.node(NODE_ARCH_OUTER), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_OUTER), scene.material(MAT_ARCH_STONE), arch_mats)?
     s.instances(scene.node(NODE_ARCH_COVE), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_COVE), scene.material(MAT_ARCH_COVE), arch_mats)?
     s.instances(scene.node(NODE_ARCH_ACCENT), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_ACCENT), scene.material(MAT_ARCH_ACCENT), arch_mats)?
+    s.instances(scene.node(NODE_ARCH_PLINTH), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_PLINTH), scene.material(MAT_ARCH_PLINTH), arch_mats)?
 
     s.mesh(scene.node(NODE_DECK), scene.node(ID_WORLD), scene.geometry(GEO_DECK), scene.material(MAT_DECK_METAL))?
     s.mesh(scene.node(NODE_RAIL_LEFT), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_LEFT), scene.material(MAT_RAIL_GLOW))?

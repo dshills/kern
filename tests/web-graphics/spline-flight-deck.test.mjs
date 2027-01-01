@@ -1,4 +1,4 @@
-// Spline Flight's deck relief and studio lighting, read straight from the bytes of the wasm32
+// Spline Flight's deck relief, studio lighting and plinth finish, read straight from the bytes of the wasm32
 // module by specs/web-graphics/PROTOCOL.md. This shares no code with the
 // JavaScript scene host, so it holds whether or not the host knows ops 15 to 17.
 import test from 'node:test';
@@ -13,6 +13,7 @@ import {fileURLToPath} from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const project = join(root, 'examples/web-graphics/spline-flight');
 const DECK = 13, MATERIAL = 23, TEXTURE = 50, STUDIO = 40, SIZE = 512, RING = 12, STATIONS = 144;
+const ACCENT = {geometry: 12, material: 22, node: 32}, PLINTH = {geometry: 27, material: 26, node: 44};
 
 const sub = (a, b) => a.map((x, k) => x - b[k]);
 const scale = (a, s) => a.map(x => x * s);
@@ -66,6 +67,42 @@ function checkStudio(records) {
   return Buffer.from(map.raw(28)).toString('base64');
 }
 
+// The plinth bars have their own mesh, so that their finish can differ from that
+// of the lantern fins. They must stand where the arches do, as two whole boxes.
+function checkPlinths(records) {
+  const find = (op, id) => records.find(r => r.op === op && r.id === id);
+  const [bars, fins] = [find(5, PLINTH.node), find(5, ACCENT.node)];
+  assert.deepEqual([5, 6].map(bars.word), [PLINTH.geometry, PLINTH.material]);
+  assert.deepEqual([5, 6].map(fins.word), [ACCENT.geometry, ACCENT.material]);
+  assert.equal(bars.word(7), 36);
+  assert.deepEqual(bars.raw(32), fins.raw(32), 'plinths and fins share the placement of the arches');
+
+  const shape = find(2, PLINTH.geometry);
+  assert.deepEqual([shape.word(4), shape.word(5)], [48, 72]);
+  const at = i => [0, 1, 2].map(k => shape.float(6 + 6 * i + k));
+  for (const [bar, x] of [[0, -3.02], [1, 3.02]]) {
+    const corners = Array.from({length: 24}, (_, i) => at(24 * bar + i));
+    const range = k => [Math.min, Math.max].map(f => f(...corners.map(c => c[k])));
+    [[x - 0.51, x + 0.51], [-2.34, -2.02], [-0.43, 0.43]].forEach((want, k) =>
+      range(k).forEach((v, i) => assert.ok(Math.abs(v - want[i]) < 1e-5, `plinth ${bar} axis ${k}: ${range(k)}`)));
+  }
+}
+
+// Glossy tops mirror the key strip as pure white in the two cool palettes, so
+// there the bars are satin and darker. The warm one keeps the fins' finish.
+function checkPlinthFinish(records, palette) {
+  const finish = ({material}) => {
+    const found = records.filter(r => r.id === material);
+    assert.deepEqual(found.map(r => r.op), [3]);
+    return [4, 5, 6, 7, 8].map(found[0].float);
+  };
+  const fins = finish(ACCENT), bars = finish(PLINTH);
+  assert.ok(Math.abs(fins[3] - 0.2) < 1e-6, `palette ${palette} keeps glossy fins`);
+  if (palette === 1) return assert.deepEqual(bars, fins);
+  assert.ok(bars[3] >= 0.6, `palette ${palette} plinth roughness ${bars[3]}`);
+  for (let k = 0; k < 3; k++) assert.ok(Math.abs(bars[k] / fins[k] - 0.85) < 1e-3, `palette ${palette} plinth color ${bars}`);
+}
+
 function open(path) {
   const trap = (kind, start, end) => { throw Error(`trap ${kind} at ${start}..${end}`); };
   const {exports: x} = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path)), {env: {kern_trap: trap}});
@@ -102,7 +139,7 @@ function open(path) {
   }};
 }
 
-test('spline-flight deck relief, mip chain, tangents, studio and palettes', t => {
+test('spline-flight deck relief, mip chain, tangents, studio, plinths and palettes', t => {
   const dir = mkdtempSync(join(tmpdir(), 'kern-spline-deck-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const kern = process.env.KERN || join(dir, 'kern');
@@ -219,6 +256,9 @@ test('spline-flight deck relief, mip chain, tangents, studio and palettes', t =>
     assert.ok(Math.abs(vertices[RING * 4 * arch].uv[0] - 2 * arch) < 0.02, `seam leaves arch ${arch}`);
   }
 
+  checkPlinths(setup.records);
+  checkPlinthFinish(setup.records, 0);
+
   // Flight sends the camera only. Palettes recolor the deck and keep the map.
   const flight = scene.step({delta: 0.016});
   assert.deepEqual([flight.length, flight.records.map(r => r.op)], [68, [9]]);
@@ -234,6 +274,7 @@ test('spline-flight deck relief, mip chain, tangents, studio and palettes', t =>
     assert.deepEqual(metal.map(r => [r.op, r.word(9)]), [[16, TEXTURE]]);
     seen.push(finish(metal[0]));
     studios.push(checkStudio(records));
+    checkPlinthFinish(records, p % 3);
   }
   assert.deepEqual(seen[3], seen[0]);
   assert.equal(new Set(seen.map(String)).size, 3);

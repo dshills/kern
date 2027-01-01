@@ -105,8 +105,15 @@ channels and pure white separately, excluding the page controls and backdrop.
 
 The host needs [scene op 17](../../../specs/web-graphics/PROTOCOL.md#environment-lighting).
 The 24,604-byte map replaces a 32-byte ambient light record. Setup now takes
-1,823,784 bytes. Each palette change takes 24,972 bytes and replaces the map
+1,826,180 bytes. Each palette change takes 25,008 bytes and replaces the map
 under the same ID. Flight frames stay at 68 bytes.
+
+The plinth bars are a mesh of their own, apart from the lantern fins and the
+keystone, for one more instanced draw. Their flat tops mirrored the key strip as
+pure white at the first bend. In palettes 0 and 2 they are now satin (roughness
+0.6) with 85% of the fins' color, as the rails are. That removes all pure white
+from that view, 0.2% of the scene before, with both WebGPU and WebGL 2. Palette
+1 had none there, so its plinths keep the finish of the fins.
 
 ## Offline build recipe
 
@@ -145,7 +152,8 @@ node tests/web-graphics/spline-flight.browser.mjs
 
 - `spline-flight-deck.test.mjs` checks the raw texture levels, tangent frames,
   loop seam and map reuse across palettes. It also looks up the studio's lights
-  by direction, and checks that each palette replaces the map.
+  by direction, and checks that each palette replaces the map. The plinths must
+  stand with the arches and be satin in the two cool palettes only.
 - `spline-flight.test.mjs` compiles `main.kern` to `wasm32`, steps the scene
   protocol session headlessly, and verifies constant arc-length camera speed,
   closed-loop seam continuity, parallel-transport arch framing closure, and

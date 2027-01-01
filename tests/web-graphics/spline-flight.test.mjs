@@ -269,7 +269,7 @@ test('spline-flight loop continuity, arc-length speed, parallel transport framin
   checkArchSweep(geometry(10), 0, ribSection, 0, 1, 36, true, 'rib');
   checkSolid(geometry(11), 304, 876, 'cove');
   checkArchSweep(geometry(11), 0, coveSection, 0.04, 0.96, 36, false, 'cove');
-  checkSolid(geometry(12), 200, 420, 'accent');
+  checkSolid(geometry(12), 152, 348, 'accent');
   const right = checkArchSweep(geometry(12), 0, sconceSection, 0.04, 0.19, 6, false, 'left fin');
   checkArchSweep(geometry(12), right, sconceSection, 0.81, 0.96, 6, false, 'right fin');
 
