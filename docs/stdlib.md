@@ -295,8 +295,15 @@ spans. Read them with `url.text` against the same bytes. An absent query
 differs from an empty query after a trailing question mark. Splitting
 preserves the input without validating the host or resolving references.
 
-`url.encode` percent-encodes one component into a caller buffer.
-`url.decode` rejects malformed escapes and treats a plus sign literally.
+Split the raw path on `/` before decoding each segment. For example,
+`a%2Fb/c` has two segments, which decode to `a/b` and `c`. Parse the raw
+query according to its own syntax first, too. For `&`-separated pairs,
+split on `&` and then on the first `=` in each pair. In `a=1%262&b=3`,
+the value of `a` decodes to `1&2`.
+
+`url.encode` percent-encodes one path segment, query name or query value
+into a caller buffer. Add separators separately. `url.decode` rejects
+malformed escapes and treats a plus sign literally.
 Check `encoded_len` or `decoded_len` before reserving space. Both return a
 result. Encoding and decoding leave the destination untouched on error.
 

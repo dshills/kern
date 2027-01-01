@@ -14,8 +14,9 @@
 //         None => println()                    // no "?" at all: "a"
 //     }
 //
-// Split first and decode each component after: an escape can stand for a
-// delimiter ("a%2Fb" is one path segment), and decoding first loses that.
+// split returns the whole path and query. Before decoding, split the path
+// on "/" and the query according to its own syntax. In "a%2Fb/c" the
+// first segment decodes to "a/b". Encode one segment, name or value at a time.
 module url
 
 import "std/ascii"

@@ -162,6 +162,19 @@ func every_byte() {
     }
 }
 
+// Index either alphabet to check the decoded value independently.
+func nibble(b: u8) -> usize {
+    match str.find_byte("0123456789ABCDEF", b) {
+        Some(i) => return i
+        None => {
+            match str.find_byte("abcdef", b) {
+                Some(i) => return 10usize + i
+                None => trap()
+            }
+        }
+    }
+}
+
 // every_escape decodes "%" with each of the 65,536 pairs of bytes after it.
 func every_escape() {
     good := 0u64
@@ -173,7 +186,16 @@ func every_escape() {
             src[2usize] = truncate[u8](lo)
             want := hex_digit(src[1usize]) && hex_digit(src[2usize])
             match url.decoded_len(src[0usize:3usize]) {
-                Ok(n) => { good = good + 1u64; if !want || n != 1usize { must("escape accepted", false) } }
+                Ok(n) => {
+                    good = good + 1u64
+                    must("escape accepted", want && n == 1usize)
+                    var dst: [1]u8 = zero()
+                    expected := 16usize * nibble(src[1usize]) + nibble(src[2usize])
+                    match url.decode(src, dst) {
+                        Ok(size) => must("escape value", size == 1usize && usize(dst[0usize]) == expected)
+                        Err(e) => must("escape decode", false)
+                    }
+                }
                 Err(e) => { if want { must("escape refused", false) } }
             }
         }
