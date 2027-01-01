@@ -6433,3 +6433,55 @@ comparisons, 396 LLVM outputs and 19 diagnostic results matched exactly.
 In 199 outputs the only differences were split GEPs, checked against
 the original base, element type and both operands of the original sum.
 Local Go seed check and bootstrap input hash passed. No M1 measurement.
+
+## 2027-01-01 · Release time by phase after checked index addressing
+
+Profiled the same isolated inputs through 57aaa296 with an external
+Clang launcher. Timed from client start to first application IR job,
+from first start through last job exit, and from there to client exit.
+These intervals include launcher cost. The last includes linking and
+cleanup. Used CLOCK_MONOTONIC for both processes after discovering a
+different Python time origin on macOS. The wrapper masked Homebrew
+toolchain detection, so restored the normal 128 PHI budget explicitly
+for Mac IR jobs. Excluded the initial traced builds. Eight samples per
+configuration in rotating order, medians in ms, warm runtime support.
+
+| Host and input | Before | IR jobs | After | Total |
+| --- | ---: | ---: | ---: | ---: |
+| M4 generated | 35.16 | 248.97 | 24.95 | 308.16 |
+| M4 kawk | 25.08 | 186.96 | 25.04 | 237.75 |
+| M4 krg | 18.74 | 141.94 | 23.71 | 184.13 |
+| Linux generated | 32.32 | 241.73 | 13.38 | 287.21 |
+| Linux kawk | 20.90 | 266.50 | 12.98 | 300.43 |
+| Linux krg | 14.41 | 187.30 | 11.45 | 213.36 |
+
+All checksums, field extraction and search smoke checks passed. An
+initial krg invocation on main.kern alone omitted sibling sources and
+failed resolution. Measured the full project in its module directory.
+For a 250 ms total at these measured overheads, the generated program
+needs roughly 190 ms in the 14 Mac jobs and 204 ms in the 16 Linux jobs.
+
+On Linux LLVM 18, tried SLP scheduling budgets 500, 100 and 50.
+Only 50 lowered both generated and kawk medians (283.81 and 293.32),
+but krg rose to 224.61 and both application executables changed.
+Discarded. With Homebrew LLVM 23 on M4, reducing the PHI budget from
+128 to 16 gave 297.87, 241.21 and 186.11 ms for generated, kawk and
+krg, all with identical executables. Intermediate 64 and 32 budgets
+failed to improve the generated median materially.
+
+Repeated on M4 without the profiling launcher, using two compiler
+binaries differing in the PHI budget setting. Sixteen alternating pairs
+after two warmups gave 334.11 → 324.41 ms generated (11 wins), 247.41
+→ 247.36 kawk (8) and 187.60 → 187.25 krg (8). Reversed the starting
+order for 24 further generated pairs and got 311.79 → 307.27 (14 wins).
+Five compiler build pairs took 1571.47 → 1541.52 (4 wins). Only the
+compiler executable changed. On identical compiler source, 16 pairs
+of check took 71.80 → 71.71 and release LLVM emission 192.98 → 192.47,
+each 9 wins with identical output.
+
+Keep 128. The smaller budget won only 25 of 40 generated pairs, with
+no consistent benefit to the two application builds, and risks losing
+vectorization at ordinary joins. Next investigate repeated optimization
+within large callers. Linux InstCombine alone accounted for 537 summed
+ms in the traced generated build, compared with 217 for SLP. These are
+overlapping worker times and cannot be subtracted from wall time.
