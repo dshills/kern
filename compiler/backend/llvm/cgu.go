@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/dshills/kern/compiler/ir"
+	"github.com/dshills/kern/compiler/resolve"
 )
 
 // CGU thresholds gate parallel codegen-unit splitting so small programs avoid
@@ -178,8 +179,8 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	// small high-fan-in callees so a single CGU does not absorb hundreds of
 	// extra inlined copies and become a multicore straggler.
 	type weighted struct {
-		f *ir.Func
-		w int
+		funcs []*ir.Func // a function, then the callback functions kept with it
+		w     int
 	}
 	fnWeight := make(map[*ir.Func]int, len(emitted))
 	for _, f := range emitted {
@@ -188,6 +189,7 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	var callCounts map[*ir.Func]map[*ir.Func]int
 	var sharedSmall map[*ir.Func]bool
 	var callbacks map[*ir.Func][]*ir.Func
+	var kept map[*ir.Func]*ir.Func
 	if opts.Release {
 		callCounts = make(map[*ir.Func]map[*ir.Func]int, len(emitted))
 		totalCalls := make(map[*ir.Func]int, len(emitted))
@@ -231,6 +233,9 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 				sharedSmall[g] = true
 			}
 		}
+		if dev == nil && opts.Sources == nil && !opts.KeepFrames {
+			kept = keepWithCaller(mod, emitted, fnWeight, func(f *ir.Func) bool { return pinned[f] || sharedSmall[f] })
+		}
 	}
 
 	buckets := make([][]*ir.Func, maxUnits)
@@ -240,37 +245,54 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	}
 	weights := make([]int, maxUnits)
 	var rest []weighted
+	members := map[*ir.Func][]*ir.Func{}
 	for _, f := range emitted {
-		w := fnWeight[f]
+		if root := kept[f]; root != nil {
+			members[root] = append(members[root], f)
+		}
+	}
+	for i, f := range emitted {
+		if kept[f] != nil {
+			continue // placed with its root
+		}
+		// Reuse singleton storage without letting append overwrite emitted.
+		group := append(emitted[i:i+1:i+1], members[f]...)
+		w := 0
+		for _, g := range group {
+			w += fnWeight[g]
+		}
 		if pinned[f] || sharedSmall[f] {
-			buckets[0] = append(buckets[0], f)
-			bucketSet[0][f] = true
+			for _, g := range group {
+				buckets[0] = append(buckets[0], g)
+				bucketSet[0][g] = true
+			}
 			weights[0] += w
 		} else if dev != nil {
 			u := devBucket(f.Name, maxUnits)
 			buckets[u] = append(buckets[u], f)
 		} else {
-			rest = append(rest, weighted{f: f, w: w})
+			rest = append(rest, weighted{funcs: group, w: w})
 		}
 	}
 	sort.SliceStable(rest, func(i, j int) bool {
 		if rest[i].w != rest[j].w {
 			return rest[i].w > rest[j].w
 		}
-		return rest[i].f.Name < rest[j].f.Name
+		return rest[i].funcs[0].Name < rest[j].funcs[0].Name
 	})
 	for _, item := range rest {
 		best := 0
 		bestCost := -1
-		cm := callCounts[item.f]
 		for u := 0; u < maxUnits; u++ {
 			cost := weights[u] + item.w
-			for g, cnt := range cm {
-				if bucketSet[u][g] {
-					// Penalize placing a heavy caller alongside a small
-					// callee it calls many times, matching LLVM's in-CGU
-					// inlining expansion cost.
-					cost += cnt * fnWeight[g] * 8
+			for _, f := range item.funcs {
+				for g, cnt := range callCounts[f] {
+					if bucketSet[u][g] {
+						// Penalize placing a heavy caller alongside a small
+						// callee it calls many times, matching LLVM's in-CGU
+						// inlining expansion cost.
+						cost += cnt * fnWeight[g] * 8
+					}
 				}
 			}
 			if bestCost < 0 || cost < bestCost {
@@ -278,8 +300,10 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 				bestCost = cost
 			}
 		}
-		buckets[best] = append(buckets[best], item.f)
-		bucketSet[best][item.f] = true
+		for _, f := range item.funcs {
+			buckets[best] = append(buckets[best], f)
+			bucketSet[best][f] = true
+		}
 		weights[best] = bestCost
 	}
 
@@ -327,7 +351,7 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 				}
 				return
 			}
-			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc, callbacks)
+			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc, callbacks, kept)
 			if len(ue) > 0 {
 				unitErrs[idx] = ue
 				return
@@ -366,6 +390,93 @@ func importableCallback(f *ir.Func) bool {
 	return true
 }
 
+// keepWithCaller finds the functions that take a function value and are
+// called from one function only, such as the instance of sort.by for one
+// element type, and maps each to the function whose unit it must share.
+// Split from that caller, every use of the callback is an indirect call.
+// Together, and private to the unit as in a single-unit build, LLVM sees
+// the one callback that reaches it. Chains (a caller, its sort, that
+// sort's helpers) map to the outermost caller, which is not itself a key.
+//
+// A caller brings at most one unit's share of work with it, so that units
+// stay balanced; what is past that is placed on its own. fixed functions
+// already have a unit, so they can only be callers.
+func keepWithCaller(mod *ir.Module, emitted []*ir.Func, weight map[*ir.Func]int, fixed func(*ir.Func) bool) map[*ir.Func]*ir.Func {
+	var takers []*ir.Func
+	caller := map[*ir.Func]*ir.Func{} // the one caller of each, nil for several or none
+	for _, f := range emitted {
+		if f.Extern != "" || f.Closure || f.Cold || fixed(f) || f.Library && ir.ColdLibrary[baseName(f.Name)] {
+			continue
+		}
+		if takesFunc(f) {
+			takers = append(takers, f)
+		}
+	}
+	if len(takers) == 0 {
+		return nil
+	}
+
+	use := func(name string, by *ir.Func) {
+		g := mod.Func(name)
+		if g == nil || g == by {
+			return
+		}
+		if prev, seen := caller[g]; seen && prev != by {
+			by = nil
+		}
+		caller[g] = by
+	}
+	for _, f := range emitted {
+		for _, b := range f.Blocks {
+			for _, in := range b.Instrs {
+				switch in := in.(type) {
+				case *ir.Call:
+					if in.Fn == nil && in.Intrinsic == "" && in.Callee != "" {
+						use(in.Callee, f)
+					}
+				case *ir.FuncRef:
+					use(in.Name, nil) // its value may be called from anywhere
+				}
+			}
+		}
+	}
+
+	root := map[*ir.Func]*ir.Func{}
+	find := func(f *ir.Func) *ir.Func {
+		for root[f] != nil {
+			f = root[f]
+		}
+		return f
+	}
+	brought := map[*ir.Func]int{} // weight kept with each root
+	for _, g := range takers {
+		if caller[g] == nil {
+			continue
+		}
+		to := find(caller[g])
+		w := weight[g] + brought[g]
+		if to == g || brought[to]+w > cguRelInstrsPerCGU {
+			continue // g is in a cycle, or too much for one unit
+		}
+		root[g] = to
+		brought[to] += w
+	}
+	kept := make(map[*ir.Func]*ir.Func, len(root))
+	for g := range root {
+		kept[g] = find(g)
+	}
+	return kept
+}
+
+func takesFunc(f *ir.Func) bool {
+	for _, p := range f.Params {
+		if _, ok := p.Type.(*resolve.Func); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func emitSingleUnit(
 	mod *ir.Module,
 	opts Options,
@@ -375,6 +486,7 @@ func emitSingleUnit(
 	allUser []*ir.Func,
 	globalFnLoc map[string]int64,
 	callbacks map[*ir.Func][]*ir.Func,
+	kept map[*ir.Func]*ir.Func,
 ) (string, []error) {
 	e := &emitter{
 		mod:         mod,
@@ -387,6 +499,7 @@ func emitSingleUnit(
 		fnLocIdx:    map[string]int64{},
 		multiUnit:   true,
 		globalFnLoc: globalFnLoc,
+		kept:        kept,
 	}
 	if opts.Sources != nil {
 		e.dbg = newDebugInfo(opts.Sources)

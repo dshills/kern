@@ -1001,6 +1001,10 @@ func (e *emitter) function(f *ir.Func, imported bool) {
 	switch {
 	case imported:
 		linkage = "available_externally hidden "
+	case e.kept[f] != nil:
+		// only its caller, in this unit, names it: private, so that LLVM
+		// passes the callback on into it and inlines it as in one unit
+		linkage = "internal "
 	case e.multiUnit:
 		if f.Extern == "" {
 			linkage = "hidden "

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/resolve"
 	"github.com/dshills/kern/compiler/source"
+	"github.com/dshills/kern/runtime/hosted"
 )
 
 func TestRecommendedCGUs(t *testing.T) {
@@ -351,4 +353,182 @@ func main() {
 			}
 		}
 	}
+}
+
+// A function that takes a callback and has one caller must share that
+// caller's unit, or every use of the callback is an indirect call. Give each
+// function its own unit, so that nothing is kept together by chance.
+func TestUnitKeepsCallbackFunctionWithCaller(t *testing.T) {
+	const src = `module main
+func less(a: u64, b: u64) -> bool { return a < b }
+func helper[T: Copy](xs: edit[]T, before: func(T, T) -> bool) -> usize {
+    n := 0usize
+    for i in 1usize..len(xs) { if before(xs[i], xs[i - 1usize]) { n = n + 1usize } }
+    return n
+}
+func only[T: Copy](xs: edit[]T, before: func(T, T) -> bool) -> usize {
+    if len(xs) < 2usize { return 0usize }
+    return helper[T](xs, before) + helper[T](xs[1usize:len(xs)], before)
+}
+func shared(a: u64, before: func(u64, u64) -> bool) -> bool { return before(a, 7u64) }
+func valued(a: u64, before: func(u64, u64) -> bool) -> bool { return before(a, 8u64) }
+func plain(a: u64) -> u64 { return a * 3u64 }
+func count(xs: edit[]u64) -> usize {
+    if shared(plain(xs[0usize]), less) { return 0usize }
+    return only[u64](xs, less)
+}
+func main() {
+    xs := [3u64, 1u64, 2u64]
+    f := valued
+    if shared(4u64, less) || f(9u64, less) || valued(10u64, less) { println() }
+    print_u64(u64(count(xs[0usize:3usize])))
+    println()
+}
+`
+	mod := lowerUnit(t, src)
+	for _, library := range []bool{false, true} {
+		for _, f := range mod.Funcs {
+			if strings.HasPrefix(f.Name, "main.only") || strings.HasPrefix(f.Name, "main.helper") {
+				f.Library = library
+			}
+		}
+		for _, tc := range []struct {
+			opts llvm.Options
+			want bool
+		}{
+			{llvm.Options{Release: true}, true},
+			{llvm.Options{}, false},
+			{llvm.Options{Release: true, KeepFrames: true}, false},
+		} {
+			tc.opts.Triple = native.HostTriple()
+			units, errs := llvm.EmitUnits(mod, tc.opts, len(mod.Funcs))
+			if len(errs) > 0 || len(units) < 3 {
+				t.Fatalf("units: %d %v", len(units), errs)
+			}
+			at := map[string]int{}
+			private := map[string]bool{}
+			for u, text := range units {
+				for _, m := range unitDefine.FindAllStringSubmatch(text, -1) {
+					if _, twice := at[m[2]]; twice {
+						t.Errorf("%s is defined twice", m[2])
+					}
+					at[m[2]], private[m[2]] = u, m[1] == "internal"
+				}
+			}
+			for _, name := range []string{"only[T=u64]", "helper[T=u64]"} {
+				if _, ok := at[name]; !ok {
+					t.Fatalf("%s is missing: %v", name, at)
+				}
+				if got := at[name] == at["count"] && private[name]; got != tc.want {
+					t.Errorf("library=%v %+v: %s kept with its caller: %v", library, tc.opts, name, got)
+				}
+			}
+			for _, name := range []string{"shared", "valued", "plain", "less", "count"} {
+				if _, ok := at[name]; !ok || private[name] {
+					t.Errorf("%s must stay visible to every unit", name)
+				}
+			}
+			if out := runUnits(t, units); out != "\n1\n" {
+				t.Errorf("library=%v %+v: output %q", library, tc.opts, out)
+			}
+		}
+	}
+}
+
+// However many callback functions one caller has, it brings no more than a
+// unit's share of work with it.
+func TestUnitCallbackFunctionsStayBalanced(t *testing.T) {
+	const pairs = 6
+	var b strings.Builder
+	b.WriteString("module main\nfunc less(a: u64, b: u64) -> bool { return a < b }\n")
+	for i := range pairs {
+		fmt.Fprintf(&b, "func each%d(a: u64, f: func(u64, u64) -> bool) -> bool { return f(a, %du64) }\n", i, i)
+	}
+	b.WriteString("func caller(a: u64) -> u64 {\n    n := a\n")
+	for i := range pairs {
+		fmt.Fprintf(&b, "    if each%d(a, less) { n = n + 1u64 }\n", i)
+	}
+	b.WriteString("    return n\n}\nfunc main() { print_u64(caller(3u64)); println() }\n")
+	mod := lowerUnit(t, b.String())
+	for _, f := range mod.Funcs {
+		if strings.HasPrefix(f.Name, "main.each") {
+			// Padding no one reads, a little under half a unit's share.
+			for range 3000 {
+				f.Entry.Instrs = append([]ir.Instr{&ir.UnsafeBegin{}}, f.Entry.Instrs...)
+			}
+		}
+	}
+	units, errs := llvm.EmitUnits(mod, llvm.Options{Release: true, Triple: native.HostTriple()}, 4)
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	private := 0
+	for _, text := range units {
+		for _, m := range unitDefine.FindAllStringSubmatch(text, -1) {
+			if strings.HasPrefix(m[2], "each") && m[1] == "internal" {
+				private++
+			}
+		}
+	}
+	if private != 2 {
+		t.Errorf("%d callback functions of 3000 instructions kept with one caller, want 2", private)
+	}
+	if out := runUnits(t, units); out != "5\n" {
+		t.Errorf("output %q", out)
+	}
+}
+
+// unitDefine matches the definition of one of a test program's functions.
+var unitDefine = regexp.MustCompile(`(?m)^define (hidden|internal) [^@]*@"main\.([^".]+)"\(`)
+
+func lowerUnit(t *testing.T, src string) *ir.Module {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "main.kern")
+	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := source.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := resolve.Resolve([]*source.File{file})
+	if ds := check.Check(prog); len(prog.Diags)+len(ds) != 0 {
+		t.Fatalf("check: %v %v", prog.Diags, ds)
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 {
+		t.Fatal(ds)
+	}
+	return mod
+}
+
+// runUnits links the units with the runtime and returns what they print.
+func runUnits(t *testing.T, units []string) string {
+	t.Helper()
+	if !native.Available() {
+		t.Skip("no clang")
+	}
+	dir := t.TempDir()
+	args := []string{"-O2", "-Wno-override-module", "-pthread", "-o", filepath.Join(dir, "program")}
+	for i, text := range append(units, hosted.Source) {
+		name := filepath.Join(dir, fmt.Sprintf("unit%d.ll", i))
+		if i == len(units) {
+			name = filepath.Join(dir, "kern_rt.c")
+		}
+		if err := os.WriteFile(name, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, name)
+	}
+	if runtime.GOOS == "linux" {
+		args = append(args, "-lm")
+	}
+	if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+		t.Fatalf("link: %v\n%s", err, out)
+	}
+	out, err := exec.Command(filepath.Join(dir, "program")).Output()
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	return string(out)
 }

@@ -5976,3 +5976,26 @@ x86-64 exercised the normal release fallback. Both hosts passed 229
 self-tests in each mode. The kawk corpus matched 562 cases on macOS and
 535 on Linux with 27 macOS-specific skips. The preceding host target
 change also passed the full Linux Go interpreter suite.
+
+### Keep a callback consumer with its only caller in seed releases
+
+Unrelated source size changes moved the specialized sort out of the
+welding unit. LLVM then lost the concrete comparator. Group bounded
+chains of callback consumers before balancing Go seed release units.
+Internal linkage applies only to those consumers. Multiple callers,
+function references, pinned roots, frame tracking, debug and dev builds
+retain their previous visibility.
+
+Measured with the pending mesh and edges sources from a722c181 in scratch.
+Four blocks with reversed order, six samples per block, thread CPU µs per
+operation, identical non-timing records. Before → after, small / large.
+
+| Machine | Weld | Edges | Normals |
+|---|---|---|---|
+| M4 Pro | 44.29 → 31.96 / 1253 → 1162 | 312 → 278 / 7182 → 6922 | 157 → 157 / 2470 → 2484 |
+| Linux x86-64 | 62.70 → 32.23 / 1978 → 1381 | 549 → 427 / 10053 → 8040 | 260 → 260 / 4156 → 4146 |
+
+Original library small weld was 31.19 and 32.36 respectively. Large
+normals still lag the original 2340 and 3910. Investigate geometry
+leaf placement separately. Both hosts passed LLVM, native, hosted
+inventory and bootstrap on the main library. Local LLVM lint passed.

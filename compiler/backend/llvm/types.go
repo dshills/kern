@@ -33,12 +33,13 @@ type emitter struct {
 	abiDeclared bool
 	errs        []error
 	thunks      int
-	loopIDs     int               // distinct LLVM loop metadata nodes in this codegen unit
-	dbg         *debugInfo        // DWARF metadata, nil without debug info
-	rec         *recording        // runtime-entry requests, nil unless Options.Record
-	multiUnit   bool              // true in EmitUnits (parallel codegen units)
-	unitFuncs   map[*ir.Func]bool // functions defined or already declared in this unit
-	globalFnLoc map[string]int64  // pre-assigned global fnLoc indices in multiUnit mode
+	loopIDs     int                   // distinct LLVM loop metadata nodes in this codegen unit
+	dbg         *debugInfo            // DWARF metadata, nil without debug info
+	rec         *recording            // runtime-entry requests, nil unless Options.Record
+	multiUnit   bool                  // true in EmitUnits (parallel codegen units)
+	unitFuncs   map[*ir.Func]bool     // functions defined or already declared in this unit
+	globalFnLoc map[string]int64      // pre-assigned global fnLoc indices in multiUnit mode
+	kept        map[*ir.Func]*ir.Func // callback functions in the unit of their only caller
 }
 
 // word is the integer type for addresses, offsets and lengths. Keep fixed
