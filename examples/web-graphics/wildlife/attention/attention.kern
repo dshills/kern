@@ -1,0 +1,197 @@
+// A standing deer hears something on its left. The ears go first, one just
+// after the other, then the head and neck turn and settle a little short of
+// their furthest point, and the tail flicks. All of it is over in 3 s.
+//
+//     attention.Apply(joints, walking, now - stopped_at, locals)?
+//
+// The gesture is added to the pose in `walking`, so a neck that still nods
+// or a tail that still sways goes on doing so. Apply keeps no state: a seek
+// is a call with another time, and `walking` may itself be a fade to idle.
+//
+// The rig has 29 joints with identity bind rotations, +Y up and facing -Z.
+// Only the rotations of the neck, head, ears and tail change. Ears turn about
+// their own joints, which keep their offsets from the head.
+module attention
+
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/motion"
+import "std/pose"
+import "std/skeleton"
+
+const joint_count: usize = 29usize
+const duration: f64 = 3.0f64
+
+// Error leaves the destination as it was.
+union Error {
+    Count  // joints or walking does not have 29 elements, or dst has fewer
+    Time  // seconds is NaN
+    Rig(skeleton.Error)  // the joints are not a skeleton
+    Bind(usize)  // the bind rotation of this joint is not the identity
+    Motion(motion.Error)
+    Pose(pose.Error)  // From is the walking pose
+}
+
+// Window is when a joint takes part: it eases in between start and full, and
+// out between release and done. Its weight has no jump in speed or
+// acceleration.
+struct Window { joint: usize; start: f64; full: f64; release: f64; done: f64 }
+
+// windows has one entry for each track, in the order of the tracks.
+func windows() -> [5]Window {
+    return [Window { joint: 3usize, start: 0.22f64, full: 1.0f64, release: 1.9f64, done: 2.95f64 }, Window { joint: 4usize, start: 0.14f64, full: 0.94f64, release: 1.8f64, done: 2.85f64 }, Window { joint: 6usize, start: 0.03f64, full: 0.27f64, release: 2.1f64, done: 2.7f64 }, Window { joint: 7usize, start: 0.12f64, full: 0.4f64, release: 2.25f64, done: 2.9f64 }, Window { joint: 8usize, start: 0.48f64, full: 0.68f64, release: 1.2f64, done: 1.7f64 }]
+}
+
+// weight is how far into its part of the gesture a joint is, from 0 to 1.
+func weight(w: Window, t: f64) -> f64 {
+    return animation.smootherstep_range(w.start, w.full, t) * (1.0f64 - animation.smootherstep_range(w.release, w.done, t))
+}
+
+// The tracks say where each joint points while it takes part. Turn is degrees
+// about an axis in the frame of the parent: the axis scaled by the angle.
+// +X lifts the nose, +Y turns left, and -X raises the tail.
+//
+// A Move brings the joint of windows()[track] from where it was to turn. The
+// first of each track has no length and says where the joint points until
+// the next one starts. Moves of a track are together, in order of time.
+struct Move { track: usize; start: f64; length: f64; turn: geometry.Vec3 }
+
+func turn_to(track: usize, start: f64, length: f64, x: f64, y: f64, z: f64) -> Move {
+    return Move { track: track, start: start, length: length, turn: geometry.vec3(x, y, z) }
+}
+
+const move_count: usize = 16usize
+
+func moves() -> [16]Move {
+    return [
+        // Neck and head go past the sound until 1 s, then come back a little.
+        turn_to(0usize, 0.0f64, 0.0f64, 5.5f64, 12.0f64, 0.0f64),
+        turn_to(0usize, 1.0f64, 0.5f64, 4.5f64, 10.0f64, 0.0f64),
+        turn_to(1usize, 0.0f64, 0.0f64, -1.0f64, 17.0f64, 3.0f64),
+        turn_to(1usize, 1.0f64, 0.45f64, -1.0f64, 14.5f64, 2.5f64),
+        // Ears swivel about their length, which runs up, out and slightly
+        // back, and tip 3 degrees forwards. Both open to the left at first
+        // and give way as the head comes round.
+        turn_to(2usize, 0.0f64, 0.0f64, -19.6f64, 18.2f64, 4.3f64),
+        turn_to(2usize, 0.35f64, 0.8f64, -8.3f64, 5.8f64, 1.4f64),
+        turn_to(3usize, 0.0f64, 0.0f64, 9.0f64, 13.1f64, 3.1f64),
+        turn_to(3usize, 0.45f64, 0.7f64, 1.7f64, 5.1f64, 1.2f64),
+        // The right ear listens behind for a moment.
+        turn_to(3usize, 1.45f64, 0.24f64, -11.0f64, -8.7f64, -2.1f64),
+        turn_to(3usize, 1.9f64, 0.34f64, 1.7f64, 5.1f64, 1.2f64),
+        // The tail is up, wags twice and dies away.
+        turn_to(4usize, 0.0f64, 0.0f64, -20.0f64, 0.0f64, 0.0f64),
+        turn_to(4usize, 0.6f64, 0.12f64, -22.0f64, 0.0f64, 14.0f64),
+        turn_to(4usize, 0.72f64, 0.14f64, -21.0f64, 0.0f64, -12.0f64),
+        turn_to(4usize, 0.86f64, 0.14f64, -18.0f64, 0.0f64, 9.0f64),
+        turn_to(4usize, 1.0f64, 0.14f64, -15.0f64, 0.0f64, -6.0f64),
+        turn_to(4usize, 1.14f64, 0.14f64, -12.0f64, 0.0f64, 0.0f64)
+    ]
+}
+
+// Clip is the gesture as std/motion plays it. Linear keys follow the ease of
+// a move in steps of an eighth, 9 keys for each move at most.
+const steps: usize = 8usize
+const key_room: usize = 144usize
+
+struct Clip {
+    about: motion.Clip
+    tracks: [5]motion.Track
+    times: [144]f64
+    turns: [144]linalg.Quat
+    keys: usize
+}
+
+func rotation(degrees: geometry.Vec3) -> linalg.Quat {
+    angle := linalg.radians(degrees.length())
+    match linalg.Quat.from_axis_angle(degrees, angle) {
+        Ok(q) => return q
+        // no turn, so no axis
+        Err(e) => return linalg.Quat.identity()
+    }
+}
+
+// build writes the tracks of moves() to a clip that holds zeros.
+func build(clip: edit[Clip]) {
+    clip.about = motion.Clip { rig: 0u64, joints: joint_count, duration: duration }
+    parts := windows()
+    list := moves()
+    for i in 0usize..move_count {
+        m := list[i]
+        first := m.length == 0.0f64
+        if first {
+            clip.tracks[m.track] = motion.Track {
+                joint: parts[m.track].joint,
+                channel: motion.rotation,
+                mode: motion.linear,
+                first_time: clip.keys,
+                first_value: clip.keys,
+                count: 0usize,
+            }
+        }
+        for s in 0usize..steps + 1usize {
+            part := f64(s) / f64(steps)
+            time := m.start + m.length * part
+            // A move that starts where the last one ended shares its key.
+            if clip.tracks[m.track].count != 0usize && time <= clip.times[clip.keys - 1usize] { continue }
+            turn := m.turn
+            if !first {
+                from := list[i - 1usize].turn
+                turn = from.add(m.turn.subtract(from).scale(animation.smootherstep(part)))
+            }
+            clip.times[clip.keys] = time
+            clip.turns[clip.keys] = rotation(turn)
+            clip.keys = clip.keys + 1usize
+            clip.tracks[m.track].count = clip.tracks[m.track].count + 1usize
+        }
+    }
+}
+
+func check(joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, room: usize) -> Result[(), Error] {
+    if len(joints) != joint_count || len(walking) != joint_count || room < joint_count { return Err(Count) }
+    if math.is_nan(seconds) { return Err(Time) }
+    match skeleton.validate(joints) {
+        Ok(done) => { }
+        Err(e) => return Err(Rig(e))
+    }
+    for j in 0usize..joint_count {
+        q := joints[j].bind.rotation
+        if q.x != 0.0f64 || q.y != 0.0f64 || q.z != 0.0f64 { return Err(Bind(j)) }
+    }
+    return Ok(())
+}
+
+// Apply writes `walking` with the gesture added to dst. seconds counts from
+// the start of the stop. Before 0 and after 3 the result is an exact copy.
+// Joints that take no part are an exact copy at any time.
+func Apply(joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    check(joints, walking, seconds, len(dst))?
+    // Every weight is 0 at both ends, so times outside may stop there.
+    t := math.clamp(seconds, 0.0f64, duration)
+    var clip: Clip = zero()
+    build(clip)
+    var turned: [29]skeleton.Local = zero()
+    var none: [1]geometry.Vec3 = zero()
+    match motion.sample_into(clip.about, 0u64, joints, clip.tracks, clip.times[0usize:clip.keys], none[0usize:0usize], clip.turns[0usize:clip.keys], t, false, false, turned) {
+        Ok(done) => { }
+        Err(e) => return Err(Motion(e))
+    }
+    // The sample is relative to the rest pose. Put it on the walking one.
+    var mask: [29]f64 = zero()
+    for j in 0usize..joint_count {
+        offset := turned[j].rotation
+        turned[j] = walking[j]
+        for w in windows() {
+            if w.joint == j {
+                mask[j] = weight(w, t)
+                turned[j].rotation = offset.mul(walking[j].rotation)
+            }
+        }
+    }
+    match pose.blend_masked_into(walking, turned, 1.0f64, mask, dst) {
+        Ok(done) => return Ok(())
+        Err(e) => return Err(Pose(e))
+    }
+}

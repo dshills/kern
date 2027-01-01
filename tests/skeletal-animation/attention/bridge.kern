@@ -1,0 +1,82 @@
+// Runs attention.Apply on plain f64 numbers, so that attention.test.mjs can
+// send the same bytes to a native program and to a wasm32 library.
+//
+// A request is the operation, the lengths of joints, walking and dst, and
+// seconds, then 30 joints (parent, translation, rotation) and 30 locals
+// (translation, rotation). A reply is a status, the joint at fault or -1, and
+// all 31 elements of the storage of dst. Operation 1 checks the clip instead.
+module probe
+
+import "attention"
+import "std/geometry"
+import "std/linalg"
+import "std/skeleton"
+
+const SENTINEL: f64 = -12345.5f64
+const REQUEST: usize = 455usize
+const REPLY: usize = 219usize
+
+func local(n: view[]f64, at: usize) -> skeleton.Local {
+    return skeleton.Local {
+        translation: geometry.vec3(n[at], n[at + 1usize], n[at + 2usize]),
+        rotation: linalg.quat(n[at + 3usize], n[at + 4usize], n[at + 5usize], n[at + 6usize]),
+    }
+}
+
+func fail(reply: edit[]f64, code: f64, joint: f64) {
+    reply[0usize] = code
+    reply[1usize] = joint
+}
+
+func evaluate(n: view[]f64, reply: edit[]f64) {
+    for i in 0usize..REPLY { reply[i] = SENTINEL }
+    fail(reply, 0.0f64, -1.0f64)
+    if n[0usize] == 1.0f64 {
+        if !attention.ClipIsValid() { reply[0usize] = 1.0f64 }
+        return
+    }
+    var joints: [30]skeleton.Joint = zero()
+    var walking: [30]skeleton.Local = zero()
+    var dst: [31]skeleton.Local = zero()
+    for j in 0usize..30usize {
+        joints[j] = skeleton.Joint { parent: i32(n[5usize + 8usize * j]), bind: local(n, 6usize + 8usize * j) }
+        walking[j] = local(n, 245usize + 7usize * j)
+    }
+    for j in 0usize..31usize {
+        dst[j] = skeleton.Local { translation: geometry.vec3(SENTINEL, SENTINEL, SENTINEL), rotation: linalg.quat(SENTINEL, SENTINEL, SENTINEL, SENTINEL) }
+    }
+    match attention.Apply(joints[0usize:usize(n[1usize])], walking[0usize:usize(n[2usize])], n[4usize], dst[0usize:usize(n[3usize])]) {
+        Ok(done) => { }
+        Err(e) => {
+            match e {
+                Count => fail(reply, 1.0f64, -1.0f64)
+                Time => fail(reply, 2.0f64, -1.0f64)
+                Rig(why) => fail(reply, 3.0f64, -1.0f64)
+                Bind(j) => fail(reply, 4.0f64, f64(j))
+                Motion(why) => fail(reply, 5.0f64, -1.0f64)
+                Pose(why) => fail(reply, 6.0f64, -1.0f64)
+            }
+        }
+    }
+    for j in 0usize..31usize {
+        at := 2usize + 7usize * j
+        t := dst[j].translation
+        q := dst[j].rotation
+        reply[at] = t.x
+        reply[at + 1usize] = t.y
+        reply[at + 2usize] = t.z
+        reply[at + 3usize] = q.x
+        reply[at + 4usize] = q.y
+        reply[at + 5usize] = q.z
+        reply[at + 6usize] = q.w
+    }
+}
+
+contract { requires "request and reply address REQUEST and REPLY aligned f64s that do not overlap, and nothing else uses them during the call" }
+func run_raw(request: RawPtr[f64], reply: RawPtr[f64]) {
+    unsafe {
+        with n := ptr_view_seq(request, REQUEST) {
+            with answer := ptr_edit_seq(reply, REPLY) { evaluate(n, answer) }
+        }
+    }
+}

@@ -1,0 +1,16 @@
+// Joins module attention in the copy that attention.test.mjs makes, to reach
+// the clip, which the module keeps private.
+module attention
+
+import "std/geometry"
+import "std/motion"
+
+func ClipIsValid() -> bool {
+    var c: Clip = zero()
+    build(c)
+    var none: [1]geometry.Vec3 = zero()
+    match motion.validate_clip(c.about, 0u64, joint_count, c.tracks, c.times[0usize:c.keys], none[0usize:0usize], c.turns[0usize:c.keys]) {
+        Ok(done) => return true
+        Err(e) => return false
+    }
+}
