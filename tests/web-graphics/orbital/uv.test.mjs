@@ -24,16 +24,17 @@ function geometries(target){
   return shapes;
 }
 
-// The mapping materials.mjs used to infer from vertex order. Float32Array
-// rounds exactly as the former Float32BufferAttribute did.
-function expected(id,vertices){
-  const uv=new Float32Array(vertices.length/STRIDE*2);
-  for(let i=0;i<uv.length/2;i++){
-    const x=vertices[i*STRIDE],y=vertices[i*STRIDE+1],z=vertices[i*STRIDE+2];
-    uv[2*i]=id===10?x+.5:(Math.floor(i/4)%SEGMENTS+Number(i%4===1||i%4===2))/SEGMENTS;
-    uv[2*i+1]=(id===10?y:z)+.5;
+// Compare triangle corners in draw order to the old per-quad mapping.
+// Adjacent quads now share vertices but must keep their original winding.
+function checkCorners(id,vertices,indices){
+  const right=[0,1,1,0,1,0];
+  for(let k=0;k<indices.length;k++){
+    const i=indices[k]*STRIDE;
+    const u=id===10?vertices[i]+.5:(Math.floor(k/6)%SEGMENTS+right[k%6])/SEGMENTS;
+    const v=vertices[i+(id===10?1:2)]+.5;
+    assert.equal(vertices[i+6],Math.fround(u));
+    assert.equal(vertices[i+7],Math.fround(v));
   }
-  return uv;
 }
 
 function actual(vertices){
@@ -47,9 +48,9 @@ for(const target of ['wasm32','wasm64']) test(target+' UVs match the original ma
   assert.deepEqual([...shapes.keys()].sort(),[10,11,12,13,14,15]);
   for(const [id,{vertices,indices}] of shapes){
     const quads=id===10?6:SEGMENTS*BANDS[id];
-    assert.equal(vertices.length,quads*4*STRIDE,'vertices of '+id);
+    assert.equal(vertices.length,(id===10?24:BANDS[id]*(SEGMENTS+1)*2)*STRIDE,'vertices of '+id);
     assert.equal(indices.length,quads*6,'indices of '+id);
-    assert.deepEqual(actual(vertices),expected(id,vertices),'UVs of '+id);
+    checkCorners(id,vertices,indices);
   }
 });
 
@@ -66,11 +67,12 @@ test('the lathe seam reaches u=1 instead of wrapping back to zero',()=>{
   for(const id of Object.keys(BANDS).map(Number)){
     const uv=actual(shapes.get(id).vertices);
     for(let band=0;band<BANDS[id];band++){
-      const last=(band*SEGMENTS+SEGMENTS-1)*8;
-      assert.equal(uv[band*SEGMENTS*8],0);
+      const first=band*(SEGMENTS+1)*4;
+      const last=first+SEGMENTS*4;
+      assert.equal(uv[first],0);
       assert.equal(uv[last+2],1);
-      assert.equal(uv[last+4],1);
-      assert.equal(uv[last],Math.fround(47/48));
+      assert.equal(uv[last],1);
+      assert.equal(uv[last-4],Math.fround(47/48));
     }
   }
 });

@@ -8,41 +8,41 @@ struct Section { r: f32; z: f32 }
 func at(r: f32, z: f32) -> Section { return Section { r: r, z: z } }
 
 func lathe(s: edit[scene.Writer], id: u32, profile: view[]Section) -> Result[(),scene.Error] {
-    var verts: [2048]scene.Vertex = zero()
-    var uvs: [2048]scene.Vec2 = zero()
-    var indices: [3072]u32 = zero()
+    // Each of up to ten bands has 49 vertex pairs. Adjacent quads
+    // share a pair, but the UV seam and sharp profile edges stay split.
+    if len(profile) < 2usize { return Err(scene.Error.Invalid) }
+    if len(profile) > 11usize { return Err(scene.Error.Capacity) }
+    var verts: [980]scene.Vertex = zero()
+    var uvs: [980]scene.Vec2 = zero()
+    var indices: [2880]u32 = zero()
+    h := 0usize
     k := 0usize
     for j in 1usize..len(profile) {
         a := profile[j-1usize]
         b := profile[j]
         x := 1.0f32
         y := 0.0f32
-        for i in 0usize..48usize {
-            u := x*0.99144486f32-y*0.13052619f32
-            v := y*0.99144486f32+x*0.13052619f32
+        for i in 0usize..49usize {
             n := scene.normalized(scene.xyz(x*(b.z-a.z),y*(b.z-a.z),a.r-b.r))
-            m := scene.normalized(scene.xyz(u*(b.z-a.z),v*(b.z-a.z),a.r-b.r))
-            h := k*4usize
             verts[h] = scene.vertex(scene.xyz(x*a.r,y*a.r,a.z),n)
-            verts[h+1usize] = scene.vertex(scene.xyz(u*a.r,v*a.r,a.z),m)
-            verts[h+2usize] = scene.vertex(scene.xyz(u*b.r,v*b.r,b.z),m)
-            verts[h+3usize] = scene.vertex(scene.xyz(x*b.r,y*b.r,b.z),n)
-            left := f32(i)/48.0f32
-            right := f32(i+1usize)/48.0f32
-            uvs[h] = scene.vec2(left,a.z+0.5f32)
-            uvs[h+1usize] = scene.vec2(right,a.z+0.5f32)
-            uvs[h+2usize] = scene.vec2(right,b.z+0.5f32)
-            uvs[h+3usize] = scene.vec2(left,b.z+0.5f32)
-            for t in 0usize..6usize {
-                corners := [0u32,1u32,2u32,0u32,2u32,3u32]
-                indices[k*6usize+t] = u32(h)+corners[t]
+            verts[h+1usize] = scene.vertex(scene.xyz(x*b.r,y*b.r,b.z),n)
+            t := f32(i)/48.0f32
+            uvs[h] = scene.vec2(t,a.z+0.5f32)
+            uvs[h+1usize] = scene.vec2(t,b.z+0.5f32)
+            if i < 48usize {
+                corners := [0u32,2u32,3u32,0u32,3u32,1u32]
+                for corner in corners {
+                    indices[k] = u32(h)+corner
+                    k = k+1usize
+                }
+                u := x*0.99144486f32-y*0.13052619f32
+                y = y*0.99144486f32+x*0.13052619f32
+                x = u
             }
-            k = k+1usize
-            x = u
-            y = v
+            h = h+2usize
         }
     }
-    return s.indexed_uv(scene.geometry(id),verts[:k*4usize],indices[:k*6usize],uvs[:k*4usize])
+    return s.indexed_uv(scene.geometry(id),verts[:h],indices[:k],uvs[:h])
 }
 
 // A unit box textured by projecting every face along local Z, which keeps

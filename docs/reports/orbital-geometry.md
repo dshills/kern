@@ -61,3 +61,24 @@ establish an FPS improvement. The static validation saving is approximately
 0.05 ms per frame. A replacement renderer should justify its complexity
 by measuring startup, CPU submission, GPU time and visual fidelity on
 identical flight data, including the shadows and materials.
+
+## Moving texture coordinates into Kern
+
+Previously the material setup reconstructed UVs from the vertex number
+and assumed four unique vertices per quad. Scene opcode 13 now carries
+interleaved position, normal and UV values. This freed the Kern lathe to
+share the two vertices at each angular boundary inside a profile band.
+The two ends of a turn remain distinct because their U values differ.
+Adjacent profile bands also remain separate to preserve hard edges.
+
+| Mesh layout | Vertices including box | Setup bytes |
+|---|---:|---:|
+| Original, UVs inferred by the host | 6,552 | 279,680 |
+| Explicit UVs, four vertices per quad | 6,552 | 332,096 |
+| Explicit UVs, shared pairs | 3,356 | 229,824 |
+
+Expanding each index into all eight attributes produced identical triangle
+streams before and after vertex sharing in the release wasm32 build.
+The UV tests check the original mapping in draw order and compare the
+wasm32 and wasm64 geometry. These counts refer to the mesh library,
+before instancing. The rendered triangle count is unchanged.
