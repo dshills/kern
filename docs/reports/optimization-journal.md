@@ -4132,3 +4132,34 @@ No freeze instructions were added in this series. Medians in ms.
 Parameters alone lost all 24 chained pairs, even with a three- or
 six-load cap. Single-load parameters gave little benefit. The generated
 slowdown can occur without freeze. Keep current storage and codegen.
+
+## 2027-01-01 · Check isolated function additions and deletions
+
+A top-level function insertion shifts later syntax nodes. Rebuild the
+declaration index and type headers and check the entire edited file.
+Skip other bodies only after a successful cached check, with one changed
+file, an exact match outside the function and trailing whitespace, and
+no mention of its name in any other file. Even a comment can cause a
+conservative miss. Budget and instance-sensitive programs still fall
+back. This does not reuse a stale declaration index or affect codegen.
+
+Ran bench/dev/selfhost_check_edits.py for ten alternating pairs per
+project against the prior release-mode stage 3. Median wall time in ms
+for adding a function. Every edit and revert compared diagnostics.
+Reverts are excluded from the timings.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 4.04 → 1.36 | 4.32 → 1.69 |
+| Forge | 3.41 → 1.13 | 3.69 → 1.43 |
+| kcache | 3.55 → 3.48 | 3.73 → 3.74 |
+| Compiler | 47.14 → 8.12 | 46.06 → 8.81 |
+
+All pairs improved except on kcache, where timings were mixed. Compiler
+body edits remained near 0.39 ms on Linux and 1.27 ms on M4. Rebuilding
+headers still leaves compiler function additions above the 5 ms goal.
+
+Both hosts passed the self-hosted debug suite (204 tests) and the Go
+TestSelfhostDev group. A new differential case checks failed insertions,
+repairs, edits after node renumbering and deletion of an imported function
+against fresh checks.

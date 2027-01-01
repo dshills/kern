@@ -417,3 +417,28 @@ func test_dev_invalidation() {
         None => expect(false)
     }
 }
+
+func check_isolated(before: view[]u8, after: view[]u8, other: view[]u8, expected: bool) {
+    g := new_graph()
+    g.prior.push(Some(dev_unit(before)))
+    g.prior.push(None)
+    g.files.push(dev_unit(after))
+    g.files.push(dev_unit(other))
+    g.reused = 1usize
+    expect(g.isolated_function() == expected)
+    expect(!g.files.get(0usize).partial)
+    expect(g.files.get(1usize).partial == expected)
+}
+
+func test_isolated_function() {
+    a := str.String.from("module app\nfunc tail() {}\n")
+    b := str.String.from("module app\nfunc helper() {}\n\nfunc tail() {}\n")
+    other := str.String.from("module app\nfunc caller() { tail() }\n")
+    check_isolated(a.as_view(), b.as_view(), other.as_view(), true)
+    check_isolated(b.as_view(), a.as_view(), other.as_view(), true)
+    check_isolated(b.as_view(), a.as_view(), "module app\nfunc caller() { helper() }\n", false)
+    check_isolated(a.as_view(), b.as_view(), "module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\n", false)
+    check_isolated(a.as_view(), "module app\nfunc helper() {}\nfunc tail() { helper() }\n", other.as_view(), false)
+    check_isolated(a.as_view(), "module app\nstruct Helper {}\nfunc tail() {}\n", other.as_view(), false)
+    check_isolated(a.as_view(), "module app\nbudget { bounds_checks 0 }\nfunc helper() {}\nfunc tail() {}\n", other.as_view(), false)
+}

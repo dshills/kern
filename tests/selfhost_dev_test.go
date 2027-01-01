@@ -1099,3 +1099,36 @@ func TestSelfhostDevLargeImportRerun(t *testing.T) {
 	part(53, "parts", "1u64")
 	expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
 }
+
+func TestSelfhostDevFunctionChanges(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	const tail = "func Tail() -> u64 { return 1u64 }\n"
+	const helper = "func Helper() -> u64 { return Tail() }\n"
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const caller = "module app\nimport \"lib\"\nfunc caller() -> u64 { return lib.Tail() }\n"
+	write("app.kern", caller)
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(source string, status int) {
+		t.Helper()
+		write("lib/lib.kern", "module lib\n"+source)
+		r := dev("check")
+		ref := run(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, ref) {
+			t.Fatalf("session %+v, clean %+v", r.Diagnostics, ref)
+		}
+	}
+	check(tail, 0)
+	check("func Helper() { missing() }\n"+tail, 2)
+	check(helper+tail, 0)
+	check(helper+strings.Replace(tail, "1u64", "false", 1), 2)
+	check(tail, 0)
+	check(helper+tail, 0)
+	write("app.kern", strings.Replace(caller, "Tail()", "Helper()", 1))
+	check(helper+tail, 0)
+	check(tail, 2)
+	check(helper+tail, 0)
+	check(strings.Replace(helper, "Tail()", "false", 1)+tail, 2)
+}

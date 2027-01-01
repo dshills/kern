@@ -312,8 +312,17 @@ impl DevSession {
         same := eligible && c.unchanged()
         // Target availability checks lower unchanged callers too. A partial
         // check would leave those bodies without type facts.
-        partial := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize &&
-            !c.graph.freestanding && !wasm_target(c.graph.codegen_target.as_view()) && c.graph.can_recheck(c.names, c.initializers)
+        can_skip := !same && eligible && c.action.equals("check") && c.graph.allowed.len() == 0usize &&
+            !c.graph.freestanding && !wasm_target(c.graph.codegen_target.as_view())
+        partial := can_skip && c.graph.can_recheck(c.names, c.initializers)
+        // A declaration edit needs fresh signatures and a new cache.
+        // Only suppress unrelated bodies on a previously checked graph.
+        if can_skip && !partial {
+            match self.check_cache {
+                Some(cache) => { isolated := c.graph.isolated_function() }
+                None => {}
+            }
+        }
         if !partial { c.names.clear(); c.initializers.clear() }
         if !same { self.current = false }
         self.valid = false

@@ -220,3 +220,80 @@ impl Graph {
         return true
     }
 }
+
+// A single top-level function can move every later node in its file.
+// Compare the bytes outside it, allowing only trailing whitespace in
+// the insertion. Never reuse the old declaration index for this edit.
+func extra_function(more: view[Unit], less: view[Unit]) -> usize {
+    a := more.ast.declarations()
+    b := less.ast.declarations()
+    if more.ast.child_count(a) != less.ast.child_count(b) + 1usize { return 0usize }
+    size := len(more.ast.source())
+    base := len(less.ast.source())
+    if size <= base { return 0usize }
+    for i in 0usize..more.ast.child_count(a) {
+        n := more.ast.child(a, i)
+        if i < less.ast.child_count(b) {
+            m := less.ast.child(b, i)
+            if more.ast.kind(n) == less.ast.kind(m) && str.equal(more.ast.spelling(n), less.ast.spelling(m)) { continue }
+        }
+        if more.ast.kind(n) != syntax.N_FUNC || more.ast.child(n, 5usize) == 0usize ||
+            more.ast.child(n, 6usize) != 0usize || len(more.ast.second(n)) != 0usize { return 0usize }
+        start := more.ast.start(n)
+        if start > base { return 0usize }
+        stop := start + (size - base)
+        if more.ast.end(n) > stop || !str.equal(more.ast.source()[0usize:start], less.ast.source()[0usize:start]) ||
+            !str.equal(more.ast.source()[stop:], less.ast.source()[start:]) { return 0usize }
+        for j in more.ast.end(n)..stop {
+            if !str.is_space(more.ast.source()[j]) { return 0usize }
+        }
+        return n
+    }
+    return 0usize
+}
+
+impl Graph {
+    // Any mention in another file could be a caller or a shadowed
+    // binding. A substring hit costs a full check, never a missed use.
+    func isolated_name(view self, file: usize, name: view[]u8) -> bool {
+        for i in 0usize..self.files.len() {
+            if i == file { continue }
+            match str.find(self.files.get(i).ast.source(), name) {
+                Some(at) => return false
+                None => {}
+            }
+        }
+        return true
+    }
+
+    func isolated_function(edit self) -> bool {
+        if self.files.len() != self.prior.len() || self.reused + 1usize != self.files.len() { return false }
+        name := str.String.new()
+        changed := self.files.len()
+        instances := false
+        for i in 0usize..self.files.len() {
+            if !self.files.get(i).standard && (!self.files.at(i).dev_meta(instances) || instances) { return false }
+            match self.prior.get(i) {
+                Some(old) => {
+                    if changed != self.files.len() { return false }
+                    changed = i
+                    with f := self.files.get(i) {
+                        if old.standard || f.standard || !old.path.equals(f.path.as_view()) { return false }
+                        added := extra_function(f, old)
+                        if added != 0usize {
+                            name.push_str(f.ast.spelling(added))
+                        } else {
+                            removed := extra_function(old, f)
+                            if removed == 0usize { return false }
+                            name.push_str(old.ast.spelling(removed))
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if changed == self.files.len() || !self.isolated_name(changed, name.as_view()) { return false }
+        for i in 0usize..self.files.len() { self.files.at(i).partial = i != changed }
+        return true
+    }
+}
