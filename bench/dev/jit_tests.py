@@ -62,6 +62,27 @@ WORKLOADS = {
     "traps-16": suite(16, "//! expect: trap explicit\n", "", "expect(value() == 0u64)"),
     "props-4x25": suite(4, "//! prop: cases=25\n", "x: u16"),
 }
+DEFAULT_WORKLOADS = list(WORKLOADS)
+WORKLOADS.update({f"tests-{n}": suite(n) for n in (1, 2, 8, 16, 32)})
+TEST_COUNTS = {"krg-all": 12, "traps-16": 16, "selfhost": 1}
+PROPERTY_COUNTS = {"properties": (1, 100), "property_lab": (5, 400), "props-4x25": (4, 100)}
+
+
+def check_counts(name, result):
+    """Equal replies can still mean both engines omitted the same tests."""
+    tests = result["tests"]
+    if name == "krg":
+        total = tests["pass"] + tests["fail"] + result.get("omitted", 0)
+        if total != TEST_COUNTS["krg-all"]:
+            raise RuntimeError(f"krg: incomplete affected-test accounting: {result}")
+    elif name in PROPERTY_COUNTS:
+        counts = (tests["pass"], result["property_cases"])
+        if counts != PROPERTY_COUNTS[name]:
+            raise RuntimeError(f"{name}: unexpected test or case count: {result}")
+    else:
+        count = int(name[6:]) if name.startswith("tests-") else TEST_COUNTS[name]
+        if tests["pass"] != count:
+            raise RuntimeError(f"{name}: expected {count} passing tests: {result}")
 
 
 def normal(value):
@@ -115,6 +136,7 @@ def measure(args, name, writer):
                         edit(args.seed + 8 * i + 2 * k + ENGINES.index(engine), phase)
                     # The first request has nothing to compare with.
                     ns, replies[engine] = request(proc, engine, phase)
+                    check_counts(name, replies[engine]["result"])
                     if i:
                         tests = replies[engine]["result"]["tests"]
                         writer.writerow([name, engine, phase, i, ns, tests["pass"], tests["fail"]])
@@ -138,7 +160,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
-    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=DEFAULT_WORKLOADS)
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--seed", type=int, default=100000)
     args = parser.parse_args()

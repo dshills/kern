@@ -21,13 +21,11 @@ import subprocess
 import tempfile
 import time
 
-from jit_tests import ROOT, WORKLOADS, normal, request
+from jit_tests import ROOT, WORKLOADS, check_counts, normal, request
 
 
-# Unmodified example projects. Check counts as well as verdicts so a
-# regression that silently omits generated cases cannot look faster.
+# Unmodified example projects.
 EXAMPLES = ("properties", "property_lab")
-PROPERTY_COUNTS = {"properties": (1, 100), "property_lab": (5, 400), "props-4x25": (4, 100)}
 
 
 def session(args, name, compiler, runner, enabled, root):
@@ -66,13 +64,7 @@ def session(args, name, compiler, runner, enabled, root):
                         # The first request in an unedited project builds its image.
                         first = (args.rerun_only or not phases) and i == 0
                         ns, reply = request(proc, args.engine, "edit" if first else phase)
-                        if name == "selfhost" and reply["result"]["tests"]["pass"] != 1:
-                            raise RuntimeError(f"expected one compiler test: {reply}")
-                        if name in PROPERTY_COUNTS:
-                            result = reply["result"]
-                            counts = (result["tests"]["pass"], result["property_cases"])
-                            if counts != PROPERTY_COUNTS[name]:
-                                raise RuntimeError(f"{name}: unexpected test or case count: {reply}")
+                        check_counts(name, reply["result"])
                         replies.append(reply)
                         if i >= 2:
                             samples[phase].append(ns / 1e6)

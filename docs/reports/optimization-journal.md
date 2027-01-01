@@ -3717,3 +3717,28 @@ was clean. The dev/JIT filter passed 86 top-level tests on Mac and
 checked the series protocol, repeated the worker tests twice, ran
 golangci-lint on tests, and verified 100 cases twice through the refreshed
 local kern-dev-jit launcher with reuse only on the second request.
+
+### Retain the prewarmed JIT threshold for small suites
+
+Compared ed955a41's policy with linked workers starting at one ordinary
+test, using the same installed runner and LLVM worker on a loaded M4 Pro.
+Four alternating blocks of ten pairs, medians in ms. Two-test reruns
+improved 3.17 → 2.21 (36/40). One test took 5.78 → 6.67 (19/40),
+four took 5.87 → 6.31 (23/40) and eight took 5.73 → 7.96 (15/40).
+At eight, edits took 7.40 → 11.60 (10/40). No consistent win at 16.
+A separate 32-pair run with four tests gave 3.57 → 3.36 on reruns
+but 5.44 → 5.67 on edits. These observations are load-sensitive.
+
+A second scratch compiler started linking at two tests and capped
+small suites below 16 jobs at half the requested parallelism, rounded
+up. Four-test edits took 9.94 → 12.14 (13/32) and eight took 9.76 →
+14.69 (7/32). Full krg repair took 29.46 → 44.32 (9/32). Excluded the
+final affected-krg run because a separate smoke check overlapped it.
+Discarded both policies. A quiet Apple silicon check is still needed.
+
+Reproduce the size sweep with bench/dev/jit_standby.py and
+`--workloads tests-1 tests-2 tests-4 tests-8 tests-16 tests-32 tests-64`.
+The native/JIT and standby drivers now check expected counts as well as
+comparing replies. The affected krg case includes omitted tests in its
+total. A one-round Mac correctness run passed all seven sizes, krg,
+krg-all, traps-16 and props-4x25. No timing claim from that smoke run.
