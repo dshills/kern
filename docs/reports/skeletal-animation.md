@@ -296,3 +296,13 @@ in the comparison views. A soft seam remains between the shoulder and
 the separate torso shell. Across 781 poses the left and right shoulder
 ridges peaked at 28.7 and 28.3 mm. The rebuilt CPU and PAL1 variants
 passed the Wildlife render comparison on WebGL 2 and WebGPU in Chrome 159.
+
+The direct CPU Wildlife test passed on the revised mesh in Chrome 159.
+It exercised both forced backends, automatic WebGPU and startup fallback
+to WebGL 2. A fresh renderer redrew the committed stride after device or
+context loss with matching pixels and picks.
+
+The [Safari smoke runner](../../tests/skeletal-animation/safari/README.md)
+could start SafariDriver, but desktop Safari refused session creation
+because remote automation was disabled. No Safari rendering result is
+available. The browser settings were left unchanged.
