@@ -3944,3 +3944,19 @@ passed 202 tests each. The helper passed on macOS as well. Compiler
 integration remains Linux x86-64 only. The debug median clears 100 ms
 under these conditions with little headroom. Cold runtime, the locked
 LLVM version and other architectures need separate measurements.
+
+### Empty runtime cache and Darwin follow-up
+
+Repeated the Linux comparison with a new XDG_CACHE_HOME per build,
+checking for a runtime object and running each output. After two warmup
+pairs, 12 alternating pairs gave generated 145.24 → 141.17 ms (12 wins),
+krg 107.12 → 106.60 (8), kawk 115.88 → 113.91 (10), and ksort demo
+100.16 → 97.49 (12). This empties the Kern cache only. Building runtime
+support still keeps three cases over 100 ms.
+
+Tried the same worker in an isolated M4 Pro build via the Mach-O link
+path. Confirmed a 14-unit worker invocation on the generated input.
+After two warmups, 14 alternating warm-runtime pairs with matching
+stdout gave generated 132.52 → 124.64 ms (7 wins), krg 89.91 → 91.42
+(3), kawk 118.19 → 115.11 (8) and ksort -r 91.63 → 86.25 (6).
+The lower medians were inconsistent within pairs. Leave Darwin unchanged.
