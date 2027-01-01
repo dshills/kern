@@ -384,10 +384,10 @@ impl Function {
             ref(o, ", i64 %bytes", i)
             o.push_str(", i1 false)\n")
         } else {
-            o.push_str("\n  store ")
-            if op == VecPush { value(o, elem, s.y) } else { value(o, elem, s.z) }
-            ref(o, ", ptr %dst", i)
             o.push(10u8)
+            arg := s.y
+            if op == VecResize { arg = s.z }
+            self.heap_store(o, layouts, arg, "%dst", i, narrow)
         }
         if op == VecResize {
             ref(o, "  %next", i)

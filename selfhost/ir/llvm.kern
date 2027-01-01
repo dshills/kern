@@ -92,9 +92,9 @@ impl Function {
         for s in self.code.as_view() {
             mask := result_fields(s.op)
             if mask == 8usize { omit.clear(); return omit }
-            if (mask & 1usize) != 0usize { with bit := omit.at(s.x) { bit = false } }
-            if (mask & 2usize) != 0usize && !whole_store(s) { with bit := omit.at(s.y) { bit = false } }
-            if (mask & 4usize) != 0usize { with bit := omit.at(s.z) { bit = false } }
+            if (mask & 1usize) != 0usize && s.op != BoxNew { with bit := omit.at(s.x) { bit = false } }
+            if (mask & 2usize) != 0usize && !whole_store(s) && s.op != VecPush { with bit := omit.at(s.y) { bit = false } }
+            if (mask & 4usize) != 0usize && s.op != VecResize { with bit := omit.at(s.z) { bit = false } }
             args := arg_range(s)
             for j in 0usize..args[1usize] {
                 with bit := omit.at(self.Args.as_view()[args[0usize] + j]) { bit = false }
@@ -204,7 +204,7 @@ impl Function {
         if op >= SysNew && op <= SysFree { self.system_op(o, id, i, s, unaligned, rel.loc); return }
         if op == BoxBuild { self.box_build_call(o, id, i, s); return }
         if op == ArrayClone { array_clone(o, i, s, layouts.get(s.ty - Aggregate)); return }
-        if op == OutAddr { self.memory(o, i, s, layouts, unaligned, rel); return }
+        if op == OutAddr { self.memory(o, i, s, layouts, unaligned, narrow, rel); return }
         if op == InitOut { self.init_output(o, i, s, layouts, unaligned); return }
         if op == OutReady { return }
         if op == AccessPart {
@@ -250,7 +250,7 @@ impl Function {
         if op == VecRemovePrefix || op == VecPop || (op >= VecNew && op <= VecResize) { self.vector_op(o, i, s, layouts, unaligned, options, rel); return }
         if op >= BitAnd && op <= Truncate { self.integer(o, i, s, rel); return }
         if op >= Variant && op <= Unpack { self.tagged_op(o, i, s, layouts, unaligned); return }
-        if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned, rel); return }
+        if op >= Construct && op <= Exchange { self.memory(o, i, s, layouts, unaligned, narrow, rel); return }
         if op == Label { ref(o, "b", s.x); o.push_str(":\n"); return }
         if (op == Eq || op == Ne) && self.code.as_view()[s.x].ty >= Aggregate {
             ty := self.code.as_view()[s.x].ty

@@ -14,7 +14,25 @@ func result_name(o: edit[str.String], i: usize) {
 }
 
 impl Function {
-    func memory(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, rel: RelSite) {
+    // Fill the allocated payload only after a successful allocation or
+    // reserve. A whole aggregate store expands element by element at -O0.
+    func heap_store(view self, o: edit[str.String], layouts: view[Vec[Layout]], arg: usize, dest: view[]u8, i: usize, narrow: bool) {
+        src := self.code.as_view()[arg]
+        if src.op == Zero && zero_in_memory(layouts, src.ty) {
+            word_text(o, narrow, "  call void @llvm.memset.p0.", "(ptr ")
+            ref(o, dest, i)
+            word_ref(o, narrow, ", i8 0, ", " ", representation(layouts, src.ty).Size)
+            o.push_str(", i1 false)\n")
+        } else {
+            o.push_str("  store ")
+            value(o, src.ty, arg)
+            o.push_str(", ptr ")
+            ref(o, dest, i)
+            o.push(10u8)
+        }
+    }
+
+    func memory(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], unaligned: bool, narrow: bool, rel: RelSite) {
         op := s.op
         if op == Zero || (op == Construct && s.y == 0usize) {
             result_name(o, i)
@@ -93,10 +111,7 @@ impl Function {
             site_values_rel(o, self.trap_file(s), s.at, rel)
             o.push_str(")\n")
             if representation(layouts, ty).Size != 0usize {
-                o.push_str("  store ")
-                value(o, ty, s.x)
-                ref(o, ", ptr %box", i)
-                o.push(10u8)
+                self.heap_store(o, layouts, s.x, "%box", i, narrow)
             }
             result_name(o, i)
             ref(o, "insertvalue %t", s.ty)

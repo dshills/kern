@@ -7258,3 +7258,45 @@ Independent 11-round realworld.py run after the checker changes through
 fail/repair 9.40/9.28 ms. Generated debug/release took 97.36/258.02 ms
 vs Go 213.13/411.31. The direct batch result does not establish a
 generated build below 250 ms.
+
+### Large zeroed elements and Flange
+
+The Go backend now forwards single-read immutable library arguments
+and reuses storage for large zero arguments across calls. Simultaneous
+arguments keep separate addresses. At e7496676 all eight original
+Flange native tests from 9e628b2c passed on M4 and Linux without a stack
+override. A whole element must still fit on the caller stack. Allocation
+failure preserved length and the destructor probe returned 42/33/0/22/11
+on both hosts with zero live allocations.
+
+The self-hosted emitter now fills large zero values in place after
+successful allocation or growth. Two Vec.push calls with a zeroed
+4,096-word record previously emitted thousands of individual stores
+at -O0. Eight alternating debug builds after one warmup, median ms,
+went from 202.65 to 42.47 on Linux and 287.39 to 117.77 on M4.
+All pairs favored the change and ran the executable. A separate
+700,000-word element passed single and repeated pushes and Box.new in
+debug, DWARF debug and release on both hosts. Both passed 238 internal
+release tests. These are large-aggregate workloads only.
+
+### Runtime recheck and experiments held out
+
+Linux Ryzen 7 9800X3D with the self-hosted compiler through 09f988f4,
+seven rotating rounds, Clang 18.1.3 vs the 23.1.4 lock. All 13 checksum
+groups agreed. Equal-weight Kern/C throughput was 1.508× (paired 95%
+interval 1.499–1.517). The lowest individual lower bound was 0.92.
+
+| Release throughput, Mops/s | Kern | Go | Rattle | Paired Kern/Rattle 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Thread pool | 72.8 | 43.1 | 83.8 | 0.856–0.883 |
+| Locked map | 95.7 | 42.5 | 113.0 | 0.840–0.854 |
+| Lock-free queue | 1205.7 | 594.7 | 1149.9 | 1.026–1.071 |
+
+Rattle checkout 3237c1496bb7, --unproved -O3. Pool p99 was 2306 ns vs
+Go 830 and Rattle 3873. Reusing the cached pthread identity on the
+mutex slow path in scratch gave 13.668 to 13.661 ms pool (35/60) and
+42.241 to 42.088 ms map (44/60). Too small to adopt.
+
+An isolated Linux GNU ld trace measured 24.79 ms generated and 20.44 ms
+krg from execve to exit_group, including tracing overhead. Both link
+plans already overlap codegen. No new linker flags adopted.

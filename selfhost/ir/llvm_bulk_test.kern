@@ -351,3 +351,50 @@ func test_bulk_dense_record() {
         }
     }
 }
+
+func test_bulk_heap_zero() {
+    p := New()
+    p.Files.push(Source("demo.kern", "func main() {}"))
+    array := NewLayout(Fixed, "bytes", 4096usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(p.Layouts)
+    p.Layouts.push(array)
+    vec := NewLayout(Vector, "vec", 0usize, true)
+    vec.Fields.push(Aggregate)
+    vec.ABI = vec.measure(p.Layouts)
+    p.Layouts.push(vec)
+    box := NewLayout(Heap, "box", 1usize, true)
+    box.Fields.push(Aggregate)
+    box.ABI = box.measure(p.Layouts)
+    p.Layouts.push(box)
+
+    at := zero[Span]()
+    fn := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+    vt := Aggregate + 1usize
+    bt := Aggregate + 2usize
+    v := fn.slot(1usize, vt)
+    b := fn.slot(2usize, bt)
+    first := fn.label()
+    fn.start(first, at)
+    fresh := fn.emit(Op(VecNew, vt, 0usize, 0usize, 0usize, at))
+    fn.effect(Store, v, fresh, 0usize, at)
+    ptr := fn.emit(Op(SlotAddr, vt, v, 0usize, 0usize, at))
+    bytes := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+    fn.effect(VecPush, ptr, bytes, 0usize, at)
+    count := fn.literal(U64, 2u64, false, at)
+    fn.effect(VecResize, ptr, count, bytes, at)
+    made := fn.emit(Op(BoxNew, bt, bytes, 0usize, 0usize, at))
+    fn.effect(Store, b, made, 0usize, at)
+    fn.effect(Drop, b, 0usize, 0usize, at)
+    fn.effect(Drop, v, 0usize, 0usize, at)
+    fn.effect(Return, 0usize, 0usize, 0usize, at)
+    p.Funcs.push(fn)
+    p.Entry = 0usize
+
+    text := bulk_text(p, zero[HostedCode]())
+    expect(bulk_has(text, "@llvm.memset.p0.i64(ptr %dst5, i8 0, i64 4096"))
+    expect(bulk_has(text, "@llvm.memset.p0.i64(ptr %dst7, i8 0, i64 4096"))
+    expect(bulk_has(text, "@llvm.memset.p0.i64(ptr %box8, i8 0, i64 4096"))
+    expect(!bulk_has(text, "freeze %t12"))
+    expect(!bulk_has(text, "store %t12"))
+}
