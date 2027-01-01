@@ -159,3 +159,5 @@ GPU skinning, renderer preflight, and display costs must be measured
 separately.
 
 See [frame preflight and shadow fitting](PREFLIGHT.md) for CPU costs beyond transport.
+
+The [paired Chrome benchmark](browser/README.md) extends timing through observed GPU completion on WebGPU and WebGL 2.
