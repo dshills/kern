@@ -1,0 +1,115 @@
+module dirty
+
+const capacity: usize = 8usize
+
+struct Span { lo: usize; hi: usize }
+struct Plan {
+    count: usize
+    covered: usize
+    spans: [8]Span
+}
+
+func full(p: edit[Plan], n: usize) {
+    p.count = 1usize
+    p.covered = n
+    p.spans[0usize] = Span { lo: 0usize, hi: n }
+}
+
+// Sorted, disjoint half-open runs. Adding one index can bridge at most two.
+func mark(p: edit[Plan], i: usize, n: usize) {
+    if p.covered == n { return }
+    j := 0usize
+    while j < p.count && p.spans[j].hi < i { j = j + 1usize }
+    if j < p.count && p.spans[j].lo <= i && i < p.spans[j].hi { return }
+    p.covered = p.covered + 1usize
+    if p.covered * 2usize >= n {
+        full(p, n)
+        return
+    }
+    end := i + 1usize
+    if j < p.count && p.spans[j].hi == i {
+        p.spans[j].hi = end
+        if j + 1usize < p.count && p.spans[j + 1usize].lo == end {
+            p.spans[j].hi = p.spans[j + 1usize].hi
+            p.count = p.count - 1usize
+            for k in j + 1usize..p.count { p.spans[k] = p.spans[k + 1usize] }
+        }
+    } else if j < p.count && p.spans[j].lo == end {
+        p.spans[j].lo = i
+    } else if p.count == capacity {
+        full(p, n)
+    } else {
+        k := p.count
+        while k > j {
+            p.spans[k] = p.spans[k - 1usize]
+            k = k - 1usize
+        }
+        p.spans[j] = Span { lo: i, hi: end }
+        p.count = p.count + 1usize
+    }
+}
+
+extern "C" func plan_bytes() -> usize { return size_of[Plan]() }
+
+// The scanner sees changes in order, so it only needs to extend the last run.
+func scan(p: edit[Plan], words: view[]u32, previous: RawPtr[u32], n: usize) {
+    for i in 0usize..n {
+        at := i * 16usize
+        end := at + 16usize
+        while at < end && words[at] == read_word(previous, at) { at = at + 1usize }
+        if at == end { continue }
+        p.covered = p.covered + 1usize
+        if p.covered * 2usize >= n {
+            full(p, n)
+            return
+        }
+        if p.count > 0usize && p.spans[p.count - 1usize].hi == i {
+            p.spans[p.count - 1usize].hi = i + 1usize
+        } else {
+            if p.count == capacity {
+                full(p, n)
+                return
+            }
+            p.spans[p.count] = Span { lo: i, hi: i + 1usize }
+            p.count = p.count + 1usize
+        }
+    }
+}
+
+struct EditWord { offset: usize; bits: u32 }
+
+// Trusted benchmark host supplies disjoint, aligned regions and valid sizes.
+// A null previous pointer selects explicit tracking. Only publish after all edits.
+contract { requires "Aligned disjoint storage for one plan, n matrices of 16 words, count valid edits and optionally n previous matrices. Sizes fit wasm32." }
+func produce(plan: RawPtr[Plan], data: RawPtr[u32], n: usize, edits: RawPtr[EditWord], count: usize, previous: RawPtr[u32]) -> usize {
+    unsafe {
+        var p: Plan = zero()
+        if count > 0usize {
+            with words := ptr_edit_seq(data, n * 16usize) {
+                for j in 0usize..count {
+                    change := ptr_load(ptr_offset(edits, isize(j)))
+                    at := change.offset
+                    words[at] = change.bits
+                    if ptr_addr(previous) == 0usize { mark(p, at / 16usize, n) }
+                }
+            }
+        }
+        if ptr_addr(previous) != 0usize {
+            with current := ptr_view_seq(data, n * 16usize) {
+                scan(p, current, previous, n)
+            }
+        }
+        ptr_store(plan, p)
+        return p.count
+    }
+}
+
+// The host must meet produce's contract.
+extern "C" func frame(plan: RawPtr[Plan], data: RawPtr[u32], n: usize, edits: RawPtr[EditWord], count: usize, previous: RawPtr[u32]) -> usize {
+    return produce(plan, data, n, edits, count, previous)
+}
+
+contract { requires "at indexes a readable aligned word in the previous snapshot" }
+func read_word(previous: RawPtr[u32], at: usize) -> u32 {
+    unsafe { return ptr_load(ptr_offset(previous, isize(at))) }
+}
