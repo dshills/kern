@@ -14,7 +14,9 @@ against native Kern. The [worker benchmark](worker/README.md) measures how
 building the tree off the main thread affects responsiveness, time to first
 pick and query latency in Node. The [browser benchmark](browser/README.md)
 runs those four arrangements in Chrome and measures animation frame gaps
-while the tree is built, with drawing disabled.
+while the tree is built, with drawing disabled. The [rendered City Block
+benchmark](rendered/README.md) repeats the main-thread and worker builds
+during flight on WebGPU and WebGL 2.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 
