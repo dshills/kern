@@ -1,7 +1,9 @@
 # Profiles along paths (`std/sweep`)
 
 `std/sweep` moves a 2D profile along a 3D path and gives the surface it
-draws: rails, cables, pipes, gutters, roads and moldings. Paths are samples
+draws: rails, cables, pipes, gutters, roads and moldings. The profile can
+[change its size](#sizes-along-the-path) on the way, for ribs, horns and
+cones. Paths are samples
 of a [`std/spline`](spline.md) curve or plain points, open or closed.
 Profiles are [`linalg.Vec2`](linalg.md) points. The result has the vertex,
 texture coordinate and index types that
@@ -129,6 +131,86 @@ walking from its first point to its last. A road seen from above goes from
 
 Along the path the surface is always shaded smoothly.
 
+## Sizes along the path
+
+`sweep_scaled_into` takes one more slice after `path`: a scale for each
+frame. At station `i` the profile is `scales[i]` times as large as you drew
+it. This is an architectural rib, broad at its feet and slender at its crown:
+
+```kern
+module demo
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/sweep"
+
+func rib(vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[sweep.Size, sweep.ScaledError] {
+    var line: [37]geometry.Vec3 = zero()
+    var scales: [37]f64 = zero()
+    for i in 0usize..37usize {
+        turn := linalg.sin_cos(math.pi * (1.0f64 - f64(i) / 36.0f64))
+        line[i] = geometry.vec3(3.3f64 * turn.cos, 6.0f64 * turn.sin, 0.0f64)
+        scales[i] = 1.0f64 - 0.34f64 * turn.sin
+    }
+    var frames: [37]sweep.Frame = zero()
+    // the profile's y points away from the opening
+    match sweep.frames_from_points_into(line, false, Some(geometry.vec3(-1.0f64, 0.0f64, 0.0f64)), frames) {
+        Ok(path) => {
+            section := [
+                linalg.vec2(-0.4f64, -0.1f64), linalg.vec2(0.4f64, -0.1f64), linalg.vec2(0.4f64, 0.4f64),
+                linalg.vec2(0.2f64, 0.6f64), linalg.vec2(-0.2f64, 0.6f64), linalg.vec2(-0.4f64, 0.4f64)
+            ]
+            surface := sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: linalg.vec2(1.0f64, 1.0f64) }
+            var scratch: [18]u32 = zero()
+            return sweep.sweep_scaled_into(frames, path, scales, section, surface, scratch, vertices, uvs, indices)
+        }
+        Err(e) => return Err(sweep.ScaledError.Mesh(e))
+    }
+}
+
+func main() -> i32 {
+    var vertices: [456]scene.Vertex = zero()
+    var uvs: [456]scene.Vec2 = zero()
+    var indices: [1320]u32 = zero()
+    match rib(vertices, uvs, indices) {
+        Ok(made) => {
+            print_u64(u64(made.vertices))
+            print_str(" vertices, ")
+            print_u64(u64(made.indices / 3usize))
+            print_str(" triangles\n")
+        }
+        Err(e) => return 1i32
+    }
+    return 0i32
+}
+```
+
+```text
+456 vertices, 440 triangles
+```
+
+- **Scales.** Each is positive and finite. A scale of 0 is an error, so a
+  spike needs a small end and not a point. The profile grows about its
+  origin, which stays on the path. So draw a rib around the origin to taper
+  it evenly, or with one side on y = 0 to keep that side on the path.
+- **Between stations** the size changes evenly. `frames[i].distance` and
+  `path.length` help you to compute a taper that is even along the path when
+  the stations are not. Two stations close together make a shoulder.
+- **Closed paths** have one scale for each station too. The last station leads
+  back to the first, and the seam closes as it does without scales.
+- **Normals** lean with the taper, and on a straight cone they are exact.
+  Where the taper changes, the normal is halfway between those of the two
+  sides, because surfaces are smooth along the path. For a hard edge, end one
+  mesh there and start another.
+- **Caps** are as large as their ends, and flat.
+- **Textures** do not change: `u`, `v` and the cap textures are those of the
+  profile as you drew it, and `tile.y` is a length on that. A texture gets
+  narrower with the surface, and its seams still meet.
+
+Room, layout and indices are those of `sweep_into`, and scales of 1 give the
+same mesh.
+
 ## Storage
 
 All storage belongs to the caller. Longer slices are fine, and their old
@@ -188,7 +270,8 @@ The profile stands across the path. Three things follow:
 - On the inside of a bend, corners of the profile move slower than the
   path. If the bend is tighter than the profile is wide they move backwards,
   and the mesh would fold through itself. That is a `Folded` error, not a bad
-  mesh. Use a wider bend or a narrower profile.
+  mesh. Use a wider bend or a narrower profile. With scales the size at each
+  station counts, so a rib may be slender in a tight bend and broad elsewhere.
 - Where points turn sharply, the profile stands halfway, and the sides come
   closer together: a turn of 90 degrees leaves 0.71 of the width. Round the
   corner with a spline, which also looks better.
@@ -225,6 +308,14 @@ gives a mesh that does as well.
 | `OutOfRange(place)` | A vertex does not fit in `f32`. |
 | `Collapsed(place)` | The corner and the next one round to the same `f32` position. |
 | `Folded(place)` | Between the station and the next, the corner moves backwards or not at all. |
+
+`sweep_scaled_into` has an error type of its own, so that `Error` is as it was:
+
+| `ScaledError` | Meaning |
+| --- | --- |
+| `ScaleCount(n)` | `scales` must have `n` elements, one for each frame. |
+| `BadScale(i)` | The scale of station `i` is not positive and finite. |
+| `Mesh(error)` | Any error above, for the profile at its scaled size. `BadCorner(j)` is also a corner that does not fit in `f32` before it is scaled. |
 
 `place` has the `station` and the `corner`. `Collapsed`, and `Folded` on a
 straight path, usually mean coordinates too far from the origin: at the size

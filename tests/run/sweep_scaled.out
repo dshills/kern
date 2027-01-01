@@ -1,0 +1,62 @@
+0: -2000 -2000 0 | 0 -949 -316 | 0 0
+1: 2000 -2000 0 | 0 -949 -316 | 0 2000
+2: 2000 -2000 0 | 949 0 -316 | 0 2000
+3: 2000 2000 0 | 949 0 -316 | 0 4000
+4: 2000 2000 0 | 0 949 -316 | 0 4000
+5: -2000 2000 0 | 0 949 -316 | 0 6000
+6: -2000 2000 0 | -949 0 -316 | 0 6000
+7: -2000 -2000 0 | -949 0 -316 | 0 8000
+8: -1000 -1000 -3000 | 0 -949 -316 | 3000 0
+9: 1000 -1000 -3000 | 0 -949 -316 | 3000 2000
+10: 1000 -1000 -3000 | 949 0 -316 | 3000 2000
+11: 1000 1000 -3000 | 949 0 -316 | 3000 4000
+12: 1000 1000 -3000 | 0 949 -316 | 3000 4000
+13: -1000 1000 -3000 | 0 949 -316 | 3000 6000
+14: -1000 1000 -3000 | -949 0 -316 | 3000 6000
+15: -1000 -1000 -3000 | -949 0 -316 | 3000 8000
+16: -2000 -2000 0 | 0 0 1000 | -1000 -1000
+17: -2000 2000 0 | 0 0 1000 | -1000 1000
+18: 2000 2000 0 | 0 0 1000 | 1000 1000
+19: 2000 -2000 0 | 0 0 1000 | 1000 -1000
+20: -1000 -1000 -3000 | 0 0 -1000 | 1000 -1000
+21: -1000 1000 -3000 | 0 0 -1000 | 1000 1000
+22: 1000 1000 -3000 | 0 0 -1000 | -1000 1000
+23: 1000 -1000 -3000 | 0 0 -1000 | -1000 -1000
+0 8 9 0 9 1 2 10 11 2 11 3 4 12 13 4 13 5 6 14 15 6 15 7 17 16 19 19 18 17 21 23 20 23 21 22
+cone 120 276
+shoulder 168 420
+loop 200 576
+arch 608 1764
+good: ok
+few scales: ScaleCount 3
+no scales: ScaleCount 3
+many scales: ScaleCount 2
+nothing: TooFewStations 0
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+bad scale: BadScale 0
+bad scale: BadScale 1
+bad scale: BadScale 2
+room: VerticesTooSmall 32
+huge scale: OutOfRange 1 1
+tiny scale: ok
+lost scale: Collapsed 2 0
+large corners: BadCorner 1
+crossed: SelfContact 0 2
+loop: ok
+one wide station: Folded 3 1
+wide loop: Folded 0 1
+narrowed loop: ok

@@ -50,6 +50,7 @@ type sweepCase struct {
 	caps     bool
 	crease   float64
 	tile     [2]float64
+	scales   []float64 // one for each station, or empty for sweep_into
 
 	want   string  // an error, or empty
 	volume float64 // 0 if it is not known
@@ -83,7 +84,7 @@ func (c sweepCase) numbers() []float64 {
 	for _, p := range c.profile {
 		r = append(r, p[0], p[1])
 	}
-	return r
+	return append(r, c.scales...)
 }
 
 func sweepRing(n int, size float64) [][2]float64 {
@@ -345,9 +346,12 @@ func (mesh *sweepMesh) check(c sweepCase) error {
 		slices.Reverse(profile[1:])
 	}
 	place := func(i int, p [2]float64) (r [3]float32) {
-		f := mesh.frames[i%n]
+		f, scale := mesh.frames[i%n], 1.0
+		if c.scales != nil {
+			scale = c.scales[i%n]
+		}
 		for k := range r {
-			r[k] = float32(f[k] + f[6+k]*p[0] + f[9+k]*p[1])
+			r[k] = float32(f[k] + f[6+k]*p[0]*scale + f[9+k]*p[1]*scale)
 		}
 		return
 	}
