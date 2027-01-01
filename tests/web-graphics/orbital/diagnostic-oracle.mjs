@@ -14,6 +14,9 @@ export function createOracle(width, height, shade) {
   const {scene, camera} = view;
   const srgb = x => 255*(x <= .0031308 ? 12.92*x : 1.055*x**(1/2.4)-.055);
 
+  // The tender is node 1 and the station is node 3.
+  const vehicle = node => [1,3].find(id => view.get(id) === node.parent);
+
   function render() {
     // mountScene applies the same aspect and portrait zoom.
     camera.aspect = width/height;
@@ -32,6 +35,9 @@ export function createOracle(width, height, shade) {
     const color = new Float64Array(width*height*3);
     for (let i = 0; i < width*height; i++) color.set([.13*255,.17*255,.23*255],3*i);
     let surface = 0;
+    // What each pixel shows, for the shadow tests: its inputs to 'shade' and
+    // world position, and every surface's world triangles, from index 1.
+    const inputs = shade && new Array(width*height), surfaces = [undefined];
     const matrix = new T.Matrix4(), v = new T.Vector4(), n = new T.Vector3();
 
     function triangle(a, b, c, material) {
@@ -56,9 +62,11 @@ export function createOracle(width, height, shade) {
         const size = Math.hypot(...normal), dot = d => Math.max(0,normal[0]*d[0]+normal[1]*d[1]+normal[2]*d[2])/size;
         if (shade) {
           const scale = (v, size) => v.map(x => x/size);
-          color.set(shade({normal:scale(normal,size),view:scale(eye,Math.hypot(...eye)),albedo,
+          const input = {normal:scale(normal,size),view:scale(eye,Math.hypot(...eye)),albedo,
             metalness:material.metalness,roughness:material.roughness,ambient:ambient.toArray(),
-            suns:suns.map(sun => ({to:sun.to.toArray(),color:sun.color}))}).map(x => 255*x),3*i);
+            suns:suns.map(sun => ({to:sun.to.toArray(),color:sun.color}))};
+          inputs[i] = {...input,world:[0,1,2].map(k => at('world',k))};
+          color.set(shade(input).map(x => 255*x),3*i);
           continue;
         }
         const fill = .25*dot(eye)/Math.hypot(...eye), lit = suns.map(sun => dot(sun.to.toArray()));
@@ -100,12 +108,13 @@ export function createOracle(width, height, shade) {
           n.fromBufferAttribute(normal,i).applyMatrix3(normals).normalize();
           points.push({world,normal:n.toArray(),clip:v.applyMatrix4(viewProjection).toArray()});
         }
+        if (shade) surfaces.push({index,points:points.map(p => p.world),vehicle:vehicle(node),plume:node.material === view.get(32)});
         for (let i = 0; i < index.length; i += 3) {
           clipped([points[index[i]],points[index[i+1]],points[index[i+2]]],node.material);
         }
       }
     });
-    return {width,height,owner,color};
+    return {width,height,owner,color,inputs,surfaces};
   }
   return {apply:records => view.apply(records),render,dispose:() => view.dispose()};
 }

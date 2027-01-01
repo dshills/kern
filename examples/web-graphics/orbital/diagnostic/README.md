@@ -45,6 +45,33 @@ The mode uses the color, metalness and roughness already in the registry:
 translates it to WGSL so the two APIs cannot drift apart. There are no
 textures and no extra buffers or uploads.
 
+## Shadows
+
+With PBR shading on, choose **Shadows on** in the header or add `&shadows=1`:
+`?shading=pbr&shadows=1`, with either `renderer`. Shadows without PBR shading
+are an error. The other modes compile the same shaders as before.
+
+- The brightest directional light is the sun, and only it casts shadows.
+  Ambient light, reflections and the blue light that stands in for
+  planetshine still reach shaded surfaces.
+- [shadow.mjs](shadow.mjs) gives each vehicle one 2048×2048 layer of a depth
+  texture. The layer fits the vehicle and moves with it, so its texels stay
+  put on the hardware and shadow edges do not crawl in flight. A texel is
+  about 2.5 cm on the station and 5 mm on the tender.
+- A vehicle that covers part of another's layer from the sunny side is drawn
+  there too. In ORB1 the sun is nearly square to the docking axis, so the
+  vehicles hardly shade each other on a real approach.
+- Nine filtered samples soften each edge by about three texels. The real
+  blur grows with distance from the blocker, but this one does not.
+- Surfaces sample from slightly above themselves, by up to 2.8 texels at
+  grazing angles. This prevents false shadows and loses contact shadows
+  smaller than that.
+- Exhaust neither casts nor catches shadows, as in Orbital.
+
+Each frame adds 44 draw calls and 138,360 triangles while the vehicles' layers
+are apart, and up to 88 and 276,720 as they overlap. Nothing more is uploaded, and
+WebGPU's uniform write stays the same size. The depth texture takes 32 MiB.
+
 ## How it works
 
 [scene.mjs](scene.mjs) walks the registry and computes node transforms and
@@ -56,7 +83,7 @@ the flight session's shared [projection extension](../projection.mjs)
 with no duplicate Wasm instance and no per-frame memory growth. Each
 backend uploads each geometry and instance batch once and again only when
 its registry record changes. Each mesh or batch takes one instanced draw
-call, including exhaust cones too small to see. Ordinary frames update
+call, including exhaust cones too small to see. Shadows draw casters again. Ordinary frames update
 uniforms only. WebGPU sends them in a single buffer write. Both backends
 use conventional depth, so a near plane that is too close shows up in
 either one.
@@ -68,7 +95,8 @@ growing Wasm memory, and compare every pixel in six views at two sizes
 with an independent software rasterizer that takes its transforms and
 camera from the host's Three.js view. For PBR shading they compare the
 hardware with a separate double precision reference, and every pixel,
-including the sky, between the two APIs. They need Chrome with a WebGPU
+including the sky, between the two APIs. For shadows they trace sun rays
+through the host's triangles in double precision. They need Chrome with a WebGPU
 adapter, as described in the [host README](../../README.md).
 
 ## Camera math
@@ -90,8 +118,8 @@ and normal matrices.
 - By default, surfaces use the flat Kern material color with diffuse light
   from the scene's lights and a weak light at the eye. There is no
   roughness, metalness, reflection or sky without `?shading=pbr`.
-- Neither shading mode has textures, shadows or glows. With PBR shading,
-  sunlight still passes through hardware, and lamps do not emit light.
+- Neither shading mode has textures or glows, and lamps do not emit light.
+  Without `&shadows=1`, sunlight passes through hardware.
 - Exhaust cones are opaque and can hide the nozzle behind them.
 - There is no docking overlay, coast forecast, touch thruster or picking.
 - Model assets are unsupported. ORB1 does not use any.

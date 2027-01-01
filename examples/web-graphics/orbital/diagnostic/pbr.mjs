@@ -118,7 +118,7 @@ vec3 backdrop(vec3 ray) {
 
 // Each function header starts a line. Locals always have an initial value.
 const types = {float:'f32',uint:'u32',int:'i32',vec2:'vec2f',vec3:'vec3f'};
-const wgsl = source => source
+export const wgsl = source => source
   .replace(/^(\w+) (\w+)\((.*)\) \{/gm,(_,result,name,parameters) =>
     'fn '+name+'('+parameters.replace(/(\w+) (\w+)/g,'$2: $1')+') -> '+result+' {')
   .replace(/\b(float|uint|int|vec2|vec3) (\w+) = /g,'var $2: $1 = ')

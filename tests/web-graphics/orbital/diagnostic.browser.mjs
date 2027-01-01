@@ -3,10 +3,13 @@
 import test, {before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync, mkdirSync} from 'node:fs';
+import {collectShadows, MAP_SIZE} from '../../../examples/web-graphics/orbital/diagnostic/shadow.mjs';
+import {collectDraws, collectLights} from '../../../examples/web-graphics/orbital/diagnostic/scene.mjs';
 import {openScene} from '../../../examples/web-graphics/scene-session.mjs';
 import {openChrome} from '../../../examples/web-graphics/test/launch.mjs';
 import {createOracle, compare} from './diagnostic-oracle.mjs';
 import {shade} from './diagnostic-pbr-oracle.mjs';
+import {createSunTracer} from './diagnostic-shadow-oracle.mjs';
 
 const dist = new URL('../../../dist/web-graphics/orbital/diagnostic/',import.meta.url);
 const captures = new URL('captures/',dist);
@@ -41,6 +44,7 @@ function instrument() {
   watch(gl,'bufferData',(target,data) => { calls.uploads++; calls.bytes += data.byteLength; });
   watch(gl,'bufferSubData',(target,offset,data) => { calls.uploads++; calls.bytes += data.byteLength; });
   watch(gl,'createBuffer',() => { calls.buffers++; });
+  watch(gl,'createTexture',() => { calls.textures++; });
   if (!window.GPUDevice) return;
   const pass = GPURenderPassEncoder.prototype;
   watch(pass,'drawIndexed',(count,instances = 1) => drawn(count,instances));
@@ -98,11 +102,16 @@ async function openQuery(t, query, backend, width, height, ...scripts) {
   return {page,problems};
 }
 
-// Step and read in one task, before the browser may discard the image.
-async function advance(page, steps) {
-  const {data,summary} = await page.evaluate(steps => {
+// Step and read in one task, before the browser may discard the image. A pose
+// redraws the last step with the tender and the camera somewhere else.
+async function advance(page, steps, pose) {
+  const {data,summary} = await page.evaluate(([steps,pose]) => {
     let summary;
     for (const [delta,controls] of steps) summary = diagnostic.advance(delta,controls);
+    if (pose) {
+      const {objects} = diagnostic.session.registry, tender = {...objects.get(1),transform:pose.transform};
+      diagnostic.renderer.render({objects:new Map(objects).set(1,tender),camera:pose.camera});
+    }
     const canvas = document.querySelector('canvas'), {width:w,height:h} = canvas, {gl} = diagnostic.renderer;
     const pixels = new Uint8Array(w*h*4);
     if (gl) gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
@@ -116,8 +125,22 @@ async function advance(page, steps) {
     let text = '';
     for (let i = 0; i < pixels.length; i += 8192) text += String.fromCharCode(...pixels.subarray(i,i+8192));
     return {data:btoa(text),summary};
-  },steps);
+  },[steps,pose]);
   return {pixels:Buffer.from(data,'base64'),summary};
+}
+
+// Take the graphics device or context away and wait for the next frame.
+async function lose(page, backend) {
+  if (backend === 'webgpu') {
+    await page.evaluate(() => { window.old = diagnostic.renderer.device; old.destroy(); });
+    await page.waitForFunction(() => diagnostic.renderer.device && diagnostic.renderer.device !== old && diagnostic.stats.draws,
+      null,{timeout:15000});
+  } else await page.evaluate(() => new Promise(done => {
+    const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
+    gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
+    gl.canvas.addEventListener('webglcontextrestored',() => done());
+    extension.loseContext();
+  }));
 }
 
 const command = cmd => [0,{cmd,jet:0}];
@@ -266,15 +289,7 @@ for (const backend of ['webgl2','webgpu']) {
 
     const first = await advance(page,views.chase);
     const lost = await page.evaluate(() => calls.uploads);
-    if (backend === 'webgpu') {
-      await page.evaluate(() => { window.old = diagnostic.renderer.device; old.destroy(); });
-      await wait(() => diagnostic.renderer.device && diagnostic.renderer.device !== old && diagnostic.stats.draws);
-    } else await page.evaluate(() => new Promise(done => {
-      const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
-      gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
-      gl.canvas.addEventListener('webglcontextrestored',() => done());
-      extension.loseContext();
-    }));
+    await lose(page,backend);
     assert.equal(await page.evaluate(() => calls.uploads),2*lost,'everything uploads again');
     const second = await advance(page,views.chase);
     // On Metal the first frames of a new device differ by up to 3 levels in
@@ -389,15 +404,7 @@ for (const backend of ['webgl2','webgpu']) {
     }
     assert.ok(first.summary.ticks);
     const image = (await advance(page,views.chase)).pixels;
-    if (backend === 'webgpu') {
-      await page.evaluate(() => { window.old = diagnostic.renderer.device; old.destroy(); });
-      await page.waitForFunction(() => diagnostic.renderer.device && diagnostic.renderer.device !== old && diagnostic.stats.draws);
-    } else await page.evaluate(() => new Promise(done => {
-      const {gl} = diagnostic.renderer, extension = gl.getExtension('WEBGL_lose_context');
-      gl.canvas.addEventListener('webglcontextlost',() => setTimeout(() => extension.restoreContext()));
-      gl.canvas.addEventListener('webglcontextrestored',() => done());
-      extension.loseContext();
-    }));
+    await lose(page,backend);
     const again = (await advance(page,views.chase)).pixels;
     let changed = 0;
     for (let i = 0; i < image.length; i += 4) if (apart(image,again,i) > 4) changed++;
@@ -426,4 +433,179 @@ test('pbr is opt-in, survives an API switch and refuses unknown shading',async t
   await press('Flat shading','?renderer=webgl2');
   assert.deepEqual(problems,[]);
   assert.deepEqual(await refused(t,'?shading=toon'),{message:'Unknown shading mode',contexts:[]});
+});
+
+// Shadows on top of that shading.
+const openShadows = (t,backend,...rest) => openQuery(t,'?renderer='+backend+'&shading=pbr&shadows=1',backend,...rest);
+const docking = {
+  chase:views.chase,
+  closing:[command(3),...burn(0,330)],
+  scope:[command(6)],
+  contact:[command(5),...burn(0,270)],
+  trajectory:[command(7)],
+};
+// ORB1's sun is nearly square to the docking axis, so on a real approach the
+// vehicles hardly shade each other. Hold the tender sunward of the station.
+const crossing = {
+  transform:{op:6,id:1,translation:[-24,12.5,-5],rotation:[0,0,0,1],scale:[1,1,1]},
+  camera:{op:9,id:2,eye:[-34,10,26],target:[-2,1,-8],fov:.8,near:.5,far:2000},
+};
+const posed = registry => ({camera:crossing.camera,
+  objects:new Map(registry.objects).set(1,{...registry.objects.get(1),transform:crossing.transform})});
+function shadowsOf({objects}) {
+  const {draws} = collectDraws(objects);
+  return {draws,...collectShadows(objects,draws,collectLights(objects))};
+}
+const brightness = sun => sun.color.reduce((a,b) => a+b);
+
+for (const [width,height] of [[640,400],[300,480]]) test('shadows match traced sunlight and the other API at '+width+'x'+height,async t => {
+  const pages = await Promise.all([openShadows(t,'webgl2',width,height,pointSample),
+    openShadows(t,'webgpu',width,height,pointSample),openPBR(t,'webgl2',width,height,pointSample)]);
+  const {session,oracle,step} = mirror(width,height,shade);
+  for (const [name,steps,pose] of [...Object.entries(docking),['crossing',[],crossing]]) {
+    const images = await Promise.all(pages.map(({page}) => advance(page,steps,pose)));
+    const [gl,gpu,plain] = images.map(image => image.pixels);
+    for (const [delta,controls] of steps) step(delta,controls);
+    if (name === 'contact') assert.equal(session.summary.status,1);
+    if (pose) oracle.apply([pose.transform,pose.camera]);
+    const {owner,color,inputs,surfaces} = oracle.render();
+    const sun = inputs.find(Boolean).suns.reduce((a,b) => brightness(b) > brightness(a) ? b : a);
+    const tracer = createSunTracer(surfaces.filter(surface => surface && !surface.plume),sun.to);
+    const {draws,layers,layerOf} = shadowsOf(pose ? posed(session.registry) : session.registry);
+    // Five texels cover the filter and the sideways part of the offset.
+    const reach = new Map(layers.map(({texel},i) => [draws[layerOf.indexOf(i)].node.parent,5*texel]));
+    const r = {covered:0,lit:0,dark:0,edge:0,between:0,webgl2:0,webgpu:0,outside:0,apis:0,plain:0};
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const i = y*width+x, j = 4*((height-1-y)*width+x);
+      if (apart(gl,gpu,j) > 3) r.apis++;
+      if (!owner[i]) continue;
+      r.covered++;
+      const {world,...input} = inputs[i], surface = surfaces[owner[i]], lit = color.subarray(3*i,3*i+3);
+      // Shadow removes the sun and nothing else. Ambient light, planetshine
+      // and reflections stay, so every pixel lies between these two colors.
+      const unlit = shade({...input,suns:input.suns.filter(each => brightness(each) !== brightness(sun))}).map(c => 255*c);
+      if ([gl,gpu].some(pixels => unlit.some((low,k) => pixels[j+k] < low-4 || pixels[j+k] > lit[k]+4))) r.outside++;
+      if (surface.plume || apart(lit,unlit,0) <= 12) continue;
+      const {value,blocker} = tracer.visibility(world,input.normal,reach.get(surface.vehicle));
+      if (value === undefined) { r.edge++; continue; }
+      r[value ? 'lit' : 'dark']++;
+      if (!value && blocker !== surface.vehicle) r.between++;
+      const wrong = pixels => apart(pixels.subarray(j,j+3),value ? lit : unlit,0) > 4;
+      if (wrong(gl)) r.webgl2++;
+      if (wrong(gpu)) r.webgpu++;
+      if (!value && wrong(plain)) r.plain++;
+    }
+    t.diagnostic(name+' '+JSON.stringify(r));
+    assert.ok(r.lit > 200 && r.dark > 200,name+' has sun and shadow');
+    for (const key of ['webgl2','webgpu']) assert.ok(r[key] <= Math.max(8,.004*(r.lit+r.dark)),name+' '+key+' shadows');
+    assert.ok(r.outside <= Math.max(8,.005*r.covered),name+' keeps the other light');
+    assert.ok(r.apis <= .002*width*height,name+' APIs agree');
+    assert.ok(r.plain > .95*r.dark,name+' differs without shadows');
+    if (pose) assert.ok(r.between > 200,'one vehicle shades the other');
+  }
+  for (const {problems} of pages) assert.deepEqual(problems,[]);
+  oracle.dispose();
+  session.dispose();
+});
+
+test('shadow texels stay put on each vehicle from 250 m to contact',t => {
+  for (const mission of [0,2]) {
+    const {session,oracle,step} = mirror(640,400);
+    step(0,{cmd:10+mission,jet:0});
+    step(0,{cmd:3,jet:0});
+    const points = [[0,0,0],[-5.8,0,3.3],[1.7,1.7,1.7]];
+    let first, drift = 0, frames = 0, counts = new Set();
+    while (!session.summary.status && frames++ < 9000) {
+      step(1/60,{cmd:0,jet:0});
+      const {layers} = shadowsOf(session.registry);
+      const at = session.registry.objects.get(1).transform.translation;
+      const [tender,station] = layers, now = {
+        texels:layers.map(({texel}) => texel),
+        // Depth may rescale as casters come and go. Texel positions may not.
+        station:[...station.matrix].filter((_,i) => i%4 < 2),
+        tender:points.map(p => [0,1].map(r => MAP_SIZE*
+          (p.reduce((sum,x,c) => sum+tender.matrix[4*c+r]*(x+at[c]),0)+tender.matrix[12+r]))),
+      };
+      first ??= now;
+      assert.deepEqual(now.texels,first.texels);
+      assert.deepEqual(now.station,first.station);
+      now.tender.forEach((p,i) => p.forEach((x,k) => { drift = Math.max(drift,Math.abs(x-first.tender[i][k])); }));
+      for (const {draws} of layers) counts.add(draws.length);
+    }
+    assert.equal(session.summary.status,1);
+    t.diagnostic('mission '+mission+' '+JSON.stringify({frames,drift,texels:first.texels,casters:[...counts]}));
+    assert.ok(drift < .02,drift+' texels');
+    oracle.dispose();
+    session.dispose();
+  }
+});
+
+for (const backend of ['webgl2','webgpu']) test(backend+' shadows add only draws and survive a loss',async t => {
+  const [{page,problems},plain] = await Promise.all([openShadows(t,backend,640,400),openPBR(t,backend,640,400)]);
+  const read = page => page.evaluate(() => ({...calls,reported:{...diagnostic.stats}}));
+  const cost = async (page, steps) => {
+    const before = await read(page);
+    await advance(page,steps);
+    const now = await read(page);
+    for (const key of ['uploads','bytes','buffers','uniformBuffers','textures','pipelines','wasmGrows']) assert.equal(now[key],before[key],key);
+    for (const key of ['uniformWrites','submits']) assert.equal(now[key]-before[key],backend === 'webgpu' ? steps.length : 0,key);
+    return {reported:now.reported,draws:(now.draws-before.draws)/steps.length,uniforms:(now.uniformBytes-before.uniformBytes)/steps.length};
+  };
+  const [with0,without0] = await Promise.all([page,plain.page].map(read));
+  for (const key of ['uploads','bytes','buffers']) assert.equal(with0[key],without0[key],'setup '+key);
+  assert.equal(with0.textures-without0.textures,1);
+  const places = {};
+  for (const [name,go,steps] of [['apart',[],burn(32|4,20)],['docked',docking.closing.concat(burn(0,270)),burn(0,20)]]) {
+    if (go.length) await Promise.all([page,plain.page].map(page => advance(page,go)));
+    const [shadowed,bare] = [await cost(page,steps),await cost(plain.page,steps)];
+    assert.equal(shadowed.draws,shadowed.reported.draws);
+    assert.equal(bare.draws,51);
+    places[name] = {draws:shadowed.draws-bare.draws,triangles:shadowed.reported.triangles-bare.reported.triangles,
+      uniformBytes:shadowed.uniforms-bare.uniforms};
+  }
+  t.diagnostic('added per frame '+JSON.stringify(places));
+  // Apart, each vehicle draws into its own layer. Together, both draw into both.
+  assert.equal(places.apart.draws,44);
+  assert.equal(places.docked.draws,88);
+
+  const image = (await advance(page,views.chase)).pixels, lit = (await advance(plain.page,views.chase)).pixels;
+  const uploads = (await read(page)).uploads;
+  await lose(page,backend);
+  assert.equal((await read(page)).uploads,2*uploads,'everything uploads again');
+  const again = (await advance(page,views.chase)).pixels;
+  const differ = (a,b) => { let n = 0; for (let i = 0; i < a.length; i += 4) if (apart(a,b,i) > 4) n++; return n; };
+  const changed = differ(image,again), shadowed = differ(again,lit);
+  t.diagnostic(JSON.stringify({changed,shadowed}));
+  assert.ok(changed <= 100,changed+' pixels changed');
+  assert.ok(shadowed > 5000,'the restored image has shadows');
+  for (const list of [problems,plain.problems]) assert.deepEqual(list,[]);
+});
+
+test('the header turns shadows on with PBR only, and bad requests are refused',async t => {
+  const {page,problems} = await open(t,'webgl2',1440,900);
+  const toggle = page.locator('#shadows');
+  const press = async (name, query) => {
+    await page.getByRole('button',{name}).click();
+    await page.waitForURL('**/index.html'+query);
+    await page.waitForFunction(() => window.diagnostic?.asleep,null,{timeout:15000});
+  };
+  assert.equal(await toggle.isVisible(),false);
+  await press('PBR shading','?renderer=webgl2&shading=pbr');
+  const plain = await page.screenshot();
+  await press('Shadows on','?renderer=webgl2&shading=pbr&shadows=1');
+  for (const [backend,other,name] of [['webgl2','webgpu','WebGPU'],['webgpu','webgl2','WebGL 2']]) {
+    const image = await page.screenshot();
+    assert.ok(!image.equals(plain));
+    writeFileSync(new URL('shadows-chase-'+backend+'.png',captures),image);
+    await advance(page,views.contact);
+    writeFileSync(new URL('shadows-contact-'+backend+'.png',captures),await page.screenshot());
+    await press('Use '+name,'?renderer='+other+'&shading=pbr&shadows=1');
+  }
+  await press('Shadows off','?renderer=webgl2&shading=pbr');
+  await press('Shadows on','?renderer=webgl2&shading=pbr&shadows=1');
+  await press('Flat shading','?renderer=webgl2');
+  assert.equal(await toggle.isVisible(),false);
+  assert.deepEqual(problems,[]);
+  assert.deepEqual(await refused(t,'?shadows=1'),{message:'Shadows need PBR shading',contexts:[]});
+  assert.deepEqual(await refused(t,'?shading=pbr&shadows=soft'),{message:'Unknown shadow mode',contexts:[]});
 });

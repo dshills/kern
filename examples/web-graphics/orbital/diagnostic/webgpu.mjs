@@ -1,40 +1,55 @@
 // The same geometry view in plain WebGPU. Record identity decides what to
 // upload, as in renderer.mjs. All uniforms go up in one write per frame.
 import {NDC_WEBGPU} from '../projection.mjs';
-import {wgslShading, viewRays} from './pbr.mjs';
+import {wgslShading, wgsl, viewRays} from './pbr.mjs';
+import {LAYERS, MAP_SIZE, receiverSource, sunlightSource, collectShadows, countShadows} from './shadow.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
 const SAMPLES = 4;
-// The flat shader ignores the sky rays and the last two node values.
-const RAYS = 24+8*MAX_SUNS, NODE_FLOATS = 36;
+// Shaders without PBR or shadows ignore the values that those modes add.
+const RAYS = 24+8*MAX_SUNS, SHADOWS = RAYS+12, NODE_FLOATS = 36;
 
 // Keep the lighting in step with the GLSL in renderer.mjs.
-const code = pbr => `
+const code = (pbr, shadows) => `
 struct Frame {
   viewProjection: mat4x4f,
   eye: vec3f,
   ambient: vec3f,
   toSun: array<vec4f,${MAX_SUNS}>,
-  sun: array<vec4f,${MAX_SUNS}>,${pbr ? '\n  rays: array<vec4f,3>,' : ''}
+  sun: array<vec4f,${MAX_SUNS}>,${pbr ? '\n  rays: array<vec4f,3>,' : ''}${shadows ? `
+  shadowMatrix: array<mat4x4f,${LAYERS}>,
+  texel: array<vec4f,${LAYERS}>,
+  toKey: vec3f,
+  key: f32,` : ''}
 }
-struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f, metalness: f32, roughness: f32 }
+struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f, metalness: f32, roughness: f32${shadows ? ', layer: f32' : ''} }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> node: Node;
 
 struct Varyings {
   @builtin(position) clip: vec4f,
   @location(0) worldPosition: vec3f,
-  @location(1) shadingNormal: vec3f,
+  @location(1) shadingNormal: vec3f,${shadows ? '\n  @location(2) shadowPosition: vec3f,' : ''}
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
     @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f) -> Varyings {
   let p = node.world*mat4x4f(i0,i1,i2,i3)*vec4f(position,1);
   // Instance axes are orthogonal, so the inverse transpose is a rescale.
   let a = i0.xyz; let b = i1.xyz; let c = i2.xyz;
-  let n = a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c));
-  return Varyings(frame.viewProjection*p,p.xyz,node.worldNormal*n);
+  let n = a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c));${shadows ? `
+  let turned = node.worldNormal*n;
+  var q = vec3f(0);
+  if (node.layer >= 0) {
+    let layer = i32(node.layer);
+    q = (frame.shadowMatrix[layer]*vec4f(receiver(p.xyz,normalize(turned),frame.toKey,frame.texel[layer].x),1)).xyz;
+  }
+  return Varyings(frame.viewProjection*p,p.xyz,turned,q);` : `
+  return Varyings(frame.viewProjection*p,p.xyz,node.worldNormal*n);`}
 }
-${pbr ? pbrCode : flatCode}`;
+${pbr ? pbrCode(shadows) : flatCode}`;
+
+const instanceLayout = {arrayStride:64,stepMode:'instance',
+  attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))};
 
 const flatCode = `
 @fragment fn fragment(in: Varyings) -> @location(0) vec4f {
@@ -46,15 +61,18 @@ const flatCode = `
 }`;
 
 // The same entry points as the GLSL in renderer.mjs.
-const pbrCode = `
-${wgslShading}
+const pbrCode = shadows => `
+${wgslShading}${shadows ? shadowCode : ''}
 @fragment fn fragment(in: Varyings) -> @location(0) vec4f {
   let n = normalize(in.shadingNormal);
   let v = normalize(frame.eye-in.worldPosition);
   let r = max(node.roughness,.05);
-  var light = indirect(n,v,frame.ambient,node.albedo,node.metalness,r);
+  var light = indirect(n,v,frame.ambient,node.albedo,node.metalness,r);${shadows ? `
+  let key = i32(frame.key);
+  var lit = 1.;
+  if (node.layer >= 0 && dot(n,frame.toKey) > 0) { lit = sunlight(in.shadowPosition,node.layer); }` : ''}
   for (var i = 0; i < ${MAX_SUNS}; i++) {
-    light += direct(n,v,frame.toSun[i].xyz,frame.sun[i].xyz,node.albedo,node.metalness,r);
+    light += ${shadows ? 'select(1,lit,i == key)*' : ''}direct(n,v,frame.toSun[i].xyz,frame.sun[i].xyz,node.albedo,node.metalness,r);
   }
   return vec4f(display(light),1);
 }
@@ -66,13 +84,28 @@ struct Sky { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 }
 @fragment fn skyFragment(in: Sky) -> @location(0) vec4f { return vec4f(display(backdrop(in.ray)),1); }`;
 
+const shadowCode = `
+@group(1) @binding(0) var shadowMap: texture_depth_2d_array;
+@group(1) @binding(1) var shadowSampler: sampler_comparison;
+fn tap(q: vec3f, layer: f32) -> f32 {
+  return textureSampleCompareLevel(shadowMap,shadowSampler,q.xy,i32(layer),q.z);
+}
+${wgsl(receiverSource+sunlightSource)}
+override casterLayer = 0;
+@vertex fn caster(@location(0) position: vec3f,
+    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f) -> @builtin(position) vec4f {
+  let q = frame.shadowMatrix[casterLayer]*(node.world*mat4x4f(i0,i1,i2,i3)*vec4f(position,1));
+  // Texture rows run down from the top of clip space.
+  return vec4f(2*q.x-1,1-2*q.y,q.z,1);
+}`;
+
 // A lost device takes every resource with it. Start again on a new one, then
 // call restored. Errors that arrive between frames go to fail.
-export async function createRenderer(canvas, {restored, fail, projector, pbr = false} = {}) {
+export async function createRenderer(canvas, {restored, fail, projector, pbr = false, shadows = false} = {}) {
   if (!projector?.viewProjection) throw Error('WebGPU diagnostic requires a Kern projector');
-  const uploads = {count:0,bytes:0}, FRAME_FLOATS = RAYS+(pbr ? 12 : 0);
+  const uploads = {count:0,bytes:0}, FRAME_FLOATS = shadows ? SHADOWS+20*LAYERS+4 : RAYS+(pbr ? 12 : 0);
   let context, device, format, module, layout, pipelineLayout, pipelines, sky, geometry, nodes, single;
-  let uniforms, bindings, values, targets;
+  let uniforms, bindings, values, targets, map;
 
   async function build() {
     const adapter = await navigator.gpu?.requestAdapter();
@@ -93,7 +126,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     }).catch(fail);
     format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device,format,alphaMode:'opaque'});
-    module = device.createShaderModule({code:code(pbr)});
+    module = device.createShaderModule({code:code(pbr,shadows)});
     const {VERTEX,FRAGMENT} = GPUShaderStage;
     layout = device.createBindGroupLayout({entries:[
       {binding:0,visibility:VERTEX|FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
@@ -101,6 +134,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     ]});
     pipelineLayout = device.createPipelineLayout({bindGroupLayouts:[layout]});
     pipelines = new Map();
+    if (shadows) buildShadows();
     // Drawn first and without depth, so the hardware covers it.
     if (pbr) sky = device.createRenderPipeline({
       layout:pipelineLayout,
@@ -113,6 +147,24 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     nodes = new Map();
     uniforms = values = targets = undefined;
     single = buffer(GPUBufferUsage.VERTEX,new Float32Array(identity));
+  }
+
+  function buildShadows() {
+    const texture = device.createTexture({size:[MAP_SIZE,MAP_SIZE,LAYERS],format:'depth32float',
+      usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+    const group = device.createBindGroupLayout({entries:[
+      {binding:0,visibility:GPUShaderStage.FRAGMENT,texture:{sampleType:'depth',viewDimension:'2d-array'}},
+      {binding:1,visibility:GPUShaderStage.FRAGMENT,sampler:{type:'comparison'}},
+    ]});
+    map = {
+      casters:new Map(),
+      layout:device.createPipelineLayout({bindGroupLayouts:[layout,group]}),
+      views:Array.from({length:LAYERS},(_,i) => texture.createView({dimension:'2d',baseArrayLayer:i,arrayLayerCount:1})),
+      bindings:device.createBindGroup({layout:group,entries:[
+        {binding:0,resource:texture.createView({dimension:'2d-array'})},
+        {binding:1,resource:device.createSampler({minFilter:'linear',magFilter:'linear',compare:'less-equal'})},
+      ]}),
+    };
   }
 
   function write(target, data) {
@@ -129,11 +181,10 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
   // WebGPU fixes the vertex stride in the pipeline. ORB1 uses few strides.
   function pipeline(stride) {
     if (!pipelines.has(stride)) pipelines.set(stride,device.createRenderPipeline({
-      layout:pipelineLayout,
+      layout:shadows ? map.layout : pipelineLayout,
       vertex:{module,entryPoint:'vertex',buffers:[
         {arrayStride:4*stride,attributes:[0,1].map(i => ({shaderLocation:i,offset:12*i,format:'float32x3'}))},
-        {arrayStride:64,stepMode:'instance',
-          attributes:[0,1,2,3].map(i => ({shaderLocation:2+i,offset:16*i,format:'float32x4'}))},
+        instanceLayout,
       ]},
       fragment:{module,entryPoint:'fragment',targets:[{format}]},
       primitive:{topology:'triangle-list',cullMode:'back'},
@@ -141,6 +192,18 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       multisample:{count:SAMPLES},
     }));
     return pipelines.get(stride);
+  }
+  // Every triangle blocks the sun, so open shells cast from either side.
+  function caster(stride, layer) {
+    const name = stride+'/'+layer;
+    if (!map.casters.has(name)) map.casters.set(name,device.createRenderPipeline({
+      layout:pipelineLayout,
+      vertex:{module,entryPoint:'caster',constants:{casterLayer:layer},buffers:[
+        {arrayStride:4*stride,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]},instanceLayout]},
+      primitive:{topology:'triangle-list',cullMode:'none'},
+      depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less'},
+    }));
+    return map.casters.get(name);
   }
 
   function syncGeometry(record) {
@@ -176,7 +239,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
   }
 
   // One aligned block for the frame, then one for each draw.
-  function writeUniforms(draws, {ambient, toSun, sun}, camera, width, height) {
+  function writeUniforms(draws, {ambient, toSun, sun}, camera, width, height, shade) {
     const align = device.limits.minUniformBufferOffsetAlignment/4;
     const block = floats => Math.ceil(floats/align)*align;
     const start = block(FRAME_FLOATS), stride = block(NODE_FLOATS), length = start+stride*draws.length;
@@ -197,6 +260,14 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       values.set(sun.subarray(3*i,3*i+3),24+4*(MAX_SUNS+i));
     }
     if (pbr) values.set(viewRays(values),RAYS);
+    if (shade) {
+      shade.layers.forEach(({matrix,texel},i) => {
+        values.set(matrix,SHADOWS+16*i);
+        values[SHADOWS+16*LAYERS+4*i] = texel;
+      });
+      values.set(toSun.subarray(3*shade.key,3*shade.key+3),SHADOWS+20*LAYERS);
+      values[SHADOWS+20*LAYERS+3] = shade.key;
+    }
     draws.forEach(({world,worldNormal,albedo,metalness,roughness},i) => {
       const at = start+stride*i;
       values.set(world,at);
@@ -204,6 +275,7 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       values.set(albedo,at+28);
       values[at+31] = metalness;
       values[at+32] = roughness;
+      if (shade) values[at+33] = shade.layerOf[i];
     });
     device.queue.writeBuffer(uniforms,0,values,0,length);
     return i => 4*(start+stride*i);
@@ -225,6 +297,25 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
     };
   }
 
+  function draw(pass, pipeline, {node, geometry, instances}, offset) {
+    const shape = syncGeometry(geometry);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,bindings,[offset]);
+    pass.setVertexBuffer(0,shape.vertices);
+    pass.setVertexBuffer(1,syncInstances(node));
+    pass.setIndexBuffer(shape.indices,'uint32');
+    pass.drawIndexed(geometry.indices.length,instances);
+  }
+  function drawShadows(encoder, {layers}, draws, offset) {
+    const offsets = new Map(draws.map((item,i) => [item,offset(i)]));
+    layers.forEach(({draws},layer) => {
+      const pass = encoder.beginRenderPass({colorAttachments:[],
+        depthStencilAttachment:{view:map.views[layer],depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
+      for (const item of draws) draw(pass,caster(item.geometry.stride,layer),item,offsets.get(item));
+      pass.end();
+    });
+  }
+
   await build();
   return {
     uploads,
@@ -234,9 +325,14 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
       const {draws,stats} = collectDraws(objects);
       if (!device) return {draws:0,instances:0,triangles:0};
       const {width,height} = canvas, lights = collectLights(objects);
+      const shade = shadows && collectShadows(objects,draws,lights);
       sweep(objects);
-      const offset = writeUniforms(draws,lights,camera,width,height);
-      const encoder = device.createCommandEncoder(), pass = encoder.beginRenderPass(attachments(width,height));
+      const offset = writeUniforms(draws,lights,camera,width,height,shade), encoder = device.createCommandEncoder();
+      if (shade) {
+        drawShadows(encoder,shade,draws,offset);
+        countShadows(shade,stats);
+      }
+      const pass = encoder.beginRenderPass(attachments(width,height));
       if (pbr) {
         pass.setPipeline(sky);
         pass.setBindGroup(0,bindings,[offset(0)]); // The sky reads only the frame.
@@ -245,15 +341,8 @@ export async function createRenderer(canvas, {restored, fail, projector, pbr = f
         stats.instances++;
         stats.triangles++;
       }
-      draws.forEach(({node,geometry,instances},i) => {
-        const shape = syncGeometry(geometry);
-        pass.setPipeline(pipeline(geometry.stride));
-        pass.setBindGroup(0,bindings,[offset(i)]);
-        pass.setVertexBuffer(0,shape.vertices);
-        pass.setVertexBuffer(1,syncInstances(node));
-        pass.setIndexBuffer(shape.indices,'uint32');
-        pass.drawIndexed(geometry.indices.length,instances);
-      });
+      if (shade) pass.setBindGroup(1,map.bindings);
+      draws.forEach((item,i) => draw(pass,pipeline(item.geometry.stride),item,offset(i)));
       pass.end();
       device.queue.submit([encoder.finish()]);
       return stats;

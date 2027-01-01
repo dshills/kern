@@ -8,7 +8,7 @@ export const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 export const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
 const unit = v => v.map(x => x/Math.hypot(...v));
 
-function multiply(a, b) {
+export function multiply(a, b) {
   const out = new Array(16);
   for (let c = 0; c < 16; c += 4) for (let r = 0; r < 4; r++) {
     out[c+r] = a[r]*b[c]+a[r+4]*b[c+1]+a[r+8]*b[c+2]+a[r+12]*b[c+3];
@@ -16,7 +16,7 @@ function multiply(a, b) {
   return out;
 }
 
-function local({translation, rotation, scale}) {
+export function local({translation, rotation, scale}) {
   const [x,y,z,w] = unit(rotation), [a,b,c] = scale;
   return [
     a*(1-2*(y*y+z*z)), a*2*(x*y+z*w), a*2*(x*z-y*w), 0,

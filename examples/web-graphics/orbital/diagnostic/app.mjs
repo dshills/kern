@@ -23,24 +23,30 @@ async function start() {
   const names = {webgl2:'WebGL 2',webgpu:'WebGPU'};
   if (!Object.hasOwn(names,mode)) throw Error('Unknown rendering mode');
   if (!['flat','pbr'].includes(shading)) throw Error('Unknown shading mode');
-  const pbr = shading === 'pbr';
-  const address = (mode, pbr) => '?renderer='+mode+(pbr ? '&shading=pbr' : '');
+  const pbr = shading === 'pbr', shadowing = query.get('shadows') || '0', shadows = shadowing === '1';
+  if (!['0','1'].includes(shadowing)) throw Error('Unknown shadow mode');
+  if (shadows && !pbr) throw Error('Shadows need PBR shading');
+  const address = (mode, pbr, shadows) => '?renderer='+mode+(pbr ? '&shading=pbr' : '')+(shadows ? '&shadows=1' : '');
   const name = names[mode], other = mode === 'webgpu' ? 'webgl2' : 'webgpu';
   // Keep the way back available even when device creation fails.
   const toggle = document.querySelector('#switch');
   toggle.textContent = 'Use '+names[other];
-  toggle.onclick = () => { location.search = address(other,pbr); };
+  toggle.onclick = () => { location.search = address(other,pbr,shadows); };
   toggle.hidden = false;
   const shade = document.querySelector('#shading');
   shade.textContent = pbr ? 'Flat shading' : 'PBR shading';
   shade.onclick = () => { location.search = address(mode,!pbr); };
   shade.hidden = false;
+  const shadowToggle = document.querySelector('#shadows');
+  shadowToggle.textContent = shadows ? 'Shadows off' : 'Shadows on';
+  shadowToggle.onclick = () => { location.search = address(mode,true,!shadows); };
+  shadowToggle.hidden = !pbr;
   const bytes = Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0));
   const session = openScene(bytes,{profile:'ORB1',createExtension:openProjector});
   // An explicit request never falls back to the other API.
   const renderer = mode === 'webgpu'
-    ? await createWebGPU(canvas,{restored,fail,projector:session.extension,pbr})
-    : createRenderer(canvas,{projector:session.extension,pbr});
+    ? await createWebGPU(canvas,{restored,fail,projector:session.extension,pbr,shadows})
+    : createRenderer(canvas,{projector:session.extension,pbr,shadows});
   document.querySelector('#backend').textContent = name;
 
   function draw() {

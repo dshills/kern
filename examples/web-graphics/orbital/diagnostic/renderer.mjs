@@ -4,23 +4,40 @@
 // also how a restored context recovers.
 import {NDC_WEBGL} from '../projection.mjs';
 import {glslShading, viewRays} from './pbr.mjs';
+import {LAYERS, MAP_SIZE, receiverSource, sunlightSource, collectShadows, countShadows} from './shadow.mjs';
 import {MAX_SUNS, background, identity, collectLights, collectDraws} from './scene.mjs';
 
-const vertexSource = `#version 300 es
+const vertexSource = shadows => `#version 300 es
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in mat4 instance;
 uniform mat4 viewProjection, world;
 uniform mat3 worldNormal;
-out vec3 worldPosition, shadingNormal;
+out vec3 worldPosition, shadingNormal;${shadows ? shadowVertex : ''}
 void main() {
   vec4 p = world*instance*vec4(position,1.);
   worldPosition = p.xyz;
   // Instance axes are orthogonal, so the inverse transpose is a rescale.
   vec3 a = instance[0].xyz, b = instance[1].xyz, c = instance[2].xyz;
   shadingNormal = worldNormal*(a*(normal.x/dot(a,a))+b*(normal.y/dot(b,b))+c*(normal.z/dot(c,c)));
-  gl_Position = viewProjection*p;
+  gl_Position = viewProjection*p;${shadows ? `
+  shadowPosition = layer < 0 ? vec3(0.) :
+    (shadowMatrix[layer]*vec4(receiver(p.xyz,normalize(shadingNormal),toKey,texel[layer]),1.)).xyz;` : ''}
 }`;
+const shadowVertex = `
+uniform mat4 shadowMatrix[${LAYERS}];
+uniform float texel[${LAYERS}];
+uniform vec3 toKey;
+uniform int layer;
+out vec3 shadowPosition;
+${receiverSource}`;
+const casterVertexSource = `#version 300 es
+layout(location=0) in vec3 position;
+layout(location=2) in mat4 instance;
+uniform mat4 shadowMatrix, world;
+void main() { gl_Position = vec4(2.*(shadowMatrix*(world*instance*vec4(position,1.))).xyz-1.,1.); }`;
+const casterSource = `#version 300 es
+void main() {}`;
 
 // Lambert with the scene's own lights, plus a weak light at the eye so
 // surfaces facing away from every sun keep their shape.
@@ -39,7 +56,7 @@ void main() {
 }`;
 
 // The opt-in physically based shading. webgpu.mjs has the same entry points.
-const pbrSource = `#version 300 es
+const pbrSource = shadows => `#version 300 es
 precision highp float;
 precision highp int;
 in vec3 worldPosition, shadingNormal;
@@ -47,14 +64,22 @@ uniform vec3 albedo, ambient, eye;
 uniform float metalness, roughness;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${glslShading}
+${glslShading}${shadows ? shadowFragment : ''}
 void main() {
   vec3 n = normalize(shadingNormal), v = normalize(eye-worldPosition);
   float r = max(roughness,.05);
-  vec3 light = indirect(n,v,ambient,albedo,metalness,r);
-  for (int i=0; i<${MAX_SUNS}; i++) light += direct(n,v,toSun[i],sun[i],albedo,metalness,r);
+  vec3 light = indirect(n,v,ambient,albedo,metalness,r);${shadows ? `
+  float lit = layer < 0 || dot(n,toSun[key]) <= 0. ? 1. : sunlight(shadowPosition,float(layer));` : ''}
+  for (int i=0; i<${MAX_SUNS}; i++) light += ${shadows ? '(i == key ? lit : 1.)*' : ''}direct(n,v,toSun[i],sun[i],albedo,metalness,r);
   color = vec4(display(light),1.);
 }`;
+const shadowFragment = `
+precision highp sampler2DArrayShadow;
+in vec3 shadowPosition;
+uniform sampler2DArrayShadow shadowMap;
+uniform int layer, key;
+float tap(vec3 q, float layer) { return texture(shadowMap,vec4(q.xy,layer,q.z)); }
+${sunlightSource}`;
 const skyVertexSource = `#version 300 es
 uniform vec4 rays[3];
 out vec3 ray;
@@ -72,11 +97,11 @@ out vec4 color;
 ${glslShading}
 void main() { color = vec4(display(backdrop(ray)),1.); }`;
 
-export function createRenderer(canvas, {projector, pbr = false} = {}) {
+export function createRenderer(canvas, {projector, pbr = false, shadows = false} = {}) {
   if (!projector?.viewProjection) throw Error('WebGL 2 diagnostic requires a Kern projector');
   const gl = canvas.getContext('webgl2',{alpha:false,antialias:true});
   if (!gl) throw Error('WebGL 2 is unavailable');
-  let program, uniforms, sky, rays, geometry, nodes, single;
+  let program, uniforms, sky, rays, geometry, nodes, single, caster, map;
   const uploads = {count:0,bytes:0};
   const vp = new Float32Array(16);
 
@@ -107,12 +132,12 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
     return program;
   }
   function build() {
-    program = link(vertexSource,pbr ? pbrSource : fragmentSource);
+    program = link(vertexSource(shadows),pbr ? pbrSource(shadows) : fragmentSource);
     if (pbr) {
       sky = link(skyVertexSource,skySource);
       rays = gl.getUniformLocation(sky,'rays');
     }
-    const material = pbr ? ['metalness','roughness'] : [];
+    const material = [...pbr ? ['metalness','roughness'] : [],...shadows ? ['shadowMatrix','texel','toKey','layer','key'] : []];
     uniforms = Object.fromEntries(['viewProjection','world','worldNormal','albedo','ambient','eye','toSun','sun',...material]
       .map(name => [name,gl.getUniformLocation(program,name)]));
     geometry = new Map();
@@ -123,6 +148,28 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.clearColor(...background,1);
+    if (shadows) buildShadows();
+  }
+  function buildShadows() {
+    const program = link(casterVertexSource,casterSource);
+    caster = {program,matrix:gl.getUniformLocation(program,'shadowMatrix'),world:gl.getUniformLocation(program,'world')};
+    // The map stays bound to unit 0, where its sampler looks by default.
+    const texture = gl.createTexture(), target = gl.TEXTURE_2D_ARRAY;
+    gl.bindTexture(target,texture);
+    gl.texStorage3D(target,1,gl.DEPTH_COMPONENT32F,MAP_SIZE,MAP_SIZE,LAYERS);
+    for (const [name,value] of [['MIN_FILTER','LINEAR'],['MAG_FILTER','LINEAR'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE'],
+      ['COMPARE_MODE','COMPARE_REF_TO_TEXTURE'],['COMPARE_FUNC','LEQUAL']]) gl.texParameteri(target,gl['TEXTURE_'+name],gl[value]);
+    map = Array.from({length:LAYERS},(_,layer) => {
+      const framebuffer = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,texture,0,layer);
+      gl.drawBuffers([gl.NONE]);
+      gl.readBuffer(gl.NONE);
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      if (status !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) throw Error('The shadow map is unavailable');
+      return framebuffer;
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   }
 
   function syncGeometry(record) {
@@ -178,6 +225,31 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
     stats.instances++;
     stats.triangles++;
   }
+  // Every triangle blocks the sun, so open shells cast from either side.
+  function drawShadows({key, layers}, toSun) {
+    gl.useProgram(caster.program);
+    gl.disable(gl.CULL_FACE);
+    gl.viewport(0,0,MAP_SIZE,MAP_SIZE);
+    layers.forEach(({matrix,draws},layer) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER,map[layer]);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(caster.matrix,false,matrix);
+      for (const {node,geometry,instances,world} of draws) {
+        gl.bindVertexArray(syncNode(node,syncGeometry(geometry)).array);
+        gl.uniformMatrix4fv(caster.world,false,world);
+        gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
+      }
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.enable(gl.CULL_FACE);
+    gl.useProgram(program);
+    const matrices = new Float32Array(16*LAYERS), texels = new Float32Array(LAYERS);
+    layers.forEach(({matrix,texel},i) => { matrices.set(matrix,16*i); texels[i] = texel; });
+    gl.uniformMatrix4fv(uniforms.shadowMatrix,false,matrices);
+    gl.uniform1fv(uniforms.texel,texels);
+    gl.uniform3fv(uniforms.toKey,toSun.subarray(3*key,3*key+3));
+    gl.uniform1i(uniforms.key,key);
+  }
   function sweep(objects) {
     for (const [id,item] of nodes) if (!objects.has(id)) {
       gl.deleteVertexArray(item.array);
@@ -199,7 +271,13 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
     render({objects, camera}) {
       const {draws,stats} = collectDraws(objects);
       if (gl.isContextLost()) return {draws:0,instances:0,triangles:0};
-      const {width,height} = canvas, {ambient,toSun,sun} = collectLights(objects);
+      const {width,height} = canvas, lights = collectLights(objects), {ambient,toSun,sun} = lights;
+      const shade = shadows && collectShadows(objects,draws,lights);
+      sweep(objects);
+      if (shade) {
+        drawShadows(shade,toSun);
+        countShadows(shade,stats);
+      }
       gl.viewport(0,0,width,height);
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
       gl.uniform3fv(uniforms.eye,camera.eye);
@@ -208,9 +286,8 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
       gl.uniform3fv(uniforms.sun,sun);
       gl.uniformMatrix4fv(uniforms.viewProjection,false,
         projector.viewProjection(camera,{width,height},{ndcMode:NDC_WEBGL,out:vp}));
-      sweep(objects);
       if (pbr) drawSky(stats);
-      for (const {node,geometry,instances,world,worldNormal,albedo,metalness,roughness} of draws) {
+      for (const [i,{node,geometry,instances,world,worldNormal,albedo,metalness,roughness}] of draws.entries()) {
         gl.bindVertexArray(syncNode(node,syncGeometry(geometry)).array);
         gl.uniformMatrix4fv(uniforms.world,false,world);
         gl.uniformMatrix3fv(uniforms.worldNormal,false,worldNormal);
@@ -219,6 +296,7 @@ export function createRenderer(canvas, {projector, pbr = false} = {}) {
           gl.uniform1f(uniforms.metalness,metalness);
           gl.uniform1f(uniforms.roughness,roughness);
         }
+        if (shade) gl.uniform1i(uniforms.layer,shade.layerOf[i]);
         gl.drawElementsInstanced(gl.TRIANGLES,geometry.indices.length,gl.UNSIGNED_INT,0,instances);
       }
       return stats;
