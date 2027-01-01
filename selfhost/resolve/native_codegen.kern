@@ -408,3 +408,51 @@ func quiet_object(cc: edit[process.Command], input: view[]u8, output: view[]u8) 
     discard_file(output)
     return false
 }
+
+// Restrict the release worker to the qualified Ubuntu toolchain. A different
+// driver can select another CPU or change the meaning of an IR option.
+func elf_release_plan(text: view[]u8, output: view[]u8) -> NativePlan {
+    plan := native_plan(text, output)
+    if !str.starts_with(text, "Ubuntu clang version 18.1.3 (1ubuntu1)\n") || plan.link.configs.len() != 0usize {
+        plan.code.clear()
+    }
+    return plan
+}
+
+// The same Ubuntu package can be installed under a private prefix.
+// Require the two paths to come from that same LLVM 18 installation.
+func elf_release_paths(compiler: view[]u8, resource: view[]u8) -> bool {
+    if !str.starts_with(compiler, "/") || !str.ends_with(compiler, "/usr/lib/llvm-18/bin/clang") { return false }
+    expected := str.String.from(compiler[0usize:len(compiler) - len("/usr/lib/llvm-18/bin/clang")])
+    expected.push_str("/usr/lib/llvm-18/lib/clang/18")
+    return expected.equals(resource)
+}
+
+// Match the entire cc1 command, including argument order. Only working
+// directories and generated paths vary. A trailing '=' stands for the
+// directory after that option, '/' for an absolute output path.
+const ELF_RELEASE_ARGS: view[]u8 = "-cc1 -triple x86_64-unknown-linux-gnu -emit-obj -dumpdir / -disable-free -clear-ast-before-backend -disable-llvm-verifier -discard-value-names -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -pic-is-pie -mframe-pointer=all -fmath-errno -ffp-contract=on -fno-rounding-math -mconstructor-aliases -funwind-tables=2 -target-cpu x86-64 -tune-cpu generic -debugger-tuning=gdb -fdebug-compilation-dir= -fcoverage-compilation-dir= -resource-dir / -O2 -Wno-override-module -ferror-limit 19 -fgnuc-version=4.2.1 -fskip-odr-check-in-gmf -vectorize-loops -vectorize-slp -faddrsig -D__GCC_HAVE_DWARF2_CFI_ASM=1 -o / -x ir"
+
+func elf_release_job(job: view[Vec[str.String]], marker: view[]u8) -> bool {
+    start := 0usize
+    if job.len() == 0usize { return false }
+    compiler := str.String.from(job.get(0usize).as_view())
+    i := 1usize
+    for end in 0usize..(len(ELF_RELEASE_ARGS) + 1usize) {
+        if end < len(ELF_RELEASE_ARGS) && ELF_RELEASE_ARGS[end] != 32u8 { continue }
+        if i >= job.len() { return false }
+        with word := ELF_RELEASE_ARGS[start:end] {
+            resource := job.get(i - 1usize).equals("-resource-dir")
+            with arg := job.get(i) {
+                if resource {
+                    if !elf_release_paths(compiler.as_view(), arg.as_view()) { return false }
+                } else if str.equal(word, "/") || str.ends_with(word, "=") {
+                    if !str.starts_with(arg.as_view(), word) || arg.len() == len(word) { return false }
+                } else if !arg.equals(word) { return false }
+            }
+        }
+        i = i + 1usize
+        start = end + 1usize
+    }
+    return job.len() == i + 1usize && job.get(i).equals(marker)
+}

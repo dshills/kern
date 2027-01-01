@@ -7075,3 +7075,29 @@ Rejected a runtime change to join every worker before destroying any
 abandoned result. It prevents one ordering race but a valid program that
 closes a channel in the first result's destructor timed out waiting for
 the second worker. Keep the specified per-join destruction order.
+
+## 2027-01-01 · Linux release batches on Ubuntu LLVM 18.1.3
+
+On the Ryzen 9800X3D, one process loaded LLVM and forked once per IR
+unit. The first version matched the disassembly but omitted .llvm_addrsig.
+An opt-in C++17 adapter enables Clang's ELF address significance tables.
+The 9 krg, 16 generated and 16 kawk objects then matched byte for byte.
+A process trace confirmed that ld consumed the batch outputs. A marker
+test checks this and confirms a noisy worker falls back to clean Clang IR.
+
+Clean release builds with warm runtime cache, one warmup and 12 alternating
+pairs per app, same compiler with and without KERN_LLVM_RELEASE_BATCH.
+Median wall milliseconds with the worker rebuilt from staged kit sources:
+
+| Program | Clang | Worker | Worker wins |
+| --- | ---: | ---: | ---: |
+| Generated | 277.56 | 263.60 | 11/12 |
+| kawk | 300.96 | 278.37 | 11/12 |
+| krg | 210.74 | 204.28 | 8/12 |
+
+The preceding trial gave 272.81 to 264.88, 298.94 to 278.95 and 219.98
+to 208.72 ms respectively. All executable comparisons matched and each
+run checked the generated checksum, a field selection or a source search.
+The generated workload still misses 250 ms. Keep this opt-in for the
+qualified Ubuntu toolchain. No measurements here cover cold runtime
+compilation or predict ARM performance.

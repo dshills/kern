@@ -28,9 +28,17 @@ func TestLLVMWorkerReleaseBatch(t *testing.T) {
 		return path(name)
 	}
 	head := []string{"--batch-release", "arm64-apple-macosx15.0.0", "apple-m1", releaseFeatures}
+	module, otherModule := "aarch64-apple-macosx", "x86_64-unknown-linux-gnu"
+	invalidFeatures := ""
+	linux := runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && os.Getenv("KERN_LLVM_LINUX_RELEASE") == "1"
+	if linux {
+		module, otherModule = otherModule, module
+		head[1], head[2], head[3] = module, "x86-64", ""
+		invalidFeatures = "+avx"
+	}
 	job := func(paths ...string) []string { return append(head[:4:4], paths...) }
 
-	const loop = `target triple = "aarch64-apple-macosx"
+	const loop = `target triple = "%s"
 define i64 @unit%d(ptr %%p, i64 %%n) {
 entry:
   br label %%loop
@@ -49,7 +57,7 @@ done:
 `
 	var pairs, sources []string
 	for i := 0; i < 16; i++ {
-		src := write(fmt.Sprintf("unit %d.ll", i), fmt.Sprintf(loop, i, i))
+		src := write(fmt.Sprintf("unit %d.ll", i), fmt.Sprintf(loop, module, i, i))
 		sources = append(sources, src)
 		pairs = append(pairs, src, src+".o")
 	}
@@ -66,11 +74,17 @@ done:
 
 	// Compare with Clang from the same LLVM when there is one.
 	clang := "/opt/homebrew/opt/llvm/bin/clang"
-	if version, err := exec.Command(clang, "--version").Output(); err == nil && bytes.Contains(version, []byte("clang version 23.")) {
+	flags := []string{"-target", head[1], "-Wno-override-module", "-fno-omit-frame-pointer", "-O2"}
+	if linux {
+		clang = "clang"
+	} else {
+		flags = append(flags, "-mllvm", "-slp-phi-vectorization-budget=128")
+	}
+	version, err := exec.Command(clang, "--version").Output()
+	if linux || (err == nil && bytes.Contains(version, []byte("clang version 23."))) {
 		for _, i := range []int{0, 15} {
 			want := path("clang.o")
-			cc := exec.Command(clang, "-target", "arm64-apple-macosx15.0.0", "-Wno-override-module", "-fno-omit-frame-pointer", "-O2",
-				"-mllvm", "-slp-phi-vectorization-budget=128", "-x", "ir", "-c", sources[i], "-o", want)
+			cc := exec.Command(clang, append(flags, "-x", "ir", "-c", sources[i], "-o", want)...)
 			if out, err := cc.CombinedOutput(); err != nil {
 				t.Fatalf("clang: %v %s", err, out)
 			}
@@ -86,33 +100,33 @@ done:
 
 	good := pairs[:2]
 	second := path("second.o")
-	other := write("other.ll", "target triple = \"x86_64-unknown-linux-gnu\"\n")
+	other := write("other.ll", fmt.Sprintf("target triple = %q\n", otherModule))
 	invalid := write("invalid.ll", "garbage\n")
-	layout := write("layout.ll", "target datalayout = \"e-m:o-i64:64\"\ntarget triple = \"aarch64-apple-macosx\"\n")
+	layout := write("layout.ll", fmt.Sprintf("target datalayout = \"e-m:o-i64:64\"\ntarget triple = %q\n", module))
 	with := func(i int, value string) []string {
 		args := job(pairs[:4]...)
 		args[i] = value
 		return args
 	}
 	for name, args := range map[string][]string{
-		"no jobs":        job(),
-		"one job":        job(good...),
-		"missing output": job(pairs[:3]...),
-		"too many":       job(append(pairs[:32:32], sources[0], second)...),
-		"relative path":  with(4, "unit.ll"),
-		"shared output":  with(7, pairs[1]),
-		"overwritten":    with(7, pairs[0]),
-		"no patch level": with(1, "arm64-apple-macosx15.0"),
-		"other target":   with(1, "aarch64-apple-macosx15.0.0"),
-		"trailing text":  with(1, "arm64-apple-macosx15.0.0x"),
-		"other CPU":      with(2, "apple-m4"),
-		"no features":    with(3, ""),
-		"bad features":   with(3, "+neon,,+aes"),
-		"missing input":  with(6, path("missing.ll")),
-		"other module":   with(6, other),
-		"invalid IR":     with(6, invalid),
-		"own layout":     with(6, layout),
-		"bad directory":  with(7, path("missing/out.o")),
+		"no jobs":             job(),
+		"one job":             job(good...),
+		"missing output":      job(pairs[:3]...),
+		"too many":            job(append(pairs[:32:32], sources[0], second)...),
+		"relative path":       with(4, "unit.ll"),
+		"shared output":       with(7, pairs[1]),
+		"overwritten":         with(7, pairs[0]),
+		"no patch level":      with(1, "arm64-apple-macosx15.0"),
+		"other target":        with(1, "aarch64-apple-macosx15.0.0"),
+		"trailing text":       with(1, "arm64-apple-macosx15.0.0x"),
+		"other CPU":           with(2, "apple-m4"),
+		"unexpected features": with(3, invalidFeatures),
+		"bad features":        with(3, "+neon,,+aes"),
+		"missing input":       with(6, path("missing.ll")),
+		"other module":        with(6, other),
+		"invalid IR":          with(6, invalid),
+		"own layout":          with(6, layout),
+		"bad directory":       with(7, path("missing/out.o")),
 	} {
 		cmd := exec.Command(worker, args...)
 		var stdout, stderr bytes.Buffer

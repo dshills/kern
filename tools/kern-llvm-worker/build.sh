@@ -24,6 +24,17 @@ fi
 
 libdir=$("$config" --libdir)
 libs=$("$config" --link-shared --libs)
+# Optional ELF address significance tables require a matching C++ header.
+if [ "${KERN_LLVM_LINUX_RELEASE:-0}" = 1 ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    inc=$("$config" --includedir)
+    "${CC:-cc}" -std=gnu11 -O2 -pthread -Wall -Wextra -isystem "$inc" -DKERN_LINUX_RELEASE -c "$src" -o "$tmp/worker.o"
+    # shellcheck disable=SC2086
+    "${CXX:-c++}" -std=c++17 -O2 -pthread -isystem "$inc" "${src%/*}/addr.cc" "$tmp/worker.o" \
+        -o "$out" -L"$libdir" -Wl,-rpath,"$libdir" $libs
+    exit 0
+fi
 # Only the include path: --cflags carries flags for LLVM's own compiler.
 # $libs is a list of flags, so it is split on purpose.
 # shellcheck disable=SC2086

@@ -33,7 +33,7 @@ for tool in kern-llvm-worker kern-lld-worker kern-jit-runner; do
     mkdir -p "$tree/tools/$tool"
     cp "tools/$tool/build.sh" "$tree/tools/$tool/"
 done
-cp tools/kern-llvm-worker/worker.c "$tree/tools/kern-llvm-worker/"
+cp tools/kern-llvm-worker/worker.c tools/kern-llvm-worker/addr.cc "$tree/tools/kern-llvm-worker/"
 cp tools/kern-lld-worker/worker.cpp "$tree/tools/kern-lld-worker/"
 cp tools/kern-jit-runner/runner.cpp "$tree/tools/kern-jit-runner/"
 cp LICENSE CHANGELOG.md "$tree/"

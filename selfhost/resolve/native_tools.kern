@@ -42,10 +42,14 @@ func native_marker(binary: view[]u8) -> str.String {
     return marker
 }
 
-// On Linux we need only the link job. Probe with an object just as
-// in dev, preserving Clang's default linker and every driver flag.
+// The ordinary ELF path only needs a link job. For an opt-in release
+// batch, ask the same Clang invocation for its code generation job too.
 func probe_jobs(cc: own process.Command, output: own str.String, marker: own str.String, elf: bool) -> NativePlan {
     if !elf { return probe_native(cc, output) }
+    if str.ends_with(marker.as_view(), ".ll") {
+        text := probe_clang(cc)
+        return elf_release_plan(text.as_view(), output.as_view())
+    }
     plan := probe_dev_link(cc, str.String.from(marker.as_view()), output, false)
     return NativePlan { link: plan, code: Vec[str.String].new(), object: marker }
 }
@@ -54,16 +58,21 @@ func prepare_native(cfg: own Driver, release: bool, units: usize, binary: own st
     support := Vec[str.String].new()
     marker := native_marker(binary.as_view())
     elf := cfg.target.equals("x86_64-unknown-linux-gnu")
-    if elf { marker.push_str(".o") }
+    ir_job := !elf
+    if elf && release {
+        worker := batch_path(cfg, true, units)
+        ir_job = worker.len() != 0usize
+    }
+    if !ir_job { marker.push_str(".o") }
     match io.write_file(marker.as_view(), "") {
         Ok(u) => {}
         Err(e) => return NativeTools { plan: empty_native_plan(), support: support, status: Err(e) }
     }
     language := str.String.new()
-    if !elf { language.push_str("ir") }
+    if ir_job { language.push_str("ir") }
     cc := clang_command(cfg, release, language.as_view())
     cc.arg("-###")
-    if !elf { cc.arg("-x"); cc.arg("ir") }
+    if ir_job { cc.arg("-x"); cc.arg("ir") }
     cc.arg(marker.as_view())
     link_flags(cfg, cc, binary.as_view())
     c_input := str.String.from(binary.as_view())

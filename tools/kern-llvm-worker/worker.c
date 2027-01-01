@@ -6,7 +6,7 @@
 // Batch mode accepts 2..16 independent jobs, replies KERNBATCH1 on
 // success and exits. Only the persistent mode reads the stdin protocol.
 // Or: kern-llvm-worker --batch-release <triple> <cpu> <features> <input> <output> ...
-// Optimized code for Apple silicon with LLVM 23 only, see the Release
+// Optimized code for Apple silicon and Linux x86-64, see the Release
 // section. Same job limits, replies KERNRELEASE1 on success. Callers must
 // also require an empty stderr, since LLVM prints some warnings itself.
 //
@@ -29,8 +29,12 @@
 #include <string.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <signal.h>
 #include <sys/sysctl.h>
+#elif defined(KERN_LINUX_RELEASE)
+#include <sys/single_threaded.h>
+#endif
+#if defined(__APPLE__) || defined(KERN_LINUX_RELEASE)
+#include <signal.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #endif
@@ -49,8 +53,14 @@
 #error "kern-llvm-worker needs LLVM 18 or newer"
 #endif
 
-// Release objects were only compared with Clang's on this configuration.
-#if defined(__APPLE__) && defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
+// Only opt in where we have compared object bytes against Clang.
+#ifdef KERN_LINUX_RELEASE
+#if !defined(__linux__) || !defined(__x86_64__) || LLVM_VERSION_MAJOR != 18 || LLVM_VERSION_MINOR != 1 || LLVM_VERSION_PATCH != 3
+#error "Linux release batches require x86-64 Linux with LLVM 18.1.3"
+#endif
+extern void enable_addr(LLVMTargetMachineRef machine);
+#define RELEASE_BATCH 1
+#elif defined(__APPLE__) && defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
 #define RELEASE_BATCH 1
 #else
 #define RELEASE_BATCH 0
@@ -390,6 +400,7 @@ typedef struct {
     LLVMTargetMachineRef machine; // created once, each child has its copy
 } Release;
 
+#ifdef __APPLE__
 // Exactly arm64-apple-macosx<major>.<minor>.<patch>.
 static bool release_triple(const char *triple) {
     static const char prefix[] = "arm64-apple-macosx";
@@ -415,6 +426,8 @@ static bool release_features(const char *s) {
     }
     return false;
 }
+
+#endif
 
 // Each output must be private to its job. The parent deletes them all
 // when any job fails.
@@ -555,6 +568,13 @@ static int batch_release(int argc, char **argv) {
     char **paths = argv + 5;
     unsigned major, minor, patch;
     LLVMGetVersion(&major, &minor, &patch);
+#ifdef KERN_LINUX_RELEASE
+    if (major != 18 || minor != 1 || patch != 3 ||
+        strcmp(argv[2], "x86_64-unknown-linux-gnu") || strcmp(argv[3], "x86-64") || *argv[4]) {
+        complain("unsupported Linux release configuration", NULL);
+        return 2;
+    }
+#else
     if (major != 23 || minor != 1 || patch != 8) {
         complain("release batches need LLVM 23.1.8", NULL);
         return 2;
@@ -562,6 +582,7 @@ static int batch_release(int argc, char **argv) {
     if (!release_triple(argv[2])) { complain("unsupported release target", argv[2]); return 2; }
     if (strcmp(argv[3], "apple-m1") != 0) { complain("unsupported release CPU", argv[3]); return 2; }
     if (!release_features(argv[4])) { complain("invalid release features", argv[4]); return 2; }
+#endif
     if (!release_paths(count, paths)) return 2;
 
     // Exec keeps ignored and blocked signals. Ignoring SIGCHLD loses exit
@@ -582,10 +603,12 @@ static int batch_release(int argc, char **argv) {
         return 2;
     }
 
+#ifdef __APPLE__
     // The driver passes Clang the same search limit. An LLVM without this
     // option exits here with an error.
     const char *options[] = {"kern-llvm-worker", "-slp-phi-vectorization-budget=128"};
     LLVMParseCommandLineOptions(2, options, NULL);
+#endif
     if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter() || LLVMInitializeNativeAsmParser()) {
         complain("this LLVM has no native target", NULL);
         return 2;
@@ -601,7 +624,13 @@ static int batch_release(int argc, char **argv) {
                                           LLVMRelocPIC, LLVMCodeModelDefault);
     if (!cfg.machine) { complain("cannot create a target machine for", cfg.triple); return 2; }
     // A lock held by another thread would stay locked in every child.
-    if (pthread_is_threaded_np()) { complain("LLVM started a thread", NULL); return 2; }
+#ifdef KERN_LINUX_RELEASE
+    enable_addr(cfg.machine);
+    bool threaded = !__libc_single_threaded;
+#else
+    bool threaded = pthread_is_threaded_np();
+#endif
+    if (threaded) { complain("LLVM started a thread", NULL); return 2; }
 
     release_parent = getpid();
     if (!run_release(&cfg, count, paths)) return 1;

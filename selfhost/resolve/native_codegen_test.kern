@@ -270,3 +270,40 @@ func test_phi_budget_tool() {
     expect(!phi_budget_tool("/usr/bin/clang"))
     expect(!phi_budget_tool("/usr/local/bin/clang-23"))
 }
+
+func reject_elf_option(line: view[str.String], old: view[]u8, replacement: view[]u8) {
+    job := quoted_words(line.as_view())
+    for i in 0usize..job.len() {
+        with arg := job.at(i) {
+            if arg.equals(old) {
+                arg = str.String.from(replacement)
+                break
+            }
+        }
+    }
+    expect(!elf_release_job(job, "/tmp/program.inputs.ll"))
+}
+
+func test_elf_release_job() {
+    expect(elf_release_paths("/kit/usr/lib/llvm-18/bin/clang", "/kit/usr/lib/llvm-18/lib/clang/18"))
+    expect(!elf_release_paths("/kit/usr/lib/llvm-18/bin/clang", "/usr/lib/llvm-18/lib/clang/18"))
+    line := str.String.new()
+    add_words(line, "/usr/lib/llvm-18/bin/clang -cc1 -triple x86_64-unknown-linux-gnu -emit-obj -dumpdir /tmp/program- -disable-free -clear-ast-before-backend -disable-llvm-verifier -discard-value-names -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -pic-is-pie -mframe-pointer=all -fmath-errno -ffp-contract=on -fno-rounding-math -mconstructor-aliases -funwind-tables=2 -target-cpu x86-64 -tune-cpu generic -debugger-tuning=gdb -fdebug-compilation-dir=/work -fcoverage-compilation-dir=/work -resource-dir /usr/lib/llvm-18/lib/clang/18 -O2 -Wno-override-module -ferror-limit 19 -fgnuc-version=4.2.1 -fskip-odr-check-in-gmf -vectorize-loops -vectorize-slp -faddrsig -D__GCC_HAVE_DWARF2_CFI_ASM=1 -o /tmp/program-a1.o -x ir /tmp/program.inputs.ll")
+    reject_elf_option(line, "-faddrsig", "-vectorize-slp")
+    reject_elf_option(line, "x86-64", "znver4")
+    reject_elf_option(line, "-O2", "-O3")
+    reject_elf_option(line, "-mframe-pointer=all", "-mframe-pointer=none")
+    line.push_str("\n \"/usr/bin/ld\" \"-o\" \"/tmp/program\" \"/tmp/program-a1.o\" \"-lm\"\n")
+    report := str.String.from("Ubuntu clang version 18.1.3 (1ubuntu1)\n")
+    report.push_str(line.as_view())
+    plan := elf_release_plan(report.as_view(), "/tmp/program")
+    expect(elf_release_job(plan.code, "/tmp/program.inputs.ll"))
+    expect(!elf_release_job(plan.code, "/other.ll"))
+    other := str.String.from("Ubuntu clang version 18.1.8 (1ubuntu1)\n")
+    other.push_str(line.as_view())
+    wrong := elf_release_plan(other.as_view(), "/tmp/program")
+    expect(wrong.code.len() == 0usize)
+    report.push_str("clang: warning: override\n")
+    warned := elf_release_plan(report.as_view(), "/tmp/program")
+    expect(warned.code.len() == 0usize)
+}

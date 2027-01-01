@@ -210,7 +210,7 @@ handles single-unit builds, release builds, `--debug` with DWARF, C
 companions, explicit object caches and retries after helper failures.
 Omit `KERN_LLVM_BATCH` to use the default Clang path.
 
-## Optional parallel release builds on Apple silicon
+## Optional parallel release builds
 
 For Homebrew LLVM 23.1.8 on arm64 macOS, try the one-shot release worker
 from the kit root. Put the matching Clang on your path first.
@@ -218,6 +218,16 @@ from the kit root. Put the matching Clang on your path first.
 ```sh
 export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 tools/kern-llvm-worker/build.sh "$PWD/bin/kern-llvm-worker"
+KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=release -o ./kern-release selfhost/main.kern
+```
+
+On x86-64 Ubuntu with glibc and Clang 18.1.3, use matching LLVM 18.1.3
+headers and shared library. This build requires C++17 to enable the ELF
+address significance table that Clang emits. The default worker build
+still needs only C. From the kit root with the matching clang on PATH, run
+
+```sh
+KERN_LLVM_LINUX_RELEASE=1 LLVM_CONFIG=llvm-config-18 tools/kern-llvm-worker/build.sh "$PWD/bin/kern-llvm-worker"
 KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=release -o ./kern-release selfhost/main.kern
 ```
 

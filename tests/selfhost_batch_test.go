@@ -127,18 +127,29 @@ esac
 // A successful build alone could be a silent Clang retry. Use a marker
 // symbol to prove the worker's objects reached the final executable.
 func TestSelfhostReleaseBatch(t *testing.T) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || runtime.NumCPU() < 2 {
-		t.Skip("needs parallel macOS arm64 codegen")
+	if runtime.NumCPU() < 2 {
+		t.Skip("needs parallel codegen")
 	}
 	clang, err := exec.LookPath("clang")
 	if err != nil {
 		t.Skip(err)
 	}
-	real, err := filepath.EvalSymlinks(clang)
-	if err != nil || real != "/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23" {
-		t.Skip("needs Homebrew Clang 23")
+	cpu := "apple-m1"
+	switch {
+	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
+		if os.Getenv("KERN_LLVM_LINUX_RELEASE") != "1" {
+			t.Skip("set KERN_LLVM_LINUX_RELEASE=1 with matching Ubuntu Clang and LLVM 18.1.3")
+		}
+		cpu = "x86-64"
+	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
+		real, err := filepath.EvalSymlinks(clang)
+		if err != nil || real != "/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23" {
+			t.Skip("needs Homebrew Clang 23")
+		}
+		t.Setenv("LLVM_CONFIG", filepath.Join(filepath.Dir(real), "llvm-config"))
+	default:
+		t.Skip("unsupported release worker target")
 	}
-	t.Setenv("LLVM_CONFIG", filepath.Join(filepath.Dir(real), "llvm-config"))
 	worker := buildLLVMWorker(t)
 	root, err := filepath.Abs("..")
 	if err != nil {
@@ -183,9 +194,9 @@ if [ "$MODE" = noise ]; then echo warning >&2; fi
 		want := ""
 		switch mode {
 		case "real", "marker", "noise":
-			want = "--batch-release apple-m1\ndone\n"
+			want = "--batch-release " + cpu + "\ndone\n"
 		case "fail", "missing":
-			want = "--batch-release apple-m1\n"
+			want = "--batch-release " + cpu + "\n"
 		}
 		if data, err := os.ReadFile(trace); err != nil || string(data) != want {
 			t.Fatalf("%s trace %q, want %q (%v)", mode, data, want, err)
