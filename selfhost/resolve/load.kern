@@ -42,6 +42,8 @@ struct Graph nocopy {
     dir_to_mod: NameTable
     dir_cache_idx: NameTable
     dir_cache: Vec[Vec[Vec[u8]]]
+    // Nonempty only after a complete byte scan in this dev request.
+    scanned_changes: Vec[bool]
     record_fast: bool
     fast_dirs_ok: bool
     dir_scans: Vec[DirScan]
@@ -55,7 +57,7 @@ func new_graph() -> Graph {
         scratch: Vec[u8].new(), file_table: NameTable.new(), std_table: NameTable.new(),
         mod_by_name: NameTable.new(), std_by_name: NameTable.new(), dir_to_mod: NameTable.new(),
         dir_cache_idx: NameTable.new(), dir_cache: Vec[Vec[Vec[u8]]].new(),
-        record_fast: false, fast_dirs_ok: true, dir_scans: Vec[DirScan].new(), core_raw: Vec[u8].new() }
+        scanned_changes: Vec[bool].new(), record_fast: false, fast_dirs_ok: true, dir_scans: Vec[DirScan].new(), core_raw: Vec[u8].new() }
 }
 
 func position(path: view[]u8, start: usize, end: usize, o: edit[str.String]) {
@@ -129,6 +131,24 @@ impl Graph {
                 }
             }
             return true
+        }
+        // Reuse only a verified user file at the same discovery position.
+        // Rebuild import edges and module membership as on a fresh read.
+        slot := self.files.len()
+        if !standard && slot < self.scanned_changes.len() && !self.scanned_changes.as_view()[slot] &&
+            !self.snapshot && self.overlays.len() == 0usize {
+            hit := false
+            match self.prior.get(slot) {
+                Some(prev) => hit = !prev.standard && prev.path.equals(path) &&
+                    (!sibling || str.equal(prev.ast.module_name(), expected))
+                None => {}
+            }
+            if hit {
+                self.sources.push(str.String.from(path))
+                self.file_table.insert(path, 1usize)
+                self.reuse_unit(path, expected, false, errors)
+                return true
+            }
         }
         buf := take(self.scratch)
         res := self.read_source_into(path, known_regular, buf)
@@ -467,7 +487,7 @@ func directory(g: edit[Graph], dir: view[]u8, alias: view[]u8, tests: bool, entr
                 None => {}
             }
             start := 0usize
-            if !entry { start = g.scan_import(paths, alias, errors) }
+            if !entry && g.scanned_changes.len() == 0usize { start = g.scan_import(paths, alias, errors) }
             for i in start..paths.len() {
                 if !g.add_file(paths.get(i).as_view(), alias, false, true, entry, errors) { g.check_listing = None; return false }
             }

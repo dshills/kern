@@ -651,7 +651,7 @@ impl DevSession {
     // Fast-path check for warm sessions: verify manifest, directory listings
     // and actual file bytes without reconstructing Graph, NameTables or import
     // edges. Falls back to the full cycle on any structural or I/O change.
-    func try_fast_check(edit self, cfg: view[Driver], cwd: view[]u8, started: time.Instant) -> Result[Option[i32], io.IoErr] {
+    func try_fast_check(edit self, cfg: view[Driver], cwd: view[]u8, started: time.Instant, is_changed: edit[Vec[bool]]) -> Result[Option[i32], io.IoErr] {
         // Borrow the cache in place. Moving the entire checker back into
         // its option on every early exit makes LLVM expand each copy.
         match self.check_cache {
@@ -708,12 +708,15 @@ impl DevSession {
                 initializers := Vec[str.String].new()
                 changed_files := Vec[usize].new()
                 changed_units := Vec[Unit].new()
-                is_changed := Vec[bool].new()
+                // The first structural edit can end this loop early. Mark
+                // every changed file before allowing fallback to reuse reads.
                 is_changed.resize(self.last.len(), false)
+                for change in changed_src.as_view() {
+                    with flag := is_changed.at(change.file) { flag = true }
+                }
                 instances := false
                 for ci in 0usize..changed_src.len() {
                     file := changed_src.get(ci).file
-                    with flag := is_changed.at(file) { flag = true }
                     ast := syntax.ParseFile(take(changed_src.at(ci).data), false)
                     if !ast.valid() {
                         if changed_src.len() != 1usize { return Ok(None) }

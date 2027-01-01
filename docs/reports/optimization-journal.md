@@ -4180,3 +4180,36 @@ These include timer and stderr overhead and come from a separate run.
 Even a free name lookup would save at most half a millisecond here.
 Investigate reusing the initial file scan on fallback and retaining
 unaffected module signatures across index changes.
+
+## 2027-01-01 · Reuse verified source reads on dev check fallback
+
+A structural edit could make the checker read the entire project twice
+in one request. Pass the completed byte scan to the ordinary loader for
+that request only. Mark all changed slots before comparing declarations.
+Reuse an unchanged user tree only at the same position and path, with
+the same sibling module filter. Rebuild the graph and check module IDs.
+A failed scan, overlays and watch snapshots keep their existing paths.
+
+Ran bench/dev/selfhost_check_edits.py for 24 alternating pairs against
+9ab84de0, comparing replies on edits and reversions. Median function
+insertion times in ms.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 1.33 → 1.32 | 1.93 → 1.81 |
+| Forge | 1.11 → 1.06 | 1.43 → 1.35 |
+| kcache | 3.45 → 3.47 | 4.12 → 4.18 |
+| Compiler | 6.57 → 6.44 | 9.36 → 7.81 |
+
+Compiler insertions improved in 23/24 Mac pairs and 16/24 Linux pairs.
+The Linux gain is small. Compiler body edits were essentially unchanged.
+A second trial included standard library files outside the core prelude.
+It gave similar paired compiler results (10.08 → 8.19 on Mac and
+6.58 → 6.40 on Linux), with mixed small-project results. Kept the
+simpler user-only version to avoid special cases for prelude filtering.
+
+Both machines passed 204 debug tests with zero reported live allocations,
+the TestSelfhostDev group and byte-identical compiler rebuilds. The new
+53-file regression compares diagnostics against fresh checks after an
+early structural edit plus a later type error, a rejected module paired
+with a syntax error, and repairs.

@@ -1132,3 +1132,47 @@ func TestSelfhostDevFunctionChanges(t *testing.T) {
 	check(helper+tail, 0)
 	check(strings.Replace(helper, "Tail()", "false", 1)+tail, 2)
 }
+
+func TestSelfhostDevScanFallback(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	if err := os.Mkdir(filepath.Join(dir, "parts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	const app = "module app\nimport \"parts\"\nfunc value() -> u64 { return parts.F52() }\n"
+	write("app.kern", app)
+	part := func(i int, module, value string) {
+		t.Helper()
+		write(fmt.Sprintf("parts/p%02d.kern", i), fmt.Sprintf("module %s\nfunc F%02d() -> u64 { return %s }\n", module, i, value))
+	}
+	for i := 0; i < 53; i++ {
+		part(i, "parts", "1u64")
+	}
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(status int) {
+		t.Helper()
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("warm diagnostics %+v, clean %+v", r.Diagnostics, want)
+		}
+	}
+	check(0)
+	// The first edit invalidates the declaration index. The last edit
+	// must still invalidate its file even though comparison stopped early.
+	write("app.kern", app+"func added() {}\n")
+	part(52, "parts", "true")
+	check(2)
+	part(52, "parts", "2u64")
+	check(0)
+	// A rejected module leaves its slot open. A different path in the
+	// same position must never inherit that slot's verified bytes.
+	part(13, "other", "1u64")
+	part(51, "parts", ")")
+	check(2)
+	part(13, "parts", "1u64")
+	part(51, "parts", "1u64")
+	check(0)
+	write("app.kern", app)
+	check(0)
+}
