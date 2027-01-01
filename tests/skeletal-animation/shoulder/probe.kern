@@ -1,0 +1,33 @@
+// Poses the doe with the rig and the plan of the wildlife scene.
+module probe
+import "gait"
+import "rig"
+import "std/geometry"
+import "std/scene"
+
+extern "C" func state_bytes() -> u32 { return u32(size_of[rig.State]()) }
+
+// The reader in attachments/doe.mjs takes the posed vertices from here. Only
+// Seconds and Actor follow them in rig.State.
+extern "C" func mesh_bytes() -> u32 {
+    return u32(size_of[rig.State]() - size_of[geometry.Vec3]() - size_of[f64]() - size_of[[16000]scene.Vertex]())
+}
+
+// 0 is success. Any other value names the step that failed.
+func posed(st: edit[rig.State], seconds: f64) -> u32 {
+    if st.Body.VertexCount == 0usize {
+        match rig.Bind(st) { Err(e) => return 1u32; Ok(u) => { } }
+    }
+    st.Seconds = seconds
+    plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
+    var globals: [29]geometry.Transform = zero()
+    match rig.Pose(st, plan, globals) { Err(e) => return 2u32; Ok(actor) => return 0u32 }
+}
+
+contract { requires "p points to aligned, exclusive, zero-initialized storage of state_bytes() bytes" }
+func run(p: RawPtr[u8], seconds: f64) -> u32 {
+    unsafe {
+        with st := ptr_edit(ptr_cast[rig.State,u8](p)) { return posed(st, seconds) }
+    }
+}
+extern "C" func deform(p: RawPtr[u8], seconds: f64) -> u32 { return run(p, seconds) }
