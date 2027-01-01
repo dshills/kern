@@ -44,6 +44,19 @@ The default filter compares the receiver with 5 by 5 texels, weighted toward the
 center. Blur is thus constant in texels: a smaller map gives softer and less
 exact shadows. Penumbras do not widen with distance from the caster.
 
+WebGL 2 requests `LINEAR` depth comparisons so each lookup blends the results
+of four comparisons. Firefox can warn that some systems use `NEAREST` instead.
+On those systems shadow edges may look coarser. The warning alone does not
+tell you which filter ran.
+
+In Firefox 148.0.2 on the Mac tested, forcing `NEAREST` changed the paused
+[Wildlife](wildlife-demo/README.md) picture in both CPU and PAL1. Restoring
+`LINEAR` restored every pixel. In the [shadow tests](../../../tests/web-graphics/direct-shadow.browser.mjs)
+run with Firefox, all 13 picture comparisons against WebGPU differed by
+at most one level out of 255, including the edges. The suite's final console
+check failed on the filtering warning and the warning from the deliberate
+context loss.
+
 Each receiver moves along the normal of its triangle before the comparison.
 The distance follows from the slope and the filter and is just enough for a
 flat surface. It is at most about 4.2 texels plus `bias`, and much less when

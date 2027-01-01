@@ -804,7 +804,7 @@ async function check(browser, args) {
   }
   try {
     writeFileSync(join(dir,'index.html'),'<!doctype html><meta charset="utf-8"><title>Direct shadows</title>');
-    console.log('Chrome '+browser.version());
+    console.log(browser.browserType().name(),browser.version());
     if (measuring) {
       for (const mode of ['webgl2','webgpu']) await run(mode,measure,1280,720);
       return;

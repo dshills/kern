@@ -327,3 +327,10 @@ explicit backends passed. The test waited for the composited picture to
 settle before comparing replay and reset. Firefox emitted a WebGL 2 depth
 filtering warning in the initial run. The interaction checks do not establish
 shadow correctness.
+
+The [Firefox filtering check](../../examples/web-graphics/direct/shadow.md)
+found that switching to nearest comparisons changed the image and restoring
+linear comparisons restored the original pixels. All 13 cross-backend
+shadow comparisons agreed within one level out of 255. The strict Firefox
+console check failed on the filtering advisory and the induced context loss.
+The renderer and console assertions are unchanged.
