@@ -143,7 +143,7 @@ test('sends indices only if their content changes', async () => {
 });
 
 test('index comparison sees every bit at every position', () => {
-  for (const n of [0,1,2,3,6,9]) for (const offset of [0,1]) for (const other of [0,1]) {
+  for (const n of [0,1,2,3,4,5,6,7,8,9]) for (const offset of [0,1]) for (const other of [0,1]) {
     const make = offset => new Uint32Array(n+offset+2).fill(7).subarray(offset,offset+n); // Unaligned if 1.
     const a = make(offset), b = make(other);
     assert(sameIndices(a,b));

@@ -77,13 +77,13 @@ export function sameIndices(a, b) {
   if (a === b) return true;
   const n = b.length;
   if (a?.length !== n) return false;
-  // Two at a time takes about half as long. In WebGL 2 a plain loop costs as
-  // much as the upload it saves. Arrays from the registry are always aligned.
-  const pairs = (a.byteOffset|b.byteOffset)%8 ? 0 : n>>1;
-  const x = new BigUint64Array(a.buffer,pairs && a.byteOffset,pairs);
-  const y = new BigUint64Array(b.buffer,pairs && b.byteOffset,pairs);
-  for (let i = 0; i < pairs; i++) if (x[i] !== y[i]) return false;
-  for (let i = 2*pairs; i < n; i++) if (a[i] !== b[i]) return false;
+  // Compare four u32s per iteration. BigUint64Array reads are expensive
+  // in JavaScriptCore, and these views need only four-byte alignment.
+  const end = n - n%4;
+  for (let i = 0; i < end; i += 4) {
+    if ((a[i]^b[i]) | (a[i+1]^b[i+1]) | (a[i+2]^b[i+2]) | (a[i+3]^b[i+3])) return false;
+  }
+  for (let i = end; i < n; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
