@@ -133,6 +133,26 @@ class Session:
             raise RuntimeError("dev session failed")
 
 
+def comparable(reply):
+    # Reusing the executable can replace an object lookup. Still compare
+    # the complete test selection, including omissions and explanations.
+    result = normal(reply)
+    result["result"].pop("binary_reused", None)
+    return result
+
+
+def cache_summary(samples):
+    reused = samples.count("binary")
+    counts = [s for s in samples if isinstance(s, tuple)]
+    text = "n/a"
+    if counts:
+        hits, units = zip(*counts)
+        text = f"{statistics.median(hits):g}/{statistics.median(units):g}"
+    if reused:
+        text = (text + " " if counts else "") + f"binary {reused}/{len(samples)}"
+    return text
+
+
 def verdict(reply):
     """What a clean build must agree on. A new session selects every test."""
     result = reply["result"]
@@ -167,8 +187,11 @@ def run(args, project, names):
                         ms, replies[k] = sessions[k].test()
                         if i:
                             times[phase][k].append(ms)
-                            hits[phase][k].append(replies[k]["result"].get("objects", {}).get("hits", -1))
-                    if normal(replies[0]) != normal(replies[1]):
+                            result = replies[k]["result"]
+                            obj = result.get("objects")
+                            sample = (obj["hits"], obj["units"]) if obj else None
+                            hits[phase][k].append("binary" if result.get("binary_reused") else sample)
+                    if comparable(replies[0]) != comparable(replies[1]):
                         raise RuntimeError(f"{name} {phase}: replies differ\n{replies[0]}\n{replies[1]}")
                     if replies[1]["ok"] == (phase == "apply" and name in BROKEN):
                         raise RuntimeError(f"{name} {phase}: unexpected verdict\n{replies[1]}")
@@ -184,7 +207,7 @@ def run(args, project, names):
                                 or tests["mismatch"] or tests["skipped"]
                                 or bool(tests["fail"]) != (phase == "apply" and name == "fail")):
                             raise RuntimeError(f"{name} {phase}: unexpected test counts {result}")
-                    totals[phase] = ran, [r["result"].get("objects", {}).get("units", 0) for r in replies]
+                    totals[phase] = ran
                     if args.clean and i == 1:
                         fresh = Session(args, args.compiler, root)
                         cold = fresh.test()[1]
@@ -192,12 +215,12 @@ def run(args, project, names):
                         if verdict(cold) != verdict(replies[1]):
                             raise RuntimeError(f"{name} {phase}: clean build differs\n{cold}\n{replies[1]}")
             for phase in times:
-                ran, units = totals[phase]
+                ran = totals[phase]
                 a, b = times[phase]
                 wins = sum(y < x for x, y in zip(a, b))
-                x, y = (statistics.median(h) for h in hits[phase])
+                x, y = (cache_summary(h) for h in hits[phase])
                 print(f"{name:13} {phase:7} {statistics.median(a):8.2f} {statistics.median(b):8.2f} ms  faster {wins:2}/{len(a)}"
-                      f"  hits {x:g}/{units[0]} -> {y:g}/{units[1]}  tests {ran}", flush=True)
+                      f"  hits {x} -> {y}  tests {ran}", flush=True)
         for s in sessions:
             s.close()
 

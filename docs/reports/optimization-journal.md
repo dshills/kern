@@ -6816,3 +6816,32 @@ capacity for this project. Earlier reservation experiments without IR
 reuse gave only 600 → 593 MiB on M4 and 311 → 306 on Linux after 200 edits,
 despite a larger early change. Recycling node buffers retained another
 15 MiB live on M4 to save 9 MiB in empty regions. Neither change landed.
+
+## 2027-01-01 · Skip omitted bodies when trimming object source tables
+
+An omitted trailing function kept its file's line table live and changed
+object zero. Only scan emitted functions. A surviving inlined instruction
+still contributes its original source. The regression requires a trailing
+edit to reuse the image and an earlier insertion to move the trap from
+line 3 to line 4. The structural harness separately reports binary reuse
+and object hits, keeping selection and diagnostics in the comparison.
+
+Against c66448aa, twelve paired Linux native runs with worker verification
+and first-pair fresh checks. Filtered self-live went 39.68 → 31.79 ms and
+self-body 40.26 → 23.26, each faster 12/12. The latter reused the binary
+12/12. krg body 10.21 → 9.92, helper 13.52 → 13.32, stream-log 8.96 → 9.15,
+kload 8.17 → 8.18. Filtering matters. With all 233 tests active neither
+body was omitted and six pairs were flat (127.36 → 127.40 and 107.50
+→ 108.04). Loaded M4 JIT filtered apply medians 40.53 → 38.02 and
+41.14 → 30.40, also 12/12 image reuse for self-body. Full M4 timings
+varied too much for a claim. Object reuse, omitted-line and backtrace tests
+passed on both hosts. Linux passed 235 internal debug tests. All 18 Python
+benchmark tests passed locally.
+
+Separate memory experiment on c66448aa. Growing large instruction vectors
+by half saved 4.87 MiB of retained capacity, and final RSS in one Linux
+200-edit comparison fell 352 → 332 MiB. Twelve pairs showed no consistent
+edit speed gain and cold compiler LLVM emission moved 183.39 → 184.80 ms
+debug and 208.95 → 209.52 release. krg and forge cold changes were below
+0.2 ms. LLVM outputs matched. Defer the extra reallocations. Packing flags
+into source origins would lose full-width trial round trips, so reject it.

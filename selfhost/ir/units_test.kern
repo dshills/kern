@@ -358,6 +358,15 @@ func test_object_source_prefixes() {
     step.origin = 2usize
     fn.code.push(step)
     p.Funcs.push(fn)
+    // A dead function extends the main file's source range and refers to
+    // a second file. Neither span belongs in the emitted line tables.
+    dead := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    dead.Omitted = true
+    dead.Declaration = Span { Start: 5usize, End: 7usize }
+    step.origin = 3usize
+    step.at = Span { Start: 0usize, End: 2usize }
+    dead.code.push(step)
+    p.Funcs.push(dead)
     p.trim_object_sources()
     expect(p.Files.get(0usize).size == 4usize && p.Files.get(0usize).lines.len() == 2usize)
     expect(p.Files.get(1usize).size == 5usize && p.Files.get(1usize).lines.len() == 3usize)

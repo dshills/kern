@@ -23,6 +23,19 @@ ROOT = SCRIPT_DIR.parents[1]
 
 
 class TestWorkerEmission(unittest.TestCase):
+    def test_executable_reuse_does_not_mask_selection(self):
+        before = dict(result=dict(objects=dict(hits=31, units=32), omitted=1))
+        after = dict(result=dict(binary_reused=True, omitted=1))
+        compare = structural_edits.comparable
+        self.assertEqual(compare(before), compare(after))
+        self.assertTrue(after["result"]["binary_reused"])
+        after["result"]["omitted"] = 2
+        self.assertNotEqual(compare(before), compare(after))
+        summary = structural_edits.cache_summary
+        self.assertEqual(summary(["binary", "binary"]), "binary 2/2")
+        self.assertEqual(summary([(31, 32), "binary"]), "31/32 binary 1/2")
+        self.assertEqual(summary([None]), "n/a")
+
     def test_structural_edit_workers(self):
         check = structural_edits.verify_workers
         reply = dict(diagnostics=[], result={})

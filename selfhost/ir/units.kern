@@ -235,6 +235,9 @@ impl Program {
         ends := Vec[usize].new()
         for i in 0usize..self.Files.len() { ends.push(0usize) }
         for fn in self.Funcs.as_view() {
+            // Omitted bodies emit no locations. Inlined copies still carry
+            // the original file and span on the surviving caller's steps.
+            if fn.Omitted { continue }
             if fn.Declaration.End > ends.as_view()[fn.File] { ends.as_edit()[fn.File] = fn.Declaration.End }
             for step in fn.code.as_view() {
                 file := source_file(fn.File, step)
