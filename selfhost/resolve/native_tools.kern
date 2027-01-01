@@ -1,7 +1,7 @@
 // The C runtime and Clang's own job description depend on the command and
-// the toolchain, never on the program. Prepare both on another thread. A
-// debug build starts as soon as the sources have passed every check, while
-// Kern emits and compiles their LLVM IR.
+// the toolchain, never on the program. Prepare both on another thread.
+// Split Linux builds and Darwin debug builds can start after validation,
+// while Kern emits LLVM IR.
 module resolve
 import "std/io"
 import "std/process"
@@ -98,7 +98,7 @@ impl NativeStart {
     }
 
     // Call this once the program has passed all checks.
-    func begin(edit self) {
+    func begin(edit self, release: bool, units: usize) {
         match take(self.ahead) {
             None => {}
             Some(cfg) => {
@@ -107,9 +107,11 @@ impl NativeStart {
                     Ok(dir) => {
                         binary := io.join(dir.as_view(), "program")
                         self.dir = str.String.from(dir.as_view())
-                        // The split count is not known yet. Reserve the full
-                        // LLVM queue when checking a user-specified job cap.
-                        self.launch(cfg, false, codegen_jobs(), binary.as_view())
+                        // Debug reserves the full queue as Darwin starts before
+                        // split planning. Linux release knows the actual count.
+                        reserved := units
+                        if !release { reserved = codegen_jobs() }
+                        self.launch(cfg, release, reserved, binary.as_view())
                     }
                 }
             }

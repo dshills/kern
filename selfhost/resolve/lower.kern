@@ -396,7 +396,7 @@ func generate_pass(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     // Start only after lowering, entry checks and IR validation. A failing
     // runtime compiler must not obscure a source diagnostic.
     if emit == EMIT_LLVM && !g.release && !wasm && options.MachO {
-        with start := g.native.lock() { start.begin() }
+        with start := g.native.lock() { start.begin(false, 0usize) }
     }
     // Standard-library traps report the user call on every target.
     libraries := Vec[bool].new()
@@ -434,8 +434,8 @@ func generate_pass(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
     } else {
         if g.codegen_jobs > 1usize {
             plan := program.clean_plan(options, g.codegen_target.as_view(), g.codegen_jobs)
-            if !g.release && !options.MachO && plan.Count > 1usize {
-                with start := g.native.lock() { start.begin() }
+            if emit == EMIT_LLVM && !options.MachO && plan.Count > 1usize {
+                with start := g.native.lock() { start.begin(g.release, plan.Count) }
             }
             program.parallel_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), plan)
             if units.len() == 0usize { program.native_llvm(text, options, g.trim_prefix.as_view(), g.codegen_target.as_view()) }

@@ -275,7 +275,7 @@ func compile(cfg: edit[Driver], root: view[]u8, entries: view[Vec[str.String]], 
     cached := objects && cfg.cache.len() != 0usize
     if objects && !cached && !cfg.dev && !cfg.image.enabled && !wasm && emit == EMIT_LLVM {
         g.codegen_jobs = codegen_jobs()
-        if !release && (direct_native(cfg) || (g.codegen_jobs > 1usize && direct_elf(cfg))) {
+        if (!release && direct_native(cfg)) || (g.codegen_jobs > 1usize && direct_elf(cfg)) {
             with start := g.native.lock() { start.ahead = Some(native_options(cfg)) }
         }
     }

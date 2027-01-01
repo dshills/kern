@@ -7101,3 +7101,21 @@ run checked the generated checksum, a field selection or a source search.
 The generated workload still misses 250 ms. Keep this opt-in for the
 qualified Ubuntu toolchain. No measurements here cover cold runtime
 compilation or predict ARM performance.
+
+## 2027-01-01 · Overlap split release preparation on Linux
+
+Launch runtime work and the Clang probe after validation and split planning
+while Kern emits IR. Use the actual release mode and split count. With the
+optional worker, the generated workload moved from 264.92 to 255.81 ms
+(11/12 wins) and 266.80 to 257.38 (11/14). kawk and krg were within
+1.2 ms in both series. Without the worker the second series gave 275.41
+to 271.14 ms generated, 300.23 to 297.31 kawk, 216.11 to 213.42 krg.
+All binaries matched across these alternating pairs. Keep Linux overlap.
+Leave Darwin alone. A separate M4 Pro trial at three jobs and heavy load
+found no clear gain on krg, top-k or hello even with empty runtime caches.
+
+Rejected discounting arithmetic leaf calls marked noinline after grouping.
+Generated release regressed 258.51 to 260.72 ms (5/12 wins), with matching
+checksum but changed executable. In seven additional instrumented builds,
+median last minus mean object completion grew from 24.1 to 30.6 ms.
+No convincing improvement for kawk or krg either.
