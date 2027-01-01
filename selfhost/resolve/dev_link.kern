@@ -316,7 +316,7 @@ impl DevObjects {
             marker := io.join(dir, "inputs.o")
             match io.write_file(marker.as_view(), "") {
                 Ok(u) => {
-                    cc := native_command(cfg, false)
+                    cc := clang_command(cfg, false, "")
                     cc.arg("-###")
                     cc.arg(marker.as_view())
                     prefer_elf_linker(cc, cfg.target.as_view())
@@ -357,7 +357,7 @@ impl DevObjects {
 }
 
 func link_objects(cfg: view[Driver], release: bool, paths: view[Vec[str.String]], binary: view[]u8) -> Result[i32, io.IoErr] {
-    cc := native_command(cfg, release)
+    cc := clang_command(cfg, release, "")
     for path in paths.as_view() { cc.arg(path.as_view()) }
     return finish_link(cfg, cc, binary)
 }

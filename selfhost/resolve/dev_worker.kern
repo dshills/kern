@@ -98,7 +98,7 @@ impl CompilerLane {
     }
 
     func emit(edit self, target: view[]u8, input: view[]u8, output: view[]u8) -> Result[bool, io.IoErr] {
-        if self.live.len() == 0usize { self.start(target, "KERNLLVM1\n")? }
+        if self.live.len() == 0usize { self.start(target, "KERNLLVM2\n")? }
         return self.live.at(0usize).request(target, input, output)
     }
 }

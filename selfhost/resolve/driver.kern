@@ -583,10 +583,10 @@ func finish_copy(file: own io.File, data: view[]u8, mode: u32, temp: view[]u8, d
 }
 
 func native_command(cfg: view[Driver], release: bool) -> process.Command {
-    return clang_command(cfg, release, false)
+    return clang_command(cfg, release, "ir")
 }
 
-func clang_command(cfg: view[Driver], release: bool, runtime_only: bool) -> process.Command {
+func clang_command(cfg: view[Driver], release: bool, language: view[]u8) -> process.Command {
     cc := process.Command.new("clang")
     cc.arg("-target")
     cc.arg(cfg.target.as_view())
@@ -600,7 +600,13 @@ func clang_command(cfg: view[Driver], release: bool, runtime_only: bool) -> proc
     // for size avoids expanding the same helpers at each diagnostic site.
     if !release || (cfg.build && cfg.debug_info) {
         cc.arg("-O0")
-    } else if runtime_only {
+        // LLVM 23 GlobalISel and SelectionDAG disagree on the stack
+        // layout of narrow aggregate fields when only one side falls back.
+        if str.equal(language, "ir") && cfg.target.equals("aarch64-apple-macosx") {
+            cc.arg("-mllvm")
+            cc.arg("-global-isel=0")
+        }
+    } else if str.equal(language, "cpp-output") {
         cc.arg("-Os")
     } else { cc.arg("-O2") }
     // Match the hosted runtime used by the bootstrap driver. Release

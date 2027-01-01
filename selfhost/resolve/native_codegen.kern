@@ -135,6 +135,8 @@ impl Backend {
         cc.arg("-triple")
         cc.arg(self.triple.as_view())
         cc.arg("-O0")
+        cc.arg("-mllvm")
+        cc.arg("-global-isel=0")
         cc.arg("-emit-obj")
         cc.arg("-disable-free")
         cc.arg("-disable-llvm-verifier")
@@ -166,6 +168,7 @@ impl Backend {
         triple := str.String.from("-mtriple=")
         triple.push_str(self.triple.as_view())
         cc.arg("-O0")
+        cc.arg("-global-isel=0")
         cc.arg("-filetype=obj")
         cc.arg("-relocation-model=pic")
         cc.arg("-mcpu=apple-m1")
@@ -241,6 +244,7 @@ impl Backend {
             }
             if option_in(BACKEND_VALUES, name.as_view()) { continue }
             flag := 0usize
+            if name.equals("-mllvm") && value.equals("-global-isel=0") { flag = 1024usize }
             if name.equals("-triple") && value.equals(self.triple.as_view()) { flag = 8usize }
             if name.equals("-mrelocation-model") && value.equals("pic") { flag = 16usize }
             if name.equals("-target-cpu") && value.equals("apple-m1") { flag = 32usize }
@@ -254,7 +258,7 @@ impl Backend {
         // A duplicate option must never stand in for a missing requirement.
         if self.apple && !(frame && stack_check && strong_link) { return false }
         rest := self.feature(features)
-        return i == last && seen == 1023usize && rest.len() == 0usize && job.get(last).equals(input)
+        return i == last && seen == 2047usize && rest.len() == 0usize && job.get(last).equals(input)
     }
 }
 

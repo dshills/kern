@@ -3122,3 +3122,26 @@ Both hosts passed TestSelfhostDev including cold diagnostic comparison.
 Function edits remain expensive on the compiler (M4 Pro 52.641 → 53.744,
 Linux 62.973 → 61.673 ms, both 15/30). Reusing a successful check for
 unchanged tokens cannot solve invalidation after a declaration changes.
+
+M1 Pro follow-up for b62f77e8. All 480 paired diagnostic comparisons
+matched. All 240 comment and syntax-error pairs improved across krg,
+Forge, kcache and selfhost. Compiler comment checks took 62.152 → 2.128 ms,
+syntax errors 39.203 → 2.005 ms and function edits 62.204 → 62.468 ms.
+
+### Darwin arm64 debug stack argument correctness
+
+Homebrew LLVM 23.1.8 produced 0 for port 777 in a nested address passed
+by value. An atomic store made only the caller fall back to SelectionDAG.
+It stored the port at stack offset 36 while GlobalISel read offset 10.
+Use SelectionDAG consistently for Darwin arm64 unoptimized IR, including
+the optional LLVM worker. The new worker header makes older workers fall
+back to Clang. Raw LLVM compiled outside Kern still needs the same flag.
+
+Cost on M4 Pro with concurrent testing, twelve alternating pairs after
+two warmups on the same saved krg IR, Clang -O0 object generation only.
+Median 119.99 → 134.36 ms, one win. Keep correctness first. Look for a
+narrower fix before treating this as an acceptable long-term cost.
+Both drivers and the worker returned 777 on Mac. All 194 compiler tests
+passed, as did the development tests. Linux passed the native backend
+and focused driver tests. The real worker tests skipped there because
+llvm-config was unavailable.

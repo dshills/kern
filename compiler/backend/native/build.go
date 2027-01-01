@@ -382,8 +382,21 @@ func BuildModule(mod *ir.Module, srcs []*source.File, out string, opts Options) 
 	return nil
 }
 
+// On Darwin arm64 at -O0, LLVM 23 can select GlobalISel for a callee
+// and SelectionDAG for its caller. They disagree on narrow stack slots
+// in aggregates. Use one selector across every Kern compilation unit.
+func debugSelector(args []string, triple, level string, debug bool) []string {
+	if (level == "-O0" || debug) && (strings.HasPrefix(triple, "aarch64-apple-") || strings.HasPrefix(triple, "arm64-apple-")) {
+		return append(args, "-mllvm", "-global-isel=0")
+	}
+	return args
+}
+
 func hostedLinkArgs(progLevel, triple, out string, inputs []string, strip, apple bool, opts Options) []string {
 	args := []string{progLevel, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-o", out}
+	if len(inputs) > 0 && strings.HasSuffix(inputs[0], ".ll") {
+		args = debugSelector(args, triple, progLevel, opts.Debug)
+	}
 	args = append(args, inputs...)
 	switch {
 	case strip && apple:
@@ -434,6 +447,7 @@ func hostedLinker(triple string, opts Options, units int) string {
 // emission and object codegen overlap across cores.
 func emitAndCompileUnitsParallel(clang, dir string, mod *ir.Module, lo llvm.Options, nCGU int, level, triple string, strip, apple bool, opts Options) ([]string, error) {
 	baseArgs := []string{level, "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-c"}
+	baseArgs = debugSelector(baseArgs, triple, level, opts.Debug)
 	if strip && !apple {
 		baseArgs = append(baseArgs, "-ffunction-sections", "-fdata-sections")
 	}
@@ -767,6 +781,7 @@ func EmitAsmWithOptions(srcs []*source.File, opts Options) (string, []diag.Diagn
 		return "", nil, err
 	}
 	args := []string{programLevel(opts.Opt), "-Wno-override-module", "-ffp-model=strict", "-fno-omit-frame-pointer", "-S", "-o", asm, ll}
+	args = debugSelector(args, triple, programLevel(opts.Opt), false)
 	if triple != HostTriple() {
 		args = append(args, "-target", triple)
 	}

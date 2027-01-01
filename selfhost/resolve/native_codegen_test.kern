@@ -58,7 +58,7 @@ func clang_job(triple: view[]u8, cpu: view[]u8, count: usize, extra: view[]u8) -
     o := str.String.new()
     add_words(o, "/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23 -cc1 -triple")
     add_words(o, triple)
-    add_words(o, "-O0 -emit-obj -dumpdir /t/program- -disable-free -disable-llvm-verifier -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -mframe-pointer=non-leaf-no-reserve -target-sdk-version=27.3 -target-cpu")
+    add_words(o, "-O0 -mllvm -global-isel=0 -emit-obj -dumpdir /t/program- -disable-free -disable-llvm-verifier -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -mframe-pointer=non-leaf-no-reserve -target-sdk-version=27.3 -target-cpu")
     add_words(o, cpu)
     features(o, count)
     if len(extra) != 0usize { add_words(o, extra) }
@@ -136,7 +136,7 @@ func test_native_plan() {
 // directories are shortened.
 func apple_job(extra: view[]u8) -> str.String {
     o := str.String.new()
-    add_words(o, "/D/usr/bin/clang -cc1 -triple arm64-apple-macosx27.2.0 -O0 -Wundef-prefix=TARGET_OS_ -Wdeprecated-objc-isa-usage -Werror=deprecated-objc-isa-usage -Werror=implicit-function-declaration -emit-obj -disable-free -clear-ast-before-backend -disable-llvm-verifier -discard-value-names -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -mframe-pointer=non-leaf -fno-strict-return -ffp-contract=on -fno-rounding-math -funwind-tables=1 -fobjc-msgsend-selector-stubs -fno-sized-deallocation -target-sdk-version=27.3 -fdepfile-entry=/D/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json -fvisibility-inlines-hidden-static-local-var -fno-modulemap-allow-subdirectory-search -fdefine-target-os-macros -fno-assume-unique-vtables -fno-modulemap-allow-subdirectory-search -enable-tlsdesc -target-cpu apple-m1")
+    add_words(o, "/D/usr/bin/clang -cc1 -triple arm64-apple-macosx27.2.0 -O0 -mllvm -global-isel=0 -Wundef-prefix=TARGET_OS_ -Wdeprecated-objc-isa-usage -Werror=deprecated-objc-isa-usage -Werror=implicit-function-declaration -emit-obj -disable-free -clear-ast-before-backend -disable-llvm-verifier -discard-value-names -main-file-name program.inputs.ll -mrelocation-model pic -pic-level 2 -mframe-pointer=non-leaf -fno-strict-return -ffp-contract=on -fno-rounding-math -funwind-tables=1 -fobjc-msgsend-selector-stubs -fno-sized-deallocation -target-sdk-version=27.3 -fdepfile-entry=/D/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json -fvisibility-inlines-hidden-static-local-var -fno-modulemap-allow-subdirectory-search -fdefine-target-os-macros -fno-assume-unique-vtables -fno-modulemap-allow-subdirectory-search -enable-tlsdesc -target-cpu apple-m1")
     add_words(o, "-target-feature +v8.5a")
     all := str.String.new()
     features(all, 27usize)

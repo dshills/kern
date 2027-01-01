@@ -95,7 +95,7 @@ func startLLVMWorker(t *testing.T, path, triple string) *llvmWorker {
 		_ = w.cmd.Process.Kill()
 		_ = w.cmd.Wait()
 	})
-	if _, err := io.WriteString(w.in, "KERNLLVM1\n"); err != nil {
+	if _, err := io.WriteString(w.in, "KERNLLVM2\n"); err != nil {
 		t.Fatal(err)
 	}
 	return w

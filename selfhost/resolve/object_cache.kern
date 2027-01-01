@@ -64,7 +64,7 @@ func stamp_job(job: view[]u8, key: edit[str.String]) -> bool {
 // project-local debug info. Avoid a different cc1 job for each project.
 func object_command(cfg: view[Driver], release: bool, language: view[]u8) -> process.Command {
     runtime_only := str.equal(language, "cpp-output")
-    cc := clang_command(cfg, release, runtime_only)
+    cc := clang_command(cfg, release, language)
     if runtime_only { cc.arg("-ffile-compilation-dir=.") }
     cc.arg("-x")
     cc.arg(language)
@@ -246,7 +246,7 @@ func runtime_markers(source: view[]u8, home: view[]u8) -> Vec[u8] {
 // headers, include search order, predefined macros and __has_include.
 // Preserve diagnostics by using the ordinary C path on warnings or errors.
 func preprocess(cfg: view[Driver], release: bool, src: view[]u8) -> Vec[u8] {
-    cc := clang_command(cfg, release, true)
+    cc := clang_command(cfg, release, "cpp-output")
     cc.arg("-E")
     cc.arg(src)
     match cc.output("") {
@@ -543,7 +543,7 @@ func runtime_objects(cfg: view[Driver], release: bool, units: usize, input: view
         src := cfg.support_source(0usize)
         path := str.String.from(input)
         path.push_str(".o")
-        cc := clang_command(cfg, release, true)
+        cc := clang_command(cfg, release, "cpp-output")
         cc.arg("-c")
         cc.arg(src.as_view())
         cc.arg("-o")
@@ -698,7 +698,9 @@ func runtime_cache_enabled() -> bool {
 func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8, start: edit[NativeStart]) -> Result[i32, io.IoErr] {
     if direct_native(cfg) { return link_direct(cfg, release, units, input, binary, start) }
     none := no_backend()
-    linker := native_command(cfg, release)
+    language := str.String.new()
+    if units.len() == 0usize { language.push_str("ir") }
+    linker := clang_command(cfg, release, language.as_view())
     objects := Vec[str.String].new()
     support := Vec[str.String].new()
     c_input := str.String.from(binary)

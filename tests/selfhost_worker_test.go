@@ -48,7 +48,7 @@ func runFakeLLVMWorker(args []string) int {
 
 	r := bufio.NewReader(os.Stdin)
 	header, err := r.ReadString('\n')
-	if err != nil || header != "KERNLLVM1\n" {
+	if err != nil || header != "KERNLLVM2\n" {
 		appendLog(fmt.Sprintf("bad-header %q %v", header, err))
 		return 2
 	}

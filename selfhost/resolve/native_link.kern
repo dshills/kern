@@ -103,7 +103,7 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
                 status := compile_program(cfg, release, none, units, input, paths)?
                 if status != 0i32 { return Ok(status) }
             }
-            linker := native_command(cfg, release)
+            linker := clang_command(cfg, release, "")
             for path in paths.as_view() { linker.arg(path.as_view()) }
             return link_runtime(cfg, linker, binary)
         }
@@ -131,7 +131,7 @@ func link_prepared(cfg: view[Driver], release: bool, tool: view[Backend], tools:
         discard_file(binary)
         return link_objects(cfg, release, paths, binary)
     }
-    linker := native_command(cfg, release)
+    linker := clang_command(cfg, release, "")
     for path in paths.as_view() { linker.arg(path.as_view()) }
     return link_runtime(cfg, linker, binary)
 }

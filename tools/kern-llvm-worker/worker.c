@@ -3,7 +3,7 @@
 //
 // Usage: kern-llvm-worker <target-triple>
 //
-// stdin:  "KERNLLVM1\n" once, then per request the input .ll path and the
+// stdin:  "KERNLLVM2\n" once, then per request the input .ll path and the
 //         output .o path, each as "<decimal byte length>\n<path bytes>".
 // stdout: one byte per request, '1' for a written object or '0' for a
 //         failed compile. There is no banner and no reply to the header.
@@ -26,6 +26,7 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/Support.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm-c/IRReader.h>
@@ -37,7 +38,7 @@
 #error "kern-llvm-worker needs LLVM 18 or newer"
 #endif
 
-#define HEADER "KERNLLVM1\n"
+#define HEADER "KERNLLVM2\n"
 #define MAX_PATH_BYTES 65536u
 
 typedef struct {
@@ -144,6 +145,12 @@ static void configure(Config *cfg, const char *triple) {
     if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter() || LLVMInitializeNativeAsmParser()) {
         complain("this LLVM has no native target", NULL);
         exit(2);
+    }
+    // Match the Darwin arm64 debug driver even when a single function
+    // would otherwise fall back from GlobalISel to SelectionDAG.
+    if (strcmp(triple, "aarch64-apple-macosx") == 0) {
+        const char *args[] = {"kern-llvm-worker", "-global-isel=0"};
+        LLVMParseCommandLineOptions(2, args, NULL);
     }
     cfg->triple = versioned_triple(triple);
     cfg->module_triple = comparable_triple(triple);
