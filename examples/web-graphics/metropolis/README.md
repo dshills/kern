@@ -111,6 +111,23 @@ Zoom closer to see blades of grass and shadows from individual branches.
   extra draw calls offset the triangle savings in the paired city replay.
   In the test page,
   `metro.cullStats()` compares instances, draws and triangles in each pass.
+- [compaction.mjs](compaction.mjs) culls single plants in a WebGPU compute
+  pass. Enable with `?cull=gpu`. Kern's culling module supplies a padded box
+  per plant at setup and six planes per camera. One dispatch marks visible
+  plants, a second per batch copies their matrices and original indices in
+  order and writes the indirect draw arguments. Each batch keeps its usual
+  number of draws, and no result is read back while rendering.
+  The mirror renders in the middle of the main pass, so each
+  has its own output buffers. Colors use the original index and
+  stay with the plant as others around it disappear. Picking and the
+  shadow map use the original batches. On WebGL 2, or a device without
+  enough storage buffers, the chunks above take over. The choice is made again
+  after a lost device.
+  `metro.cullStats().mode` is `gpu`, `chunks` or `off`. Counts known only to
+  the GPU are `null`, and Three.js leaves indirect draws out of
+  `renderer.info`. For tests, `await metro.cullRead()` reads back the plants
+  drawn by each pass and Kern's count for the same camera. Check a build with
+  `node examples/web-graphics/metropolis/compaction.browser.mjs`.
 - [app.mjs](app.mjs) presents the committed results and configures the
   [shared host](../scene-host.mjs). The opt-in [MET1 envelope](../../../specs/web-graphics/PROTOCOL.md)
   leaves existing v1 examples unchanged. The [prototype](prototype/)

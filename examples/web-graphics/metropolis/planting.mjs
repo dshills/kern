@@ -1,9 +1,10 @@
 // Small, repeatable cutout textures. Kern supplies the branch structure,
 // placement and orientation of every leaf cluster and tuft.
 import * as T from 'three/webgpu';
+import {plantIndex} from './compaction.mjs';
 import {cameraPosition, cameraViewMatrix, float, hash, instanceIndex, mix, normalViewGeometry,
   positionGeometry as local, positionWorld as world, smoothstep, texture,
-  transformNormalByViewMatrix, uniform, varying, vec2, vec3, vertexIndex} from 'three/tsl';
+  transformNormalByViewMatrix, varying, vec2, vec3, vertexIndex} from 'three/tsl';
 
 function cutout(width, height, draw) {
   const canvas = document.createElement('canvas');
@@ -80,9 +81,9 @@ function cutoutMaterial(sample) {
 }
 
 export function planting(view, grain, finish, chunked) {
-  // A culled chunk starts at instance zero. Add its offset in the full
-  // batch, so every tree keeps its color whichever mesh draws it.
-  const tree = chunked ? instanceIndex.add(uniform(0,'uint').onObjectUpdate(({object})=>object.userData.first ?? 0)) : instanceIndex;
+  // Culling draws a plant from another mesh, at another instance index.
+  // Shade by its index in the full batch, so every tree keeps its color.
+  const tree = chunked ? plantIndex : instanceIndex;
   const canopy = cutout(256,256,leaves), turf = cutout(256,128,blades);
   const uv = stripUV();
   const leaf = texture(canopy,uv), blade = texture(turf,uv);

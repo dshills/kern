@@ -10,9 +10,11 @@ const speeds = document.querySelectorAll('[data-speed]');
 const shortcuts = document.querySelectorAll('.bridge');
 const wasm = decode(SCENE_BYTES);
 // Chunking saves triangles but increases draw calls on the city replay.
-const cull = params.get('cull')==='1';
+// Compaction avoids that on WebGPU, and falls back to chunks elsewhere.
+const gpuCull = params.get('cull')==='gpu';
+const cull = gpuCull || params.get('cull')==='1';
 const cullWasm = cull && new WebAssembly.Module(decode(CULL_BYTES));
-const unculled = Object.freeze({enabled:false,main:null,reflection:null});
+const unculled = Object.freeze({enabled:false,mode:'off',main:null,reflection:null});
 const root = document.documentElement;
 let culling, host, paused, previous, sample, frames, fps, late, last, seed = 42;
 const sent = [];
@@ -99,7 +101,8 @@ function update(s) {
       'Linear memory '+(stats.memoryBytes/1048576).toFixed(2)+' MiB',
       'Scene '+stats.lastBytes.toLocaleString('en-US')+' bytes',
       'Frames over 25 ms · '+late,
-      ...(planting ? ['Planting drawn '+planting.submitted.toLocaleString('en-US')+' / '+planting.instances.toLocaleString('en-US')] : []),
+      ...(planting ? [(planting.submitted===null ? 'Planting culled on GPU · ' : 'Planting drawn '+planting.submitted.toLocaleString('en-US')+' / ')+
+        planting.instances.toLocaleString('en-US')] : []),
       'Clamped time '+stats.clampedSeconds.toFixed(2)+' s',
     ].join('\n');
   }
@@ -121,7 +124,7 @@ function reset() {
     orbit:{minDistance:13,maxDistance:1650,maxPolarAngle:1.47,enablePan:true},
     onView(view) {
       paint(view,cull);
-      if (cull) culling = createCulling(view,cullWasm,SCENE_TARGET);
+      if (cull) culling = createCulling(view,cullWasm,SCENE_TARGET,undefined,gpuCull);
     },
     onSummary:update,
     onStatus({backend,target,reason}) {
@@ -161,5 +164,6 @@ document.querySelector('form').onsubmit = e=>{
 };
 document.addEventListener('visibilitychange',()=>{ last = undefined; });
 window.addEventListener('pagehide',e=>{ if (!e.persisted) host.dispose(); });
-if (TESTING) window.metro = {get host(){ return host; },cull,cullStats:()=>culling?.stats ?? unculled,timings,measure,reset};
+if (TESTING) window.metro = {get host(){ return host; },cull,cullStats:()=>culling?.stats ?? unculled,
+  cullRead:async()=>await culling?.read() ?? null,timings,measure,reset};
 reset();

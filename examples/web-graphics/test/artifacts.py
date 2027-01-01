@@ -28,7 +28,7 @@ def metropolis(read, runtime, revision, wide):
     compile_module(runtime, DIST / prefix / module,
                    "scene_version scene_state_bytes scene_output_bytes scene_step", wide)
     compile_module(runtime, DIST / prefix / cull,
-                   "cull_state_bytes cull_prepare cull_query", wide)
+                   "cull_state_bytes cull_prepare cull_query cull_bounds cull_planes", wide)
     artifacts = {}
 
     def record(name):

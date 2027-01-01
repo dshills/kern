@@ -39,6 +39,14 @@ struct Report {
     chunks: [2]u32
 }
 
+// The same boxes and planes for a compute shader, as rows of vec4<f32>.
+// The padding in place() is a thousand times larger than this rounding.
+struct Bound {
+    center: [4]f32
+    half: [4]f32
+}
+struct Planes { rows: [6][4]f32 }
+
 // The world box of a local box under an affine instance matrix.
 func place(m: view[scene.Matrix], local: view[spatial.Aabb]) -> spatial.Aabb {
     center := local.min.add(local.max).scale(0.5f64)
@@ -112,6 +120,30 @@ func select(b: edit[Batch], f: view[frustum.Frustum], out_report: edit[Report]) 
     return 0u32
 }
 
+func bounds(b: view[Batch], out_bounds: edit[]Bound) -> u32 {
+    if len(out_bounds) != b.count { return 1u32 }
+    for i in 0usize..b.count {
+        box := b.boxes[i]
+        center := box.min.add(box.max).scale(0.5f64)
+        half := box.max.subtract(box.min).scale(0.5f64)
+        out_bounds[i] = Bound {
+            center: [f32(center.x), f32(center.y), f32(center.z), 0.0f32],
+            half: [f32(half.x), f32(half.y), f32(half.z), 0.0f32],
+        }
+    }
+    return 0u32
+}
+
+// Inward unit normals and distances: left, right, bottom, top, near, far.
+func planes(f: view[frustum.Frustum]) -> Planes {
+    var out_planes: Planes = zero()
+    for i in 0usize..6usize {
+        p := f.planes[i]
+        out_planes.rows[i] = [f32(p.normal.x), f32(p.normal.y), f32(p.normal.z), f32(p.distance)]
+    }
+    return out_planes
+}
+
 extern "C" func cull_state_bytes() -> u32 { return u32(size_of[Batch]()) }
 
 contract { requires "state exclusively owns an aligned Batch; matrices points to count aligned matrices and local to one aligned box, both live and disjoint from state" }
@@ -137,10 +169,38 @@ func query_at(state: RawPtr[Batch], clip: RawPtr[[16]f64], report: RawPtr[Report
     }
 }
 
-// Both return 0 on success. On any other value draw the whole batch.
+contract { requires "state exclusively owns a prepared Batch; out_bounds points to count aligned Bounds, live and disjoint from state" }
+func bounds_at(state: RawPtr[Batch], out_bounds: RawPtr[Bound], count: u32) -> u32 {
+    unsafe {
+        with o := ptr_edit_seq(out_bounds, usize(count)) { return bounds(ptr_view(state), o) }
+    }
+}
+
+contract { requires "clip points to 16 aligned f64 and out_planes to one aligned Planes, both live and disjoint" }
+func planes_at(clip: RawPtr[[16]f64], out_planes: RawPtr[Planes]) -> u32 {
+    unsafe {
+        match sides(ptr_view(clip)) {
+            Ok(f) => {
+                with o := ptr_edit(out_planes) { o = planes(f) }
+                return 0u32
+            }
+            Err(e) => return 1u32
+        }
+    }
+}
+
+// All return 0 on success. On any other value draw the whole batch.
 extern "C" func cull_prepare(state: RawPtr[Batch], matrices: RawPtr[scene.Matrix], count: u32, local: RawPtr[spatial.Aabb]) -> u32 {
     return prepare_at(state, matrices, count, local)
 }
 extern "C" func cull_query(state: RawPtr[Batch], clip: RawPtr[[16]f64], report: RawPtr[Report]) -> u32 {
     return query_at(state, clip, report)
+}
+// The input of the page's compute pass: count boxes, once per batch, and
+// the six planes of each camera.
+extern "C" func cull_bounds(state: RawPtr[Batch], out_bounds: RawPtr[Bound], count: u32) -> u32 {
+    return bounds_at(state, out_bounds, count)
+}
+extern "C" func cull_planes(clip: RawPtr[[16]f64], out_planes: RawPtr[Planes]) -> u32 {
+    return planes_at(clip, out_planes)
 }
