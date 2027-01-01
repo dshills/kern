@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +40,15 @@ exec "$REAL_CLANG" "$@"
 	t.Setenv("KERN_NO_RUNTIME_CACHE", "")
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	host := native.HostTriple()
+	// The Linux amd64 debug runtime splits into three C jobs when
+	// there is room. An explicit cache also reserves one LLVM job.
+	t.Setenv("KERN_CODEGEN_JOBS", "")
+	runtimeJobs := func(llvm int) string {
+		if host == "x86_64-unknown-linux-gnu" && runtime.NumCPU() >= 3+llvm {
+			return " runtime runtime runtime"
+		}
+		return " runtime"
+	}
 	t.Setenv("EXPECTED_CPU", host)
 	write("app.kern", "module demo\nfunc main() { print_u64(42u64) }\n")
 	manifest := func(triple string) {
@@ -86,7 +96,7 @@ exec "$REAL_CLANG" "$@"
 	if ir, err := os.ReadFile(filepath.Join(dir, "implicit.ll")); err != nil || !strings.HasPrefix(string(ir), fmt.Sprintf("target triple = %q\n", host)) {
 		t.Fatalf("missing implicit host triple %q: %v %.120s", host, err, ir)
 	}
-	build("ir link preprocess probe-ir probe-runtime runtime", "--cache=implicit")
+	build("ir link preprocess probe-ir probe-runtime"+runtimeJobs(1), "--cache=implicit")
 	build("link preprocess probe-ir probe-runtime", "--cache=implicit")
 	write("app_test.kern", "module demo\nfunc test_ok() { expect(true) }\n")
 	dev := nativeDev(t, dir, "--stdio")
@@ -97,7 +107,7 @@ exec "$REAL_CLANG" "$@"
 		t.Fatalf("implicit dev test: %+v %v", r.Result, r.Diagnostics)
 	}
 	manifest(host)
-	build("link preprocess probe-runtime runtime", "--env=hosted")
+	build("link preprocess probe-runtime"+runtimeJobs(0), "--env=hosted")
 	build("link preprocess probe-runtime", "--env=hosted")
 	// The explicit target must replace the manifest target in every job.
 	other := "aarch64-unknown-linux-gnu"
@@ -106,7 +116,7 @@ exec "$REAL_CLANG" "$@"
 	}
 	manifest(other)
 	flags := []string{"--target=" + host, "--env=hosted", "--cache=objects"}
-	build("ir link preprocess probe-ir probe-runtime runtime", flags...)
+	build("ir link preprocess probe-ir probe-runtime"+runtimeJobs(1), flags...)
 	build("link preprocess probe-ir probe-runtime", flags...)
 }
 
