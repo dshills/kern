@@ -22,14 +22,14 @@ const base = new URL('../../examples/web-graphics/',import.meta.url), {CAPTURES}
 const WIDTH = 320, HEIGHT = 240, SIZE = 1024;
 const GRID = 4; // Reference rays every two texels find narrow gaps between shadows.
 
-// Runs in the page. Resources are counted at the browser's prototypes.
+// Runs in the page. Resources and draws are counted at the browser's prototypes.
 const entry = `
 import {createRenderer} from './direct/webgl2.mjs';
 import {createRenderer as createWebGPU} from './direct/webgpu.mjs';
 import {directFrame} from './direct/frame.mjs';
 import {SceneRegistry} from './scene-protocol.mjs';
 const live = new Map();
-let device, context;
+let device, context, depthDraws = 0;
 function watch(prototype, name, note) {
   const original = prototype[name];
   prototype[name] = function(...args) {
@@ -42,7 +42,13 @@ for (const kind of ['Buffer','Texture','Framebuffer','VertexArray','Program','Sh
   watch(WebGL2RenderingContext.prototype,'create'+kind,(made,gl) => { context = gl; live.set(made,kind); });
   watch(WebGL2RenderingContext.prototype,'delete'+kind,(_,gl,[old]) => live.delete(old));
 }
+let target = null;
+watch(WebGL2RenderingContext.prototype,'bindFramebuffer',(_,gl,[,bound]) => { target = bound; });
+watch(WebGL2RenderingContext.prototype,'drawElementsInstanced',() => { if (target) depthDraws++; });
 if (window.GPUDevice) {
+  const passes = new WeakSet();
+  watch(GPUCommandEncoder.prototype,'beginRenderPass',(pass,_,[{colorAttachments}]) => { if (!colorAttachments.length) passes.add(pass); });
+  watch(GPURenderPassEncoder.prototype,'drawIndexed',(_,pass) => { if (passes.has(pass)) depthDraws++; });
   watch(GPUAdapter.prototype,'requestDevice',made => made.then(d => { device = d; }));
   for (const kind of ['Buffer','Texture']) {
     watch(GPUDevice.prototype,'create'+kind,made => live.set(made,kind));
@@ -56,7 +62,31 @@ export async function open(mode, width, height) {
   let registry = new SceneRegistry();
   const create = () => (mode === 'webgpu' ? createWebGPU : createRenderer)(canvas);
   let renderer = await create();
+  function shoot(renderer, canvas, options) {
+    renderer.draw(directFrame(registry,width,height,mode,options));
+    const copy = new OffscreenCanvas(width,height).getContext('2d');
+    copy.drawImage(canvas,0,0);
+    return copy.getImageData(0,0,width,height).data;
+  }
+  let last, other;
   return {
+    // Draw, and compare with a new renderer that has no map yet. Returns the
+    // number of depth draws, and how many color values differ from the new
+    // renderer and from the picture before.
+    async probe(options) {
+      depthDraws = 0;
+      const pixels = shoot(renderer,canvas,options), draws = depthDraws, kept = [device,context];
+      // One canvas for all, because Chrome keeps only 16 WebGL contexts.
+      other ??= Object.assign(document.createElement('canvas'),{width,height});
+      const cold = await (mode === 'webgpu' ? createWebGPU : createRenderer)(other);
+      const expected = shoot(cold,other,options);
+      cold.dispose();
+      [device,context] = kept;
+      const differ = (a,b) => a.reduce((n,x,i) => n+(x !== b[i]),0);
+      const result = {draws,wrong:differ(pixels,expected),changed:last ? differ(pixels,last) : 0};
+      last = pixels;
+      return result;
+    },
     dispose() { renderer.dispose(); },
     async recreate() { renderer = await create(); },
     async lose() {
@@ -85,16 +115,18 @@ export async function open(mode, width, height) {
     },
     // Median milliseconds per frame for each choice of options, and the part
     // that the CPU spends here. Every round visits all of them, so that a
-    // change of the clock speed or of other load reaches them alike.
+    // change of the clock speed or of other load reaches them alike. A choice
+    // that is a list takes turns.
     async time(choices, frames, rounds) {
       const pixel = new Uint8Array(4), taken = choices.map(() => ({total:[],submit:[]}));
       const finish = async () => mode === 'webgpu' ? device.queue.onSubmittedWorkDone()
         : context.readPixels(0,0,1,1,context.RGBA,context.UNSIGNED_BYTE,pixel);
       for (let round = -2; round < rounds; round++) for (const [k,options] of choices.entries()) { // Two to warm up
-        renderer.draw(directFrame(registry,width,height,mode,options)); // This may create a map.
+        const turn = i => Array.isArray(options) ? options[i%options.length] : options;
+        renderer.draw(directFrame(registry,width,height,mode,turn(1))); // This may create a map.
         await finish();
         const start = performance.now();
-        for (let i = 0; i < frames; i++) renderer.draw(directFrame(registry,width,height,mode,options));
+        for (let i = 0; i < frames; i++) renderer.draw(directFrame(registry,width,height,mode,turn(i)));
         const sent = performance.now();
         await finish();
         if (round < 0) continue;
@@ -333,6 +365,99 @@ async function checkPictures(mode, host) {
   return taken;
 }
 
+// The map is drawn again only when it must be, and is never stale.
+async function checkReuse(mode, host) {
+  const commit = (...records) => host.evaluate((h,b) => h.commit(b),frame(...records).toString('base64'));
+  const shadow = {light:52,size:SIZE}, all = 5;
+  // Every picture must equal that of a new renderer. A change that should
+  // show must show, or a stale map would pass too.
+  async function expect(name, draws, options = {shadow}, shows = true) {
+    const first = await host.evaluate((h,o) => h.probe(o),options);
+    assert.deepEqual([first.draws,first.wrong],[draws,0],name+': depth draws and wrong values');
+    if (shows) assert.ok(first.changed > 50,name+' changes only '+first.changed+' values');
+    const again = await host.evaluate((h,o) => h.probe(o),options);
+    assert.deepEqual(again,{draws:0,wrong:0,changed:0},name+', repeated');
+  }
+  await host.evaluate((h,b) => h.commit(b),scene.toString('base64'));
+  await expect('first frame',all,{shadow},false);
+  for (let i = 1; i <= 12; i++) {
+    const a = i*Math.PI/6;
+    await commit(view([7.5*Math.sin(a),4+2*Math.sin(3*a),7.5*Math.cos(a)]).record);
+    await expect('orbit '+i,0);
+  }
+  await commit(still.record);
+  await expect('back from orbit',0);
+
+  // What only the color pass reads.
+  await expect('shading',0,{shading:'pbr',shadow});
+  await expect('bias',0,{shadow:{...shadow,bias:12}});
+  await commit(material(20,[.3,.6,.4],.6,0),sun(52,[1,.5,.5],2,[.5,-1,-.45]));
+  await expect('colors',0);
+
+  // What the depth pass reads.
+  await commit(transform(31,[-1.2,1,-.9],[.4,1,.4]));
+  await expect('transform',all);
+  await commit(transform(2,[-.2,.3,.1],[1,1,1]));
+  await expect('parent transform',all);
+  await commit(record(12,34,words(5),batch(.45)));
+  await expect('instance matrices',all);
+  const slab = cube.map(face => face.map(([x,y,z]) => [.3*x,y,z]));
+  await commit(faces(11,13,slab)); // The same byte sizes and scene box
+  await expect('geometry',all);
+  await commit(faces(11,2,slab.slice(0,4)));
+  await expect('vertex layout and count',all);
+  await commit(sun(52,[1,.5,.5],2,[-.4,-1,-.3]));
+  await expect('light direction',all);
+  await expect('another light',all,{shadow:{size:SIZE}});
+  await expect('the first light again',all);
+  await commit(mesh(35,10,21),transform(35,[.2,1.6,.4],[.3,.1,.3]));
+  await expect('new node',all+1);
+  await commit(record(11,35));
+  await expect('removed node',all);
+
+  // The set of casters, including a swap that keeps the count.
+  const only = (...casters) => ({shadow:{...shadow,casters}});
+  await expect('one caster',1,only(31));
+  await expect('another caster',1,only(32));
+  await expect('two casters',2,only(31,32));
+  await expect('the same casters in another order',0,only(32,31),false);
+  await commit(transform(2,[.1,.1,.2],[1,1,1]));
+  await expect('a node that casts nothing moves',0,only(31,32));
+  await commit(transform(32,[.9,1.3,-.5],[.7,.7,.7]));
+  await expect('a caster moves',2,only(31,32));
+  await expect('all casters',all);
+
+  await expect('bounds',all,{shadow:{...shadow,bounds:{center:[-.6,0,-.9],radius:1.2}}});
+  await expect('moved bounds',all,{shadow:{...shadow,bounds:{center:[.6,0,.3],radius:1.2}}});
+  // Bounds hold the matrix still, but the depth range follows the whole scene.
+  const pinned = {shadow:{...shadow,casters:[31],bounds:{center:[0,0,0],radius:5}}};
+  await expect('pinned bounds',1,pinned);
+  await commit(transform(33,[40,.6,1.9],[.6,.6,.6]));
+  await expect('depth range',1,pinned,false);
+  await commit(transform(33,[2.6,.6,1.9],[.6,.6,.6]));
+  await expect('depth range again',1,pinned,false);
+  await expect('smaller map',all,{shadow:{...shadow,size:256}});
+  await expect('original size',all);
+  await expect('no shadow',0,{});
+  await expect('shadow again',all);
+  // Edits while there is no map, or between two draws of the same map.
+  await expect('no shadow again',0,{});
+  await commit(transform(31,[-.9,1,-1.4],[.3,1,.5]));
+  await expect('edit without a map',all);
+  await commit(transform(31,[-1.6,1,-.6],[.4,1,.4]));
+  await commit(transform(31,[-.9,1,-1.4],[.3,1,.5]));
+  await expect('edit and undo',0,{shadow},false);
+
+  await host.evaluate(h => h.lose());
+  await assert.rejects(host.evaluate((h,o) => h.probe(o),{shadow}),/lost/);
+  await host.evaluate(h => h.recreate());
+  await expect('recovery',all,{shadow},false);
+  await host.evaluate(h => { h.dispose(); });
+  await host.evaluate(h => h.recreate());
+  await expect('new renderer on the same canvas',all,{shadow},false);
+  console.log('  '+mode+' orbits without depth draws and redraws the map after edits');
+}
+
 // Nothing occludes a tilted floor. Any dark pixel there is acne.
 async function checkAcne(mode, host) {
   const commit = bytes => host.evaluate((h,b) => h.commit(b),bytes.toString('base64'));
@@ -353,11 +478,15 @@ async function checkAcne(mode, host) {
 async function measure(mode, host) {
   const count = 4096, scatter = floats(...Array.from({length:count},(_,i) => [.03,0,0,0, 0,.05,0,0, 0,0,.03,0,
     (i%64)*.12-3.8,.05,Math.floor(i/64)*.12-3.8,1]).flat());
-  for (const [name,extra] of [['study',[]],['4096 balls',[ball(14,16,24),record(5,35,words(0,14,21,count),scatter)]]]) {
+  const nodes = Array.from({length:2048},(_,i) => [mesh(100+i,10,21),
+    transform(100+i,[(i%64)*.12-3.8,.05,Math.floor(i/64)*.24-3.8],[.03,.05,.03])]).flat();
+  for (const [name,extra] of [['study',[]],['4096 balls',[ball(14,16,24),record(5,35,words(0,14,21,count),scatter)]],['2048 meshes',nodes]]) {
     await host.evaluate((h,b) => { h.reset(); h.commit(b); },scene.toString('base64'));
     if (extra.length) await host.evaluate((h,b) => h.commit(b),frame(...extra).toString('base64'));
     const choices = {off:{},1024:{shadow:{light:52,size:1024}},2048:{shadow:{light:52}},4096:{shadow:{light:52,size:4096}},
-      'pbr off':{shading:'pbr'},'pbr 2048':{shading:'pbr',shadow:{light:52}}};
+      'pbr off':{shading:'pbr'},'pbr 2048':{shading:'pbr',shadow:{light:52}},
+      // Moving bounds force a depth pass in every frame.
+      '2048 redrawn':[0,.5].map(y => ({shadow:{light:52,bounds:{center:[0,y,0],radius:6}}}))};
     const times = await host.evaluate((h,[o,n]) => h.time(o,n,31),[Object.values(choices),extra.length ? 20 : 80]);
     const row = Object.keys(choices).map((label,i) => label+' '+times[i][0].toFixed(3)+' ('+times[i][1].toFixed(3)+')');
     console.log(mode+' '+name+', ms per frame (CPU part): '+row.join(', '));
@@ -400,6 +529,7 @@ async function check(browser, args) {
       console.log('  '+name+' on WebGPU and WebGL 2, penumbras included: worst '+most+' of 255');
       assert.ok(most <= 3,name+' differs between backends by '+most);
     }
+    for (const mode of ['webgl2','webgpu']) await run(mode,checkReuse);
     await Promise.all(['webgl2','webgpu'].map(mode => run(mode,checkAcne)));
     assert.deepEqual(errors,[]);
   } finally {

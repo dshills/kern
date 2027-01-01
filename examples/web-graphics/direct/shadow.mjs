@@ -109,6 +109,27 @@ export function directionalShadow(objects, draws, options) {
   return {sun,size,bias,matrix,depth,casters};
 }
 
+// Everything that the depth pass reads. A map with the same content needs no new
+// depth pass. Arrays in the scene are immutable and compare by identity. Numbers
+// are copied. The camera, materials, the bias and the light's color are absent,
+// because only the color pass reads them.
+export function mapContent({draws, shadow:{matrix, depth, casters}}) {
+  const cast = casters ? draws.filter(({node}) => casters.has(node.id)) : draws;
+  const arrays = [], numbers = new Float64Array(18+18*cast.length);
+  numbers.set(matrix);
+  numbers.set(depth,16);
+  let at = 18;
+  for (const {node,geometry,instances,world} of cast) {
+    arrays.push(geometry.vertices,geometry.indices,node.matrices);
+    numbers[at++] = geometry.stride;
+    numbers[at++] = instances;
+    for (let k = 0; k < 16; k++) numbers[at++] = world[k];
+  }
+  return {arrays,numbers};
+}
+const equal = (a, b) => a.length === b.length && a.every((x,i) => x === b[i]);
+export const sameContent = (a, b) => !!a && equal(a.numbers,b.numbers) && equal(a.arrays,b.arrays);
+
 // How the shaders read the map. They set visibility first, and then lit(i)
 // replaces the light of sun i. Keep the two languages in step.
 //

@@ -56,16 +56,29 @@ more triangles, or raise `bias`.
 
 ## Cost
 
-A frame with a shadow draws each selected caster twice. The map takes 4 bytes per
-texel, which is 16 MiB at the default size. The first such frame compiles
-shaders. The renderer frees the map on the first frame without a shadow, when
-the size changes and when it is disposed or fails.
+The renderer keeps the map and draws the selected casters into it only when it
+would change. An orbiting camera, a new material, `bias`, or a new light color or
+intensity costs no depth draws. The whole map is drawn again after a change of:
+
+- the geometry, transform or instance matrices of a caster, or the set of casters
+- the light's direction, or which light casts
+- the map's size or `bounds`, or the scene's bounding box, which any node can move
+
+So one moving caster still draws every caster twice. Registry arrays count as
+changed when they are replaced. Do not edit them in place.
+
+The map takes 4 bytes per texel, which is 16 MiB at the default size. The first
+frame with a shadow compiles shaders. The renderer frees the map on the first
+frame without a shadow, when the size changes and when it is disposed or fails.
+A new renderer, such as after a lost context, starts without a map.
 
 ## Checks
 
 The Chrome test compares lit and shadowed pixels with a CPU ray caster on both
 backends. It moves objects, the light and the camera, looks for acne in 32
-light directions and counts GPU resources. `--measure` prints frame times.
+light directions and counts GPU resources. It also counts depth draws in an orbit
+and after each kind of edit, and compares every picture with a new renderer's.
+`--measure` prints frame times.
 
 ```sh
 node --test tests/web-graphics/direct-shadow.test.mjs

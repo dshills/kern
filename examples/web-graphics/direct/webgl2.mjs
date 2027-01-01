@@ -12,13 +12,14 @@
 // frame compiles the shaders. Maps have no effect in either.
 //
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
-// draws comes first. Its map lives until a frame has none or another size.
+// draws comes first, unless the map already shows them. The map lives until a
+// frame has none or another size.
 //
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover. After a lost context it
 // waits for the browser to restore one.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
-import {glslShadow} from './shadow.mjs';
+import {glslShadow, mapContent, sameContent} from './shadow.mjs';
 
 const MAX_SUNS = 4, RESTORE_MS = 5000;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
@@ -275,8 +276,12 @@ export async function createRenderer(canvas) {
     map = undefined;
   }
   // Leaves the map bound for the color pass.
-  function drawMap({draws, shadow}) {
-    const {size} = shadow;
+  function drawMap(frame) {
+    const {draws, shadow} = frame, {size} = shadow, content = mapContent(frame);
+    if (map?.size === size && sameContent(map.content,content)) {
+      gl.bindTexture(gl.TEXTURE_2D,map.texture);
+      return;
+    }
     if (map?.size !== size) {
       dropMap();
       const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -312,6 +317,7 @@ export async function createRenderer(canvas) {
     gl.enable(gl.CULL_FACE);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
     gl.bindTexture(gl.TEXTURE_2D,map.texture);
+    map.content = content;
   }
   function setShadow(uniforms, {matrix, depth, size, bias}) {
     gl.uniformMatrix4fv(uniforms.toLight,false,matrix);

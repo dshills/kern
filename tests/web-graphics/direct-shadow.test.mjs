@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
 import {directFrame} from '../../examples/web-graphics/direct/frame.mjs';
+import {mapContent, sameContent} from '../../examples/web-graphics/direct/shadow.mjs';
 import {camera, floats, frame, material, matrices, record, triangle, words} from './protocol-fixtures.mjs';
 
 const sun = (id, ...direction) => record(8,id,floats(1,1,1,2,...direction));
@@ -104,6 +105,49 @@ test('changed geometry and instances replace cached boxes', () => {
   assert.ok(batch < first/10);
   step(record(2,2,words(3,3),floats(0,0,0,0,0,1,500,0,0,0,0,1,0,1,0,0,0,1),words(0,1,2)));
   assert.ok(scale() < batch/4);
+});
+
+test('map content follows what the depth pass reads, and nothing else', () => {
+  const {step,draw} = scene(record(5,6,words(1,2,3,2),matrices(2,0)));
+  let last = mapContent(draw(true));
+  const stays = (name, frame = draw(true)) => assert.ok(sameContent(last,mapContent(frame)),name);
+  const changes = (name, frame = draw(true)) => {
+    const next = mapContent(frame);
+    assert.ok(!sameContent(last,next) && !sameContent(next,last),name);
+    last = next;
+  };
+  assert.ok(!sameContent(undefined,last));
+  stays('another collection of the same scene');
+  step(record(9,8,floats(3,7,-2,1,0,0,.4,.5,90)));
+  stays('camera');
+  stays('bias and viewport',draw({bias:3},200));
+  stays('all nodes by ID',draw({casters:[6,5,4]}));
+  step(record(3,3,floats(.1,.2,.3,.4,.5)));
+  stays('material');
+  step(move(1,[.01,0,0]));
+  changes('parent transform');
+  step(record(12,6,words(2),matrices(2,.01)));
+  changes('instances');
+  step(triangle);
+  changes('geometry');
+  step(sun(20,0,-.6,-.8));
+  changes('light');
+  changes('size',draw({size:1024}));
+  changes('casters',draw({size:1024,casters:[4]}));
+  changes('other casters',draw({size:1024,casters:[5]}));
+  // Bounds that move across the light keep the depth range, but not the matrix.
+  step(sun(20,0,-1,0));
+  const [here,there] = [0,1].map(x => draw({bounds:{center:[x,0,0],radius:9}}));
+  assert.deepEqual(here.shadow.depth,there.shadow.depth);
+  changes('bounds',here);
+  changes('bounds moved across the light',there);
+  // Numbers are copies, so a caller may edit a frame in place.
+  const frame = draw(true);
+  changes('all casters',frame);
+  frame.draws[0].world = [...frame.draws[0].world];
+  stays('equal numbers',frame);
+  frame.draws[0].world[12] += 1;
+  changes('edited in place',frame);
 });
 
 test('rejects bad options and scales that f32 cannot hold', () => {

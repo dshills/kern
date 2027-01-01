@@ -12,13 +12,14 @@
 // frame compiles the shaders. Maps have no effect in either.
 //
 // If the frame has a shadow from shadow.mjs, then a depth pass over the same
-// draws comes first. Its map lives until a frame has none or another size.
+// draws comes first, unless the map already shows them. The map lives until a
+// frame has none or another size.
 //
 // Any failure releases every GPU resource and is final for this renderer. Call
 // createRenderer again on the same canvas to recover, from a lost device too.
 // WebGPU reports its own errors late, so the next draw throws those.
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge} from './scene.mjs';
-import {wgslShadow} from './shadow.mjs';
+import {wgslShadow, mapContent, sameContent} from './shadow.mjs';
 
 const MAX_SUNS = 4, SAMPLES = 4, DEPTH = 'depth24plus', MAP = 'depth32float';
 const STRIDES = [6,8,12]; // f32 components per vertex in scene opcodes 2, 13 and 14
@@ -328,12 +329,14 @@ export async function createRenderer(canvas) {
         pass.setIndexBuffer(sync(indices,geometry.id,GPUBufferUsage.INDEX,geometry.indices),'uint32');
         pass.drawIndexed(geometry.indices.length,count);
       });
-      if (shadow) {
+      const content = shadow && mapContent(frame);
+      if (shadow && !sameContent(map.content,content)) {
         const pass = encoder.beginRenderPass({colorAttachments:[],
           depthStencilAttachment:{view:map.view,depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
         pass.setBindGroup(1,caster.bindings);
         record(pass,caster.depth,shadow.casters);
         pass.end();
+        map.content = content;
       }
       const pass = encoder.beginRenderPass(attachments(frame.background));
       if (shadow) {
