@@ -99,6 +99,8 @@ async function controls(browser, mode, expected) {
   await cut.focus();
   await page.keyboard.press('Space');
   assert.ok(await angle.isEnabled());
+  assert.equal(await angle.getAttribute('aria-valuetext'),'135 degrees');
+  await angle.press('Home');
   await angle.press('ArrowRight');
   assert.equal(await angle.getAttribute('aria-valuetext'),'1 degree');
   await angle.press('End');

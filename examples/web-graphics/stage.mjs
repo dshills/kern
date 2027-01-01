@@ -35,9 +35,9 @@ if (cutaway) {
   const panel = document.createElement('div');
   panel.style.cssText = 'pointer-events:auto;margin-top:16px;width:calc(100% - 4vw);max-width:265px;accent-color:#98efd1';
   panel.innerHTML = `<label style="display:block;padding:6px 0"><input type="checkbox" autocomplete="off"> Cutaway</label>
-    <label>Cut angle <span aria-hidden="true">0°</span>
-    <input type="range" min="0" max="359" value="0" disabled autocomplete="off"
-      style="display:block;width:100%;height:32px;margin:0" aria-valuetext="0 degrees"></label>`;
+    <label>Cut angle <span aria-hidden="true">135°</span>
+    <input type="range" min="0" max="359" value="135" disabled autocomplete="off"
+      style="display:block;width:100%;height:32px;margin:0" aria-valuetext="135 degrees"></label>`;
   const [toggle, angle] = panel.querySelectorAll('input');
   panel.oninput = () => {
     angle.disabled = !toggle.checked;

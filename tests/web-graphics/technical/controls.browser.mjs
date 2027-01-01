@@ -52,9 +52,11 @@ async function controls(page) {
   await key('Tab');
   assert.ok(await toggle.evaluate(el => el === document.activeElement));
   await key('Space');
-  await angle(0);
+  await angle(135);
   await key('Tab');
   assert.ok(await range.evaluate(el => el === document.activeElement));
+  await key('Home');
+  await angle(0);
   await key('ArrowRight');
   await angle(1);
   await key('End');
