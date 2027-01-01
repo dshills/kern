@@ -15,6 +15,18 @@ export function palettePlayer(bytes, renderer, {shadow = false} = {}) {
     return true;
   }});
 
+  // A device can disappear between frames. Check before touching Wasm or
+  // accepting a pick, even when no submission promise is outstanding.
+  function status() {
+    if (phase === 'ready' && renderer.failure) {
+      phase = displayed ? 'lost' : 'stopped';
+      displayed = undefined;
+      if (phase === 'stopped') session.dispose();
+      renderer.dispose();
+    }
+    return phase;
+  }
+
   async function present(input) {
     const recovering = input === undefined;
     phase = 'preparing';
@@ -40,10 +52,11 @@ export function palettePlayer(bytes, renderer, {shadow = false} = {}) {
     } catch (error) {
       if (phase !== 'disposed') {
         phase = committed ? 'lost' : 'stopped';
-        if (committed) renderer.dispose();
-        else session.dispose();
+        if (!committed) session.dispose();
+        try { if (!submitted) ticket?.discard?.(); }
+        finally { renderer.dispose(); }
       }
-      if (!submitted) ticket?.discard?.();
+      else if (!submitted) ticket?.discard?.();
       throw error;
     } finally {
       frame = undefined;
@@ -51,18 +64,18 @@ export function palettePlayer(bytes, renderer, {shadow = false} = {}) {
   }
 
   return {
-    get phase() { return phase; },
+    get phase() { return status(); },
     step(input) {
-      if (phase !== 'ready' || !input) throw Error('PAL1 stepping suspended');
+      if (status() !== 'ready' || !input) throw Error('PAL1 stepping suspended');
       return present(input);
     },
     pick(x,y) {
-      if (!displayed || phase !== 'ready') throw Error('PAL1 picking suspended');
+      if (status() !== 'ready' || !displayed) throw Error('PAL1 picking suspended');
       return pick(session.registry,displayed.width,displayed.height,x,y);
     },
     // Caller must requalify a fresh backend before replacing the lost one.
     recover(replacement) {
-      if (phase !== 'lost' || replacement === renderer) throw Error('Cannot recover PAL1 player');
+      if (status() !== 'lost' || replacement === renderer) throw Error('Cannot recover PAL1 player');
       renderer = replacement;
       return present();
     },
@@ -71,7 +84,7 @@ export function palettePlayer(bytes, renderer, {shadow = false} = {}) {
       const previous = phase;
       phase = 'disposed';
       if (previous !== 'stopped') session.dispose();
-      if (previous !== 'lost') renderer.dispose();
+      if (previous !== 'lost' && previous !== 'stopped') renderer.dispose();
     },
   };
 }

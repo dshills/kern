@@ -164,7 +164,28 @@ async function exercise([setup,single,probe]) {
     await rejects(()=>player.pick(0,0),/suspended/);
     await player.recover(await create());
     check(!hit(1.5,.3).id && hit(.2,.8).id === 12,'wrong recovered picks');
+    const idle = device;
+    idle.destroy();
+    await idle.lost;
+    await rejects(()=>player.pick(0,0),/suspended/);
+    await rejects(()=>player.step({width,height,pick}),/suspended/);
+    check(player.phase === 'lost','idle loss retired Wasm');
+    await player.recover(await create());
+    check(hit(.2,.8).id === 12,'idle recovery changed pose');
   } finally { player.dispose(); }
+
+  const old = await create();
+  const stopped = palettePlayer(new Uint8Array(probe),old);
+  await stopped.step({width,height});
+  const replacement = await create();
+  try {
+    // Invalid pick fails before commit. Old cleanup must leave the canvas
+    // configured for the newer device, even on delayed player disposal.
+    await rejects(()=>stopped.step({width,height,pick:{id:999}}),/Invalid pick/);
+    check(old.failure && stopped.phase === 'stopped','failed renderer still live');
+    stopped.dispose();
+    await (await replacement.prepare(rest)).submit();
+  } finally { replacement.dispose(); }
 
 }
 

@@ -152,6 +152,8 @@ fn shade(n: vec3f, v: vec3f) -> vec3f {
 }
 `;
 
+const owners = new WeakMap();
+
 export async function createRenderer(canvas, {profile} = {}) {
   if (profile !== undefined && profile !== 'PAL1') throw Error('Unknown WebGPU profile');
   const adapter = await navigator.gpu?.requestAdapter();
@@ -175,7 +177,10 @@ export async function createRenderer(canvas, {profile} = {}) {
     failure ??= Error('The WebGPU renderer is disposed');
     interrupt?.(failure);
     live = undefined;
-    context?.unconfigure();
+    if (context && owners.get(context) === device) {
+      owners.delete(context);
+      context.unconfigure();
+    }
     device.destroy(); // This frees every buffer and texture.
   }
   function fail(error) {
@@ -217,6 +222,7 @@ export async function createRenderer(canvas, {profile} = {}) {
     const format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({device,format,alphaMode:'opaque',
       usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST});
+    owners.set(context,device);
     const module = device.createShaderModule({code:code(false)});
     const layout = device.createBindGroupLayout({entries:[
       {binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
@@ -584,6 +590,7 @@ export async function createRenderer(canvas, {profile} = {}) {
 
     return {
       backend:'webgpu',prepare,
+      get failure() { return failure; },
       draw(frame) {
         available();
         try { device.queue.submit([render(live,frame)]); }
