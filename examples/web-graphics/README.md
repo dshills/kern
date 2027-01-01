@@ -147,6 +147,9 @@ Pass `webgl2` or `webgpu` to check just one backend.
 
 ### Check HDR environment lighting
 
+Build a [procedural studio sky](ENVIRONMENT.md) and pick the box to swap
+between neutral and warm lighting.
+
 Call `Writer.environment` to light standard materials and reflections while
 keeping the background unchanged. Update the same ID at the same dimensions.
 To resize, remove the old ID first and supply a fresh ID.
