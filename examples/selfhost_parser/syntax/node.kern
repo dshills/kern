@@ -91,4 +91,13 @@ const F_EDIT: u32 = 1u32
 const F_SEQ: u32 = 2u32
 
 // ps..pe is the node's span, as the Go parser's Pos (specs/selfhost-spans).
-struct Node nocopy { k: u32; s: usize; e: usize; s2: usize; e2: usize; v: u64; f: u32; kids: Vec[usize]; ps: usize; pe: usize }
+// The first two children fit in the node. On the third append,
+// second_or_tail becomes an index into P.tails. That vector holds
+// children 1 onward, including any nil placeholders.
+struct Node nocopy {
+    k: u32; f: u32
+    s: usize; e: usize; s2: usize; e2: usize
+    v: u64
+    count: usize; first: usize; second_or_tail: usize
+    ps: usize; pe: usize
+}

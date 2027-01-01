@@ -4002,3 +4002,49 @@ Linux passed 202 debug compiler tests with zero live allocations across
 under a four-job cap and DWARF. Cache and parallel codegen tests passed
 on Linux and M4 Pro. Extended Linux debug coverage checks shared mutable
 state, corruption recovery, job flags, warnings and whole-file fallback.
+
+## 2026-12-31 · Store the first two syntax children inline
+
+Temporary Linux timestamps put loading through the start of name
+resolution at 10.64 ms for scale one, 4.20 for krg and 6.33 for kawk
+(medians of nine after warmup). Each was the largest frontend interval.
+Two children and a count fit in the space previously used by a vector.
+A third child moves the second and subsequent indices into a parser-owned
+vector. Keep nil slots. Group kind and flags to remove padding.
+A flat arena with geometrically growing ranges lost all 16 compiler
+check pairs against the initial inline version (89.86 → 92.30 ms).
+Five Linux compiler checks gave median peak RSS 146604 → 127528 KiB
+for baseline versus final.
+
+Separate check --human processes, 20 alternating pairs after two warmups,
+same inputs per host and identical status and output. Medians in ms.
+Linux used the fixed point and M4 Pro used the first candidate build.
+
+| Input | Ryzen 9800X3D | Wins | M4 Pro | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Scale one | 21.05 → 17.72 | 20 | 22.50 → 20.59 | 20 |
+| krg | 9.84 → 8.45 | 19 | 11.69 → 11.13 | 20 |
+| kawk | 14.16 → 12.38 | 20 | 17.99 → 16.81 | 20 |
+| ksort | 6.07 → 5.38 | 19 | 8.61 → 8.33 | 16 |
+| Compiler | 108.58 → 86.66 | 20 | 90.15 → 82.64 | 20 |
+
+Clean debug builds with warm runtime, default Clang, no application
+cache or optional worker. Ran every output. Linux 12 alternating pairs
+after two warmups gave scale one 104.58 → 99.46 ms (12 wins), krg
+72.77 → 71.57 (10), kawk 88.05 → 85.32 (6), ksort 48.77 → 47.84 (9).
+M4 Pro 14 pairs in the same order gave 126.06 → 125.36 (6), 108.29 →
+94.35 (10), 119.36 → 108.00 (9), 93.28 → 85.38 (12). Mac variance
+was high. Only Linux crossed 100 ms on the generated median.
+
+Linux release medians over eight pairs were 304.00 → 303.55, 210.81 →
+223.69, 310.65 → 308.61 and 220.00 → 219.20 ms respectively. Another
+32 krg pairs starting in reverse order gave 221.67 → 225.52, 16 wins.
+A small release penalty remains possible. All four Linux applications
+matched byte for byte in each mode. Keep this for the consistent check
+and memory improvements. LLVM still dominates release builds.
+
+Linux and Mac passed parser and span parity, recovery, LSP completion,
+signature and recheck tests. Both reached identical stages two and
+three and passed 203 debug compiler tests with 204 zero-live reports.
+Linux passed 203 release tests. Local isolated bootstrap and hosted
+inventory passed. The M1 Pro was not measured in this round.

@@ -43,9 +43,10 @@ taken first and R-numbered in the report.
    outside strings and comments is an error.
 2. `parse.kern`: a `Node` table (`Vec[Node]`, index 0 the nil node; a
    node holds its kind, up to two source ranges for names and text, an
-   integer, flag bits and a `Vec[usize]` of children in fixed slots), and
-   the Go parser ported function by function, with a `failed` flag that
-   every loop condition and parse function checks.
+   integer, flag bits and child indices). Up to two children fit inline.
+   A third child moves the second and subsequent children into a vector
+   owned by the parser. The Go parser is ported function by function,
+   with a `failed` flag that every loop and parse function checks.
 3. `dump.kern`: the table of Phase 1, writing into a `str.String`.
 4. `main.kern`: arguments (path, optional `bodyless`), `io.read_file`
    (exit 2 and `cannot read <path>` on failure), lex, parse, dump to

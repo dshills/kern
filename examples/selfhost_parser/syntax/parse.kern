@@ -8,10 +8,10 @@ import "std/str"
 
 // es..ee and emsg are the first failure's token span and message, as the
 // Go parser's errorf reports it (specs/selfhost-diags).
-struct P nocopy { src: Vec[u8]; toks: Vec[Tok]; pos: usize; nest: u32; nolit: bool; bodyless: bool; failed: bool; nodes: Vec[Node]; spans: bool; es: usize; ee: usize; emsg: Vec[u8] }
+struct P nocopy { src: Vec[u8]; toks: Vec[Tok]; pos: usize; nest: u32; nolit: bool; bodyless: bool; failed: bool; nodes: Vec[Node]; tails: Vec[Vec[usize]]; spans: bool; es: usize; ee: usize; emsg: Vec[u8] }
 
 func new_parser(src: own Vec[u8], toks: own Vec[Tok], bodyless: bool) -> P {
-    p := P { src: src, toks: toks, pos: 0usize, nest: 0u32, nolit: false, bodyless: bodyless, failed: false, nodes: Vec[Node].new(), spans: false, es: 0usize, ee: 0usize, emsg: Vec[u8].new() }
+    p := P { src: src, toks: toks, pos: 0usize, nest: 0u32, nolit: false, bodyless: bodyless, failed: false, nodes: Vec[Node].new(), tails: Vec[Vec[usize]].new(), spans: false, es: 0usize, ee: 0usize, emsg: Vec[u8].new() }
     n := p.mk(N_NIL, 0usize, 0usize)
     return p
 }
@@ -146,7 +146,7 @@ impl P {
     // ---- nodes ----
 
     func mk(edit self, k: u32, s: usize, e: usize) -> usize {
-        self.nodes.push(Node { k: k, s: s, e: e, s2: 0usize, e2: 0usize, v: 0u64, f: 0u32, kids: Vec[usize].new(), ps: 0usize, pe: 0usize })
+        self.nodes.push(Node { k: k, s: s, e: e, s2: 0usize, e2: 0usize, v: 0u64, f: 0u32, count: 0usize, first: 0usize, second_or_tail: 0usize, ps: 0usize, pe: 0usize })
         return self.nodes.len() - 1usize
     }
     func list(edit self) -> usize { return self.mk(N_LIST, 0usize, 0usize) }
@@ -182,7 +182,22 @@ impl P {
     }
     func add(edit self, n: usize, c: usize) {
         if n == 0usize { return }
-        with x := self.nodes.at(n) { x.kids.push(c) }
+        with x := self.nodes.at(n) {
+            if x.count == 0usize {
+                x.first = c
+            } else if x.count == 1usize {
+                x.second_or_tail = c
+            } else {
+                if x.count == 2usize {
+                    more := Vec[usize].new()
+                    more.push(x.second_or_tail)
+                    x.second_or_tail = self.tails.len()
+                    self.tails.push(more)
+                }
+                with more := self.tails.at(x.second_or_tail) { more.push(c) }
+            }
+            x.count = x.count + 1usize
+        }
     }
     func set2(edit self, n: usize, s: usize, e: usize) {
         if n == 0usize { return }
@@ -222,15 +237,21 @@ impl P {
     }
     func nlen(view self, n: usize) -> usize {
         var r: usize = 0usize
-        with x := self.nodes.get(n) { r = x.kids.len() }
+        with x := self.nodes.get(n) { r = x.count }
         return r
     }
     // kid is child i of n, or the nil node.
     func kid(view self, n: usize, i: usize) -> usize {
         var r: usize = 0usize
         with x := self.nodes.get(n) {
-            if i < x.kids.len() {
-                with c := x.kids.get(i) { r = c }
+            if i < x.count {
+                if i == 0usize {
+                    r = x.first
+                } else if x.count == 2usize {
+                    r = x.second_or_tail
+                } else {
+                    with c := self.tails.get(x.second_or_tail).get(i - 1usize) { r = c }
+                }
             }
         }
         return r

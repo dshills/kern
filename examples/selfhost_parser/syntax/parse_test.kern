@@ -1,0 +1,24 @@
+module syntax
+
+func test_node_children() {
+    p := new_parser(Vec[u8].new(), Vec[Tok].new(), false)
+    a := p.list()
+    b := p.list()
+    expect(p.nlen(a) == 0usize && p.kid(a, 0usize) == 0usize)
+    p.add(a, b)
+    p.add(a, 0usize)
+    expect(p.kid(a, 0usize) == b && p.kid(a, 1usize) == 0usize)
+    expect(p.nlen(a) == 2usize && p.tails.len() == 0usize)
+    for i in 0usize..32usize {
+        child := p.mk(N_NAME, i, i + 1usize)
+        p.add(a, child)
+        p.add(b, child)
+    }
+    expect(p.nlen(a) == 34usize && p.nlen(b) == 32usize)
+    expect(p.kid(a, 0usize) == b && p.kid(a, 1usize) == 0usize)
+    for i in 0usize..32usize {
+        expect(p.kid(a, i + 2usize) == p.kid(b, i))
+        expect(p.ne(p.kid(b, i)) == i + 1usize)
+    }
+    expect(p.kid(a, 34usize) == 0usize && p.kid(b, 32usize) == 0usize)
+}
