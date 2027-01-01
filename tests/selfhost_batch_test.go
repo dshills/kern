@@ -123,3 +123,90 @@ esac
 		build(t, "real", true, "--opt=debug")
 	})
 }
+
+// A successful build alone could be a silent Clang retry. Use a marker
+// symbol to prove the worker's objects reached the final executable.
+func TestSelfhostReleaseBatch(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || runtime.NumCPU() < 2 {
+		t.Skip("needs parallel macOS arm64 codegen")
+	}
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		t.Skip(err)
+	}
+	real, err := filepath.EvalSymlinks(clang)
+	if err != nil || real != "/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23" {
+		t.Skip("needs Homebrew Clang 23")
+	}
+	t.Setenv("LLVM_CONFIG", filepath.Join(filepath.Dir(real), "llvm-config"))
+	worker := buildLLVMWorker(t)
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := frontBinary(t)
+	dir := t.TempDir()
+	wrapper := filepath.Join(dir, "release helper")
+	trace := filepath.Join(dir, "trace")
+	const script = `#!/bin/sh
+set -eu
+echo "$1 $3" >> "$TRACE"
+case "$MODE" in
+    fail) exit 1 ;;
+    missing) echo KERNRELEASE1; exit 0 ;;
+    marker|noise) echo '@kern_test_batch_marker = global i32 42' >> "$5" ;;
+esac
+"$WORKER" "$@"
+echo done >> "$TRACE"
+if [ "$MODE" = noise ]; then echo warning >&2; fi
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dir, "app")
+	build := func(mode string, jobs string, flags ...string) []byte {
+		t.Helper()
+		if err := os.WriteFile(trace, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := append([]string{"build", "-o", app}, flags...)
+		cmd := exec.Command(compiler, append(args, filepath.Join(root, "bench/mesh/welding.kern"))...)
+		cmd.Dir = dir
+		path := wrapper
+		if mode == "baseline" {
+			path = ""
+		}
+		cmd.Env = append(os.Environ(), "KERN_ROOT="+root, "KERN_LLVM_RELEASE_BATCH="+path, "KERN_NO_RUNTIME_CACHE=", "KERN_CODEGEN_JOBS="+jobs, "MODE="+mode, "TRACE="+trace, "WORKER="+worker)
+		if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+			t.Fatalf("%s: %v %s", mode, err, out)
+		}
+		want := ""
+		switch mode {
+		case "real", "marker", "noise":
+			want = "--batch-release apple-m1\ndone\n"
+		case "fail", "missing":
+			want = "--batch-release apple-m1\n"
+		}
+		if data, err := os.ReadFile(trace); err != nil || string(data) != want {
+			t.Fatalf("%s trace %q, want %q (%v)", mode, data, want, err)
+		}
+		data, err := os.ReadFile(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("kern_test_batch_marker")) != (mode == "marker") {
+			t.Fatalf("%s: unexpected worker object selection", mode)
+		}
+		return data
+	}
+	baseline := build("baseline", "4", "--opt=release")
+	for _, mode := range []string{"real", "fail", "missing", "noise"} {
+		if !bytes.Equal(baseline, build(mode, "4", "--opt=release")) {
+			t.Fatalf("%s: executable differs from clang", mode)
+		}
+	}
+	build("marker", "4", "--opt=release")
+	build("disabled", "1", "--opt=release")
+	build("disabled", "4", "--opt=debug")
+	build("disabled", "4", "--opt=release", "--cache=cache")
+}

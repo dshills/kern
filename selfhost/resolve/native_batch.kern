@@ -1,22 +1,42 @@
-// One optional LLVM process per clean Linux debug build. Keep speculative
+// Optional one-shot workers for Linux debug and macOS release. Keep speculative
 // objects separate from Clang outputs and out of the persistent cache.
 module resolve
 import "std/io"
 import "std/process"
 import "std/str"
 
-func batch_objects(cfg: view[Driver], units: view[Vec[str.String]], input: view[]u8, paths: edit[Vec[str.String]]) -> bool {
-    if units.len() < 2usize || units.len() > 16usize || cfg.cache.len() != 0usize ||
-        !cfg.target.equals("x86_64-unknown-linux-gnu") { return false }
-    match process.env("KERN_LLVM_BATCH") {
+func batch_objects(cfg: view[Driver], release: bool, backend: edit[Backend], units: view[Vec[str.String]], input: view[]u8, paths: edit[Vec[str.String]]) -> bool {
+    if units.len() < 2usize || units.len() > 16usize || cfg.cache.len() != 0usize { return false }
+    key := str.String.from("KERN_LLVM_BATCH")
+    reply := str.String.from("KERNBATCH1\n")
+    if release {
+        if !cfg.target.equals("aarch64-apple-macosx") || cfg.debug_info || cfg.profile || cfg.hooks { return false }
+        key = str.String.from("KERN_LLVM_RELEASE_BATCH")
+        reply = str.String.from("KERNRELEASE1\n")
+    } else if !cfg.target.equals("x86_64-unknown-linux-gnu") { return false }
+    match process.env(key.as_view()) {
         None => return false
         Some(path) => {
             if !str.starts_with(path.as_view(), "/") || units.len() > codegen_jobs() { return false }
             // An override can change the requested code or emit diagnostics.
             match process.env("CCC_OVERRIDE_OPTIONS") { Some(value) => return false; None => {} }
             cmd := process.Command.new(path.as_view())
-            cmd.arg("--batch")
-            cmd.arg(cfg.target.as_view())
+            if release {
+                if !limit_phi_search(cfg, true) { return false }
+                backend = find_backend(cfg, false)
+                if backend.path.len() == 0usize || backend.apple { return false }
+                cmd.arg("--batch-release")
+                cmd.arg(backend.triple.as_view())
+                cmd.arg("apple-m1")
+                features := str.String.new()
+                for b in BACKEND_FEATURES {
+                    if b == 32u8 { features.push(44u8) } else { features.push(b) }
+                }
+                cmd.arg(features.as_view())
+            } else {
+                cmd.arg("--batch")
+                cmd.arg(cfg.target.as_view())
+            }
             for i in 0usize..units.len() {
                 dst := unit_path(input, i)
                 src := str.String.from(dst.as_view())
@@ -33,7 +53,7 @@ func batch_objects(cfg: view[Driver], units: view[Vec[str.String]], input: view[
             match cmd.output("") {
                 Err(e) => return false
                 Ok(r) => return r.status.success() && r.stderr.len() == 0usize &&
-                    str.equal(r.stdout.as_view(), "KERNBATCH1\n")
+                    reply.equals(r.stdout.as_view())
             }
         }
     }

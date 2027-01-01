@@ -5946,3 +5946,33 @@ vs generic interpretation of that fixture and process_target passed in
 debug and release without changing the limit. LLVM, hosted runtime and
 focused lint passed. The separate Linux target fixture adjustment checks
 all three C jobs when splitting the debug runtime.
+
+### One-shot release code generation on Apple silicon
+
+Opt-in Homebrew LLVM 23.1.8 worker on M4 Pro. Eight alternating measured
+pairs after two warmups, warm runtime, fresh executable and no application
+object cache. Median full release build milliseconds and child CPU ms
+include the driver and link. The host was shared.
+
+| Workload | Clang wall → batch | Batch wins | Clang CPU → batch |
+|---|---:|---:|---:|
+| Mesh welding | 156.64 → 133.93 | 8/8 | 636 → 501 |
+| kawk | 323.75 → 240.79 | 6/8 | 2155 → 1546 |
+| krg | 210.72 → 183.27 | 8/8 | 1417 → 1062 |
+| Generated scale 1 | 321.09 → 284.72 | 7/8 | 3002 → 2415 |
+
+All executable digests agreed within each workload. Ran the mesh smoke
+test, kawk golden output, krg search oracle and generated checksum on
+every build. Scale 1 remains above 250 ms. M1 Pro still needs qualification.
+
+A missing worker object initially consumed the direct link plan and
+changed the fallback binary. Validate the objects before taking the plan.
+A marker test distinguishes a successful batch from silent fallback.
+The worker stays opt-in and rejects library version drift.
+
+On the 6ce0ced3 snapshot plus the worker, compiler binaries agreed across
+default and opted-in builds and the next rebuild on both hosts. Linux
+x86-64 exercised the normal release fallback. Both hosts passed 229
+self-tests in each mode. The kawk corpus matched 562 cases on macOS and
+535 on Linux with 27 macOS-specific skips. The preceding host target
+change also passed the full Linux Go interpreter suite.

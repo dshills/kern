@@ -5,6 +5,10 @@
 // Or: kern-llvm-worker --batch <target-triple> <input> <output> ...
 // Batch mode accepts 2..16 independent jobs, replies KERNBATCH1 on
 // success and exits. Only the persistent mode reads the stdin protocol.
+// Or: kern-llvm-worker --batch-release <triple> <cpu> <features> <input> <output> ...
+// Optimized code for Apple silicon with LLVM 23 only, see the Release
+// section. Same job limits, replies KERNRELEASE1 on success. Callers must
+// also require an empty stderr, since LLVM prints some warnings itself.
 //
 // stdin:  "KERNLLVM2\n" once, then per request the input .ll path and the
 //         output .o path, each as "<decimal byte length>\n<path bytes>".
@@ -25,7 +29,10 @@
 #include <string.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <signal.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #endif
 
 #include <llvm-c/Analysis.h>
@@ -40,6 +47,13 @@
 
 #if LLVM_VERSION_MAJOR < 18
 #error "kern-llvm-worker needs LLVM 18 or newer"
+#endif
+
+// Release objects were only compared with Clang's on this configuration.
+#if defined(__APPLE__) && defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
+#define RELEASE_BATCH 1
+#else
+#define RELEASE_BATCH 0
 #endif
 
 #define HEADER "KERNLLVM2\n"
@@ -360,8 +374,256 @@ static int batch(int argc, char **argv) {
     return 0;
 }
 
+// ---- Release ----
+
+#if RELEASE_BATCH
+// Load LLVM once, then fork a child per unit. Threads would share the
+// load too, but contend for the allocator on large units. A child that
+// crashes or exits inside LLVM cannot take the others with it.
+
+#define RELEASE_REPLY "KERNRELEASE1\n"
+#define RELEASE_SECONDS 120 // Only bounds a hang. Large units take seconds.
+
+typedef struct {
+    const char *triple, *features;
+    char *module_triple;
+    LLVMTargetMachineRef machine; // created once, each child has its copy
+} Release;
+
+// Exactly arm64-apple-macosx<major>.<minor>.<patch>.
+static bool release_triple(const char *triple) {
+    static const char prefix[] = "arm64-apple-macosx";
+    if (strncmp(triple, prefix, sizeof prefix - 1) != 0) return false;
+    const char *s = triple + sizeof prefix - 1;
+    for (int part = 0; part < 3; ++part) {
+        if (part > 0 && *s++ != '.') return false;
+        size_t digits = strspn(s, "0123456789");
+        if (digits == 0 || digits > 4) return false;
+        s += digits;
+    }
+    return *s == 0;
+}
+
+// Only enabled features, as in "+aes,+neon". LLVM reports unknown names.
+static bool release_features(const char *s) {
+    while (*s == '+') {
+        size_t n = strspn(++s, "abcdefghijklmnopqrstuvwxyz0123456789.-");
+        if (n == 0) return false;
+        s += n;
+        if (*s == 0) return true;
+        if (*s++ != ',') return false;
+    }
+    return false;
+}
+
+// Each output must be private to its job. The parent deletes them all
+// when any job fails.
+static bool release_paths(int count, char **paths) {
+    for (int i = 0; i < 2 * count; ++i) {
+        if (paths[i][0] != '/') { complain("paths must be absolute", paths[i]); return false; }
+        for (int out = 1; out < 2 * count; out += 2) {
+            if (out != i && strcmp(paths[i], paths[out]) == 0) {
+                complain("output path is used twice", paths[i]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The caller discards objects that came with a warning, so a warning fails.
+static void on_release_diagnostic(LLVMDiagnosticInfoRef info, void *failed) {
+    LLVMDiagnosticSeverity severity = LLVMGetDiagInfoSeverity(info);
+    if (severity != LLVMDSError && severity != LLVMDSWarning) return;
+    *(bool *)failed = true;
+    on_diagnostic(info, failed);
+}
+
+// Same steps as clang -O2 on an IR file. Kern has validated the module and
+// Clang skips LLVM's verifier, so this does too.
+static bool compile_release(const Release *cfg, const char *input, const char *output) {
+    // Nothing is freed: the process ends right after this.
+    Unit unit = {0};
+    unit.ctx = LLVMContextCreate();
+    LLVMContextSetDiagnosticHandler(unit.ctx, on_release_diagnostic, &unit.failed);
+    if (!parse(unit.ctx, input, &unit.module)) return false;
+    // The text parser needs names. The passes do not.
+    LLVMContextSetDiscardValueNames(unit.ctx, 1);
+
+    Config target = {.module_triple = cfg->module_triple};
+    if (!triple_matches(&target, unit.module)) return false;
+    if (*LLVMGetDataLayoutStr(unit.module)) {
+        complain("module sets its own data layout", input);
+        return false;
+    }
+    LLVMSetTarget(unit.module, cfg->triple);
+    LLVMSetModuleDataLayout(unit.module, LLVMCreateTargetDataLayout(cfg->machine));
+
+    // Clang turns these on at -O2. The C API leaves the vectorizers off.
+    LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
+    LLVMPassBuilderOptionsSetLoopInterleaving(options, 1);
+    LLVMPassBuilderOptionsSetLoopVectorization(options, 1);
+    LLVMPassBuilderOptionsSetSLPVectorization(options, 1);
+    LLVMPassBuilderOptionsSetLoopUnrolling(options, 1);
+    LLVMErrorRef error = LLVMRunPasses(unit.module, "default<O2>", cfg->machine, options);
+    if (error) { complain("cannot optimize", LLVMGetErrorMessage(error)); return false; }
+    if (unit.failed) return false;
+
+    char *message = NULL;
+    if (LLVMTargetMachineEmitToMemoryBuffer(cfg->machine, unit.module, LLVMObjectFile, &message, &unit.object)) {
+        complain("cannot emit an object", message);
+        return false;
+    }
+    return !unit.failed && write_object(output, unit.object);
+}
+
+// Darwin cannot signal a child when its parent dies. Without this check,
+// killing the batch would leave up to 16 jobs compiling for nobody.
+static pid_t release_parent;
+
+static void on_release_tick(int sig) {
+    (void)sig;
+    if (getppid() != release_parent) _exit(1);
+}
+
+static _Noreturn void release_child(const Release *cfg, const char *input, const char *output) {
+    struct sigaction action = {.sa_handler = on_release_tick, .sa_flags = SA_RESTART};
+    sigemptyset(&action.sa_mask);
+    struct itimerval tick = {{0, 100000}, {0, 100000}};
+    if (sigaction(SIGALRM, &action, NULL) || setitimer(ITIMER_REAL, &tick, NULL)) {
+        complain("cannot watch the parent", strerror(errno));
+        _exit(1);
+    }
+    // Skip exit handlers and static destructors, which belong to the parent.
+    _exit(compile_release(cfg, input, output) ? 0 : 1);
+}
+
+static void kill_jobs(const pid_t *jobs, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (jobs[i] > 0) kill(jobs[i], SIGKILL);
+    }
+}
+
+// Returns with every child reaped.
+static bool run_release(const Release *cfg, int count, char **paths) {
+    pid_t jobs[16];
+    int started = 0, running = 0;
+    bool ok = true;
+    for (; started < count; ++started, ++running) {
+        pid_t pid = fork();
+        if (pid == 0) release_child(cfg, paths[2 * started], paths[2 * started + 1]);
+        if (pid < 0) {
+            complain("cannot fork", strerror(errno));
+            ok = false;
+            kill_jobs(jobs, started);
+            break;
+        }
+        jobs[started] = pid;
+    }
+    while (running > 0) {
+        int status;
+        pid_t pid = waitpid(-1, &status, 0);
+        if (pid < 0) {
+            if (errno == EINTR) continue;
+            complain("cannot wait for a job", strerror(errno));
+            kill_jobs(jobs, started);
+            ok = false;
+            break;
+        }
+        int i = 0;
+        while (i < started && jobs[i] != pid) ++i;
+        if (i == started) continue; // a child from before this program's exec
+        jobs[i] = 0; // the system may reuse the number now
+        --running;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) continue;
+        if (ok) {
+            if (WIFSIGNALED(status)) complain("job crashed", paths[2 * i]);
+            kill_jobs(jobs, started); // the caller starts over with Clang
+        }
+        ok = false;
+    }
+    if (!ok) {
+        // A killed job can leave part of an object.
+        for (int i = 0; i < started; ++i) unlink(paths[2 * i + 1]);
+    }
+    return ok;
+}
+
+static int batch_release(int argc, char **argv) {
+    int count = (argc - 5) / 2;
+    if (argc < 9 || argc > 37 || argc % 2 == 0) { complain("expected 2 to 16 release jobs", NULL); return 2; }
+    char **paths = argv + 5;
+    unsigned major, minor, patch;
+    LLVMGetVersion(&major, &minor, &patch);
+    if (major != 23 || minor != 1 || patch != 8) {
+        complain("release batches need LLVM 23.1.8", NULL);
+        return 2;
+    }
+    if (!release_triple(argv[2])) { complain("unsupported release target", argv[2]); return 2; }
+    if (strcmp(argv[3], "apple-m1") != 0) { complain("unsupported release CPU", argv[3]); return 2; }
+    if (!release_features(argv[4])) { complain("invalid release features", argv[4]); return 2; }
+    if (!release_paths(count, paths)) return 2;
+
+    // Exec keeps ignored and blocked signals. Ignoring SIGCHLD loses exit
+    // statuses, and both the limit and the children need SIGALRM.
+    sigset_t alarms;
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR || signal(SIGALRM, SIG_DFL) == SIG_ERR ||
+        sigprocmask(SIG_UNBLOCK, &alarms, NULL)) {
+        complain("cannot reset signals", strerror(errno));
+        return 2;
+    }
+    alarm(RELEASE_SECONDS); // ends this process, then the children notice
+    // Nothing LLVM prints to stdout may precede or resemble the reply.
+    int replies = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (replies < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        complain("cannot set up stdout", strerror(errno));
+        return 2;
+    }
+
+    // The driver passes Clang the same search limit. An LLVM without this
+    // option exits here with an error.
+    const char *options[] = {"kern-llvm-worker", "-slp-phi-vectorization-budget=128"};
+    LLVMParseCommandLineOptions(2, options, NULL);
+    if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter() || LLVMInitializeNativeAsmParser()) {
+        complain("this LLVM has no native target", NULL);
+        return 2;
+    }
+    Release cfg = {argv[2], argv[4], comparable_triple(argv[2]), NULL};
+    LLVMTargetRef target;
+    char *message = NULL;
+    if (LLVMGetTargetFromTriple(cfg.triple, &target, &message)) {
+        complain_llvm("unsupported target", message);
+        return 2;
+    }
+    cfg.machine = LLVMCreateTargetMachine(target, cfg.triple, argv[3], cfg.features, LLVMCodeGenLevelDefault,
+                                          LLVMRelocPIC, LLVMCodeModelDefault);
+    if (!cfg.machine) { complain("cannot create a target machine for", cfg.triple); return 2; }
+    // A lock held by another thread would stay locked in every child.
+    if (pthread_is_threaded_np()) { complain("LLVM started a thread", NULL); return 2; }
+
+    release_parent = getpid();
+    if (!run_release(&cfg, count, paths)) return 1;
+    size_t size = sizeof RELEASE_REPLY - 1;
+    if (write(replies, RELEASE_REPLY, size) != (ssize_t)size) {
+        complain("cannot reply", strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--batch") == 0) return batch(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--batch-release") == 0) {
+#if RELEASE_BATCH
+        return batch_release(argc, argv);
+#else
+        complain("release batches need Apple silicon and LLVM 23", NULL);
+        return 2;
+#endif
+    }
     if (argc != 2) {
         fprintf(stderr, "usage: %s <target-triple>\n", argc > 0 ? argv[0] : "kern-llvm-worker");
         return 2;

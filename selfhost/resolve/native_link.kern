@@ -106,8 +106,9 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
     if start.dir.len() == 0usize { start.launch(native_options(cfg), release, units.len(), binary) }
     tool := find_backend(cfg, release)
     paths := Vec[str.String].new()
-    if !release && batch_objects(cfg, units, input, paths) {
-        // Only accept the batch through the validated direct ELF link.
+    batch := no_backend()
+    if batch_objects(cfg, release, batch, units, input, paths) && native_objects(paths, !release) {
+        // Only accept the batch through the validated direct link.
         // A missing object, failed link or unfamiliar plan retries with
         // Clang. Once finish consumes the plan, Clang also handles linking.
         match start.finish() {
@@ -117,9 +118,10 @@ func link_direct(cfg: view[Driver], release: bool, units: view[Vec[str.String]],
                     Err(e) => return Err(e)
                     Ok(status) => { if status != 0i32 { return Ok(status) } }
                 }
-                if tools.support.len() != 0usize {
+                marker := native_marker(binary)
+                if tools.support.len() != 0usize && (!release || batch.matches_mode(tools.plan.code, marker.as_view(), true)) {
                     for path in tools.support.as_view() { paths.push(str.String.from(path.as_view())) }
-                    if run_linker(tools.plan.link, tools.plan.object.as_view(), binary, paths, false, true) { return Ok(0i32) }
+                    if run_linker(tools.plan.link, tools.plan.object.as_view(), binary, paths, release, !release) { return Ok(0i32) }
                     discard_file(binary)
                 }
             }

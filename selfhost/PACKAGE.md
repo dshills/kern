@@ -210,6 +210,24 @@ handles single-unit builds, release builds, `--debug` with DWARF, C
 companions, explicit object caches and retries after helper failures.
 Omit `KERN_LLVM_BATCH` to use the default Clang path.
 
+## Optional parallel release builds on Apple silicon
+
+For Homebrew LLVM 23.1.8 on arm64 macOS, try the one-shot release worker
+from the kit root. Put the matching Clang on your path first.
+
+```sh
+export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+tools/kern-llvm-worker/build.sh "$PWD/bin/kern-llvm-worker"
+KERN_LLVM_RELEASE_BATCH="$PWD/bin/kern-llvm-worker" bin/kern build --opt=release -o ./kern-release selfhost/main.kern
+```
+
+Use an absolute path to a trusted worker. It loads LLVM once and forks
+one child per unit. A batch requires 2–16 units within the
+`KERN_CODEGEN_JOBS` limit. The driver checks the Clang job and direct
+link plan before accepting the objects. Unsupported jobs, explicit
+object caches, DWARF, profiling and worker failures use Clang.
+Unset `KERN_LLVM_RELEASE_BATCH` to return to the default.
+
 ## Faster edit and test sessions
 
 From the verified kit directory, run one setup command for the launcher

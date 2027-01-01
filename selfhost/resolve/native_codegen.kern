@@ -188,6 +188,13 @@ impl Backend {
     // no effect on Kern's IR. A configuration file, an environment override
     // or a new Clang can add others. Those builds keep using Clang.
     func matches(view self, job: view[Vec[str.String]], input: view[]u8) -> bool {
+        return self.matches_mode(job, input, false)
+    }
+
+    // The release worker uses LLVM's O2 pipeline with both vectorizers.
+    // The direct link probe does not include the per-object PHI budget.
+    func matches_mode(view self, job: view[Vec[str.String]], input: view[]u8, release: bool) -> bool {
+        if release && (self.apple || !self.compiler.equals("/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23")) { return false }
         if self.path.len() == 0usize || job.len() < 3usize { return false }
         if !job.get(0usize).equals(self.compiler.as_view()) || !job.get(1usize).equals("-cc1") { return false }
         features := 0usize
@@ -221,9 +228,17 @@ impl Backend {
             // Clang can explicitly disable color when stderr is a pipe.
             // This only changes diagnostic rendering, never object code.
             if name.equals("-fno-color-diagnostics") { continue }
+            if release && (name.equals("-O2") || name.equals("-vectorize-loops") || name.equals("-vectorize-slp")) {
+                flag := 1usize
+                if name.equals("-vectorize-loops") { flag = 1024usize }
+                if name.equals("-vectorize-slp") { flag = 2048usize }
+                if (seen & flag) != 0usize { return false }
+                seen = seen | flag
+                continue
+            }
             if option_in(BACKEND_FLAGS, name.as_view()) {
                 flag := 0usize
-                if name.equals("-O0") { flag = 1usize }
+                if name.equals("-O0") { if release { return false }; flag = 1usize }
                 if name.equals("-emit-obj") { flag = 2usize }
                 if name.equals("-disable-llvm-verifier") { flag = 4usize }
                 if name.equals("-Wno-override-module") { flag = 512usize }
@@ -244,7 +259,7 @@ impl Backend {
             }
             if option_in(BACKEND_VALUES, name.as_view()) { continue }
             flag := 0usize
-            if name.equals("-mllvm") && value.equals("-global-isel=0") { flag = 1024usize }
+            if !release && name.equals("-mllvm") && value.equals("-global-isel=0") { flag = 1024usize }
             if name.equals("-triple") && value.equals(self.triple.as_view()) { flag = 8usize }
             if name.equals("-mrelocation-model") && value.equals("pic") { flag = 16usize }
             if name.equals("-target-cpu") && value.equals("apple-m1") { flag = 32usize }
@@ -258,7 +273,9 @@ impl Backend {
         // A duplicate option must never stand in for a missing requirement.
         if self.apple && !(frame && stack_check && strong_link) { return false }
         rest := self.feature(features)
-        return i == last && seen == 2047usize && rest.len() == 0usize && job.get(last).equals(input)
+        required := 2047usize
+        if release { required = 4095usize }
+        return i == last && seen == required && rest.len() == 0usize && job.get(last).equals(input)
     }
 }
 
