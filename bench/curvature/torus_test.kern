@@ -1,0 +1,274 @@
+// Tests of torus.kern: run with `kern test --human` in bench/curvature.
+module torus
+import "std/curvature"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+struct QuickStats {
+    outer_mean: f64
+    outer_max_err: f64
+    inner_mean: f64
+    inner_max_err: f64
+    zero_max_abs: f64
+    near_pos_mean: f64
+    near_neg_mean: f64
+    sign_errors: usize
+    l2_err: f64
+    total_defect: f64
+    outer_half_defect: f64
+    inner_half_defect: f64
+    area: f64
+    mass_area_diff: f64
+}
+
+// quick_measure runs a single curvature.measure pass (without the extra
+// rotated/seamed/double-oracle passes of build_and_verify_case) so interpreter
+// tests stay fast and well below per-test timeouts.
+func quick_measure(n: usize, alt: bool) -> QuickStats {
+    m := build_torus(n, alt, false)
+    vcount := m.vertices.len()
+    var results: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+    var work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+    var sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+    results.resize(vcount, zero())
+    work.resize(vcount, zero())
+    sides.resize(m.indices.len(), zero())
+    var rep: curvature.Report = zero()
+    match curvature.measure(m.vertices.as_view(), m.indices.as_view(), results.as_edit(), work.as_edit(), sides.as_edit()) {
+        Ok(r) => rep = r
+        Err(e) => expect(false)
+    }
+    expect(rep.interior == vcount && rep.boundary == 0usize && rep.flipped == 0usize && rep.skipped == 0usize)
+    var mass_diff: f64 = 0.0f64
+    match mass.measure(m.vertices.as_view(), m.indices.as_view()) {
+        Ok(mm) => {
+            mass_diff = math.abs(mm.area - rep.area)
+            expect(mm.volume > 0.0f64)
+        }
+        Err(e) => expect(false)
+    }
+    q := n / 4usize
+    h := n / 2usize
+    q3 := 3usize * q
+    var outer_sum: f64 = 0.0f64
+    var outer_max_err: f64 = 0.0f64
+    var inner_sum: f64 = 0.0f64
+    var inner_max_err: f64 = 0.0f64
+    var zero_max_abs: f64 = 0.0f64
+    var near_pos_sum: f64 = 0.0f64
+    var near_neg_sum: f64 = 0.0f64
+    var sign_errors: usize = 0usize
+    var l2_num: f64 = 0.0f64
+    var outer_half_defect: f64 = 0.0f64
+    var inner_half_defect: f64 = 0.0f64
+    for idx in 0usize..vcount {
+        v := results.as_view()[idx]
+        var k: f64 = 0.0f64
+        match v.gaussian {
+            Some(val) => k = val
+            None => expect(false)
+        }
+        err := math.abs(k - m.exact_k.as_view()[idx])
+        l2_num = l2_num + v.area * err * err
+        j := m.ring_of.as_view()[idx]
+        if j == 0usize {
+            outer_sum = outer_sum + k
+            if err > outer_max_err { outer_max_err = err }
+        } else if j == h {
+            inner_sum = inner_sum + k
+            if err > inner_max_err { inner_max_err = err }
+        } else if j == q || j == q3 {
+            if math.abs(k) > zero_max_abs { zero_max_abs = math.abs(k) }
+        }
+        if j == q - 1usize { near_pos_sum = near_pos_sum + k }
+        if j == q + 1usize { near_neg_sum = near_neg_sum + k }
+        if j < q || j > q3 {
+            if k <= 0.0f64 { sign_errors = sign_errors + 1usize }
+            outer_half_defect = outer_half_defect + v.defect
+        } else if j > q && j < q3 {
+            if k >= 0.0f64 { sign_errors = sign_errors + 1usize }
+            inner_half_defect = inner_half_defect + v.defect
+        }
+    }
+    return QuickStats {
+        outer_mean: outer_sum / f64(m.m),
+        outer_max_err: outer_max_err,
+        inner_mean: inner_sum / f64(m.m),
+        inner_max_err: inner_max_err,
+        zero_max_abs: zero_max_abs,
+        near_pos_mean: near_pos_sum / f64(m.m),
+        near_neg_mean: near_neg_sum / f64(m.m),
+        sign_errors: sign_errors,
+        l2_err: sqrt(l2_num / rep.area),
+        total_defect: rep.total_defect,
+        outer_half_defect: outer_half_defect,
+        inner_half_defect: inner_half_defect,
+        area: rep.area,
+        mass_area_diff: mass_diff,
+    }
+}
+
+func test_analytic_landmarks_and_signs() {
+    // Analytic torus (R=2, r=1): outer rim = +1/3, zero crossing = 0, inner saddle = -1.
+    expect(math.abs(analytic_k(0.0f64) - (1.0f64 / 3.0f64)) < 0.000000000001f64)
+    expect(math.abs(analytic_k(half_pi)) < 0.000000000001f64)
+    expect(math.abs(analytic_k(math.pi) - (-1.0f64)) < 0.000000000001f64)
+    expect(math.abs(analytic_k(3.0f64 * half_pi)) < 0.000000000001f64)
+
+    // Full verification pipeline (oracle, rotated, alternating, welded seams) at N=8.
+    match build_and_verify_case(8usize) {
+        Some(c) => {
+            m := c.metrics
+            expect(m.verts == 128usize && m.tris == 256usize)
+            expect(m.sign_errors == 0usize)
+            expect(m.zero_max_abs < 0.000001f64)
+            expect(m.zero_rot_max_abs < 0.00001f64)
+            expect(m.oracle_max_diff < 0.000000001f64)
+        }
+        None => expect(false)
+    }
+
+    // Check tighter landmark values at N=16.
+    s16 := quick_measure(16usize, false)
+    expect(s16.sign_errors == 0usize)
+    expect(s16.outer_mean > 0.32f64 && s16.outer_mean < 0.35f64)
+    expect(s16.inner_mean < -0.95f64 && s16.inner_mean > -1.05f64)
+    expect(s16.zero_max_abs < 0.000001f64)
+    expect(s16.near_pos_mean > 0.0f64)
+    expect(s16.near_neg_mean < 0.0f64)
+}
+
+func test_quadratic_convergence_and_gauss_bonnet() {
+    m8 := quick_measure(8usize, false)
+    m12 := quick_measure(12usize, false)
+    m16 := quick_measure(16usize, false)
+    m24 := quick_measure(24usize, false)
+
+    // Second-order O(h^2) convergence on uniform valence-6 torus (two independent 2x steps).
+    ord_8_16 := convergence_order(m8.l2_err, m16.l2_err)
+    ord_12_24 := convergence_order(m12.l2_err, m24.l2_err)
+    expect(ord_8_16 > 1.85f64 && ord_8_16 < 2.15f64)
+    expect(ord_12_24 > 1.90f64 && ord_12_24 < 2.10f64)
+
+    // Outer rim and inner saddle both improve ~4x per doubling.
+    expect(m8.outer_max_err > 3.5f64 * m16.outer_max_err)
+    expect(m12.outer_max_err > 3.5f64 * m24.outer_max_err)
+    expect(m8.inner_max_err > 3.3f64 * m16.inner_max_err)
+    expect(m12.inner_max_err > 3.5f64 * m24.inner_max_err)
+
+    // Exact discrete Gauss-Bonnet (chi = 0 => total defect = 0) at every resolution.
+    expect(math.abs(m8.total_defect) < 0.000000000001f64)
+    expect(math.abs(m16.total_defect) < 0.000000000001f64)
+    expect(math.abs(m24.total_defect) < 0.000000000001f64)
+
+    // Outer/inner half-defects converge symmetrically to +/-4*pi at O(h^2).
+    h8 := math.abs(m8.outer_half_defect - four_pi)
+    h16 := math.abs(m16.outer_half_defect - four_pi)
+    h12 := math.abs(m12.outer_half_defect - four_pi)
+    h24 := math.abs(m24.outer_half_defect - four_pi)
+    expect(h8 > 3.5f64 * h16 && h12 > 3.7f64 * h24)
+    expect(math.abs(m24.outer_half_defect + m24.inner_half_defect) < 0.00001f64)
+
+    // Surface area approaches 8*pi^2 at O(h^2) and matches std/mass.
+    a8 := math.abs(m8.area - exact_area)
+    a16 := math.abs(m16.area - exact_area)
+    a12 := math.abs(m12.area - exact_area)
+    a24 := math.abs(m24.area - exact_area)
+    expect(a8 > 3.5f64 * a16 && a12 > 3.7f64 * a24)
+    expect(m24.mass_area_diff < 0.000000001f64)
+}
+
+func test_alternating_diagonal_degrades_vs_uniform() {
+    u8 := quick_measure(8usize, false)
+    a8 := quick_measure(8usize, true)
+    u16 := quick_measure(16usize, false)
+    a16 := quick_measure(16usize, true)
+    // Checkerboard valence-4/8 triangulation has higher L2 error and slower order,
+    // while still obeying exact Gauss-Bonnet.
+    expect(a8.l2_err > 1.4f64 * u8.l2_err)
+    expect(a16.l2_err > 2.0f64 * u16.l2_err)
+    expect(convergence_order(a8.l2_err, a16.l2_err) < 1.6f64)
+    expect(math.abs(a16.total_defect) < 0.000000000001f64)
+}
+
+func test_welded_seams_vs_unwelded_cut() {
+    match build_and_verify_case(8usize) {
+        Some(c) => {
+            // (16+1)x(8+1) grid has 2*(16+8) = 48 boundary vertices when unwelded.
+            expect(c.metrics.unwelded_boundary == 48usize)
+            // Unwelded torus cut along both cycles is a disk: total_defect == 2*pi.
+            expect(math.abs(c.metrics.unwelded_total_defect - two_pi) < 0.0000000001f64)
+            // Welded measurement matches seamless torus pointwise.
+            expect(c.metrics.welded_max_diff < 0.0000000001f64)
+        }
+        None => expect(false)
+    }
+}
+
+func test_verifier_catches_faults() {
+    m := build_torus(8usize, false, false)
+    vcount := m.vertices.len()
+    var results: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+    var work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+    var sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+    results.resize(vcount, zero())
+    work.resize(vcount, zero())
+    sides.resize(m.indices.len(), zero())
+
+    // Tight capacity bounds fail with Length / Capacity.
+    expect(check_tight_bounds(m.vertices.as_view(), m.indices.as_view(), results.as_edit(), work.as_edit(), sides.as_edit()))
+
+    var rep: curvature.Report = zero()
+    match curvature.measure(m.vertices.as_view(), m.indices.as_view(), results.as_edit(), work.as_edit(), sides.as_edit()) {
+        Ok(r) => rep = r
+        Err(e) => expect(false)
+    }
+    // Baseline verifies cleanly.
+    match verify_measurement(m, results.as_view(), rep, true) {
+        Some(mt) => expect(mt.sign_errors == 0usize)
+        None => expect(false)
+    }
+
+    // Fault 1: flipped sign at outer rim vertex 0 must be caught.
+    saved0 := results.as_view()[0usize]
+    results.as_edit()[0usize].gaussian = Some(-0.5f64)
+    match verify_measurement(m, results.as_view(), rep, false) {
+        Some(mt) => expect(false)
+        None => expect(true)
+    }
+    results.as_edit()[0usize] = saved0
+
+    // Fault 2: small perturbation caught by independent oracle.
+    results.as_edit()[0usize].gaussian = Some(0.35f64)
+    match verify_measurement(m, results.as_view(), rep, true) {
+        Some(mt) => expect(false)
+        None => expect(true)
+    }
+    results.as_edit()[0usize] = saved0
+
+    // Fault 3: nonzero Gauss-Bonnet defect in report must be caught.
+    bad_rep := rep
+    bad_rep.total_defect = 0.001f64
+    bad_rep.interior_defect = 0.001f64
+    match verify_measurement(m, results.as_view(), bad_rep, false) {
+        Some(mt) => expect(false)
+        None => expect(true)
+    }
+
+    // Fault 4: non-zero flipped edge count must be caught.
+    bad_rep2 := rep
+    bad_rep2.flipped = 1usize
+    match verify_measurement(m, results.as_view(), bad_rep2, false) {
+        Some(mt) => expect(false)
+        None => expect(true)
+    }
+}
+
+func test_log2_accuracy() {
+    expect(math.abs(log2_f64(1.0f64)) < 0.0000000000001f64)
+    expect(math.abs(log2_f64(4.0f64) - 2.0f64) < 0.0000000000001f64)
+    expect(math.abs(log2_f64(0.25f64) - (-2.0f64)) < 0.0000000000001f64)
+    expect(math.abs(log2_f64(10.0f64) - 3.321928094887362f64) < 0.000000000001f64)
+}

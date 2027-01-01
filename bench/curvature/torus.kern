@@ -1,0 +1,1315 @@
+// Benchmarks std/curvature discrete Gaussian curvature on a torus against its
+// analytic formula K(v) = cos(v) / (r * (R + r * cos(v))) across resolutions.
+// Covers outer rim (K = +1/3), inner saddle (K = -1), parabolic zero crossings
+// (K = 0), sign transitions, Gauss-Bonnet integrated defects (total 0, +/-4*pi
+// halves), f32 position quantization limits vs an f64-position reference,
+// triangulation diagonal sensitivity (valence-6 vs alternating valence-4/8),
+// welded UV seams (measure_welded), memory footprint and CPU cost.
+//
+//     torus               full run (N = 8..256, 256..262,144 tris, 21 rounds)
+//     torus smoke         small run (N = 8, 16, 32): all checks, no times
+//     torus ROUNDS        full sizes with ROUNDS timed rounds (0 skips timing)
+//
+// Everything but the times is deterministic and identical across runs. Any
+// failed check prints an error and exits 1.
+module torus
+import "std/curvature"
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/sort"
+import "std/str"
+
+const major_r: f64 = 2.0f64
+const minor_r: f64 = 1.0f64
+const two_pi: f64 = 6.283185307179586476925286766559f64
+const half_pi: f64 = 1.570796326794896619231321691640f64
+const four_pi: f64 = 12.566370614359172953850573533118f64
+const exact_area: f64 = 78.956835208714868950675927610945f64     // 4 * pi^2 * R * r = 8 * pi^2
+const exact_volume: f64 = 39.478417604357434475337963805472f64   // 2 * pi^2 * R * r^2 = 4 * pi^2
+const ln2: f64 = 0.693147180559945309417232121458f64
+const sqrt_half: f64 = 0.707106781186547524400844362105f64
+const sqrt_two: f64 = 1.414213562373095048801688724210f64
+
+// ---- math helpers ----
+
+func analytic_k(v: f64) -> f64 {
+    c := linalg.sin_cos(v).cos
+    return c / (minor_r * (major_r + minor_r * c))
+}
+
+// log2_f64 computes log2(x) for positive finite x via range reduction into
+// [sqrt(1/2), sqrt(2)] and an odd atanh series (accurate to ~1e-15).
+func log2_f64(x: f64) -> f64 {
+    if !math.is_finite(x) || x <= 0.0f64 { return 0.0f64 }
+    m := x
+    k := 0.0f64
+    while m >= sqrt_two {
+        m = m * 0.5f64
+        k = k + 1.0f64
+    }
+    while m < sqrt_half {
+        m = m * 2.0f64
+        k = k - 1.0f64
+    }
+    t := (m - 1.0f64) / (m + 1.0f64)
+    t2 := t * t
+    term := t
+    sum := term
+    for denom in 1u64..7u64 {
+        term = term * t2
+        sum = sum + term / f64(2u64 * denom + 1u64)
+    }
+    return k + (2.0f64 * sum) / ln2
+}
+
+func convergence_order(coarse: f64, fine: f64) -> f64 {
+    if coarse <= 0.0f64 || fine <= 0.0f64 { return 0.0f64 }
+    return log2_f64(coarse / fine)
+}
+
+// rotate_point applies an orthogonal rotation Rx(0.7) * Rz(0.5) so no torus
+// landmark aligns with a coordinate axis or exact f32 constant.
+func rotate_point(p: geometry.Vec3) -> geometry.Vec3 {
+    a := linalg.sin_cos(0.7f64)
+    b := linalg.sin_cos(0.5f64)
+    x1 := p.x * b.cos - p.y * b.sin
+    y1 := p.x * b.sin + p.y * b.cos
+    z1 := p.z
+    return geometry.vec3(x1, y1 * a.cos - z1 * a.sin, y1 * a.sin + z1 * a.cos)
+}
+
+// ---- FNV-1a digest for timed-run integrity ----
+
+func fnv_mix_u64(h: u64, x: u64) -> u64 {
+    var acc: u64 = h
+    for shift in 0u32..8u32 {
+        b := (x >> (shift * 8u32)) & 255u64
+        acc = wrapping_mul(acc ^ b, 1099511628211u64)
+    }
+    return acc
+}
+
+func fnv_mix_f64(h: u64, x: f64) -> u64 {
+    if !math.is_finite(x) { return fnv_mix_u64(h, 9999999999999999u64) }
+    // Quantize values in [-1000, 1000] to 1e-9 buckets deterministically.
+    clamped := math.clamp(x, -1000.0f64, 1000.0f64)
+    biased := u64(math.round((clamped + 1024.0f64) * 1000000000.0f64))
+    return fnv_mix_u64(h, biased)
+}
+
+func curvature_digest(results: view[]curvature.Vertex, rep: curvature.Report) -> u64 {
+    h := 14695981039346656037u64
+    h = fnv_mix_u64(h, u64(rep.triangles))
+    h = fnv_mix_u64(h, u64(rep.interior))
+    h = fnv_mix_u64(h, u64(rep.boundary))
+    h = fnv_mix_f64(h, rep.area)
+    h = fnv_mix_f64(h, rep.total_defect)
+    for v in results {
+        var tag: u64 = 0u64
+        match v.kind {
+            Interior => tag = 1u64
+            Boundary => tag = 2u64
+            Nonmanifold => tag = 3u64
+            Isolated => tag = 4u64
+        }
+        h = fnv_mix_u64(h, tag)
+        h = fnv_mix_f64(h, v.angle_sum)
+        h = fnv_mix_f64(h, v.defect)
+        h = fnv_mix_f64(h, v.area)
+        match v.gaussian {
+            Some(k) => {
+                h = fnv_mix_u64(h, 1u64)
+                h = fnv_mix_f64(h, k)
+            }
+            None => h = fnv_mix_u64(h, 0u64)
+        }
+    }
+    return h
+}
+
+// ---- mesh builders ----
+
+struct TorusMesh nocopy {
+    m: usize
+    n: usize
+    alt: bool
+    rotated: bool
+    vertices: Vec[scene.Vertex]
+    pts64: Vec[geometry.Vec3]
+    indices: Vec[u32]
+    exact_k: Vec[f64]
+    ring_of: Vec[usize]
+}
+
+struct SeamedTorus nocopy {
+    m: usize
+    n: usize
+    vertices: Vec[scene.Vertex]
+    indices: Vec[u32]
+    groups: Vec[u32]
+    unique_groups: usize
+}
+
+func build_torus(n: usize, alt: bool, rotated: bool) -> TorusMesh {
+    m := 2usize * n
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var pts64: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var exact_k: Vec[f64] = Vec[f64].new()
+    var ring_of: Vec[usize] = Vec[usize].new()
+    vertices.reserve(m * n)
+    pts64.reserve(m * n)
+    exact_k.reserve(m * n)
+    ring_of.reserve(m * n)
+    for j in 0usize..n {
+        v := two_pi * f64(j) / f64(n)
+        sv := linalg.sin_cos(v)
+        rad := major_r + minor_r * sv.cos
+        y := minor_r * sv.sin
+        k := sv.cos / (minor_r * rad)
+        for i in 0usize..m {
+            u := two_pi * f64(i) / f64(m)
+            su := linalg.sin_cos(u)
+            p := geometry.vec3(rad * su.cos, y, rad * su.sin)
+            nm := geometry.vec3(sv.cos * su.cos, sv.sin, sv.cos * su.sin)
+            if rotated {
+                p = rotate_point(p)
+                nm = rotate_point(nm)
+            }
+            pts64.push(p)
+            vertices.push(scene.vertex(scene.xyz(f32(p.x), f32(p.y), f32(p.z)), scene.xyz(f32(nm.x), f32(nm.y), f32(nm.z))))
+            exact_k.push(k)
+            ring_of.push(j)
+        }
+    }
+    var indices: Vec[u32] = Vec[u32].new()
+    indices.reserve(6usize * m * n)
+    for j in 0usize..n {
+        jn := (j + 1usize) % n
+        for i in 0usize..m {
+            inext := (i + 1usize) % m
+            a := u32(j * m + i)
+            b := u32(j * m + inext)
+            c := u32(jn * m + inext)
+            d := u32(jn * m + i)
+            flip := alt && ((i + j) % 2usize == 1usize)
+            if !flip {
+                indices.push(a); indices.push(c); indices.push(b)
+                indices.push(a); indices.push(d); indices.push(c)
+            } else {
+                indices.push(a); indices.push(d); indices.push(b)
+                indices.push(b); indices.push(d); indices.push(c)
+            }
+        }
+    }
+    return TorusMesh {
+        m: m,
+        n: n,
+        alt: alt,
+        rotated: rotated,
+        vertices: vertices,
+        pts64: pts64,
+        indices: indices,
+        exact_k: exact_k,
+        ring_of: ring_of,
+    }
+}
+
+// build_seamed_torus builds the same torus on an (m+1) x (n+1) UV-grid layout
+// where wrap seams at i == m and j == n duplicate positions, then welds groups
+// via std/mesh.weld.
+func build_seamed_torus(n: usize) -> Option[SeamedTorus] {
+    m := 2usize * n
+    vcount := (m + 1usize) * (n + 1usize)
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    vertices.reserve(vcount)
+    for j in 0usize..(n + 1usize) {
+        jj := j % n
+        v := two_pi * f64(jj) / f64(n)
+        sv := linalg.sin_cos(v)
+        rad := major_r + minor_r * sv.cos
+        y := minor_r * sv.sin
+        for i in 0usize..(m + 1usize) {
+            ii := i % m
+            u := two_pi * f64(ii) / f64(m)
+            su := linalg.sin_cos(u)
+            p := scene.xyz(f32(rad * su.cos), f32(y), f32(rad * su.sin))
+            nm := scene.xyz(f32(sv.cos * su.cos), f32(sv.sin), f32(sv.cos * su.sin))
+            vertices.push(scene.vertex(p, nm))
+        }
+    }
+    var indices: Vec[u32] = Vec[u32].new()
+    indices.reserve(6usize * m * n)
+    stride := m + 1usize
+    for j in 0usize..n {
+        for i in 0usize..m {
+            a := u32(j * stride + i)
+            b := u32(j * stride + i + 1usize)
+            c := u32((j + 1usize) * stride + i + 1usize)
+            d := u32((j + 1usize) * stride + i)
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(a); indices.push(d); indices.push(c)
+        }
+    }
+    var groups: Vec[u32] = Vec[u32].new()
+    var keys: Vec[mesh.Key] = Vec[mesh.Key].new()
+    groups.resize(vcount, 0u32)
+    keys.resize(vcount, zero())
+    var unique: usize = 0usize
+    match mesh.weld(vertices.as_view(), groups.as_edit(), keys.as_edit()) {
+        Ok(u) => unique = u
+        Err(e) => return None
+    }
+    return Some(SeamedTorus {
+        m: m,
+        n: n,
+        vertices: vertices,
+        indices: indices,
+        groups: groups,
+        unique_groups: unique,
+    })
+}
+
+// ---- independent discrete curvature oracle (law of cosines + Heron area) ----
+
+struct OracleResult nocopy {
+    angle_sum: Vec[f64]
+    defect: Vec[f64]
+    area: Vec[f64]
+    gaussian: Vec[f64]
+    total_area: f64
+    total_defect: f64
+}
+
+func dist2(a: geometry.Vec3, b: geometry.Vec3) -> f64 {
+    dx := b.x - a.x
+    dy := b.y - a.y
+    dz := b.z - a.z
+    return dx * dx + dy * dy + dz * dz
+}
+
+// oracle_measure computes per-vertex angle deficits and mixed Voronoi areas
+// directly from f64 points using edge lengths, the law of cosines (acos),
+// Pythagorean obtuseness tests and Heron's area formula — completely
+// independent of std/curvature's atan2/cross-product implementation.
+func oracle_measure(pts: view[]geometry.Vec3, indices: view[]u32) -> OracleResult {
+    vcount := len(pts)
+    var angle_sum: Vec[f64] = Vec[f64].new()
+    var area_sum: Vec[f64] = Vec[f64].new()
+    angle_sum.resize(vcount, 0.0f64)
+    area_sum.resize(vcount, 0.0f64)
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        i0 := usize(indices[3usize * t])
+        i1 := usize(indices[3usize * t + 1usize])
+        i2 := usize(indices[3usize * t + 2usize])
+        p0 := pts[i0]
+        p1 := pts[i1]
+        p2 := pts[i2]
+        // Opposite squared side lengths: s0 = |p1-p2|^2, s1 = |p2-p0|^2, s2 = |p0-p1|^2
+        s0 := dist2(p1, p2)
+        s1 := dist2(p2, p0)
+        s2 := dist2(p0, p1)
+        l0 := sqrt(s0)
+        l1 := sqrt(s1)
+        l2 := sqrt(s2)
+        // Law of cosines for corner angles.
+        cos0 := (s1 + s2 - s0) / (2.0f64 * l1 * l2)
+        cos1 := (s0 + s2 - s1) / (2.0f64 * l0 * l2)
+        cos2 := (s0 + s1 - s2) / (2.0f64 * l0 * l1)
+        a0 := linalg.acos_clamped(cos0)
+        a1 := linalg.acos_clamped(cos1)
+        a2 := linalg.acos_clamped(cos2)
+        // Heron's formula for triangle area.
+        sp := 0.5f64 * (l0 + l1 + l2)
+        radicand := sp * (sp - l0) * (sp - l1) * (sp - l2)
+        if radicand < 0.0f64 { radicand = 0.0f64 }
+        tri_area := sqrt(radicand)
+        var d0: f64 = 0.0f64
+        var d1: f64 = 0.0f64
+        var d2: f64 = 0.0f64
+        if s0 >= s1 + s2 {
+            // Obtuse or right at corner 0.
+            d0 = 0.5f64 * tri_area
+            d1 = 0.25f64 * tri_area
+            d2 = 0.25f64 * tri_area
+        } else if s1 >= s0 + s2 {
+            d0 = 0.25f64 * tri_area
+            d1 = 0.5f64 * tri_area
+            d2 = 0.25f64 * tri_area
+        } else if s2 >= s0 + s1 {
+            d0 = 0.25f64 * tri_area
+            d1 = 0.25f64 * tri_area
+            d2 = 0.5f64 * tri_area
+        } else {
+            // Strictly acute: cot(angle_k) = (sum_adj_sq - opp_sq) / (4 * tri_area).
+            four_a := 4.0f64 * tri_area
+            cot0 := (s1 + s2 - s0) / four_a
+            cot1 := (s0 + s2 - s1) / four_a
+            cot2 := (s0 + s1 - s2) / four_a
+            d0 = 0.125f64 * (s2 * cot2 + s1 * cot1)
+            d1 = 0.125f64 * (s2 * cot2 + s0 * cot0)
+            d2 = 0.125f64 * (s1 * cot1 + s0 * cot0)
+        }
+        angle_sum.as_edit()[i0] = angle_sum.as_view()[i0] + a0
+        angle_sum.as_edit()[i1] = angle_sum.as_view()[i1] + a1
+        angle_sum.as_edit()[i2] = angle_sum.as_view()[i2] + a2
+        area_sum.as_edit()[i0] = area_sum.as_view()[i0] + d0
+        area_sum.as_edit()[i1] = area_sum.as_view()[i1] + d1
+        area_sum.as_edit()[i2] = area_sum.as_view()[i2] + d2
+    }
+    var defect: Vec[f64] = Vec[f64].new()
+    var gaussian: Vec[f64] = Vec[f64].new()
+    defect.reserve(vcount)
+    gaussian.reserve(vcount)
+    var tot_a: f64 = 0.0f64
+    var tot_d: f64 = 0.0f64
+    for i in 0usize..vcount {
+        d := two_pi - angle_sum.as_view()[i]
+        a := area_sum.as_view()[i]
+        defect.push(d)
+        gaussian.push(d / a)
+        tot_a = tot_a + a
+        tot_d = tot_d + d
+    }
+    return OracleResult {
+        angle_sum: angle_sum,
+        defect: defect,
+        area: area_sum,
+        gaussian: gaussian,
+        total_area: tot_a,
+        total_defect: tot_d,
+    }
+}
+
+// ---- metrics and verification ----
+
+struct Metrics {
+    n: usize
+    m: usize
+    verts: usize
+    tris: usize
+    outer_mean: f64
+    outer_max_err: f64
+    inner_mean: f64
+    inner_max_err: f64
+    zero_max_abs: f64
+    zero_rot_max_abs: f64
+    near_pos_mean: f64
+    near_pos_exact: f64
+    near_neg_mean: f64
+    near_neg_exact: f64
+    sign_errors: usize
+    max_err: f64
+    l2_err: f64
+    f64_max_err: f64
+    f64_l2_err: f64
+    alt_max_err: f64
+    alt_l2_err: f64
+    oracle_max_diff: f64
+    total_defect: f64
+    outer_half_defect: f64
+    inner_half_defect: f64
+    area: f64
+    mass_area_diff: f64
+    unwelded_boundary: usize
+    unwelded_total_defect: f64
+    welded_max_diff: f64
+    digest_measure: u64
+    digest_welded: u64
+}
+
+struct Buffers nocopy {
+    results: Vec[curvature.Vertex]
+    work: Vec[curvature.Sum]
+    sides: Vec[curvature.Side]
+    seam_results: Vec[curvature.Vertex]
+    seam_work: Vec[curvature.Sum]
+    seam_sides: Vec[curvature.Side]
+    weld_groups: Vec[u32]
+    weld_keys: Vec[mesh.Key]
+}
+
+struct Case nocopy {
+    mesh: TorusMesh
+    seamed: SeamedTorus
+    metrics: Metrics
+    buf: Buffers
+    reps: usize
+    measure_ns: Vec[u64]
+    welded_ns: Vec[u64]
+    weld_and_measure_ns: Vec[u64]
+}
+
+func fail(msg: view[]u8) {
+    print_str("FAIL: ")
+    print_str(msg)
+    println()
+}
+
+func make_buffers(vcount: usize, icount: usize, svcount: usize) -> Buffers {
+    var results: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+    var work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+    var sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+    var seam_results: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+    var seam_work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+    var seam_sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+    var weld_groups: Vec[u32] = Vec[u32].new()
+    var weld_keys: Vec[mesh.Key] = Vec[mesh.Key].new()
+    results.resize(vcount, zero())
+    work.resize(vcount, zero())
+    sides.resize(icount, zero())
+    seam_results.resize(svcount, zero())
+    seam_work.resize(svcount, zero())
+    seam_sides.resize(icount, zero())
+    weld_groups.resize(svcount, 0u32)
+    weld_keys.resize(svcount, zero())
+    return Buffers {
+        results: results,
+        work: work,
+        sides: sides,
+        seam_results: seam_results,
+        seam_work: seam_work,
+        seam_sides: seam_sides,
+        weld_groups: weld_groups,
+        weld_keys: weld_keys,
+    }
+}
+
+func check_tight_bounds(verts: view[]scene.Vertex, indices: view[]u32, results: edit[]curvature.Vertex, work: edit[]curvature.Sum, sides: edit[]curvature.Side) -> bool {
+    vcount := len(verts)
+    icount := len(indices)
+    if vcount == 0usize || icount == 0usize { return false }
+    match curvature.measure(verts, indices, results[0usize:(vcount - 1usize)], work, sides) {
+        Ok(r) => { fail("short results accepted"); return false }
+        Err(e) => match e {
+            Length => {}
+            _ => { fail("short results wrong error"); return false }
+        }
+    }
+    match curvature.measure(verts, indices, results, work[0usize:(vcount - 1usize)], sides) {
+        Ok(r) => { fail("short work accepted"); return false }
+        Err(e) => match e {
+            Capacity => {}
+            _ => { fail("short work wrong error"); return false }
+        }
+    }
+    match curvature.measure(verts, indices, results, work, sides[0usize:(icount - 1usize)]) {
+        Ok(r) => { fail("short sides accepted"); return false }
+        Err(e) => match e {
+            Capacity => {}
+            _ => { fail("short sides wrong error"); return false }
+        }
+    }
+    return true
+}
+
+// verify_measurement checks curvature.Report and per-vertex results against
+// analytic landmarks, strict sign separation, Gauss-Bonnet, std/mass and an
+// independent law-of-cosines/Heron discrete curvature oracle.
+func verify_measurement(
+    m: view[TorusMesh],
+    results: view[]curvature.Vertex,
+    rep: curvature.Report,
+    check_oracle: bool
+) -> Option[Metrics] {
+    vcount := m.vertices.len()
+    tcount := m.indices.len() / 3usize
+    if len(results) != vcount { fail("result length mismatch"); return None }
+    if rep.triangles != tcount || rep.skipped != 0usize { fail("unexpected triangle or skipped count"); return None }
+    if rep.interior != vcount || rep.boundary != 0usize || rep.nonmanifold != 0usize || rep.isolated != 0usize {
+        fail("torus vertex classification not all Interior")
+        return None
+    }
+    if rep.boundary_edges != 0usize || rep.nonmanifold_edges != 0usize || rep.flipped != 0usize {
+        fail("torus edge topology invalid or flipped")
+        return None
+    }
+    if rep.boundary_defect != 0.0f64 || rep.interior_defect != rep.total_defect {
+        fail("boundary defect non-zero on closed torus")
+        return None
+    }
+    if math.abs(rep.total_defect) > 0.00000000001f64 {
+        fail("Gauss-Bonnet total defect exceeds tolerance")
+        return None
+    }
+
+    // Check area and outward winding via std/mass.
+    var mass_area_diff: f64 = 0.0f64
+    match mass.measure(m.vertices.as_view(), m.indices.as_view()) {
+        Ok(mm) => {
+            mass_area_diff = math.abs(mm.area - rep.area)
+            if mass_area_diff > 0.0000000001f64 * rep.area {
+                fail("curvature area disagrees with std/mass")
+                return None
+            }
+            if mm.volume <= 0.0f64 {
+                fail("torus winding is inside out (non-positive volume)")
+                return None
+            }
+        }
+        Err(e) => { fail("std/mass failed"); return None }
+    }
+
+    // Independent discrete oracle on the exact same f32 positions (widened to f64).
+    var oracle_max_diff: f64 = 0.0f64
+    if check_oracle {
+        var pts32: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+        pts32.reserve(vcount)
+        for v in m.vertices.as_view() { pts32.push(mesh.wide(v.position)) }
+        orc := oracle_measure(pts32.as_view(), m.indices.as_view())
+        for i in 0usize..vcount {
+            match results[i].gaussian {
+                Some(k) => {
+                    dk := math.abs(k - orc.gaussian.as_view()[i])
+                    if dk > oracle_max_diff { oracle_max_diff = dk }
+                    da := math.abs(results[i].area - orc.area.as_view()[i])
+                    if da > 0.0000000001f64 { fail("oracle area mismatch"); return None }
+                    dd := math.abs(results[i].defect - orc.defect.as_view()[i])
+                    if dd > 0.0000000001f64 { fail("oracle defect mismatch"); return None }
+                }
+                None => { fail("missing gaussian on interior vertex"); return None }
+            }
+        }
+        // Allow slightly wider bound at fine resolutions where dividing by small
+        // Voronoi area amplifies 1e-15 acos/atan2 differences.
+        if oracle_max_diff > 0.00000001f64 {
+            fail("std/curvature disagrees with independent oracle")
+            return None
+        }
+    }
+
+    // Independent f64-position reference (no f32 storage quantization).
+    orc64 := oracle_measure(m.pts64.as_view(), m.indices.as_view())
+    var f64_max_err: f64 = 0.0f64
+    var f64_l2_num: f64 = 0.0f64
+    for i in 0usize..vcount {
+        e64 := math.abs(orc64.gaussian.as_view()[i] - m.exact_k.as_view()[i])
+        if e64 > f64_max_err { f64_max_err = e64 }
+        f64_l2_num = f64_l2_num + orc64.area.as_view()[i] * e64 * e64
+    }
+    f64_l2_err := sqrt(f64_l2_num / orc64.total_area)
+
+    // Evaluate landmarks, sign transitions, global errors and half-defects.
+    q := m.n / 4usize
+    h := m.n / 2usize
+    q3 := 3usize * q
+    var outer_sum: f64 = 0.0f64
+    var outer_max_err: f64 = 0.0f64
+    var inner_sum: f64 = 0.0f64
+    var inner_max_err: f64 = 0.0f64
+    var zero_max_abs: f64 = 0.0f64
+    var near_pos_sum: f64 = 0.0f64
+    var near_neg_sum: f64 = 0.0f64
+    var sign_errors: usize = 0usize
+    var max_err: f64 = 0.0f64
+    var l2_num: f64 = 0.0f64
+    var outer_half_defect: f64 = 0.0f64
+    var inner_half_defect: f64 = 0.0f64
+
+    for idx in 0usize..vcount {
+        v := results[idx]
+        match v.kind {
+            Interior => {}
+            _ => { fail("non-interior vertex in torus"); return None }
+        }
+        var k: f64 = 0.0f64
+        match v.gaussian {
+            Some(val) => k = val
+            None => { fail("Interior vertex has gaussian = None"); return None }
+        }
+        if !math.is_finite(k) { fail("non-finite Gaussian curvature"); return None }
+        ek := m.exact_k.as_view()[idx]
+        err := math.abs(k - ek)
+        if err > max_err { max_err = err }
+        l2_num = l2_num + v.area * err * err
+        j := m.ring_of.as_view()[idx]
+        if j == 0usize {
+            outer_sum = outer_sum + k
+            if err > outer_max_err { outer_max_err = err }
+        } else if j == h {
+            inner_sum = inner_sum + k
+            if err > inner_max_err { inner_max_err = err }
+        } else if j == q || j == q3 {
+            if math.abs(k) > zero_max_abs { zero_max_abs = math.abs(k) }
+        }
+        if j == q - 1usize { near_pos_sum = near_pos_sum + k }
+        if j == q + 1usize { near_neg_sum = near_neg_sum + k }
+        if j < q || j > q3 {
+            if k <= 0.0f64 { sign_errors = sign_errors + 1usize }
+            outer_half_defect = outer_half_defect + v.defect
+        } else if j > q && j < q3 {
+            if k >= 0.0f64 { sign_errors = sign_errors + 1usize }
+            inner_half_defect = inner_half_defect + v.defect
+        }
+    }
+
+    if sign_errors != 0usize {
+        fail("wrong curvature sign on non-parabolic ring")
+        return None
+    }
+    outer_mean := outer_sum / f64(m.m)
+    inner_mean := inner_sum / f64(m.m)
+    if outer_mean <= 0.0f64 || inner_mean >= 0.0f64 {
+        fail("outer rim or inner saddle has wrong sign")
+        return None
+    }
+    if zero_max_abs > 0.001f64 {
+        fail("zero crossing curvature too large")
+        return None
+    }
+    near_pos_mean := near_pos_sum / f64(m.m)
+    near_neg_mean := near_neg_sum / f64(m.m)
+    if near_pos_mean <= 0.0f64 || near_neg_mean >= 0.0f64 {
+        fail("zero crossing bracket rings do not straddle zero")
+        return None
+    }
+
+    l2_err := sqrt(l2_num / rep.area)
+    return Some(Metrics {
+        n: m.n,
+        m: m.m,
+        verts: vcount,
+        tris: tcount,
+        outer_mean: outer_mean,
+        outer_max_err: outer_max_err,
+        inner_mean: inner_mean,
+        inner_max_err: inner_max_err,
+        zero_max_abs: zero_max_abs,
+        zero_rot_max_abs: 0.0f64,
+        near_pos_mean: near_pos_mean,
+        near_pos_exact: analytic_k(two_pi * f64(q - 1usize) / f64(m.n)),
+        near_neg_mean: near_neg_mean,
+        near_neg_exact: analytic_k(two_pi * f64(q + 1usize) / f64(m.n)),
+        sign_errors: sign_errors,
+        max_err: max_err,
+        l2_err: l2_err,
+        f64_max_err: f64_max_err,
+        f64_l2_err: f64_l2_err,
+        alt_max_err: 0.0f64,
+        alt_l2_err: 0.0f64,
+        oracle_max_diff: oracle_max_diff,
+        total_defect: rep.total_defect,
+        outer_half_defect: outer_half_defect,
+        inner_half_defect: inner_half_defect,
+        area: rep.area,
+        mass_area_diff: mass_area_diff,
+        unwelded_boundary: 0usize,
+        unwelded_total_defect: 0.0f64,
+        welded_max_diff: 0.0f64,
+        digest_measure: curvature_digest(results, rep),
+        digest_welded: 0u64,
+    })
+}
+
+func reps_for(tris: usize) -> usize {
+    if tris <= 256usize { return 128usize }
+    if tris <= 1024usize { return 32usize }
+    if tris <= 4096usize { return 8usize }
+    if tris <= 16384usize { return 2usize }
+    return 1usize
+}
+
+func build_and_verify_case(n: usize) -> Option[Case] {
+    mesh_uni := build_torus(n, false, false)
+    match build_seamed_torus(n) {
+        None => { fail("build_seamed_torus failed"); return None }
+        Some(seamed) => {
+            if seamed.unique_groups != mesh_uni.vertices.len() {
+                fail("welded unique group count does not match seamless vertex count")
+                return None
+            }
+            buf := make_buffers(mesh_uni.vertices.len(), mesh_uni.indices.len(), seamed.vertices.len())
+            if !check_tight_bounds(mesh_uni.vertices.as_view(), mesh_uni.indices.as_view(), buf.results.as_edit(), buf.work.as_edit(), buf.sides.as_edit()) {
+                return None
+            }
+
+            var rep: curvature.Report = zero()
+            match curvature.measure(mesh_uni.vertices.as_view(), mesh_uni.indices.as_view(), buf.results.as_edit(), buf.work.as_edit(), buf.sides.as_edit()) {
+                Ok(r) => rep = r
+                Err(e) => { fail("curvature.measure failed"); return None }
+            }
+            var met: Metrics = zero()
+            match verify_measurement(mesh_uni, buf.results.as_view(), rep, true) {
+                Some(mt) => met = mt
+                None => return None
+            }
+
+            // Measure the same torus under an off-axis rotation to expose f32 crown noise.
+            mesh_rot := build_torus(n, false, true)
+            var rot_res: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+            var rot_work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+            var rot_sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+            rot_res.resize(mesh_rot.vertices.len(), zero())
+            rot_work.resize(mesh_rot.vertices.len(), zero())
+            rot_sides.resize(mesh_rot.indices.len(), zero())
+            var rot_rep: curvature.Report = zero()
+            match curvature.measure(mesh_rot.vertices.as_view(), mesh_rot.indices.as_view(), rot_res.as_edit(), rot_work.as_edit(), rot_sides.as_edit()) {
+                Ok(r) => rot_rep = r
+                Err(e) => { fail("rotated curvature.measure failed"); return None }
+            }
+            match verify_measurement(mesh_rot, rot_res.as_view(), rot_rep, false) {
+                Some(rm) => met.zero_rot_max_abs = rm.zero_max_abs
+                None => return None
+            }
+
+            // Measure alternating checkerboard diagonals (valence-4 / valence-8) for comparison.
+            mesh_alt := build_torus(n, true, false)
+            var alt_rep: curvature.Report = zero()
+            match curvature.measure(mesh_alt.vertices.as_view(), mesh_alt.indices.as_view(), rot_res.as_edit(), rot_work.as_edit(), rot_sides.as_edit()) {
+                Ok(r) => alt_rep = r
+                Err(e) => { fail("alternating curvature.measure failed"); return None }
+            }
+            match verify_measurement(mesh_alt, rot_res.as_view(), alt_rep, false) {
+                Some(am) => {
+                    met.alt_max_err = am.max_err
+                    met.alt_l2_err = am.l2_err
+                }
+                None => return None
+            }
+
+            // Compare unwelded vs welded UV-seamed torus.
+            var unw_rep: curvature.Report = zero()
+            match curvature.measure(seamed.vertices.as_view(), seamed.indices.as_view(), buf.seam_results.as_edit(), buf.seam_work.as_edit(), buf.seam_sides.as_edit()) {
+                Ok(r) => unw_rep = r
+                Err(e) => { fail("unwelded seamed curvature.measure failed"); return None }
+            }
+            expected_bnd := 2usize * (mesh_uni.m + mesh_uni.n)
+            if unw_rep.boundary != expected_bnd {
+                fail("unwelded seamed torus boundary count mismatch")
+                return None
+            }
+            // Cutting along both cycles turns the torus into a topological rectangle (chi = 1 => 2*pi).
+            if math.abs(unw_rep.total_defect - two_pi) > 0.0000000001f64 {
+                fail("unwelded seamed torus total defect not 2*pi")
+                return None
+            }
+            met.unwelded_boundary = unw_rep.boundary
+            met.unwelded_total_defect = unw_rep.total_defect
+
+            var weld_rep: curvature.Report = zero()
+            match curvature.measure_welded(seamed.vertices.as_view(), seamed.indices.as_view(), seamed.groups.as_view(), buf.seam_results.as_edit(), buf.seam_work.as_edit(), buf.seam_sides.as_edit()) {
+                Ok(r) => weld_rep = r
+                Err(e) => { fail("curvature.measure_welded failed"); return None }
+            }
+            if weld_rep.interior != mesh_uni.vertices.len() || weld_rep.boundary != 0usize || math.abs(weld_rep.total_defect) > 0.00000000001f64 {
+                fail("welded seamed torus report mismatch")
+                return None
+            }
+            var welded_max_diff: f64 = 0.0f64
+            stride := mesh_uni.m + 1usize
+            for j in 0usize..(mesh_uni.n + 1usize) {
+                jj := j % mesh_uni.n
+                for i in 0usize..(mesh_uni.m + 1usize) {
+                    ii := i % mesh_uni.m
+                    sidx := j * stride + i
+                    uidx := jj * mesh_uni.m + ii
+                    var ks: f64 = 0.0f64
+                    var ku: f64 = 0.0f64
+                    match buf.seam_results.as_view()[sidx].gaussian {
+                        Some(v) => ks = v
+                        None => { fail("welded vertex missing gaussian"); return None }
+                    }
+                    match buf.results.as_view()[uidx].gaussian {
+                        Some(v) => ku = v
+                        None => { fail("seamless vertex missing gaussian"); return None }
+                    }
+                    d := math.abs(ks - ku)
+                    if d > welded_max_diff { welded_max_diff = d }
+                }
+            }
+            if welded_max_diff > 0.0000000001f64 {
+                fail("measure_welded disagrees with seamless measure")
+                return None
+            }
+            met.welded_max_diff = welded_max_diff
+            met.digest_welded = curvature_digest(buf.seam_results.as_view(), weld_rep)
+
+            return Some(Case {
+                mesh: mesh_uni,
+                seamed: seamed,
+                metrics: met,
+                buf: buf,
+                reps: reps_for(met.tris),
+                measure_ns: Vec[u64].new(),
+                welded_ns: Vec[u64].new(),
+                weld_and_measure_ns: Vec[u64].new(),
+            })
+        }
+    }
+}
+
+// ---- timing harness ----
+
+func poison_results(results: edit[]curvature.Vertex) {
+    n := len(results)
+    if n == 0usize { return }
+    bad := curvature.Vertex { kind: curvature.Kind.Isolated, angle_sum: -1.0f64, defect: -1.0f64, area: -1.0f64, gaussian: None }
+    results[0usize] = bad
+    results[n - 1usize] = bad
+}
+
+func time_measure(c: edit[Case], reps: usize) -> Option[u64] {
+    poison_results(c.buf.results.as_edit())
+    var last: curvature.Report = zero()
+    begun := now_ns()
+    for r in 0usize..reps {
+        match curvature.measure(c.mesh.vertices.as_view(), c.mesh.indices.as_view(), c.buf.results.as_edit(), c.buf.work.as_edit(), c.buf.sides.as_edit()) {
+            Ok(rep) => last = rep
+            Err(e) => { fail("timed curvature.measure failed"); return None }
+        }
+    }
+    spent := now_ns() - begun
+    if curvature_digest(c.buf.results.as_view(), last) != c.metrics.digest_measure {
+        fail("timed curvature.measure digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func time_welded(c: edit[Case], reps: usize) -> Option[u64] {
+    poison_results(c.buf.seam_results.as_edit())
+    var last: curvature.Report = zero()
+    begun := now_ns()
+    for r in 0usize..reps {
+        match curvature.measure_welded(c.seamed.vertices.as_view(), c.seamed.indices.as_view(), c.seamed.groups.as_view(), c.buf.seam_results.as_edit(), c.buf.seam_work.as_edit(), c.buf.seam_sides.as_edit()) {
+            Ok(rep) => last = rep
+            Err(e) => { fail("timed curvature.measure_welded failed"); return None }
+        }
+    }
+    spent := now_ns() - begun
+    if curvature_digest(c.buf.seam_results.as_view(), last) != c.metrics.digest_welded {
+        fail("timed curvature.measure_welded digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func time_weld_and_measure(c: edit[Case], reps: usize) -> Option[u64] {
+    poison_results(c.buf.seam_results.as_edit())
+    var last: curvature.Report = zero()
+    begun := now_ns()
+    for r in 0usize..reps {
+        match mesh.weld(c.seamed.vertices.as_view(), c.buf.weld_groups.as_edit(), c.buf.weld_keys.as_edit()) {
+            Ok(u) => {}
+            Err(e) => { fail("timed mesh.weld failed"); return None }
+        }
+        match curvature.measure_welded(c.seamed.vertices.as_view(), c.seamed.indices.as_view(), c.buf.weld_groups.as_view(), c.buf.seam_results.as_edit(), c.buf.seam_work.as_edit(), c.buf.seam_sides.as_edit()) {
+            Ok(rep) => last = rep
+            Err(e) => { fail("timed weld+measure_welded failed"); return None }
+        }
+    }
+    spent := now_ns() - begun
+    if curvature_digest(c.buf.seam_results.as_view(), last) != c.metrics.digest_welded {
+        fail("timed weld+measure_welded digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func run_op(c: edit[Case], op: usize, reps: usize, record: bool) -> bool {
+    if op == 0usize {
+        match time_measure(c, reps) {
+            Some(ns) => if record { c.measure_ns.push(ns) }
+            None => return false
+        }
+        return true
+    }
+    if op == 1usize {
+        match time_welded(c, reps) {
+            Some(ns) => if record { c.welded_ns.push(ns) }
+            None => return false
+        }
+        return true
+    }
+    match time_weld_and_measure(c, reps) {
+        Some(ns) => if record { c.weld_and_measure_ns.push(ns) }
+        None => return false
+    }
+    return true
+}
+
+func measure_all(cases: edit[Vec[Case]], rounds: usize) -> bool {
+    n := cases.len()
+    for i in 0usize..n {
+        for op in 0usize..3usize {
+            if !run_op(cases.as_edit()[i], op, 1usize, false) { return false }
+        }
+    }
+    if rounds == 0usize { return true }
+    for round in 0usize..rounds {
+        for turn in 0usize..n {
+            idx := (round + turn) % n
+            reps := cases.as_view()[idx].reps
+            for step in 0usize..3usize {
+                op := (round + turn + step) % 3usize
+                if !run_op(cases.as_edit()[idx], op, reps, true) { return false }
+            }
+        }
+    }
+    return true
+}
+
+// ---- statistics and formatting ----
+
+func less_u64(a: u64, b: u64) -> bool { return a < b }
+
+func median_per_call(xs: view[]u64, reps: usize) -> f64 {
+    var sorted: Vec[u64] = Vec[u64].new()
+    for x in xs { sorted.push(x) }
+    sort.by(sorted.as_edit(), less_u64)
+    n := sorted.len()
+    med := (f64(sorted.as_view()[(n - 1usize) / 2usize]) + f64(sorted.as_view()[n / 2usize])) / 2.0f64
+    return med / f64(reps)
+}
+
+func min_per_call(xs: view[]u64, reps: usize) -> f64 {
+    best := xs[0usize]
+    for x in xs { if x < best { best = x } }
+    return f64(best) / f64(reps)
+}
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    if x < 0.0f64 {
+        print_str("-")
+        fixed(0.0f64 - x, decimals)
+        return
+    }
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+func signed_fixed(x: f64, decimals: u32) {
+    if x >= 0.0f64 { print_str("+") }
+    fixed(x, decimals)
+}
+
+// sci prints x in scientific notation with 2 decimal digits, e.g. 1.23e-4.
+func sci(x: f64) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    if x == 0.0f64 {
+        print_str("0.00e0")
+        return
+    }
+    v := x
+    if v < 0.0f64 {
+        print_str("-")
+        v = 0.0f64 - v
+    }
+    var exp: i32 = 0i32
+    while v >= 10.0f64 {
+        v = v / 10.0f64
+        exp = exp + 1i32
+    }
+    while v < 1.0f64 {
+        v = v * 10.0f64
+        exp = exp - 1i32
+    }
+    // Guard rounding 9.996 -> 10.00.
+    if math.round(v * 100.0f64) >= 1000.0f64 {
+        v = v / 10.0f64
+        exp = exp + 1i32
+    }
+    fixed(v, 2u32)
+    print_str("e")
+    if exp < 0i32 {
+        print_str("-")
+        print_u64(u64(0i32 - exp))
+    } else {
+        print_str("+")
+        print_u64(u64(exp))
+    }
+}
+
+func print_bytes(b: u64) {
+    if b < 1024u64 {
+        commas(b)
+        print_str(" B")
+    } else if b < 1048576u64 {
+        fixed(f64(b) / 1024.0f64, 1u32)
+        print_str(" KiB")
+    } else {
+        fixed(f64(b) / 1048576.0f64, 2u32)
+        print_str(" MiB")
+    }
+}
+
+func print_duration(ns: f64) {
+    if ns < 1000.0f64 {
+        fixed(ns, 1u32)
+        print_str(" ns")
+    } else if ns < 1000000.0f64 {
+        fixed(ns / 1000.0f64, 1u32)
+        print_str(" µs")
+    } else {
+        fixed(ns / 1000000.0f64, 2u32)
+        print_str(" ms")
+    }
+}
+
+func cell() { print_str(" | ") }
+
+func row_end() {
+    print_str(" |")
+    println()
+}
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+// ---- tables ----
+
+func print_pointwise_table(cases: view[]Case) {
+    line("### Pointwise signed Gaussian curvature and convergence (R = 2, r = 1)")
+    println()
+    line("| Grid (M×N) | Verts | Tris | Outer rim err (+1/3) | Inner saddle err (-1) | Zero cross max |K| | Global max err | Global L2 err | L2 order | f64-pos L2 err | f64 order |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].metrics
+        print_str("| ")
+        print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+        cell(); commas(u64(c.verts))
+        cell(); commas(u64(c.tris))
+        cell(); sci(c.outer_max_err)
+        cell(); sci(c.inner_max_err)
+        cell(); sci(c.zero_max_abs)
+        cell(); sci(c.max_err)
+        cell(); sci(c.l2_err)
+        cell()
+        if i == 0usize { print_str("–") } else { fixed(convergence_order(cases[i - 1usize].metrics.l2_err, c.l2_err), 2u32) }
+        cell(); sci(c.f64_l2_err)
+        cell()
+        if i == 0usize { print_str("–") } else { fixed(convergence_order(cases[i - 1usize].metrics.f64_l2_err, c.f64_l2_err), 2u32) }
+        row_end()
+    }
+    println()
+}
+
+func print_zero_crossing_table(cases: view[]Case) {
+    line("### Zero crossing (v = pi/2) and sign transition")
+    println()
+    line("| Grid (M×N) | Outer rim mean K | Inner saddle mean K | K(pi/2 - dv) meas (exact) | Crown max |K| (aligned) | Crown max |K| (rotated) | K(pi/2 + dv) meas (exact) | Sign errors |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].metrics
+        print_str("| ")
+        print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+        cell(); signed_fixed(c.outer_mean, 6u32)
+        cell(); signed_fixed(c.inner_mean, 6u32)
+        cell(); signed_fixed(c.near_pos_mean, 5u32); print_str(" ("); signed_fixed(c.near_pos_exact, 5u32); print_str(")")
+        cell(); sci(c.zero_max_abs)
+        cell(); sci(c.zero_rot_max_abs)
+        cell(); signed_fixed(c.near_neg_mean, 5u32); print_str(" ("); signed_fixed(c.near_neg_exact, 5u32); print_str(")")
+        cell(); commas(u64(c.sign_errors))
+        row_end()
+    }
+    println()
+}
+
+func print_defect_table(cases: view[]Case) {
+    line("### Integrated defect (Gauss-Bonnet) and surface area")
+    println()
+    line("| Grid (M×N) | Total defect (rad) | Outer half (+4pi) | Inner half (-4pi) | Half rel err | Half order | Area (8pi^2 = 78.9568) | Area rel err |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].metrics
+        half_err := math.abs(c.outer_half_defect - four_pi) / four_pi
+        area_err := math.abs(c.area - exact_area) / exact_area
+        print_str("| ")
+        print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+        cell(); sci(c.total_defect)
+        cell(); signed_fixed(c.outer_half_defect, 6u32)
+        cell(); signed_fixed(c.inner_half_defect, 6u32)
+        cell(); sci(half_err)
+        cell()
+        if i == 0usize {
+            print_str("–")
+        } else {
+            prev_half := math.abs(cases[i - 1usize].metrics.outer_half_defect - four_pi) / four_pi
+            fixed(convergence_order(prev_half, half_err), 2u32)
+        }
+        cell(); fixed(c.area, 6u32)
+        cell(); sci(area_err)
+        row_end()
+    }
+    println()
+}
+
+func print_triangulation_and_seam_table(cases: view[]Case) {
+    line("### Triangulation diagonal sensitivity and welded UV seams")
+    println()
+    line("| Grid (M×N) | Valence-6 L2 err | Checkerboard L2 err | Checkerboard order | Alt / Uni | Unwelded seam bnd | Unwelded total defect | Welded max diff |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].metrics
+        print_str("| ")
+        print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+        cell(); sci(c.l2_err)
+        cell(); sci(c.alt_l2_err)
+        cell()
+        if i == 0usize { print_str("–") } else { fixed(convergence_order(cases[i - 1usize].metrics.alt_l2_err, c.alt_l2_err), 2u32) }
+        cell(); fixed(c.alt_l2_err / c.l2_err, 2u32); print_str("x")
+        cell(); commas(u64(c.unwelded_boundary))
+        cell(); fixed(c.unwelded_total_defect / math.pi, 6u32); print_str(" pi")
+        cell(); sci(c.welded_max_diff)
+        row_end()
+    }
+    println()
+}
+
+func print_cost_table(cases: view[]Case, timed: bool) {
+    line("### Storage and computation cost")
+    println()
+    b_vert := u64(size_of[scene.Vertex]())
+    b_idx := u64(size_of[u32]())
+    b_res := u64(size_of[curvature.Vertex]())
+    b_sum := u64(size_of[curvature.Sum]())
+    b_side := u64(size_of[curvature.Side]())
+    print_str("Element sizes (bytes): scene.Vertex=")
+    print_u64(b_vert)
+    print_str(", u32=")
+    print_u64(b_idx)
+    print_str(", curvature.Vertex=")
+    print_u64(b_res)
+    print_str(", curvature.Sum=")
+    print_u64(b_sum)
+    print_str(", curvature.Side=")
+    print_u64(b_side)
+    println()
+    println()
+    if !timed {
+        line("| Grid (M×N) | Verts | Tris | Input | Output (`results`) | Scratch (`work` + `sides`) |")
+        line("| --- | ---: | ---: | ---: | ---: | ---: |")
+        for i in 0usize..len(cases) {
+            c := cases[i].metrics
+            in_b := u64(c.verts) * b_vert + u64(c.tris * 3usize) * b_idx
+            out_b := u64(c.verts) * b_res
+            scr_b := u64(c.verts) * b_sum + u64(c.tris * 3usize) * b_side
+            print_str("| ")
+            print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+            cell(); commas(u64(c.verts))
+            cell(); commas(u64(c.tris))
+            cell(); print_bytes(in_b)
+            cell(); print_bytes(out_b)
+            cell(); print_bytes(scr_b)
+            row_end()
+        }
+        println()
+        return
+    }
+    line("| Grid (M×N) | Tris | Input | Output + Scratch | `measure` (med) | `measure` (min) | ns / tri (med) | `measure_welded` (med) | `weld` + `measure_welded` (med) |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].metrics
+        reps := cases[i].reps
+        in_b := u64(c.verts) * b_vert + u64(c.tris * 3usize) * b_idx
+        ws_b := u64(c.verts) * (b_res + b_sum) + u64(c.tris * 3usize) * b_side
+        m_med := median_per_call(cases[i].measure_ns.as_view(), reps)
+        m_min := min_per_call(cases[i].measure_ns.as_view(), reps)
+        w_med := median_per_call(cases[i].welded_ns.as_view(), reps)
+        wm_med := median_per_call(cases[i].weld_and_measure_ns.as_view(), reps)
+        print_str("| ")
+        print_u64(u64(c.m)); print_str("×"); print_u64(u64(c.n))
+        cell(); commas(u64(c.tris))
+        cell(); print_bytes(in_b)
+        cell(); print_bytes(ws_b)
+        cell(); print_duration(m_med)
+        cell(); print_duration(m_min)
+        cell(); fixed(m_med / f64(c.tris), 1u32); print_str(" ns")
+        cell(); print_duration(w_med)
+        cell(); print_duration(wm_med)
+        row_end()
+    }
+    println()
+}
+
+// ---- main ----
+
+func run(ns: view[]usize, rounds: usize) -> bool {
+    var cases: Vec[Case] = Vec[Case].new()
+    for n in ns {
+        match build_and_verify_case(n) {
+            Some(c) => cases.push(c)
+            None => return false
+        }
+    }
+    print_u64(u64(cases.len()))
+    print_str(" torus resolutions verified independently, ")
+    print_u64(u64(rounds))
+    line(" timed rounds.")
+    println()
+    if !measure_all(cases, rounds) { return false }
+    print_pointwise_table(cases.as_view())
+    print_zero_crossing_table(cases.as_view())
+    print_defect_table(cases.as_view())
+    print_triangulation_and_seam_table(cases.as_view())
+    print_cost_table(cases.as_view(), rounds > 0usize)
+    line("Every answer passed.")
+    return true
+}
+
+func usage() -> i32 {
+    line("usage: torus [smoke | ROUNDS]")
+    return 2i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    rounds := 21usize
+    smoke := false
+    if args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "smoke") {
+        smoke = true
+        rounds = 0usize
+    } else if args.len() == 2usize {
+        match str.parse_u64(args.as_view()[1usize].as_view()) {
+            Some(n) => if n <= 1000u64 { rounds = usize(n) } else { return usage() }
+            None => return usage()
+        }
+    } else if args.len() != 1usize {
+        return usage()
+    }
+    if smoke {
+        ns := [8usize, 16usize, 32usize]
+        if !run(ns, 0usize) { return 1i32 }
+        return 0i32
+    }
+    ns := [8usize, 16usize, 32usize, 64usize, 128usize, 256usize]
+    if !run(ns, rounds) { return 1i32 }
+    return 0i32
+}
