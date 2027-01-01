@@ -5805,3 +5805,48 @@ debug and release, including the mixed scalar and large field IR test.
 Both modes passed large_aggregates, out_large_result and the kawk corpus
 (562 macOS, 535 Linux, 27 Mac-only skips) plus buffered input and error
 cases. Go seed check and input hash passed. No M1 Pro run.
+
+## 2027-01-01 · Library callback visibility in the Go seed
+
+The mesh benchmark exposed a placement effect. Changing an untimed
+remainder in turn shifted a comparison function across an LLVM unit
+boundary. A library function value has a local adapter to supply source
+location arguments. Give its unit an available_externally copy of the
+short leaf body when necessary. Only its owner emits machine code for
+the symbol. Keep normal declarations in dev, debug, frame-preserving
+and source-debug builds. This change is specific to the Go backend.
+
+Compared 4bb6149a and candidate on the original benchmark and the
+equivalent turn rewrite documented in bench/mesh. Eight interleaved
+runs per binary, reversing order on alternate runs. Six rounds each,
+64 small and four large calls per sample, median thread CPU µs per
+call. Pinned Linux to CPU 2. Checked equal mesh and normal records,
+successful completion and the benchmark's internal checks.
+
+| Host and workload | Original | Rewritten |
+|---|---:|---:|
+| M4 Pro small weld | 46.64 → 31.37 | 30.83 → 31.32 |
+| M4 Pro large weld | 1313.94 → 1187.01 | 1177.19 → 1190.60 |
+| M4 Pro small edges | 488.89 → 407.46 | 520.62 → 405.84 |
+| M4 Pro large edges | 10472.11 → 8654.89 | 10485.05 → 8659.46 |
+| Linux small weld | 57.87 → 32.25 | 33.14 → 33.36 |
+| Linux large weld | 1818.30 → 1388.85 | 1391.28 → 1386.22 |
+| Linux small edges | 837.78 → 580.14 | 830.84 → 578.65 |
+| Linux large edges | 15292.65 → 10404.31 | 15194.98 → 10481.29 |
+
+Welding on the rewrite was already fast and occasionally slowed
+slightly. Smooth normals on the original moved 150.11 → 150.23 and
+2363.69 → 2364.03 on Mac, 245.10 → 244.76 and 3914.26 → 3909.32
+on Linux. Self-hosted normals remain a separate investigation.
+
+There is a compile cost. In 12 pairs after two warmups, release mesh
+builds rose 286.28 → 289.92 ms on Mac and 285.25 → 293.91 on Linux,
+losing every pair. Each binary passed the benchmark parser. The first
+krg attempt used a single source file and failed on missing project
+types. Rebuilt from the project directory, compared output with grep
+and got identical executable hashes across versions per host. Medians
+were 279.87 → 280.38 and 281.54 → 284.42 ms across the two hosts.
+
+Bootstrap with refreshed pin and the LLVM and native backend suites
+passed on both machines. Mac LLVM lint and focused race tests passed.
+No M1 Pro rerun.

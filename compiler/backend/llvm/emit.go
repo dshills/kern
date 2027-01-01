@@ -156,7 +156,7 @@ func emitWith(mod *ir.Module, opts Options) (*emitter, string, []error) {
 		if f.Intrinsic || f.Inlined && !opts.Record {
 			continue
 		}
-		e.function(f)
+		e.function(f, false)
 	}
 	if len(mod.Tests) > 0 {
 		e.testMain(mod)
@@ -797,7 +797,7 @@ func (e *emitter) retTypeOf(rets []resolve.Type) string {
 	return e.lty(&resolve.Tuple{Elems: rets})
 }
 
-func (e *emitter) function(f *ir.Func) {
+func (e *emitter) function(f *ir.Func, imported bool) {
 	if e.rec != nil {
 		e.rec.f, e.rec.b, e.rec.in = f, nil, nil
 		defer func() { e.rec.f, e.rec.b, e.rec.in = nil, nil, nil }()
@@ -999,6 +999,8 @@ func (e *emitter) function(f *ir.Func) {
 	}
 	linkage, attrs := "", ""
 	switch {
+	case imported:
+		linkage = "available_externally hidden "
 	case e.multiUnit:
 		if f.Extern == "" {
 			linkage = "hidden "
@@ -1031,7 +1033,11 @@ func (e *emitter) function(f *ir.Func) {
 		// its own frame, so the backtrace lists the calls as written
 		attrs += " noinline"
 	}
-	fmt.Fprintf(&e.sb, "define %s%s %s(%s)%s%s%s%s {\nentry:\n%s%s}\n\n", linkage, e.retType(f), e.symOf(f), strings.Join(ps, ", "), attrs, e.attrRef(), fe.marker(), dbgSuffix, entry, fe.body.String())
+	marker := ""
+	if !imported {
+		marker = fe.marker()
+	}
+	fmt.Fprintf(&e.sb, "define %s%s %s(%s)%s%s%s%s {\nentry:\n%s%s}\n\n", linkage, e.retType(f), e.symOf(f), strings.Join(ps, ", "), attrs, e.attrRef(), marker, dbgSuffix, entry, fe.body.String())
 }
 
 // locMagic opens a function's location marker (specs/native-trap-loc):

@@ -187,6 +187,7 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	}
 	var callCounts map[*ir.Func]map[*ir.Func]int
 	var sharedSmall map[*ir.Func]bool
+	var callbacks map[*ir.Func][]*ir.Func
 	if opts.Release {
 		callCounts = make(map[*ir.Func]map[*ir.Func]int, len(emitted))
 		totalCalls := make(map[*ir.Func]int, len(emitted))
@@ -194,6 +195,15 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 			var cm map[*ir.Func]int
 			for _, b := range f.Blocks {
 				for _, in := range b.Instrs {
+					if ref, ok := in.(*ir.FuncRef); ok && dev == nil && opts.Sources == nil && !opts.KeepFrames {
+						g := mod.Func(ref.Name)
+						if g != nil && fnWeight[g] > 0 && fnWeight[g] <= 64 && importableCallback(g) {
+							if callbacks == nil {
+								callbacks = make(map[*ir.Func][]*ir.Func)
+							}
+							callbacks[f] = append(callbacks[f], g)
+						}
+					}
 					c, ok := in.(*ir.Call)
 					if !ok || c.Fn != nil || c.Intrinsic != "" || c.Callee == "" {
 						continue
@@ -317,7 +327,7 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 				}
 				return
 			}
-			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc)
+			text, ue := emitSingleUnit(mod, opts, idx, active[idx], externs, allUser, globalFnLoc, callbacks)
 			if len(ue) > 0 {
 				unitErrs[idx] = ue
 				return
@@ -336,6 +346,26 @@ func emitUnitsEach(mod *ir.Module, opts Options, maxUnits int, fn func(idx, tota
 	return errs
 }
 
+// A library function value uses a local thunk that supplies its hidden
+// location arguments. Let LLVM inline short leaf callbacks through that
+// thunk regardless of which unit owns the definition. Exclude calls and
+// private constants so the copy has no additional symbol dependencies.
+func importableCallback(f *ir.Func) bool {
+	if !f.Library || f.Closure || f.Extern != "" || f.Cold || ir.ColdLibrary[baseName(f.Name)] {
+		return false
+	}
+	for _, b := range f.Blocks {
+		for _, in := range b.Instrs {
+			switch in.(type) {
+			case *ir.Load, *ir.Binary, *ir.Unary, *ir.Copy:
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func emitSingleUnit(
 	mod *ir.Module,
 	opts Options,
@@ -344,6 +374,7 @@ func emitSingleUnit(
 	externs []*ir.Func,
 	allUser []*ir.Func,
 	globalFnLoc map[string]int64,
+	callbacks map[*ir.Func][]*ir.Func,
 ) (string, []error) {
 	e := &emitter{
 		mod:         mod,
@@ -401,9 +432,25 @@ func emitSingleUnit(
 		e.unitFuncs[f] = true
 	}
 
+	// Register every copy before emitting any direct-call declarations.
+	var imports []*ir.Func
+	if len(callbacks) != 0 {
+		for _, f := range owned {
+			for _, g := range callbacks[f] {
+				if !e.unitFuncs[g] {
+					e.unitFuncs[g] = true
+					imports = append(imports, g)
+				}
+			}
+		}
+	}
+
 	// Emit owned functions.
 	for _, f := range owned {
-		e.function(f)
+		e.function(f, false)
+	}
+	for _, f := range imports {
+		e.function(f, true)
 	}
 
 	// Unit 0 owns the global fn_locs table, line tables, and main/testMain.

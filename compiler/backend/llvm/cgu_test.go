@@ -290,3 +290,65 @@ func TestCrossUnitReferences(t *testing.T) {
 		})
 	}
 }
+
+// Force the callback into its own unit. The local thunk needs an inlining
+// candidate, but only the owning unit may emit a linkable definition.
+func TestUnitLibraryCallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "callback.kern")
+	const src = `module main
+func before(a: u64, b: u64) -> bool { return a < b }
+func main() {
+    f := before
+    g := before
+    if f(1u64, 2u64) && g(2u64, 3u64) { println() }
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := source.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := resolve.Resolve([]*source.File{file})
+	if ds := check.Check(prog); len(prog.Diags)+len(ds) != 0 {
+		t.Fatalf("check: %v %v", prog.Diags, ds)
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 {
+		t.Fatal(ds)
+	}
+	f := mod.Func("main.before")
+	if f == nil {
+		t.Fatal("missing callback")
+	}
+	for _, tc := range []struct{ library, release, frames, want bool }{
+		{true, true, false, true},
+		{true, false, false, false},
+		{true, true, true, false},
+		{false, true, false, false},
+	} {
+		f.Library = tc.library
+		units, errs := llvm.EmitUnits(mod, llvm.Options{Triple: native.HostTriple(), Release: tc.release, KeepFrames: tc.frames}, len(mod.Funcs))
+		if len(errs) > 0 || len(units) < 2 {
+			t.Fatalf("units: %d %v", len(units), errs)
+		}
+		all := strings.Join(units, "\n")
+		const body = `define available_externally hidden i1 @"main.before"(`
+		if strings.Count(all, `define hidden i1 @"main.before"(`) != 1 || strings.Contains(units[0], body) != tc.want || strings.Count(all, body) > 1 {
+			t.Fatalf("unexpected callback linkage for %+v", tc)
+		}
+		if tc.want {
+			if strings.Contains(units[0], `declare hidden i1 @"main.before"(`) {
+				t.Fatal("duplicate callback declaration")
+			}
+			if _, err := exec.LookPath("clang"); err == nil {
+				cmd := exec.Command("clang", "-O2", "-x", "ir", "-c", "-", "-o", os.DevNull)
+				cmd.Stdin = strings.NewReader(units[0])
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+			}
+		}
+	}
+}
