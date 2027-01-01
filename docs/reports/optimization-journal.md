@@ -3526,3 +3526,41 @@ filesystem or a build of changed code. Linux used the array optimization
 on the earlier 0469fe79 snapshot. Host load and toolchains differ. The
 Mac observation supports using the JIT for rapid edits while retaining
 native testing for parity. It establishes no universal launch floor.
+
+### Linux runtime baseline and release literal placement
+
+Ran the self-hosted compiler at ae7c4eb on the Ryzen 7 9800X3D with
+`go run ./bench/harness -kern-bin "$PWD/kern42" -lang c,kern,go -runs 5`.
+One-minute load 0.16–0.71. Go 1.27.3, Clang 18.1.3 (the lock specifies
+23.1.4). The geometric mean of Kern/C throughput was about 1.49 over
+13 primary release rows using the rounded rates from all five interleaved
+rounds. Excluded alternate SIMD and failure variants. The lowest ratios
+were buffer pool 0.907 and hash table 0.934. Thread pool, lock-protected
+map and lock-free queue were 1.63, 2.28 and 1.77 times Go throughput.
+These are point estimates. This run did not include Blood or Rattle,
+and none of the three concurrency rows exercises std/sync.Channel.
+
+Integrated d7ca09e0 as ea42d929. Optimized builds can place elements
+of a large aggregate directly into a single-store local as evaluation
+proceeds. This shortens the lifetime of intermediate values in krg's
+option table. Two warmup pairs and 14 alternating clean release pairs
+on Linux, baseline ae7c4eb and the placement change. Each build ran
+on the same input with matching exit status, output and diagnostics.
+
+| Application | Median ms before → after | Faster pairs |
+| --- | ---: | ---: |
+| krg | 236.93 → 214.82 | 14/14 |
+| kawk | 323.37 → 307.35 | 12/14 |
+
+Both hosts passed 200 compiler tests, the literal fixture and trap
+twin in debug and release, and reported overflow at bytes 387–394
+for the failing fixture. Mac passed the isolated inventory (585/585)
+and focused code generation tests. The application smoke runs verify
+outputs, not a runtime speedup.
+
+The proposed channel change at 640af851 remains separate. Its first
+timed receive starts the clock after lock acquisition and registration,
+so initial contention no longer counts against the requested timeout.
+Preserve the original deadline before considering integration. The
+proposed linked JIT supervisor also needs independent protocol and
+isolation checks before it can replace any existing execution path.
