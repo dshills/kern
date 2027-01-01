@@ -2047,3 +2047,14 @@ tools/krg showed three helpers inlined 50, 36 and 14 times into main.
 Its body grew from 1,037 to 5,224 textual IR lines measured from define
 to the closing brace. This suggests measuring repeated aggregate calls
 in split builds before changing the inlining policy.
+
+Rejected an M4 scratch policy keeping long entry-block runs of calls
+returning the same aggregate out of line. It marked all 50 option
+constructors in krg. Whole-module optimized main grew to 5,424 IR lines.
+In three detailed split rounds its median function work went from 90.85
+to 99.17 ms, including 54.96 to 55.04 ms of code generation. Twelve
+alternating pairs after warmup moved release build medians from 211.03
+to 207.30 ms for krg (only four wins) and 200.43 to 199.17 ms for Forge
+(nine wins). Help output and status matched. The trial did not reduce
+the targeted work, so it stopped before runtime qualification. Inspect
+aggregate construction and cleanup costs next.
