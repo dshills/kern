@@ -83,7 +83,7 @@
   },
   {
    "name": "on the near plane",
-   "host": 2,
+   "host": 1,
    "clip": 1,
    "moved": 1,
    "forward": 1,
@@ -185,7 +185,7 @@
    "plane": 0.5,
    "offset": 0,
    "picks": 3969,
-   "host": 3404,
+   "host": 3969,
    "clip": 3969,
    "moved": 3969
   },
@@ -209,7 +209,7 @@
    "plane": 140,
    "offset": 0,
    "picks": 3969,
-   "host": 2776,
+   "host": 3969,
    "clip": 3969,
    "moved": 3969
   },

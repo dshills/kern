@@ -135,7 +135,7 @@ function cases() {
     for (const [name, answer] of Object.entries(got)) {
       const id = c[name] ?? c.see;
       // rounding decides for the others: planes() counts them
-      if (c.edge && name !== 'clip') continue;
+      if (c.edge && name !== 'clip' && name !== 'host') continue;
       expect(`${c.name}, ${name}`, answer, {id, instance: id && c.instance !== undefined ? c[name + 'Instance'] ?? c.instance : MISS});
     }
     view.dispose();
@@ -158,7 +158,7 @@ function planes() {
     const inside = depth >= LENS.near && depth <= LENS.far, row = {plane, offset: depth - plane, picks: points.length};
     for (const [name, list] of Object.entries({host, clip, moved})) {
       row[name] = list.filter(a => a.id).length;
-      if ((n || name === 'clip') && row[name] !== (inside ? points.length : 0)) wrong.push(`depth ${depth}: ${name} has ${row[name]} of ${points.length}`);
+      if ((n || name !== 'moved') && row[name] !== (inside ? points.length : 0)) wrong.push(`depth ${depth}: ${name} has ${row[name]} of ${points.length}`);
     }
     view.dispose();
     return row;

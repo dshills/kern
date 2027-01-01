@@ -67,6 +67,8 @@ or tap within four CSS pixels of press triggers one pick. Suppress picks
 during multi-touch. Coalesce to the latest pending pick per tick. Map
 through the canvas CSS rect. Use the nearest visible triangle in the last
 presented scene, breaking ties by smaller node then instance ID.
+Include both camera planes. Compare depth along the camera axis with the
+near and far limits, accounting for floating-point roundoff.
 [Raycaster](https://threejs.org/docs/pages/Raycaster.html) supplies the
 instance index. A miss has the pick flag and ID zero. Drop pending picks
 on loss or teardown. When the pick flag is clear,

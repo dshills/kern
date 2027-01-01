@@ -6,7 +6,7 @@ wasm32 give the same answers? This holds [`std/bvh`](../../../std/bvh.kern) to
 the host of [City Block Study](../../../examples/web-graphics/block-study/README.md)
 where that matters.
 
-**The bounded Kern picker agrees with the host except at exact plane boundaries.**
+**The bounded Kern picker agrees with the host including the tested plane boundaries.**
 All 7,524 sampled picks in loose
 triangles and in the city name the same object and instance.
 [`city_pick`](../wasm/pick.kern) of the wasm32 benchmark passes over backs, but
@@ -60,7 +60,7 @@ These are wrong, and the cases show each one failing:
 
 ## Results
 
-With three 0.188.0 and Node 22.23.4. Numbers are the meshes of a case, `#` an
+With three 0.188.0 and Node 26.15.1. Numbers are the meshes of a case, `#` an
 instance, and `-` nothing. What each picker must answer was worked out by hand
 in [cases.mjs](cases.mjs).
 
@@ -74,7 +74,7 @@ in [cases.mjs](cases.mjs).
 | corner: depth 130, distance 154 | 1 | 1 | 1 | 1 | 1 | - | 1 |
 | a wall through the near plane, where it is cut | 2 | 2 | 2 | 1 | - | 2 | 2 |
 | the same wall, where it is left | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
-| on the near plane | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
+| on the near plane | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 | on the far plane | 1 | 1 | 1 | 1 | 1 | - | 1 |
 | a back, a building behind | 2 | 2 | 2 | 2 | 2 | 2 | 1 |
 | a back, nothing behind | - | - | - | - | - | - | 1 |
@@ -87,10 +87,10 @@ in [cases.mjs](cases.mjs).
 | Square at depth | Picks | Host | clip_pick | Moved origin |
 | --- | ---: | ---: | ---: | ---: |
 | 0.5, one f32 less | 3,969 | 0 | 0 | 0 |
-| 0.5, exactly | 3,969 | 3,404 | 3,969 | 3,969 |
+| 0.5, exactly | 3,969 | 3,969 | 3,969 | 3,969 |
 | 0.5, one f32 more | 3,969 | 3,969 | 3,969 | 3,969 |
 | 140, one f32 less | 3,969 | 3,969 | 3,969 | 3,969 |
-| 140, exactly | 3,969 | 2,776 | 3,969 | 3,969 |
+| 140, exactly | 3,969 | 3,969 | 3,969 | 3,969 |
 | 140, one f32 more | 3,969 | 0 | 0 | 0 |
 
 | Other answer than the host | Picks | Host hit | clip_pick | Moved origin | From the eye | Dropped after | By distance |
@@ -115,11 +115,11 @@ mean another object or instance, not another triangle. Debug and release builds 
 
 ## Limits
 
-- **Exactly on a plane the two differ.** Both mean to include it, but the host
-  compares two rounded distances, and misses 14% of the picks on a square at
-  the near plane and 30% at the far one. Kern compares depths and keeps them
-  all there. One f32 to either side, all agree. A tilted camera rounds in Kern
-  as well.
+- **Precision near the eye.** Both pickers include the camera planes. The host
+  now keeps all 3,969 hits on each test square, up from 3,404 near and 2,776
+  far. At extreme camera offsets, subtracting the eye can lose a whole f32
+  step of depth. The host keeps strict ray limits there, so an exact boundary
+  hit can still be lost. Oversized triangles can also magnify rounding errors.
 - **Nothing was drawn.** The host's pick stands for the picture here. Whether
   the GPU shows a pixel on a plane was not looked at.
 - **One `Facing` holds for a whole tree.** The scene protocol's materials all

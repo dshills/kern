@@ -244,9 +244,15 @@ export function createSceneView(assets = new Map()) {
     ray.setFromCamera({x, y}, camera);
     ray.layers.mask = camera.layers.mask;
     // Camera clipping planes measure axial depth, ray hits measure distance.
+    // The ray's limits are a little loose: they only save work. Rounded limits
+    // would lose hits exactly on a plane, so depths are compared below.
     const cosine = ray.ray.direction.dot(camera.getWorldDirection(new T.Vector3()));
-    ray.near = camera.near / cosine;
-    ray.far = camera.far / cosine;
+    const eye = ray.ray.origin.length();
+    // Keep strict distance limits when even a single f32 step at the
+    // plane is comparable to the error from subtracting the eye position.
+    const floor = 8 * Number.EPSILON * eye;
+    ray.near = camera.near * (floor >= camera.near * 2**-25 ? 1 : 1 - 2**-24) / cosine;
+    ray.far = camera.far * (floor >= camera.far * 2**-25 ? 1 : 1 + 2**-24) / cosine;
     const candidates = [];
     scene.traverseVisible(node => {
       if (pickIds.has(node) && node.material.visible !== false) candidates.push(node);
@@ -255,6 +261,12 @@ export function createSceneView(assets = new Map()) {
     for (const hit of ray.intersectObjects(candidates, false)) {
       if (hit.distance > nearest) break;
       if (Array.isArray(hit.object.material) && !hit.object.material[hit.face.materialIndex].visible) continue;
+      // Both planes are inclusive. Forgive the f64 roundoff of a hit, measured
+      // at under 5 units of this scale unless a triangle dwarfs its depth, but
+      // no more than half an f32 step of the plane.
+      const depth = hit.distance * cosine, roundoff = 8 * Number.EPSILON * (eye + hit.distance);
+      if (camera.near - depth > Math.min(roundoff, camera.near * 2**-25)) continue;
+      if (depth - camera.far > Math.min(roundoff, camera.far * 2**-25)) continue;
       const id = pickIds.get(hit.object), instance = hit.instanceId ?? 0xffffffff;
       if (hit.distance === nearest && (id > result.id || id === result.id && instance >= result.instance)) continue;
       nearest = hit.distance;

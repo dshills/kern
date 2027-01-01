@@ -23,10 +23,9 @@ class Comparison(unittest.TestCase):
             report, wrong = clipping.run(Path(tmp), None, three, smoke=True)
         self.assertEqual(wrong, [])
         kept = json.loads((HERE / "results.json").read_text())
-        # The host can round either way on a plane. Check the case list
-        # and the bounded picker here. cases.mjs supplies the other oracles.
+        # Check both bounded pickers. Other methods may round differently.
         def bounded(rows):
-            return [(row["name"], row["clip"]) for row in rows]
+            return [(row["name"], row["host"], row["clip"]) for row in rows]
         self.assertEqual(bounded(report["cases"]), bounded(kept["cases"]))
 
 
