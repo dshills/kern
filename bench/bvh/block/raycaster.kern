@@ -1,0 +1,100 @@
+// Answers the picks of raycaster.mjs with std/bvh. raycaster.py builds it as
+// one module with block.kern and ../picking.kern, whose mains it renames.
+//
+//     raycaster CITY RAYS
+//
+// CITY is the file of extract.mjs and RAYS that of raycaster.mjs: eight
+// floats for each ray, the last two being the limits of t. It prints one
+// line for each ray and then done. A line is two answers, each "- -" or
+//
+//     TRIANGLE T
+//
+// The first is the nearest hit on either side of a triangle, as
+// Bvh.nearest gives it, and the word back after it if that is a back. The
+// second is the nearest hit on a front, where the first is a back.
+module picking
+import "std/bvh"
+import "std/io"
+import "std/spatial"
+import "std/str"
+
+// nearest_front tests every triangle, and passes over hits from behind.
+func nearest_front(triangles: view[]bvh.Triangle, box: spatial.Aabb, ray: spatial.Ray, limits: spatial.Interval) -> Option[bvh.Hit] {
+    probe := bvh.Probe.aim(ray, box)
+    var best: bvh.Hit = bvh.Hit { triangle: 0usize, t: bvh.infinity, a: 0.0f64, b: 0.0f64, c: 0.0f64, front: false }
+    for triangle in triangles {
+        match probe.meet(triangle) {
+            // later triangles have higher numbers, so < keeps the lowest
+            Some(hit) => { if hit.front && hit.t >= limits.start && hit.t <= limits.end && hit.t < best.t { best = hit } }
+            None => { }
+        }
+    }
+    if best.front { return Some(best) }
+    return None
+}
+
+func push_hit(line: edit[str.String], found: Option[bvh.Hit]) {
+    match found {
+        Some(hit) => {
+            line.push_u64(u64(hit.triangle))
+            line.push_str(" ")
+            line.push_f64(hit.t)
+        }
+        None => { line.push_str("- -") }
+    }
+}
+
+func answer(city: view[City], bytes: view[]u8) -> i32 {
+    if len(bytes) == 0usize || len(bytes) % 64usize != 0usize { return fail("not a file of rays") }
+    triangles := Vec[bvh.Triangle].new()
+    for i in 0usize..city.mesh.len() { triangles.push(city.mesh.triangle(i)) }
+    box := box_of(city.mesh)
+    match bvh.Bvh.build(city.mesh.positions.as_view(), city.mesh.indices.as_view()) {
+        Ok(tree) => {
+            var words: Words = Words.new()
+            for i in 0usize..len(bytes) / 64usize {
+                origin := words.vec3(bytes)
+                ray := spatial.Ray { origin: origin, direction: words.vec3(bytes) }
+                start := words.float(bytes)
+                limits := spatial.Interval { start: start, end: words.float(bytes) }
+                found := tree.nearest(ray, limits)
+                line := str.String.new()
+                push_hit(line, found)
+                match found {
+                    Some(hit) => {
+                        if !hit.front {
+                            line.push_str(" back ")
+                            push_hit(line, nearest_front(triangles.as_view(), box, ray, limits))
+                        }
+                    }
+                    None => { }
+                }
+                print_str(line.as_view())
+                println()
+            }
+        }
+        Err(e) => return fail("the build failed")
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 3usize { return fail("usage: raycaster CITY RAYS") }
+    match io.read_file(args.as_view()[1usize].as_view()) {
+        Ok(city_bytes) => {
+            match read_city(city_bytes.as_view()) {
+                Some(city) => {
+                    match io.read_file(args.as_view()[2usize].as_view()) {
+                        Ok(bytes) => return answer(city, bytes.as_view())
+                        Err(e) => return fail("the rays cannot be read")
+                    }
+                }
+                None => return fail("not a city file")
+            }
+        }
+        Err(e) => return fail("the city cannot be read")
+    }
+}

@@ -78,7 +78,8 @@ is missing. Any failure stops the run with exit status 1.
 
 The scan shares the tree's triangle test, so this cannot find an error in that
 test; [`tests/bvh_test.go`](../../../tests/bvh_test.go) does. The rays follow
-the formula of Three.js' `Raycaster` but were not compared with its picks.
+the formula of Three.js' `Raycaster`. The optional comparison
+[below](#the-same-picks-in-threejs) holds both to Three.js itself.
 
 ## Results
 
@@ -166,3 +167,124 @@ the thing to try then.
 - Turning the city lengthens the diagonal of its box, so slightly fewer
   triangles count as long there, and its aimed rays are another draw.
 - The demo itself does not use `std/bvh`. Its host picks with Three.js.
+
+## The same picks in Three.js
+
+[raycaster.py](raycaster.py) asks whether `std/bvh` picks what the demo's host
+picks. It is optional and separate: nothing above needs it. It needs the
+`three` package that the web graphics host uses, in the same version:
+
+```sh
+npm --prefix examples/web-graphics ci
+python3 bench/bvh/block/raycaster.py              # under a minute
+python3 bench/bvh/block/raycaster.py --three DIR  # a package elsewhere
+```
+
+It opens no browser or server. `-o`, `--show` and `--kern` work as above.
+
+**The host ignores back faces, while `Bvh.nearest` accepts both sides.**
+After matching that rule, the two implementations picked different objects
+on 3 of 2,253 hits at random flight pixels. All three involved overlapping
+surfaces. Across all 12,800 picks, every difference fell into one of the
+categories below. Where both hit the same triangle, depths agreed within
+2e-12 scene units.
+
+[raycaster.mjs](raycaster.mjs) runs the demo in the host's own
+[view](../../../examples/web-graphics/scene-view.mjs), so the geometry, the
+instance matrices and the camera are those of the page. For each place in the
+picture it takes the answer of the view's `pick`, and repeats the query with a
+`Raycaster` to learn the triangle and its depth, with backs ignored as in the
+host and again with both sides. [raycaster.kern](raycaster.kern) answers with
+`std/bvh`, on the mesh of the benchmark, whose corners must equal the scene's
+to the last bit. Every query runs twice: with the very ray of the `Raycaster`,
+and with the ray of the benchmark's formula.
+
+| Picks | Choice |
+| --- | --- |
+| picture, pointer | the benchmark's own rays, in the 16 views of the flight |
+| pixels | 256 whole pixels at random in each of those views |
+| seams | 256 corners and middles of edges of triangles seen there, the places most likely to differ |
+| below ground | all four kinds, 640 picks, looking up from under the streets |
+| inside a wall, deep inside | likewise from 0.5 and 2 beyond a wall |
+| against a wall | likewise from 0.3 before one, which the near plane at 0.5 cuts away |
+
+The run checks all four sample counts in each view. It also fails if a
+difference falls outside these categories:
+
+- **Seam.** Equal depth, and the ray is on an edge of both triangles.
+- **Overlap.** Equal depth on two surfaces that coincide.
+- **Edge.** Only one of the two hit the nearer triangle, and the ray is on its
+  edge. The other saw past it.
+- **Clip.** The nearer hit is at the near or the far plane.
+
+*Equal* and *on* mean within 1e-9. The largest distances found were 4e-14 from
+an edge and 3e-13 in depth on overlaps. A pixel covers about 0.02.
+
+With three 0.188.0, Node 22.23.4 and `std/bvh` at `ee3f50d0`:
+
+| Two-sided, the same ray | Picks | Hit | Same triangle | Seam | Overlap | Edge | Clip | Unexplained |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| picture | 1,024 | 554 | 528 | 0 | 26 | 0 | 0 | 0 |
+| pointer | 1,024 | 1,024 | 976 | 0 | 48 | 0 | 0 | 0 |
+| pixels | 4,096 | 2,253 | 2,118 | 0 | 135 | 0 | 0 | 0 |
+| seams | 4,096 | 4,066 | 3,762 | 45 | 254 | 5 | 0 | 0 |
+| below ground | 640 | 640 | 640 | 0 | 0 | 0 | 0 | 0 |
+| inside a wall | 640 | 640 | 640 | 0 | 0 | 0 | 0 | 0 |
+| deep inside | 640 | 640 | 579 | 6 | 55 | 0 | 0 | 0 |
+| against a wall | 640 | 631 | 623 | 1 | 7 | 0 | 0 | 0 |
+
+| Two-sided, each its own ray | Picks | Hit | Same triangle | Seam | Overlap | Edge | Clip | Unexplained |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| picture | 1,024 | 554 | 519 | 0 | 35 | 0 | 0 | 0 |
+| pointer | 1,024 | 1,024 | 967 | 0 | 57 | 0 | 0 | 0 |
+| pixels | 4,096 | 2,253 | 2,099 | 0 | 154 | 0 | 0 | 0 |
+| seams | 4,096 | 4,066 | 2,764 | 741 | 320 | 257 | 0 | 0 |
+| below ground | 640 | 640 | 640 | 0 | 0 | 0 | 0 | 0 |
+| inside a wall | 640 | 640 | 640 | 0 | 0 | 0 | 0 | 0 |
+| deep inside | 640 | 640 | 514 | 58 | 64 | 4 | 0 | 0 |
+| against a wall | 640 | 631 | 614 | 3 | 14 | 2 | 0 | 0 |
+
+| Against the host | Picks | Host hit | Back first | and a front behind | Same triangle | Seam | Overlap | Edge | Clip | Unexplained | Other object |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| picture | 1,024 | 554 | 0 | 0 | 519 | 0 | 35 | 0 | 0 | 0 | 0 |
+| pointer | 1,024 | 1,024 | 0 | 0 | 967 | 0 | 57 | 0 | 0 | 0 | 0 |
+| pixels | 4,096 | 2,253 | 4 | 4 | 2,099 | 0 | 154 | 0 | 0 | 0 | 3 |
+| seams | 4,096 | 4,064 | 24 | 22 | 2,768 | 737 | 322 | 255 | 0 | 0 | 285 |
+| below ground | 640 | 544 | 640 | 544 | 415 | 79 | 17 | 35 | 0 | 0 | 30 |
+| inside a wall | 640 | 604 | 509 | 473 | 549 | 29 | 16 | 10 | 0 | 0 | 12 |
+| deep inside | 640 | 640 | 70 | 70 | 521 | 58 | 57 | 4 | 0 | 0 | 0 |
+| against a wall | 640 | 615 | 442 | 426 | 579 | 11 | 20 | 7 | 0 | 0 | 10 |
+
+*Hit* is Three.js' count. The last table uses the benchmark's rays. *Back
+first* counts picks where `Bvh.nearest` answers with a back, and the columns
+after it compare the nearest front instead. *Other object* is where the object
+or the instance then differs. [Every count](raycaster.json)
+
+What stands out:
+
+- **Seams and edges need aiming.** No pick at a pixel of the flight met
+  one. Where the rays were aimed at them, two rays that differ by 2e-15
+  radians fall on different sides. With the very same ray only 5 of 4,096
+  disagree about being on the nearer triangle. Exact arithmetic sides with
+  `std/bvh` in three of these and with Three.js in two, so neither is the
+  better judge.
+- **Overlaps are the city's.** In about 1 hit in 15 two surfaces of the city
+  coincide, mostly within one object, and rounding picks one. At pixels it
+  changed the object in 3 of 2,253 hits. The host would pick the lower ID, but only when
+  its distances are equal to the last bit.
+- **Backs are rare from outside.** They came first in 4 of 2,253 hits at
+  pixels. All four are shadows, which the demo draws 0.005 in front of a wall,
+  seen from behind past the wall's corner. From inside a building, below
+  ground or with the near plane through a wall they are common, and there the
+  host looks through the wall.
+- **Matching the host takes a loop or another mesh.** `Hit.front` tells a
+  back, but `nearest` cannot be told to skip it. raycaster.kern tests every
+  triangle then. An application could search again from just beyond the back,
+  at the risk of passing over a front at the same depth.
+
+Both programs use the triangle test of Woop, Benthin and Wald, written
+separately. Three.js runs it on each instance in its own space, after tests
+of a sphere and a box. So this checks the code, the rays and the transforms
+independently, but not that method. All objects here are opaque and have one
+material, and no instance is mirrored. Other scenes and the browser's own
+events were not tried.

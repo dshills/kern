@@ -1,0 +1,527 @@
+{
+ "revision": "ee3f50d056faee6441a415b63689e412b09fd940",
+ "sources_sha256": {
+  "std/bvh.kern": "a5c84af22ba1b795affe03d7b8f3479dd8304b8a52ae7aef8c8f9097540d4f8c",
+  "examples/web-graphics/scene-view.mjs": "157f12be59f243b3c6c871f4e7b4a2b221206fde1c9f1f976a10dbbe3eab2f04",
+  "bench/bvh/block/extract.mjs": "2e06edb1604bc2a9e710fe3e2b8995ee29e43bbb864e8a78a0ddc1a2feade14d",
+  "bench/bvh/block/raycaster.mjs": "c34f892c67ddf71a03881715958c239a349c8ce108913c3c9d28291bae91114e",
+  "bench/bvh/block/raycaster.kern": "bf47f2546886b87e379f8a1f1988894b7145f946fada0ffb784cdf4e94959ccf"
+ },
+ "three": "0.188.0",
+ "node": "v22.23.4",
+ "city": {
+  "wasm_sha256": "07d38ccb7d9ff7c5b1c03ace4a1a8dc52fac8c22767a813c20f60b83a983cead",
+  "data_sha256": "58022a9c48ddb7e62dcb827ab6056563caee72b237d6786e889a38368d94633a",
+  "triangles": 211774,
+  "positions": 434542,
+  "meshes": 53,
+  "instances": 67,
+  "width": 1440,
+  "height": 900,
+  "views": 16,
+  "rays": 1024,
+  "near": 0.5,
+  "far": 140
+ },
+ "rows": {
+  "same both picture": {
+   "picks": 1024,
+   "hits": 554,
+   "kinds": {
+    "none": 470,
+    "same": 528,
+    "seam": 0,
+    "overlap": 26,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both pointer": {
+   "picks": 1024,
+   "hits": 1024,
+   "kinds": {
+    "none": 0,
+    "same": 976,
+    "seam": 0,
+    "overlap": 48,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both pixels": {
+   "picks": 4096,
+   "hits": 2253,
+   "kinds": {
+    "none": 1843,
+    "same": 2118,
+    "seam": 0,
+    "overlap": 135,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both seams": {
+   "picks": 4096,
+   "hits": 4066,
+   "kinds": {
+    "none": 30,
+    "same": 3762,
+    "seam": 45,
+    "overlap": 254,
+    "edge": 5,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both below": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 640,
+    "seam": 0,
+    "overlap": 0,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both inside": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 640,
+    "seam": 0,
+    "overlap": 0,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both deep": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 579,
+    "seam": 6,
+    "overlap": 55,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same both cut": {
+   "picks": 640,
+   "hits": 631,
+   "kinds": {
+    "none": 9,
+    "same": 623,
+    "seam": 1,
+    "overlap": 7,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same front picture": {
+   "picks": 1024,
+   "hits": 554,
+   "kinds": {
+    "none": 470,
+    "same": 528,
+    "seam": 0,
+    "overlap": 26,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same front pointer": {
+   "picks": 1024,
+   "hits": 1024,
+   "kinds": {
+    "none": 0,
+    "same": 976,
+    "seam": 0,
+    "overlap": 48,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same front pixels": {
+   "picks": 4096,
+   "hits": 2253,
+   "kinds": {
+    "none": 1843,
+    "same": 2119,
+    "seam": 0,
+    "overlap": 134,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 2
+  },
+  "same front seams": {
+   "picks": 4096,
+   "hits": 4064,
+   "kinds": {
+    "none": 32,
+    "same": 3769,
+    "seam": 34,
+    "overlap": 256,
+    "edge": 5,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 30
+  },
+  "same front below": {
+   "picks": 640,
+   "hits": 544,
+   "kinds": {
+    "none": 96,
+    "same": 522,
+    "seam": 7,
+    "overlap": 14,
+    "edge": 1,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 3
+  },
+  "same front inside": {
+   "picks": 640,
+   "hits": 604,
+   "kinds": {
+    "none": 36,
+    "same": 588,
+    "seam": 5,
+    "overlap": 11,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 1
+  },
+  "same front deep": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 586,
+    "seam": 6,
+    "overlap": 48,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "same front cut": {
+   "picks": 640,
+   "hits": 615,
+   "kinds": {
+    "none": 25,
+    "same": 600,
+    "seam": 1,
+    "overlap": 14,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both picture": {
+   "picks": 1024,
+   "hits": 554,
+   "kinds": {
+    "none": 470,
+    "same": 519,
+    "seam": 0,
+    "overlap": 35,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both pointer": {
+   "picks": 1024,
+   "hits": 1024,
+   "kinds": {
+    "none": 0,
+    "same": 967,
+    "seam": 0,
+    "overlap": 57,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both pixels": {
+   "picks": 4096,
+   "hits": 2253,
+   "kinds": {
+    "none": 1843,
+    "same": 2099,
+    "seam": 0,
+    "overlap": 154,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both seams": {
+   "picks": 4096,
+   "hits": 4066,
+   "kinds": {
+    "none": 14,
+    "same": 2764,
+    "seam": 741,
+    "overlap": 320,
+    "edge": 257,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both below": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 640,
+    "seam": 0,
+    "overlap": 0,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both inside": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 640,
+    "seam": 0,
+    "overlap": 0,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both deep": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 514,
+    "seam": 58,
+    "overlap": 64,
+    "edge": 4,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own both cut": {
+   "picks": 640,
+   "hits": 631,
+   "kinds": {
+    "none": 7,
+    "same": 614,
+    "seam": 3,
+    "overlap": 14,
+    "edge": 2,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own front picture": {
+   "picks": 1024,
+   "hits": 554,
+   "kinds": {
+    "none": 470,
+    "same": 519,
+    "seam": 0,
+    "overlap": 35,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own front pointer": {
+   "picks": 1024,
+   "hits": 1024,
+   "kinds": {
+    "none": 0,
+    "same": 967,
+    "seam": 0,
+    "overlap": 57,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own front pixels": {
+   "picks": 4096,
+   "hits": 2253,
+   "kinds": {
+    "none": 1843,
+    "same": 2099,
+    "seam": 0,
+    "overlap": 154,
+    "edge": 0,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 3
+  },
+  "own front seams": {
+   "picks": 4096,
+   "hits": 4064,
+   "kinds": {
+    "none": 14,
+    "same": 2768,
+    "seam": 737,
+    "overlap": 322,
+    "edge": 255,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 285
+  },
+  "own front below": {
+   "picks": 640,
+   "hits": 544,
+   "kinds": {
+    "none": 94,
+    "same": 415,
+    "seam": 79,
+    "overlap": 17,
+    "edge": 35,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 30
+  },
+  "own front inside": {
+   "picks": 640,
+   "hits": 604,
+   "kinds": {
+    "none": 36,
+    "same": 549,
+    "seam": 29,
+    "overlap": 16,
+    "edge": 10,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 12
+  },
+  "own front deep": {
+   "picks": 640,
+   "hits": 640,
+   "kinds": {
+    "none": 0,
+    "same": 521,
+    "seam": 58,
+    "overlap": 57,
+    "edge": 4,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 0
+  },
+  "own front cut": {
+   "picks": 640,
+   "hits": 615,
+   "kinds": {
+    "none": 23,
+    "same": 579,
+    "seam": 11,
+    "overlap": 20,
+    "edge": 7,
+    "clip": 0,
+    "unexplained": 0
+   },
+   "objects": 10
+  }
+ },
+ "worst": {
+  "none": 0.0,
+  "turn": 1.9828373394977857e-15,
+  "origin": 0.0,
+  "same": 1.9113599591946695e-12,
+  "overlap": 2.7711166694643907e-13,
+  "edge": 2.1316282072803006e-14,
+  "seam": 3.730349362740526e-14
+ },
+ "unexplained": [],
+ "edges": {
+  "kern hit": 1,
+  "kern miss": 1,
+  "three hit": 1,
+  "three miss": 2
+ },
+ "backs": {
+  "picture": 0,
+  "pointer": 0,
+  "pixels": 4,
+  "seams": 24,
+  "below": 640,
+  "inside": 509,
+  "deep": 70,
+  "cut": 442
+ },
+ "behind": {
+  "picture": 0,
+  "pointer": 0,
+  "pixels": 4,
+  "seams": 22,
+  "below": 544,
+  "inside": 473,
+  "deep": 70,
+  "cut": 426
+ },
+ "back_objects": {
+  "300": 9,
+  "321": 1,
+  "387": 1,
+  "331": 2,
+  "330": 1,
+  "354": 3,
+  "381": 1,
+  "364": 2,
+  "310": 4,
+  "311": 1,
+  "360": 1,
+  "324": 1,
+  "325": 1
+ }
+}
