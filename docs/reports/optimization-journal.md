@@ -4364,3 +4364,39 @@ repair, a valid Box instantiation and a later caller change.
 The local Go checker accepted selfhost/main.kern. Both hosts passed
 byte-identical compiler rebuilds, 205 debug and release compiler tests,
 and the development, checked loop, checked sum and zero resize groups.
+
+## 2027-01-01 · Roll back only temporary types
+
+The development checker interns temporary types while checking a body.
+It rebuilt the entire lookup table if the edit added even one type.
+Remove the temporary entries in reverse order instead. Growth reinserts
+in increasing ID order, so no older probe chain can depend on a later
+entry. The arena and the original type IDs survive unchanged.
+
+Added a local array type edit to bench/dev/selfhost_check_edits.py.
+24 alternating pairs against f932bebb, medians in ms. All diagnostics
+matched through edits and reversions.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 0.151 → 0.142 | 0.378 → 0.368 |
+| Forge | 0.111 → 0.109 | 0.324 → 0.314 |
+| kcache | 0.228 → 0.224 | 0.407 → 0.405 |
+| Compiler | 0.480 → 0.377 | 1.290 → 1.256 |
+
+Compiler local types improved in 24/24 Linux and 14/24 Mac pairs.
+This targets body edits. The Linux helper median stayed at 5.83 ms.
+Mac standalone additions moved 7.09 → 7.22 ms (9/24 wins).
+
+A separate trial sized the type arena and table from declaration counts.
+In 24 pairs fresh compiler checks moved 88.57 → 87.56 ms on Linux
+and 82.32 → 82.86 ms on M4. Peak RSS rose slightly on both. Rejected
+the estimate. A scratch profile of 16 compiler additions and reversions
+put the median resolution walk at 1.01 ms Linux and 1.57 ms M4, and
+signature collection at 1.44 and 1.60 ms. Those are the larger remaining
+costs of changing declarations.
+
+Both machines passed byte-identical compiler rebuilds, 205 debug and
+release compiler tests, and the Go dev, checked loops, checked sum and
+vector resize groups. Added collision wraparound, growth, repeated ID
+reuse and failed edits followed by repairs compared with fresh checks.

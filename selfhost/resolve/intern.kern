@@ -35,7 +35,7 @@ impl Typing {
     func intern(edit self, tag: usize, key: usize, a: usize, b: usize) -> usize {
         ty := Ty { tag: tag, key: key, a: a, b: b }
         id := self.arena.len()
-        // No deletion or tombstones. Keep at least half the slots free.
+        // Keep at least half the slots free. Only a suffix can be removed.
         if id - (UNIT + 1usize) >= self.type_slots.len() / 2usize { self.grow_types() }
         slot := self.type_slot(ty)
         found := self.type_slots.as_view()[slot]
@@ -47,13 +47,15 @@ impl Typing {
 
     func truncate_types(edit self, keep: usize) {
         if self.arena.len() <= keep { return }
-        self.arena.resize(keep, zero[Ty]())
-        size := self.type_slots.len()
-        self.type_slots.clear()
-        self.type_slots.resize(size, 0usize)
-        for id in (UNIT + 1usize)..self.arena.len() {
+        // Growth reinserts in ID order too. A retained type never probes
+        // past a later insertion, so removing newest first leaves every
+        // remaining probe chain intact, including chains that wrap.
+        id := self.arena.len()
+        while id > keep {
+            id = id - 1usize
             slot := self.type_slot(self.arena.as_view()[id])
-            with cell := self.type_slots.at(slot) { cell = id }
+            with cell := self.type_slots.at(slot) { cell = 0usize }
         }
+        self.arena.resize(keep, zero[Ty]())
     }
 }

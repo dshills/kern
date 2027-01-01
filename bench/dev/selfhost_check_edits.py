@@ -39,6 +39,7 @@ def edits(source, marker):
         "comment": (True, lambda i: insert(at, f"// Note {i}.\n")),
         "syntax": (False, lambda i: insert(body, f"    probe := := {i}usize\n")),
         "body": (True, lambda i: insert(body, f"    probe := {i}usize\n")),
+        "local_type": (True, lambda i: insert(body, f"    var probe: [{i}]u8 = zero()\n")),
         "function": (True, lambda i: insert(at, f"func probe_{i}() {{}}\n\n")),
     }
 

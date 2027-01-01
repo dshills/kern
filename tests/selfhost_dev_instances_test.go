@@ -175,3 +175,27 @@ func TestSelfhostDevGenericHelperExtraction(t *testing.T) {
 	check(copying, 2)
 	check(original, 0)
 }
+
+// Every request interns a different local type. Failed edits must discard
+// those types too, without disturbing the declarations in the snapshot.
+func TestSelfhostDevTypeRollback(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	dev := nativeDev(t, dir, "--stdio", "app.kern")
+	check := func(n, m, status int) {
+		t.Helper()
+		write("app.kern", fmt.Sprintf(`module app
+func probe() { var a: [%d]u8 = zero(); var b: [%d]u8 = a }
+`, n, m))
+		r := dev("check")
+		ref := run(status, &diag.CheckResult{}, "check", "app.kern")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, ref) {
+			t.Fatalf("array lengths %d and %d: session %+v, clean %+v", n, m, r.Diagnostics, ref)
+		}
+	}
+	check(4, 4, 0)
+	for i := 100; i < 108; i++ {
+		check(i, i+1, 2)
+		check(i, i, 0)
+	}
+	check(4, 4, 0)
+}
