@@ -158,6 +158,9 @@
 /aba/ "ababababa" next => (0,3) (4,7) then None None
 /[0-9]+/ "a12b345c6" next => (1,3) (4,7) (8,9) then None None
 /a|ab/ "abaab" next => (0,2) (2,3) (3,5) then None None
+/\xc3\xa9+/ "\xc3\xa9\xc3\xa9" next => (0,2) (2,4) then None None
+/(\xc3\xa9)+/ "\xc3\xa9\xc3\xa9" next => (0,4) then None None
+/x*/ "\xc3\xa9" next => (0,0) (1,1) (2,2) then None None
 /z/ "abc" next => then None None
 /a/ "" next => then None None
 /a*/ "" next => (0,0) then None None

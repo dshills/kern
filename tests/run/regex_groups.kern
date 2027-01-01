@@ -600,6 +600,11 @@ func main() -> i32 {
     each(sc, "aba", "ababababa")
     each(sc, "[0-9]+", "a12b345c6")
     each(sc, "a|ab", "abaab")
+    // R6, section 4. An operator repeats the last byte of an unparenthesized
+    // multi-byte character, and an empty match can fall inside one.
+    each(sc, "\xc3\xa9+", "\xc3\xa9\xc3\xa9")
+    each(sc, "(\xc3\xa9)+", "\xc3\xa9\xc3\xa9")
+    each(sc, "x*", "\xc3\xa9")
     // no match, and an empty text
     each(sc, "z", "abc")
     each(sc, "a", "")

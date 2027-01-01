@@ -46,6 +46,10 @@ func main() -> i32 {
 - It matches **bytes**. `.` is one byte, the named classes are ASCII's,
   and `ignore_case` folds ASCII letters only. UTF-8 text can be searched
   for UTF-8 literals; a class does not match a multi-byte character.
+  In `é+`, the `+` repeats only the last byte of `é`. On `éé`, this gives
+  two matches, (0,2) and (2,4). Grouping the bytes as `(é)+` gives one
+  match, (0,4). Empty matches can fall inside a character. For example,
+  `x*` on `é` yields (0,0), (1,1) and (2,2).
 - **Groups do not follow POSIX's subexpression rule.** The whole match is
   leftmost-longest; among the ways of matching exactly that stretch, the
   groups are those of the first a backtracking search would find
