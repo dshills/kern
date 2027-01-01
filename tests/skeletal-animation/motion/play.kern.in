@@ -29,6 +29,10 @@ func exercise() -> Result[i32, motion.Error] {
             if mixed[0].translation.z != 4.0f64 || mixed[1].translation.y != 2.5f64 { return Ok(92i32) }
         }
     }
+    // The reverse phase lies halfway between 0.75 and its predecessor.
+    // The exact key above selects the new step, this sample still holds the old one.
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, -0.25000000000000006f64, true, false, b)?
+    if b[1].translation.y != 2.0f64 { return Ok(26i32) }
     motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 1.0f64, false, false, a)?
     if a[0].translation.z != 2.0f64 || a[0].rotation.z != 1.0f64 || a[1].translation.y != 3.0f64 { return Ok(4i32) }
     forward := motion.advance(0.0f64, 2.5f64, false)?
@@ -102,6 +106,43 @@ func exercise() -> Result[i32, motion.Error] {
     motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations)?
     motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, 0.5f64, true, false, a)?
     if !near(math.abs(a[0].rotation.w), 1.0f64) || a[1].translation.y != 1.0f64 { return Ok(19i32) }
+
+    // A looping step at duration is never sampled, even when the
+    // subtraction for a tiny reverse step rounds back to duration.
+    tracks[1].mode = motion.step
+    motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations)?
+    motion.sample_into(walk, rig, joints, tracks, times, vectors, rotations, -0.00000000000000001f64, true, false, b)?
+    if b[0].translation.z != 3.5f64 { return Ok(21i32) }
+
+    // Multiplying the floor quotient back by three rounds to the clock.
+    late := motion.phase(3.0f64, 10000000000000000.0f64, true)?
+    early := motion.phase(3.0f64, -10000000000000000.0f64, true)?
+    if late.seconds != 1.0f64 || early.seconds != 2.0f64 { return Ok(22i32) }
+
+    // The absolute cycle counts no longer distinguish individual wraps.
+    long_clip := motion.Clip { rig: rig, joints: 2usize, duration: 3.0f64 }
+    tick := motion.advance(36028797018963968.0f64, 8.0f64, false)?
+    travel := motion.root_delta(long_clip, rig, tracks, times, vectors, tick, true)?
+    rewind := motion.advance(tick.current, -8.0f64, false)?
+    undo := motion.root_delta(long_clip, rig, tracks, times, vectors, rewind, true)?
+    if travel.z != -6.0f64 || undo.z != 6.0f64 { return Ok(23i32) }
+
+    // Subtracting these clocks rounds away part of a second. Both
+    // directions cross exactly 2^53 wraps, with a half-metre step offset.
+    huge := 9007199254740992.0f64
+    outward := motion.Interval { previous: 0.75f64, current: huge }
+    inward := motion.Interval { previous: huge, current: 0.75f64 }
+    out_delta := motion.root_delta(walk, rig, tracks, times, vectors, outward, true)?
+    in_delta := motion.root_delta(walk, rig, tracks, times, vectors, inward, true)?
+    if out_delta.z != -2.0f64 * huge || in_delta.z != -out_delta.z { return Ok(27i32) }
+
+    // Prepared translations must be legal inputs to pose.blend_into.
+    vectors[1].x = 2.0f64 * skeleton.max_translation
+    match motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations) {
+        Ok(unused) => return Ok(24i32)
+        Err(e) => { if e != motion.Error.BadKey(3usize) { return Ok(25i32) } }
+    }
+    vectors[1].x = 3.0f64
     rotations[1] = linalg.quat(0.0f64, 0.0f64, 0.0f64, 0.0f64)
     match motion.validate_clip(walk, rig, 2usize, tracks, times, vectors, rotations) {
         Ok(unused) => return Ok(20i32)

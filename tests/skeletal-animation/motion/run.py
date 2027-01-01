@@ -24,6 +24,21 @@ def converter_checks():
     from convert import convert
     src = json.loads((HERE / "authored.json").read_text())
     original = convert(src)
+    for target in ("bind", "key"):
+        fixture = copy.deepcopy(src)
+        vector = (fixture["joints"][0]["translation"] if target == "bind" else
+                  fixture["clips"]["walk"]["tracks"][0]["keys"][0][1])
+        vector[:] = [-1e30, 0, 1e30]
+        convert(fixture)
+        for outside in (-1.01e30, 1.01e30):
+            vector[1] = outside
+            try:
+                convert(fixture)
+            except ValueError as exc:
+                assert "translation outside skeleton range" in str(exc)
+            else:
+                raise AssertionError(target)
+
     src["joints"].reverse()
     src["clips"]["walk"]["tracks"].reverse()
     assert convert(src) == original

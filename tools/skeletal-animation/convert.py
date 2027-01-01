@@ -25,6 +25,9 @@ def value(channel, raw):
         v = [x / scale for x in v]
         length = math.hypot(*v)
         v = [x / length for x in v]
+    else:
+        # Match std/skeleton.max_translation for bind locals and motion keys.
+        require(all(abs(x) <= 1e30 for x in v), "translation outside skeleton range")
     return v
 
 

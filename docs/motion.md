@@ -20,7 +20,9 @@ array, either Vec3 translations in metres or unit xyzw quaternions. Use
 `motion.translation` or `motion.rotation` and `motion.step` or
 `motion.linear`. Empty and absent tracks leave the bind local unchanged.
 Times increase strictly within each track, including the closed endpoints
-0 and duration. Normalize rotations during preparation. Validation accepts
+0 and duration. Bind translations and translation keys must have finite
+components in the inclusive range −1e30 to 1e30 metres, matching
+`skeleton.max_translation`. Normalize rotations during preparation. Validation accepts
 a squared length within 1e-9 of one.
 
 Keep the validated streams immutable. Revalidate after edits. Sampling

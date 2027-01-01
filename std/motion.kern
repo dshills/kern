@@ -69,7 +69,8 @@ func validate_clip(c: Clip, rig: u64, joints: usize, tracks: view[]Track, times:
             if !math.is_finite(t) || t < 0.0f64 || t <= last || t > c.duration { return Err(BadKey(index)) }
             last = t
             if k.channel == translation {
-                if !linalg.vec3_is_finite(vectors[k.first_value + j]) { return Err(BadKey(index)) }
+                v := vectors[k.first_value + j]
+                if !skeleton.in_range(v.x) || !skeleton.in_range(v.y) || !skeleton.in_range(v.z) { return Err(BadKey(index)) }
             } else {
                 q := rotations[k.first_value + j]
                 if !q.is_finite() || math.abs(q.dot(q) - 1.0f64) > 0.000000001f64 { return Err(BadKey(index)) }
@@ -86,10 +87,45 @@ func phase(duration: f64, t: f64, looping: bool) -> Result[Phase, Error] {
     if !looping {
         return Ok(Phase { cycles: 0.0f64, seconds: math.clamp(t, 0.0f64, duration) })
     }
-    n := math.floor(t / duration)
-    s := t - n * duration
-    if !math.is_finite(s) { return Err(Arithmetic) }
-    return Ok(Phase { cycles: n, seconds: math.clamp(s, 0.0f64, duration) })
+    // Most clips sample their first cycle. No division or reduction needed.
+    if t >= 0.0f64 && t < duration {
+        return Ok(Phase { cycles: 0.0f64, seconds: t })
+    }
+    // Divide in powers of two. Each subtraction is exact because the
+    // remainder is less than twice the divisor. Multiplying a rounded
+    // quotient back by duration can erase the entire fractional cycle.
+    var s: f64 = math.abs(t)
+    var divisor: f64 = duration
+    var n: f64 = 0.0f64
+    while divisor + divisor <= s { divisor = divisor + divisor }
+    while true {
+        n = n + n
+        if s >= divisor {
+            s = s - divisor
+            n = n + 1.0f64
+        }
+        if divisor == duration { break }
+        divisor = divisor * 0.5f64
+    }
+    if !math.is_finite(n) { return Err(Arithmetic) }
+    if t < 0.0f64 {
+        n = -n
+        if s != 0.0f64 {
+            n = n - 1.0f64
+            // The subtraction can round up onto any step key, including
+            // duration. Its residual (FastTwoSum) tells us when to use
+            // the predecessor instead. Exact keys stay inclusive.
+            reverse := duration - s
+            if duration - reverse < s {
+                var gap: f64 = reverse
+                while reverse - gap * 0.5f64 < reverse { gap = gap * 0.5f64 }
+                s = reverse - gap
+            } else {
+                s = reverse
+            }
+        }
+    }
+    return Ok(Phase { cycles: n, seconds: s })
 }
 
 struct Span { a: usize; b: usize; weight: f64 }
@@ -183,9 +219,26 @@ func root_delta(c: Clip, rig: u64, tracks: view[]Track, times: view[]f64, vector
         if k.joint != 0usize || k.channel != translation || k.count == 0usize { continue }
         if !fits(k.first_time, k.count, len(times)) || !fits(k.first_value, k.count, len(vectors)) { return Err(BadTrack(i)) }
         var d: geometry.Vec3 = vector_at(k, times, vectors, b.seconds).subtract(vector_at(k, times, vectors, a.seconds))
-        if a.cycles != b.cycles {
+        var wraps: f64 = b.cycles - a.cycles
+        // Beyond 2^53, adjacent absolute counts can round to the same
+        // number. Count whole periods in the interval and the leftover
+        // crossing instead, while the clock difference is representable.
+        if looping && (math.abs(a.cycles) >= 9007199254740992.0f64 || math.abs(b.cycles) >= 9007199254740992.0f64) {
+            elapsed := interval.current - interval.previous
+            // Recover both endpoints to check that subtraction was exact.
+            // Otherwise a rounded elapsed time can invent or lose a wrap.
+            if math.is_finite(elapsed) && interval.current - elapsed == interval.previous && interval.previous + elapsed == interval.current {
+                relative := phase(c.duration, math.abs(elapsed), true)?
+                wraps = relative.cycles
+                if elapsed < 0.0f64 {
+                    if a.seconds < b.seconds { wraps = wraps + 1.0f64 }
+                    wraps = -wraps
+                } else if b.seconds < a.seconds { wraps = wraps + 1.0f64 }
+            }
+        }
+        if wraps != 0.0f64 {
             cycle := vectors[k.first_value + k.count - 1usize].subtract(vectors[k.first_value])
-            d = d.add(cycle.scale(b.cycles - a.cycles))
+            d = d.add(cycle.scale(wraps))
         }
         if !math.is_finite(d.x) || !math.is_finite(d.z) { return Err(Arithmetic) }
         return Ok(geometry.vec3(d.x, 0.0f64, d.z))
