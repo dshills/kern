@@ -5,6 +5,10 @@ along a ray. The comparison tests every triangle of the same mesh, for the
 same rays, with the same triangle test. Meshes and rays are generated from
 fixed seeds, so there is nothing to download and no data file.
 
+The [City Block Study benchmark](block/README.md) uses geometry and camera
+views from the wasm32 demo. It also rotates the city and its camera rays
+together to measure how alignment with the tree's boxes affects picking.
+
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 
 ```sh
