@@ -88,6 +88,8 @@ struct Sweep {
     refused: usize  // refused for any other reason
     open: usize
     crowded: usize
+    contacts: usize  // cuts with a retained wall touching the cap interior
+    bore_contacts: usize  // forward vertex tangencies on the standard grid
     loops: usize  // the most in one face
     worst: f64  // the two sides together, against the drawing
 }
@@ -107,6 +109,12 @@ func sweep(m: view[Solids], h: edit[half.Half], whole: f64, tolerance: f64, angl
                         found := audit(h.Vertex.as_view(), h.Index.as_view())
                         s.open = s.open + found.open
                         s.crowded = s.crowded + found.crowded
+                        if h.WallContact(r, p) {
+                            s.contacts = s.contacts + 1usize
+                            if angles == 192usize && offsets == 21usize && a % 2usize == 0usize && o == 11usize && p.normal == plane.normal {
+                                s.bore_contacts = s.bore_contacts + 1usize
+                            }
+                        }
                         if r.Loops > s.loops { s.loops = r.Loops }
                         volume = volume + volume_of(h.Vertex.as_view(), h.Index.as_view())
                         sides = sides + 1usize
@@ -207,8 +215,8 @@ func run(angles: usize, offsets: usize, timing: bool) -> bool {
     parts.push(fixture(GASKET))
     h := half.Half.New()
     good := true
-    print_str("| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Refused | Open edges | Crowded edges | Most loops | Worst volume error |\n")
-    print_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    print_str("| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Refused | Open edges | Crowded edges | Contact cuts | Most loops | Worst volume error |\n")
+    print_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
     for part in 0usize..2usize {
         with m := parts.as_view()[part].get() {
             whole := drawing(part).volume
@@ -220,10 +228,14 @@ func run(angles: usize, offsets: usize, timing: bool) -> bool {
                 print_u64(u64(m.vertices / 3usize))
                 cell()
                 fixed(tolerance, 6u32)
-                for n in [s.cuts, s.merged, s.grazing, s.refused, s.open, s.crowded, s.loops] { cell(); print_u64(u64(n)) }
+                for n in [s.cuts, s.merged, s.grazing, s.refused, s.open, s.crowded, s.contacts, s.loops] { cell(); print_u64(u64(n)) }
                 cell()
                 fixed(s.worst * 1000000000.0f64, 1u32)
                 print_str("e-9 |\n")
+                // All 96 forward bore tangencies, and no other contact cuts.
+                if angles == 192usize && offsets == 21usize && tolerance == TOLERANCE && part == GASKET {
+                    if s.bore_contacts != 96usize || s.contacts != 96usize { good = false }
+                }
                 if s.refused + s.open != 0usize || s.worst > VOLUME_ERROR { good = false }
                 if tolerance > 0.0f64 && s.merged + s.grazing != 0usize { good = false }
             }

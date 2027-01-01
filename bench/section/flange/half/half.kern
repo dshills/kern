@@ -44,7 +44,8 @@ union Error {
 // Report describes the result. Vertex[0:Body] are loose triangles, three
 // vertices each. The vertices after them belong to the face, and so do the
 // indices from Body on.
-struct Report { Body: usize; Loops: usize }
+// Segments counts the raw section segments before Join cancels opposite pairs.
+struct Report { Body: usize; Loops: usize; Segments: usize }
 
 // Half holds a result and the storage to make it. It grows as needed and is
 // reused, so cuts after the largest one allocate nothing.
@@ -66,6 +67,22 @@ func between(below: scene.Vec3, above: scene.Vec3, t: f64) -> scene.Vec3 {
         Some(n) => return mesh.narrow(n)
         None => return below
     }
+}
+
+// Cast a horizontal ray in the vertical plane. Count a shared endpoint
+// only on edges that extend above it.
+func inside_face(outline: view[]section.Segment, normal: geometry.Vec3, mid: geometry.Vec3) -> bool {
+    right := geometry.vec3(-normal.y, normal.x, 0.0f64)
+    inside := false
+    for edge in outline {
+        a := section.wide(edge.start).subtract(mid)
+        b := section.wide(edge.end).subtract(mid)
+        if (a.z > 0.0f64) != (b.z > 0.0f64) {
+            t := a.z / (a.z - b.z)
+            if a.dot(right) * (1.0f64 - t) + b.dot(right) * t > 0.0f64 { inside = !inside }
+        }
+    }
+    return inside
 }
 
 impl Half {
@@ -90,7 +107,27 @@ impl Half {
         body := self.Keep(vertices, indices, plane, tolerance)?
         loops := self.Join(segments)?
         self.Fill(plane, loops)?
-        return Ok(Report { Body: body, Loops: loops })
+        return Ok(Report { Body: body, Loops: loops, Segments: segments })
+    }
+
+    // Join cancels two opposite segments when both triangles along an edge
+    // are kept. On these axial cuts a bore wall then touches the face along
+    // that edge, while an outer ridge touches only air. Test the midpoint
+    // against the surviving outline, independent of any diagonals in Fill.
+    // This assumes isolated contacts, not edges that cross an outline.
+    func WallContact(view self, r: Report, plane: section.Plane) -> bool {
+        if r.Loops == 0usize || r.Segments == self.joined.len() { return false }
+        for i in 0usize..r.Segments {
+            a := self.segment.as_view()[i]
+            for j in (i + 1usize)..r.Segments {
+                b := self.segment.as_view()[j]
+                if a.start == b.end && a.end == b.start {
+                    mid := section.wide(a.start).add(section.wide(a.end)).scale(0.5f64)
+                    if inside_face(self.joined.as_view(), plane.normal, mid) { return true }
+                }
+            }
+        }
+        return false
     }
 
     // The steps of Slice, in order, for measuring each.

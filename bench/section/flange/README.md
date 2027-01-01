@@ -43,6 +43,11 @@ FULL=1 bench/section/flange/check.sh   # the whole sweep and the times as well
 - **Closed.** Every edge, by the exact positions of its ends, is walked as
   often one way as the other. No tolerance is involved and no thin triangle is
   skipped.
+- **Contact cuts.** For these vertical cuts, `WallContact` finds opposite
+  segments that cancel during joining and checks whether their midpoint
+  lies inside the cap. This detects isolated ridges independently of the
+  cap triangles. It assumes the ridge never crosses the outline. The
+  timed loop excludes this diagnostic.
 - **Volume.** The flange's profile is written out a second time, and its volume
   follows from the formula for a frustum, less six holes. Half a turn maps the
   part onto itself, so a plane through the axis must leave exactly half.
@@ -55,12 +60,12 @@ The sweep uses 192 directions around the axis, which covers every corner of the
 96-sided rings and the middle of every side, and 21 distances from it. Each
 plane is used both ways round.
 
-| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Open edges | Worst volume error |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Flange | 4,440 | 0 | 8,064 | 14 | 16 | 0 | 2.8e-7 |
-| Flange | 4,440 | 1e-6 | 8,064 | 0 | 0 | 0 | 2.8e-7 |
-| Gasket | 1,368 | 0 | 8,064 | 2 | 0 | 0 | 8.9e-9 |
-| Gasket | 1,368 | 1e-6 | 8,064 | 0 | 0 | 0 | 8.9e-9 |
+| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Open edges | Contact cuts | Worst volume error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flange | 4,440 | 0 | 8,064 | 14 | 16 | 0 | 0 | 2.8e-7 |
+| Flange | 4,440 | 1e-6 | 8,064 | 0 | 0 | 0 | 0 | 2.8e-7 |
+| Gasket | 1,368 | 0 | 8,064 | 2 | 0 | 0 | 0 | 8.9e-9 |
+| Gasket | 1,368 | 1e-6 | 8,064 | 0 | 0 | 0 | 96 | 8.9e-9 |
 
 The volumes are 6.591 and 0.420. The uncut flange is already 2.1e-7 from its
 drawing, because its corners are `f32`.

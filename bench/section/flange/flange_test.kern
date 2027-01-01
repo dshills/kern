@@ -159,3 +159,27 @@ func test_audit_sees_faults() {
         expect(twice.open == 6usize && twice.crowded == 3usize)
     }
 }
+
+// A cap diagonal can coincide with the wall edge or miss it entirely.
+// Every bore vertex must give the same diagnosis in either case.
+func test_gasket_bore_contacts() {
+    made := fixture(GASKET)
+    h := half.Half.New()
+    with m := made.get() {
+        for i in [0usize, 8usize, 39usize] {
+            angle := 2.0f64 * math.pi * f64(i) / 96.0f64
+            for d in [1.09999f64, 1.1f64, 1.10001f64] {
+                plane := along(angle, d)
+                for p in [plane, reversed(plane)] {
+                    match slice(m, h, p, TOLERANCE) {
+                        Ok(r) => {
+                            expected := d == 1.1f64 && p.normal == plane.normal
+                            expect(h.WallContact(r, p) == expected)
+                        }
+                        Err(e) => expect(false)
+                    }
+                }
+            }
+        }
+    }
+}
