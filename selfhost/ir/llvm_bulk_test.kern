@@ -154,6 +154,39 @@ func test_bulk_convention() {
     expect(!r.Funcs.get(0usize).keeps_bulk && !r.Funcs.get(1usize).bulk_result)
 }
 
+// Model the raw write inside Vec.try_push. The source is the callee's
+// by-value parameter, passed indirectly as the caller's private copy.
+func test_bulk_raw_store() {
+    for mode in 0usize..4usize {
+        p := bulk_program(false, false)
+        ty := Aggregate + 1usize
+        ptr := NewLayout(Raw, "RawPtr", 1usize, false)
+        ptr.Fields.push(ty)
+        ptr.ABI = ptr.measure(p.Layouts)
+        p.Layouts.push(ptr)
+        with fn := p.Funcs.at(2usize) {
+            end := fn.code.pop()
+            at := fn.Declaration
+            dst := fn.emit(Op(PtrNull, Aggregate + 2usize, 0usize, 0usize, 0usize, at))
+            src := fn.emit(Op(Load, ty, 0usize, 0usize, 0usize, at))
+            if mode == 1usize {
+                zeroed := fn.emit(Op(Zero, ty, 0usize, 0usize, 0usize, at))
+                fn.effect(Store, 0usize, zeroed, 0usize, at)
+            }
+            op := PtrStore
+            if mode == 2usize { op = PtrStoreVolatile }
+            fn.effect(op, dst, src, 0usize, at)
+            if mode == 3usize { fn.effect(PtrStore, dst, src, 0usize, at) }
+            fn.effect(Return, 0usize, 0usize, 0usize, at)
+        }
+        text := bulk_text(p, zero[HostedCode]())
+        expect(bulk_has(text, "@f.2(ptr noalias %s0)"))
+        expect(bulk_has(text, "call void @llvm.memmove.p0.p0.i64(ptr %raw3, ptr %s0, i64 4104, i1 false)") == (mode == 0usize))
+        expect(bulk_has(text, "load %t13, ptr %s0") == (mode != 0usize))
+        expect(bulk_has(text, "store volatile %t13") == (mode == 2usize))
+    }
+}
+
 // A recursive function with many call sites must not reserve a full
 // argument copy for each call. Reuse storage across calls, never within one.
 func test_bulk_copy_slots() {

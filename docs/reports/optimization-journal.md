@@ -7321,3 +7321,21 @@ from plan ready to pre-link fell from 5.161 to 3.570 ms for body and
 One- and two-job missing-output regression tests cover fallback and
 subsequent reuse. Scratch fault injection across 1/2/4 jobs preserved
 the prior binary and recovered on the next edit in all 18 cases.
+
+### Copy large adjacent raw stores directly
+
+For a single-use bulky Load immediately followed by a nonvolatile
+PtrStore, emit memmove from the source slot. Intervening mutation,
+multiple users and volatile stores retain the original value snapshot.
+A 1024-u64 Vec.try_push debug fixture with forced allocation failure
+built in 55.10 to 43.45 ms on Linux (ten paired samples) and 232.54 to
+178.77 ms on a busy M4 (six pairs). The arm64 callee frame shrank
+from 8128 to 64 bytes. The caller still makes a private argument copy.
+
+At 700,000 u64 elements both baseline debug Clang invocations failed.
+The new compiler built and ran both forced failure cases on both hosts.
+Length stayed zero on first failure. After failed growth, length was one,
+the old element retained 12 and a successful retry appended zero.
+Allocation hooks require debug mode. Both release self-tests passed
+239/239, including negative IR controls for the transformation. Current
+Flange already uses boxed storage, so this change does not alter its IR.

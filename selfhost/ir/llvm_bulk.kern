@@ -168,6 +168,12 @@ impl Function {
                         !self.can_shuffle_repeat(layouts, s) { continue }
                 }
             }
+            // An immediately consumed load needs no snapshot. In particular,
+            // Vec.try_push can write the parameter directly into its buffer.
+            if user.op == PtrStore && user.y == i && s.op == Load && j == i + 1usize {
+                held.as_edit()[i] = true
+                continue
+            }
             if user.op == Return && inspect_result { continue }
             final := ((user.op == Store || user.op == Write) && user.y == i) || (user.op == Return && self.bulk_result) ||
                 self.bulk_argument(user, i, funcs)
@@ -378,6 +384,17 @@ impl Function {
             self.failed_outputs(o, i, s, layouts)
             if plan.returned == 0usize { self.bulk_into(o, s.x, "%ret", layouts, plan) }
             o.push_str("  ret void\n")
+            return true
+        }
+        if s.op == PtrStore && plan.holds(s.y) {
+            // The raw destination may overlap the slot. A volatile store
+            // remains a distinct operation and never enters this path.
+            src := self.code.as_view()[s.y]
+            self.extract_pointer(o, "  %raw", i, s.x)
+            ref(o, "  call void @llvm.memmove.p0.p0.i64(ptr %raw", i)
+            ref(o, ", ptr %s", src.x)
+            ref(o, ", i64 ", representation(layouts, src.ty).Size)
+            o.push_str(", i1 false)\n")
             return true
         }
         if (s.op != Store && s.op != Write) || !plan.holds(s.y) { return false }
