@@ -1,7 +1,8 @@
 // std/texture: pure-Kern, allocation-free RGBA8 mipmap generation in
 // caller-owned storage with sRGB linear-light filtering, alpha-correct
 // premultiplied filtering, exact area-weighted odd-dimension downsampling,
-// a distinct linear data mode, and renormalized tangent-space normal maps.
+// a distinct linear data mode, and renormalized tangent-space normal maps,
+// which it can also build from height maps.
 // Imported with `import "std/texture"`; every declaration is exported
 // (spec/types.md §1).
 //
@@ -72,7 +73,7 @@ union Mode {
     NormalMap          // linear tangent-space normal in RGB (average, renormalize) + independent linear alpha
 }
 
-// Error reports why sizing, querying, or generating a mipmap failed.
+// Error reports why sizing, querying, or generating a texture failed.
 // No failing call modifies the caller's destination buffer.
 union Error {
     InvalidDimensions   // width == 0 or height == 0
@@ -80,6 +81,18 @@ union Error {
     InvalidSrcLen       // len(src) != width * height * 4
     InvalidLevel        // level >= level_count(width, height)
     ShortBuffer(usize)  // destination slice is shorter than the required count (bytes or Level entries)
+}
+
+// HeightError keeps height-specific failures separate from mipmap errors.
+union HeightError {
+    InvalidStrength  // strength is NaN or infinite
+    Texture(Error)   // dimensions, input length or output capacity
+}
+
+// Edge selects the neighbors of a border texel in `height_to_normal`.
+union Edge {
+    Clamp   // stop at the border: the slope there is taken from the inner side only
+    Repeat  // wrap to the opposite border, for textures that tile
 }
 
 // Level describes one mipmap level inside a contiguous RGBA8 mipmap chain.
@@ -518,6 +531,108 @@ func resolve_normal(
         encode_normal_component(z, length),
         alpha
     )
+}
+
+// ---- Normal maps from height maps ----
+
+// max_strength is 2^40. From here on the surface is so steep that Z no longer
+// changes the `f64` length of a tilted normal, so a greater strength gives the
+// same bytes. Stopping here keeps the squares finite, and a power of two keeps
+// the products exact.
+const max_strength: f64 = 1099511627776.0f64
+
+// HeightTaps names the two texels whose difference is the slope at one texel
+// along one axis. `scale` is 2 over their distance in texels.
+struct HeightTaps {
+    behind: usize
+    ahead: usize
+    scale: f64
+}
+
+func height_taps(i: usize, count: usize, edge: Edge) -> HeightTaps {
+    at_start := i == 0usize
+    at_end := i + 1usize == count
+    var taps: HeightTaps = HeightTaps { behind: i, ahead: i, scale: 1.0f64 }
+    if !at_start { taps.behind = i - 1usize }
+    if !at_end { taps.ahead = i + 1usize }
+    match edge {
+        Clamp => { if at_start || at_end { taps.scale = 2.0f64 } }
+        Repeat => {
+            if at_start { taps.behind = count - 1usize }
+            if at_end { taps.ahead = 0usize }
+        }
+    }
+    return taps
+}
+
+// height_to_normal converts a `width x height` RGBA8 height map into a
+// tangent-space normal map of the same size at the front of `dst`, returning
+// `Ok(bytes)`. The result is level 0 for `Mode.NormalMap`.
+//
+// Red is the height, linear from 0 (low) to 255 (high). Green and blue are
+// ignored. Alpha is copied. `strength` is how far 255 rises above 0, measured
+// in texels: 0 is flat and a negative value swaps high and low.
+//
+// +X points right, +Y points up the image (towards row 0) and +Z out of the
+// surface, so a normal leans away from higher ground:
+//   n = normalize(-dh/dx, -dh/dy, 1)
+// Slopes are central differences. `edge` says what happens at the borders. An
+// axis of one texel has no slope.
+//
+// Validation runs before any byte of `dst` is modified:
+//   1. `Err(HeightError.Texture(Error.InvalidDimensions))` if `width == 0` or `height == 0`.
+//   2. `Err(HeightError.Texture(Error.Overflow))` if `width * height * 4` overflows `usize`.
+//   3. `Err(HeightError.Texture(Error.InvalidSrcLen))` if `len(height_rgba) != width * height * 4`.
+//   4. `Err(HeightError.InvalidStrength)` if `strength` is NaN or infinite.
+//   5. `Err(HeightError.Texture(Error.ShortBuffer(bytes)))` if `len(dst) < bytes`.
+//
+// Trailing bytes in `dst[bytes:len(dst)]` are left untouched.
+func height_to_normal(
+    width: usize,
+    height: usize,
+    height_rgba: view[]u8,
+    strength: f64,
+    edge: Edge,
+    dst: edit[]u8
+) -> Result[usize, HeightError] {
+    var need: usize = 0usize
+    match rgba_byte_len(width, height) {
+        Ok(n) => need = n
+        Err(e) => return Err(Texture(e))
+    }
+    if len(height_rgba) != need { return Err(HeightError.Texture(Error.InvalidSrcLen)) }
+    if !math.is_finite(strength) { return Err(HeightError.InvalidStrength) }
+    if len(dst) < need { return Err(HeightError.Texture(Error.ShortBuffer(need))) }
+
+    // A slope is strength * difference / 255 / distance. Scaling the vector by
+    // 510 leaves strength * difference * taps.scale, and 510 for Z.
+    rise := math.clamp(strength, -max_strength, max_strength)
+    z := 510.0f64
+    row_bytes := width * bytes_per_pixel
+    for y in 0usize..height {
+        rows := height_taps(y, height, edge)
+        row := y * row_bytes
+        above := rows.behind * row_bytes
+        below := rows.ahead * row_bytes
+        for x in 0usize..width {
+            cols := height_taps(x, width, edge)
+            col := x * bytes_per_pixel
+            left := f64(height_rgba[row + cols.behind * bytes_per_pixel])
+            right := f64(height_rgba[row + cols.ahead * bytes_per_pixel])
+            up := f64(height_rgba[above + col])
+            down := f64(height_rgba[below + col])
+            nx := rise * ((left - right) * cols.scale)
+            ny := rise * ((down - up) * rows.scale)
+            length := sqrt(nx * nx + ny * ny + z * z)
+            write_rgba_at(dst, row + col, color.rgba(
+                encode_normal_component(nx, length),
+                encode_normal_component(ny, length),
+                encode_normal_component(z, length),
+                height_rgba[row + col + 3usize]
+            ))
+        }
+    }
+    return Ok(need)
 }
 
 // ---- Core separable polyphase filter ----

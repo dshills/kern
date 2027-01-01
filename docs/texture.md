@@ -1,11 +1,11 @@
 # Textures and Mipmaps (`std/texture`)
 
-`std/texture` generates RGBA8 mipmap chains in caller-owned storage. It is pure
-Kern with no `unsafe` blocks, no heap allocations, no traps, and no hosted
-runtime entries, so it runs identically in the interpreter, native builds,
-freestanding targets, and WebAssembly (`wasm32` and `wasm64`). It reuses
-`std/color.Rgba8` for pixel representation and `std/math` for IEEE-754 scalar
-classification and rounding.
+`std/texture` generates RGBA8 mipmap chains, and normal maps from height maps,
+in caller-owned storage. It is pure Kern with no `unsafe` blocks, no heap
+allocations, no traps, and no hosted runtime entries, so it runs identically in
+the interpreter, native builds, freestanding targets, and WebAssembly (`wasm32`
+and `wasm64`). It reuses `std/color.Rgba8` for pixel representation and
+`std/math` for IEEE-754 scalar classification and rounding.
 
 ```kern
 module demo
@@ -42,6 +42,8 @@ func build_checker_mips() -> Result[color.Rgba8, texture.Error] {
 | `texture.max_levels` | `64usize` (maximum mip levels for any 64-bit `usize` dimension). |
 | `texture.Mode` | `SrgbStraight`, `SrgbPremultiplied`, `LinearStraight`, `LinearData`, `NormalMap`. |
 | `texture.Error` | `InvalidDimensions`, `Overflow`, `InvalidSrcLen`, `InvalidLevel`, `ShortBuffer(usize)`. |
+| `texture.HeightError` | `InvalidStrength` or `Texture(Error)`. |
+| `texture.Edge` | `Clamp`, `Repeat`: the neighbors of border texels in `height_to_normal`. |
 | `texture.Level { width, height, offset, byte_len }` | Dimensions, byte offset, and byte length of one level in a contiguous chain. |
 | `texture.LinearRgba { r, g, b, a }` | Normalized linear-light `f64` RGBA pixel (`0.0..=1.0` for standard 8-bit inputs). |
 | `texture.next_dim(dim: usize) -> usize` | Next level extent along one axis: `0` for `0`, `1` for `1`, `dim / 2` for `dim >= 2`. |
@@ -57,6 +59,7 @@ func build_checker_mips() -> Result[color.Rgba8, texture.Error] {
 | `texture.pixel(rgba, width, height, x, y) -> Option[color.Rgba8]` | Reads pixel `(x, y)` from a tightly packed RGBA8 buffer. |
 | `texture.set_pixel(rgba, width, height, x, y, c) -> bool` | Writes `c` at `(x, y)` in a tightly packed RGBA8 buffer. |
 | `texture.level_pixel(chain, level, x, y) -> Option[color.Rgba8]` | Reads pixel `(x, y)` from `level` inside a mipmap chain buffer. |
+| `texture.height_to_normal(w, h, height_rgba, strength, edge, dst) -> Result[usize, HeightError]` | Converts a height map to a tangent-space normal map of the same size at the front of `dst`. |
 | `texture.downsample(src_w, src_h, src_rgba, mode, dst) -> Result[usize, Error]` | Filters one level into `(next_dim(src_w), next_dim(src_h))` at the front of `dst`. |
 | `texture.generate_chain(w, h, base_rgba, mode, dst) -> Result[usize, Error]` | Copies level 0 from `base_rgba` into `dst` and generates levels `1..count - 1`. |
 | `texture.generate_chain_in_place(w, h, mode, storage) -> Result[usize, Error]` | Reads level 0 already at the front of `storage` and generates levels `1..count - 1` after it. |
@@ -189,6 +192,62 @@ func merge_slopes() -> Result[color.Rgba8, texture.Error] {
 - **Roughness.** Renormalizing discards how much the normals spread, so distant
   bumpy surfaces can look too shiny. This mode does not adjust roughness.
 
+### Normal Maps from Height Maps (`height_to_normal`)
+
+`height_to_normal` writes level `0` of a normal map. Write it to the front of a
+chain buffer, and `generate_chain_in_place` with `Mode.NormalMap` adds the
+other levels:
+
+```kern
+module height_demo
+import "std/texture"
+
+func bump_mips(heights: view[]u8, chain: edit[]u8) -> Result[usize, texture.HeightError] {
+    // A 64x64 tile whose white is 4 texels above its black.
+    level_0 := texture.height_to_normal(
+        64usize, 64usize, heights, 4.0f64, texture.Edge.Repeat, chain
+    )?
+    expect(level_0 == 16384usize)
+    match texture.generate_chain_in_place(64usize, 64usize, texture.Mode.NormalMap, chain) {
+        Ok(n) => return Ok(n)
+        Err(e) => return Err(texture.HeightError.Texture(e))
+    }
+}
+```
+
+Convert the full-size height map and filter the normals, as above. Converting
+each level of a height mipmap chain with the same `strength` makes the small
+levels too steep, because their texels are larger.
+
+- **Input.** Red is the height, from `0` (low) to `255` (high), and is read as
+  linear data with no sRGB decoding. Green and blue are ignored, so a gray image
+  works as it is. Alpha is copied to the output.
+- **Direction.** `+X` points right, `+Y` points up the image (towards row `0`),
+  and `+Z` points out of the surface. This is the green-up convention of glTF
+  and OpenGL. Normals lean away from higher ground: `n = normalize(-dh/dx,
+  -dh/dy, 1)`. Ground that rises to the right has red below 128, and ground that
+  rises down the image has green above 128. For green-down (Direct3D style)
+  maps, replace each green byte `g` with `255 - g`.
+- **Strength.** `strength` is the height of `255` above `0`, measured in texels,
+  so a step of `d` codes between neighbors is a slope of `strength * d / 255`.
+  `0` gives a flat map, and a negative value swaps high and low. Any finite
+  value works. To keep the same look at twice the resolution, double it.
+- **Slopes.** Each slope is the central difference of the two neighbors along
+  the axis. A pattern that alternates every texel has equal neighbors, so it
+  comes out flat. Heights have only 256 steps: a gentle slope at high strength
+  shows terraces, which blurring an 8-bit image cannot fully remove.
+- **`Edge.Clamp`.** At a border the slope is taken between the border texel and
+  the one inside it, over their distance of one texel. An even ramp therefore
+  keeps the same normal up to the border.
+- **`Edge.Repeat`.** Neighbors wrap to the opposite border, so a tiling height
+  map gives a tiling normal map with no seam. Use it with a repeating sampler.
+- **Small sizes.** An axis of one texel has no slope. Under `Repeat`, neither
+  has an axis of two, since both neighbors are the same texel.
+
+Equal heights give exactly `(128, 128, 255)`. Each output is a unit vector
+rounded to the nearest code (ties up), so `Mode.NormalMap` keeps flat and evenly
+sloped areas exactly.
+
 ### Exact 8-bit sRGB Transfer Functions
 
 `srgb_u8_to_linear` uses a 256-entry `f64` lookup table of the IEC 61966-2-1
@@ -231,7 +290,7 @@ scratch buffer. This guarantees:
 
 ## Guarantees and Errors (`texture.Error`)
 
-Every sizing and generation function uses checked `usize` arithmetic and
+Every sizing, conversion, and generation function uses checked `usize` arithmetic and
 validates all preconditions before writing a single byte to any `edit` slice.
 Failing calls leave the destination slice completely unchanged, and succeeding
 calls never modify trailing elements past the returned count.
@@ -244,9 +303,14 @@ calls never modify trailing elements past the returned count.
 | `InvalidLevel` | `level >= level_count(width, height)`. |
 | `ShortBuffer(need)` | Destination slice is shorter than `need` (bytes for pixel buffers, entries for `chain_levels`). |
 
+`height_to_normal` wraps the errors above in `HeightError.Texture` and returns
+`HeightError.InvalidStrength` for NaN or infinite strength.
+
 For `downsample`, validation order is: `InvalidDimensions`, `Overflow`,
 `InvalidSrcLen`, `ShortBuffer`. For `generate_chain`: `InvalidDimensions`,
 `Overflow`, `InvalidSrcLen`, `ShortBuffer`. For `generate_chain_in_place`:
-`InvalidDimensions`, `Overflow`, `ShortBuffer`. For `level_desc`:
+`InvalidDimensions`, `Overflow`, `ShortBuffer`. For `height_to_normal`:
+`InvalidDimensions`, `Overflow`, `InvalidSrcLen`, `InvalidStrength`,
+`ShortBuffer`. For `level_desc`:
 `InvalidDimensions`, `InvalidLevel`, `Overflow`. For `chain_levels`:
 `InvalidDimensions`, `Overflow`, `ShortBuffer`.
