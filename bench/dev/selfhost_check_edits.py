@@ -24,6 +24,10 @@ PROJECTS = {
 }
 
 
+# Existing sibling files in the same module, in both declaration orders.
+SIBLINGS = {"krg": "events.kern", "forge": "graph.kern", "selfhost": "resolve/walk.kern"}
+
+
 def edits(source, marker):
     at = source.index("\n" + marker) + 1
     body = source.index("{\n", at) + 2
@@ -53,7 +57,10 @@ class Session:
                                      env=dict(os.environ, KERN_ROOT=str(ROOT)),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def check(self, source):
+    def check(self, source, sibling=None):
+        if sibling:
+            source, declaration_file = source
+            (self.root / sibling).write_text(declaration_file)
         self.path.write_text(source)
         start = time.perf_counter_ns()
         self.proc.stdin.write(b"check\n")
@@ -69,9 +76,21 @@ class Session:
             raise SystemExit("dev session failed")
 
 
-def helper_sequence(sessions, original, marker, rounds, writer, name):
+def helper_sequence(sessions, original, marker, rounds, writer, name, sibling):
     """Measure subsequent edits too, so deferring work isn't a free win."""
-    add = edits(original, marker)["helper"][1]
+    if sibling:
+        target = (sessions[0].root / sibling).read_text()
+        body = original.index("{\n", original.index("\n" + marker)) + 2
+
+        def add(i, result="n + 1usize"):
+            call = f"    arg := {i}usize\n    probe := probe_{i}(arg, arg)\n"
+            decl = f"\nfunc probe_{i}[T](x: view[T], n: usize) -> usize {{ return {result} }}\n"
+            return original[:body] + call + original[body:], target + decl
+
+        undo = original, target
+    else:
+        add = edits(original, marker)["helper"][1]
+        undo = original
     samples = {}
     for i in range(-2, rounds):
         added = add(i + 100)
@@ -79,11 +98,11 @@ def helper_sequence(sessions, original, marker, rounds, writer, name):
         broken = add(i + 100, "false")
         total = [0, 0]
         for step, source in (("extract", added), ("repeat", added), ("modify", modified),
-                             ("error", broken), ("repair", modified), ("undo", original)):
+                             ("error", broken), ("repair", modified), ("undo", undo)):
             pair = [0, 0]
             replies = [None, None]
             for index in ((0, 1) if i % 2 else (1, 0)):
-                pair[index], *replies[index] = sessions[index].check(source)
+                pair[index], *replies[index] = sessions[index].check(source, sibling)
                 total[index] += pair[index]
             if replies[0] != replies[1] or replies[0][0] != (step != "error"):
                 raise SystemExit(f"{name} {step}: unexpected replies {replies}")
@@ -99,7 +118,7 @@ def helper_sequence(sessions, original, marker, rounds, writer, name):
         print(f"{name:9} {step:9} {before:7.3f} -> {after:7.3f} ms, {wins}/{rounds} faster", file=sys.stderr)
 
 
-def measure(compilers, rounds, writer, name, sequence=False):
+def measure(compilers, rounds, writer, name, sequence=False, sibling=None):
     project, filename, marker = PROJECTS[name]
     with tempfile.TemporaryDirectory() as tmp:
         sessions = [Session(c, project, filename, Path(tmp) / str(i)) for i, c in enumerate(compilers)]
@@ -107,8 +126,8 @@ def measure(compilers, rounds, writer, name, sequence=False):
         for session in sessions:
             if not session.check(original)[1]:
                 raise SystemExit(f"{name}: initial check failed")
-        if sequence:
-            helper_sequence(sessions, original, marker, rounds, writer, name)
+        if sequence or sibling:
+            helper_sequence(sessions, original, marker, rounds, writer, name, sibling)
         else:
             independent_edits(sessions, original, marker, rounds, writer, name)
         for session in sessions:
@@ -140,18 +159,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
-    parser.add_argument("--projects", nargs="+", choices=PROJECTS, default=list(PROJECTS))
+    parser.add_argument("--projects", nargs="+", choices=PROJECTS)
     parser.add_argument("--rounds", type=int, default=30)
-    parser.add_argument("--helper-sequence", action="store_true",
-                        help="measure extraction, repeat, modification, error, repair and undo")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--split-helper", action="store_true",
+                      help="run the sequence with a generic helper in an existing sibling file")
+    mode.add_argument("--helper-sequence", action="store_true",
+                      help="measure extraction, repeat, modification, error, repair and undo")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    projects = args.projects or (SIBLINGS if args.split_helper else PROJECTS)
+    if args.split_helper and any(name not in SIBLINGS for name in projects):
+        parser.error("--split-helper requires a multi-file project")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["project", "edit", "round", "before_ns", "after_ns"])
-    for name in args.projects:
+    for name in projects:
         measure([args.before.resolve(), args.compiler.resolve()], args.rounds, writer, name,
-                args.helper_sequence)
+                args.helper_sequence, SIBLINGS[name] if args.split_helper else None)
 
 
 if __name__ == "__main__":

@@ -4563,3 +4563,44 @@ tests in debug and release with no live debug allocations.
 Focused dev, type corpus, LSP, resolver, generic, capability, access,
 checked loop, sum and resize groups passed. Optional LLD cases skipped
 on both hosts, link-plan recovery on Mac and Mac launch tests on Linux.
+
+## 2027-01-01 · Checking a generic helper in a sibling file
+
+Warm dev checks can temporarily install one new function before resolving
+callers across files and modules. Unconstrained type parameters use the
+temporary type arena. The index reverts after the check. Only a complete
+match of file identities and bytes can repeat a successful edit. Keep
+those bytes instead of retaining all the new syntax trees. Constraints,
+changed initializers, possible shadowing and new instance obligations
+still use the conservative path.
+
+The first attempt missed a blank line before the inserted declaration
+and still took about 47 ms on the compiler. Allow whitespace immediately
+around the insertion while comparing surrounding declarations exactly.
+
+Ran bench/dev/selfhost_check_edits.py --split-helper against the previous
+single-file implementation, alternating order for 24 pairs per project.
+Times are median wall milliseconds from request to reply. The sequence
+sums extraction, repeat, modification, error, repair and undo per round.
+Diagnostics and success matched throughout.
+
+| Project | Linux extraction | M4 extraction | Linux sequence | M4 sequence |
+| --- | ---: | ---: | ---: | ---: |
+| krg | 4.925 → 0.351 | 4.504 → 0.625 | 10.229 → 1.127 | 10.535 → 2.540 |
+| Forge | 3.312 → 0.301 | 3.974 → 0.564 | 6.994 → 0.889 | 9.347 → 2.323 |
+| Compiler | 45.081 → 1.533 | 47.879 → 3.120 | 92.673 → 4.412 | 103.733 → 14.626 |
+
+All 72 sequences improved on each host. Temporary signatures still cost
+time on subsequent edits. Compiler modifications rose from 0.726 to
+0.880 ms on Linux and 2.327 to 2.661 on M4. Errors rose from 0.511 to
+0.723 and 2.335 to 2.541 respectively. In the single-file control,
+kcache sequences rose from 0.757 to 0.802 and 2.210 to 2.251 ms.
+These measurements cover checking only.
+
+Both hosts reproduced the compiler byte for byte, passed 206 internal
+tests in each build mode with zero live debug allocations, and passed
+the focused dev, LSP, types, resolver, generic, access, capability,
+diagnostic, loop, sum and resize groups. Optional LLD cases skipped
+on both, launch-specific tests on Linux and link-plan recovery on Mac.
+The new cross-module test compares fresh diagnostics after caller-only
+edits, signature changes, deletion, repair and private access.

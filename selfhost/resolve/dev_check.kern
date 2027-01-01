@@ -120,11 +120,10 @@ struct DevCheckCache nocopy {
     modules: usize
     requires_instances: bool
     scratch: Vec[u8]
-    // A single successful helper addition can reuse the original headers.
-    // Keep its tree for exact repeats only, separate from the indexed trees.
-    overlay: Vec[Unit]
-    overlay_file: usize
-    overlay_node: usize
+    // Keep the last successful extraction separate from the indexed trees.
+    // Repeat hits require the entire set of changed files and their bytes.
+    overlay: Vec[ChangedSource]
+    overlay_name: str.String
 }
 
 func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own Typing) -> DevCheckCache {
@@ -191,7 +190,7 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
         core_raw: take(g.core_raw),
         modules: modules,
         requires_instances: requires_instances,
-        overlay: Vec[Unit].new(), overlay_file: 0usize, overlay_node: 0usize, scratch: Vec[u8].new()
+        overlay: Vec[ChangedSource].new(), overlay_name: str.String.new(), scratch: Vec[u8].new()
     }
 }
 
@@ -456,7 +455,7 @@ impl DevCheckCache {
     }
 
     func finish_dirty_work(edit self, changed: view[Vec[Unit]], file_map: view[Vec[usize]], file_offs: view[Vec[usize]],
-                           work: view[Vec[DirtyWork]], extra: usize, same_instances: bool, saved_nodes: view[Vec[SavedNode]],
+                           work: view[Vec[DirtyWork]], extra: Ref, same_instances: bool, saved_nodes: view[Vec[SavedNode]],
                            saved_loans: edit[Vec[SavedLoan]], errors: edit[Diagnostics]) -> bool {
         // Materialize newly resolved local declarations and bindings into Typing.
         for d_idx in self.base_decls..self.idx.decls.len() {
@@ -478,7 +477,8 @@ impl DevCheckCache {
                 info.standard = f.standard
                 info.prelude = f.standard && f.mid == 0usize
                 if d.kind == syntax.N_PARAM { info.convention = usize(f.ast.number(n)) }
-                if d.kind == syntax.N_CAPREF {
+                if d.kind == syntax.N_TP { info.ty = self.typing.intern(PARAM, id, 0usize, 0usize) }
+                if d.kind == syntax.N_CAPREF || d.kind == syntax.N_TP {
                     self.typing.labels.push(str.String.from(f.ast.spelling(n)))
                 } else {
                     self.typing.labels.push(str.String.new())
@@ -499,10 +499,10 @@ impl DevCheckCache {
 
         // The new declaration is first in the scratch tail. Its signature
         // must exist before checking any caller, regardless of source order.
-        if extra != 0usize {
-            self.typing.offset = self.base_nodes
-            self.typing.context = self.base_nodes + extra
-            self.typing.signature(changed.get(0usize), extra, errors)
+        if extra.node != 0usize {
+            self.typing.offset = file_offs.as_view()[extra.file]
+            self.typing.context = self.typing.offset + extra.node
+            self.typing.signature(changed.get(file_map.as_view()[extra.file]), extra.node, errors)
             self.typing.context = 0usize
             self.typing.signatures = self.typing.signatures - 1usize
             if errors.len() != 0usize { self.rollback(saved_nodes, saved_loans); return false }
@@ -570,7 +570,7 @@ impl DevCheckCache {
     }
 
     func check_partial_units(edit self, prior: view[Vec[Option[Unit]]], changed_files: view[Vec[usize]], changed: view[Vec[Unit]],
-                             extra: usize, same_instances: bool, errors: edit[Diagnostics]) -> bool {
+                             extra: Ref, same_instances: bool, errors: edit[Diagnostics]) -> bool {
         if self.file_headers_ready.len() != prior.len() { return false }
         saved_nodes := Vec[SavedNode].new()
         saved_loans := Vec[SavedLoan].new()
@@ -583,14 +583,25 @@ impl DevCheckCache {
         for ci in 0usize..changed.len() {
             file := changed_files.as_view()[ci]
             with slot := file_map.at(file) { slot = ci }
+            if changed.get(ci).dirty.len() != 0usize && !self.file_headers_ready.as_view()[file] {
+                match prior.get(file) {
+                    None => return false
+                    Some(old) => self.prepare_file_headers(file, old)
+                }
+            }
+        }
+        // Install the helper before walking any caller. There must be no
+        // early exits until the module table has been restored below.
+        if extra.node != 0usize {
+            id := self.idx.add(extra, syntax.N_FUNC, false)
+            with f := changed.get(file_map.as_view()[extra.file]) {
+                with m := self.idx.modules.at(f.mid) { m.globals.insert(f.ast.spelling(extra.node), id) }
+            }
+        }
+        for ci in 0usize..changed.len() {
+            file := changed_files.as_view()[ci]
             with f := changed.get(ci) {
                 if f.dirty.len() == 0usize { continue }
-                if !self.file_headers_ready.as_view()[file] {
-                    match prior.get(file) {
-                        None => { self.rollback(saved_nodes, saved_loans); return false }
-                        Some(old) => self.prepare_file_headers(file, old)
-                    }
-                }
                 new_off := self.typing.ids.len()
                 with off_slot := file_offs.at(file) { off_slot = new_off }
                 count := f.ast.node_count()
@@ -600,22 +611,21 @@ impl DevCheckCache {
                 self.idx.file = file
                 pos := 0usize
                 headers := take(self.file_headers.at(file))
-                if extra != 0usize {
-                    id := self.idx.add(Ref { file: file, node: extra }, syntax.N_FUNC, false)
-                    with m := self.idx.modules.at(f.mid) { m.globals.insert(f.ast.spelling(extra), id) }
-                }
-                self.resolve_dirty_list(f, file, f.ast.declarations(), new_off, extra, headers.as_view(), pos, saved_nodes, work, errors)
-                if extra != 0usize {
-                    with m := self.idx.modules.at(f.mid) { m.globals.undo_insert() }
-                }
+                added := 0usize
+                if file == extra.file { added = extra.node }
+                self.resolve_dirty_list(f, file, f.ast.declarations(), new_off, added, headers.as_view(), pos, saved_nodes, work, errors)
                 with slot := self.file_headers.at(file) { slot = headers }
             }
+        }
+        if extra.node != 0usize {
+            mid := changed.get(file_map.as_view()[extra.file]).mid
+            with m := self.idx.modules.at(mid) { m.globals.undo_insert() }
         }
         if errors.len() != 0usize {
             self.rollback(saved_nodes, saved_loans)
             // A new declaration can affect spelling suggestions. Rebuild
             // the index on resolution failures to keep their ordering.
-            return extra == 0usize
+            return extra.node == 0usize
         }
         return self.finish_dirty_work(changed, file_map, file_offs, work, extra, same_instances, saved_nodes, saved_loans, errors)
     }
@@ -661,7 +671,7 @@ impl DevCheckCache {
         // same typing, ownership and rollback logic with the compact path.
         file_map := Vec[usize].new()
         for i in 0usize..g.files.len() { file_map.push(i) }
-        return self.finish_dirty_work(g.files, file_map, file_offs, work, 0usize, g.same_instances, saved_nodes, saved_loans, errors)
+        return self.finish_dirty_work(g.files, file_map, file_offs, work, zero[Ref](), g.same_instances, saved_nodes, saved_loans, errors)
     }
 }
 
@@ -728,9 +738,16 @@ impl DevSession {
                 if !scan_ok {
                     return Ok(None)
                 }
-                repeat := cache.overlay.len() != 0usize && changed_src.len() == 1usize &&
-                    changed_src.get(0usize).file == cache.overlay_file &&
-                    str.equal(changed_src.get(0usize).data.as_view(), cache.overlay.get(0usize).ast.source())
+                repeat := cache.overlay.len() != 0usize && changed_src.len() == cache.overlay.len()
+                if repeat {
+                    for ci in 0usize..changed_src.len() {
+                        if changed_src.get(ci).file != cache.overlay.get(ci).file ||
+                            !str.equal(changed_src.get(ci).data.as_view(), cache.overlay.get(ci).data.as_view()) {
+                            repeat = false
+                            break
+                        }
+                    }
+                }
                 if changed_src.len() == 0usize { cache.overlay.clear() }
                 if changed_src.len() == 0usize || repeat {
                     self.seq = self.seq + 1u64
@@ -755,7 +772,7 @@ impl DevSession {
                 }
                 // Header comparison normally also looks for potentially
                 // generic operations. The cache has stronger type evidence.
-                extra := 0usize
+                extra := zero[Ref]()
                 skip_instance_scan := true
                 for ci in 0usize..changed_src.len() {
                     file := changed_src.get(ci).file
@@ -801,23 +818,27 @@ impl DevSession {
                         None => { return Ok(None) }
                         Some(old) => {
                             if !unit.changes(old, names, initializers, skip_instance_scan) {
-                                if changed_src.len() != 1usize || cache.requires_instances { return Ok(None) }
+                                if extra.node != 0usize || cache.requires_instances { return Ok(None) }
                                 dirty := Vec[usize].new()
-                                extra = scratch_function(unit, old, dirty)
-                                if extra == 0usize || cache.idx.global(mid, unit.ast.spelling(extra)) != 0usize { return Ok(None) }
+                                extra = Ref { file: file, node: scratch_function(unit, old, dirty) }
+                                if extra.node == 0usize || cache.idx.global(mid, unit.ast.spelling(extra.node)) != 0usize { return Ok(None) }
                                 unit.dirty = dirty
                             }
                         }
                     }
-                    if extra != 0usize {
-                        // The indexed baseline cannot change while the overlay
-                        // survives. Its previous absence check still holds.
-                        known := cache.overlay.len() != 0usize && file == cache.overlay_file &&
-                            str.equal(unit.ast.spelling(extra), cache.overlay.get(0usize).ast.spelling(cache.overlay_node))
-                        if !known && !unused_name(self.last, unit.ast.spelling(extra)) { return Ok(None) }
+                    if extra.node != 0usize && file == extra.file {
+                        // Absence was proved over the entire indexed baseline.
+                        known := cache.overlay.len() != 0usize && cache.overlay_name.equals(unit.ast.spelling(extra.node))
+                        if !known && !unused_name(self.last, unit.ast.spelling(extra.node)) { return Ok(None) }
                     }
                     changed_files.push(file)
                     changed_units.push(unit)
+                }
+                if extra.node != 0usize {
+                    if initializers.len() != 0usize { return Ok(None) }
+                    // Structural edits report modules. The body comparison
+                    // only collected names from files without the insertion.
+                    names.clear()
                 }
                 // The previous check knows whether a clone, resize or
                 // zero actually depends on type arguments. Newly introduced
@@ -865,10 +886,16 @@ impl DevSession {
                 self.seq = self.seq + 1u64
                 self.current = false
                 // Keep the original tree paired with the cached headers.
-                if extra != 0usize && errors.len() == 0usize {
-                    cache.overlay_node = extra
-                    cache.overlay_file = changed_files.as_view()[0usize]
-                    cache.overlay = take(changed_units)
+                if extra.node != 0usize && errors.len() == 0usize {
+                    // Parsing took each source buffer. Keep just the bytes
+                    // for repeat checks and release the temporary arenas.
+                    for ci in 0usize..changed_files.len() {
+                        changed_src.at(ci).data.extend(changed_units.get(ci).ast.source())
+                        if changed_files.as_view()[ci] == extra.file {
+                            cache.overlay_name = str.String.from(changed_units.get(ci).ast.spelling(extra.node))
+                        }
+                    }
+                    cache.overlay = take(changed_src)
                 } else if errors.len() == 0usize {
                     cache.overlay.clear()
                     while changed_units.len() > 0usize {

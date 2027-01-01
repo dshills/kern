@@ -272,3 +272,50 @@ func TestSelfhostDevHelperDirective(t *testing.T) {
 		t.Fatalf("session %+v, clean %+v", r.Diagnostics, want)
 	}
 }
+
+// The entry module is visited before lib. A new generic must be visible
+// before resolving the first caller and disappear again on rollback.
+func TestSelfhostDevCrossFileHelper(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	for _, name := range []string{"lib", "other"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("kern.mod", `{"entry":"app.kern"}`)
+	write("other/value.kern", "module other\nfunc Seed() -> u64 { return 1u64 }\n")
+	const header = "module app\nimport \"lib\"\nimport \"other\"\n"
+	const base = "module lib\nfunc Value() -> u64 { return 4u64 }\n"
+	const helper = "func Combine[T, U](x: view[T], y: view[U], n: u64) -> u64 { return n }\n"
+	const call = "lib.Combine(a, b, other.Seed())"
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(decl, expr string, status int) devReply {
+		t.Helper()
+		write("app.kern", header+"func value() -> u64 { a := lib.Value(); b := true; return "+expr+" }\n")
+		write("lib/value.kern", base+decl)
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("helper %q, caller %q: session %+v, clean %+v", decl, expr, r.Diagnostics, want)
+		}
+		return r
+	}
+	check("", "a", 0)
+	first := check(helper, call, 0)
+	if x := first.Result; x.Hits != 1 || !reflect.DeepEqual(x.Rechecked, []string{"app", "lib"}) || len(first.checkedFunctions()) != 0 {
+		t.Fatalf("unexpected structural edit report: %+v", x)
+	}
+	if x := check(helper, call, 0).Result; x.Hits != x.Modules {
+		t.Fatalf("exact repeat missed: %+v", x)
+	}
+	check(helper, "lib.Combine(a, b, false)", 2)
+	check(helper, "lib.Combine[u64, bool](a, b, a)", 0)
+	check("func Combine(x: bool) -> u64 { return 1u64 }\n", call, 2)
+	check(helper, "a", 0)
+	check("", call, 2)
+	check(helper, call, 0)
+	check("", "a", 0)
+	check("func Combine[T: Copy](x: view[T]) -> T { return copy(x) }\n", "lib.Combine(a)", 0)
+	check("", "a", 0)
+	check("func local(x: u64) -> u64 { return x }\n", "lib.local(a)", 2)
+}

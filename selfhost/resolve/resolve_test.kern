@@ -466,6 +466,8 @@ func test_isolated_function() {
     b := str.String.from("module app\nfunc helper() {}\n\nfunc tail() {}\n")
     other := str.String.from("module app\nfunc caller() { tail() }\n")
     check_isolated(a.as_view(), b.as_view(), other.as_view(), true)
+    check_isolated(a.as_view(), "module app\nfunc tail() {}\n\nfunc helper() {}\n", other.as_view(), true)
+    check_isolated(a.as_view(), "module app\nfunc tail() {}\n// changed\nfunc helper() {}\n", other.as_view(), false)
     check_isolated(b.as_view(), a.as_view(), other.as_view(), true)
     check_isolated(b.as_view(), a.as_view(), "module app\nfunc caller() { helper() }\n", false)
     check_isolated(a.as_view(), b.as_view(), "module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\n", false)

@@ -238,12 +238,16 @@ func same_except_bodies(more: view[Unit], less: view[Unit], extra: usize, dirty:
     skipped := false
     for body in a.as_view() {
         if body.node == extra {
+            // A blank line around the insertion can belong to either
+            // side of it. Compare all other header bytes exactly.
             start := more.ast.start(extra)
+            while start > x && str.is_space(more.ast.source()[start - 1usize]) { start = start - 1usize }
             if start < x || start - x > len(less.ast.source()) - y { return false }
             end := y + (start - x)
             if !str.equal(more.ast.source()[x:start], less.ast.source()[y:end]) { return false }
             x = more.ast.end(extra)
             y = end
+            while y < len(less.ast.source()) && str.is_space(less.ast.source()[y]) { y = y + 1usize }
             while x < len(more.ast.source()) && str.is_space(more.ast.source()[x]) { x = x + 1usize }
             dirty.push(extra)
             skipped = true
@@ -344,12 +348,16 @@ impl Graph {
 
 // Test discovery associates directives with the next function, even
 // when the insertion itself is not a test. Leave those files to discovery.
-// Generic and capability parameters need persistent bounds and scopes.
+// Unconstrained type parameters can live in the temporary type arena.
 func scratch_function(f: view[Unit], old: view[Unit], dirty: edit[Vec[usize]]) -> usize {
     if old.standard || f.standard || str.ends_with(f.path.as_view(), "_test.kern") { return 0usize }
     n := extra_function(f, old, dirty)
-    if n == 0usize || f.ast.child(n, 0usize) != 0usize || f.ast.child_count(f.ast.child(n, 1usize)) != 0usize ||
+    if n == 0usize || f.ast.child(n, 0usize) != 0usize ||
         f.ast.child_count(f.ast.child(n, 4usize)) != 0usize || f.ast.child_count(f.ast.child(n, 8usize)) != 0usize { return 0usize }
+    params := f.ast.child(n, 1usize)
+    for i in 0usize..f.ast.child_count(params) {
+        if f.ast.child_count(f.ast.child(f.ast.child(params, i), 0usize)) != 0usize { return 0usize }
+    }
     with name := f.ast.spelling(n) {
         if len(name) == 0usize || str.equal(name, "main") || str.starts_with(name, "test_") { return 0usize }
     }
