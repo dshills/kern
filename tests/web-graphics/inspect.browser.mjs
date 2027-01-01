@@ -12,6 +12,7 @@ await withBrowser(async browser => {
       const status = await page.locator('#status').textContent();
       assert.match(status,mode==='auto' ? /WEBGPU|WEBGL2/ : new RegExp(mode.toUpperCase()));
       const canvas = page.locator('#stage canvas');
+      assert.equal(await page.getByRole('slider',{name:'Pose',exact:true}).count(),1);
       async function change(fn) {
         const n = await page.evaluate(()=>host.stats.frameCount);
         await fn();
@@ -25,6 +26,13 @@ await withBrowser(async browser => {
       assert.ok(!walk.equals(await click('+1')));
       assert.ok(walk.equals(await click('−1')));
       const neck = await select(4);
+      const skeleton = page.getByRole('checkbox',{name:'Skeleton'});
+      const position = await skeleton.boundingBox();
+      await skeleton.check();
+      await page.waitForFunction(()=>document.querySelector('select').disabled);
+      assert.deepEqual(await skeleton.boundingBox(),position);
+      await skeleton.uncheck();
+      await page.waitForFunction(()=>!document.querySelector('select').disabled);
       assert.ok(!walk.equals(neck));
       if (process.env.CAPTURES) await page.screenshot({path:process.env.CAPTURES+'/'+mode+'.png'});
       assert.ok(!neck.equals(await select(1)));
