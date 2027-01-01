@@ -1,0 +1,26 @@
+Go RGBA: 2x2x4 255 0 0 255 0 255 0 128 0 0 255 64 9 8 7 0
+Go RGB: 3x1x3 1 2 3 4 5 6 250 251 252
+filters: 3x5x3 0 38 78 120 164 210 2 52 104 90 165 242 155 55 215 213 200 193 14 201 136 165 183 207 71 182 45 21 7 126 48 205 177 229 12 93 125 41 92 25 41 156 199 180 205
+5x4 round trip: true
+#4dfd06ff
+#0d66c5ff
+None
+None
+RGB: accepted
+1x7 round trip: true
+#4dfd0615
+#ba4de685
+None
+None
+RGBA: accepted
+no width: InvalidDimensions
+wrong length: InvalidPixels
+encode limit: LimitExceeded
+width limit: LimitExceeded
+height limit: LimitExceeded
+byte limit: LimitExceeded
+not a PNG: NotPng
+cut short: Truncated
+one byte more: TrailingData
+damaged: ChecksumMismatch
+strange: UnsupportedChunk ABCD

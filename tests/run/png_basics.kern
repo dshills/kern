@@ -1,0 +1,149 @@
+//! phase: 6
+//! expect: output png_basics
+// std/png: files that Go's image/png wrote, a file with each filter type on
+// one row (its pixels are the ones image/png reads), images made, edited,
+// written and read back in both formats, pixel at and past the edges, and
+// errors with and without a payload. tests/png_test.go compares many more
+// files, and every error, with image/png.
+module t
+import "std/color"
+import "std/png"
+import "std/str"
+
+const go_rgba: view[]u8 = "\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02\x08\x06\0\0\0r\xb6\r$\0\0\0\x1fIDATx\x9c\0\x12\0\xed\xff\x02\xff\0\0\xff\0\xff\0\x80\0\0\0\xff@\t\x08\x07\0\x03\07\x8f\x04\xd7\xe9\xc8à\0\0\0\0IEND\xaeB`\x82"
+const go_rgb: view[]u8 = "\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x01\x08\x02\0\0\0\x94\x82\x83\xe3\0\0\0\x17IDATx\x9c\0\n\0\xf5\xff\x02\x01\x02\x03\x04\x05\x06\xfa\xfb\xfc\x03\0\x06u\x03\t\xa1G\xf2+\0\0\0\0IEND\xaeB`\x82"
+// 3x5 RGB: row y has filter type y
+const filters: view[]u8 = "\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x05\x08\x02\0\0\0\x0f\x13\xc1\xf5\0\0\0?IDATx\x9c\02\0\xcd\xff\0\0&Nx\xa4\xd2\x024h\x01Z\xa5\xf2A\x92\xe5:\x91\xea\x02\xb4$\x96\n\x80\xf8r\xeel\x03\x0e\xa3:\xd3n\x0b\xaaK\xee\x04h\"ޜ\\\x1e\xe2\xa8p\x03\0\x05\xb8\x15\xb7\xa2˷\xae\0\0\0\0IEND\xaeB`\x82"
+
+func small() -> png.Limits {
+    return png.Limits { max_width: 16u32, max_height: 16u32, max_bytes: 1024usize }
+}
+
+func show_error(e: png.Error) {
+    match e {
+        NotPng => print_str("NotPng")
+        Truncated => print_str("Truncated")
+        ChecksumMismatch => print_str("ChecksumMismatch")
+        InvalidDimensions => print_str("InvalidDimensions")
+        InvalidPixels => print_str("InvalidPixels")
+        LimitExceeded => print_str("LimitExceeded")
+        TrailingData => print_str("TrailingData")
+        UnsupportedChunk(name) => { print_str("UnsupportedChunk "); print_str(name) }
+        _ => print_str("another error")
+    }
+    println()
+}
+
+func show_image(image: view[png.Image]) {
+    print_u64(u64(image.width()))
+    print_str("x")
+    print_u64(u64(image.height()))
+    print_str("x")
+    print_u64(u64(image.format().channels()))
+    for b in image.pixels() {
+        print_str(" ")
+        print_u64(u64(b))
+    }
+    println()
+}
+
+func read(label: view[]u8, file: view[]u8, limits: png.Limits) {
+    print_str(label)
+    print_str(": ")
+    match png.decode(file, limits) {
+        Ok(image) => show_image(image)
+        Err(e) => show_error(e)
+    }
+}
+
+func make(width: u32, height: u32, format: png.Format) -> Result[png.Image, png.Error] {
+    pixels := Vec[u8].new()
+    for i in 0usize..usize(width) * usize(height) * format.channels() {
+        pixels.push(truncate[u8](i * i * 3usize + 250usize))
+    }
+    return png.Image.from_pixels(width, height, format, pixels)
+}
+
+func show_pixel(image: view[png.Image], x: u32, y: u32) {
+    match image.pixel(x, y) {
+        Some(c) => {
+            hex := color.format_hex_rgba(c)
+            print_str(hex)
+        }
+        None => print_str("None")
+    }
+    println()
+}
+
+func round_trip(width: u32, height: u32, format: png.Format) -> Result[(), png.Error] {
+    image := make(width, height, format)?
+    image.pixels_edit()[0usize] = 77u8
+    file := png.encode(image, 4096usize)?
+    got := png.decode(file.as_view(), small())?
+    print_u64(u64(width))
+    print_str("x")
+    print_u64(u64(height))
+    print_str(" round trip: ")
+    print_bool(got.width() == width && got.height() == height && got.format().channels() == format.channels() && str.equal(got.pixels(), image.pixels()))
+    println()
+    show_pixel(got, 0u32, 0u32)
+    show_pixel(got, width - 1u32, height - 1u32)
+    show_pixel(got, width, 0u32)
+    show_pixel(got, 0u32, height)
+    return Ok(())
+}
+
+func refuse(label: view[]u8, r: Result[(), png.Error]) {
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(u) => print_str("accepted\n")
+        Err(e) => show_error(e)
+    }
+}
+
+func write_within(limit: usize) -> Result[(), png.Error] {
+    image := make(2u32, 2u32, png.Format.Rgb)?
+    file := png.encode(image, limit)?
+    return Ok(())
+}
+
+func wrong_length() -> Result[(), png.Error] {
+    image := png.Image.from_pixels(2u32, 2u32, png.Format.Rgb, Vec[u8].new())?
+    return Ok(())
+}
+
+func no_width() -> Result[(), png.Error] {
+    image := make(0u32, 2u32, png.Format.Rgb)?
+    return Ok(())
+}
+
+func main() -> i32 {
+    read("Go RGBA", go_rgba, small())
+    read("Go RGB", go_rgb, small())
+    read("filters", filters, small())
+
+    refuse("RGB", round_trip(5u32, 4u32, png.Format.Rgb))
+    refuse("RGBA", round_trip(1u32, 7u32, png.Format.Rgba))
+    refuse("no width", no_width())
+    refuse("wrong length", wrong_length())
+    refuse("encode limit", write_within(60usize))
+
+    read("width limit", go_rgb, png.Limits { max_width: 2u32, max_height: 1u32, max_bytes: 9usize })
+    read("height limit", go_rgba, png.Limits { max_width: 2u32, max_height: 1u32, max_bytes: 16usize })
+    read("byte limit", go_rgb, png.Limits { max_width: 3u32, max_height: 1u32, max_bytes: 8usize })
+    read("not a PNG", "GIF89a", small())
+    read("cut short", go_rgb[0usize:len(go_rgb) - 1usize], small())
+    damaged := Vec[u8].new()
+    damaged.extend(go_rgb)
+    damaged.push(0u8)
+    read("one byte more", damaged.as_view(), small())
+    damaged.as_edit()[45usize] = 9u8
+    read("damaged", damaged.as_view(), small())
+    // the critical chunk ABCD in place of the image data
+    strange := Vec[u8].new()
+    strange.extend(go_rgb[0usize:33usize])
+    strange.extend("\0\0\0\0ABCD\xdb\x17 \xa5")
+    read("strange", strange.as_view(), small())
+    return 0i32
+}

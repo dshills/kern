@@ -1,0 +1,455 @@
+// std/png: reads and writes 8-bit RGB and RGBA PNG images in memory.
+// Imported with `import "std/png"`; every declaration is exported
+// (spec/types.md §1).
+//
+//     limits := png.Limits { max_width: 4096u32, max_height: 4096u32, max_bytes: 67108864usize }
+//     match png.decode(file, limits) {
+//         Ok(image) => use(image.pixels())
+//         Err(e) => reject(e)
+//     }
+//
+// The scope is the PNG specification's color types 2 (RGB) and 6 (RGBA) at
+// bit depth 8 without interlacing. decode names every other valid format in
+// its error instead of converting it, and docs/png.md lists what it skips.
+// Samples are kept as stored: alpha is straight, and no gamma or color
+// profile is applied.
+//
+// There is no unsafe block here and no runtime entry beyond the allocator.
+// No input makes decode trap. Running out of memory traps oom, as Vec does.
+module png
+
+import "std/checksum"
+import "std/color"
+import "std/compress"
+
+// Format is the layout of a pixel: its samples in order, one byte each.
+union Format {
+    Rgb
+    Rgba
+}
+
+impl Format {
+    // channels is the number of bytes in a pixel.
+    func channels(view self) -> usize {
+        match self {
+            Rgb => return 3usize
+            Rgba => return 4usize
+        }
+    }
+}
+
+// Limits bounds what decode accepts. They are checked against the header
+// before anything is decompressed.
+struct Limits {
+    max_width: u32  // in pixels
+    max_height: u32  // in pixels
+    max_bytes: usize  // of decoded pixels: width * height * channels
+}
+
+// Error is why a file was not decoded, or an image not made or encoded.
+union Error {
+    NotPng  // the data does not start with the PNG signature
+    Truncated  // the data ends before the IEND chunk does
+    TrailingData  // there are bytes after the IEND chunk
+    InvalidChunk  // a chunk has a bad length or name, or is missing, repeated or out of order
+    ChecksumMismatch  // the CRC-32 of a chunk does not match
+    InvalidDimensions  // a width or height is zero or above max_dimension
+    InvalidHeader  // the header has values that PNG does not define
+    UnsupportedColorType(u8)  // grayscale (0), palette (3) or grayscale with alpha (4)
+    UnsupportedBitDepth(u8)  // RGB or RGBA with 16-bit samples
+    UnsupportedInterlace  // Adam7
+    UnsupportedTransparency  // an RGB image with a transparent color (tRNS)
+    UnsupportedChunk([4]u8)  // a chunk of this name, which a decoder must understand
+    LimitExceeded  // the image or the encoded file is larger than the caller allows
+    CorruptData  // the image data is not one complete zlib stream
+    AdlerMismatch  // the Adler-32 of the decompressed data does not match
+    SizeMismatch  // the decompressed data is not the size the header calls for
+    InvalidFilter(u8)  // a row has a filter type above 4
+    InvalidPixels  // from_pixels: not width * height * channels bytes
+}
+
+// max_dimension is the largest width or height in a PNG file, and also the
+// largest chunk length.
+const max_dimension: u32 = 2147483647u32
+
+const signature: view[]u8 = "\x89PNG\r\n\x1a\n"
+
+// Chunk names, as the big-endian words they are in the file.
+const name_ihdr: u32 = 1229472850u32
+const name_plte: u32 = 1347179589u32
+const name_idat: u32 = 1229209940u32
+const name_iend: u32 = 1229278788u32
+const name_trns: u32 = 1951551059u32
+
+// The length, name and CRC around a chunk's data.
+const chunk_overhead: usize = 12usize
+const header_len: usize = 13usize
+
+// encode splits the image data into IDAT chunks of at most this many bytes.
+const idat_max: usize = 262144usize
+
+// The zlib header and Adler-32 around a raw DEFLATE stream.
+const zlib_overhead: usize = 6usize
+
+// Image is a width, a height, a format and the pixels: rows from the top,
+// pixels from the left, with nothing between rows. The fields are private to
+// the module, so the pixels are always width * height * channels bytes.
+struct Image nocopy { wide: u32; high: u32; layout: Format; data: Vec[u8] }
+
+impl Image {
+    // from_pixels makes an image of pixels without copying them.
+    func from_pixels(width: u32, height: u32, format: Format, pixels: own Vec[u8]) -> Result[Image, Error] {
+        check_dimensions(width, height)?
+        match pixel_bytes(width, height, format) {
+            Some(n) => { if pixels.len() != n { return Err(Error.InvalidPixels) } }
+            None => return Err(Error.InvalidPixels)
+        }
+        return Ok(Image { wide: width, high: height, layout: format, data: pixels })
+    }
+
+    func width(view self) -> u32 { return self.wide }
+    func height(view self) -> u32 { return self.high }
+    func format(view self) -> Format { return self.layout }
+
+    func pixels(view self) -> view[]u8 { return self.data.as_view() }
+    func pixels_edit(edit self) -> edit[]u8 { return self.data.as_edit() }
+
+    // pixel is the color at column x of row y, counted from the top left. An
+    // RGB pixel is opaque. It is None outside the image.
+    func pixel(view self, x: u32, y: u32) -> Option[color.Rgba8] {
+        if x >= self.wide || y >= self.high { return None }
+        n := self.layout.channels()
+        at := (usize(y) * usize(self.wide) + usize(x)) * n
+        with data := self.data.as_view() {
+            if n == 3usize { return Some(color.rgb(data[at], data[at + 1usize], data[at + 2usize])) }
+            return Some(color.rgba(data[at], data[at + 1usize], data[at + 2usize], data[at + 3usize]))
+        }
+    }
+}
+
+func check_dimensions(width: u32, height: u32) -> Result[(), Error] {
+    if width == 0u32 || height == 0u32 || width > max_dimension || height > max_dimension {
+        return Err(Error.InvalidDimensions)
+    }
+    return Ok(())
+}
+
+// pixel_bytes is width * height * channels, or None when that is not a usize.
+func pixel_bytes(width: u32, height: u32, format: Format) -> Option[usize] {
+    match checked_mul(usize(width), format.channels()) {
+        Some(row) => return checked_mul(row, usize(height))
+        None => return None
+    }
+}
+
+// ---- Filters ----
+
+// predict is what filter kind expects a byte to be, from the same sample of
+// the pixel to the left (a), above (b), and above to the left (c). Samples
+// outside the image are zero. kind is 0 to 4: None, Sub, Up, Average, Paeth.
+func predict(kind: u8, a: u8, b: u8, c: u8) -> u8 {
+    if kind == 0u8 { return 0u8 }
+    if kind == 1u8 { return a }
+    if kind == 2u8 { return b }
+    if kind == 3u8 { return truncate[u8]((u32(a) + u32(b)) / 2u32) }
+    // Paeth: the neighbor nearest to a + b - c, with ties to a and then b.
+    pa := distance(b, c)
+    pb := distance(a, c)
+    sum := i32(a) + i32(b) - 2i32 * i32(c)
+    pc := sum
+    if sum < 0i32 { pc = 0i32 - sum }
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+func distance(a: u8, b: u8) -> i32 {
+    if a > b { return i32(a - b) }
+    return i32(b - a)
+}
+
+// unfilter turns rows of a filter byte and row filtered bytes into rows of
+// row pixel bytes, packed at the front of buf. A byte's place in the result
+// is always before the byte it is made from, so nothing is overwritten
+// before it is read.
+func unfilter(buf: edit[]u8, row: usize, rows: usize, channels: usize) -> Result[(), Error] {
+    for y in 0usize..rows {
+        to := y * row
+        from := to + y + 1usize
+        kind := buf[from - 1usize]
+        if kind > 4u8 { return Err(Error.InvalidFilter(kind)) }
+        for i in 0usize..row {
+            a := 0u8
+            b := 0u8
+            c := 0u8
+            if i >= channels { a = buf[to + i - channels] }
+            if y > 0usize {
+                b = buf[to - row + i]
+                if i >= channels { c = buf[to - row + i - channels] }
+            }
+            buf[to + i] = wrapping_add(buf[from + i], predict(kind, a, b, c))
+        }
+    }
+    return Ok(())
+}
+
+// residual is byte i of line less what filter kind predicts. above is the
+// row before line, or empty for the first row.
+func residual(kind: u8, line: view[]u8, above: view[]u8, i: usize, channels: usize) -> u8 {
+    a := 0u8
+    b := 0u8
+    c := 0u8
+    if i >= channels { a = line[i - channels] }
+    if len(above) > 0usize {
+        b = above[i]
+        if i >= channels { c = above[i - channels] }
+    }
+    return wrapping_sub(line[i], predict(kind, a, b, c))
+}
+
+// choose_filter picks the filter whose residuals, read as signed bytes, have
+// the least sum of magnitudes. This is the heuristic the PNG specification
+// suggests. The lowest filter type wins a tie.
+func choose_filter(line: view[]u8, above: view[]u8, channels: usize) -> u8 {
+    best := 0u8
+    least := 0u64
+    for kind in 0u8..5u8 {
+        sum := 0u64
+        for i in 0usize..len(line) {
+            r := residual(kind, line, above, i, channels)
+            if r > 127u8 { r = wrapping_neg(r) }
+            sum = sum + u64(r)
+        }
+        if kind == 0u8 || sum < least {
+            best = kind
+            least = sum
+        }
+    }
+    return best
+}
+
+// filter_row appends line to filtered as a filter byte and its residuals.
+func filter_row(line: view[]u8, above: view[]u8, channels: usize, filtered: edit[Vec[u8]]) {
+    kind := choose_filter(line, above, channels)
+    filtered.push(kind)
+    for i in 0usize..len(line) { filtered.push(residual(kind, line, above, i, channels)) }
+}
+
+// ---- Decoding ----
+
+struct Header { width: u32; height: u32; format: Format }
+
+// parse_header reads the 13 bytes of an IHDR chunk. Values that PNG does not
+// define are errors before those it defines and this module does not read.
+func parse_header(body: view[]u8) -> Result[Header, Error] {
+    if len(body) != header_len { return Err(Error.InvalidChunk) }
+    width := load_be[u32](body, 0usize)
+    height := load_be[u32](body, 4usize)
+    depth := body[8usize]
+    kind := body[9usize]
+    interlace := body[12usize]
+    check_dimensions(width, height)?
+
+    defined := depth == 8u8 || depth == 16u8
+    if kind == 0u8 || kind == 3u8 {
+        defined = depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || (depth == 16u8 && kind == 0u8)
+    } else if kind != 2u8 && kind != 4u8 && kind != 6u8 {
+        defined = false
+    }
+    // bytes 10 and 11 are the compression and filter methods
+    if !defined || body[10usize] != 0u8 || body[11usize] != 0u8 || interlace > 1u8 {
+        return Err(Error.InvalidHeader)
+    }
+
+    if kind != 2u8 && kind != 6u8 { return Err(Error.UnsupportedColorType(kind)) }
+    if depth != 8u8 { return Err(Error.UnsupportedBitDepth(depth)) }
+    if interlace != 0u8 { return Err(Error.UnsupportedInterlace) }
+    format := Format.Rgb
+    if kind == 6u8 { format = Format.Rgba }
+    return Ok(Header { width: width, height: height, format: format })
+}
+
+func is_letter(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+// inflate_zlib decompresses a zlib stream (RFC 1950) of exactly want bytes.
+func inflate_zlib(stream: view[]u8, want: usize) -> Result[Vec[u8], Error] {
+    if len(stream) < zlib_overhead { return Err(Error.CorruptData) }
+    // The method is 8 with a window of at most 32 KiB, the two bytes are a
+    // multiple of 31, and PNG does not allow a preset dictionary (bit 5).
+    head := u32(load_be[u16](stream, 0usize))
+    if ((head >> 8u32) & 15u32) != 8u32 || (head >> 12u32) > 7u32 || (head % 31u32) != 0u32 || (head & 32u32) != 0u32 {
+        return Err(Error.CorruptData)
+    }
+    end := len(stream) - 4usize
+    match compress.inflate(stream[2usize:end], want) {
+        Ok(data) => {
+            if checksum.adler32(data.as_view()) != load_be[u32](stream, end) {
+                return Err(Error.AdlerMismatch)
+            }
+            if data.len() != want { return Err(Error.SizeMismatch) }
+            return Ok(data)
+        }
+        Err(e) => match e {
+            LimitExceeded => return Err(Error.SizeMismatch)
+            _ => return Err(Error.CorruptData)
+        }
+    }
+}
+
+// decode reads a complete PNG file. It checks the CRC-32 of every chunk and
+// the Adler-32 of the image data, and it holds at most limits.max_bytes of
+// pixels (and a byte for each row) decompressed.
+func decode(data: view[]u8, limits: Limits) -> Result[Image, Error] {
+    for i in 0usize..8usize {
+        if i == len(data) { return Err(Error.Truncated) }
+        if data[i] != signature[i] { return Err(Error.NotPng) }
+    }
+    at := 8usize
+    header := Header { width: 0u32, height: 0u32, format: Format.Rgb }
+    size := 0usize
+    started := false  // after the IHDR chunk
+    palette := false  // after a PLTE chunk
+    filled := false  // after an IDAT chunk
+    previous := 0u32
+    stream := Vec[u8].new()
+    while true {
+        if len(data) - at < 8usize { return Err(Error.Truncated) }
+        length := load_be[u32](data, at)
+        name := load_be[u32](data, at + 4usize)
+        if length > max_dimension { return Err(Error.InvalidChunk) }
+        for b in data[at + 4usize:at + 8usize] {
+            if !is_letter(b) { return Err(Error.InvalidChunk) }
+        }
+        left := len(data) - at - 8usize
+        n := usize(length)
+        if left < 4usize || left - 4usize < n { return Err(Error.Truncated) }
+        end := at + 8usize + n
+        if checksum.crc32(data[at + 4usize:end]) != load_be[u32](data, end) {
+            return Err(Error.ChecksumMismatch)
+        }
+        if started == (name == name_ihdr) { return Err(Error.InvalidChunk) }
+
+        if name == name_ihdr {
+            header = parse_header(data[at + 8usize:end])?
+            started = true
+            if header.width > limits.max_width || header.height > limits.max_height {
+                return Err(Error.LimitExceeded)
+            }
+            match pixel_bytes(header.width, header.height, header.format) {
+                Some(bytes) => {
+                    if bytes > limits.max_bytes { return Err(Error.LimitExceeded) }
+                    size = bytes
+                }
+                None => return Err(Error.LimitExceeded)
+            }
+        } else if name == name_idat {
+            // the IDAT chunks are one stream and have to be consecutive
+            if filled && previous != name_idat { return Err(Error.InvalidChunk) }
+            filled = true
+            stream.extend(data[at + 8usize:end])
+        } else if name == name_iend {
+            if n != 0usize { return Err(Error.InvalidChunk) }
+        } else if name == name_plte {
+            // only a suggestion for these formats: checked, not used
+            if palette || filled || n == 0usize || n > 768usize || n % 3usize != 0usize {
+                return Err(Error.InvalidChunk)
+            }
+            palette = true
+        } else if name == name_trns {
+            match header.format {
+                Rgb => return Err(Error.UnsupportedTransparency)
+                Rgba => return Err(Error.InvalidChunk)
+            }
+        } else if data[at + 4usize] < 97u8 {
+            // a capital first letter marks a chunk a decoder must know
+            return Err(Error.UnsupportedChunk([data[at + 4usize], data[at + 5usize], data[at + 6usize], data[at + 7usize]]))
+        }
+        previous = name
+        at = end + 4usize
+        if name == name_iend { break }
+    }
+    if at != len(data) { return Err(Error.TrailingData) }
+    if !filled { return Err(Error.InvalidChunk) }
+
+    rows := usize(header.height)
+    want := 0usize
+    match checked_add(size, rows) {
+        Some(bytes) => want = bytes
+        None => return Err(Error.LimitExceeded)
+    }
+    pixels := inflate_zlib(stream.as_view(), want)?
+    unfilter(pixels.as_edit(), size / rows, rows, header.format.channels())?
+    pixels.resize(size, 0u8)
+    return Ok(Image { wide: header.width, high: header.height, layout: header.format, data: pixels })
+}
+
+// ---- Encoding ----
+
+func put_u32(out_file: edit[Vec[u8]], v: u32) {
+    var b: [4]u8 = zero()
+    store_be[u32](b, 0usize, v)
+    out_file.extend(b)
+}
+
+func put_chunk(out_file: edit[Vec[u8]], name: u32, body: view[]u8) {
+    put_u32(out_file, u32(len(body)))
+    start := out_file.len()
+    put_u32(out_file, name)
+    out_file.extend(body)
+    crc := checksum.crc32(out_file.as_view()[start:out_file.len()])
+    put_u32(out_file, crc)
+}
+
+// encode writes image as a PNG file of at most limit bytes: a header, the
+// image data and nothing else. The same image always gives the same bytes.
+// Each row takes the filter that choose_filter picks.
+func encode(image: view[Image], limit: usize) -> Result[Vec[u8], Error] {
+    channels := image.layout.channels()
+    row := usize(image.wide) * channels
+    rows := usize(image.high)
+    filtered := Vec[u8].with_capacity(image.data.len() + rows)
+    with pixels := image.data.as_view() {
+        for y in 0usize..rows {
+            start := y * row
+            above_from := start
+            if y > 0usize { above_from = start - row }
+            filter_row(pixels[start:start + row], pixels[above_from:start], channels, filtered)
+        }
+    }
+
+    // a zlib stream: 32 KiB window, default level, no dictionary
+    stream := Vec[u8].new()
+    stream.push(120u8)
+    stream.push(156u8)
+    match compress.deflate(filtered.as_view()) {
+        Ok(raw) => stream.extend(raw.as_view())
+        Err(e) => return Err(Error.CorruptData)
+    }
+    put_u32(stream, checksum.adler32(filtered.as_view()))
+
+    chunks := (stream.len() - 1usize) / idat_max + 3usize  // with IHDR and IEND
+    total := len(signature) + header_len + stream.len() + chunks * chunk_overhead
+    if total > limit { return Err(Error.LimitExceeded) }
+    file := Vec[u8].with_capacity(total)
+    file.extend(signature)
+    var head: [13]u8 = zero()
+    store_be[u32](head, 0usize, image.wide)
+    store_be[u32](head, 4usize, image.high)
+    head[8usize] = 8u8
+    match image.layout {
+        Rgb => head[9usize] = 2u8
+        Rgba => head[9usize] = 6u8
+    }
+    put_chunk(file, name_ihdr, head)
+    at := 0usize
+    while at < stream.len() {
+        end := stream.len()
+        if end - at > idat_max { end = at + idat_max }
+        put_chunk(file, name_idat, stream.as_view()[at:end])
+        at = end
+    }
+    put_chunk(file, name_iend, "")
+    return Ok(file)
+}

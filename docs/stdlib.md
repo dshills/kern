@@ -826,6 +826,7 @@ write into a caller-owned buffer instead.
 | `std/utf8` | Hosted & freestanding | `Cursor` for forward and backward traversal of Unicode scalars with byte bounds, `count` for scalar counts and `offset` for scalar-to-byte positions. |
 | `std/wav` | Hosted & freestanding | Mono or stereo 16-bit PCM in a RIFF/WAVE buffer. |
 | `std/uuid` | Hosted & freestanding | UUID parsing, formatting and byte conversion. It does not generate UUIDs. |
+| `std/png` | Hosted & freestanding | [PNG images](png.md) in memory with 8-bit RGB and RGBA pixels, filtered encoding and bounded decoding. |
 | `std/zip` | Hosted & freestanding | [Classic ZIP archives](zip.md) in memory with stored and DEFLATE entries, CRC verification and configurable limits. |
 | `std/varint` | Hosted & freestanding | Canonical LEB128 for `u64` and ZigZag-mapped `i64` |
 | `std/rand` | Mixed | `Rng`, a seeded generator whose sequence is identical everywhere (`below`, `fill`, `shuffle`, usable on bare metal); system CSPRNG (`Rng.from_os`, `fill`, `u64`, `below`, hosted only; [`docs/reports/runtime-signal-rand.md`](reports/runtime-signal-rand.md)) |
