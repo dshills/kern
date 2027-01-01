@@ -457,6 +457,7 @@ func (s *devSession) execute(pr project.Result, r *devResult) ([]diag.Diagnostic
 	} else {
 		plan, ds, err = s.tests.Prepare(&s.checks, pr.Files, cfg, s.watch.Tokens(), testrun.Options{
 			Cases: s.prop.cases, Seed: s.prop.seed, Replay: s.prop.replay,
+			StackBytes:  bo.effectiveStackBytes(),
 			Fuzz:        s.prop.fuzz,
 			Regressions: s.corpus.cases, Partial: len(s.named) > 0,
 			Filter: s.filter, Timeout: 10 * time.Second, Jobs: runtime.NumCPU(),
@@ -542,12 +543,8 @@ func (s *devSession) application(pr project.Result, bo BuildOptions, target stri
 		return []diag.Diagnostic{diag.New("CLI_INVALID_FLAGS", "", diag.Span{}, "program has no main function")}, nil
 	}
 	if r.Action == "run" {
-		stack := bo.StackBytes
-		if n, ok := stackBytesFromEnv(); ok {
-			stack = n
-		}
 		r.Run, err = testrun.RunProgram(next.mod, pr.Files[0].Name, testrun.ProgramOptions{
-			Opt: bo.Opt, Args: s.input.Args, Stdin: s.input.Stdin, StackBytes: stack,
+			Opt: bo.Opt, Args: s.input.Args, Stdin: s.input.Stdin, StackBytes: bo.effectiveStackBytes(),
 			Backtrace: os.Getenv("KERN_BACKTRACE") == "1", Timeout: 10 * time.Second,
 		})
 		if err == nil {

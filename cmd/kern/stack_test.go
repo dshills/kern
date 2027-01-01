@@ -139,3 +139,25 @@ func TestRunBacktraceFlag(t *testing.T) {
 		t.Errorf("KERN_BACKTRACE=1 without the flag: %q", got)
 	}
 }
+
+func TestTestStackBytes(t *testing.T) {
+	inProject(t, map[string]string{
+		"kern.mod": `{"entry":"app.kern","stack_bytes":2097152}`,
+		"app.kern": "module t\nfunc main() -> i32 { return 0i32 }\n",
+	})
+	for _, tc := range []struct{ env, want string }{{"", "2097152"}, {"4194304", "4194304"}, {"bad", "2097152"}} {
+		t.Setenv("KERN_STACK_BYTES", tc.env)
+		body := "module t\nfunc test_limit() { if thread.stack_bytes() != " + tc.want + "usize { trap_kind(explicit) } }\n"
+		if err := os.WriteFile("app_test.kern", []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errb := invoke(t, "", "test", "app_test.kern", "app.kern")
+		if code != 0 {
+			t.Fatalf("env %q: exit %d %s%s", tc.env, code, out, errb)
+		}
+		_, res := testResult(t, out)
+		if res.Summary.Pass != 1 {
+			t.Fatalf("expected one passing test: %s", out)
+		}
+	}
+}

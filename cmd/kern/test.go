@@ -169,7 +169,10 @@ func testCommand(args []string, stdout, stderr io.Writer) int {
 			return endWith(human, diag.SchemaVersion, ds, stdout)
 		}
 	}
+	var bo BuildOptions
+	bo.applyManifest(pr.Manifest)
 	res, ds, err := testHook(pr.Files, testrun.Options{
+		StackBytes:  bo.effectiveStackBytes(),
 		Fuzz:        prop.fuzz,
 		Regressions: saved.cases,
 		Partial:     len(named) > 0,

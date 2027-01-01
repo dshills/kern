@@ -89,6 +89,13 @@ func stackBytesFromEnv() (int, bool) {
 	return n, true
 }
 
+func (o BuildOptions) effectiveStackBytes() int {
+	if n, ok := stackBytesFromEnv(); ok {
+		return n
+	}
+	return o.StackBytes
+}
+
 // load discovers the program's files from the named ones, or from the
 // manifest when none is named, and writes the single JSON response for a
 // failure. It returns the result and whether the caller may go on.
@@ -279,11 +286,7 @@ func runProgram(args []string, stdout, stderr io.Writer, profile bool) int {
 	it.TestHooks = opts.TestHooks
 	it.Freestanding = opts.Env == "freestanding"
 	it.SetIdentityTags(opts.Opt != "release")
-	stack := opts.StackBytes
-	if n, ok := stackBytesFromEnv(); ok {
-		stack = n // the environment overrides the build's value, as natively
-	}
-	it.SetStackLimit(stack)
+	it.SetStackLimit(opts.effectiveStackBytes())
 	// the backtrace: --backtrace, which KERN_BACKTRACE overrides either
 	// way, as natively
 	bt := opts.Backtrace

@@ -306,3 +306,17 @@ func test_finish() { match demo() { Ok(u) => {}; Err(e) => trap() } }
 		}
 	}
 }
+
+func TestSelfhostTestStackBytes(t *testing.T) {
+	_, write, run := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern","stack_bytes":2097152}`)
+	write("app.kern", "module m\nfunc main() -> i32 { return 0i32 }\n")
+	write("app_test.kern", "module m\nfunc test_limit() { expect(thread.stack_bytes() == 2097152usize) }\n")
+	for _, engine := range []string{"interp", "native"} {
+		var got testrun.Result
+		run(0, &got, "test", "--engine="+engine, "app_test.kern", "app.kern")
+		if got.Summary.Pass != 1 || len(got.Configurations) != 2 {
+			t.Fatalf("%s: %+v", engine, got)
+		}
+	}
+}

@@ -446,6 +446,7 @@ impl Program {
         limit := usize(stack)
         if limit == 0usize { limit = 8388608usize }
         vm := new_machine(limit, hooks)
+        vm.host.spawn_stack = limit
         vm.freestanding = freestanding
         vm.coverage = coverage
         vm.clock = clock

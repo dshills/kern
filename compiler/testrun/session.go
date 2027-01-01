@@ -20,6 +20,7 @@ type Session struct {
 	originalInfo *resolve.Info
 	level        *level
 	filter       string
+	stackBytes   int
 	failed       []string
 	previous     map[string]regression
 }
@@ -63,7 +64,7 @@ func filterKey(o Options) string {
 
 func (s *Session) Prepare(checks *incremental.Session, srcs []*source.File, cfg incremental.Config, tokens parser.TokenCache, o Options) (*Plan, []diag.Diagnostic, error) {
 	p := &Plan{session: s, srcs: srcs, cfg: cfg, opts: o}
-	if s.level != nil && s.filter == filterKey(o) {
+	if s.level != nil && s.filter == filterKey(o) && s.stackBytes == o.StackBytes {
 		if edit, ok := s.bodies.Recheck(srcs, cfg, tokens); ok && p.reuse(edit) {
 			return p, nil, nil
 		}
@@ -106,7 +107,7 @@ func (p *Plan) reuse(edit incremental.Replacement) bool {
 
 func (p *Plan) remember(prog *resolve.Program, lv *level) {
 	p.IR = Reuse{Functions: len(lv.mod.Funcs)}
-	*p.session = Session{originalInfo: prog.Info, bodies: incremental.NewBodies(prog, p.cfg, p.Stats.Modules), level: lv, filter: filterKey(p.opts)}
+	*p.session = Session{originalInfo: prog.Info, bodies: incremental.NewBodies(prog, p.cfg, p.Stats.Modules), level: lv, filter: filterKey(p.opts), stackBytes: p.opts.StackBytes}
 }
 
 // Run executes every selected test, including when all functions were reused.
