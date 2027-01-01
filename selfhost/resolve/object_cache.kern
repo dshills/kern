@@ -598,8 +598,24 @@ func unit_path(input: view[]u8, i: usize) -> str.String {
     return path
 }
 
+// LLVM 23 spends substantial time trying to vectorize wide PHI bundles
+// at control flow joins. Bound the search without disabling SLP. Only
+// try this internal option with the measured Homebrew toolchain.
+func phi_budget_tool(path: view[]u8) -> bool {
+    return str.starts_with(path, "/opt/homebrew/Cellar/llvm/23.") && str.ends_with(path, "/bin/clang-23")
+}
+
+func limit_phi_search(cfg: view[Driver], release: bool) -> bool {
+    if !release || cfg.cache.len() != 0usize || cfg.debug_info || !cfg.target.equals("aarch64-apple-macosx") { return false }
+    path := clang_path()
+    match io.canonicalize(path.as_view()) {
+        Ok(real) => return phi_budget_tool(real.as_view())
+        Err(e) => return false
+    }
+}
+
 func object_worker(cfg: view[Driver], release: bool, tool: view[Backend], units: view[Vec[str.String]], input: view[]u8,
-                   job: view[]u8, pool: view[Mutex[ObjectQueue]]) {
+                   job: view[]u8, limit_phi: bool, pool: view[Mutex[ObjectQueue]]) {
     dir := io.join(cfg.cache.as_view(), "kern-llvm-v1")
     while true {
         i := 0usize
@@ -611,9 +627,16 @@ func object_worker(cfg: view[Driver], release: bool, tool: view[Backend], units:
         path := unit_path(input, i)
         source := str.String.from(path.as_view())
         source.push_str(".ll")
-        if tool.path.len() != 0usize {
+        if tool.path.len() != 0usize || limit_phi {
             match io.write_file(source.as_view(), units.get(i).as_view()) {
-                Ok(u) => { if tool.compile(source.as_view(), path.as_view()) { continue } }
+                Ok(u) => {
+                    if limit_phi {
+                        cc := object_command(cfg, release, "ir")
+                        cc.arg("-mllvm")
+                        cc.arg("-slp-phi-vectorization-budget=128")
+                        if quiet_object(cc, source.as_view(), path.as_view()) { continue }
+                    } else if tool.compile(source.as_view(), path.as_view()) { continue }
+                }
                 Err(e) => {}
             }
         }
@@ -641,17 +664,18 @@ func program_objects(cfg: view[Driver], release: bool, tool: view[Backend], unit
     }
     jobs := codegen_jobs()
     if jobs > units.len() { jobs = units.len() }
+    limit_phi := limit_phi_search(cfg, release)
     pool := Mutex[ObjectQueue].new(ObjectQueue { next: 0usize, code: 0i32, failure: None })
     // Only the claim and error publication need a lock. The caller drains
     // remaining jobs even when the system cannot start another worker.
     with scope := thread.scope() {
         for i in 1usize..jobs {
-            match scope.spawn(object_worker, cfg, release, tool, units, input, job.as_view(), pool) {
+            match scope.spawn(object_worker, cfg, release, tool, units, input, job.as_view(), limit_phi, pool) {
                 Ok(handle) => drop(handle)
                 Err(e) => break
             }
         }
-        object_worker(cfg, release, tool, units, input, job.as_view(), pool)
+        object_worker(cfg, release, tool, units, input, job.as_view(), limit_phi, pool)
     }
     with q := pool.lock() {
         match q.failure { Some(e) => return Err(e); None => {} }

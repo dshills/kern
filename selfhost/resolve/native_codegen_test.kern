@@ -236,3 +236,11 @@ func test_apple_backend() {
         }
     }
 }
+
+func test_phi_budget_tool() {
+    expect(phi_budget_tool("/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-23"))
+    expect(!phi_budget_tool("/opt/homebrew/Cellar/llvm/22.1/bin/clang-22"))
+    expect(!phi_budget_tool("/opt/homebrew/Cellar/llvm/23.1.8/bin/clang-wrapper"))
+    expect(!phi_budget_tool("/usr/bin/clang"))
+    expect(!phi_budget_tool("/usr/local/bin/clang-23"))
+}

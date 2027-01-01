@@ -126,17 +126,7 @@ impl Backend {
         if self.path.len() == 0usize { return false }
         cc := process.Command.new(self.path.as_view())
         if self.apple { self.frontend_job(cc) } else { self.llc_job(cc) }
-        cc.arg(input)
-        cc.arg("-o")
-        cc.arg(output)
-        match cc.output("") {
-            Ok(result) => {
-                if result.status.success() && result.stderr.len() == 0usize && result.stdout.len() == 0usize && regular(output) { return true }
-            }
-            Err(e) => {}
-        }
-        discard_file(output)
-        return false
+        return quiet_object(cc, input, output)
     }
 
     // The options of Clang's job that can affect Kern's IR.
@@ -380,4 +370,20 @@ func probe_native(cc: own process.Command, output: own str.String) -> NativePlan
     }
     text := probe_clang(cc)
     return native_plan(text.as_view(), output.as_view())
+}
+
+// A speculative object must be usable and silent. Otherwise replay the
+// ordinary Clang command so the user gets its original diagnostics.
+func quiet_object(cc: edit[process.Command], input: view[]u8, output: view[]u8) -> bool {
+    cc.arg(input)
+    cc.arg("-o")
+    cc.arg(output)
+    match cc.output("") {
+        Ok(result) => {
+            if result.status.success() && result.stderr.len() == 0usize && result.stdout.len() == 0usize && regular(output) { return true }
+        }
+        Err(e) => {}
+    }
+    discard_file(output)
+    return false
 }

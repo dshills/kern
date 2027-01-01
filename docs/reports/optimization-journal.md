@@ -2272,3 +2272,56 @@ reported in debug, aggregate inlining, parallel code generation, applicable
 backend, backtrace, trap and object cache checks. Successive release
 compiler rebuilds matched on each host. The M4 also passed the formatter
 corpus and bootstrap from Go.
+
+### Limit vectorizer search at wide control flow joins
+
+On ec2798f9, saved the compiler's split LLVM units and recompiled them
+in parallel with Clang -O2 and frame pointers. Time traces used 100 µs
+granularity. Summed backend durations on scale one were 3,729 ms on
+Linux x86-64 (Clang 18) and 2,776 ms on M4 Pro (Homebrew LLVM 23.1.8).
+These durations overlap across units and are not wall times. Instruction
+selection accounted for 622 and 233 ms, greedy register allocation 137
+and 88 ms. The LLVM optimizer took 2,258 and 1,871 ms respectively.
+
+Rejected three backend overrides. Four alternating pairs after warmup
+timed just object generation from saved inputs. The execution column
+uses the 2,000-iteration workload from the preceding experiment.
+
+| Override | Linux objects / execution (ms) | M4 objects / execution (ms) |
+| --- | ---: | ---: |
+| Default | 263.11 / 130.32 | 326.68 / 127.17 |
+| Disable machine scheduling | 255.28 / 135.68 | 291.71 / 133.81 |
+| Basic register allocator | 258.07 / 133.97 | 308.95 / 127.92 |
+| Fast instruction selection | 222.67 / 132.58 | 284.37 / 142.07 |
+
+Fast instruction selection also slowed Linux krg object generation
+from 202.18 to 212.25 ms. Rewriting 64 tag dispatch chains to LLVM
+switch instructions in scratch IR gave no clear release win on either
+machine. M4 debug objects went 80.23 → 76.15 ms but krg was unchanged.
+
+The M4 superword-level parallelism (SLP) vectorizer took 710 ms summed
+across the generated units. Turning it off entirely reduced object wall
+time from 315.46 to 268.73 ms but changed krg machine code. Instead
+limit the product of PHI bundle width and incoming edge count from
+1,024 to 128. One costly unit spent 11 ms in SLP instead of 40 ms.
+This leaves loop vectorization and ordinary SLP opportunities available.
+Only uncached split release IR jobs targeting Apple silicon with the
+recognized Homebrew Clang 23 binary try the internal LLVM option.
+Any tool error, output or missing object triggers the ordinary command.
+
+M4 clean release builds with warm runtime support went 412.55 → 363.25
+ms (16 alternating pairs after warmup, 15 wins). Original and repeated
+workloads produced byte-identical binaries, as did all eight applications
+from the previous section. The M4 was busy during an earlier option
+sweep, so discarded those timings. Four application pairs initially
+showed slower kload, klisp and Forge builds. A 12-pair repeat gave
+164.62 → 167.12 ms for kload (three wins), 165.63 → 165.14 ms for
+klisp, 186.63 → 186.99 ms for Forge and 196.51 → 195.03 ms for krg.
+The gain is specific to wide joins. Watch the small kload regression.
+
+An instrumented build with a deliberately unsupported LLVM option
+retried all 14 jobs and produced the identical scale-one executable.
+Linux and M4 passed 191 tests in each mode without live debug allocations,
+the applicable aggregate, parallel, backend, trap, backtrace and object
+cache integration tests, and identical successive release rebuilds.
+Linux keeps its existing command. No M1 Pro measurement for this change.
