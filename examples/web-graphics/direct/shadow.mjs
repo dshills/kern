@@ -5,6 +5,7 @@
 // Light space has its z axis toward the sun and one scale for all three axes.
 // The map covers x and y from -1 to 1. Stored depth is offset-scale*z, which
 // is 0 next to the sun and 1 behind everything.
+import {affineBounds, posedBounds} from './palette-bounds.mjs';
 import {cross} from './scene.mjs';
 
 const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
@@ -63,13 +64,24 @@ function batchBox(geometry, matrices) {
   }
   return found.box;
 }
+// Only the model box is shared. Apply the current ancestor transform in
+// shader precision, transposing its column-major matrix to affine rows.
+function posedWorldBox(skin, geometry, palette, world) {
+  const rows = new Float32Array(12);
+  for (let k = 0; k < 3; k++) {
+    for (let j = 0; j < 4; j++) rows[4*k+j] = world[4*j+k];
+  }
+  const {min,max} = affineBounds(posedBounds(skin,geometry,palette),rows);
+  return box([min,max]);
+}
 // The box of all drawn instances, or undefined if there are none.
 export function sceneBox(draws) {
   const range = empty();
   let any = false;
-  for (const {node,geometry,instances,world} of draws) {
+  for (const {node,geometry,instances,world,skin,palette} of draws) {
     if (!instances || !geometry.indices.length) continue;
-    include(range,place(world,node.matrices ? batchBox(geometry,node.matrices) : shapeBox(geometry)));
+    if (skin) include(range,posedWorldBox(skin,geometry,palette,world));
+    else include(range,place(world,node.matrices ? batchBox(geometry,node.matrices) : shapeBox(geometry)));
     any = true;
   }
   return any ? box(range) : undefined;
@@ -159,8 +171,10 @@ export function mapContent({draws, shadow:{matrix, depth, casters}}) {
   numbers.set(matrix);
   numbers.set(depth,16);
   let at = 18;
-  for (const {node,geometry,instances,world} of cast) {
+  for (const {node,geometry,instances,world,skin,palette} of cast) {
     arrays.push(geometry.vertices,geometry.indices,node.matrices);
+    // Different poses can fit exactly the same light projection.
+    if (skin) arrays.push(node.id,skin,palette.revision);
     numbers[at++] = geometry.stride;
     numbers[at++] = instances;
     for (let k = 0; k < 16; k++) numbers[at++] = world[k];

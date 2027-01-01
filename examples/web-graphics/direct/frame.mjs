@@ -56,7 +56,6 @@ export function directFrame({objects, camera, environment}, width, height, backe
   for (const {node} of frame.draws) {
     if (objects.get(node.material).normalMap) throw Error('Direct lighting does not support normal maps');
   }
-  if (posed?.length && shadow) throw Error('PAL1 shadow preparation unavailable');
   const lights = collectLights(objects), cast = shadow && directionalShadows(objects, frame.draws, shadow);
   const viewProjection = project(camera, width/height, backend);
   if (posed) checkPaletteViews(posed,viewProjection,cast);

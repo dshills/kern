@@ -4,6 +4,8 @@ import test from 'node:test';
 import {SceneRegistry} from '../../examples/web-graphics/scene-protocol.mjs';
 import {directFrame} from '../../examples/web-graphics/direct/frame.mjs';
 
+import {mapContent, sameContent} from '../../examples/web-graphics/direct/shadow.mjs';
+
 const options = {profile:'PAL1'};
 const golden = name=>readFileSync(new URL('../../specs/skeletal-animation/palette/golden/'+name+'.bin',import.meta.url));
 
@@ -27,6 +29,22 @@ for (const backend of ['webgpu','webgl2']) {
     assert.equal(prepare(registry).draws[0].palette,first.draws[0].palette);
     next.commit();
     assert.equal(prepare(registry).draws[0].palette,a.palette);
+  });
+  test(backend+' prepares shadows from candidate poses without invalidating the current map',()=>{
+    const registry = new SceneRegistry(options);
+    const stage = name=>registry.stage(golden(name));
+    const draw = snapshot=>directFrame(snapshot,640,480,backend,{...options,shadow:{casters:[12]}});
+    stage('lit').commit();
+    stage('lit-pose').commit();
+    const current = draw(registry), content = mapContent(current);
+    const repeat = stage('lit-pose');
+    const next = draw(repeat.candidate);
+    assert.deepEqual(current.shadow,next.shadow);
+    assert.ok(!sameContent(content,mapContent(next)));
+    assert.ok(sameContent(content,mapContent(draw(registry))));
+    repeat.commit();
+    assert.ok(sameContent(mapContent(next),mapContent(draw(registry))));
+    assert.ok(!sameContent(mapContent(next),mapContent(draw(stage('lit-parent').candidate))));
   });
   test(backend+' mixes ordinary and posed geometry and rejects unsafe placement before commit',()=>{
     const registry = new SceneRegistry(options);
