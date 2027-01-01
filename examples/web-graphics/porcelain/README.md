@@ -50,6 +50,40 @@ To view the scene in the standard host:
 npm --prefix examples/web-graphics run dev -- --project "$PWD/examples/web-graphics/porcelain"
 ```
 
+## Baked ambient light
+
+An opt-in page shows the gallery with true normals on the vessels and with
+ambient light dimmed by [baked occlusion](../../../bench/occlusion/README.md).
+The default page and its module stay as they are.
+
+```sh
+node examples/web-graphics/porcelain/build.mjs --openness
+node examples/web-graphics/porcelain/viewer.test.mjs openness
+node examples/web-graphics/porcelain/openness/test.mjs
+```
+
+It needs a direct renderer with the `openness` option, and the build stops
+without one. Build the default page too, and open `openness.html` beside it. The
+test saves pairs of captures in `dist/web-graphics/porcelain/openness/captures`.
+
+- **Better:** the inside of Corolla is smooth and keeps its color, the passage
+  through Oculus has depth, and a dark gap sets each plinth on the floor.
+- **Worse:** lamps shine into the deep necks of Meridian, Oculus and Sway, which
+  the original darkens. Openness dims ambient light alone, and only the key
+  lamp casts a shadow.
+
+[variant.mjs](openness/variant.mjs) patches a copy of the source, bakes it
+offline and compiles the result into the module. The floor and the sides of the
+plinths keep their turned normals. With true ones the plinths seemed to float.
+While plinths move, Kern only looks up the floor's openness by distance. The
+first build takes some seconds more to bake, and later ones reuse the result.
+
+On an Apple M4 Pro the first picture came after 387 ms on WebGPU and 414 ms on
+WebGL 2, against 438 and 459 ms for the original page (medians of nine local
+loads in Chrome). Setup no longer samples the field for shade. The module grows from
+59,377 to 307,456 bytes, or from 22 to 116 KB with gzip. The setup frame is
+14.1 MB.
+
 ## How it is made
 
 | File | Contents |

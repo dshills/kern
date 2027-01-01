@@ -1,0 +1,51 @@
+// Ambient openness for the gallery: how much of the sky each vertex sees,
+// baked offline by variant.mjs. That script copies the gallery, adds this file
+// and a generated one with the tables BAKED and FIRST, and points the gallery's
+// three meshes here. Nothing is baked while the page runs.
+module porcelain
+
+import "std/geometry"
+import "std/math"
+import "std/scene"
+
+// BAKED has one byte of occlusion for each vertex, mesh after mesh, and then a
+// floor profile for each exhibit. FIRST says where each mesh starts.
+const MESHES: usize = 7usize  // of an exhibit: its pieces, then its plinth
+const STEPS: usize = 64usize  // of a floor profile, over REACH from the plinth
+const REACH: f64 = 2.0f64
+
+func occlusion(at: usize) -> f64 { return f64(BAKED[at]) / 255.0f64 }
+
+// The renderer takes openness from the first texture coordinate.
+func opened(hidden: f64) -> scene.Vec2 { return scene.vec2(f32(1.0f64 - hidden), 0.0f32) }
+
+// send replaces scene.indexed for mesh j of exhibit i. A bake of other
+// vertices is refused.
+func send(s: edit[scene.Writer], k: edit[Kiln], id: scene.Geometry, i: usize, j: usize, vertices: usize, indices: usize) -> Result[(), scene.Error] {
+    first := FIRST[i * MESHES + j]
+    if FIRST[i * MESHES + j + 1usize] - first != vertices { return Err(scene.Error.Application) }
+    for v in 0usize..vertices { k.uv[v] = opened(occlusion(first + v)) }
+    return s.indexed_uv(id, k.vertex[0usize:vertices], k.index[0usize:indices], k.uv[0usize:vertices])
+}
+
+// Around a plinth, occlusion depends only on the distance to its axis, so the
+// floor follows a glide by looking it up. Under the plinth it stays as it is
+// at the side, since the mesh is open below.
+func around(i: usize, x: f64, z: f64) -> f64 {
+    square := x * x + z * z
+    if square >= (PLINTH + REACH) * (PLINTH + REACH) { return 0.0f64 }
+    t := math.max(sqrt(square) - PLINTH, 0.0f64) / REACH * f64(STEPS)
+    at := usize(math.min(t, f64(STEPS - 1usize)))
+    first := FIRST[FORMS * MESHES] + i * (STEPS + 1usize) + at
+    return math.lerp(occlusion(first), occlusion(first + 1usize), t - f64(at))
+}
+
+func send_floor(s: edit[scene.Writer], k: edit[Kiln], id: scene.Geometry, at: [4]geometry.Vec3, vertices: usize, indices: usize) -> Result[(), scene.Error] {
+    for v in 0usize..vertices {
+        p := k.vertex[v].position
+        hidden := 0.0f64
+        for i in 0usize..FORMS { hidden = hidden + around(i, f64(p.x) - at[i].x, f64(p.z) - at[i].z) }
+        k.uv[v] = opened(math.min(hidden, 1.0f64))
+    }
+    return s.indexed_uv(id, k.vertex[0usize:vertices], k.index[0usize:indices], k.uv[0usize:vertices])
+}
