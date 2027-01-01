@@ -847,6 +847,8 @@ int main(int argc, char **argv) {
         argc = 3;
     }
     // Only committed cases can publish a failure for this suite.
+    // Confirm protocol support before potentially expensive linking.
+    if (prepare && write(STDOUT_FILENO, "P", 1) != 1) return 125;
     if (!prepare) self = path;
     Bytes bundle = read_bundle(beside(path, ".objects"));
     bool testing = bundle.size >= 9 && !memcmp(bundle.data, "KERNTST1\n", 9);

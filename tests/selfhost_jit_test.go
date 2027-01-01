@@ -1002,12 +1002,12 @@ int main(void) { write(1, "running", 7); sleep(5); write(1, "late", 4); return 1
 				status                      int
 			}{
 				{"idle", "", "", "", 0},
-				{"cancel prepared", prepare(path), "2", "", 0},
-				{"prepared dispatch", prepare(path) + "G", "21", "kern-test-ready\n", 4},
-				{"invalid dispatch", prepare(path) + "X", "2", "invalid test dispatch", 125},
-				{"trailing dispatch", prepare(path) + "GG", "2", "invalid test dispatch", 125},
+				{"cancel prepared", prepare(path), "P2", "", 0},
+				{"prepared dispatch", prepare(path) + "G", "P21", "kern-test-ready\n", 4},
+				{"invalid dispatch", prepare(path) + "X", "P2", "invalid test dispatch", 125},
+				{"trailing dispatch", prepare(path) + "GG", "P2", "invalid test dispatch", 125},
 				{"partial preparation", prepare(path)[:18], "", "invalid test request", 125},
-				{"missing preparation", prepare(path + "-missing"), "", "cannot open", 125},
+				{"missing preparation", prepare(path + "-missing"), "P", "cannot open", 125},
 				{"partial", frame(path)[:17], "", "invalid test request", 125},
 				{"truncated", "short", "", "invalid test request", 125},
 				{"relative", frame("relative"), "", "invalid test request", 125},

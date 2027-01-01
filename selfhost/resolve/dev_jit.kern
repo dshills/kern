@@ -265,9 +265,18 @@ func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: vi
         // The child has the bundle and ordinal already. An old helper
         // waits for EOF instead of acknowledging the speculative link.
         match so.read_timeout(hello, wait)? {
-            Some(n) => { if n != 1usize || hello[0usize] != 50u8 { return Ok(false) } }
+            Some(n) => { if n != 1usize { return Ok(false) } }
             None => return Ok(false)
         }
+        // P acknowledges the protocol. Give linking the remaining case
+        // deadline. Early prelink helpers send only the final 2.
+        if hello[0usize] == 80u8 {
+            match so.read_timeout(hello, end.remaining())? {
+                Some(n) => { if n != 1usize { return Ok(false) } }
+                None => return Ok(false)
+            }
+        }
+        if hello[0usize] != 50u8 { return Ok(false) }
         worker.pipes.at(0usize).write_all("G")?
         worker.pipes.clear()
         return Ok(true)

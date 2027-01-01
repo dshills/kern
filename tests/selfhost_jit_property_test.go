@@ -104,6 +104,7 @@ func TestSelfhostJITPropertyHandoff(t *testing.T) {
 		{"unsupported", "exit 125", false},
 		{"dead", "kill -9 $$", false},
 		{"legacy", "printf 1; cat >/dev/null; exit 125", false},
+		{"slow link", "printf 1P; sleep 0.12; printf 2; tail -c 1 >> received; exit 125", true},
 		{"submitted", "printf 12; tail -c 1 >> received; exit 125", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,6 +126,15 @@ exit 0
 			dir, _, dev := jitTests(t, app, src, "--engine=jit", "--jobs=2")
 			r := dev("test")
 			if tc.submitted {
+				// Launch itself can miss the 50 ms greeting under load.
+				// Allow two fresh sessions, but require a real dispatch.
+				for attempt := 0; tc.name == "slow link" && r.OK && attempt < 2; attempt++ {
+					if r.Result.Cases != 5 {
+						t.Fatal(r.Result)
+					}
+					dir, _, dev = jitTests(t, app, src, "--engine=jit", "--jobs=2")
+					r = dev("test")
+				}
 				// A slow greeting can expire before the request is sent.
 				// In that case only cold starts are legal.
 				data, err := os.ReadFile(filepath.Join(dir, "received"))
@@ -132,6 +142,9 @@ exit 0
 					t.Fatal(err)
 				}
 				if !strings.Contains(string(data), "G") {
+					if tc.name == "slow link" {
+						t.Fatal("acknowledged link fell back before dispatch")
+					}
 					if !r.OK || r.Result.Cases != 5 {
 						t.Fatal(r)
 					}

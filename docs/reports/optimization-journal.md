@@ -2590,3 +2590,37 @@ Tests with an unchanged prior tree reuse its module name.
 Mac and Linux passed sibling selection, cache edits, dev recovery and
 the focused tests. Both produced matching consecutive release compilers
 in the isolated checkout. No timing claim for this correctness fix.
+
+### Separate JIT protocol detection from link time
+
+The 50 ms compatibility probe was also limiting how long a busy runner
+could spend linking. The runner now acknowledges protocol support before
+linking. The driver uses the remaining case deadline for readiness and
+still requires a separate dispatch byte. A simulated 120 ms link tests
+this path. A fresh helper can miss the initial greeting under load, so
+the test permits two new sessions and requires a committed request.
+Guest execution is never retried after dispatch.
+
+The M4 comparison against the original compiler and runner used
+three rounds per block of jit_standby.py. In ms, 100 cases fell from
+68.913 to 53.205 (12/12), 400 from 276.246 to 189.853 (11/12).
+Four 25-case properties fell from 72.967 to 54.028 on edits and
+68.580 to 50.407 on reruns (12/12 each). This measures the combined
+changes including discovery, not the cost of the acknowledgment alone.
+
+The first combined Mac run missed a slow-link dispatch and reported
+two native status 137 exits in TestSelfhostJITMatchesNative. Cause
+unconfirmed. Both tests passed twice in isolation, five times in the
+main checkout and on the full focused rerun. The revised handoff test
+passed five additional runs. Linux passed the shared driver checks.
+
+### Rejected extra helpers during staging
+
+In scratch, start additional ordinary helpers only during unchanged
+suite staging up to the last demand and job count. Keep idle refill
+at eight. Five rounds per block on the M4 with the same JIT runner
+gave krg-all reruns of 5.764 → 5.032 ms (20/20), but krg with affected
+selection went 5.401 → 5.330 (9/20), and repairs 16.365 → 16.781.
+Rerun-only krg improved 5.411 → 4.998 (14/20), while 64 ordinary tests
+regressed 13.975 → 14.813 (4/20). The first small workload overlapped
+the end of local testing. Results do not justify the extra processes.
