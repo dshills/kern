@@ -4048,3 +4048,44 @@ signature and recheck tests. Both reached identical stages two and
 three and passed 203 debug compiler tests with 204 zero-live reports.
 Linux passed 203 release tests. Local isolated bootstrap and hosted
 inventory passed. The M1 Pro was not measured in this round.
+
+## 2027-01-01 · Release object and repeated-copy experiments
+
+Linux Ryzen 9800X3D, LLVM 18.1.3, parser fixed point from the previous
+round. Detailed Clang traces for the 16 generated units ranged from 181
+to 321 ms. Two units tied at 321 ms. Their optimizer spans were 231
+and 220 ms, including InstCombine 67 and 44 ms and dead-store elimination
+20 and 17 ms. These are overlapping work intervals in an instrumented
+build. The longest krg and kawk units took 211 and 273 ms.
+
+Replayed only the saved IR jobs in parallel. One warmup then 12 measured
+rounds rotating the first configuration. Object wall medians in ms.
+
+| LLVM 18 setting | Scale one | krg | kawk |
+| --- | ---: | ---: | ---: |
+| Default | 246.18 | 184.04 | 270.70 |
+| DSE definitions per block 192 | 243.03 | 191.59 | 267.39 |
+| DSE walk limit 25 | 247.44 | 191.74 | 270.30 |
+| DSE scan limit 30 | 246.24 | 175.90 | 269.92 |
+
+The definition cap won 11/12 generated pairs and changed all 16 objects.
+All krg and kawk objects were byte-identical under that cap. Tried the
+cap in a Clang wrapper for application IR only. Separately tried emitting
+llvm.memcpy.inline for disjoint repeated-array prefix copies up to 128
+bytes. Two warmup pairs then 12 alternating pairs per experiment, clean
+release builds with warm support. Build / execution medians in ms.
+
+| Input | Default | Definition cap | Default again | Inline copies |
+| --- | ---: | ---: | ---: | ---: |
+| Chained generated | 310.24 / 129.61 | 307.65 / 129.56 | 302.38 / 129.66 | 307.06 / 129.88 |
+| krg | 221.19 / 25.66 | 227.48 / 26.13 | 222.86 / 26.33 | 212.59 / 26.28 |
+| ksort | 226.46 / 17.74 | 226.02 / 17.43 | 220.30 / 17.37 | 219.85 / 17.89 |
+
+Matched the 2,000-iteration chained checksum 5766898876780806889, regex
+matches and sorted output on 250,000 records. The copy trial changed 20
+calls in a separate whole-module IR check. All three ordinary split
+executables matched byte for byte in follow-up comparisons, so the ksort
+timing difference cannot establish slower generated code. Reject both
+trials. The compiler and LLVM defaults stay unchanged. At 246 ms for
+objects alone, the generated clean build needs a substantial reduction
+in optimizer work to leave room for checking and linking under 250 ms.
