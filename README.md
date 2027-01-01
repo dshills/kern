@@ -142,9 +142,9 @@ before deciding whether to update the [baseline](examples/gate/kern.gate.json).
 
 ## Geometry and simulation
 
-[![Exploded cutaway of a splined shaft, flange, gasket and fasteners, rendered by Kern’s experimental direct viewer](docs/images/flange.png)](examples/web-graphics/direct/demo/README.md)
+[![Exploded cutaway of a splined shaft, flange, gasket and fasteners, rendered by Kern’s experimental direct viewer](docs/images/flange.png)](https://kernlang.org/flange.html)
 
-**[Take the assembly apart](examples/web-graphics/direct/demo/README.md)** · [Read the geometry](examples/web-graphics/technical/parts.kern) · [Follow a click](examples/web-graphics/README.md#trace-a-click-from-the-browser-to-kern)
+**[Take the assembly apart](https://kernlang.org/flange.html)** · [Read the geometry](examples/web-graphics/technical/parts.kern) · [Follow a click](examples/web-graphics/README.md#trace-a-click-from-the-browser-to-kern)
 
 **[Open the geometry lab](https://kernlang.org/#surface)** and sweep an
 ellipse around a circle. Add three twists, raise a wave and switch from
@@ -167,7 +167,59 @@ run in a native tool or a browser through WebAssembly.
 An [experimental direct renderer](examples/web-graphics/direct/README.md)
 draws the Flange Assembly with WebGPU or WebGL 2 without Three.js.
 
+### What does one click cost?
+
+[Pick a building](https://kernlang.org/block-study.html) in the City Block
+Study. The benchmark expands the scene into **211,774 triangles** and
+tests 1,024 rays across 16 views. A bounding volume hierarchy (BVH)
+lets the search skip whole groups of triangles.
+
+Rotate the camera and the block together. The image stays the same,
+but the axis-aligned boxes around the buildings now enclose more empty
+space. The average search goes from **7.56 to 116.20 triangle tests**
+per ray across the image. Both searches matched a full scan exactly.
+
+<details>
+<summary>Triangle tests per ray · recorded Apple M4 Pro study</summary>
+
+| Ray sample | Original mean | Tilted mean | Original p95 | Tilted p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Across the image | 7.561 | 116.203 | 34 | 293 |
+| Near the center | 7.806 | 249.209 | 19 | 470 |
+| Aimed at thin triangles | 18.486 | 186.521 | 82 | 375 |
+
+These are counts of triangle tests. The benchmark measures time separately.
+[Method and reproduction](bench/bvh/block/README.md) · [Raw samples](bench/bvh/block/m4-pro.json)
+
+</details>
+
+### From a path to a pose
+
+[Fly through 36 arches](https://kernlang.org/spline-flight.html) along
+a [spline](examples/web-graphics/spline-flight/README.md). The camera
+moves at a steady speed even when the waypoints are spaced unevenly.
+
+[Try the elbow preview](https://kernlang.org/elbow.html) and tap the
+sleeve three times. At 135°, the inside of the bend pinches. The rigid
+silver copy shows how much volume the blend loses. The
+[articulation tests](docs/reports/skeletal-animation.md#p2--skinning-and-articulation)
+check all 1,634 vertices against independent calculations. This is
+post-RC2 work. [Build the scene from source](examples/web-graphics/articulation/README.md).
+
+[![A procedurally modeled doe in the Kern skeletal animation viewer](docs/images/wildlife.jpg)](https://kernlang.org/wildlife.html)
+
+**[Watch the doe listen](https://kernlang.org/wildlife.html)** · [Build the scene](examples/web-graphics/wildlife/README.md) · [Read the validation report](docs/reports/skeletal-animation.md)
+
+Watch the ears move before the head turns. A 29-joint skeleton drives
+6,510 vertices. The gait and listening gesture share a clock, so the doe
+can stop, look around and resume walking. In a 10,000-update test the
+Wasm memory stayed at 4,259,840 bytes. The scene is a post-RC2 preview.
+
 ## Built with Kern
+
+[Forge](tools/forge/README.md) reads a build graph, runs independent
+commands in parallel and remembers which outputs need rebuilding. Kern
+implements its planner, scheduler and on-disk state.
 
 **[Insert the ninth key](https://kernlang.org/#kdb)** into a B+ tree. Eight
 records fit on a 4,096-byte page. The ninth needs 494 bytes and only 124
