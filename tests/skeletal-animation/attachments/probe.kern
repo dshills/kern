@@ -1,8 +1,12 @@
 // Deforms the real doe mesh with the real gesture, for check.mjs to inspect.
+// deform poses the gesture alone. carried poses it over the walk, stop and
+// idle clips, at a time of the scene's plan, on legs at rest.
 module probe
 import "anatomy"
 import "attention"
 import "binding"
+import "carriage"
+import "gait"
 import "std/geometry"
 import "std/pose"
 import "std/scene"
@@ -17,7 +21,7 @@ struct State {
 }
 
 // 0 is success. Any other value names the step that failed.
-func posed(s: edit[State], seconds: f64) -> u32 {
+func posed(s: edit[State], seconds: f64, clips: bool) -> u32 {
     anatomy.Build(s.Mesh)
     n := s.Mesh.VertexCount
     var points: [29]scene.Vec3 = zero()
@@ -36,7 +40,15 @@ func posed(s: edit[State], seconds: f64) -> u32 {
     match binding.BindInto(points, parents, joints) { Err(e) => return 1u32; Ok(u) => { } }
     match binding.WeightsInto(points, s.Mesh.Vertices[:n], s.Mesh.Regions[:n], s.Weights) { Err(e) => return 2u32; Ok(u) => { } }
     match pose.rest_into(joints, rest) { Err(e) => return 3u32; Ok(u) => { } }
-    match attention.Apply(joints, rest, seconds, locals) { Err(e) => return 4u32; Ok(u) => { } }
+    var heard: f64 = seconds
+    if clips {
+        // The plan of ../../../examples/web-graphics/wildlife/main.kern.
+        plan := gait.Walk(gait.Ramp(0.08f64), 7u64, 4u32, 3.0f64, 4u32)
+        match carriage.Apply(plan, joints, rest, seconds, locals) { Err(e) => return 9u32; Ok(u) => { } }
+        rest = locals
+        heard = seconds - plan.stops()
+    }
+    match attention.Apply(joints, rest, heard, locals) { Err(e) => return 4u32; Ok(u) => { } }
     match skeleton.bind_inverse_into(joints, inverse) { Err(e) => return 5u32; Ok(u) => { } }
     match skeleton.globals_into(joints, locals, globals) { Err(e) => return 6u32; Ok(u) => { } }
     match skin.palette_into(globals, inverse, palette) { Err(e) => return 7u32; Ok(u) => { } }
@@ -48,9 +60,10 @@ extern "C" func state_bytes() -> u32 { return u32(size_of[State]()) }
 extern "C" func mesh_bytes() -> u32 { return u32(size_of[anatomy.Mesh]()) }
 
 contract { requires "p points to aligned, exclusive, zero-initialized storage of state_bytes() bytes" }
-func run(p: RawPtr[u8], seconds: f64) -> u32 {
+func run(p: RawPtr[u8], seconds: f64, clips: bool) -> u32 {
     unsafe {
-        with s := ptr_edit(ptr_cast[State,u8](p)) { return posed(s, seconds) }
+        with s := ptr_edit(ptr_cast[State,u8](p)) { return posed(s, seconds, clips) }
     }
 }
-extern "C" func deform(p: RawPtr[u8], seconds: f64) -> u32 { return run(p, seconds) }
+extern "C" func deform(p: RawPtr[u8], seconds: f64) -> u32 { return run(p, seconds, false) }
+extern "C" func carried(p: RawPtr[u8], seconds: f64) -> u32 { return run(p, seconds, true) }

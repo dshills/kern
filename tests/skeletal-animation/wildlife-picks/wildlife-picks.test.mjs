@@ -29,8 +29,8 @@ function patch(scene, x, y, id, phase) {
 }
 
 function silhouette(scene, moved, phase) {
-  const left = patch(scene, 742, 112, moved ? coat : sky, phase);
-  const right = patch(scene, 768, 116, moved ? sky : coat, phase);
+  const left = patch(scene, 796, 185, moved ? coat : sky, phase);
+  const right = patch(scene, 774, 116, moved ? sky : coat, phase);
   return {left, right};
 }
 

@@ -143,11 +143,11 @@ shares the live rig. The [asset guide](../../docs/guides/skeletal-animation.md),
 [cycle capture tool](../../tests/skeletal-animation/cycle/README.md) cover setup,
 stance limits and timestamped visual inspection.
 
-**Open for P5.** The [gait](../../examples/web-graphics/wildlife/gait/README.md)
-generates walk, stop and idle procedurally. Only the
-[listening gesture](../../examples/web-graphics/wildlife/attention/attention.kern)
-uses a masked clip. The scene meets the behavioral goal without
-the three separate clips specified above.
+The [carriage clips](../../examples/web-graphics/wildlife/carriage/README.md)
+animate the neck, head, ears and tail through walk, stop and idle. The
+[gait solver](../../examples/web-graphics/wildlife/gait/README.md) retains
+the root and legs so the hooves stay planted. The masked listening gesture
+runs after the clips. Close-up review of the revised transitions is pending.
 
 Chrome exercised both hosts. The graphics suite passed `--fast` and `--ci`. The
 [Safari run](../../docs/reports/skeletal-animation.md#foreleg-revision) stopped before

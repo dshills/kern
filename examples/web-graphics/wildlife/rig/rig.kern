@@ -2,6 +2,7 @@ module rig
 import "anatomy"
 import "attention"
 import "binding"
+import "carriage"
 import "gait"
 import "std/geometry"
 import "std/scene"
@@ -101,13 +102,18 @@ func PartInfluences(body: view[anatomy.Mesh], i: usize, dst: edit[]scene.Influen
 
 func paletteAt(joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, seconds: f64, plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var walk: [29]skeleton.Local = zero()
+    var carried: [29]skeleton.Local = zero()
     var locals: [29]skeleton.Local = zero()
     var moment: gait.Moment = zero()
     match gait.PoseInto(plan, joints, seconds, walk) {
         Err(e) => return Err(scene.Error.Application)
         Ok(now) => { moment = now }
     }
-    match attention.Apply(joints, walk, seconds - plan.stops(), locals) {
+    match carriage.Apply(plan, joints, walk, seconds, carried) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => { }
+    }
+    match attention.Apply(joints, carried, seconds - plan.stops(), locals) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }

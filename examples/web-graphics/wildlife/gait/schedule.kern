@@ -92,6 +92,9 @@ impl Plan {
     // ends is the time of the last landing. The animal then stands still.
     func ends(view self) -> f64 { return self.resumes() + self.Period * length(self.Second) }
 
+    // settling is the seconds a bout takes to reach full speed, and to stop.
+    func settling(view self) -> f64 { return settle * self.Period }
+
     // total is the metres covered by a bout of this many strides.
     func total(view self, strides: u32) -> f64 {
         if strides == 0u32 { return 0.0f64 }

@@ -1,0 +1,364 @@
+// How the deer carries its neck, head, ears and tail: one clip to walk, one
+// to come to a stop and one to stand, faded into each other on the clock of
+// the gait.
+//
+//     carriage.Apply(plan, joints, walking, seconds, locals)?
+//
+// Each clip turns five joints that carry no leg, and is added to the pose in
+// `walking`. The root, trunk and legs are an exact copy, so the gait alone
+// decides where a hoof is. README.md describes the clips and the fades.
+//
+// Apply keeps no state: a seek is a call with another time. The rig has 29
+// joints with identity bind rotations, +Y up and facing -Z.
+module carriage
+
+import "gait"
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/motion"
+import "std/pose"
+import "std/skeleton"
+
+// Error leaves the destination as it was.
+union Error {
+    Count  // joints or walking does not have 29 elements, or dst has fewer
+    Plan  // a field of the plan is outside its limits
+    Time  // seconds is not finite
+    Rig(skeleton.Error)  // the joints are not a skeleton
+    Bind(usize)  // the bind rotation of this joint is not the identity
+    Motion(motion.Error)
+    Pose(pose.Error)
+}
+
+// The clips. Each has a track for every joint in moving, in this order.
+const Walk: usize = 0usize
+const Stop: usize = 1usize
+const Idle: usize = 2usize
+
+const joint_count: usize = 29usize
+const track_count: usize = 5usize
+const moving: [5]usize = [3usize, 4usize, 6usize, 7usize, 8usize]
+const neck: usize = 0usize
+const head: usize = 1usize
+const left_ear: usize = 2usize
+const right_ear: usize = 3usize
+const tail: usize = 4usize
+
+// rig_id is the key of this joint order and bind, as in ../palette/main.kern.
+const rig_id: u64 = 21319492u64
+
+// The walk clip lasts one stride, and is timed in strides. The others are
+// timed in seconds.
+const durations: [3]f64 = [1.0f64, 1.8f64, 4.0f64]
+const loops: [3]bool = [true, false, true]
+
+// The withers are highest 0.89 of a stride after the first lift, and again
+// half a stride later. The walk clip starts there.
+const crest: f64 = 0.89f64
+
+// The last hoof lands this far into the stop clip. It plays at the speed
+// that makes this so, whatever the period of the gait.
+const landing: f64 = 0.9f64
+// Seconds of the stop clip: the fade into it, and when the idle takes over.
+const brake_fade: f64 = 0.35f64
+const handover: f64 = 1.3f64
+
+// Key is a turn in degrees about an axis in the frame of the parent: the axis
+// scaled by the angle. +X lifts the nose and lays an ear back, +Y turns left,
+// and -X raises the tail.
+struct Key { clip: usize; track: usize; time: f64; turn: geometry.Vec3 }
+
+func key(clip: usize, track: usize, time: f64, x: f64, y: f64, z: f64) -> Key {
+    return Key { clip: clip, track: track, time: time, turn: geometry.vec3(x, y, z) }
+}
+
+const key_count: usize = 74usize
+
+// The keys of a track are together, in order of time. The first and last of a
+// clip that loops are equal.
+func keys() -> [74]Key {
+    return [
+        // The neck is carried low. It sinks as the withers rise, twice a
+        // stride, and swings against the chest. The head makes up for half.
+        key(Walk, neck, 0.0f64, -6.0f64, 0.0f64, 0.0f64),
+        key(Walk, neck, 0.25f64, -3.0f64, -1.2f64, 0.0f64),
+        key(Walk, neck, 0.5f64, -6.0f64, 0.0f64, 0.0f64),
+        key(Walk, neck, 0.75f64, -3.0f64, 1.2f64, 0.0f64),
+        key(Walk, neck, 1.0f64, -6.0f64, 0.0f64, 0.0f64),
+        key(Walk, head, 0.0f64, 4.0f64, 0.0f64, 0.0f64),
+        key(Walk, head, 0.25f64, 2.5f64, 0.8f64, 0.0f64),
+        key(Walk, head, 0.5f64, 4.0f64, 0.0f64, 0.0f64),
+        key(Walk, head, 0.75f64, 2.5f64, -0.8f64, 0.0f64),
+        key(Walk, head, 1.0f64, 4.0f64, 0.0f64, 0.0f64),
+        // Loose ears lie back and bob.
+        key(Walk, left_ear, 0.0f64, 7.0f64, 0.0f64, 2.0f64),
+        key(Walk, left_ear, 0.25f64, 3.0f64, 0.0f64, 0.0f64),
+        key(Walk, left_ear, 0.5f64, 7.0f64, 0.0f64, 2.0f64),
+        key(Walk, left_ear, 0.75f64, 3.0f64, 0.0f64, 0.0f64),
+        key(Walk, left_ear, 1.0f64, 7.0f64, 0.0f64, 2.0f64),
+        key(Walk, right_ear, 0.0f64, 7.0f64, 0.0f64, -2.0f64),
+        key(Walk, right_ear, 0.25f64, 3.0f64, 0.0f64, 0.0f64),
+        key(Walk, right_ear, 0.5f64, 7.0f64, 0.0f64, -2.0f64),
+        key(Walk, right_ear, 0.75f64, 3.0f64, 0.0f64, 0.0f64),
+        key(Walk, right_ear, 1.0f64, 7.0f64, 0.0f64, -2.0f64),
+        // The tail swings once a stride.
+        key(Walk, tail, 0.0f64, -2.0f64, 0.0f64, 0.0f64),
+        key(Walk, tail, 0.25f64, -2.0f64, 0.0f64, 4.0f64),
+        key(Walk, tail, 0.5f64, -2.0f64, 0.0f64, 0.0f64),
+        key(Walk, tail, 0.75f64, -2.0f64, 0.0f64, -4.0f64),
+        key(Walk, tail, 1.0f64, -2.0f64, 0.0f64, 0.0f64),
+
+        // The neck dips as the trunk brakes, comes up past its rest after the
+        // last hoof lands and settles. Ears prick, the right one later, and
+        // are back in time for the listening gesture: both at once would pull
+        // their roots out of the skull.
+        key(Stop, neck, 0.0f64, -5.0f64, 0.0f64, 0.0f64),
+        key(Stop, neck, 0.45f64, -9.0f64, 0.0f64, 0.0f64),
+        key(Stop, neck, 0.9f64, -2.0f64, 0.0f64, 0.0f64),
+        key(Stop, neck, 1.25f64, 3.0f64, 0.0f64, 0.0f64),
+        key(Stop, neck, 1.8f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, head, 0.0f64, 3.5f64, 0.0f64, 0.0f64),
+        key(Stop, head, 0.5f64, 6.0f64, 0.0f64, 0.0f64),
+        key(Stop, head, 0.95f64, 1.0f64, 0.0f64, 0.0f64),
+        key(Stop, head, 1.3f64, -2.0f64, 0.0f64, 0.0f64),
+        key(Stop, head, 1.8f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, left_ear, 0.0f64, 5.0f64, 0.0f64, 1.0f64),
+        key(Stop, left_ear, 0.45f64, 5.0f64, 0.0f64, 1.0f64),
+        key(Stop, left_ear, 0.75f64, -5.0f64, 0.0f64, 0.0f64),
+        key(Stop, left_ear, 1.05f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, left_ear, 1.8f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, right_ear, 0.0f64, 5.0f64, 0.0f64, -1.0f64),
+        key(Stop, right_ear, 0.55f64, 5.0f64, 0.0f64, -1.0f64),
+        key(Stop, right_ear, 0.85f64, -5.0f64, 0.0f64, 0.0f64),
+        key(Stop, right_ear, 1.15f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, right_ear, 1.8f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Stop, tail, 0.0f64, -2.0f64, 0.0f64, 0.0f64),
+        key(Stop, tail, 0.55f64, -8.0f64, 0.0f64, 0.0f64),
+        key(Stop, tail, 0.9f64, -4.0f64, 0.0f64, 3.0f64),
+        key(Stop, tail, 1.3f64, -1.0f64, 0.0f64, -2.0f64),
+        key(Stop, tail, 1.8f64, 0.0f64, 0.0f64, 0.0f64),
+
+        // Standing, the neck breathes and the gaze drifts to one side. Ears
+        // and tail twitch in the last second, after the 3 s of listening.
+        key(Idle, neck, 0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, neck, 1.0f64, 1.2f64, -0.8f64, 0.0f64),
+        key(Idle, neck, 2.0f64, 0.0f64, -1.6f64, 0.0f64),
+        key(Idle, neck, 3.0f64, 1.2f64, -0.8f64, 0.0f64),
+        key(Idle, neck, 4.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, head, 0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, head, 1.0f64, -0.6f64, -1.0f64, 0.0f64),
+        key(Idle, head, 2.0f64, 0.0f64, -2.0f64, 0.0f64),
+        key(Idle, head, 3.0f64, -0.6f64, -1.0f64, 0.0f64),
+        key(Idle, head, 4.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, left_ear, 0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, left_ear, 3.1f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, left_ear, 3.25f64, 7.0f64, 3.0f64, 1.5f64),
+        key(Idle, left_ear, 3.55f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, left_ear, 4.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, right_ear, 0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, right_ear, 3.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, right_ear, 3.5f64, 5.0f64, -6.0f64, -1.0f64),
+        key(Idle, right_ear, 4.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, tail, 0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, tail, 3.0f64, 0.0f64, 0.0f64, 0.0f64),
+        key(Idle, tail, 3.2f64, -5.0f64, 0.0f64, 7.0f64),
+        key(Idle, tail, 3.45f64, -4.0f64, 0.0f64, -6.0f64),
+        key(Idle, tail, 4.0f64, 0.0f64, 0.0f64, 0.0f64)
+    ]
+}
+
+// Clip is one clip as std/motion plays it. Linear keys follow a smooth curve
+// through the turns above, steps to a span.
+const steps: usize = 6usize
+const room: usize = 160usize
+
+struct Clip {
+    about: motion.Clip
+    tracks: [5]motion.Track
+    times: [160]f64
+    turns: [160]linalg.Quat
+    used: usize
+}
+
+func rotation(degrees: geometry.Vec3) -> linalg.Quat {
+    match linalg.Quat.from_axis_angle(degrees, linalg.radians(degrees.length())) {
+        Ok(q) => return q
+        // no turn, so no axis
+        Err(e) => return linalg.Quat.identity()
+    }
+}
+
+// slope is the speed at a key between spans of speed a and b: their harmonic
+// mean, or 0 where the motion turns back. The curve then never overshoots.
+func slope(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0f64 { return 0.0f64 }
+    return 2.0f64 * a * b / (a + b)
+}
+
+func speed(a: Key, b: Key) -> geometry.Vec3 { return b.turn.subtract(a.turn).scale(1.0f64 / (b.time - a.time)) }
+
+// tangent is the speed at list[i], for a track with keys first to last. A
+// clip that loops goes on from its last key to its second.
+func tangent(list: view[]Key, first: usize, last: usize, i: usize, looping: bool) -> geometry.Vec3 {
+    end := i == first || i == last
+    if end && !looping { return geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+    var before: geometry.Vec3 = speed(list[last - 1usize], list[last])
+    var after: geometry.Vec3 = speed(list[first], list[first + 1usize])
+    if !end {
+        before = speed(list[i - 1usize], list[i])
+        after = speed(list[i], list[i + 1usize])
+    }
+    return geometry.vec3(slope(before.x, after.x), slope(before.y, after.y), slope(before.z, after.z))
+}
+
+// build writes the tracks of one clip to a Clip that holds zeros.
+func build(which: usize, clip: edit[Clip]) {
+    clip.about = motion.Clip { rig: rig_id, joints: joint_count, duration: durations[which] }
+    list := keys()
+    for track in 0usize..track_count {
+        var first: usize = 0usize
+        while list[first].clip != which || list[first].track != track { first = first + 1usize }
+        var last: usize = first
+        while last + 1usize < key_count && list[last + 1usize].clip == which && list[last + 1usize].track == track { last = last + 1usize }
+        start := clip.used
+        clip.times[start] = list[first].time
+        clip.turns[start] = rotation(list[first].turn)
+        clip.used = clip.used + 1usize
+        for i in first..last {
+            a := list[i]
+            b := list[i + 1usize]
+            span := b.time - a.time
+            out_of := tangent(list, first, last, i, loops[which]).scale(span)
+            into := tangent(list, first, last, i + 1usize, loops[which]).scale(span)
+            for s in 1usize..steps + 1usize {
+                u := f64(s) / f64(steps)
+                v := 1.0f64 - u
+                // Cubic Hermite. At u = 1 it is b.turn exactly.
+                turn := a.turn.scale(v * v * (1.0f64 + 2.0f64 * u)).add(b.turn.scale(u * u * (3.0f64 - 2.0f64 * u))).add(out_of.scale(u * v * v)).subtract(into.scale(u * u * v))
+                clip.times[clip.used] = a.time + span * u
+                if s == steps { clip.times[clip.used] = b.time }
+                clip.turns[clip.used] = rotation(turn)
+                clip.used = clip.used + 1usize
+            }
+        }
+        clip.tracks[track] = motion.Track {
+            joint: moving[track],
+            channel: motion.rotation,
+            mode: motion.linear,
+            first_time: start,
+            first_value: start,
+            count: clip.used - start,
+        }
+    }
+}
+
+// sample writes the rest pose turned by one clip at a time of its own clock.
+func sample(which: usize, joints: view[]skeleton.Joint, time: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    var clip: Clip = zero()
+    build(which, clip)
+    var none: [1]geometry.Vec3 = zero()
+    match motion.sample_into(clip.about, rig_id, joints, clip.tracks, clip.times[0usize:clip.used], none[0usize:0usize], clip.turns[0usize:clip.used], time, loops[which], false, dst) {
+        Ok(done) => return Ok(())
+        Err(e) => return Err(Motion(e))
+    }
+}
+
+// Cue brings in a clip: from nothing at start to all of the pose when fade
+// seconds have passed. Its clock reads `from` at start and runs at rate.
+struct Cue { clip: usize; start: f64; fade: f64; from: f64; rate: f64 }
+
+// Each bout cues a walk, a stop and an idle. Before them the deer stands.
+const cue_count: usize = 7usize
+
+func bout(cues: edit[]Cue, at: usize, p: gait.Plan, begins: f64, ends: f64) {
+    settling := p.settling()
+    rate := landing / settling
+    brake := ends - settling
+    cues[at] = Cue { clip: Walk, start: begins, fade: settling, from: 1.0f64 - crest, rate: 1.0f64 / p.Period }
+    cues[at + 1usize] = Cue { clip: Stop, start: brake, fade: brake_fade / rate, from: 0.0f64, rate: rate }
+    cues[at + 2usize] = Cue { clip: Idle, start: brake + handover / rate, fade: (durations[Stop] - handover) / rate, from: 0.0f64, rate: 1.0f64 }
+}
+
+// weight is how much of the pose a cue has at t, from 0 to 1. It has no jump
+// in speed or acceleration.
+func weight(c: Cue, t: f64) -> Result[f64, Error] {
+    match motion.seek(t - c.start) {
+        Err(e) => return Err(Motion(e))
+        Ok(now) => {
+            match motion.fade(now, c.fade) {
+                Err(e) => return Err(Motion(e))
+                Ok(f) => return Ok(animation.smootherstep(f.pose))
+            }
+        }
+    }
+}
+
+// blended writes the rest pose turned by the clips that play at t. Cues are
+// laid over each other in order, so the result is continuous even if a rest
+// is too short for the deer to settle.
+func blended(p: gait.Plan, joints: view[]skeleton.Joint, t: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    var cues: [7]Cue = zero()
+    cues[0usize] = Cue { clip: Idle, start: p.Start, fade: 0.0f64, from: 0.0f64, rate: 1.0f64 }
+    bout(cues, 1usize, p, p.Start, p.stops())
+    var count: usize = 4usize
+    if p.Second > 0u32 {
+        bout(cues, 4usize, p, p.resumes(), p.ends())
+        count = cue_count
+    }
+    var weights: [7]f64 = zero()
+    weights[0usize] = 1.0f64
+    // Nothing below the last cue at full weight shows.
+    var base: usize = 0usize
+    for i in 1usize..count {
+        weights[i] = weight(cues[i], t)?
+        if weights[i] == 1.0f64 { base = i }
+    }
+    for i in base..count {
+        if weights[i] == 0.0f64 { continue }
+        c := cues[i]
+        var over: [29]skeleton.Local = zero()
+        sample(c.clip, joints, c.from + (t - c.start) * c.rate, over)?
+        if i == base {
+            for j in 0usize..joint_count { dst[j] = over[j] }
+            continue
+        }
+        var under: [29]skeleton.Local = zero()
+        for j in 0usize..joint_count { under[j] = dst[j] }
+        match pose.blend_into(under, over, weights[i], dst) {
+            Ok(done) => { }
+            Err(e) => return Err(Pose(e))
+        }
+    }
+    return Ok(())
+}
+
+func check(p: gait.Plan, joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, space: usize) -> Result[(), Error] {
+    if len(joints) != joint_count || len(walking) != joint_count || space < joint_count { return Err(Count) }
+    if !p.valid() { return Err(Plan) }
+    if !math.is_finite(seconds) { return Err(Time) }
+    match skeleton.validate(joints) {
+        Ok(done) => { }
+        Err(e) => return Err(Rig(e))
+    }
+    match skeleton.validate_locals(walking) {
+        Ok(done) => { }
+        Err(e) => return Err(Pose(pose.Error.From(e)))
+    }
+    for j in 0usize..joint_count {
+        if joints[j].bind.rotation != linalg.Quat.identity() { return Err(Bind(j)) }
+    }
+    return Ok(())
+}
+
+// Apply writes `walking`, the pose of plan at this time, with the clips added
+// to dst. Only the rotations of the neck, head, ears and tail differ from it.
+func Apply(plan: gait.Plan, joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    check(plan, joints, walking, seconds, len(dst))?
+    var turned: [29]skeleton.Local = zero()
+    blended(plan, joints, seconds, turned)?
+    for j in 0usize..joint_count { dst[j] = walking[j] }
+    for j in moving { dst[j].rotation = turned[j].rotation.mul(walking[j].rotation) }
+    return Ok(())
+}

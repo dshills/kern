@@ -45,7 +45,8 @@ be changed: `Start`, `Period` (seconds per stride, 1.1 on the flat) and
 at least 2 strides, and a `Second` of 0 leaves out the second. A bout of n
 strides lasts `(n + 0.08) * Period` seconds and covers
 `(n - 0.72) * Stride` metres. `plan.stops()`, `plan.resumes()`,
-`plan.ends()` and `plan.distance(t)` give the schedule. Before and after
+`plan.ends()` and `plan.distance(t)` give the schedule, and
+`plan.settling()` the seconds taken to reach full speed or to stop. Before and after
 it the deer stands and breathes.
 
 The seed moves each print by up to 10 mm along and 6 mm across, and varies

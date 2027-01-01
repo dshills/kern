@@ -5,6 +5,7 @@
 // The doe is overlapping closed shells. A gap would open where the root of
 // one comes out of its neighbour, and clipping shows as skin that was outside
 // at rest and has sunk in. Both are signed distances between posed shells.
+// The gesture is checked alone, and then over the walk, stop and idle clips.
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
@@ -17,6 +18,11 @@ const probe = isMainThread ? buildProbe() : workerData.probe;
 const doe = await openDoe(probe);
 const inspected = [0, 0.4, 1, 1.8, 2.95];
 const times = [...new Set([...inspected, ...Array.from({length: 31}, (_, i) => i / 10)])].sort((a, b) => a - b);
+// On the scene's clock: a stride, the stop, listening, the restart, and the
+// twitch of ears and tail while the doe stands at the end.
+const every = (from, to, step) => Array.from({length: Math.round((to - from) / step) + 1}, (_, i) => +(from + i * step).toFixed(4));
+const clipTimes = [...every(2.28, 3.2775, 0.1425), ...every(3.8, 5.6, 0.15), 5.7, 6.1, 6.6, 7.8, 8.1, 14.7, ...every(15.7, 16.4, 0.1)];
+const poses = [...times.map(t => ({t, clips: false})), ...clipTimes.map(t => ({t, clips: true}))];
 const mm = x => x * 1000;
 
 // The largest shell of a region is the body part. The rest are details.
@@ -77,11 +83,11 @@ function inspect() {
   const report = [];
   const restDetails = details.map(d => measure(d, skull, doe.bind));
   let worstSeam = 0, worstStretch = 1;
-  for (const t of workerData.times) {
-    const v = doe.at(t);
+  for (const {t, clips} of workerData.poses) {
+    const v = doe.at(t, clips);
     for (const j of joints) {
       const s = check(j, v, t);
-      if (inspected.includes(t)) report.push({joint: j.name, seconds: t, 'root out mm': +s.out.toFixed(2), 'sunk mm': +s.in.toFixed(2), 'depth mm': +s.deep.toFixed(1)});
+      if (!clips && inspected.includes(t)) report.push({joint: j.name, seconds: t, 'root out mm': +s.out.toFixed(2), 'sunk mm': +s.in.toFixed(2), 'depth mm': +s.deep.toFixed(1)});
     }
     for (const [name, a, b] of apart) {
       assert(!reaches(a, b, v) && !reaches(b, a, v), `${name} touch at ${t} s`);
@@ -123,11 +129,11 @@ function inspect() {
 async function run() {
   const workers = Math.min(4, Math.max(1, availableParallelism() - 1));
   const results = await Promise.all(Array.from({length: workers}, (_, n) => new Promise((done, fail) => {
-    const worker = new Worker(new URL(import.meta.url), {workerData: {probe, controls: n === 0, times: times.filter((_, i) => i % workers === n)}});
+    const worker = new Worker(new URL(import.meta.url), {workerData: {probe, controls: n === 0, poses: poses.filter((_, i) => i % workers === n)}});
     worker.once('message', done).once('error', fail).once('exit', code => fail(Error(`worker ${n} ended early with ${code}`)));
   })));
   const order = joints.map(j => j.name);
   console.table(results.flatMap(r => r.report).sort((a, b) => order.indexOf(a.joint) - order.indexOf(b.joint) || a.seconds - b.seconds));
   const worst = key => Math.max(...results.map(r => r[key]));
-  console.log(`PASS ${times.length} poses, seams within ${worst('worstSeam').toFixed(4)} mm, edge length ratio at most ${worst('worstStretch').toFixed(3)}`);
+  console.log(`PASS ${times.length} poses of the gesture and ${clipTimes.length} over the clips, seams within ${worst('worstSeam').toFixed(4)} mm, edge length ratio at most ${worst('worstStretch').toFixed(3)}`);
 }

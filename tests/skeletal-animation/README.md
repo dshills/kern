@@ -26,7 +26,7 @@ node "$s/reference/check.mjs"
 node "$s/binding/check.mjs"
 bash "$s/weights/run.sh"
 node --test --test-concurrency=1 \
-  "$s"/{hierarchy,gait,attention,hoof,attachment,inspection,inspector-lifetime,pose-parity,walk-comparison}/*.test.mjs \
+  "$s"/{hierarchy,gait,carriage,attention,hoof,attachment,inspection,inspector-lifetime,pose-parity,walk-comparison}/*.test.mjs \
   "$s"/{palette-writer,wildlife-palette,wildlife-package,wildlife-picks}/*.test.mjs \
   tests/web-graphics/{articulation,wildlife-selection,palette-*}.test.mjs
 ```

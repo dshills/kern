@@ -1,0 +1,102 @@
+// Runs the gait and carriage.Apply on plain f64 numbers, so that
+// carriage.test.mjs can send the same bytes to a native program and to a
+// wasm32 library.
+//
+// A request is the operation, seconds, the lengths of joints, walking and
+// dst, a clip, the plan (grade, first, rest, second, start, period), a joint
+// of the walking pose to spoil or -1, and 30 joints (parent, translation,
+// rotation). A reply is a status, the joint at fault or -1, the 29 locals of
+// the gait and all 31 elements of the storage of dst.
+//
+// Operation 0 applies the clips to the gait. 1 checks the clip. 2 samples the
+// clip alone, at seconds on its own clock.
+module probe
+
+import "carriage"
+import "gait"
+import "std/geometry"
+import "std/linalg"
+import "std/skeleton"
+
+const SENTINEL: f64 = -12345.5f64
+const REQUEST: usize = 253usize
+const REPLY: usize = 422usize
+
+func fail(reply: edit[]f64, code: f64, joint: f64) {
+    reply[0usize] = code
+    reply[1usize] = joint
+}
+
+func put(reply: edit[]f64, at: usize, l: skeleton.Local) {
+    t := l.translation
+    q := l.rotation
+    numbers := [t.x, t.y, t.z, q.x, q.y, q.z, q.w]
+    for k in 0usize..7usize { reply[at + k] = numbers[k] }
+}
+
+func report(reply: edit[]f64, e: carriage.Error) {
+    match e {
+        Count => fail(reply, 1.0f64, -1.0f64)
+        Plan => fail(reply, 2.0f64, -1.0f64)
+        Time => fail(reply, 3.0f64, -1.0f64)
+        Rig(why) => fail(reply, 4.0f64, -1.0f64)
+        Bind(j) => fail(reply, 5.0f64, f64(j))
+        Motion(why) => fail(reply, 6.0f64, -1.0f64)
+        Pose(why) => fail(reply, 7.0f64, -1.0f64)
+    }
+}
+
+func evaluate(n: view[]f64, reply: edit[]f64) {
+    for i in 0usize..REPLY { reply[i] = SENTINEL }
+    fail(reply, 0.0f64, -1.0f64)
+    clip := usize(n[5usize])
+    if n[0usize] == 1.0f64 {
+        if !carriage.ClipIsValid(clip) { reply[0usize] = 1.0f64 }
+        return
+    }
+    var plan: gait.Plan = gait.Walk(gait.Ramp(n[6usize]), 7u64, u32(n[7usize]), n[8usize], u32(n[9usize]))
+    plan.Start = n[10usize]
+    if n[11usize] != 0.0f64 { plan.Period = n[11usize] }
+    var joints: [30]skeleton.Joint = zero()
+    var walking: [30]skeleton.Local = zero()
+    var dst: [31]skeleton.Local = zero()
+    for j in 0usize..30usize {
+        at := 13usize + 8usize * j
+        joints[j] = skeleton.Joint { parent: i32(n[at]), bind: skeleton.Local {
+            translation: geometry.vec3(n[at + 1usize], n[at + 2usize], n[at + 3usize]),
+            rotation: linalg.quat(n[at + 4usize], n[at + 5usize], n[at + 6usize], n[at + 7usize]),
+        } }
+        walking[j] = joints[j].bind
+    }
+    for j in 0usize..31usize {
+        dst[j] = skeleton.Local { translation: geometry.vec3(SENTINEL, SENTINEL, SENTINEL), rotation: linalg.quat(SENTINEL, SENTINEL, SENTINEL, SENTINEL) }
+    }
+    if n[0usize] == 2.0f64 {
+        match carriage.Sample(clip, joints[0usize:29usize], n[1usize], dst[0usize:29usize]) {
+            Ok(done) => { }
+            Err(e) => report(reply, e)
+        }
+    } else {
+        // A bad request leaves walking at the bind, for Apply to judge.
+        match gait.PoseInto(plan, joints[0usize:29usize], n[1usize], walking[0usize:29usize]) {
+            Ok(moment) => { }
+            Err(e) => { }
+        }
+        if n[12usize] >= 0.0f64 { walking[usize(n[12usize])].rotation = linalg.quat(0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+        match carriage.Apply(plan, joints[0usize:usize(n[2usize])], walking[0usize:usize(n[3usize])], n[1usize], dst[0usize:usize(n[4usize])]) {
+            Ok(done) => { }
+            Err(e) => report(reply, e)
+        }
+    }
+    for j in 0usize..29usize { put(reply, 2usize + 7usize * j, walking[j]) }
+    for j in 0usize..31usize { put(reply, 205usize + 7usize * j, dst[j]) }
+}
+
+contract { requires "request and reply address REQUEST and REPLY aligned f64s that do not overlap, and nothing else uses them during the call" }
+func run_raw(request: RawPtr[f64], reply: RawPtr[f64]) {
+    unsafe {
+        with n := ptr_view_seq(request, REQUEST) {
+            with answer := ptr_edit_seq(reply, REPLY) { evaluate(n, answer) }
+        }
+    }
+}

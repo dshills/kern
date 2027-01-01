@@ -14,7 +14,7 @@ export function buildProbe() {
   try {
     const kern = process.env.KERN || join(dir, 'kern');
     if (!process.env.KERN) execFileSync('go', ['build', '-o', kern, './cmd/kern'], {cwd: root, stdio: 'inherit'});
-    for (const name of ['anatomy', 'binding', 'attention']) cpSync(join(wildlife, name), join(dir, name), {recursive: true});
+    for (const name of ['anatomy', 'binding', 'attention', 'carriage', 'gait']) cpSync(join(wildlife, name), join(dir, name), {recursive: true});
     cpSync(join(here, 'probe.kern'), join(dir, 'probe.kern'));
     writeFileSync(join(dir, 'kern.mod'), JSON.stringify({entry: 'probe.kern', target: 'wasm32', stack_bytes: 2097152,
       caps: {probe: ['unsafe', 'ffi'], scene: ['unsafe']}}));
@@ -68,8 +68,9 @@ function read(e) {
   }
   return {
     count, parts, triangles, group, bind, shells: [...shells.values()],
-    at(seconds) {
-      assert.equal(e.deform(at, seconds), 0, `deform at ${seconds} s`);
+    // The gesture alone, or with clips the gesture over the scene's clips.
+    at(seconds, clips = false) {
+      assert.equal(e[clips ? 'carried' : 'deform'](at, seconds), 0, `pose at ${seconds} s`);
       return Float64Array.from(view(Float32Array, e.mesh_bytes(), count * 6));
     },
   };

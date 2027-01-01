@@ -1,0 +1,4 @@
+// The wasm32 side of carriage.test.mjs. The host owns the memory.
+module probe
+
+extern "C" func run(request: RawPtr[f64], reply: RawPtr[f64]) { run_raw(request, reply) }

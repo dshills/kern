@@ -44,8 +44,8 @@ node --test tests/skeletal-animation/pose-parity/pose-parity.test.mjs
 
 ## Justified numeric tolerances
 
-Both variants share `rig.Bind`, `rig.Pose`, `rig.Surface`, `gait.Walk`, and
-`attention.Apply`. Any numeric difference between inspector seeks and live
+Both variants share `rig.Bind`, `rig.Pose`, `rig.Surface`, `gait.Walk`,
+`carriage.Apply`, and `attention.Apply`. Any numeric difference between inspector seeks and live
 playback comes strictly from how the scene v1 protocol encodes live `delta` as
 IEEE-754 `f32`:
 

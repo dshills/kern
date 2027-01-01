@@ -339,6 +339,17 @@ could start SafariDriver, but desktop Safari refused session creation
 because remote automation was disabled. No Safari rendering result is
 available. The browser settings were left unchanged.
 
+### Walk, stop and idle clips
+
+The [carriage layer](../../examples/web-graphics/wildlife/carriage/README.md)
+runs between procedural leg placement and the masked listening gesture.
+Across 781 sampled frames, the actor path, root, trunk and leg joints matched
+the previous build bit for bit. The 130 focused tests passed on Node 26,
+including native and wasm32 clip comparisons, wasm64 inspection, hoof
+contact, inspector parity, CPU and PAL1 scene comparisons and picking.
+The revised shared wasm32 replay completed 10,000 steps with 4,259,840
+bytes of linear memory and 1,135,464 retained scene bytes.
+
 ### Offline direct viewer
 
 The [Chrome suite](../../tests/skeletal-animation/wildlife-demo/README.md)

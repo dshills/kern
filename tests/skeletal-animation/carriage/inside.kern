@@ -1,0 +1,21 @@
+// Joins module carriage in the copy that carriage.test.mjs makes, to reach
+// the clips, which the module keeps private.
+module carriage
+
+import "std/geometry"
+import "std/motion"
+import "std/skeleton"
+
+func ClipIsValid(which: usize) -> bool {
+    var c: Clip = zero()
+    build(which, c)
+    var none: [1]geometry.Vec3 = zero()
+    match motion.validate_clip(c.about, rig_id, joint_count, c.tracks, c.times[0usize:c.used], none[0usize:0usize], c.turns[0usize:c.used]) {
+        Ok(done) => return true
+        Err(e) => return false
+    }
+}
+
+func Sample(which: usize, joints: view[]skeleton.Joint, time: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
+    return sample(which, joints, time, dst)
+}

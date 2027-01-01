@@ -14,7 +14,7 @@ export function build(prefix = 'kern-shoulder-') {
   try {
     const kern = process.env.KERN ? resolve(process.env.KERN) : join(dir, 'kern');
     if (!process.env.KERN) execFileSync('go', ['build', '-o', kern, './cmd/kern'], {cwd: root, stdio: 'inherit'});
-    for (const name of ['anatomy', 'attention', 'binding', 'gait', 'rig']) {
+    for (const name of ['anatomy', 'attention', 'binding', 'carriage', 'gait', 'rig']) {
       cpSync(join(root, 'examples/web-graphics/wildlife', name), join(dir, name), {recursive: true});
     }
     cpSync(join(here, 'probe.kern'), join(dir, 'probe.kern'));

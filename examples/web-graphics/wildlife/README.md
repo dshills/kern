@@ -58,8 +58,10 @@ For timestamped side views with the original actor translation, use the
    29 bind landmarks. [Binding](binding/binding.kern) converts the
    landmarks into parent-relative offsets and assigns skin weights.
 2. [Gait](gait/README.md) generates a local pose and actor translation.
-   [Attention](attention/attention.kern) adds the listening gesture
-   relative to the start of the stop. The two motions share one clock.
+   [Carriage](carriage/README.md) adds walk, stop and idle clips to the
+   neck, head, ears and tail. [Attention](attention/attention.kern) adds
+   the listening gesture relative to the start of the stop. All three
+   share one clock, and only the gait moves a leg.
 3. [The shared rig](rig/rig.kern) combines joint transforms, computes the
    palette and skins the original vertices into a separate buffer.
    Each range has its own local indices. Only the actor group moves
