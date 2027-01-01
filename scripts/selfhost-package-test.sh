@@ -59,7 +59,7 @@ fi
 tar -xzf "$name.tar.gz" -C "$tmp/another location"
 cd "$tmp/another location/$name"
 cmp "$root/CHANGELOG.md" CHANGELOG.md
-cmp "$root/extras/unicode/UNICODE-LICENSE.txt" UNICODE-LICENSE.txt
+cmp "$root/extras/unicode/UNICODE-LICENSE.txt" extras/unicode/UNICODE-LICENSE.txt
 for source in extras/sqlite/sqlite_bridge.c extras/tls/kern_tls.{c,h}; do
     cmp "$root/$source" "$source"
 done
