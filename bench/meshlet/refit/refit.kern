@@ -1,0 +1,276 @@
+module refit
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/meshlet"
+import "std/scene"
+import "std/time"
+
+// Same terrain, cell order and camera as ../fly.kern.
+func terrain(n: usize) -> Vec[scene.Vertex] {
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    for z in 0usize..(n + 1usize) {
+        for x in 0usize..(n + 1usize) {
+            u := f64(x) / f64(n)
+            v := f64(z) / f64(n)
+            h := 6.0f64 * linalg.sin_cos(16.0f64 * u).sin * linalg.sin_cos(21.0f64 * v).cos + 2.0f64 * linalg.sin_cos(35.0f64 * (u + v)).sin
+            p := scene.xyz(f32(128.0f64 * u), f32(h), f32(128.0f64 * v))
+            vertices.push(scene.vertex(p, scene.xyz(0.0f32, 1.0f32, 0.0f32)))
+        }
+    }
+    return vertices
+}
+
+// tile divides n. Only the order of the cells changes.
+func cells(n: usize, tile: usize) -> Vec[u32] {
+    var indices: Vec[u32] = Vec[u32].new()
+    for row in 0usize..(n / tile) {
+        for col in 0usize..(n / tile) {
+            for z in 0usize..tile {
+                for x in 0usize..tile {
+                    a := u32((row * tile + z) * (n + 1usize) + col * tile + x)
+                    b := a + u32(n) + 1u32
+                    indices.push(a)
+                    indices.push(b)
+                    indices.push(a + 1u32)
+                    indices.push(a + 1u32)
+                    indices.push(b)
+                    indices.push(b + 1u32)
+                }
+            }
+        }
+    }
+    return indices
+}
+
+func flight(count: usize) -> Vec[frustum.Frustum] {
+    var frames: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    match linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 16.0f64 / 9.0f64, 0.25f64, 58.0f64) {
+        Ok(p) => {
+            for i in 0usize..count {
+                t := linalg.sin_cos(6.283185307179586f64 * f64(i) / f64(count))
+                x := 64.0f64 + 42.0f64 * t.cos
+                z := 64.0f64 + 42.0f64 * t.sin
+                eye := geometry.vec3(x, 18.0f64 + 5.0f64 * t.sin, z)
+                target := geometry.vec3(x - 28.0f64 * t.sin, 0.0f64, z + 28.0f64 * t.cos)
+                match linalg.Mat4.look_at(eye, target, geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+                    Ok(m) => {
+                        match frustum.Frustum.from_matrix_webgpu(p.mul(m)) {
+                            Ok(f) => frames.push(f)
+                            Err(e) => trap_kind(explicit)
+                        }
+                    }
+                    Err(e) => trap_kind(explicit)
+                }
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    return frames
+}
+
+// Count incidences, prefix sum, then fill backwards. The decremented
+// endpoints become the start offsets, with a sentinel at vertex_count.
+func invert(groups: view[]meshlet.Cluster, remap: view[]u32, offsets: edit[]usize, owners: edit[]usize) {
+    for i in 0usize..len(offsets) { offsets[i] = 0usize }
+    for v in remap { offsets[usize(v)] = offsets[usize(v)] + 1usize }
+    for i in 1usize..len(offsets) { offsets[i] = offsets[i] + offsets[i - 1usize] }
+    for i in 0usize..len(groups) {
+        g := groups[i]
+        for j in g.vertex_offset..(g.vertex_offset + g.vertex_count) {
+            v := usize(remap[j])
+            offsets[v] = offsets[v] - 1usize
+            owners[offsets[v]] = i
+        }
+    }
+}
+
+func discover(edits: view[]usize, offsets: view[]usize, owners: view[]usize,
+              seen: edit[]bool, ids: edit[]usize) -> usize {
+    count := 0usize
+    for v in edits {
+        for j in offsets[v]..offsets[v + 1usize] {
+            i := owners[j]
+            if !seen[i] {
+                seen[i] = true
+                ids[count] = i
+                count = count + 1usize
+            }
+        }
+    }
+    for j in 0usize..count { seen[ids[j]] = false }
+    return count
+}
+
+func patch(vertices: edit[]scene.Vertex, base: view[]scene.Vertex, n: usize,
+           side: usize, frame: usize, count: usize, height: f32, edits: edit[]usize) {
+    t := linalg.sin_cos(6.283185307179586f64 * f64(frame) / f64(count))
+    r := f64(n - side) * 0.5f64
+    left := usize(r * (1.0f64 + t.cos))
+    top := usize(r * (1.0f64 + t.sin))
+    for z in 0usize..side {
+        for x in 0usize..side {
+            v := (top + z) * (n + 1usize) + left + x
+            vertices[v].position.y = base[v].position.y + height
+            edits[z * side + x] = v
+        }
+    }
+}
+
+func update(vertices: view[]scene.Vertex, remap: view[]u32, groups: edit[]meshlet.Cluster) {
+    match meshlet.refit(vertices, remap, groups) {
+        Ok(done) => {}
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func rebuild(vertices: view[]scene.Vertex, indices: view[]u32, groups: edit[]meshlet.Cluster,
+             remap: edit[]u32, local: edit[]u8, work: edit[]usize) -> meshlet.Counts {
+    limits := meshlet.Limits { vertices: 256usize, triangles: 128usize }
+    match meshlet.build(vertices, indices, limits, groups, remap, local, work) {
+        Ok(c) => return c
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func same(a: geometry.Vec3, b: geometry.Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+func ranges(groups: view[]meshlet.Cluster, size: usize, f: frustum.Frustum, output: edit[]meshlet.IndexRange) -> usize {
+    match meshlet.visible_ranges(groups, size, f, output) {
+        Ok(n) => return n
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func parity(a: view[]meshlet.Cluster, b: view[]meshlet.Cluster,
+            x: view[]meshlet.IndexRange, y: view[]meshlet.IndexRange) -> bool {
+    if len(a) != len(b) || len(x) != len(y) { return false }
+    for i in 0usize..len(a) {
+        if !same(a[i].bounds.min, b[i].bounds.min) || !same(a[i].bounds.max, b[i].bounds.max) { return false }
+    }
+    for i in 0usize..len(x) {
+        if x[i].first != y[i].first || x[i].count != y[i].count { return false }
+    }
+    return true
+}
+
+func field(n: usize) {
+    print_u64(u64(n))
+    print_str(",")
+}
+
+func measure(n: usize, side: usize, count: usize, rounds: usize) {
+    base := terrain(n)
+    vertices := terrain(n)
+    indices := cells(n, 4usize)
+    frames := flight(count)
+    var reference: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    reference.resize(indices.len()/3usize, zero())
+    var remap: Vec[u32] = Vec[u32].new()
+    remap.resize(indices.len(), zero())
+    var local: Vec[u8] = Vec[u8].new()
+    local.resize(indices.len(), zero())
+    var work: Vec[usize] = Vec[usize].new()
+    work.resize(vertices.len(), zero())
+    used := rebuild(base.as_view(), indices.as_view(), reference.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
+    k := used.clusters
+    var full: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    full.resize(k, zero())
+    var subset: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    subset.resize(k, zero())
+    var batch: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    batch.resize(k, zero())
+    var mapping: Vec[u32] = Vec[u32].new()
+    mapping.resize(used.vertices, zero())
+    var offsets: Vec[usize] = Vec[usize].new()
+    offsets.resize(vertices.len()+1usize, zero())
+    var owners: Vec[usize] = Vec[usize].new()
+    owners.resize(used.vertices, zero())
+    var seen: Vec[bool] = Vec[bool].new()
+    seen.resize(k, zero())
+    var ids: Vec[usize] = Vec[usize].new()
+    ids.resize(k, zero())
+    var edits: Vec[usize] = Vec[usize].new()
+    edits.resize(2usize*side*side, zero())
+    var expected: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
+    expected.resize(k, zero())
+    var actual: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
+    actual.resize(k, zero())
+    for j in 0usize..used.vertices { mapping.as_edit()[j] = remap.as_view()[j] }
+    area := side * side
+    for round in 0usize..rounds {
+        setup := now_ns()
+        invert(reference.as_view()[0usize:k], mapping.as_view(), offsets.as_edit(), owners.as_edit())
+        setup_ns := now_ns() - setup
+        for j in 0usize..vertices.len() { vertices.as_edit()[j] = base.as_view()[j] }
+        for j in 0usize..k {
+            full.as_edit()[j] = reference.as_view()[j]
+            subset.as_edit()[j] = reference.as_view()[j]
+        }
+        build_ns := 0u64
+        full_ns := 0u64
+        find_ns := 0u64
+        subset_ns := 0u64
+        touched := 0usize
+        runs := 0usize
+        for frame in 0usize..count {
+            if frame > 0usize {
+                patch(vertices.as_edit(), base.as_view(), n, side, frame - 1usize, count, 0.0f32, edits.as_edit()[area:2usize * area])
+            }
+            patch(vertices.as_edit(), base.as_view(), n, side, frame, count, 9.0f32 + f32(frame % 7usize), edits.as_edit()[0usize:area])
+            writes := 2usize * area
+            if frame == 0usize { writes = area }
+            for step in 0usize..3usize {
+                method := (frame + round + step) % 3usize
+                start := now_ns()
+                if method == 0usize {
+                    c := rebuild(vertices.as_view(), indices.as_view(), reference.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
+                    build_ns = build_ns + (now_ns() - start)
+                    if c.clusters != k || c.vertices != used.vertices { trap_kind(explicit) }
+                } else if method == 1usize {
+                    update(vertices.as_view(), mapping.as_view(), full.as_edit())
+                    full_ns = full_ns + (now_ns() - start)
+                } else {
+                    marked := discover(edits.as_view()[0usize:writes], offsets.as_view(), owners.as_view(), seen.as_edit(), ids.as_edit())
+                    middle := now_ns()
+                    for j in 0usize..marked { batch.as_edit()[j] = subset.as_view()[ids.as_view()[j]] }
+                    update(vertices.as_view(), mapping.as_view(), batch.as_edit()[0usize:marked])
+                    for j in 0usize..marked { subset.as_edit()[ids.as_view()[j]] = batch.as_view()[j] }
+                    subset_ns = subset_ns + (now_ns() - middle)
+                    find_ns = find_ns + (middle - start)
+                    touched = touched + marked
+                }
+            }
+            f := frames.as_view()[frame]
+            nr := ranges(reference.as_view()[0usize:k], indices.len(), f, expected.as_edit())
+            runs = runs + nr
+            nf := ranges(full.as_view(), indices.len(), f, actual.as_edit())
+            if !parity(reference.as_view()[0usize:k], full.as_view(), expected.as_view()[0usize:nr], actual.as_view()[0usize:nf]) { trap_kind(explicit) }
+            ns := ranges(subset.as_view(), indices.len(), f, actual.as_edit())
+            if !parity(reference.as_view()[0usize:k], subset.as_view(), expected.as_view()[0usize:nr], actual.as_view()[0usize:ns]) { trap_kind(explicit) }
+        }
+        if round > 0usize {
+            field(side)
+            field(round)
+            field(k)
+            field(touched)
+            field(runs)
+            field(usize(setup_ns))
+            field(usize(build_ns))
+            field(usize(full_ns))
+            field(usize(find_ns))
+            print_u64(subset_ns)
+            println()
+        }
+        rebuild(base.as_view(), indices.as_view(), reference.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
+    }
+}
+
+func main() -> i32 {
+    print_str("side,round,clusters,touched,ranges,invert_ns,rebuild_ns,full_ns,find_ns,subset_ns")
+    println()
+    for side in [4usize, 16usize, 64usize, 112usize] { measure(128usize, side, 180usize, 10usize) }
+    return 0
+}

@@ -1,0 +1,39 @@
+module refit
+import "std/meshlet"
+
+func test_shared_vertex() {
+    var a: meshlet.Cluster = zero()
+    a.vertex_count = 2usize
+    var b: meshlet.Cluster = a
+    b.vertex_offset = 2usize
+    var c: meshlet.Cluster = a
+    c.vertex_offset = 4usize
+    groups := [a, b, c]
+    mapping := [0u32, 4u32, 1u32, 2u32, 3u32, 4u32]
+    var offsets: [6]usize = zero()
+    var owners: [6]usize = zero()
+    var seen: [3]bool = zero()
+    var ids: [3]usize = zero()
+    invert(groups, mapping, offsets, owners)
+    writes := [4usize, 0usize, 4usize]
+    for i in 0usize..2usize {
+        expect(discover(writes, offsets, owners, seen, ids) == 2usize)
+        expect(ids[0usize] != ids[1usize] && ids[0usize] + ids[1usize] == 2usize)
+    }
+}
+
+func test_parity_rejects_stale_bounds_and_shifted_ranges() {
+    var a: meshlet.Cluster = zero()
+    var b: meshlet.Cluster = zero()
+    b.bounds.max.y = 1.0f64
+    x := meshlet.IndexRange { first: 0usize, count: 3usize }
+    y := meshlet.IndexRange { first: 3usize, count: 3usize }
+    original := [a]
+    stale := [b]
+    first := [x]
+    shifted := [y]
+    expect(!parity(original, stale, first, first))
+    expect(!parity(original, original, first, shifted))
+}
+
+func test_flight() { measure(16usize, 4usize, 8usize, 1usize) }
