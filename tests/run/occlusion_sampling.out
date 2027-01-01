@@ -1,0 +1,40 @@
+no triangles true
+a floor does not cover itself true
+nor on its edge true
+nor from below true
+beyond the distance true
+ceiling at half the distance true
+ceiling at a tenth true
+its other side is the same true
+wall at half the distance true
+foot of a wall true
+all around true
+walls on four sides true
+ceilings every way up true
+partly covered true
+again true
+a power of two larger true
+a power of two smaller true
+three times larger true
+moved true
+a long normal true
+none: a surface covers itself true
+a gap wider than the bias true
+resting on a floor true
+just above it true
+a gap narrower than it true
+samples true
+most and fewest samples true
+distance true
+bias true
+point and normal true
+zero normal true
+at the limit true
+moved past the limit true
+bake is at true
+falls away from the wall true
+without a heap true
+bad normal true
+bad point true
+lengths true
+no points true

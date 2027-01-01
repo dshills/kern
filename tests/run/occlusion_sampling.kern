@@ -1,0 +1,282 @@
+//! phase: 6
+//! expect: output occlusion_sampling
+// std/occlusion: open sky, ceilings and walls with known answers, symmetry,
+// scaling, what the bias clears and misses, refused input, and baking.
+module t
+import "std/bvh"
+import "std/geometry"
+import "std/occlusion"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func near(a: f64, b: f64, by: f64) -> bool { return a - b <= by && b - a <= by }
+
+func settings(samples: usize, distance: f64, bias: f64) -> occlusion.Settings {
+    return occlusion.Settings { samples: samples, distance: distance, bias: bias }
+}
+
+// Scene is a mesh made of flat four-sided sheets.
+struct Scene nocopy { positions: Vec[geometry.Vec3]; indices: Vec[u32] }
+
+impl Scene {
+    func new() -> Scene { return Scene { positions: Vec[geometry.Vec3].new(), indices: Vec[u32].new() } }
+
+    // sheet adds the parallelogram around centre that reaches by p and q.
+    func sheet(edit self, centre: geometry.Vec3, p: geometry.Vec3, q: geometry.Vec3) {
+        g := u32(self.positions.len())
+        self.positions.push(centre.subtract(p).subtract(q))
+        self.positions.push(centre.add(p).subtract(q))
+        self.positions.push(centre.add(p).add(q))
+        self.positions.push(centre.subtract(p).add(q))
+        for k in [g, g + 1u32, g + 2u32, g, g + 2u32, g + 3u32] { self.indices.push(k) }
+    }
+
+    func mesh(view self) -> bvh.Bvh {
+        match bvh.Bvh.build(self.positions.as_view(), self.indices.as_view()) {
+            Ok(mesh) => return mesh
+            Err(e) => trap_kind(explicit)
+        }
+    }
+}
+
+func one_sheet(centre: geometry.Vec3, p: geometry.Vec3, q: geometry.Vec3) -> bvh.Bvh {
+    scene := Scene.new()
+    scene.sheet(centre, p, q)
+    return scene.mesh()
+}
+
+// at is the occlusion of a point, or -1 for an error.
+func at(mesh: view[bvh.Bvh], p: geometry.Vec3, n: geometry.Vec3, s: occlusion.Settings) -> f64 {
+    match occlusion.at(mesh, p, n, s) {
+        Ok(covered) => return covered
+        Err(e) => return -1.0f64
+    }
+}
+
+// above is at for a mesh that is not needed afterwards.
+func above(mesh: own bvh.Bvh, p: geometry.Vec3, n: geometry.Vec3, s: occlusion.Settings) -> f64 { return at(mesh, p, n, s) }
+
+func refusal(mesh: view[bvh.Bvh], p: geometry.Vec3, n: geometry.Vec3, s: occlusion.Settings, want: occlusion.Error) -> bool {
+    match occlusion.at(mesh, p, n, s) {
+        Ok(covered) => return false
+        Err(e) => return e == want
+    }
+}
+
+func open_sky() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    x := v(50.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 50.0f64, 0.0f64)
+    up := v(0.0f64, 0.0f64, 1.0f64)
+    s := settings(64usize, 1.0f64, 0.001f64)
+    check("no triangles", above(Scene.new().mesh(), o, up, s) == 0.0f64)
+    floor := one_sheet(o, x, y)
+    check("a floor does not cover itself", at(floor, o, up, s) == 0.0f64)
+    check("nor on its edge", at(floor, v(50.0f64, 3.0f64, 0.0f64), up, s) == 0.0f64)
+    check("nor from below", at(floor, o, v(0.0f64, 0.0f64, -1.0f64), s) == 0.0f64)
+    check("beyond the distance", above(one_sheet(v(0.0f64, 0.0f64, 1.002f64), x, y), o, up, s) == 0.0f64)
+}
+
+func known_answers() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    x := v(50.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 50.0f64, 0.0f64)
+    z := v(0.0f64, 0.0f64, 50.0f64)
+    up := v(0.0f64, 0.0f64, 1.0f64)
+    s := settings(1024usize, 1.0f64, 0.0f64)
+    // A ceiling at height h covers 1 - k + k ln(k), with k = h^2. A wall at
+    // m covers ((1 + 2 m^2) acos(m) - 3 m sqrt(1 - m^2)) / pi.
+    half := above(one_sheet(v(0.0f64, 0.0f64, 0.5f64), x, y), o, up, s)
+    check("ceiling at half the distance", near(half, 0.403426f64, 0.002f64))
+    close := above(one_sheet(v(0.0f64, 0.0f64, 0.1f64), x, y), o, up, s)
+    check("ceiling at a tenth", near(close, 0.943948f64, 0.002f64))
+    check("its other side is the same", near(above(one_sheet(v(0.0f64, 0.0f64, 0.5f64), y, x), o, up, s), half, 0.000000000001f64))
+    wall := above(one_sheet(v(0.5f64, 0.0f64, 0.0f64), y, z), o, up, s)
+    check("wall at half the distance", near(wall, 0.086503f64, 0.002f64))
+    foot := above(one_sheet(v(0.0001f64, 0.0f64, 0.0f64), y, z), o, up, s)
+    check("foot of a wall", near(foot, 0.5f64, 0.005f64))
+    check("all around", above(one_sheet(v(0.0f64, 0.0f64, 0.0001f64), x, y), o, up, s) > 0.999f64)
+}
+
+func symmetry() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    x := v(50.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 50.0f64, 0.0f64)
+    z := v(0.0f64, 0.0f64, 50.0f64)
+    s := settings(256usize, 1.0f64, 0.0f64)
+    // a wall on each side
+    want := 0.240864f64 // m = 0.25
+    var ok: bool = true
+    for side in [-0.25f64, 0.25f64] {
+        for up in [z, z.scale(-1.0f64)] {
+            if !near(above(one_sheet(x.scale(side / 50.0f64), y, z), o, up, s), want, 0.006f64) { ok = false }
+            if !near(above(one_sheet(y.scale(side / 50.0f64), x, z), o, up, s), want, 0.006f64) { ok = false }
+        }
+    }
+    check("walls on four sides", ok)
+    // The pattern is fixed to the normal, so it meets a sheet across the
+    // normal the same way in any direction.
+    first := above(one_sheet(z.scale(0.01f64), x, y), o, z, s)
+    ok = true
+    for up in [x, y, z, x.scale(-1.0f64), y.scale(-1.0f64), z.scale(-1.0f64), x.add(y), y.subtract(z), x.add(y.scale(2.0f64)).subtract(z.scale(3.0f64))] {
+        match up.normalized() {
+            Some(n) => {
+                var p: geometry.Vec3 = n.cross(v(1.0f64, 0.0f64, 0.0f64))
+                if p.largest() < 0.5f64 { p = n.cross(v(0.0f64, 1.0f64, 0.0f64)) }
+                q := n.cross(p)
+                if !near(above(one_sheet(n.scale(0.5f64), p.scale(70.0f64), q.scale(70.0f64)), o, up, s), first, 0.000000000001f64) { ok = false }
+            }
+            None => ok = false
+        }
+    }
+    check("ceilings every way up", ok)
+}
+
+// corner is a wall, a floor and a low roof, all scaled and then moved.
+func corner(k: f64, shift: geometry.Vec3, length: f64) -> f64 {
+    scene := Scene.new()
+    x := v(8.0f64 * k, 0.0f64, 0.0f64)
+    y := v(0.0f64, 8.0f64 * k, 0.0f64)
+    z := v(0.0f64, 0.0f64, 8.0f64 * k)
+    scene.sheet(shift, x, y)
+    scene.sheet(shift.add(v(-0.25f64 * k, 0.0f64, 0.0f64)), y, z)
+    scene.sheet(shift.add(v(8.5f64 * k, 0.0f64, 0.75f64 * k)), x, y)
+    return above(scene.mesh(), shift, v(0.0f64, 0.0f64, length), settings(128usize, 1.0f64 * k, 0.0078125f64 * k))
+}
+
+func scaling() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    want := corner(1.0f64, o, 1.0f64)
+    check("partly covered", near(want, 0.2428f64, 0.006f64)) // from a dense quadrature
+    check("again", corner(1.0f64, o, 1.0f64) == want)
+    check("a power of two larger", corner(1099511627776.0f64, o, 1.0f64) == want)
+    check("a power of two smaller", corner(1.0f64 / 1099511627776.0f64, o, 1.0f64) == want)
+    check("three times larger", near(corner(3.0f64, o, 1.0f64), want, 0.000000000001f64))
+    check("moved", near(corner(1.0f64, v(100.0f64, -70.0f64, 30.0f64), 1.0f64), want, 0.000000001f64))
+    check("a long normal", corner(1.0f64, o, 1099511627776.0f64) == want)
+}
+
+func bias() {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    x := v(50.0f64, 0.0f64, 0.0f64)
+    y := v(0.0f64, 50.0f64, 0.0f64)
+    up := v(0.0f64, 0.0f64, 1.0f64)
+    floor := one_sheet(o, x, y)
+    check("none: a surface covers itself", at(floor, o, up, settings(16usize, 1.0f64, 0.0f64)) == 1.0f64)
+    low := one_sheet(v(0.0f64, 0.0f64, 0.01f64), x, y)
+    check("a gap wider than the bias", at(low, o, up, settings(16usize, 1.0f64, 0.005f64)) > 0.99f64)
+    // So a thing that rests exactly on a floor is open where they touch: the
+    // bias takes the start of the rays through the floor.
+    check("resting on a floor", at(floor, o, v(0.0f64, 0.0f64, -1.0f64), settings(16usize, 1.0f64, 0.001f64)) == 0.0f64)
+    check("just above it", at(floor, v(0.0f64, 0.0f64, 0.002f64), v(0.0f64, 0.0f64, -1.0f64), settings(16usize, 1.0f64, 0.001f64)) > 0.99f64)
+    check("a gap narrower than it", at(low, o, up, settings(16usize, 1.0f64, 0.02f64)) == 0.0f64)
+}
+
+func refusals() {
+    m := one_sheet(v(0.0f64, 0.0f64, 0.5f64), v(9.0f64, 0.0f64, 0.0f64), v(0.0f64, 9.0f64, 0.0f64))
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    up := v(0.0f64, 0.0f64, 1.0f64)
+    infinity := 1.0f64 / 0.0f64
+    nan := infinity - infinity
+    good := settings(8usize, 1.0f64, 0.001f64)
+    check("samples", refusal(m, o, up, settings(0usize, 1.0f64, 0.0f64), occlusion.Error.BadSamples)
+        && refusal(m, o, up, settings(occlusion.max_samples + 1usize, 1.0f64, 0.0f64), occlusion.Error.BadSamples))
+    check("most and fewest samples", at(m, o, up, settings(occlusion.max_samples, 1.0f64, 0.0f64)) > 0.4f64
+        && at(m, o, up, settings(1usize, 1.0f64, 0.0f64)) > 0.4f64)
+    var ok: bool = true
+    for d in [0.0f64, -1.0f64, infinity, nan] {
+        if !refusal(m, o, up, settings(8usize, d, 0.0f64), occlusion.Error.BadDistance) { ok = false }
+    }
+    check("distance", ok)
+    ok = true
+    for b in [-0.001f64, 1.0f64, infinity, nan] {
+        if !refusal(m, o, up, settings(8usize, 1.0f64, b), occlusion.Error.BadBias) { ok = false }
+    }
+    check("bias", ok)
+    ok = true
+    for w in [infinity, -infinity, nan] {
+        if !refusal(m, v(0.0f64, w, 0.0f64), up, good, occlusion.Error.BadPoint(0usize)) { ok = false }
+        if !refusal(m, o, v(0.0f64, w, 1.0f64), good, occlusion.Error.BadNormal(0usize)) { ok = false }
+    }
+    check("point and normal", ok)
+    check("zero normal", refusal(m, o, o, good, occlusion.Error.BadNormal(0usize)))
+    edge := v(0.0f64, 0.0f64, bvh.coordinate_limit)
+    check("at the limit", at(m, edge, up, good) == 0.0f64)
+    far := settings(8usize, bvh.coordinate_limit * 2.0f64, bvh.coordinate_limit)
+    check("moved past the limit", refusal(m, edge, up, far, occlusion.Error.BadPoint(0usize)))
+}
+
+func baking() {
+    scene := Scene.new()
+    scene.sheet(v(0.0f64, 0.0f64, 0.0f64), v(4.0f64, 0.0f64, 0.0f64), v(0.0f64, 4.0f64, 0.0f64))
+    scene.sheet(v(0.0f64, 0.0f64, 0.0f64), v(0.0f64, 4.0f64, 0.0f64), v(0.0f64, 0.0f64, 4.0f64))
+    mesh := scene.mesh()
+    s := settings(32usize, 1.0f64, 0.001f64)
+    var points: [6]geometry.Vec3 = zero()
+    var normals: [6]geometry.Vec3 = zero()
+    var covered: [6]f64 = zero()
+    for i in 0usize..6usize {
+        points[i] = v(0.01f64 + f64(i) * 0.25f64, 0.0f64, 0.0f64)
+        normals[i] = v(0.0f64, 0.0f64, 2.0f64)
+        covered[i] = 7.0f64
+    }
+    match occlusion.bake(mesh, points, normals, s, covered) {
+        Ok(u) => { }
+        Err(e) => check("bake", false)
+    }
+    var same: bool = true
+    var falls: bool = covered[0usize] > 0.4f64 && covered[5usize] == 0.0f64
+    for i in 0usize..6usize {
+        if covered[i] != at(mesh, points[i], normals[i], s) { same = false }
+        if i > 0usize && covered[i - 1usize] < covered[i] { falls = false }
+    }
+    check("bake is at", same)
+    check("falls away from the wall", falls)
+
+    var nodes: [4]bvh.Node = zero()
+    var triangles: [4]bvh.Triangle = zero()
+    var again: [6]f64 = zero()
+    match bvh.build_into(scene.positions.as_view(), scene.indices.as_view(), nodes, triangles) {
+        Ok(used) => match occlusion.bake_in(nodes[0usize:used], triangles, points, normals, s, again) {
+            Ok(u) => { }
+            Err(e) => check("bake_in", false)
+        }
+        Err(e) => check("build_into", false)
+    }
+    check("without a heap", again == covered)
+
+    // errors leave everything as it was
+    for i in 0usize..6usize { again[i] = 7.0f64 }
+    untouched := again
+    normals[4usize] = v(0.0f64, 0.0f64, 0.0f64)
+    match occlusion.bake(mesh, points, normals, s, again) {
+        Ok(u) => check("bad normal", false)
+        Err(e) => check("bad normal", e == occlusion.Error.BadNormal(4usize) && again == untouched)
+    }
+    points[3usize] = v(1.0f64 / 0.0f64, 0.0f64, 0.0f64)
+    match occlusion.bake(mesh, points, normals, s, again) {
+        Ok(u) => check("bad point", false)
+        Err(e) => check("bad point", e == occlusion.Error.BadPoint(3usize) && again == untouched)
+    }
+    match occlusion.bake(mesh, points, normals[0usize:5usize], s, again) {
+        Ok(u) => check("lengths", false)
+        Err(e) => check("lengths", e == occlusion.Error.Mismatch && again == untouched)
+    }
+    match occlusion.bake(mesh, points[0usize:0usize], normals[0usize:0usize], s, again[0usize:0usize]) {
+        Ok(u) => check("no points", true)
+        Err(e) => check("no points", false)
+    }
+}
+
+func main() -> i32 {
+    open_sky()
+    known_answers()
+    symmetry()
+    scaling()
+    bias()
+    refusals()
+    baking()
+    return 0i32
+}

@@ -838,6 +838,7 @@ write into a caller-owned buffer instead.
 | `std/sdf` | Hosted & freestanding | [Signed distance fields](sdf.md) for spheres, boxes, rounded boxes, capsules and tori with union, intersection, subtraction and smooth blending. |
 | `std/spatial` | Hosted & freestanding | Axis-aligned boxes, rays and their intersection intervals, over `std/geometry` vectors |
 | `std/bvh` | Hosted & freestanding | [Nearest-triangle picking](bvh.md) with a bounding volume hierarchy and optional front or back face filtering. Use `build_into` and `nearest_in` for caller-owned storage. |
+| `std/occlusion` | Hosted & freestanding | [Bake ambient occlusion](occlusion.md) with deterministic hemisphere sampling over a triangle BVH. |
 | `std/window` | Hosted & freestanding | Moving mean (`i32`) and root mean square (`i16`) over up to 4,194,304 samples in caller-owned storage. Both maintain exact sums in constant time per update. |
 | `std/stats` | Hosted & freestanding | `Summary`, a mergeable running count, minimum, maximum, mean and variance of finite `f64` values. `Covariance` summarizes paired observations. Neither allocates. |
 | `std/unicode` | Hosted & freestanding | [Unicode 17.0.0 normalization](unicode.md) (`NFC`, `NFD`, `NFKC`, `NFKD`) and default full case folding (`CaseFolding.txt` `C` + `F`) with explicit invalid UTF-8 errors and lossy `U+FFFD` forms. Allocation-free primitives (`combining_class`, `canonical_compose`, `canonical_order`, `casefold_scalar`, `equal_casefold`) also work in Wasm; string-building functions require the system allocator. |

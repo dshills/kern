@@ -1,0 +1,224 @@
+// std/occlusion: how much of the sky over a surface point is covered by
+// nearby triangles, for baking contact shading into a mesh. Imported with
+// `import "std/occlusion"`; every declaration is exported (spec/types.md
+// §1). The guide is docs/occlusion.md.
+//
+//     settings := occlusion.Settings { samples: 64usize, distance: 0.5f64, bias: 0.001f64 }
+//     occlusion.bake(mesh, positions, normals, settings, covered)?
+//
+// Occlusion is 0 where nothing is in the way and 1 where everything is. It
+// is the mean, over the hemisphere around the normal and weighted by the
+// cosine of the angle to it, of
+//
+//     1 - (d / distance)^2    where the nearest triangle is at d <= distance
+//     0                       where there is none
+//
+// The cosine is how a matte surface receives light. The fall with d lets a
+// shadow end without a line at the chosen distance.
+//
+// Everything here is safe Kern over std/bvh. Nothing allocates, traps for
+// any settings, point or normal, or draws random numbers. Every point gets
+// the same pattern of rays, so equal input gives equal bits, on any target.
+module occlusion
+import "std/bvh"
+import "std/geometry"
+import "std/math"
+import "std/spatial"
+
+// max_samples is the most rays for one point.
+const max_samples: usize = 4096usize
+
+// The cosine and sine of the golden angle, pi * (3 - sqrt(5)). Successive
+// points of the pattern are this far apart around the normal.
+const golden_cos: f64 = -0.7373688780783197f64
+const golden_sin: f64 = 0.6754902942615238f64
+
+// Error is why there is no answer.
+union Error {
+    // samples is 0 or more than max_samples.
+    BadSamples
+    // distance is not a positive finite number.
+    BadDistance
+    // bias is negative, a NaN, or not less than distance.
+    BadBias
+    // points[at], or the same moved by the bias, has a component that is a
+    // NaN or beyond bvh.coordinate_limit. at is 0 for a single point.
+    BadPoint(usize)
+    // normals[at] has no direction: it is zero or not finite. at is 0 for a
+    // single point.
+    BadNormal(usize)
+    // bake only: points, normals and covered differ in length.
+    Mismatch
+}
+
+// Settings is how to look around a point.
+struct Settings {
+    // samples is the number of rays for each point, from 1 to max_samples.
+    // All the time goes into them. 64 serves for vertices, 256 for texels.
+    samples: usize
+    // distance is how far a ray looks, in the units of the mesh. What is
+    // farther away covers nothing.
+    distance: f64
+    // bias is how far along the normal the rays start from the point, so
+    // that they clear the surface it is on. What is closer than that may be
+    // missed. 0 is for points that are on no triangle: a ray from a point
+    // on one meets it at once.
+    bias: f64
+}
+
+impl Settings {
+    // check is the Error that every point would give with these settings.
+    func check(view self) -> Result[(), Error] {
+        if self.samples == 0usize || self.samples > max_samples { return Err(BadSamples) }
+        if !(self.distance > 0.0f64) || !math.is_finite(self.distance) { return Err(BadDistance) }
+        if !(self.bias >= 0.0f64) || self.bias >= self.distance { return Err(BadBias) }
+        return Ok(())
+    }
+}
+
+// at is the occlusion, from 0 to 1, of a point whose surface faces along
+// normal, which may have any length. Both sides of a triangle cover.
+//
+// It casts settings.samples rays and allocates nothing.
+func at(mesh: view[bvh.Bvh], point: geometry.Vec3, normal: geometry.Vec3, settings: Settings) -> Result[f64, Error] {
+    settings.check()?
+    return Ok(gather(mesh, frame_at(0usize, point, normal, settings.bias)?, settings))
+}
+
+// at_in is at over what bvh.build_into wrote, for where there is no heap.
+// The slices are on the terms of bvh.nearest_in.
+func at_in(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, point: geometry.Vec3, normal: geometry.Vec3, settings: Settings) -> Result[f64, Error] {
+    settings.check()?
+    return Ok(gather_in(nodes, triangles, frame_at(0usize, point, normal, settings.bias)?, settings))
+}
+
+// bake writes the occlusion of every point to the same place in covered,
+// each exactly as at gives it. The points are often the mesh's own vertices.
+//
+// It casts settings.samples * len(points) rays, one after another. The mesh
+// is only read, so threads may bake parts of the points at the same time.
+// After an Error, covered is as it was.
+func bake(mesh: view[bvh.Bvh], points: view[]geometry.Vec3, normals: view[]geometry.Vec3, settings: Settings, covered: edit[]f64) -> Result[(), Error] {
+    check_all(points, normals, settings, len(covered))?
+    for i in 0usize..len(points) {
+        covered[i] = gather(mesh, frame_at(i, points[i], normals[i], settings.bias)?, settings)
+    }
+    return Ok(())
+}
+
+// bake_in is bake over what bvh.build_into wrote, on the terms of
+// bvh.nearest_in.
+func bake_in(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, points: view[]geometry.Vec3, normals: view[]geometry.Vec3, settings: Settings, covered: edit[]f64) -> Result[(), Error] {
+    check_all(points, normals, settings, len(covered))?
+    for i in 0usize..len(points) {
+        covered[i] = gather_in(nodes, triangles, frame_at(i, points[i], normals[i], settings.bias)?, settings)
+    }
+    return Ok(())
+}
+
+// check_all is the first Error of a bake into a slice of this length, so
+// that one is found before anything is written.
+func check_all(points: view[]geometry.Vec3, normals: view[]geometry.Vec3, settings: Settings, length: usize) -> Result[(), Error] {
+    settings.check()?
+    if len(normals) != len(points) || length != len(points) { return Err(Mismatch) }
+    for i in 0usize..len(points) { frame_at(i, points[i], normals[i], settings.bias)? }
+    return Ok(())
+}
+
+// Frame is where the rays of a point start, and three unit vectors at right
+// angles, up being the normal.
+struct Frame { origin: geometry.Vec3; across: geometry.Vec3; along: geometry.Vec3; up: geometry.Vec3 }
+
+// frame_at readies the point numbered i. The two vectors beside the normal
+// are those of Duff and others (2017), which divide by no less than 1.
+func frame_at(i: usize, point: geometry.Vec3, normal: geometry.Vec3, bias: f64) -> Result[Frame, Error] {
+    match normal.normalized() {
+        Some(up) => {
+            origin := point.add(up.scale(bias))
+            if !bvh.in_limit(point) || !bvh.in_limit(origin) { return Err(BadPoint(i)) }
+            var side: f64 = 1.0f64
+            if up.z < 0.0f64 { side = -1.0f64 }
+            a := -1.0f64 / (side + up.z)
+            b := up.x * up.y * a
+            return Ok(Frame {
+                origin: origin,
+                across: geometry.vec3(1.0f64 + side * up.x * up.x * a, side * b, -side * up.x),
+                along: geometry.vec3(b, side + up.y * up.y * a, -up.y),
+                up: up,
+            })
+        }
+        None => return Err(BadNormal(i))
+    }
+}
+
+// Sweep is the rays of one point, in order, and what they met so far.
+//
+// Directions over a disk with an even spread of points have the cosine's
+// weight, so every ray counts the same. The points are a sunflower's:
+// number i of n is at radius sqrt((i + 1/2) / n), a golden angle on from the
+// last.
+struct Sweep {
+    frame: Frame
+    count: f64
+    distance: f64
+    // x and y are the cosine and sine of the next ray's angle.
+    x: f64
+    y: f64
+    sum: f64
+}
+
+impl Sweep {
+    func start(frame: Frame, settings: Settings) -> Sweep {
+        return Sweep { frame: frame, count: f64(settings.samples), distance: settings.distance, x: 1.0f64, y: 0.0f64, sum: 0.0f64 }
+    }
+
+    // ray is the ray numbered i, of unit length. Call it once for each i.
+    func ray(edit self, i: usize) -> spatial.Ray {
+        square := (f64(i) + 0.5f64) / self.count
+        radius := sqrt(square)
+        // never 0: no ray runs along the surface
+        height := sqrt(1.0f64 - square)
+        flat := self.frame.across.scale(self.x * radius).add(self.frame.along.scale(self.y * radius))
+        // Turning by multiplication drifts by under 1e-12 in max_samples.
+        turned := self.x * golden_cos - self.y * golden_sin
+        self.y = self.x * golden_sin + self.y * golden_cos
+        self.x = turned
+        return spatial.Ray { origin: self.frame.origin, direction: flat.add(self.frame.up.scale(height)) }
+    }
+
+    // limits is the part of each ray that counts.
+    func limits(view self) -> spatial.Interval { return spatial.Interval { start: 0.0f64, end: self.distance } }
+
+    // met adds what a ray ran into.
+    func met(edit self, found: Option[bvh.Hit]) {
+        match found {
+            Some(hit) => {
+                near := hit.t / self.distance
+                self.sum = self.sum + (1.0f64 - near * near)
+            }
+            None => { }
+        }
+    }
+
+    func mean(view self) -> f64 { return self.sum / self.count }
+}
+
+func gather(mesh: view[bvh.Bvh], frame: Frame, settings: Settings) -> f64 {
+    var sweep: Sweep = Sweep.start(frame, settings)
+    limits := sweep.limits()
+    for i in 0usize..settings.samples {
+        ray := sweep.ray(i)
+        sweep.met(mesh.nearest(ray, limits))
+    }
+    return sweep.mean()
+}
+
+func gather_in(nodes: view[]bvh.Node, triangles: view[]bvh.Triangle, frame: Frame, settings: Settings) -> f64 {
+    var sweep: Sweep = Sweep.start(frame, settings)
+    limits := sweep.limits()
+    for i in 0usize..settings.samples {
+        ray := sweep.ray(i)
+        sweep.met(bvh.nearest_in(nodes, triangles, ray, limits))
+    }
+    return sweep.mean()
+}
