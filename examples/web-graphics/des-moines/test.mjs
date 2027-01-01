@@ -670,7 +670,13 @@ for (const id of [32, 70, 71, 72, 73, 74, 75, 76, 77]) {
 
 const finials = capitolMeshes.filter((r) => r.geometry === 47);
 const shellMeshes = capitolMeshes.filter((r) => r.geometry === 45);
-const windows = capitolMeshes.filter((r) => r.geometry === 48);
+const frames = first.filter((r) => r.op === 5 && r.parent === 31 && r.geometry === 48);
+assert.equal(frames.length, 5);
+const windows = frames.flatMap(({id, matrices}) => {
+  const glass = first.find((r) => r.op === 5 && r.id === id + 1 && r.parent === 31 && r.geometry === 49);
+  assert.deepEqual(glass.matrices, matrices);
+  return Array.from({length: matrices.length / 16}, (_, i) => matrices.slice(i * 16, i * 16 + 16));
+});
 assert.equal(finials.length, 5);
 assert.equal(shellMeshes.length, 5);
 assert.equal(windows.length, 12 + 4 * 8);
@@ -694,8 +700,8 @@ for (const shell of shellMeshes) {
   const pose = transforms.get(finish.id);
   const height = pose.translation[1] + tip * pose.scale[1];
   assert.ok(Math.abs(height - 0.3048 * (main ? 275 : 152)) < 0.03, 'Capitol finial height');
-  const panes = windows.filter(({id}) => {
-    const [px, , pz] = transforms.get(id).translation;
+  const panes = windows.filter((matrix) => {
+    const px = matrix[12], pz = matrix[14];
     return Math.abs(Math.hypot(px - x, pz - z) - 11.98 * scale[0]) < 0.025;
   });
   assert.equal(panes.length, main ? 12 : 8);

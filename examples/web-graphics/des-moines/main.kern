@@ -1623,6 +1623,9 @@ func statehouse(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
         turned(s, 31u32, id, 45u32, metal, x, spring, z, r, r)?
         turned(s, 31u32, id + 1u32, 46u32, chalk, x, foot, z, r, h)?
         turned(s, 31u32, id + 2u32, 47u32, gold, x, foot, z, r, h)?
+        // Keep one pair of caster batches per dome, so a nearby cascade
+        // can reject the other domes without visiting individual windows.
+        var windows: [12]scene.Matrix = zero()
         for i in 0usize..bays {
             t := f32(i) / f32(bays)
             mid := t + 0.5f32 / f32(bays)
@@ -1631,13 +1634,7 @@ func statehouse(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
             // Rotate the frame's Y axis outwards. Each frame and glass
             // disk sit perpendicular to the ground like dormer windows.
             q := scene.quat(wave(t * 0.5f32 + 0.25f32) * 0.707107f32, wave(t * 0.5f32) * 0.707107f32, -wave(t * 0.5f32) * 0.707107f32, wave(t * 0.5f32 + 0.25f32) * 0.707107f32)
-            for k in 0usize..2usize {
-                node := scene.node(720u32 + u32(j) * 24u32 + u32(i) * 2u32 + u32(k))
-                m := metal
-                if k == 1usize { m = black }
-                s.mesh(node, scene.node(31u32), scene.geometry(48u32 + u32(k)), scene.material(m))?
-                s.transform(node, scene.trs(scene.xyz(x + a * 11.98f32 * r, spring + 5.68f32 * r, z + c * 11.98f32 * r), q, scene.uniform(r)))?
-            }
+            windows[i] = scene.matrix(scene.trs(scene.xyz(x + a * 11.98f32 * r, spring + 5.68f32 * r, z + c * 11.98f32 * r), q, scene.uniform(r)))
             facade(b, metal, x, z, t, 0.0f32, spring + 4.43f32 * r, 12.11f32 * r, 3.23f32 * r, 0.47f32 * r, 0.55f32 * r)
             facade(b, gold, x, z, t, 0.0f32, spring + 7.32f32 * r, 11.94f32 * r, 0.46f32 * r, 0.67f32 * r, 0.38f32 * r)
             // Gilded brow, sill and crest above the projecting window.
@@ -1668,6 +1665,9 @@ func statehouse(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error
                 facade(b, gold, x, z, t, 0.0f32, foot + 13.34f32 * h, 1.67f32 * r, 0.31f32 * r, 0.58f32 * h, 0.33f32 * r)
             }
         }
+        frame := 720u32 + u32(j) * 24u32
+        s.instances(scene.node(frame), scene.node(31u32), scene.geometry(48u32), scene.material(metal), windows[:bays])?
+        s.instances(scene.node(frame + 1u32), scene.node(31u32), scene.geometry(49u32), scene.material(black), windows[:bays])?
         b.send(s, 31u32)?
     }
     return Ok(())
