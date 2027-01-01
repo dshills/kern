@@ -8,8 +8,9 @@ import {parseArgs} from 'node:util';
 const root = resolve(import.meta.dirname, '../../..');
 const graphics = join(root, 'examples/web-graphics');
 const {chromium} = createRequire(join(graphics, 'package.json'))('playwright');
-const {values} = parseArgs({options:{full:{type:'boolean'}, out:{type:'string'}}});
-const plan = {width:1200, height:780, delta:1/60, warm:values.full ? 60 : 8, count:values.full ? 240 : 20};
+const {values} = parseArgs({options:{renderer:{type:'string',default:'webgpu'}, full:{type:'boolean'}, out:{type:'string'}}});
+if (!['webgpu','webgl2'].includes(values.renderer)) throw Error('Expected --renderer webgpu or webgl2');
+const plan = {backend:values.renderer, width:1200, height:780, delta:1/60, warm:values.full ? 60 : 8, count:values.full ? 240 : 20};
 
 function build() {
   const dir = mkdtempSync(join(import.meta.dirname, '.build-'));
@@ -52,6 +53,17 @@ try {
   assert.deepEqual(errors, []);
   const {pairs,...metadata} = result;
   assert.equal(pairs.length, plan.count);
+  for (const {cpu,pal} of pairs) {
+    for (const t of [cpu,pal]) {
+      assert(Object.values(t).every(x => Number.isFinite(x) && x >= 0));
+      assert(t.apiSubmitMs <= t.submitMs && t.apiTotalMs <= t.totalMs);
+      if (plan.backend === 'webgl2') {
+        assert(Math.abs(t.totalMs - t.apiTotalMs - t.submitFenceMs) < 1e-6);
+      } else {
+        assert(t.prepareFenceMs <= t.prepareMs && t.submitFenceMs <= t.submitMs);
+      }
+    }
+  }
   const summary = {};
   for (const key of Object.keys(pairs[0].cpu)) {
     const stats = values => {
