@@ -368,3 +368,58 @@ func TestSignalDefaultFromOutside(t *testing.T) {
 		})
 	}
 }
+
+// A long timeout must stay interruptible across the native poll limit in
+// milliseconds and the interpreter's signed nanosecond range. Keep the wait
+// in a child so expectLine bounds the test even if a wakeup is lost.
+func TestSignalLongTimeout(t *testing.T) {
+	const src = `module t
+import "std/io"
+import "std/signal"
+import "std/time"
+
+func line(text: view[]u8) {
+    print_str(text)
+    println()
+    match io.flush_stdout() {
+        Ok(u) => {}
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    with sigs := signal.catch(signal.Signal.User2) {
+        limits := [2147483647000000u64, 2147483647000001u64, 4294967296000000u64,
+                   9223372036854775807u64, 9223372036854775808u64, 18446744073709551615u64]
+        for ns in limits {
+            line("ready")
+            match sigs.wait_timeout(time.nanos(ns)) {
+                Some(s) => {
+                    if signal.number(s) != signal.number(signal.Signal.User2) { return 1i32 }
+                    line("caught")
+                }
+                None => { line("timed out"); return 2i32 }
+            }
+        }
+    }
+    return 0i32
+}
+`
+	for _, engine := range []string{"native", "interpreter"} {
+		t.Run(engine, func(t *testing.T) {
+			cmd, _, out := started(t, src, engine == "interpreter")
+			for i := 0; i < 6; i++ {
+				expectLine(t, out, "ready")
+				// Give a timeout that wrapped to zero a chance to expire.
+				time.Sleep(20 * time.Millisecond)
+				if err := cmd.Process.Signal(syscall.SIGUSR2); err != nil {
+					t.Fatal(err)
+				}
+				expectLine(t, out, "caught")
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
