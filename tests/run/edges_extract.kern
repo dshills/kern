@@ -1,0 +1,240 @@
+//! phase: 6
+//! expect: output edges_extract
+// std/edges: cubes, coplanar cuts, open and nonmanifold meshes, winding and
+// order independence, triangles with no direction, both ends of the f32
+// range, and rejected inputs that must leave the results alone.
+module t
+import "std/edges"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func put(label: view[]u8, n: usize) { print_str(label); print_u64(u64(n)) }
+
+func show(label: view[]u8, r: Result[edges.Report, edges.Error], results: view[]edges.Edge) {
+    print_str(label)
+    match r {
+        Ok(report) => {
+            put(": ", report.count)
+            put(" = boundary ", report.boundaries)
+            put(" + crease ", report.creases)
+            put(" + nonmanifold ", report.nonmanifold)
+            put(", flipped ", report.flipped)
+            put(" skipped ", report.skipped)
+            println()
+            for e in results[0usize:report.count] {
+                match e.kind {
+                    Boundary => print_str(" b")
+                    Crease => print_str(" c")
+                    Nonmanifold => print_str(" n")
+                }
+                put("", usize(e.a))
+                put("-", usize(e.b))
+            }
+            if report.count > 0usize { println() }
+        }
+        Err(e) => {
+            match e {
+                Length => print_str(" length")
+                Index => print_str(" index")
+                NonFinite => print_str(" non-finite")
+                Limit => print_str(" limit")
+                Capacity => print_str(" capacity")
+            }
+            println()
+        }
+    }
+}
+
+func degrees(x: f64) -> f64 { return x * math.pi / 180.0f64 }
+
+func at(x: f32, y: f32, z: f32) -> scene.Vertex { return scene.vertex(scene.xyz(x, y, z), scene.uniform(0.0f32)) }
+
+// run extracts with plenty of storage and prints the result.
+func run(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, limit: f64) {
+    var results: [64]edges.Edge = zero()
+    var work: [64]edges.Side = zero()
+    r := edges.extract(vertices, indices, limit, results, work)
+    show(label, r, results)
+}
+
+func run_welded(label: view[]u8, vertices: view[]scene.Vertex, indices: view[]u32, limit: f64) {
+    var results: [64]edges.Edge = zero()
+    var work: [64]edges.Side = zero()
+    var keys: [32]mesh.Key = zero()
+    var groups: [32]u32 = zero()
+    n := len(vertices)
+    match mesh.weld(vertices, groups[0usize:n], keys) {
+        Ok(distinct) => { }
+        Err(e) => check("weld", false)
+    }
+    r := edges.extract_welded(vertices, indices, groups[0usize:n], limit, results, work)
+    show(label, r, results)
+}
+
+// corner is corner i of the cube from -1 to 1: bit 0 is x, bit 1 y, bit 2 z.
+func corner(i: usize, size: f32) -> scene.Vertex {
+    p := [-size, -size, -size]
+    if i % 2usize == 1usize { p[0usize] = size }
+    if i / 2usize % 2usize == 1usize { p[1usize] = size }
+    if i / 4usize == 1usize { p[2usize] = size }
+    return at(p[0usize], p[1usize], p[2usize])
+}
+
+// The faces are +x, -x, +y, -y, +z and -z.
+func quads() -> [24]u32 {
+    return [1u32, 3u32, 7u32, 5u32, 0u32, 4u32, 6u32, 2u32, 2u32, 6u32, 7u32, 3u32, 0u32, 1u32, 5u32, 4u32, 4u32, 5u32, 7u32, 6u32, 0u32, 2u32, 3u32, 1u32]
+}
+
+func cube(size: f32) -> [8]scene.Vertex {
+    var vertices: [8]scene.Vertex = zero()
+    for i in 0usize..8usize { vertices[i] = corner(i, size) }
+    return vertices
+}
+
+func cube_indices() -> [36]u32 {
+    faces := quads()
+    var indices: [36]u32 = zero()
+    order := [0usize, 1usize, 2usize, 0usize, 2usize, 3usize]
+    for f in 0usize..6usize { for j in 0usize..6usize { indices[6usize * f + j] = faces[4usize * f + order[j]] } }
+    return indices
+}
+
+func cubes() {
+    vertices := cube(1.0f32)
+    indices := cube_indices()
+    run("cube", vertices, indices, degrees(30.0f64))
+    run("cube at its own angle", vertices, indices, math.pi / 2.0f64)
+    run("cube above its angle", vertices, indices, degrees(91.0f64))
+    run("cube with every edge", vertices, indices, 0.0f64)
+    run("cube without a lid", vertices, indices[0usize:24usize], degrees(30.0f64))
+    mesh_1 := cube(340282346638528859811704183484516925440.0f32)
+    run("largest cube", mesh_1, indices, degrees(30.0f64))
+    mesh_2 := cube(0.0000000000000000000000000000000000000000000014012984643f32)
+    run("smallest cube", mesh_2, indices, degrees(30.0f64))
+
+    // Reversing some triangles, and the order of all of them, moves nothing.
+    var mixed: [36]u32 = zero()
+    for t in 0usize..12usize {
+        from := 3usize * (11usize - t)
+        mixed[3usize * t] = indices[from + 1usize]
+        mixed[3usize * t + 1usize] = indices[from + 2usize]
+        mixed[3usize * t + 2usize] = indices[from]
+        if t % 3usize == 0usize {
+            mixed[3usize * t] = indices[from + 2usize]
+            mixed[3usize * t + 1usize] = indices[from + 1usize]
+        }
+    }
+    run("shuffled cube", vertices, mixed, degrees(30.0f64))
+
+    // Four vertices for each face, as flat shading needs.
+    faces := quads()
+    var split: [24]scene.Vertex = zero()
+    var split_indices: [36]u32 = zero()
+    order := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    for i in 0usize..24usize { split[i] = corner(usize(faces[i]), 1.0f32) }
+    for f in 0usize..6usize { for j in 0usize..6usize { split_indices[6usize * f + j] = 4u32 * u32(f) + order[j] } }
+    run("split cube", split, split_indices, degrees(30.0f64))
+    run_welded("split cube welded", split, split_indices, degrees(30.0f64))
+}
+
+func flat() {
+    square := [at(0.0f32, 0.0f32, 0.0f32), at(1.0f32, 0.0f32, 0.0f32), at(1.0f32, 1.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32)]
+    mesh_3 := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    run("square", square, mesh_3, degrees(1.0f64))
+    mesh_4 := [0u32, 1u32, 2u32, 0u32, 3u32, 2u32]
+    run("square wound both ways", square, mesh_4, degrees(1.0f64))
+    mesh_5 := [square[0usize], square[1usize], square[2usize], square[3usize], at(0.5f32, 0.5f32, 0.0f32)]
+    mesh_6 := [0u32, 1u32, 4u32, 1u32, 2u32, 4u32, 2u32, 3u32, 4u32, 3u32, 0u32, 4u32]
+    run("square as a fan", mesh_5, mesh_6, degrees(1.0f64))
+    mesh_7 := [2u32, 0u32, 1u32]
+    run("one triangle", square, mesh_7, degrees(1.0f64))
+    mesh_8 := [0u32, 1u32, 2u32, 2u32, 1u32, 0u32]
+    run("triangle on both sides", square, mesh_8, math.pi)
+    mesh_9 := [0u32, 1u32, 2u32, 0u32, 1u32, 2u32]
+    run("triangle twice", square, mesh_9, math.pi)
+    mesh_10 := [0u32, 1u32, 2u32, 2u32, 1u32, 0u32]
+    run("no creases above pi", square, mesh_10, 4.0f64)
+    mesh_11 := square_none()
+    run("no triangles", square, mesh_11, 0.0f64)
+}
+
+func square_none() -> [0]u32 { return zero() }
+
+func joins() {
+    // Three walls meet on the edge 0-1. The first two are coplanar.
+    walls := [at(0.0f32, 0.0f32, 0.0f32), at(0.0f32, 0.0f32, 1.0f32), at(1.0f32, 0.0f32, 0.0f32), at(-1.0f32, 0.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32)]
+    mesh_12 := [0u32, 2u32, 1u32, 0u32, 1u32, 3u32]
+    run("two walls", walls, mesh_12, degrees(30.0f64))
+    mesh_13 := [0u32, 2u32, 1u32, 0u32, 1u32, 3u32, 0u32, 4u32, 1u32]
+    run("three walls", walls, mesh_13, degrees(30.0f64))
+    // Two triangles that touch at a point only.
+    mesh_14 := [0u32, 2u32, 1u32, 0u32, 3u32, 4u32]
+    run("bow tie", walls, mesh_14, degrees(30.0f64))
+}
+
+func degenerate() {
+    // Vertex 4 repeats vertex 2, and 5 is the middle of the diagonal 0-2.
+    points := [at(0.0f32, 0.0f32, 0.0f32), at(1.0f32, 0.0f32, 0.0f32), at(1.0f32, 1.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32), at(1.0f32, 1.0f32, -0.0f32), at(0.5f32, 0.5f32, 0.0f32)]
+    mesh_15 := [0u32, 1u32, 2u32, 0u32, 2u32, 2u32, 0u32, 2u32, 3u32]
+    run("repeated index", points, mesh_15, degrees(1.0f64))
+    collapsed := [0u32, 1u32, 2u32, 0u32, 2u32, 4u32, 0u32, 4u32, 3u32]
+    run("collapsed triangle", points, collapsed, degrees(1.0f64))
+    run_welded("collapsed triangle welded", points, collapsed, degrees(1.0f64))
+    mesh_16 := [0u32, 1u32, 2u32, 0u32, 2u32, 5u32, 0u32, 5u32, 3u32, 5u32, 2u32, 3u32]
+    run("collinear triangle", points, mesh_16, degrees(1.0f64))
+    mesh_17 := [0u32, 5u32, 2u32, 1u32, 1u32, 1u32]
+    run("only flat triangles", points, mesh_17, degrees(1.0f64))
+}
+
+func rejected() {
+    points := [at(0.0f32, 0.0f32, 0.0f32), at(1.0f32, 0.0f32, 0.0f32), at(0.0f32, 1.0f32, 0.0f32), at(0.0f32, 0.0f32, 1.0f32)]
+    good := [0u32, 1u32, 2u32]
+    mark := edges.Edge { a: 7u32, b: 9u32, kind: edges.Kind.Nonmanifold }
+    results := [mark, mark, mark]
+    var work: [3]edges.Side = zero()
+    zeros := [0.0f32]
+    nan := zeros[0usize] / zeros[0usize]
+    infinite := 1.0f32 / zeros[0usize]
+
+    show("partial triangle", edges.extract(points, good[0usize:2usize], 1.0f64, results, work), results)
+    mesh_18 := [0u32, 1u32, 4u32]
+    show("index past the end", edges.extract(points, mesh_18, 1.0f64, results, work), results)
+    mesh_19 := [4294967295u32, 1u32, 2u32]
+    show("largest index", edges.extract(points, mesh_19, 1.0f64, results, work), results)
+    mesh_20 := [0u32, 1u32, 2u32]
+    show("short groups", edges.extract_welded(points, good, mesh_20, 1.0f64, results, work), results)
+    show("short explicit groups", edges.grouped(points, good, mesh_20[0usize:1usize], 1.0f64, results, work), results)
+    mesh_21 := square_none()
+    show("no groups", edges.extract_welded(points, good, mesh_21, 1.0f64, results, work), results)
+    mesh_22 := [0u32, 1u32, 2u32, 4u32]
+    show("group past the end", edges.extract_welded(points, good, mesh_22, 1.0f64, results, work), results)
+    points[3usize].position.y = nan
+    show("nan position", edges.extract(points, good, 1.0f64, results, work), results)
+    points[3usize].position.y = infinite
+    show("infinite position", edges.extract(points, good, 1.0f64, results, work), results)
+    points[3usize].position.y = 0.0f32
+    show("negative limit", edges.extract(points, good, -0.5f64, results, work), results)
+    show("nan limit", edges.extract(points, good, f64(nan), results, work), results)
+    show("short work", edges.extract(points, good, 1.0f64, results, work[0usize:2usize]), results)
+    show("short results", edges.extract(points, good, 1.0f64, results[0usize:2usize], work), results)
+    untouched := true
+    for e in results {
+        if e.a != 7u32 || e.b != 9u32 { untouched = false }
+    }
+    check("untouched", untouched)
+    show("exact storage", edges.extract(points, good, 1.0f64, results, work), results)
+    mesh_23 := [0u32, 0u32, 2u32, 3u32]
+    show("one group", edges.extract_welded(points, good, mesh_23, 1.0f64, results, work), results)
+}
+
+func main() -> i32 {
+    cubes()
+    flat()
+    joins()
+    degenerate()
+    rejected()
+    return 0i32
+}

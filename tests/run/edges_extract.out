@@ -1,0 +1,65 @@
+cube: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c0-4 c1-3 c1-5 c2-3 c2-6 c3-7 c4-5 c4-6 c5-7 c6-7
+cube at its own angle: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c0-4 c1-3 c1-5 c2-3 c2-6 c3-7 c4-5 c4-6 c5-7 c6-7
+cube above its angle: 0 = boundary 0 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+cube with every edge: 18 = boundary 0 + crease 18 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c0-3 c0-4 c0-5 c0-6 c1-3 c1-5 c1-7 c2-3 c2-6 c2-7 c3-7 c4-5 c4-6 c4-7 c5-7 c6-7
+cube without a lid: 12 = boundary 8 + crease 4 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-2 c0-4 b1-3 c1-5 b2-3 c2-6 c3-7 b4-5 b4-6 b5-7 b6-7
+largest cube: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c0-4 c1-3 c1-5 c2-3 c2-6 c3-7 c4-5 c4-6 c5-7 c6-7
+smallest cube: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c0-4 c1-3 c1-5 c2-3 c2-6 c3-7 c4-5 c4-6 c5-7 c6-7
+shuffled cube: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 12 skipped 0
+ c0-1 c0-2 c0-4 c1-3 c1-5 c2-3 c2-6 c3-7 c4-5 c4-6 c5-7 c6-7
+split cube: 24 = boundary 24 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-3 b1-2 b2-3 b4-5 b4-7 b5-6 b6-7 b8-9 b8-11 b9-10 b10-11 b12-13 b12-15 b13-14 b14-15 b16-17 b16-19 b17-18 b18-19 b20-21 b20-23 b21-22 b22-23
+split cube welded: 12 = boundary 0 + crease 12 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-3 c0-4 c1-2 c1-7 c2-3 c2-6 c3-5 c4-5 c4-7 c5-6 c6-7
+square: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-3 b1-2 b2-3
+square wound both ways: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 1 skipped 0
+ b0-1 b0-3 b1-2 b2-3
+square as a fan: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-3 b1-2 b2-3
+one triangle: 3 = boundary 3 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-2 b1-2
+triangle on both sides: 3 = boundary 0 + crease 3 + nonmanifold 0, flipped 0 skipped 0
+ c0-1 c0-2 c1-2
+triangle twice: 3 = boundary 0 + crease 3 + nonmanifold 0, flipped 3 skipped 0
+ c0-1 c0-2 c1-2
+no creases above pi: 0 = boundary 0 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+no triangles: 0 = boundary 0 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+two walls: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-2 b0-3 b1-2 b1-3
+three walls: 7 = boundary 6 + crease 0 + nonmanifold 1, flipped 0 skipped 0
+ n0-1 b0-2 b0-3 b0-4 b1-2 b1-3 b1-4
+bow tie: 6 = boundary 6 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-2 b0-3 b0-4 b1-2 b3-4
+repeated index: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 0 skipped 1
+ b0-1 b0-3 b1-2 b2-3
+collapsed triangle: 6 = boundary 6 + crease 0 + nonmanifold 0, flipped 0 skipped 1
+ b0-1 b0-2 b0-3 b0-4 b1-2 b3-4
+collapsed triangle welded: 4 = boundary 4 + crease 0 + nonmanifold 0, flipped 0 skipped 1
+ b0-1 b0-3 b1-2 b2-3
+collinear triangle: 7 = boundary 7 + crease 0 + nonmanifold 0, flipped 0 skipped 1
+ b0-1 b0-2 b0-3 b0-5 b1-2 b2-3 b2-5
+only flat triangles: 0 = boundary 0 + crease 0 + nonmanifold 0, flipped 0 skipped 2
+partial triangle length
+index past the end index
+largest index index
+short groups length
+short explicit groups length
+no groups length
+group past the end index
+nan position non-finite
+infinite position non-finite
+negative limit limit
+nan limit limit
+short work capacity
+short results capacity
+untouched true
+exact storage: 3 = boundary 3 + crease 0 + nonmanifold 0, flipped 0 skipped 0
+ b0-1 b0-2 b1-2
+one group: 0 = boundary 0 + crease 0 + nonmanifold 0, flipped 0 skipped 0

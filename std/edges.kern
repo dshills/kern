@@ -1,0 +1,201 @@
+// std/edges: the boundary and crease edges of indexed triangles, for line
+// drawings of buildings and other hard-edged shapes. Imported with
+// `import "std/edges"`; every declaration is exported (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes, and the arithmetic is f64, as in std/mesh.
+//
+//     mesh.weld(vertices, groups, keys)?
+//     limit := 30.0f64 * math.pi / 180.0f64
+//     match edges.extract_welded(vertices, indices, groups, limit, results, work) {
+//         Ok(r) => for e in results[0usize:r.count] { line(vertices[usize(e.a)], vertices[usize(e.b)]) }
+//         Err(e) => report(e)
+//     }
+//
+// An edge is in the result, once, when it is one of these:
+//
+//   - Boundary: exactly one triangle uses it.
+//   - Crease: exactly two use it, and the surface turns there by at least
+//     the limit. The turn is 0 where the two are coplanar and pi where one
+//     is folded back onto the other.
+//   - Nonmanifold: three or more use it. No angle is measured.
+//
+// The other edges, smooth or flat ones between two triangles, are left out.
+//
+//   - Winding does not affect the result. Where two triangles disagree about
+//     which side is outside, one normal is reversed before the turn is
+//     measured, and Report.flipped counts the edge.
+//   - A triangle without a direction (see mesh.triangle) is skipped as if it
+//     were not in indices, and Report.skipped counts it. Once welded, one
+//     with two corners at the same position leaves no trace. One with three
+//     distinct corners in a line leaves a crack, and its neighbours' edges
+//     there become boundaries.
+//   - Edges match by their end vertices only. Where a corner lies partway
+//     along another triangle's edge, all the edges there are boundaries.
+//   - Edges come out in increasing order of a, then b. The order of the
+//     triangles does not matter.
+//   - All inputs are checked before any result is written. After an Err,
+//     results is as it was.
+//
+// The time is O(n log n) in the number of indices.
+module edges
+
+import "std/geometry"
+import "std/linalg"
+import "std/mesh"
+import "std/scene"
+import "std/sort"
+
+// Error reports an input that no mesh can have, a bad limit, or too little
+// storage.
+union Error {
+    Length  // the index count is not a multiple of 3, or groups does not match the vertices
+    Index  // an index or group is not below the vertex count
+    NonFinite  // a position is infinite or NaN
+    Limit  // the limit is negative or NaN
+    Capacity  // work or results is too short
+}
+
+// Kind is why an edge is in the result.
+union Kind { Boundary; Crease; Nonmanifold }
+
+// Edge joins vertices a and b, where a < b. After extract_welded they are
+// group numbers, which mesh.weld makes the first vertex at each position.
+struct Edge { a: u32; b: u32; kind: Kind }
+
+// Side is the storage for one side of one triangle. Its contents before a
+// call do not matter, and after it they have no meaning.
+struct Side { a: u32; b: u32; forward: bool; normal: geometry.Vec3 }
+
+// Report counts the edges written, and what was unusual about the mesh.
+struct Report {
+    count: usize  // edges written, the sum of the next three
+    boundaries: usize
+    creases: usize
+    nonmanifold: usize
+    flipped: usize  // edges whose two triangles are wound against each other, written or not
+    skipped: usize  // triangles too thin to have a direction
+}
+
+func before(s: Side, t: Side) -> bool {
+    if s.a != t.a { return s.a < t.a }
+    return s.b < t.b
+}
+
+// turn is the angle, from 0 to pi, by which the surface turns where s and t
+// meet. Swapping them gives exactly the same value.
+func turn(s: Side, t: Side) -> f64 {
+    // Consistently wound neighbours run along their edge in opposite ways.
+    along := s.normal.dot(t.normal)
+    if s.forward == t.forward { along = -along }
+    return linalg.atan2_f64(s.normal.cross(t.normal).length(), along)
+}
+
+// run_end is the end of the run of sides on the same edge as sides[start].
+func run_end(sides: view[]Side, start: usize) -> usize {
+    end := start + 1usize
+    while end < len(sides) && sides[end].a == sides[start].a && sides[end].b == sides[start].b { end = end + 1usize }
+    return end
+}
+
+// kind_of classifies an edge by all the sides on it, or is None when the
+// edge is not drawn.
+func kind_of(run: view[]Side, limit: f64) -> Option[Kind] {
+    if len(run) == 1usize { return Some(Kind.Boundary) }
+    if len(run) > 2usize { return Some(Kind.Nonmanifold) }
+    if turn(run[0usize], run[1usize]) >= limit { return Some(Kind.Crease) }
+    return None
+}
+
+// extract writes the edges of a mesh whose triangles share vertices by
+// index, and returns how many there are. limit is in radians. At 0 every
+// edge is written, and above pi no creases are. The positions are f32, so
+// put the limit between the angles you mean to separate, not on one.
+//
+// Vertices at one position but with different indices stay separate, so a
+// mesh that duplicates them for sharp normals or texture seams has a
+// boundary there on each side. Use extract_welded for those.
+//
+// work holds one Side per index. len(indices) results are always enough,
+// and with too few the result is Err(Capacity).
+func extract(vertices: view[]scene.Vertex, indices: view[]u32, limit: f64, results: edit[]Edge, work: edit[]Side) -> Result[Report, Error] {
+    var none: [0]u32 = zero()
+    return grouped(vertices, indices, none, limit, results, work)
+}
+
+// extract_welded is extract over groups of vertices, such as mesh.weld
+// makes: vertex i counts as vertex groups[i]. Positions still come from the
+// vertices themselves. An edge within one group is a point, and is ignored.
+func extract_welded(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, limit: f64, results: edit[]Edge, work: edit[]Side) -> Result[Report, Error] {
+    if len(groups) != len(vertices) { return Err(Error.Length) }
+    return grouped(vertices, indices, groups, limit, results, work)
+}
+
+// An empty groups puts each vertex in its own.
+func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, limit: f64, results: edit[]Edge, work: edit[]Side) -> Result[Report, Error] {
+    if len(groups) != 0usize && len(groups) != len(vertices) { return Err(Error.Length) }
+    if len(indices) % 3usize != 0usize { return Err(Error.Length) }
+    for i in indices { if usize(i) >= len(vertices) { return Err(Error.Index) } }
+    for g in groups { if usize(g) >= len(vertices) { return Err(Error.Index) } }
+    for v in vertices { if !scene.finite3(v.position) { return Err(Error.NonFinite) } }
+    if !(limit >= 0.0f64) { return Err(Error.Limit) }
+    if len(work) < len(indices) { return Err(Error.Capacity) }
+
+    report := Report { count: 0usize, boundaries: 0usize, creases: 0usize, nonmanifold: 0usize, flipped: 0usize, skipped: 0usize }
+    used := 0usize
+    for t in 0usize..len(indices) / 3usize {
+        corners := [indices[3usize * t], indices[3usize * t + 1usize], indices[3usize * t + 2usize]]
+        match mesh.triangle(vertices[usize(corners[0usize])].position, vertices[usize(corners[1usize])].position, vertices[usize(corners[2usize])].position) {
+            Some(face) => {
+                for j in 0usize..3usize {
+                    from := u32(mesh.group_of(groups, usize(corners[j])))
+                    to := u32(mesh.group_of(groups, usize(corners[(j + 1usize) % 3usize])))
+                    if from < to {
+                        work[used] = Side { a: from, b: to, forward: true, normal: face.normal }
+                        used = used + 1usize
+                    } else if to < from {
+                        work[used] = Side { a: to, b: from, forward: false, normal: face.normal }
+                        used = used + 1usize
+                    }
+                }
+            }
+            None => report.skipped = report.skipped + 1usize
+        }
+    }
+    sort.by(work[0usize:used], before)
+
+    // Count first, so that too few results are found before any is written.
+    start := 0usize
+    while start < used {
+        end := run_end(work[0usize:used], start)
+        if end - start == 2usize && work[start].forward == work[start + 1usize].forward { report.flipped = report.flipped + 1usize }
+        match kind_of(work[start:end], limit) {
+            Some(kind) => {
+                report.count = report.count + 1usize
+                match kind {
+                    Boundary => report.boundaries = report.boundaries + 1usize
+                    Crease => report.creases = report.creases + 1usize
+                    Nonmanifold => report.nonmanifold = report.nonmanifold + 1usize
+                }
+            }
+            None => { }
+        }
+        start = end
+    }
+    if report.count > len(results) { return Err(Error.Capacity) }
+    next := 0usize
+    start = 0usize
+    while start < used {
+        end := run_end(work[0usize:used], start)
+        match kind_of(work[start:end], limit) {
+            Some(kind) => {
+                results[next] = Edge { a: work[start].a, b: work[start].b, kind: kind }
+                next = next + 1usize
+            }
+            None => { }
+        }
+        start = end
+    }
+    return Ok(report)
+}
