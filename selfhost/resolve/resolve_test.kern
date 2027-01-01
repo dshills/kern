@@ -37,6 +37,24 @@ func test_lexical_binding() {
     expect(idx.locals.len() == 0usize)
 }
 
+func test_local_tag_collision() {
+    src := Vec[u8].new()
+    src.extend("module app\nfunc f(start: u64) -> u64 { short := start; z := start; return short }\n")
+    ast := syntax.ParseFile(src, false)
+    expect(ast.valid())
+    g := new_graph()
+    g.files.push(Unit { partial: false, dirty: Vec[usize].new(), dev_meta_valid: false, dev_has_budget: false, dev_needs_instances: false, path: str.String.from("app.kern"), ast: ast, standard: false, mid: 0usize })
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    expect(errors.len() == 0usize)
+    expect(idx.decls.len() == 4usize)
+    expect(idx.bindings.len() == 3usize)
+    expect(idx.bindings.get(0usize).id == 2usize)
+    expect(idx.bindings.get(1usize).id == 2usize)
+    expect(idx.bindings.get(2usize).id == 3usize)
+    expect(idx.locals.len() == 0usize)
+}
+
 func expect_types(src: own Vec[u8], summary: view[]u8) {
     ast := syntax.ParseFile(src, false)
     expect(ast.valid())

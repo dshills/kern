@@ -4400,3 +4400,44 @@ Both machines passed byte-identical compiler rebuilds, 205 debug and
 release compiler tests, and the Go dev, checked loops, checked sum and
 vector resize groups. Added collision wraparound, growth, repeated ID
 reuse and failed edits followed by repairs compared with fresh checks.
+
+## 2027-01-01 · Reject unrelated locals before reading syntax
+
+Compared with the compiler from `604f170a`. Keep the first and last
+spelling bytes in the declaration's existing padding. Zero is an
+unfiltered declaration. A tag match still requires exact comparison.
+The regression test resolves both `start` and `short` in the same scope.
+
+Two rejected trials informed this change. Pooling module name storage
+moved fresh compiler check medians from 87.92 to 88.65 ms on Linux and
+78.40 to 78.04 ms on M4 with little RSS change. Filtering locals by
+first byte alone penalized common prefixes (14.24 → 15.02 ms on Linux,
+18.50 → 20.10 on M4).
+
+Fresh process medians in ms over 24 alternating pairs, with identical
+exit status and output. The two stress cases each declare 32 functions
+with 512 successive locals using the preceding value, either named
+`local0` through `local511` or prefixed with cycling letters.
+
+| Check | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| Common prefix | 14.49 → 11.51 | 17.05 → 13.54 |
+| Varied prefix | 13.76 → 10.58 | 16.80 → 13.20 |
+| Compiler | 89.29 → 86.65 | 77.61 → 76.58 |
+
+Both stress cases improved in every pair. Compiler checks improved in
+18/24 Linux and 23/24 Mac pairs. Warm compiler helper edits in
+`bench/dev/selfhost_check_edits.py` moved 5.864 → 5.748 ms on Linux
+and 6.804 → 6.724 ms on M4. Neither meets 5 ms.
+
+The initial 24 Linux pairs had mixed results on smaller programs,
+including kawk 12.36 → 12.71 ms. A separate 60-pair repeat showed
+small differences for krg, kawk and ksort respectively. Linux medians
+were 8.86 → 8.77, 12.56 → 12.45 and 5.38 → 5.27 ms. M4 medians were
+10.42 → 10.37, 13.77 → 13.70 and 7.19 → 7.13 ms.
+
+Both hosts reproduced their compiler binary byte for byte, passed
+206 tests in each of debug and release with zero live debug allocations,
+and passed focused resolver, diagnostic recovery, LSP, dev and checked
+loop, sum and resize suites. Optional LLD tests skipped on both hosts,
+link-plan recovery on Mac and Mac launch tests on Linux.

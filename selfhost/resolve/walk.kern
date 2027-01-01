@@ -23,14 +23,25 @@ func builtin(name: view[]u8, kind: u32) -> bool {
     return kind == syntax.N_IDENT && (str.equal(name, "len") || str.equal(name, "simd_reduce_add"))
 }
 
+// A cheap rejection filter for local lookups. Names sharing both ends
+// still go through the exact spelling check.
+func local_tag(name: view[]u8) -> u16 {
+    if len(name) == 0usize { return 0u16 }
+    return (u16(name[0usize]) << 8u32) | u16(name[len(name) - 1usize])
+}
+
 impl Index {
     func local(view self, f: view[Unit], name: view[]u8, types: bool) -> usize {
+        tag := local_tag(name)
         provider := 0usize
         i := self.locals.len()
         while i > 0usize {
             i = i - 1usize
             id := self.locals.as_view()[i]
             d := self.decls.as_view()[id - 1usize]
+            // Skip unrelated locals without fetching their syntax. Zero
+            // leaves synthetic declarations on the full comparison path.
+            if d.tag != 0u16 && d.tag != tag { continue }
             // A provided name is a fallback after ordinary lexical names.
             if d.kind == syntax.N_PBIND {
                 if !types && provider == 0usize && str.equal(f.ast.spelling(d.at.node), name) { provider = id }
@@ -65,6 +76,7 @@ impl Index {
             }
         }
         id := self.add(Ref { file: self.file, node: n }, k, second)
+        with d := self.decls.at(id - 1usize) { d.tag = local_tag(name) }
         self.locals.push(id)
     }
     func declare_list(edit self, f: view[Unit], list: usize, mark: usize, errors: edit[Diagnostics]) {

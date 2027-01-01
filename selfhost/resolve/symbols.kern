@@ -4,7 +4,7 @@ import "syntax"
 
 // Declaration IDs are one-based, independent of hash table iteration.
 // A for statement can introduce two separate declarations at one node.
-struct Decl { at: Ref; kind: u32; second: bool }
+struct Decl { at: Ref; kind: u32; second: bool; tag: u16 }
 struct Binding { use_site: Ref; id: usize }
 struct Names nocopy {
     globals: NameTable
@@ -23,7 +23,7 @@ struct Index nocopy {
 
 impl Index {
     func add(edit self, at: Ref, kind: u32, second: bool) -> usize {
-        self.decls.push(Decl { at: at, kind: kind, second: second })
+        self.decls.push(Decl { at: at, kind: kind, second: second, tag: 0u16 })
         return self.decls.len()
     }
     func bind(edit self, site: Ref, id: usize) {
