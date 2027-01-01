@@ -5720,3 +5720,67 @@ release on each. Parallel codegen, constant slice, vector loop and large
 parallel check passed on both. Parallel retests passed on macOS and
 skipped by design on Linux. Go seed check and bootstrap hash passed.
 No M1 Pro rerun.
+
+## 2027-01-01 · Parallel scheduling and large return storage
+
+Baseline bd246025. Over four Linux Clang traces, kawk's median job took
+184–194 ms and its last job took 237–261 ms. The two slow units were
+0 and 3. For krg the ranges were 122–147 and 165–195. For scale-one
+generated code they were 204–233 and 224–246. On the M4 Pro the
+tracing wrapper bypassed the usual Homebrew PHI limit. Use the regular
+driver for comparisons.
+
+Rejected adding 24 steps per live function after call grouping. Eight
+alternating pairs after two warmups. Release build medians in ms with
+warm runtime cache, no application cache. On Linux kawk 298.15 → 296.43,
+krg 216.71 → 219.71, generated 285.92 → 292.22. On M4 Pro kawk 226.36 →
+224.41, krg 168.65 → 172.35, generated 286.77 → 295.88. The trial changed
+all six executables. Outputs passed the demo, search and checksum checks.
+
+Unit 3 contains kawk's new_interp, which copied a 1,512-byte local to
+private result storage just before returning. Let the returned local
+use that storage from the start. The call still gets private storage
+even when the callee has observable side effects. Only apply this to
+optimized direct calls with one return and the existing proof that
+the read can wait until that return. This leaves krg and scale-one
+generated executables byte-identical in the initial experiment.
+
+On Linux the stack reservation in new_interp went from 2,648 to 1,128
+bytes and the last memcpy disappeared. A scratch program returning
+80,000 blocks of 512 words plus a total exercised the new path in LLVM
+on both hosts. Its checksum 9575354004255273983 matched an independent
+C implementation. In the prototype, 16 pairs took 38.30 → 38.20 ms on
+Linux and 51.70 → 50.96 on Mac. The final planner records the slot once
+per function instead of scanning again at each return.
+
+Initial compiler rebuilds on the baseline sources improved in six of
+six Linux pairs (2131.93 → 2106.74) and five of six Mac pairs (1519.10 →
+1497.65). This did not repeat on the final sources. Linux 2300.31 →
+2298.94 (3/6), Mac 1539.14 → 1545.58 (1/6). Two warmups in each block,
+each rebuilt compiler checked its source. In 14 final release build
+pairs kawk measured 295.84 → 290.69 on Linux (7 wins) and 234.50 →
+233.07 on Mac (8 wins). No reliable build speed claim.
+
+Final kawk medians over 16 alternating pairs on the 500k log, verified
+against system awk. Linux pinned to CPU 2. Same application binaries
+as the prototype when built from the same paths.
+
+| Host | Sum | Regex count | Field lengths |
+|---|---:|---:|---:|
+| Linux | 19.93 → 19.73 | 10.12 → 10.21 | 23.41 → 23.10 |
+| M4 Pro | 28.54 → 28.57 | 14.40 → 14.60 | 31.24 → 31.04 |
+
+The first Linux regex block lost 24/24 at 10.14 → 15.19. On repeating
+the same binaries on CPUs 2, 4, 6 and 0, the loss was 0.06–0.07 ms
+on each core. The larger excursion remains unexplained. The smaller
+regression is repeatable. Keep the stack and copy saving, with no
+claim of a general runtime speedup.
+
+Stages 2 and 3 matched byte for byte per host. All 226 self-tests
+passed in debug and release on both hosts. Six focused Go tests passed
+on each. Both modes passed large_aggregates and out_large_result and
+the kawk corpus including the buffered record and I/O checks (562 Mac,
+535 Linux with 27 platform skips). The large_aggregates release IR
+alone did not exercise the new placement, hence the separate block
+test and the IR regression checking the overwrite fallback. Go seed
+check and bootstrap hash passed. No M1 Pro rerun.

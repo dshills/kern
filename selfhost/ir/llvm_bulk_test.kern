@@ -191,6 +191,31 @@ func test_bulk_copy_slots() {
     expect(count == 1usize)
 }
 
+func test_bulk_returned_local() {
+    for mode in 0usize..3usize {
+        p := bulk_program(false, false)
+        with maker := p.Funcs.at(1usize) {
+            last := maker.code.len() - 1usize
+            ret := maker.code.as_view()[last]
+            slot := maker.slot(1usize, maker.Result)
+            maker.code.as_edit()[last] = Op(Store, Void, slot, ret.x, 0usize, ret.at)
+            saved := maker.emit(Op(Load, maker.Result, slot, 0usize, 0usize, ret.at))
+            if mode == 2usize {
+                // Returning the saved value must not observe this overwrite.
+                empty := maker.emit(Op(Zero, maker.Result, 0usize, 0usize, 0usize, ret.at))
+                maker.effect(Store, slot, empty, 0usize, ret.at)
+            }
+            maker.effect(Return, saved, 0usize, 0usize, ret.at)
+        }
+        options := optimized_code()
+        options.Optimized = mode != 1usize
+        text := bulk_text(p, options)
+        expect(bulk_has(text, "call void @f.1(ptr noalias sret(%t13) %bulk1)"))
+        expect(bulk_has(text, "%s0 = getelementptr i8, ptr %ret, i64 0") == (mode == 0usize))
+        expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %ret, ptr %s0") == (mode == 1usize))
+    }
+}
+
 // Calls with observable effects retain private return storage.
 func test_bulk_builder_effects() {
     p := bulk_program(false, false)

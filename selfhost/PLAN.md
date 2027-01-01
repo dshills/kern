@@ -488,7 +488,11 @@ step before its use might change memory.
 A function referenced only by direct calls returns such a value through
 `sret` storage and receives each large owned argument as the address
 of a private copy. Calls within one frame reuse copy storage by type and
-argument position. A fallible return that controls cleanup of owning
+argument position. In optimized code a function with one return can
+use the caller's private result buffer for the local it returns. This
+requires a single-use load or move of the whole local with no intervening
+writes. Parameters and locals already placed inside another value keep
+their storage. A fallible return that controls cleanup of owning
 output parameters still materializes the result for its tag check.
 Functions whose address is taken, destructors, C
 bridges, closures and the entry point keep the ordinary convention.

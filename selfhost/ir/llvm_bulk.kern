@@ -314,11 +314,31 @@ impl Function {
         }
     }
 
+    // A function storing to a local cannot be a pure builder, so every
+    // caller supplies fresh, private result storage. Reuse it only for a
+    // single return of a complete local. The held bit excludes intervening
+    // writes, other consumers and results inspected for output cleanup.
+    func returned_local(view self, plan: view[BulkPlan]) -> usize {
+        result := 0usize
+        for k in 0usize..self.code.len() {
+            s := self.code.as_view()[k]
+            if s.op != Return { continue }
+            if result != 0usize || !plan.holds(s.x) { return 0usize }
+            value := self.code.as_view()[s.x]
+            if value.op != Move && value.op != Load { return 0usize }
+            if value.x < self.params || plan.moved(value.x) { return 0usize }
+            slot := self.Slots.as_view()[value.x]
+            if slot.Borrowed || slot.Output { return 0usize }
+            result = value.x + 1usize
+        }
+        return result
+    }
+
     // Lower a step that consumes a held value, or returns through memory.
     func bulk_step(view self, o: edit[str.String], i: usize, s: Step, layouts: view[Vec[Layout]], plan: view[BulkPlan]) -> bool {
         if s.op == Return && self.bulk_result {
             self.failed_outputs(o, i, s, layouts)
-            self.bulk_into(o, s.x, "%ret", layouts, plan)
+            if plan.returned == 0usize { self.bulk_into(o, s.x, "%ret", layouts, plan) }
             o.push_str("  ret void\n")
             return true
         }

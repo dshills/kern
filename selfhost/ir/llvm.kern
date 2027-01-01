@@ -540,10 +540,16 @@ impl Function {
         guarded := options.StackCheck || options.Wasm
         if !guarded && self.ClosureType != Void { self.unpack_environment(o, id, count) }
         plan := self.plan_bulk(layouts, funcs, options.Optimized)
+        if self.bulk_result && !self.bulk_builder && plan.optimized { plan.returned = self.returned_local(plan) }
         i = 0usize
         for slot in self.Slots.as_view() {
             if slot.Borrowed || plan.moved(i) || (i < self.bulk_inputs.len() && self.bulk_inputs.as_view()[i]) { i = i + 1usize; continue }
             ref(o, "  %s", i)
+            if plan.returned == i + 1usize {
+                o.push_str(" = getelementptr i8, ptr %ret, i64 0\n")
+                i = i + 1usize
+                continue
+            }
             o.push_str(" = alloca ")
             type_name(o, slot.ty, true)
             o.push(10u8)

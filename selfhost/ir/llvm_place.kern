@@ -21,6 +21,7 @@ struct Place { root: usize; parent: usize; index: usize }
 
 struct BulkPlan nocopy {
     optimized: bool
+    returned: usize // One-based local slot backed by the caller's result storage.
     held: Vec[bool]
     places: Vec[Place]
     // One-based indices into places. Values are numbered by step.
@@ -30,7 +31,7 @@ struct BulkPlan nocopy {
 
 impl BulkPlan {
     func new() -> BulkPlan {
-        return BulkPlan { optimized: false, held: Vec[bool].new(), places: Vec[Place].new(), values: Vec[usize].new(), slots: Vec[usize].new() }
+        return BulkPlan { optimized: false, returned: 0usize, held: Vec[bool].new(), places: Vec[Place].new(), values: Vec[usize].new(), slots: Vec[usize].new() }
     }
     func holds(view self, i: usize) -> bool { return self.held.len() != 0usize && self.held.as_view()[i] }
     func placed(view self, i: usize) -> bool { return self.values.len() != 0usize && self.values.as_view()[i] != 0usize }
