@@ -46,6 +46,8 @@ struct GlobalEffects nocopy {
     bodies: Vec[BodyEffects]
     accesses: Vec[GlobalAccess]
     pointers: Vec[PointerCall]
+    dropped_types: Vec[usize]
+    drop_edges: Vec[ValueFlow]
 }
 
 func new_body_effects() -> BodyEffects {
@@ -56,7 +58,8 @@ func new_body_effects() -> BodyEffects {
 func new_global_effects() -> GlobalEffects {
     return GlobalEffects { present: false, ready: false, dead: false, destroys: false, recording: false, grown: false,
         walking: Vec[usize].new(), destructors: Vec[Destructor].new(), nodes: Vec[usize].new(), scopes: Vec[usize].new(),
-        bodies: Vec[BodyEffects].new(), accesses: Vec[GlobalAccess].new(), pointers: Vec[PointerCall].new() }
+        bodies: Vec[BodyEffects].new(), accesses: Vec[GlobalAccess].new(), pointers: Vec[PointerCall].new(),
+        dropped_types: Vec[usize].new(), drop_edges: Vec[ValueFlow].new() }
 }
 
 func add_once(list: edit[Vec[usize]], x: usize) {
@@ -209,7 +212,23 @@ impl Typing {
             pair := self.impls.as_view()[i]
             if pair.iface != iface { continue }
             m := self.member_index(pair.owner, name, syntax.N_FUNC)
-            if m != self.members.len() { add_once(dst, self.members.get(m).scope) }
+            if m != self.members.len() {
+                scope := self.members.get(m).scope
+                add_once(dst, scope)
+                if self.effects.destroys && self.members.get(m).pattern != 0usize {
+                    slot := self.effects.target(scope)
+                    if slot != 0usize {
+                        v := self.members.get(m).pattern
+                        while v != 0usize {
+                            param := VALUES_OF + self.shape(v).a
+                            for c in self.effects.bodies.get(slot - 1usize).calls.as_view() {
+                                if c == param { add_once(dst, c); break }
+                            }
+                            v = self.shape(v).b
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -234,6 +253,7 @@ impl Typing {
                 m := self.member_index(self.owner_key(actual), name.as_view(), syntax.N_FUNC)
                 if m == self.members.len() { continue }
                 add_once(dst, self.members.get(m).scope)
+                self.argument_drops(self.members.get(m).scope, self.members.get(m).pattern, t.a, inside, dst)
                 self.list_targets(self.members.get(m).pattern, t.a, self.members.get(m).scope, inside, depth - 1usize, dst)
             }
         }
@@ -637,16 +657,21 @@ impl Typing {
         for i in 0usize..hidden.len() {
             for j in 0usize..fx.bodies.get(i).values.len() {
                 v := fx.bodies.get(i).values.as_view()[j]
+                if v.target >= VALUES_OF { ready := fx.pointer_body(v.target - VALUES_OF) }
                 for k in 0usize..fx.pointers.len() {
                     p := fx.pointers.as_view()[k]
                     if self.shape(p.ty).tag == FUNCTION && self.value_matches(p.ty, v.ty) { fx.add_caller(fx.target(v.target), p.body) }
                 }
             }
         }
-        // Inside generic code a value of an open type can run any of them.
-        for p in 0usize..fx.pointers.len() {
-            if self.shape(fx.pointers.as_view()[p].ty).tag != PARAM { continue }
-            for d in 0usize..fx.destructors.len() { fx.add_caller(fx.target(fx.destructors.as_view()[d].node), fx.pointers.as_view()[p].body) }
+        // Propagate only the destructors of types actually passed to each
+        // generic parameter. Fall back to every destructor when unknown.
+        for i in 0usize..fx.drop_edges.len() {
+            e := fx.drop_edges.as_view()[i]
+            src := 0usize
+            if e.target >= VALUES_OF { src = fx.pointer_body(e.target - VALUES_OF) } else { src = fx.target(e.target) }
+            dst := fx.pointer_body(e.param)
+            if src != dst { fx.add_caller(src, dst) }
         }
         fx.spread()
         self.effects = fx
