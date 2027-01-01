@@ -1,0 +1,1026 @@
+// Follows up the torus f32 precision floor in 9d7cf0ff by comparing local-space
+// and world-space f32 positions for identical curved geometry across increasing
+// world offsets, testing recentering before vs after narrowing, quantifying
+// lost curvature precision and degenerate faces, and measuring failure-onset
+// thresholds across resolutions and shapes.
+//
+//     coordinates         full deterministic experiment (torus N=16..256 + icospheres)
+//     coordinates smoke   fast subset (torus N=16, 32 + icosphere) with all checks
+//
+// Every line of output is deterministic and identical across runs. Any failed
+// invariant prints an error and exits 1.
+module coordinates
+
+import "std/curvature"
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/refine"
+import "std/scene"
+import "std/str"
+
+const major_r: f64 = 2.0f64
+const minor_r: f64 = 1.0f64
+const two_pi: f64 = 6.283185307179586476925286766559f64
+const four_pi: f64 = 12.566370614359172953850573533118f64
+
+// ---- coordinate helpers ----
+
+// offset_dir returns a fixed unit vector with three incommensurate components
+// in [0.51, 0.62], so translating by D * offset_dir quantizes all three axes
+// at the same f32 exponent rather than sparing any coordinate plane.
+func offset_dir() -> geometry.Vec3 {
+    raw := geometry.vec3(0.6180339887498949f64, 0.5176380902050415f64, 0.5920233086151598f64)
+    return raw.over(raw.length())
+}
+
+func world_offset(d: f64) -> geometry.Vec3 {
+    if d == 0.0f64 { return geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+    return offset_dir().scale(d)
+}
+
+// ulp_f32 returns the exact IEEE-754 binary32 ULP at positive finite x.
+func ulp_f32(x: f64) -> f64 {
+    ax := math.abs(x)
+    if !math.is_finite(ax) || ax == 0.0f64 { return 0.0f64 }
+    var p: f64 = 1.0f64
+    while p * 2.0f64 <= ax { p = p * 2.0f64 }
+    while p > ax { p = p * 0.5f64 }
+    // 2^-23 = 1 / 8388608
+    return p / 8388608.0f64
+}
+
+// max_coord_ulp returns the binary32 ULP of the dominant coordinate axis at
+// offset d for a mesh whose local radius bound is local_bound.
+func max_coord_ulp(d: f64, local_bound: f64) -> f64 {
+    if d == 0.0f64 { return ulp_f32(local_bound) }
+    o := world_offset(d)
+    m := math.max(math.abs(o.x), math.max(math.abs(o.y), math.abs(o.z)))
+    return ulp_f32(m)
+}
+
+// rotate_point applies the same orthogonal rotation Rx(0.7) * Rz(0.5) used in
+// 9d7cf0ff so no mesh ring or landmark aligns with an exact f32 axis plane.
+func rotate_point(p: geometry.Vec3) -> geometry.Vec3 {
+    a := linalg.sin_cos(0.7f64)
+    b := linalg.sin_cos(0.5f64)
+    x1 := p.x * b.cos - p.y * b.sin
+    y1 := p.x * b.sin + p.y * b.cos
+    z1 := p.z
+    return geometry.vec3(x1, y1 * a.cos - z1 * a.sin, y1 * a.sin + z1 * a.cos)
+}
+
+// ---- curved meshes in exact f64 local coordinates ----
+
+struct CurvedMesh nocopy {
+    pts64: Vec[geometry.Vec3]
+    normals: Vec[scene.Vec3]
+    indices: Vec[u32]
+    exact_k: Vec[f64]
+    ring_of: Vec[usize]
+    poloidal_n: usize
+    has_crown: bool
+    expected_gb: f64
+    char_radius: f64
+    local_bound: f64
+    min_edge: f64
+}
+
+func compute_min_edge(pts: view[]geometry.Vec3, indices: view[]u32) -> f64 {
+    tris := len(indices) / 3usize
+    if tris == 0usize { return 0.0f64 }
+    var best: f64 = 0.0f64
+    var has_best: bool = false
+    for t in 0usize..tris {
+        a := pts[usize(indices[3usize * t])]
+        b := pts[usize(indices[3usize * t + 1usize])]
+        c := pts[usize(indices[3usize * t + 2usize])]
+        e0 := b.subtract(a).length()
+        e1 := c.subtract(a).length()
+        e2 := c.subtract(b).length()
+        m := math.min(e0, math.min(e1, e2))
+        if !has_best || m < best {
+            best = m
+            has_best = true
+        }
+    }
+    return best
+}
+
+// build_torus_f64 generates the smooth torus (R = 2*scale, r = 1*scale) on a
+// uniform valence-6 (2N x N) grid in exact f64 local coordinates.
+func build_torus_f64(n: usize, scale: f64, rotated: bool) -> CurvedMesh {
+    m := 2usize * n
+    vcount := m * n
+    r_maj := major_r * scale
+    r_min := minor_r * scale
+    var pts64: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var normals: Vec[scene.Vec3] = Vec[scene.Vec3].new()
+    var exact_k: Vec[f64] = Vec[f64].new()
+    var ring_of: Vec[usize] = Vec[usize].new()
+    pts64.reserve(vcount)
+    normals.reserve(vcount)
+    exact_k.reserve(vcount)
+    ring_of.reserve(vcount)
+    for j in 0usize..n {
+        v := two_pi * f64(j) / f64(n)
+        sv := linalg.sin_cos(v)
+        rad := r_maj + r_min * sv.cos
+        y := r_min * sv.sin
+        k := sv.cos / (r_min * rad)
+        for i in 0usize..m {
+            u := two_pi * f64(i) / f64(m)
+            su := linalg.sin_cos(u)
+            p := geometry.vec3(rad * su.cos, y, rad * su.sin)
+            nm := geometry.vec3(sv.cos * su.cos, sv.sin, sv.cos * su.sin)
+            if rotated {
+                p = rotate_point(p)
+                nm = rotate_point(nm)
+            }
+            pts64.push(p)
+            normals.push(scene.xyz(f32(nm.x), f32(nm.y), f32(nm.z)))
+            exact_k.push(k)
+            ring_of.push(j)
+        }
+    }
+    var indices: Vec[u32] = Vec[u32].new()
+    indices.reserve(6usize * vcount)
+    for j in 0usize..n {
+        jn := (j + 1usize) % n
+        for i in 0usize..m {
+            inext := (i + 1usize) % m
+            a := u32(j * m + i)
+            b := u32(j * m + inext)
+            c := u32(jn * m + inext)
+            d := u32(jn * m + i)
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(a); indices.push(d); indices.push(c)
+        }
+    }
+    me := compute_min_edge(pts64.as_view(), indices.as_view())
+    return CurvedMesh {
+        pts64: pts64,
+        normals: normals,
+        indices: indices,
+        exact_k: exact_k,
+        ring_of: ring_of,
+        poloidal_n: n,
+        has_crown: true,
+        expected_gb: 0.0f64,
+        char_radius: r_min,
+        local_bound: r_maj + r_min,
+        min_edge: me,
+    }
+}
+
+// build_icosphere_f64 builds an exact-f64 geodesic sphere of radius `radius`
+// using std/icosphere topology, re-normalized onto the f64 sphere and rotated.
+func build_icosphere_f64(level: u32, radius: f64, rotated: bool) -> Option[CurvedMesh] {
+    var sz: icosphere.Size = zero()
+    match icosphere.measure(level) {
+        Ok(s) => sz = s
+        Err(e) => return None
+    }
+    var verts: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var indices: Vec[u32] = Vec[u32].new()
+    var coarse_v: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var coarse_i: Vec[u32] = Vec[u32].new()
+    var work: Vec[refine.Side] = Vec[refine.Side].new()
+    verts.resize(sz.vertices, zero())
+    indices.resize(sz.indices, 0u32)
+    coarse_v.resize(sz.coarse_vertices, zero())
+    coarse_i.resize(sz.coarse_indices, 0u32)
+    work.resize(sz.coarse_indices, zero())
+    match icosphere.build(level, 1.0f32, verts.as_edit(), indices.as_edit(), coarse_v.as_edit(), coarse_i.as_edit(), work.as_edit()) {
+        Ok(s) => { }
+        Err(e) => return None
+    }
+    var pts64: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var normals: Vec[scene.Vec3] = Vec[scene.Vec3].new()
+    var exact_k: Vec[f64] = Vec[f64].new()
+    var ring_of: Vec[usize] = Vec[usize].new()
+    pts64.reserve(sz.vertices)
+    normals.reserve(sz.vertices)
+    exact_k.reserve(sz.vertices)
+    ring_of.reserve(sz.vertices)
+    k := 1.0f64 / (radius * radius)
+    for i in 0usize..sz.vertices {
+        u := mesh.wide(verts.as_view()[i].position)
+        u = u.over(u.length())
+        if rotated { u = rotate_point(u) }
+        pts64.push(u.scale(radius))
+        normals.push(scene.xyz(f32(u.x), f32(u.y), f32(u.z)))
+        exact_k.push(k)
+        ring_of.push(0usize)
+    }
+    me := compute_min_edge(pts64.as_view(), indices.as_view())
+    return Some(CurvedMesh {
+        pts64: pts64,
+        normals: normals,
+        indices: indices,
+        exact_k: exact_k,
+        ring_of: ring_of,
+        poloidal_n: 0usize,
+        has_crown: false,
+        expected_gb: four_pi,
+        char_radius: radius,
+        local_bound: radius,
+        min_edge: me,
+    })
+}
+
+// ---- coordinate encoding pipelines ----
+
+union EncodeMode {
+    Local           // narrow local f64 positions directly to f32
+    World           // add world offset in f64, then narrow to f32
+    RecenterBefore  // add world offset in f64, subtract f64 AABB center, then narrow to f32
+    RecenterAfter   // narrow world positions to f32 first, then recenter in f64 and re-narrow
+}
+
+func aabb_center_f64(pts: view[]geometry.Vec3) -> geometry.Vec3 {
+    p0 := pts[0usize]
+    lo := p0
+    hi := p0
+    for i in 1usize..len(pts) {
+        p := pts[i]
+        lo = geometry.vec3(math.min(lo.x, p.x), math.min(lo.y, p.y), math.min(lo.z, p.z))
+        hi = geometry.vec3(math.max(hi.x, p.x), math.max(hi.y, p.y), math.max(hi.z, p.z))
+    }
+    return geometry.vec3(
+        lo.x + 0.5f64 * (hi.x - lo.x),
+        lo.y + 0.5f64 * (hi.y - lo.y),
+        lo.z + 0.5f64 * (hi.z - lo.z),
+    )
+}
+
+func aabb_center_f32(verts: view[]scene.Vertex) -> geometry.Vec3 {
+    p0 := mesh.wide(verts[0usize].position)
+    lo := p0
+    hi := p0
+    for i in 1usize..len(verts) {
+        p := mesh.wide(verts[i].position)
+        lo = geometry.vec3(math.min(lo.x, p.x), math.min(lo.y, p.y), math.min(lo.z, p.z))
+        hi = geometry.vec3(math.max(hi.x, p.x), math.max(hi.y, p.y), math.max(hi.z, p.z))
+    }
+    return geometry.vec3(
+        lo.x + 0.5f64 * (hi.x - lo.x),
+        lo.y + 0.5f64 * (hi.y - lo.y),
+        lo.z + 0.5f64 * (hi.z - lo.z),
+    )
+}
+
+// encode_vertices populates `dst` with f32 scene.Vertex positions produced by
+// the selected coordinate pipeline at world offset `offset`.
+func encode_vertices(
+    m: view[CurvedMesh],
+    offset: geometry.Vec3,
+    mode: EncodeMode,
+    tmp_world: edit[]geometry.Vec3,
+    dst: edit[]scene.Vertex,
+) {
+    vcount := m.pts64.len()
+    match mode {
+        Local => {
+            for i in 0usize..vcount {
+                dst[i] = scene.vertex(mesh.narrow(m.pts64.as_view()[i]), m.normals.as_view()[i])
+            }
+        }
+        World => {
+            for i in 0usize..vcount {
+                dst[i] = scene.vertex(mesh.narrow(m.pts64.as_view()[i].add(offset)), m.normals.as_view()[i])
+            }
+        }
+        RecenterBefore => {
+            for i in 0usize..vcount {
+                tmp_world[i] = m.pts64.as_view()[i].add(offset)
+            }
+            center := aabb_center_f64(tmp_world[0usize:vcount])
+            for i in 0usize..vcount {
+                dst[i] = scene.vertex(mesh.narrow(tmp_world[i].subtract(center)), m.normals.as_view()[i])
+            }
+        }
+        RecenterAfter => {
+            for i in 0usize..vcount {
+                dst[i] = scene.vertex(mesh.narrow(m.pts64.as_view()[i].add(offset)), m.normals.as_view()[i])
+            }
+            center := aabb_center_f32(dst[0usize:vcount])
+            for i in 0usize..vcount {
+                w := mesh.wide(dst[i].position)
+                dst[i] = scene.vertex(mesh.narrow(w.subtract(center)), m.normals.as_view()[i])
+            }
+        }
+    }
+}
+
+// ---- evaluation & degeneracy classification ----
+
+struct Scratch nocopy {
+    tmp_world: Vec[geometry.Vec3]
+    verts: Vec[scene.Vertex]
+    results: Vec[curvature.Vertex]
+    work: Vec[curvature.Sum]
+    sides: Vec[curvature.Side]
+    weld_groups: Vec[u32]
+    weld_keys: Vec[mesh.Key]
+}
+
+func make_scratch(vcount: usize, icount: usize) -> Scratch {
+    var tmp_world: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var verts: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var results: Vec[curvature.Vertex] = Vec[curvature.Vertex].new()
+    var work: Vec[curvature.Sum] = Vec[curvature.Sum].new()
+    var sides: Vec[curvature.Side] = Vec[curvature.Side].new()
+    var weld_groups: Vec[u32] = Vec[u32].new()
+    var weld_keys: Vec[mesh.Key] = Vec[mesh.Key].new()
+    tmp_world.resize(vcount, geometry.vec3(0.0f64, 0.0f64, 0.0f64))
+    verts.resize(vcount, zero())
+    results.resize(vcount, zero())
+    work.resize(vcount, zero())
+    sides.resize(icount, zero())
+    weld_groups.resize(vcount, 0u32)
+    weld_keys.resize(vcount, zero())
+    return Scratch {
+        tmp_world: tmp_world,
+        verts: verts,
+        results: results,
+        work: work,
+        sides: sides,
+        weld_groups: weld_groups,
+        weld_keys: weld_keys,
+    }
+}
+
+struct EvalStats {
+    verts: usize
+    tris: usize
+    interior: usize
+    lost_interior: usize
+    boundary: usize
+    nonmanifold: usize
+    isolated: usize
+    skipped: usize
+    collapsed_tris: usize   // two or more corners share identical f32 position
+    thin_tris: usize        // distinct corners, but height <= 2^-20 * longest
+    dup_verts: usize        // vertices colliding onto another vertex's f32 position
+    l2_err: f64             // area-weighted L2 error over Interior vertices
+    max_err: f64            // max pointwise |K - K_exact| over Interior vertices
+    crown_interior: usize   // surviving Interior vertices on parabolic crown rings
+    crown_max_abs: f64      // max |K| on surviving parabolic crown rings (torus only)
+    sign_errors: usize      // non-crown Interior vertices with wrong sign of K
+    total_defect: f64
+    gb_drift: f64           // |total_defect - expected_gb|
+    area: f64
+}
+
+func same_pos(a: scene.Vec3, b: scene.Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+// classify_skipped counts skipped triangles into vertex-collapsed vs thin/collinear
+// using the exact std/mesh degeneracy criterion used by std/curvature.
+func classify_skipped(verts: view[]scene.Vertex, indices: view[]u32) -> [2]usize {
+    tris := len(indices) / 3usize
+    var collapsed: usize = 0usize
+    var thin: usize = 0usize
+    for t in 0usize..tris {
+        a := verts[usize(indices[3usize * t])].position
+        b := verts[usize(indices[3usize * t + 1usize])].position
+        c := verts[usize(indices[3usize * t + 2usize])].position
+        if same_pos(a, b) || same_pos(b, c) || same_pos(c, a) {
+            collapsed = collapsed + 1usize
+            continue
+        }
+        pa := mesh.wide(a)
+        ab := mesh.wide(b).subtract(pa)
+        ac := mesh.wide(c).subtract(pa)
+        bc := ac.subtract(ab)
+        longest := mesh.longest_side(ab, ac, bc)
+        if longest == 0.0f64 {
+            collapsed = collapsed + 1usize
+            continue
+        }
+        ab = ab.over(longest)
+        ac = ac.over(longest)
+        if mesh.too_thin(ab.cross(ac).length()) {
+            thin = thin + 1usize
+        }
+    }
+    return [collapsed, thin]
+}
+
+func evaluate_mode(
+    m: view[CurvedMesh],
+    d: f64,
+    mode: EncodeMode,
+    sc: edit[Scratch],
+) -> Option[EvalStats] {
+    vcount := m.pts64.len()
+    icount := m.indices.len()
+    offset := world_offset(d)
+    encode_vertices(m, offset, mode, sc.tmp_world.as_edit(), sc.verts.as_edit())
+
+    var rep: curvature.Report = zero()
+    match curvature.measure(
+        sc.verts.as_view(),
+        m.indices.as_view(),
+        sc.results.as_edit(),
+        sc.work.as_edit(),
+        sc.sides.as_edit(),
+    ) {
+        Ok(r) => rep = r
+        Err(e) => return None
+    }
+
+    var distinct: usize = vcount
+    match mesh.weld(sc.verts.as_view(), sc.weld_groups.as_edit(), sc.weld_keys.as_edit()) {
+        Ok(n) => distinct = n
+        Err(e) => return None
+    }
+
+    sk := classify_skipped(sc.verts.as_view(), m.indices.as_view())
+    if sk[0usize] + sk[1usize] != rep.skipped {
+        return None
+    }
+
+    q := m.poloidal_n / 4usize
+    q3 := 3usize * q
+
+    var l2_num: f64 = 0.0f64
+    var l2_den: f64 = 0.0f64
+    var max_err: f64 = 0.0f64
+    var crown_interior: usize = 0usize
+    var crown_max: f64 = 0.0f64
+    var sign_errors: usize = 0usize
+
+    for i in 0usize..vcount {
+        v := sc.results.as_view()[i]
+        match v.gaussian {
+            Some(k) => {
+                ek := m.exact_k.as_view()[i]
+                err := math.abs(k - ek)
+                if err > max_err { max_err = err }
+                l2_num = l2_num + v.area * err * err
+                l2_den = l2_den + v.area
+                if m.has_crown {
+                    j := m.ring_of.as_view()[i]
+                    if j == q || j == q3 {
+                        crown_interior = crown_interior + 1usize
+                        ak := math.abs(k)
+                        if ak > crown_max { crown_max = ak }
+                    } else if j < q || j > q3 {
+                        if k <= 0.0f64 { sign_errors = sign_errors + 1usize }
+                    } else {
+                        if k >= 0.0f64 { sign_errors = sign_errors + 1usize }
+                    }
+                } else {
+                    if ek > 0.0f64 && k <= 0.0f64 { sign_errors = sign_errors + 1usize }
+                    if ek < 0.0f64 && k >= 0.0f64 { sign_errors = sign_errors + 1usize }
+                }
+            }
+            None => { }
+        }
+    }
+
+    var l2_err: f64 = 0.0f64
+    if l2_den > 0.0f64 {
+        l2_err = sqrt(l2_num / l2_den)
+    }
+
+    return Some(EvalStats {
+        verts: vcount,
+        tris: icount / 3usize,
+        interior: rep.interior,
+        lost_interior: vcount - rep.interior,
+        boundary: rep.boundary,
+        nonmanifold: rep.nonmanifold,
+        isolated: rep.isolated,
+        skipped: rep.skipped,
+        collapsed_tris: sk[0usize],
+        thin_tris: sk[1usize],
+        dup_verts: vcount - distinct,
+        l2_err: l2_err,
+        max_err: max_err,
+        crown_interior: crown_interior,
+        crown_max_abs: crown_max,
+        sign_errors: sign_errors,
+        total_defect: rep.total_defect,
+        gb_drift: math.abs(rep.total_defect - m.expected_gb),
+        area: rep.area,
+    })
+}
+
+// ---- threshold scanning ----
+
+struct OnsetRow {
+    label_a: usize
+    label_b: usize
+    tris: usize
+    char_radius: f64
+    min_edge: f64
+    local_l2: f64
+    d_2x: f64
+    ulp_over_sag_2x: f64
+    d_rel10: f64
+    ulp_over_sag_rel10: f64
+    d_sign: f64
+    ulp_over_sag_sign: f64
+    d_degen: f64
+    ulp_over_edge_degen: f64
+}
+
+// scan_onsets sweeps deterministic 10-step-per-decade offsets from 1 to 1e8 to
+// locate the first world offset D where:
+//   - d_2x:    world L2 error >= 2 * local L2 error
+//   - d_rel10: world L2 error >= 0.10 / r^2 (10% of characteristic |K|)
+//   - d_sign:  first curvature sign flip on a non-crown Interior vertex
+//   - d_degen: first skipped degenerate face (Report.skipped > 0)
+func scan_onsets(m: view[CurvedMesh], label_a: usize, label_b: usize, sc: edit[Scratch]) -> Option[OnsetRow] {
+    var loc: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) {
+        Some(s) => loc = s
+        None => return None
+    }
+    k_scale := 1.0f64 / (m.char_radius * m.char_radius)
+    sagitta := (m.min_edge * m.min_edge) / m.char_radius
+    mantissas := [1.0f64, 1.25f64, 1.6f64, 2.0f64, 2.5f64, 3.2f64, 4.0f64, 5.0f64, 6.4f64, 8.0f64]
+
+    var d_2x: f64 = 0.0f64
+    var d_rel10: f64 = 0.0f64
+    var d_sign: f64 = 0.0f64
+    var d_degen: f64 = 0.0f64
+
+    var dec: f64 = 1.0f64
+    for exp in 0usize..9usize {
+        for mi in 0usize..len(mantissas) {
+            if d_2x > 0.0f64 && d_rel10 > 0.0f64 && d_sign > 0.0f64 && d_degen > 0.0f64 {
+                break
+            }
+            d := dec * mantissas[mi]
+            var st: EvalStats = zero()
+            match evaluate_mode(m, d, EncodeMode.World, sc) {
+                Some(s) => st = s
+                None => return None
+            }
+            if d_2x == 0.0f64 && (st.l2_err >= 2.0f64 * loc.l2_err || st.skipped > 0usize) {
+                d_2x = d
+            }
+            if d_rel10 == 0.0f64 && (st.l2_err >= 0.10f64 * k_scale || st.skipped > 0usize) {
+                d_rel10 = d
+            }
+            if d_sign == 0.0f64 && st.sign_errors > 0usize {
+                d_sign = d
+            }
+            if d_degen == 0.0f64 && st.skipped > 0usize {
+                d_degen = d
+            }
+        }
+        if d_2x > 0.0f64 && d_rel10 > 0.0f64 && d_sign > 0.0f64 && d_degen > 0.0f64 {
+            break
+        }
+        dec = dec * 10.0f64
+    }
+
+    return Some(OnsetRow {
+        label_a: label_a,
+        label_b: label_b,
+        tris: m.indices.len() / 3usize,
+        char_radius: m.char_radius,
+        min_edge: m.min_edge,
+        local_l2: loc.l2_err,
+        d_2x: d_2x,
+        ulp_over_sag_2x: max_coord_ulp(d_2x, m.local_bound) / sagitta,
+        d_rel10: d_rel10,
+        ulp_over_sag_rel10: max_coord_ulp(d_rel10, m.local_bound) / sagitta,
+        d_sign: d_sign,
+        ulp_over_sag_sign: max_coord_ulp(d_sign, m.local_bound) / sagitta,
+        d_degen: d_degen,
+        ulp_over_edge_degen: max_coord_ulp(d_degen, m.local_bound) / m.min_edge,
+    })
+}
+
+// ---- formatting helpers ----
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+func cell() { print_str(" | ") }
+func row_end() { print_str(" |"); println() }
+
+func fail(msg: view[]u8) {
+    print_str("FAIL: ")
+    line(msg)
+}
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("inf")
+        return
+    }
+    if x < 0.0f64 {
+        print_str("-")
+        fixed(0.0f64 - x, decimals)
+        return
+    }
+    var one: u64 = 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64((rest / place) % 10u64)
+        place = place / 10u64
+    }
+}
+
+func sci(x: f64) {
+    if !math.is_finite(x) {
+        print_str("inf")
+        return
+    }
+    if x == 0.0f64 {
+        print_str("0.00e0")
+        return
+    }
+    v := x
+    if v < 0.0f64 {
+        print_str("-")
+        v = 0.0f64 - v
+    }
+    var exp: i32 = 0i32
+    while v >= 10.0f64 {
+        v = v / 10.0f64
+        exp = exp + 1i32
+    }
+    while v < 1.0f64 {
+        v = v * 10.0f64
+        exp = exp - 1i32
+    }
+    rounded := u64(math.round(v * 100.0f64))
+    if rounded >= 1000u64 {
+        rounded = 100u64
+        exp = exp + 1i32
+    }
+    print_u64(rounded / 100u64)
+    print_str(".")
+    frac := rounded % 100u64
+    if frac < 10u64 { print_str("0") }
+    print_u64(frac)
+    print_str("e")
+    if exp < 0i32 {
+        print_str("-")
+        print_u64(u64(0i32 - exp))
+    } else {
+        print_u64(u64(exp))
+    }
+}
+
+func print_offset(d: f64) {
+    if d == 0.0f64 {
+        print_str("0")
+        return
+    }
+    if d >= 100000000.0f64 {
+        sci(d)
+        return
+    }
+    rounded := math.round(d)
+    if math.abs(d - rounded) < 0.000001f64 {
+        commas(u64(rounded))
+    } else {
+        fixed(d, 2u32)
+    }
+}
+
+func print_ratio(num: f64, den: f64) {
+    if den <= 0.0f64 {
+        print_str("-")
+        return
+    }
+    r := num / den
+    if r >= 1000.0f64 {
+        sci(r)
+        print_str("x")
+    } else if r >= 100.0f64 {
+        fixed(r, 0u32)
+        print_str("x")
+    } else if r >= 10.0f64 {
+        fixed(r, 1u32)
+        print_str("x")
+    } else {
+        fixed(r, 2u32)
+        print_str("x")
+    }
+}
+
+// ---- experiment runners ----
+
+func run_offset_sweep(n: usize) -> bool {
+    m := build_torus_f64(n, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+    var loc: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) {
+        Some(s) => loc = s
+        None => { fail("local evaluation failed"); return false }
+    }
+    if loc.skipped != 0usize || loc.lost_interior != 0usize || loc.sign_errors != 0usize || loc.gb_drift > 0.00000000001f64 {
+        fail("local-space baseline failed integrity checks")
+        return false
+    }
+
+    print_str("### Torus ")
+    print_u64(u64(2usize * n))
+    print_str("×")
+    print_u64(u64(n))
+    print_str(" (")
+    commas(u64(loc.tris))
+    print_str(" tris, h_min = ")
+    fixed(m.min_edge, 4u32)
+    print_str(", local L2 = ")
+    sci(loc.l2_err)
+    line(")")
+    println()
+    line("| Offset D | ulp_f32 | ulp / h_min | World L2 | World / Local | Crown max |K| | Sign errs | Skipped (coll/thin) | Dup verts | Lost int | |GB drift| | Recenter L2 | Rec / Loc |")
+    line("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+    offsets := [0.0f64, 10.0f64, 100.0f64, 1000.0f64, 10000.0f64, 100000.0f64, 1000000.0f64, 10000000.0f64]
+    for d in offsets {
+        var w: EvalStats = zero()
+        match evaluate_mode(m, d, EncodeMode.World, sc) {
+            Some(s) => w = s
+            None => { fail("world evaluation failed"); return false }
+        }
+        var rec: EvalStats = zero()
+        match evaluate_mode(m, d, EncodeMode.RecenterBefore, sc) {
+            Some(s) => rec = s
+            None => { fail("recenter-before evaluation failed"); return false }
+        }
+        if rec.skipped != 0usize || rec.lost_interior != 0usize || rec.sign_errors != 0usize || rec.gb_drift > 0.00000000001f64 {
+            fail("recenter-before lost topology or sign accuracy")
+            return false
+        }
+        if rec.l2_err > 1.05f64 * loc.l2_err + 0.0000001f64 {
+            fail("recenter-before failed to preserve local L2 accuracy")
+            return false
+        }
+
+        u := max_coord_ulp(d, m.local_bound)
+        print_str("| ")
+        print_offset(d)
+        cell(); sci(u)
+        cell(); sci(u / m.min_edge)
+        cell()
+        if w.interior == 0usize { print_str("n/a") } else { sci(w.l2_err) }
+        cell()
+        if w.interior == 0usize { print_str("n/a") } else { print_ratio(w.l2_err, loc.l2_err) }
+        cell()
+        if w.crown_interior == 0usize { print_str("n/a") } else { sci(w.crown_max_abs) }
+        cell(); commas(u64(w.sign_errors))
+        cell(); commas(u64(w.skipped)); print_str(" ("); commas(u64(w.collapsed_tris)); print_str("/"); commas(u64(w.thin_tris)); print_str(")")
+        cell(); commas(u64(w.dup_verts))
+        cell(); commas(u64(w.lost_interior))
+        cell(); sci(w.gb_drift)
+        cell(); sci(rec.l2_err)
+        cell(); print_ratio(rec.l2_err, loc.l2_err)
+        row_end()
+    }
+    println()
+    return true
+}
+
+func run_recenter_comparison(n: usize) -> bool {
+    m := build_torus_f64(n, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+    var loc: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) {
+        Some(s) => loc = s
+        None => { fail("local evaluation failed"); return false }
+    }
+
+    print_str("### Recentering before vs after narrowing and the f64 world ceiling (torus ")
+    print_u64(u64(2usize * n))
+    print_str("×")
+    print_u64(u64(n))
+    line(")")
+    println()
+    line("| Offset D | World-f32 L2 | World skip | Recenter-after L2 | After skip | Recenter-before L2 | Before / Local | Before skip | Before sign err |")
+    line("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+    offsets := [1000.0f64, 100000.0f64, 10000000.0f64, 1000000000.0f64, 100000000000.0f64, 10000000000000.0f64]
+    for d in offsets {
+        var w: EvalStats = zero()
+        var after: EvalStats = zero()
+        var before: EvalStats = zero()
+        match evaluate_mode(m, d, EncodeMode.World, sc) {
+            Some(s) => w = s
+            None => { fail("world comparison failed"); return false }
+        }
+        match evaluate_mode(m, d, EncodeMode.RecenterAfter, sc) {
+            Some(s) => after = s
+            None => { fail("recenter-after comparison failed"); return false }
+        }
+        match evaluate_mode(m, d, EncodeMode.RecenterBefore, sc) {
+            Some(s) => before = s
+            None => { fail("recenter-before comparison failed"); return false }
+        }
+        // Negative control: recentering after narrowing must not recover lost precision.
+        if after.skipped != w.skipped {
+            fail("recenter-after changed skipped face count unexpectedly")
+            return false
+        }
+        if w.interior > 0usize && math.abs(after.l2_err - w.l2_err) > 0.000000001f64 * (1.0f64 + w.l2_err) {
+            fail("recenter-after diverged from world-f32")
+            return false
+        }
+        // Through D = 1e7, f64 retains >29 fractional bits, so recenter-before matches local.
+        if d <= 10000000.0f64 && (before.skipped != 0usize || before.sign_errors != 0usize || before.l2_err > 1.05f64 * loc.l2_err) {
+            fail("recenter-before degraded below D=1e7")
+            return false
+        }
+
+        print_str("| ")
+        print_offset(d)
+        cell()
+        if w.interior == 0usize { print_str("n/a") } else { sci(w.l2_err) }
+        cell(); commas(u64(w.skipped))
+        cell()
+        if after.interior == 0usize { print_str("n/a") } else { sci(after.l2_err) }
+        cell(); commas(u64(after.skipped))
+        cell()
+        if before.interior == 0usize { print_str("n/a") } else { sci(before.l2_err) }
+        cell()
+        if before.interior == 0usize { print_str("n/a") } else { print_ratio(before.l2_err, loc.l2_err) }
+        cell(); commas(u64(before.skipped))
+        cell(); commas(u64(before.sign_errors))
+        row_end()
+    }
+    println()
+    return true
+}
+
+func run_threshold_tables(torus_ns: view[]usize) -> bool {
+    line("### Failure-onset thresholds across torus resolutions (R = 2, r = 1)")
+    println()
+    line("| Grid (M×N) | Tris | h_min | Local L2 | D (2x L2) | ulp/(h^2/r) | D (10% K) | ulp/(h^2/r) | D (sign flip) | ulp/(h^2/r) | D (1st degen) | ulp/h_min |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+    for n in torus_ns {
+        m := build_torus_f64(n, 1.0f64, true)
+        sc := make_scratch(m.pts64.len(), m.indices.len())
+        var row: OnsetRow = zero()
+        match scan_onsets(m, 2usize * n, n, sc) {
+            Some(r) => row = r
+            None => { fail("torus threshold scan failed"); return false }
+        }
+        if row.d_2x == 0.0f64 || row.d_rel10 == 0.0f64 || row.d_sign == 0.0f64 || row.d_degen == 0.0f64 {
+            fail("torus threshold scan did not hit all four onset milestones")
+            return false
+        }
+        print_str("| ")
+        print_u64(u64(row.label_a)); print_str("×"); print_u64(u64(row.label_b))
+        cell(); commas(u64(row.tris))
+        cell(); fixed(row.min_edge, 4u32)
+        cell(); sci(row.local_l2)
+        cell(); print_offset(row.d_2x)
+        cell(); sci(row.ulp_over_sag_2x)
+        cell(); print_offset(row.d_rel10)
+        cell(); sci(row.ulp_over_sag_rel10)
+        cell(); print_offset(row.d_sign)
+        cell(); sci(row.ulp_over_sag_sign)
+        cell(); print_offset(row.d_degen)
+        cell(); fixed(row.ulp_over_edge_degen, 2u32)
+        row_end()
+    }
+    println()
+
+    // Scale and shape cross-check: smaller torus (scale 0.1) and geodesic spheres (r = 1.0 and r = 0.1).
+    line("### Scale and shape cross-check (small torus and icospheres)")
+    println()
+    line("| Shape | r | Tris | h_min | Local L2 | D (2x L2) | ulp/(h^2/r) | D (10% K) | ulp/(h^2/r) | D (sign flip) | ulp/(h^2/r) | D (1st degen) | ulp/h_min |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+    // 1) Torus scaled to r = 0.1 (20 cm tube radius, 128x64)
+    small_torus := build_torus_f64(32usize, 0.1f64, true)
+    sc_st := make_scratch(small_torus.pts64.len(), small_torus.indices.len())
+    var r_st: OnsetRow = zero()
+    match scan_onsets(small_torus, 64usize, 32usize, sc_st) {
+        Some(r) => r_st = r
+        None => { fail("scaled torus threshold scan failed"); return false }
+    }
+    print_str("| Torus 64×32 (0.1x)")
+    cell(); fixed(r_st.char_radius, 2u32)
+    cell(); commas(u64(r_st.tris))
+    cell(); fixed(r_st.min_edge, 4u32)
+    cell(); sci(r_st.local_l2)
+    cell(); print_offset(r_st.d_2x)
+    cell(); sci(r_st.ulp_over_sag_2x)
+    cell(); print_offset(r_st.d_rel10)
+    cell(); sci(r_st.ulp_over_sag_rel10)
+    cell(); print_offset(r_st.d_sign)
+    cell(); sci(r_st.ulp_over_sag_sign)
+    cell(); print_offset(r_st.d_degen)
+    cell(); fixed(r_st.ulp_over_edge_degen, 2u32)
+    row_end()
+
+    // 2) Icosphere level 3, r = 1.0 and r = 0.1
+    radii := [1.0f64, 0.1f64]
+    for r in radii {
+        match build_icosphere_f64(3u32, r, true) {
+            Some(sph) => {
+                sc_sp := make_scratch(sph.pts64.len(), sph.indices.len())
+                var row: OnsetRow = zero()
+                match scan_onsets(sph, 3usize, 0usize, sc_sp) {
+                    Some(rr) => row = rr
+                    None => { fail("icosphere threshold scan failed"); return false }
+                }
+                // Also confirm recenter-before preserves icosphere curvature at D = 1e6.
+                var loc_sp: EvalStats = zero()
+                var rec_sp: EvalStats = zero()
+                match evaluate_mode(sph, 0.0f64, EncodeMode.Local, sc_sp) {
+                    Some(s) => loc_sp = s
+                    None => { fail("icosphere local eval failed"); return false }
+                }
+                match evaluate_mode(sph, 1000000.0f64, EncodeMode.RecenterBefore, sc_sp) {
+                    Some(s) => rec_sp = s
+                    None => { fail("icosphere recenter eval failed"); return false }
+                }
+                if rec_sp.skipped != 0usize || rec_sp.sign_errors != 0usize || rec_sp.gb_drift > 0.00000000001f64 || rec_sp.l2_err > 1.05f64 * loc_sp.l2_err + 0.000001f64 {
+                    fail("icosphere recenter-before failed integrity check at D=1e6")
+                    return false
+                }
+
+                print_str("| Icosphere L3")
+                cell(); fixed(row.char_radius, 2u32)
+                cell(); commas(u64(row.tris))
+                cell(); fixed(row.min_edge, 4u32)
+                cell(); sci(row.local_l2)
+                cell(); print_offset(row.d_2x)
+                cell(); sci(row.ulp_over_sag_2x)
+                cell(); print_offset(row.d_rel10)
+                cell(); sci(row.ulp_over_sag_rel10)
+                cell(); print_offset(row.d_sign)
+                cell(); sci(row.ulp_over_sag_sign)
+                cell(); print_offset(row.d_degen)
+                cell(); fixed(row.ulp_over_edge_degen, 2u32)
+                row_end()
+            }
+            None => { fail("icosphere build failed"); return false }
+        }
+    }
+    println()
+    return true
+}
+
+func run_full(smoke: bool) -> bool {
+    line("Deterministic world-offset precision experiment for std/curvature.")
+    println()
+    if smoke {
+        if !run_offset_sweep(32usize) { return false }
+        if !run_recenter_comparison(32usize) { return false }
+        ns := [16usize, 32usize]
+        if !run_threshold_tables(ns) { return false }
+    } else {
+        if !run_offset_sweep(64usize) { return false }
+        if !run_offset_sweep(128usize) { return false }
+        if !run_recenter_comparison(64usize) { return false }
+        ns := [16usize, 32usize, 64usize, 128usize, 256usize]
+        if !run_threshold_tables(ns) { return false }
+    }
+    line("Every check passed.")
+    return true
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "smoke") {
+        if !run_full(true) { return 1i32 }
+        return 0i32
+    }
+    if args.len() != 1usize {
+        line("usage: coordinates [smoke]")
+        return 2i32
+    }
+    if !run_full(false) { return 1i32 }
+    return 0i32
+}

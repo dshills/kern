@@ -1,0 +1,184 @@
+// Unit tests for coordinates.kern: run with `kern test --human` in
+// bench/curvature/coordinates.
+module coordinates
+
+import "std/math"
+
+func test_ulp_f32_binades() {
+    expect(math.abs(ulp_f32(1.0f64) - (1.0f64 / 8388608.0f64)) < 0.000000000000001f64)
+    expect(math.abs(ulp_f32(1.5f64) - (1.0f64 / 8388608.0f64)) < 0.000000000000001f64)
+    expect(math.abs(ulp_f32(2.0f64) - (1.0f64 / 4194304.0f64)) < 0.000000000000001f64)
+    expect(ulp_f32(8388608.0f64) == 1.0f64)
+    expect(ulp_f32(16777216.0f64) == 2.0f64)
+    expect(ulp_f32(0.0f64) == 0.0f64)
+}
+
+func test_world_f32_loses_precision_and_degenerates() {
+    m := build_torus_f64(16usize, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+
+    var loc: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) {
+        Some(s) => loc = s
+        None => expect(false)
+    }
+    expect(loc.skipped == 0usize)
+    expect(loc.lost_interior == 0usize)
+    expect(loc.sign_errors == 0usize)
+    expect(loc.gb_drift < 0.00000000001f64)
+    expect(loc.l2_err < 0.01f64)
+
+    var w4: EvalStats = zero()
+    var w5: EvalStats = zero()
+    var w6: EvalStats = zero()
+    var w7: EvalStats = zero()
+    match evaluate_mode(m, 10000.0f64, EncodeMode.World, sc) { Some(s) => w4 = s; None => expect(false) }
+    match evaluate_mode(m, 100000.0f64, EncodeMode.World, sc) { Some(s) => w5 = s; None => expect(false) }
+    match evaluate_mode(m, 1000000.0f64, EncodeMode.World, sc) { Some(s) => w6 = s; None => expect(false) }
+    match evaluate_mode(m, 10000000.0f64, EncodeMode.World, sc) { Some(s) => w7 = s; None => expect(false) }
+
+    // Error grows across decades; sign errors appear well before degeneracy.
+    expect(w5.l2_err > w4.l2_err)
+    expect(w6.l2_err > w5.l2_err)
+    expect(w6.sign_errors > 0usize)
+    expect(w6.skipped == 0usize)
+
+    // At D = 1e7, ulp exceeds edge length: faces collapse, vertices merge, Gauss-Bonnet breaks.
+    expect(w7.skipped > 0usize)
+    expect(w7.collapsed_tris + w7.thin_tris == w7.skipped)
+    expect(w7.dup_verts > 0usize)
+    expect(w7.lost_interior > 0usize)
+    expect(w7.gb_drift > 1.0f64)
+}
+
+func test_recenter_before_narrowing_preserves_curvature() {
+    m := build_torus_f64(16usize, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+
+    var loc: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) {
+        Some(s) => loc = s
+        None => expect(false)
+    }
+
+    offsets := [100000.0f64, 10000000.0f64, 1000000000.0f64]
+    for d in offsets {
+        var rec: EvalStats = zero()
+        match evaluate_mode(m, d, EncodeMode.RecenterBefore, sc) {
+            Some(s) => rec = s
+            None => expect(false)
+        }
+        expect(rec.skipped == 0usize)
+        expect(rec.dup_verts == 0usize)
+        expect(rec.lost_interior == 0usize)
+        expect(rec.sign_errors == 0usize)
+        expect(rec.gb_drift < 0.00000000001f64)
+        expect(math.abs(rec.l2_err - loc.l2_err) <= 0.01f64 * loc.l2_err + 0.000001f64)
+    }
+
+    // Confirm world-f32 completely collapses at D = 1e9 while recenter-before survives.
+    var w9: EvalStats = zero()
+    match evaluate_mode(m, 1000000000.0f64, EncodeMode.World, sc) {
+        Some(s) => w9 = s
+        None => expect(false)
+    }
+    expect(w9.skipped == w9.tris)
+    expect(w9.interior == 0usize)
+}
+
+func test_recenter_after_narrowing_recovers_nothing() {
+    m := build_torus_f64(16usize, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+
+    offsets := [100000.0f64, 10000000.0f64]
+    for d in offsets {
+        var w: EvalStats = zero()
+        var after: EvalStats = zero()
+        match evaluate_mode(m, d, EncodeMode.World, sc) { Some(s) => w = s; None => expect(false) }
+        match evaluate_mode(m, d, EncodeMode.RecenterAfter, sc) { Some(s) => after = s; None => expect(false) }
+        expect(after.skipped == w.skipped)
+        expect(after.dup_verts == w.dup_verts)
+        expect(after.lost_interior == w.lost_interior)
+        expect(after.sign_errors == w.sign_errors)
+        if w.interior > 0usize {
+            expect(math.abs(after.l2_err - w.l2_err) <= 0.000000001f64 * (1.0f64 + w.l2_err))
+        }
+    }
+}
+
+func test_recenter_before_hits_f64_world_ceiling() {
+    m := build_torus_f64(16usize, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+
+    var loc: EvalStats = zero()
+    var extreme: EvalStats = zero()
+    match evaluate_mode(m, 0.0f64, EncodeMode.Local, sc) { Some(s) => loc = s; None => expect(false) }
+    match evaluate_mode(m, 100000000000000.0f64, EncodeMode.RecenterBefore, sc) {
+        Some(s) => extreme = s
+        None => expect(false)
+    }
+    // At D = 1e14, f64 ULP (~0.016) exceeds local f32 ULP by ~65,000x, proving
+    // RecenterBefore genuinely starts from f64 world coordinates (pts + offset).
+    expect(extreme.l2_err > 5.0f64 * loc.l2_err)
+}
+
+func test_torus_threshold_scale_invariance() {
+    t_unit := build_torus_f64(8usize, 1.0f64, true)
+    t_small := build_torus_f64(8usize, 0.1f64, true)
+    sc_t := make_scratch(t_unit.pts64.len(), t_unit.indices.len())
+
+    var r_tu: OnsetRow = zero()
+    var r_ts: OnsetRow = zero()
+    match scan_onsets(t_unit, 16usize, 8usize, sc_t) { Some(r) => r_tu = r; None => expect(false) }
+    match scan_onsets(t_small, 16usize, 8usize, sc_t) { Some(r) => r_ts = r; None => expect(false) }
+
+    // Scaling geometry down 10x drops all onset distances by ~10x (within discrete binade steps).
+    expect(r_ts.d_degen > 0.0f64 && r_ts.d_degen < r_tu.d_degen * 0.2f64)
+    expect(r_ts.d_rel10 > 0.0f64 && r_ts.d_rel10 < r_tu.d_rel10 * 0.2f64)
+    expect(r_ts.d_sign > 0.0f64 && r_ts.d_sign < r_tu.d_sign * 0.2f64)
+
+    // Degeneracy always sets in when ulp_f32 ~ h_min (within [0.5, 2.0]).
+    expect(r_tu.ulp_over_edge_degen >= 0.5f64 && r_tu.ulp_over_edge_degen <= 2.0f64)
+    expect(r_ts.ulp_over_edge_degen >= 0.5f64 && r_ts.ulp_over_edge_degen <= 2.0f64)
+}
+
+func test_icosphere_thresholds_and_recentering() {
+    // Cross-check on a geodesic sphere (uniform positive curvature K = 1/r^2).
+    match build_icosphere_f64(2u32, 1.0f64, true) {
+        Some(sph) => {
+            sc_s := make_scratch(sph.pts64.len(), sph.indices.len())
+            var r_sp: OnsetRow = zero()
+            match scan_onsets(sph, 2usize, 0usize, sc_s) { Some(r) => r_sp = r; None => expect(false) }
+            expect(r_sp.d_degen > 0.0f64)
+            expect(r_sp.ulp_over_edge_degen >= 0.5f64 && r_sp.ulp_over_edge_degen <= 2.0f64)
+            expect(r_sp.ulp_over_sag_rel10 >= 0.05f64 && r_sp.ulp_over_sag_rel10 <= 1.0f64)
+
+            // Recentering before narrowing preserves icosphere curvature and Gauss-Bonnet (4*pi).
+            var loc_s: EvalStats = zero()
+            var rec_s: EvalStats = zero()
+            match evaluate_mode(sph, 0.0f64, EncodeMode.Local, sc_s) { Some(s) => loc_s = s; None => expect(false) }
+            match evaluate_mode(sph, 10000000.0f64, EncodeMode.RecenterBefore, sc_s) { Some(s) => rec_s = s; None => expect(false) }
+            expect(rec_s.skipped == 0usize)
+            expect(rec_s.sign_errors == 0usize)
+            expect(rec_s.gb_drift < 0.00000000001f64)
+            expect(math.abs(rec_s.l2_err - loc_s.l2_err) <= 0.01f64 * loc_s.l2_err + 0.000001f64)
+        }
+        None => expect(false)
+    }
+}
+
+func test_degeneracy_classifier_splits_collapsed_and_thin() {
+    // Torus 64x32 at D = 2,000,000 sits just past degeneracy onset where both
+    // vertex collisions and thin/collinear quantized triangles can occur.
+    m := build_torus_f64(32usize, 1.0f64, true)
+    sc := make_scratch(m.pts64.len(), m.indices.len())
+    var st: EvalStats = zero()
+    match evaluate_mode(m, 2000000.0f64, EncodeMode.World, sc) {
+        Some(s) => st = s
+        None => expect(false)
+    }
+    expect(st.skipped > 0usize)
+    expect(st.collapsed_tris + st.thin_tris == st.skipped)
+    expect(st.lost_interior > 0usize)
+    expect(st.gb_drift > 1.0f64)
+}
