@@ -265,6 +265,15 @@ impl Typing {
         }
         if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_FIELDX {
             sym := self.symbol(n)
+            if k == syntax.N_IDENT && (sym.kind == syntax.N_STRUCT || sym.kind == syntax.N_UNION ||
+                sym.kind == syntax.N_INTERFACE || sym.kind == syntax.N_TP) {
+                if str.equal(f.ast.spelling(n), "trap") {
+                    f.error(n, "TYPE_MISMATCH", "use trap() to raise a trap", errors)
+                } else {
+                    f.error(n, "TYPE_MISMATCH", "expected a value, found a type name", errors)
+                }
+                return 0usize
+            }
             if k == syntax.N_IDENT && sym.kind == 0u32 {
                 sym = self.expected_variant(f, n, want, errors)
             }

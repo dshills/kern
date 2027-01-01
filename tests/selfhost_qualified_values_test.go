@@ -169,6 +169,12 @@ impl S[X] {
 		name, src, site string
 		code            diag.Code
 	}{
+		{"bare trap", "module demo\nfunc main() { trap }", "trap", "TYPE_MISMATCH"},
+		{"bare struct", header + "func f() { x := S }", "S", "TYPE_MISMATCH"},
+		{"bare interface", header + "func f() { Clock }", "Clock", "TYPE_MISMATCH"},
+		{"bare union", "module demo\nunion Color { Red }\nfunc f() { Color }", "Color", "TYPE_MISMATCH"},
+		{"bare type parameter", header + "func f[T]() { T }", "T", "TYPE_MISMATCH"},
+		{"bare module", "module demo\nimport \"std/io\"\nfunc f() { io }", "io", "NAME_UNRESOLVED"},
 		{"owner arity", header + "func f() { g := S[u8, u16].make[u32] }", "S[u8, u16]", "TYPE_ARITY"},
 		{"unknown owner argument", header + "func f() { g := S[Missing].dependent[u32] }", "Missing", "NAME_UNRESOLVED"},
 		{"dependent argument", header + "func f() { g := S[u16].dependent[u32] }", "u32", "CONSTRAINT_UNSATISFIED"},

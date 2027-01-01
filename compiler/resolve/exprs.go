@@ -355,6 +355,9 @@ func (c *fnCtx) ident(sc *scope, x *ast.Ident, want Type) Type {
 			sym = &Symbol{Kind: SymModule, Name: x.Name, Module: mod}
 		} else if vt := c.bareVariant(sc, x, want, nil); vt != nil {
 			return vt
+		} else if c.m.Ifaces[x.Name] != nil {
+			c.errorf("TYPE_MISMATCH", x.Pos, "expected a value, found a type name")
+			return &Bad{}
 		} else {
 			c.errorf("NAME_UNRESOLVED", x.Pos, "unknown name %s", x.Name)
 			if s := nearest(x.Name, c.visibleNames(sc)); s != "" {
@@ -382,8 +385,16 @@ func (c *fnCtx) ident(sc *scope, x *ast.Ident, want Type) Type {
 			return &Bad{}
 		}
 		return sym.Func.Type
-	case SymType, SymModule, SymTypeParam:
-		return &Unit{}
+	case SymType, SymTypeParam:
+		if x.Name == "trap" {
+			c.errorf("TYPE_MISMATCH", x.Pos, "use trap() to raise a trap")
+		} else {
+			c.errorf("TYPE_MISMATCH", x.Pos, "expected a value, found a type name")
+		}
+		return &Bad{}
+	case SymModule:
+		c.errorf("NAME_UNRESOLVED", x.Pos, "use %s to qualify a module member", x.Name)
+		return &Bad{}
 	}
 	return &Unit{}
 }
