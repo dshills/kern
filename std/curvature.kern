@@ -1,0 +1,382 @@
+// std/curvature: discrete Gaussian curvature via angle deficits on indexed
+// triangles. Imported with `import "std/curvature"`; every declaration is
+// exported (spec/types.md §1).
+//
+// Everything here is safe code over slices the caller supplies: nothing
+// allocates and nothing needs a host. Vertices and indices have the types
+// std/scene writes, arithmetic is f64, and errors are those of std/mesh.
+//
+//     report := curvature.measure(vertices, indices, results, work, sides)?
+//     for v in results {
+//         match v.gaussian {
+//             Some(k) => shade(k)
+//             None => shade_boundary(v.defect)
+//         }
+//     }
+//
+// At each vertex i, the corner angles of its usable incident triangles add up
+// to angle_sum, and their mixed Voronoi dual areas (Meyer et al. 2003) add up
+// to area:
+//
+//   - Interior: every incident edge has two usable triangles. The angle defect
+//     is 2*pi - angle_sum, and gaussian is Some(defect / area), in units of
+//     1 / length^2.
+//   - Boundary: two incident edges have one usable triangle and none has three
+//     or more. The defect is pi - angle_sum (the discrete geodesic turning
+//     angle along the boundary), and gaussian is None.
+//   - Nonmanifold: an incident edge has three or more usable triangles, or a
+//     boundary vertex has other than two boundary edges (a pinched bowtie).
+//     defect is 0 and gaussian is None.
+//   - Isolated: no usable triangle uses the vertex. All measurements are 0 and
+//     gaussian is None.
+//
+// Topology assumptions:
+//   - Edge multiplicity detects non-manifold edges and pinched boundary
+//     vertices, and assumes each Interior or Boundary vertex has a single
+//     connected fan of triangles. Two closed shells pinched at a single shared
+//     vertex (with every edge still shared by two triangles) are not detected.
+//   - Vertices match by index in measure, or by group in measure_welded (such
+//     as mesh.weld produces). Duplicated seam vertices without welding create
+//     boundary edges along the seam, and T-junctions are treated as boundaries.
+//   - Angles and Voronoi areas are intrinsic: vertex normals are ignored and
+//     reversing a triangle's winding does not change its curvature. Report
+//     counts interior edges whose two triangles disagree in winding in flipped.
+//   - Degenerate triangles (the mesh.triangle threshold: height <= 2^-20 of
+//     the longest edge, plus triangles whose corners collapse to one group in
+//     measure_welded) are skipped as if absent from indices and counted in
+//     Report.skipped. Skipping a triangle can expose boundary edges on its
+//     neighbours or leave a vertex Isolated.
+//   - On a 2-manifold mesh (with or without boundary), discrete Gauss-Bonnet
+//     holds: Report.total_defect = Report.interior_defect + Report.boundary_defect
+//     equals 2*pi*chi, where chi is the Euler characteristic.
+//
+// All inputs are checked before anything is written. After an Err, results,
+// work and sides are as they were. The time is O(m log m + n) for n vertices
+// and m indices. docs/curvature.md describes the module.
+module curvature
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/sort"
+
+// Kind classifies a vertex by the usable triangles and edges around it.
+union Kind {
+    Interior     // every incident edge has two usable triangles
+    Boundary     // two incident edges have one usable triangle, and none has three or more
+    Nonmanifold  // an incident edge has three or more usable triangles, or a boundary vertex has other than two boundary edges
+    Isolated     // no usable triangle uses the vertex
+}
+
+// Vertex is the discrete curvature measurement at one vertex, or at its
+// welded group after measure_welded.
+struct Vertex {
+    kind: Kind
+    angle_sum: f64         // sum of incident corner angles, in radians
+    defect: f64            // 2*pi - angle_sum for Interior, pi - angle_sum for Boundary, 0 otherwise
+    area: f64              // mixed Voronoi dual area around the vertex, in position units squared
+    gaussian: Option[f64]  // Some(defect / area) for Interior vertices; None otherwise
+}
+
+// Total is a compensated running sum using Knuth's TwoSum, reducing
+// accumulated rounding error across many triangles or vertices.
+struct Total { value: f64; residual: f64 }
+
+impl Total {
+    func new() -> Total { return Total { value: 0.0f64, residual: 0.0f64 } }
+
+    func add(edit self, x: f64) {
+        value := self.value + x
+        applied := value - self.value
+        self.residual = self.residual + ((self.value - (value - applied)) + (x - applied))
+        self.value = value
+    }
+
+    func sum(view self) -> f64 { return self.value + self.residual }
+}
+
+// Sum is per-vertex scratch storage. Its contents before a call do not
+// matter, and after it they have no meaning.
+struct Sum {
+    angle: Total
+    area: Total
+    faces: usize
+    boundary_edges: usize
+    nonmanifold: bool
+    member: bool
+}
+
+impl Sum {
+    func empty() -> Sum {
+        return Sum {
+            angle: Total.new(),
+            area: Total.new(),
+            faces: 0usize,
+            boundary_edges: 0usize,
+            nonmanifold: false,
+            member: false,
+        }
+    }
+}
+
+// Side is per-index scratch storage for one directed side of a triangle. Its
+// contents before a call do not matter, and after it they have no meaning.
+struct Side { a: u32; b: u32; forward: bool }
+
+// Report summarizes vertex classes, edge topology, surface area and
+// integrated angle defects. After measure_welded, vertex counts and defect
+// sums count each active welded group once.
+struct Report {
+    triangles: usize          // total triangles in indices (len(indices) / 3)
+    skipped: usize            // degenerate or group-collapsed triangles skipped
+    interior: usize           // Interior vertices (or welded groups)
+    boundary: usize           // Boundary vertices (or welded groups)
+    nonmanifold: usize        // Nonmanifold vertices (or welded groups)
+    isolated: usize           // Isolated vertices (or welded groups)
+    boundary_edges: usize     // edges used by one usable triangle
+    nonmanifold_edges: usize  // edges used by three or more usable triangles
+    flipped: usize            // interior edges whose two triangles are wound against each other
+    area: f64                 // total mixed Voronoi area of usable triangles
+    interior_defect: f64      // sum of defect over Interior vertices (or groups), in radians
+    boundary_defect: f64      // sum of defect over Boundary vertices (or groups), in radians
+    total_defect: f64         // interior_defect + boundary_defect (2*pi*chi for a 2-manifold)
+}
+
+// Face holds the corner angles and mixed Voronoi dual areas of one usable
+// triangle.
+struct Face { angles: [3]f64; areas: [3]f64 }
+
+func before(s: Side, t: Side) -> bool {
+    if s.a != t.a { return s.a < t.a }
+    return s.b < t.b
+}
+
+func run_end(sides: view[]Side, start: usize) -> usize {
+    end := start + 1usize
+    while end < len(sides) && sides[end].a == sides[start].a && sides[end].b == sides[start].b { end = end + 1usize }
+    return end
+}
+
+// face_measure computes the corner angles and mixed Voronoi dual areas of
+// triangle (a, b, c), or returns None under the exact degeneracy test of
+// mesh.triangle (height <= 2^-20 of the longest edge).
+//
+// Edges are scaled by the longest side before cross and dot products so no
+// finite f32 triangle overflows or underflows f64.
+func face_measure(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> Option[Face] {
+    p := mesh.wide(a)
+    ab := mesh.wide(b).subtract(p)
+    ac := mesh.wide(c).subtract(p)
+    bc := ac.subtract(ab)
+    longest := mesh.longest_side(ab, ac, bc)
+    if longest == 0.0f64 { return None }
+    ab = ab.over(longest)
+    ac = ac.over(longest)
+    bc = bc.over(longest)
+    area2 := ab.cross(ac).length()
+    if mesh.too_thin(area2) { return None }
+
+    dot_a := ab.dot(ac)
+    dot_b := -ab.dot(bc)
+    dot_c := ac.dot(bc)
+    angles := [
+        linalg.atan2_f64(area2, dot_a),
+        linalg.atan2_f64(area2, dot_b),
+        linalg.atan2_f64(area2, dot_c),
+    ]
+    scale2 := longest * longest
+    var areas: [3]f64 = zero()
+    if dot_a <= 0.0f64 {
+        full := 0.5f64 * area2 * scale2
+        areas = [0.5f64 * full, 0.25f64 * full, 0.25f64 * full]
+    } else if dot_b <= 0.0f64 {
+        full := 0.5f64 * area2 * scale2
+        areas = [0.25f64 * full, 0.5f64 * full, 0.25f64 * full]
+    } else if dot_c <= 0.0f64 {
+        full := 0.5f64 * area2 * scale2
+        areas = [0.25f64 * full, 0.25f64 * full, 0.5f64 * full]
+    } else {
+        // All three corners are strictly acute: the circumcenter lies inside
+        // the triangle and Voronoi areas partition the triangle's area.
+        lab2 := ab.dot(ab)
+        lac2 := ac.dot(ac)
+        lbc2 := bc.dot(bc)
+        cot_a := dot_a / area2
+        cot_b := dot_b / area2
+        cot_c := dot_c / area2
+        areas = [
+            0.125f64 * (lab2 * cot_c + lac2 * cot_b) * scale2,
+            0.125f64 * (lab2 * cot_c + lbc2 * cot_a) * scale2,
+            0.125f64 * (lac2 * cot_b + lbc2 * cot_a) * scale2,
+        ]
+    }
+    return Some(Face { angles: angles, areas: areas })
+}
+
+func finalize(s: Sum) -> Vertex {
+    if s.faces == 0usize {
+        return Vertex { kind: Kind.Isolated, angle_sum: 0.0f64, defect: 0.0f64, area: 0.0f64, gaussian: None }
+    }
+    angle_sum := s.angle.sum()
+    area := s.area.sum()
+    if s.nonmanifold || (s.boundary_edges != 0usize && s.boundary_edges != 2usize) {
+        return Vertex { kind: Kind.Nonmanifold, angle_sum: angle_sum, defect: 0.0f64, area: area, gaussian: None }
+    }
+    if s.boundary_edges == 2usize {
+        // Subtract the main term before the residual so Sterbenz cancellation
+        // near pi keeps the residual bits.
+        defect := (math.pi - s.angle.value) - s.angle.residual
+        return Vertex { kind: Kind.Boundary, angle_sum: angle_sum, defect: defect, area: area, gaussian: None }
+    }
+    defect := (2.0f64 * math.pi - s.angle.value) - s.angle.residual
+    var gaussian: Option[f64] = None
+    if area > 0.0f64 {
+        k := defect / area
+        if math.is_finite(k) { gaussian = Some(k) }
+    }
+    return Vertex { kind: Kind.Interior, angle_sum: angle_sum, defect: defect, area: area, gaussian: gaussian }
+}
+
+// measure computes discrete Gaussian curvature per vertex for a mesh whose
+// triangles share vertices by index. Vertices at one position with different
+// indices stay separate, so duplicated seam vertices become boundaries; use
+// measure_welded with mesh.weld for those.
+//
+// results must have length len(vertices). work holds at least len(vertices)
+// Sums and sides at least len(indices) Sides. Errors are those of std/mesh:
+// Length, Index, NonFinite or Capacity, never Normal.
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]Vertex, work: edit[]Sum, sides: edit[]Side) -> Result[Report, mesh.Error] {
+    var none: [0]u32 = zero()
+    return grouped(vertices, indices, none, results, work, sides)
+}
+
+// measure_welded is measure over groups of vertices, such as mesh.weld
+// produces: vertex i belongs to group groups[i], and every vertex in a group
+// receives that group's Vertex result. Report counts and sums each active
+// group once.
+//
+// groups and results must both have length len(vertices). Positions still
+// come from the indexed vertices themselves. A triangle with two corners in
+// the same group is skipped as degenerate.
+func measure_welded(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, results: edit[]Vertex, work: edit[]Sum, sides: edit[]Side) -> Result[Report, mesh.Error] {
+    if len(groups) != len(vertices) { return Err(mesh.Error.Length) }
+    return grouped(vertices, indices, groups, results, work, sides)
+}
+
+// An empty groups puts each vertex in its own group.
+func grouped(vertices: view[]scene.Vertex, indices: view[]u32, groups: view[]u32, results: edit[]Vertex, work: edit[]Sum, sides: edit[]Side) -> Result[Report, mesh.Error] {
+    count := len(vertices)
+    if len(groups) != 0usize && len(groups) != count { return Err(mesh.Error.Length) }
+    if len(results) != count { return Err(mesh.Error.Length) }
+    mesh.check_positions(vertices)?
+    mesh.check_indices(indices, count)?
+    for g in groups { if usize(g) >= count { return Err(mesh.Error.Index) } }
+    if len(work) < count || len(sides) < len(indices) { return Err(mesh.Error.Capacity) }
+
+    for i in 0usize..count { work[i] = Sum.empty() }
+    for i in 0usize..count { work[mesh.group_of(groups, i)].member = true }
+
+    triangles := len(indices) / 3usize
+    report := Report {
+        triangles: triangles,
+        skipped: 0usize,
+        interior: 0usize,
+        boundary: 0usize,
+        nonmanifold: 0usize,
+        isolated: 0usize,
+        boundary_edges: 0usize,
+        nonmanifold_edges: 0usize,
+        flipped: 0usize,
+        area: 0.0f64,
+        interior_defect: 0.0f64,
+        boundary_defect: 0.0f64,
+        total_defect: 0.0f64,
+    }
+
+    used := 0usize
+    for t in 0usize..triangles {
+        c0 := usize(indices[3usize * t])
+        c1 := usize(indices[3usize * t + 1usize])
+        c2 := usize(indices[3usize * t + 2usize])
+        g0 := mesh.group_of(groups, c0)
+        g1 := mesh.group_of(groups, c1)
+        g2 := mesh.group_of(groups, c2)
+        if g0 == g1 || g1 == g2 || g2 == g0 {
+            report.skipped = report.skipped + 1usize
+            continue
+        }
+        match face_measure(vertices[c0].position, vertices[c1].position, vertices[c2].position) {
+            Some(face) => {
+                gs := [g0, g1, g2]
+                for j in 0usize..3usize {
+                    g := gs[j]
+                    work[g].angle.add(face.angles[j])
+                    work[g].area.add(face.areas[j])
+                    work[g].faces = work[g].faces + 1usize
+                    from := u32(g)
+                    to := u32(gs[(j + 1usize) % 3usize])
+                    if from < to {
+                        sides[used] = Side { a: from, b: to, forward: true }
+                    } else {
+                        sides[used] = Side { a: to, b: from, forward: false }
+                    }
+                    used = used + 1usize
+                }
+            }
+            None => report.skipped = report.skipped + 1usize
+        }
+    }
+
+    sort.by(sides[0usize:used], before)
+
+    start := 0usize
+    while start < used {
+        end := run_end(sides[0usize:used], start)
+        a := usize(sides[start].a)
+        b := usize(sides[start].b)
+        run := end - start
+        if run == 1usize {
+            report.boundary_edges = report.boundary_edges + 1usize
+            work[a].boundary_edges = work[a].boundary_edges + 1usize
+            work[b].boundary_edges = work[b].boundary_edges + 1usize
+        } else if run == 2usize {
+            if sides[start].forward == sides[start + 1usize].forward { report.flipped = report.flipped + 1usize }
+        } else {
+            report.nonmanifold_edges = report.nonmanifold_edges + 1usize
+            work[a].nonmanifold = true
+            work[b].nonmanifold = true
+        }
+        start = end
+    }
+
+    total_area := Total.new()
+    interior_defect := Total.new()
+    boundary_defect := Total.new()
+    for g in 0usize..count {
+        if !work[g].member { continue }
+        v := finalize(work[g])
+        total_area.add(v.area)
+        match v.kind {
+            Interior => {
+                report.interior = report.interior + 1usize
+                interior_defect.add(v.defect)
+            }
+            Boundary => {
+                report.boundary = report.boundary + 1usize
+                boundary_defect.add(v.defect)
+            }
+            Nonmanifold => report.nonmanifold = report.nonmanifold + 1usize
+            Isolated => report.isolated = report.isolated + 1usize
+        }
+    }
+    for i in 0usize..count {
+        results[i] = finalize(work[mesh.group_of(groups, i)])
+    }
+    report.area = total_area.sum()
+    report.interior_defect = interior_defect.sum()
+    report.boundary_defect = boundary_defect.sum()
+    report.total_defect = report.interior_defect + report.boundary_defect
+    return Ok(report)
+}
