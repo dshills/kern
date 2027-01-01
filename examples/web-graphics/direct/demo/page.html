@@ -37,6 +37,9 @@ aside{--page-rule:var(--rule);--page-soft:var(--soft);--page-text:var(--text)}
 .styles input:focus-visible~svg{outline:3px solid var(--page-text);outline-offset:5px}
 .contour{stroke:var(--contour);stroke-width:2.8}.crease{stroke:var(--crease);stroke-width:1.1}
 .dash{stroke:var(--contour);stroke-width:1;stroke-dasharray:4 3}.axis{stroke:var(--axis);stroke-width:1;stroke-dasharray:12 3 3 3}
+.cut{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cut label:last-of-type{margin-left:auto;color:var(--soft);font-variant-numeric:tabular-nums}
+#angle{width:100%;margin:0;accent-color:var(--contour)}
 .actions{display:flex;gap:10px}
 button{flex:1;min-height:46px;padding:8px 14px;font:inherit;font-weight:600;color:var(--text);background:none;
   border:1px solid var(--rule);border-radius:3px;cursor:pointer;transition:color .55s,border-color .55s}
@@ -104,6 +107,11 @@ h1{font-size:24px}
 <div class="actions"><button id="explode">Take apart</button><button id="play">Pause</button></div>
 <div class="actions"><button id="reset">Reset view</button><div><label><input type="checkbox" id="pbr" autocomplete="off"> PBR shading</label><br>
 <label><input type="checkbox" id="shadow" autocomplete="off"> Shadows</label></div></div>
+<fieldset class="cut" aria-label="Section view">
+<label><input type="checkbox" id="cutaway" autocomplete="off"> Cutaway</label>
+<label for="angle">Cut angle <span id="degrees" aria-hidden="true">0°</span></label>
+<input type="range" id="angle" min="0" max="359" step="1" value="0" aria-valuetext="0 degrees" autocomplete="off" disabled>
+</fieldset>
 <table>
 <caption>Parts</caption>
 <tr><th scope="row">Flange with filleted hub</th><td>1</td></tr>

@@ -25,11 +25,13 @@ const names = {webgpu:'WebGPU',webgl2:'WebGL 2'};
 const $ = id => document.getElementById(id);
 const stage = $('stage'), root = document.documentElement;
 const radios = [...document.querySelectorAll('input[name=style]')];
+const cutaway = $('cutaway'), angle = $('angle');
 const mode = new URLSearchParams(location.search).get('renderer') || 'auto';
 
 let orbit, session, renderer, canvas, pending, last, stopped = false;
 let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
 let dirty = true; // The picture needs a step even while paused.
+let pendingCut; // Only the last angle requested before a frame reaches Kern.
 let style = 0, apart = false, picks = [], recoveries = [];
 let from = styles[0].sheet, sheet = from, slide = 1, opened = 0;
 
@@ -55,11 +57,12 @@ function describe() {
   $('explode').textContent = apart ? 'Put together' : 'Take apart';
   $('play').textContent = paused ? 'Play' : 'Pause';
   canvas?.setAttribute('aria-label','Flange assembly, '+(apart ? 'taken apart' : 'put together')+', drawn as '
-    +radios[style].labels[0].textContent.trim().toLowerCase());
+    +radios[style].labels[0].textContent.trim().toLowerCase()+(cutaway.checked ? ', cutaway at '+angle.value+'°' : ''));
 }
 
+function idle() { return paused && !dirty && !picks.length && pendingCut === undefined; }
 function request() {
-  if (stopped || !renderer || pending !== undefined || paused && !dirty && !picks.length) return;
+  if (stopped || !renderer || pending !== undefined || idle()) return;
   pending = requestAnimationFrame(frame);
 }
 function invalidate() { dirty = true; request(); }
@@ -92,16 +95,16 @@ function draw() {
   catch (error) { recover(error).catch(stop); }
 }
 
-function step(delta, pick) {
+function step(delta, pick, control) {
   const {width,height} = canvas, {camera} = orbit.view(session.registry);
-  session.step({width,height,delta,pick,resize:dirty,
+  session.step({width,height,delta,pick,control,resize:dirty,
     eye:camera ? eyeFor(camera,width/height,opened) : undefined,target:camera?.target}).commit();
   dirty = false;
 }
 
 function frame(now) {
   pending = undefined;
-  if (stopped || !renderer || paused && !dirty && !picks.length) return;
+  if (stopped || !renderer || idle()) return;
   try {
     if (!resize()) { last = undefined; return; } // The observer asks again.
     const delta = paused ? 0 : Math.max(TICK,Math.min(.1,(now-(last ?? now))/1000));
@@ -114,7 +117,8 @@ function frame(now) {
     for (const pick of queue.slice(0,-1)) step(paused ? 0 : TICK,pick);
     const goal = apart ? 1 : 0, change = delta ? delta/APART_SECONDS : 1;
     opened = opened < goal ? Math.min(goal,opened+change) : Math.max(goal,opened-change);
-    step(delta,queue.at(-1));
+    step(delta,queue.at(-1),pendingCut);
+    pendingCut = undefined;
     tint(delta);
     draw();
     request();
@@ -166,6 +170,14 @@ function select(hit) {
   request();
 }
 
+cutaway.onchange = angle.oninput = () => {
+  angle.disabled = !cutaway.checked;
+  $('degrees').textContent = angle.value+'°';
+  angle.setAttribute('aria-valuetext',angle.value+(angle.value === '1' ? ' degree' : ' degrees'));
+  pendingCut = cutaway.checked ? angle.valueAsNumber : 360;
+  describe();
+  request();
+};
 $('pbr').onchange = $('shadow').onchange = invalidate;
 function onTap(x,y) {
   if (!renderer || !session.registry.camera) return;
@@ -204,6 +216,6 @@ addEventListener('pagehide',event => {
 
 describe();
 try {
-  session = openScene(Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0)));
+  session = openScene(Uint8Array.from(atob(SCENE_BYTES),c => c.charCodeAt(0)),{controlExport:'flange_cutaway'});
   connect(mode).then(request).catch(stop);
 } catch (error) { stop(error); }

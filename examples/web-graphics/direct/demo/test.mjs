@@ -93,6 +93,23 @@ async function controls(browser, mode, expected) {
   whole(first,label);
   assert.ok((await look(page,contours)).png.equals(first.png),'a paused picture stays still');
 
+  const cut = page.getByRole('checkbox',{name:'Cutaway'});
+  const angle = page.getByRole('slider',{name:'Cut angle'});
+  assert.ok(await angle.isDisabled());
+  await cut.focus();
+  await page.keyboard.press('Space');
+  assert.ok(await angle.isEnabled());
+  await angle.press('ArrowRight');
+  assert.equal(await angle.getAttribute('aria-valuetext'),'1 degree');
+  await angle.press('End');
+  await settle(page);
+  assert.equal(await angle.getAttribute('aria-valuetext'),'359 degrees');
+  assert.match(await page.getByRole('img').getAttribute('aria-label'),/cutaway at 359°/);
+  assert.equal(await page.locator('#play').textContent(),'Play');
+  await cut.uncheck();
+  assert.ok(await angle.isDisabled());
+  assert.ok((await look(page,contours)).png.equals(first.png),'turning off the cut restores the assembly');
+
   // Keyboard only. The arrow keys move through the styles in Kern's order.
   await page.locator('input[value=engraving]').focus();
   const pictures = [first];
@@ -260,7 +277,7 @@ async function loss(browser, mode) {
 // Follows the parts through the whole sway and while they come apart, without
 // a browser, and checks that the camera keeps every vertex in the picture.
 function reach(aspect) {
-  const session = openScene(readFileSync(join(dest,'flange-assembly.wasm'))), {registry} = session;
+  const session = openScene(readFileSync(join(dest,'flange-assembly.wasm')),{controlExport:'flange_cutaway'}), {registry} = session;
   const width = Math.round(800*aspect), height = 800;
   let opened = 0, most = 0;
   const step = (delta,pick) => session.step({width,height,delta,pick,target:registry.camera?.target,

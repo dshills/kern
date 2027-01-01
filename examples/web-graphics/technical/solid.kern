@@ -33,7 +33,7 @@ struct Solids {
     made: usize
     vertices: usize
     failed: bool                // storage ran out, or a part is not a solid
-    solid: [6]Solid
+    solid: [8]Solid             // the six parts, then the halves of a cutaway
     vertex: [49152]scene.Vertex
     index: [49152]u32           // 0, 1, 2 and so on: every part's indices
     face: [16384]edges.Face
@@ -121,6 +121,23 @@ func smooth(m: edit[Solids], first: usize, count: usize, gentle: f64) {
     }
 }
 
+// Use the same cutoff for the ink and the shading without sorting the edges a
+// second time. Only a link with two faces has a turn. Returns the creases.
+func mark_creases(m: edit[Solids], s: usize) -> usize {
+    gentle := linalg.sin_cos(linalg.radians(CREASE_DEGREES)).cos
+    first := m.solid[s].first
+    base := m.solid[s].face
+    var creases: usize = 0usize
+    for i in 0usize..m.solid[s].adjacency.links {
+        link := m.link[first + i]
+        var sharp: bool = false
+        if link.uses == 2u32 { sharp = m.face[base + usize(link.first)].normal.dot(m.face[base + usize(link.second)].normal) <= gentle }
+        m.sharp[first + i] = sharp
+        if sharp { creases = creases + 1usize }
+    }
+    return creases
+}
+
 // Close the part that begin started.
 func finish(m: edit[Solids]) -> Result[(), scene.Error] {
     first := m.solid[m.made].first
@@ -141,18 +158,7 @@ func finish(m: edit[Solids]) -> Result[(), scene.Error] {
     }
     gentle := linalg.sin_cos(linalg.radians(CREASE_DEGREES)).cos
     smooth(m, first, count, gentle)
-    // Every link has two consistently wound faces. Use the same cutoff
-    // for the ink and the shading without sorting the edges a second time.
-    base := m.solid[m.made].face
-    var creases: usize = 0usize
-    for i in 0usize..m.solid[m.made].adjacency.links {
-        link := m.link[first + i]
-        a := m.face[base + usize(link.first)].normal
-        b := m.face[base + usize(link.second)].normal
-        m.sharp[first + i] = a.dot(b) <= gentle
-        if m.sharp[first + i] { creases = creases + 1usize }
-    }
-    m.solid[m.made].creases = creases
+    m.solid[m.made].creases = mark_creases(m, m.made)
     m.solid[m.made].count = count
     m.made = m.made + 1usize
     return Ok(())

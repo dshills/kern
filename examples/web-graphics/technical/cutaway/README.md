@@ -2,8 +2,8 @@
 
 Cuts a closed mesh with a plane, keeps the part below it and closes that with
 a flat cap. [cutaway.kern](cutaway.kern) is geometry alone, in fixed storage
-without a heap, so a wasm32 scene can hold it in its state. The demo does not
-use it yet.
+without a heap, so a wasm32 scene can hold it in its state. The [demo](../README.md) uses it
+for the flange and gasket.
 
 It gives the same results, to the bit, as the native
 [half section benchmark](../../../../bench/section/flange/README.md), which

@@ -17,7 +17,7 @@ execFileSync(kern,['build','--target=wasm32','--opt=release','-o',module],{cwd:r
 const wasm = readFileSync(module);
 
 // Reject a scene that the direct renderer cannot draw before publishing it.
-const session = openScene(wasm);
+const session = openScene(wasm,{controlExport:'flange_cutaway'});
 session.step({width:1200,height:780}).commit();
 directFrame(session.registry,1200,780,'webgl2');
 session.dispose();

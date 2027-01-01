@@ -31,6 +31,7 @@ const STYLE_SECONDS: f64 = 0.55f64
 struct State {
     solids: Solids
     outline: [49152]edges.Line
+    cut: Cut
     assembly: Assembly
     camera: Camera
     width: u32
@@ -88,7 +89,7 @@ func redraw(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     st.creases.count = 0usize
     st.axes.count = 0usize
     for piece in 0usize..PIECES {
-        trace(s, st.contours, st.creases, st.solids, st.outline, piece, st.assembly.at[piece], st.camera, st.look)?
+        trace(s, st.contours, st.creases, st.solids, st.outline, piece, st.cut.shown, st.assembly.at[piece], st.camera, st.look)?
     }
     axes(s, st)?
     end_layer(s, st.contours)?
@@ -117,10 +118,8 @@ func setup(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> 
     // Ambient light of pi shows a material in exactly its own color.
     s.ambient(scene.node(AMBIENT), scene.white(), 3.1415927f32)?
     paint(s, st.look)?
-    for p in 0usize..SOLIDS {
-        part := st.solids.solid[p]
-        s.indexed(scene.geometry(GEOMETRIES + u32(p)), st.solids.vertex[part.first:part.first + part.count], st.solids.index[0usize:part.count])?
-    }
+    for p in 0usize..SOLIDS { send_solid(s, st.solids, p, p)? }
+    update_cut(s, st)?
     away := scene.xyz(0.0f32, 0.0f32, -1.0f32)
     corners := [
         scene.vertex(scene.xyz(-0.5f32, -0.5f32, 0.0f32), away), scene.vertex(scene.xyz(0.5f32, -0.5f32, 0.0f32), away),
@@ -159,7 +158,7 @@ func picked_piece(st: view[State], frame: view[scene.Frame]) -> Option[usize] {
     node := frame.pick_node
     i := usize(frame.pick_instance)
     if node >= CONTOUR_NODES && frame.pointer && st.look.hidden > 0.0f64 {
-        match struck(st.solids, st.assembly, st.camera, f64(frame.x), f64(frame.y)) {
+        match struck(st.solids, st.cut.shown, st.assembly, st.camera, f64(frame.x), f64(frame.y)) {
             Some(piece) => return Some(piece)
             None => { }
         }
@@ -191,6 +190,7 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> R
             None => { }
         }
     }
+    recut := update_cut(s, st)?
     viewed := look_through(st, frame.eye, frame.target, frame.width, frame.height)
     moved := advance(st.assembly, dt, frame.pick)
     sliding := st.slide < 1.0f64
@@ -206,7 +206,7 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> R
         place(s, st.assembly, false)?
     }
     if viewed || sliding { lamps(s, st.camera, st.look)? }
-    if viewed || moved || sliding { return redraw(s, st) }
+    if viewed || moved || sliding || recut { return redraw(s, st) }
     return Ok(())
 }
 
@@ -215,4 +215,18 @@ extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
 extern "C" func scene_output_bytes() -> u32 { return 4194304u32 }
 extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
     return scene.step(state, input, output, capacity, draw)
+}
+
+// Whole degrees turn the section plane. The host sends 360 to restore the assembly.
+extern "C" func flange_cutaway(state: RawPtr[State], degrees: u32) -> i32 {
+    return set_cutaway(state, degrees)
+}
+
+contract { requires "state is the exclusive aligned State allocation used by scene_step" }
+func set_cutaway(state: RawPtr[State], degrees: u32) -> i32 {
+    if degrees > 360u32 { return -1i32 }
+    unsafe {
+        with st := ptr_edit(state) { set_cut(st, degrees < 360u32, degrees) }
+    }
+    return 0i32
 }

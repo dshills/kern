@@ -1,0 +1,109 @@
+// The cutaway: the flange and the gasket without the half on one side of a
+// plane through their axis. The shaft, the key and the fasteners stay whole,
+// as in any half section.
+//
+// The halves are two more solids, after the six parts in the same storage.
+// So picks and lines treat them like any other part, and they stay there
+// until the angle changes.
+module technical
+
+import "cutaway"
+import "std/edges"
+import "std/linalg"
+import "std/mesh"
+import "std/scene"
+import "std/section"
+
+// Parts 0 to CUTS - 1 are cut: FLANGE and GASKET. Each is a single piece.
+const CUTS: usize = 2usize
+
+struct Cut {
+    on: bool                         // what set_cut asked for
+    degrees: u32
+    shown: bool                      // what the host has
+    made: bool                       // whether the halves are in Solids
+    made_degrees: u32
+    half: cutaway.Half               // used while cutting
+}
+
+// Show the cutaway or the whole parts, from the next draw on. The half on the
+// side that degrees points to is taken away, counted from the flange's own +x
+// toward its +y, so the cut turns with the assembly. Every whole degree works,
+// and 360 is 0 again. Asking for what is already there costs nothing.
+func set_cut(st: edit[State], enabled: bool, degrees: u32) {
+    st.cut.on = enabled
+    st.cut.degrees = degrees % 360u32
+}
+
+// The solid to draw for a piece.
+func shown_solid(piece: usize, cut: bool) -> usize {
+    if cut && piece < CUTS { return SOLIDS + piece }
+    return solid_of(piece)
+}
+
+func send_solid(s: edit[scene.Writer], m: view[Solids], part: usize, from: usize) -> Result[(), scene.Error] {
+    solid := m.solid[from]
+    return s.indexed(scene.geometry(GEOMETRIES + u32(part)), m.vertex[solid.first:solid.first + solid.count], m.index[0usize:solid.count])
+}
+
+// Bring the host up to date with set_cut. Returns whether the lines have to be
+// drawn again.
+func update_cut(s: edit[scene.Writer], st: edit[State]) -> Result[bool, scene.Error] {
+    fresh := st.cut.made && st.cut.made_degrees == st.cut.degrees
+    if st.cut.on == st.cut.shown && (fresh || !st.cut.on) { return Ok(false) }
+    if st.cut.on && !fresh {
+        angle := linalg.radians(f64(st.cut.degrees))
+        plane := section.Plane { point: v3(0.0f64, 0.0f64, 0.0f64), normal: polar(1.0f64, angle, 0.0f64) }
+        st.cut.made = false
+        var free: usize = st.solids.vertices
+        for part in 0usize..CUTS { free = halve(st.solids, st.cut.half, part, plane, free)? }
+        st.cut.made = true
+        st.cut.made_degrees = st.cut.degrees
+    }
+    st.cut.shown = st.cut.on
+    for part in 0usize..CUTS { send_solid(s, st.solids, part, shown_solid(part, st.cut.shown))? }
+    return Ok(true)
+}
+
+// Cut one part, and store the half from vertex first on. Returns where it ends.
+func halve(m: edit[Solids], half: edit[cutaway.Half], part: usize, plane: section.Plane, first: usize) -> Result[usize, scene.Error] {
+    whole := m.solid[part]
+    match half.Slice(m.vertex[whole.first:whole.first + whole.count], m.index[0usize:whole.count], plane) {
+        Ok(r) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    return finish_half(m, part, first, half.Body(), half.Cap(), half.CapIndices())
+}
+
+// The body comes first, and only it is linked. The cap is flat, so its only
+// lines are its outline, and that is the boundary of the body. Left out of the
+// links, the triangles of the cap cannot draw their diagonals. They still have
+// faces, for struck.
+func finish_half(m: edit[Solids], part: usize, first: usize, body: view[]scene.Vertex, cap: view[]scene.Vertex, indices: view[]u32) -> Result[usize, scene.Error] {
+    if first + len(body) + len(indices) > MAX_VERTICES { return Err(scene.Error.Capacity) }
+    linked := first + len(body)
+    for i in 0usize..len(body) { m.vertex[first + i] = body[i] }
+    var end: usize = linked
+    for t in 0usize..len(indices) / 3usize {
+        for j in 0usize..3usize { m.vertex[end + j] = cap[usize(indices[3usize * t + j])] }
+        m.face[end / 3usize] = edges.Face { point: widen(m.vertex[end].position), normal: widen(m.vertex[end].normal) }
+        end = end + 3usize
+    }
+
+    match mesh.weld(m.vertex[first:linked], m.group[first:linked], m.key) {
+        Ok(distinct) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    face := first / 3usize
+    match edges.prepare_welded(m.vertex[first:linked], m.index[0usize:linked - first], m.group[first:linked], m.face[face:linked / 3usize], m.link[first:linked]) {
+        Ok(a) => {
+            // std/edges skips a sliver without a direction, and then the faces
+            // lose the numbers of their triangles. No whole degree leaves one.
+            if a.flipped + a.skipped != 0usize { return Err(scene.Error.Application) }
+            m.solid[SOLIDS + part] = Solid { first: first, count: end - first, face: face, creases: 0usize, adjacency: a }
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    m.solid[SOLIDS + part].creases = mark_creases(m, SOLIDS + part)
+    return Ok(end)
+}

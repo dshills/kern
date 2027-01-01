@@ -17,6 +17,11 @@ Tap a bolt or washer to take the assembly apart, and again to put it back.
 Drag or scroll to look around. While paused, or with reduced motion, taps
 take effect at once.
 
+Select **Cutaway** to see the shaft inside the flange and gasket. Drag the
+angle slider or use its arrow keys to rotate the cut in one-degree steps
+from 0° to 359°. The plane turns with the assembly. Clear the checkbox to
+restore both parts. The shaft, key and fasteners stay whole.
+
 ## Build
 
 With Go, Clang with a WebAssembly backend, `wasm-ld` and Node, from the
@@ -44,7 +49,10 @@ The page header names the one in use.
 | [main.kern](main.kern) | Setup, picks and the scene exports |
 
 [cutaway](cutaway/README.md) cuts a part in half and closes it, in fixed storage.
-The demo does not use it yet.
+[cut.kern](cut.kern) rebuilds the two halves when the angle changes.
+The plane normal turns from local +X toward +Y. Picking includes the flat
+caps, while the line pass skips their triangulation. The host opts into
+the extra `flange_cutaway` export and sends 360 to disable the cut.
 
 **Contours and creases.** Setup saves the corner angles as it builds each
 triangle, then welds each part and calls `prepare_welded` once. The prepared
@@ -76,7 +84,8 @@ are moved by half the distance, in front of everything. They have the color
 of the visible lines and are thinner, so they vanish where those are drawn.
 While dashes show, a tap on a line is traced to the part behind it.
 
-**Cost.** The parts have 10,260 triangles, sent once. Contours and creases use
+**Cost.** The intact parts have 10,260 triangles. Only the flange and gasket
+are resent when the cut changes. Contours and creases use
 batches of 256 ribbons. The axes use one batch of 112. Updates send only
 active or newly cleared batches, about 320 KB a frame in
 the first style and 600 KB with hidden lines. A still picture sends nothing.
@@ -86,13 +95,15 @@ the first style and 600 KB with hidden lines. A still picture sends nothing.
 After the build, with desktop Chrome installed:
 
 ```sh
-node --test tests/web-graphics/technical.test.mjs
+node --test tests/web-graphics/technical.test.mjs tests/web-graphics/technical/cutaway.test.mjs
+node tests/web-graphics/technical/picking.mjs dist/web-graphics/technical/scene.wasm
 node tests/web-graphics/technical.browser.mjs
+node tests/web-graphics/technical/controls.browser.mjs dist/web-graphics/technical/scene-test.html auto webgpu webgl2
 ```
 
-The first test runs without a browser. It checks that the parts are closed,
-compares the lines of five views with a separate edge finder, and covers
-widths, smooth motion and picks. The second opens the pages from disk,
+The headless suite checks that the parts are closed,
+compares the lines of six views with a separate edge finder, and covers
+widths, smooth motion and picks. The browser suite opens the pages from disk,
 offline, in auto, WebGPU and WebGL 2 mode. It looks up contours in the
 picture to check the depth test, taps and drags with the mouse, measures
 frame times and saves captures in `dist/web-graphics/technical/captures`.

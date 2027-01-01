@@ -129,7 +129,7 @@ func owner(l: view[Layer], instance: usize) -> Option[usize] {
 
 // The first piece that a ray from the eye meets. x and y are the pointer's,
 // from -1 to 1. This looks at every face, but only after a tap.
-func struck(m: view[Solids], a: view[Assembly], c: view[Camera], x: f64, y: f64) -> Option[usize] {
+func struck(m: view[Solids], cut: bool, a: view[Assembly], c: view[Camera], x: f64, y: f64) -> Option[usize] {
     ray := c.forward.add(c.right.scale(x)).add(c.up.scale(y))
     var nearest: f64 = 0.0f64
     var hit: bool = false
@@ -137,7 +137,7 @@ func struck(m: view[Solids], a: view[Assembly], c: view[Camera], x: f64, y: f64)
     for piece in 0usize..PIECES {
         eye := seen_from(a.at[piece], c.eye)
         way := seen_from(a.at[piece], c.eye.add(ray)).subtract(eye)
-        solid := m.solid[solid_of(piece)]
+        solid := m.solid[shown_solid(piece, cut)]
         for t in 0usize..solid.count / 3usize {
             first := solid.first + 3usize * t
             face := m.face[solid.face + t]
@@ -224,8 +224,8 @@ func chain(s: edit[scene.Writer], l: edit[Layer], c: view[Camera], a: geometry.V
 
 // All lines of one piece. std/edges finds its contours for this camera, taken
 // to the piece's own space, so six bolts share one prepared mesh.
-func trace(s: edit[scene.Writer], contours: edit[Layer], creases: edit[Layer], m: view[Solids], outline: edit[]edges.Line, piece: usize, at: geometry.Transform, c: view[Camera], look: view[Look]) -> Result[(), scene.Error] {
-    solid := m.solid[solid_of(piece)]
+func trace(s: edit[scene.Writer], contours: edit[Layer], creases: edit[Layer], m: view[Solids], outline: edit[]edges.Line, piece: usize, cut: bool, at: geometry.Transform, c: view[Camera], look: view[Look]) -> Result[(), scene.Error] {
+    solid := m.solid[shown_solid(piece, cut)]
     links := solid.adjacency.links
     eye := seen_from(at, c.eye)
     var lines: usize = 0usize
@@ -241,14 +241,19 @@ func trace(s: edit[scene.Writer], contours: edit[Layer], creases: edit[Layer], m
         contour := next < lines && outline[next].a == l.a && outline[next].b == l.b
         if contour { next = next + 1usize } else if !m.sharp[solid.first + i] { continue }
         first := m.face[solid.face + usize(l.first)]
-        second := m.face[solid.face + usize(l.second)]
+        // Where a cutaway was cut, a link has one face, and its line lies on
+        // the edge itself. It is always a contour.
+        pair := l.uses == 2u32
+        var second: edges.Face = first
+        if pair { second = m.face[solid.face + usize(l.second)] }
         faces_eye := first.normal.dot(eye.subtract(first.point)) > 0.0f64
         a := at.point(widen(m.vertex[solid.first + usize(l.a)].position))
         b := at.point(widen(m.vertex[solid.first + usize(l.b)].position))
         // Lofts number their points six apart.
         odd := l.a / 6u32 % 2u32 == 1u32
         if contour {
-            outward := at.direction(first.normal.add(second.normal))
+            var outward: geometry.Vec3 = v3(0.0f64, 0.0f64, 0.0f64)
+            if pair { outward = at.direction(first.normal.add(second.normal)) }
             ribbon(s, contours, c, a, b, Stroke { width: look.contour, dash: false, outward: outward })?
             if look.hidden > 0.0f64 { dashes(s, contours, c, a, b, odd, Stroke { width: look.hidden, dash: true, outward: outward })? }
         } else {

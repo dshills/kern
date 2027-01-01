@@ -33,7 +33,7 @@ const carry = (m, i, p) => [0, 1, 2].map(r => m[16*i + r]*p[0] + m[16*i + 4 + r]
 
 // Plays the host: keeps the camera and feeds it back with every frame.
 function open(shape = {width: 1020, height: 770}) {
-  const session = openScene(wasm, {target: 'wasm32'}), view = createSceneView();
+  const session = openScene(wasm, {target: 'wasm32', controlExport: 'flange_cutaway'}), view = createSceneView();
   const host = {view, objects: session.registry, eye: undefined, target: undefined, step(frame = {}) {
     const {records, bytes, commit} = session.step({...shape, eye: host.eye, target: host.target, ...frame});
     view.apply(records);
@@ -405,4 +405,41 @@ test('hidden lines fit from every side, and odd cameras do no harm', t => {
   }
   assert.ok(most[0] < 0.75 * 48 * 256 && most[1] < 0.75 * 64 * 256, `${most}`);
   t.diagnostic(`at most ${most[0]} and ${most[1]} ribbons, ${bytes} bytes in a frame`);
+});
+
+test('cutaway uses an explicit export and redraws once per paused change', () => {
+  assert.throws(() => openScene(wasm), {code: 'MODULE'});
+  const host = open();
+  assert.equal(host.step({pointer: [0.5, -16]}).bytes, 16);
+  assert.ok(host.step({control: 0}).records.length);
+  assert.equal(host.step({control: 0}).bytes, 16);
+  const closed = matrices(host, BOLT).slice();
+  host.step({control: 359, pick: {id: BOLT, instance: 0}, delta: 0});
+  assert.notDeepEqual(matrices(host, BOLT), closed);
+  assert.equal(host.step().bytes, 16);
+  assert.ok(host.step({control: 360}).records.length);
+  assert.equal(host.step().bytes, 16);
+  assert.throws(() => host.step({control: 361}), {code: 'FRAME'});
+});
+
+test('turning the cut replaces both plates with capped halves and preserves the shaft', () => {
+  const host = open();
+  const geometry = id => host.objects.objects.get(id).vertices;
+  const originals = [10, 11, 12].map(id => geometry(id).slice());
+  for (const axis of [0, 1]) {
+    host.step({control: axis * 90});
+    for (const id of [10, 11]) {
+      const v = geometry(id);
+      let cap = 0, body = 0;
+      for (let i = axis; i < v.length; i += 6) {
+        assert.ok(v[i] <= 1e-6);
+        if (Math.abs(v[i]) < 1e-6 && v[i + 3] > 0.99999) cap++;
+        if (v[i] < -0.1) body++;
+      }
+      assert.ok(cap >= 3 && body >= 3, 'expected a cap and retained body');
+    }
+    assert.deepEqual(geometry(12), originals[2]);
+  }
+  host.step({control: 360});
+  originals.forEach((v, i) => assert.deepEqual(geometry(10 + i), v));
 });

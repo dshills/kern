@@ -25,6 +25,7 @@ one. Open `dist/web-graphics/direct/flange-assembly.html` from disk.
 - Drag to orbit, scroll or pinch to zoom, and choose **Reset view** to restore the camera.
 - **PBR shading** uses roughness and metalness for highlights. The original drawing uses diffuse shading.
 - **Shadows** lets the solid parts cast shadows. Drafting lines stay out of the shadow map.
+- **Cutaway** enables **Cut angle**. Use the slider or arrow keys to rotate the cut from 0° to 359°. Turning it off preserves the angle.
 - **Line style** picks one of the four styles.
 - **Take apart** and **Put together** move the parts.
 - **Pause** holds the picture. While paused, other changes take effect at
@@ -33,8 +34,7 @@ one. Open `dist/web-graphics/direct/flange-assembly.html` from disk.
   `?renderer=webgpu` or `?renderer=webgl2`. Without a query the page uses
   auto, and says why if it had to fall back.
 
-The controls are ordinary radio buttons, buttons and links, so they work
-from the keyboard.
+All controls work from the keyboard.
 
 ## How it works
 
@@ -46,11 +46,15 @@ from the keyboard.
 | [build.mjs](build.mjs) | Compiles the scene and packs the page |
 | [test.mjs](test.mjs) | Checks the built page in Chrome, offline |
 
-**Controls.** Each control sends Kern a pick, as a tap would. A pick of node
+**Controls.** Style and assembly buttons send Kern picks, as taps would. A pick of node
 30, the flange, moves to the next style. A pick of node 34, the bolts, takes
 the assembly apart or puts it together. Kern only knows the next style, so a
 choice further on sends several picks in one frame, a microsecond apart. Kern
 then blends from the picture on show to the last one.
+
+The last cut angle requested before a frame travels with its final step,
+including any pick. The session calls `flange_cutaway` once per change
+(360 turns it off). A paused page then waits for the next input.
 
 The page keeps its own record of the style and of whether the parts are
 together, because the scene does not report them. Pointer hits and controls use
