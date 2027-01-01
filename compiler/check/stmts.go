@@ -117,6 +117,9 @@ func (f *fn) finish(st *flow, s ast.Node) {
 	if f.watchLoop {
 		f.loopUses = append(f.loopUses, f.accs...)
 	}
+	for _, a := range f.accs {
+		f.noteGlobal(a.pl, a.kind, a.pos)
+	}
 	all := make([]*access, 0, len(f.encl)+len(st.workers)+len(f.accs))
 	all = append(all, f.encl...)
 	for _, w := range st.workers {
@@ -140,6 +143,9 @@ func (f *fn) finish(st *flow, s ast.Node) {
 				continue
 			}
 			if a.sequenceView && b.sequenceView && slices.Equal(a.pl.path, b.pl.path) {
+				continue
+			}
+			if a.closure != nil && a.closure == b.closure {
 				continue
 			}
 			if cursorRead(a, b) || cursorRead(b, a) {
@@ -372,6 +378,13 @@ func (f *fn) with(st *flow, s *ast.With) *flow {
 	if r != nil && (r.isAccess || r.owned) {
 		if r.isAccess && r.pl.root != nil {
 			// freeze the underlying place for the block
+			if r.acc == nil {
+				kind := accView // a provided field opens no access of its own
+				if single != nil && single.Conv == ast.ConvEdit {
+					kind = accEdit
+				}
+				f.noteGlobal(r.pl, kind, s.Subject.Span())
+			}
 			f.encl = append(f.encl, &access{pl: r.pl, kind: accFreeze, start: 0, end: forever, pos: s.Subject.Span(), release: r.release, cursorView: f.c.info.CursorViews[s]})
 		}
 		if single != nil {
@@ -439,6 +452,7 @@ func (f *fn) match(st *flow, s *ast.Match) *flow {
 		f.closeAccess(r)
 	}
 	f.finish(st, s)
+	f.noteMatch(s, r)
 	sc := f.pushScope(s)
 	if r != nil && r.owned {
 		f.c.info.OwnedSubject[s] = true

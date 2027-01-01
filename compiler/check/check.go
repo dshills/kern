@@ -264,6 +264,7 @@ type fn struct {
 	loopUses     []*access
 	parent       *fn          // enclosing function for a closure body
 	returned     []workerLoan // borrows surviving a callback invocation
+	globals      []*access    // what a closure body does to thread_locals
 	outParams    []*resolve.Symbol
 	isDestructor bool
 	bindRoots    map[*resolve.Symbol]*result

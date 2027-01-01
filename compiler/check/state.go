@@ -148,6 +148,9 @@ type access struct {
 	active   int
 	call     *ast.CallExpr
 	arg      int
+	// closure is the closure argument whose body makes this access to a
+	// thread_local, or nil. Accesses of one closure never conflict here.
+	closure *ast.ClosureExpr
 }
 
 const forever = math.MaxInt32

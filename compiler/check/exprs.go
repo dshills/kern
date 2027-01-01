@@ -943,7 +943,9 @@ func (f *fn) closureArg(st *flow, cl *ast.ClosureExpr) []*access {
 	}
 	// A callee may invoke the closure repeatedly. Borrowing its captures
 	// again must be legal while the previous invocation's workers run.
-	for _, w := range f.checkClosureBody(cl, info) {
+	workers, globals := f.checkClosureBody(cl, info)
+	accs = append(accs, f.globalAccs(cl, globals)...)
+	for _, w := range workers {
 		a := *w.acc
 		a.start = f.tick()
 		w.acc = &a
@@ -958,7 +960,7 @@ func (f *fn) closureArg(st *flow, cl *ast.ClosureExpr) []*access {
 // roots (read-only when captured by view), and its returns are typed by the
 // closure's result. Unsafe inside the body counts for the enclosing
 // function's contract obligation.
-func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) []workerLoan {
+func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) ([]workerLoan, []*access) {
 	fd := &resolve.FuncDecl{Name: "closure", Ret: info.Type.Ret, Pos: cl.Pos, Type: info.Type}
 	nf := &fn{c: f.c, file: f.file, fd: fd, params: map[string]*resolve.Symbol{}, unsafe: f.unsafe, captureConv: map[*resolve.Symbol]ast.Conv{}, parent: f}
 	st := newFlow()
@@ -1002,5 +1004,5 @@ func (f *fn) checkClosureBody(cl *ast.ClosureExpr, info *resolve.ClosureInfo) []
 	if nf.hasUnsafe {
 		f.hasUnsafe = true
 	}
-	return nf.returned
+	return nf.returned, nf.globals
 }
