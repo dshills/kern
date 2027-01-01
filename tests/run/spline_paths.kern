@@ -1,0 +1,458 @@
+//! phase: 6
+//! expect: output spline_paths
+// std/spline: multi-segment Bezier and centripetal Catmull-Rom camera paths,
+// caller-owned arc-length tables, O(log M) lookup, constant-speed uniform
+// sampling, degenerate zero-length segments in paths, error validation,
+// right-handed camera frames, and rotation-minimizing parallel transport.
+module t
+import "std/geometry"
+import "std/math"
+import "std/spline"
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func near(a: f64, b: f64, tol: f64) -> bool {
+    d := a - b
+    return d <= tol && -d <= tol
+}
+
+func near3(a: geometry.Vec3, b: geometry.Vec3, tol: f64) -> bool {
+    return near(a.x, b.x, tol) && near(a.y, b.y, tol) && near(a.z, b.z, tol)
+}
+
+func err_code(e: spline.Error) -> u32 {
+    match e {
+        TooFewPoints => return 1u32
+        InvalidSubdivisions => return 2u32
+        BufferTooSmall => return 3u32
+        TableMismatch => return 4u32
+        IndexOutOfBounds => return 5u32
+        NonFinite => return 6u32
+        Degenerate => return 7u32
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func test_bezier_path_and_arc_table() {
+    tol := 0.000000001f64
+    // Packed 2-segment C1 cubic Bezier chain (7 control points = 3*2 + 1)
+    chain := [
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(0.0f64, 4.0f64, 0.0f64),
+        v3(4.0f64, 4.0f64, 1.0f64),
+        v3(6.0f64, 1.0f64, 2.0f64),
+        v3(8.0f64, -2.0f64, 3.0f64),
+        v3(12.0f64, -1.0f64, 0.0f64),
+        v3(14.0f64, 2.0f64, -2.0f64)
+    ]
+    match spline.bezier_chain_segment_count(len(chain)) {
+        Some(n) => expect(n == 2usize)
+        None => expect(false)
+    }
+    var segs: [2]spline.CubicBezier = zero()
+    var count: usize = 0usize
+    match spline.bezier_chain_to_segments_into(chain, segs) {
+        Ok(n) => count = n
+        Err(e) => expect(false)
+    }
+    expect(count == 2usize)
+
+    // Direct global evaluation at endpoints and midpoint seam
+    match spline.bezier_path_eval(segs, 0.0f64) {
+        Ok(s) => expect(near3(s.position, chain[0usize], 0.0f64))
+        Err(e) => expect(false)
+    }
+    match spline.bezier_path_eval(segs, 0.5f64) {
+        Ok(s) => expect(near3(s.position, chain[3usize], 0.000000000001f64))
+        Err(e) => expect(false)
+    }
+    match spline.bezier_path_eval(segs, 1.0f64) {
+        Ok(s) => expect(near3(s.position, chain[6usize], 0.0f64))
+        Err(e) => expect(false)
+    }
+
+    // Build caller-owned arc-length table (2 segments * 16 steps + 1 = 33 entries)
+    var table_buf: [33]f64 = zero()
+    var table: spline.ArcTable = zero()
+    match spline.build_bezier_arc_table_into(segs, 16usize, table_buf) {
+        Ok(tb) => table = tb
+        Err(e) => expect(false)
+    }
+    match table.validate(table_buf) {
+        Ok(u) => {}
+        Err(e) => expect(false)
+    }
+    want_total := segs[0usize].arc_length() + segs[1usize].arc_length()
+    expect(near(table.total_length, want_total, 0.000000000001f64))
+
+    // Exact forward/inverse roundtrip across the whole path
+    for i in 0usize..21usize {
+        d := table.total_length * (f64(i) / 20.0f64)
+        match spline.bezier_path_param_at_distance(segs, table, table_buf, d) {
+            Ok(p) => {
+                match spline.bezier_path_distance_at(segs, table, table_buf, p.segment, p.t) {
+                    Ok(d2) => expect(near(d2, d, tol))
+                    Err(e) => expect(false)
+                }
+            }
+            Err(e) => expect(false)
+        }
+        // Table-only approximate lookup stays close and monotone
+        match table.lookup_distance(table_buf, d) {
+            Ok(ap) => {
+                match table.distance_at_approx(table_buf, ap.segment, ap.t) {
+                    Ok(ad) => expect(near(ad, d, 0.0000000001f64))
+                    Err(e) => expect(false)
+                }
+            }
+            Err(e) => expect(false)
+        }
+    }
+
+    // Uniform constant-speed sampling into caller-owned buffer
+    var samples: [11]spline.PathSample = zero()
+    match spline.bezier_path_sample_uniform_into(segs, table, table_buf, true, samples) {
+        Ok(n) => expect(n == 11usize)
+        Err(e) => expect(false)
+    }
+    expect(near3(samples[0usize].position, chain[0usize], 0.000000000001f64))
+    expect(near3(samples[10usize].position, chain[6usize], 0.000000000001f64))
+    step_d := table.total_length / 10.0f64
+    for i in 0usize..11usize {
+        expect(near(samples[i].distance, f64(i) * step_d, tol))
+        match samples[i].tangent {
+            Some(tan) => expect(near(tan.length(), 1.0f64, 0.000000000001f64))
+            None => expect(false)
+        }
+        // Exact arc distance at each sample matches requested distance
+        match spline.bezier_path_distance_at(segs, table, table_buf, samples[i].segment, samples[i].t) {
+            Ok(actual_d) => expect(near(actual_d, f64(i) * step_d, tol))
+            Err(e) => expect(false)
+        }
+    }
+    report("bezier_path_and_arc_table", true)
+}
+
+func test_catmull_rom_open_and_closed() {
+    tol := 0.000000001f64
+
+    // 1. Collinear open path reproduces an exact constant-speed straight line
+    col_pts := [
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(3.0f64, 0.0f64, 0.0f64),
+        v3(9.0f64, 0.0f64, 0.0f64),
+        v3(10.0f64, 0.0f64, 0.0f64)
+    ]
+    var col_buf: [25]f64 = zero()
+    var col_tab: spline.ArcTable = zero()
+    match spline.build_catmull_rom_arc_table_into(col_pts, false, 8usize, col_buf) {
+        Ok(tb) => col_tab = tb
+        Err(e) => expect(false)
+    }
+    expect(near(col_tab.total_length, 10.0f64, 0.000000000001f64))
+    var col_samples: [11]spline.PathSample = zero()
+    match spline.catmull_rom_path_sample_uniform_into(col_pts, false, col_tab, col_buf, true, col_samples) {
+        Ok(n) => expect(n == 11usize)
+        Err(e) => expect(false)
+    }
+    for i in 0usize..11usize {
+        expect(near3(col_samples[i].position, v3(f64(i), 0.0f64, 0.0f64), tol))
+        match col_samples[i].tangent {
+            Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+            None => expect(false)
+        }
+    }
+
+    // 2. Closed 3D loop: C1 unit tangent continuity across every waypoint and seam,
+    //    and exact agreement with preconverted CubicBezier array
+    loop_pts := [
+        v3(5.0f64, 0.0f64, 0.0f64),
+        v3(1.0f64, 4.0f64, 2.0f64),
+        v3(-4.0f64, 2.0f64, -1.0f64),
+        v3(-2.0f64, -3.0f64, 3.0f64),
+        v3(3.0f64, -2.0f64, -2.0f64)
+    ]
+    expect(spline.catmull_rom_segment_count(len(loop_pts), true) == 5usize)
+    var beziers: [5]spline.CubicBezier = zero()
+    match spline.catmull_rom_to_beziers_into(loop_pts, true, beziers) {
+        Ok(n) => expect(n == 5usize)
+        Err(e) => expect(false)
+    }
+
+    // Check C1 unit tangent continuity across all 5 junctions (including 4 -> 0 seam)
+    for i in 0usize..5usize {
+        next := (i + 1usize) % 5usize
+        expect(near3(beziers[i].p3, beziers[next].p0, 0.0f64))
+        match beziers[i].tangent(1.0f64) {
+            Some(t_in) => {
+                match beziers[next].tangent(0.0f64) {
+                    Some(t_out) => expect(near3(t_in, t_out, 0.000000000001f64))
+                    None => expect(false)
+                }
+            }
+            None => expect(false)
+        }
+    }
+
+    var cr_buf: [81]f64 = zero()
+    var bez_buf: [81]f64 = zero()
+    var cr_tab: spline.ArcTable = zero()
+    var bez_tab: spline.ArcTable = zero()
+    match spline.build_catmull_rom_arc_table_into(loop_pts, true, 16usize, cr_buf) {
+        Ok(tb) => cr_tab = tb
+        Err(e) => expect(false)
+    }
+    match spline.build_bezier_arc_table_into(beziers, 16usize, bez_buf) {
+        Ok(tb) => bez_tab = tb
+        Err(e) => expect(false)
+    }
+    expect(near(cr_tab.total_length, bez_tab.total_length, 0.000000000001f64))
+
+    // Periodic uniform sampling (include_end = false): no duplicate seam point
+    var loop_samples: [12]spline.PathSample = zero()
+    match spline.catmull_rom_path_sample_uniform_into(loop_pts, true, cr_tab, cr_buf, false, loop_samples) {
+        Ok(n) => expect(n == 12usize)
+        Err(e) => expect(false)
+    }
+    step_d := cr_tab.total_length / 12.0f64
+    for i in 0usize..12usize {
+        d := f64(i) * step_d
+        expect(near(loop_samples[i].distance, d, tol))
+        match spline.bezier_path_sample_at_distance(beziers, bez_tab, bez_buf, d) {
+            Ok(bs) => expect(near3(loop_samples[i].position, bs.position, tol))
+            Err(e) => expect(false)
+        }
+    }
+    // Check start and end of closed loop agree in position and tangent
+    match spline.catmull_rom_path_sample_at_fraction(loop_pts, true, cr_tab, cr_buf, 0.0f64) {
+        Ok(s0) => {
+            match spline.catmull_rom_path_sample_at_fraction(loop_pts, true, cr_tab, cr_buf, 1.0f64) {
+                Ok(s1) => {
+                    expect(near3(s0.position, s1.position, 0.000000000001f64))
+                    match s0.tangent {
+                        Some(t0) => {
+                            match s1.tangent {
+                                Some(t1) => expect(near3(t0, t1, 0.000000000001f64))
+                                None => expect(false)
+                            }
+                        }
+                        None => expect(false)
+                    }
+                }
+                Err(e) => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+    report("catmull_rom_open_and_closed", true)
+}
+
+func test_degenerate_paths_and_errors() {
+    tol := 0.000000001f64
+    a := v3(0.0f64, 0.0f64, 0.0f64)
+    b := v3(4.0f64, 0.0f64, 0.0f64)
+    c := v3(4.0f64, 3.0f64, 0.0f64)
+
+    // Path with leading, interior, and trailing consecutive duplicate waypoints:
+    // seg 0: A->A (0), seg 1: A->B (>0), seg 2: B->B (0), seg 3: B->C (>0), seg 4: C->C (0)
+    dup_pts := [a, a, b, b, c, c]
+    var buf: [41]f64 = zero()
+    var tab: spline.ArcTable = zero()
+    match spline.build_catmull_rom_arc_table_into(dup_pts, false, 8usize, buf) {
+        Ok(tb) => tab = tb
+        Err(e) => expect(false)
+    }
+    expect(near(tab.total_length, 7.0f64, tol))
+
+    // distance = 0.0 skips leading zero-length segment 0 and gets valid tangent on segment 1
+    match spline.catmull_rom_path_sample_at_distance(dup_pts, false, tab, buf, 0.0f64) {
+        Ok(s) => {
+            expect(s.segment == 1usize)
+            expect(near3(s.position, a, tol))
+            match s.tangent {
+                Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+                None => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+
+    // distance = total_length skips trailing zero-length segment 4 and gets valid tangent on segment 3
+    match spline.catmull_rom_path_sample_at_distance(dup_pts, false, tab, buf, tab.total_length) {
+        Ok(s) => {
+            expect(s.segment == 3usize)
+            expect(near3(s.position, c, tol))
+            match s.tangent {
+                Some(tan) => expect(near3(tan, v3(0.0f64, 1.0f64, 0.0f64), tol))
+                None => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+
+    // Sampling across the interior zero-length segment 2 skips it cleanly
+    match spline.catmull_rom_path_sample_at_distance(dup_pts, false, tab, buf, 5.5f64) {
+        Ok(s) => {
+            expect(s.segment == 3usize)
+            expect(near3(s.position, v3(4.0f64, 1.5f64, 0.0f64), tol))
+            match s.tangent {
+                Some(tan) => expect(near3(tan, v3(0.0f64, 1.0f64, 0.0f64), tol))
+                None => expect(false)
+            }
+        }
+        Err(e) => expect(false)
+    }
+
+    // Wholly collapsed path [B, B, B]: total_length == 0, constant position, tangent == None
+    all_same := [b, b, b]
+    var zero_buf: [9]f64 = zero()
+    var zero_tab: spline.ArcTable = zero()
+    match spline.build_catmull_rom_arc_table_into(all_same, false, 4usize, zero_buf) {
+        Ok(tb) => zero_tab = tb
+        Err(e) => expect(false)
+    }
+    expect(zero_tab.total_length == 0.0f64)
+    var zero_samples: [3]spline.PathSample = zero()
+    match spline.catmull_rom_path_sample_uniform_into(all_same, false, zero_tab, zero_buf, true, zero_samples) {
+        Ok(n) => expect(n == 3usize)
+        Err(e) => expect(false)
+    }
+    for i in 0usize..3usize {
+        expect(near3(zero_samples[i].position, b, 0.0f64))
+        expect(zero_samples[i].distance == 0.0f64)
+        match zero_samples[i].tangent {
+            Some(v) => expect(false)
+            None => {}
+        }
+    }
+
+    // Error variants check
+    one_pt := [a]
+    var small_buf: [2]f64 = zero()
+    match spline.build_catmull_rom_arc_table_into(one_pt, false, 4usize, small_buf) {
+        Ok(v) => expect(false)
+        Err(e) => expect(err_code(e) == 1u32) // TooFewPoints
+    }
+    match spline.build_catmull_rom_arc_table_into(all_same, false, 0usize, small_buf) {
+        Ok(v) => expect(false)
+        Err(e) => expect(err_code(e) == 2u32) // InvalidSubdivisions
+    }
+    match spline.build_catmull_rom_arc_table_into(all_same, false, 4usize, small_buf) {
+        Ok(v) => expect(false)
+        Err(e) => expect(err_code(e) == 3u32) // BufferTooSmall
+    }
+    match spline.catmull_rom_segment(all_same, false, 5usize) {
+        Ok(v) => expect(false)
+        Err(e) => expect(err_code(e) == 5u32) // IndexOutOfBounds
+    }
+
+    // Corrupt non-monotonic table detected by validate()
+    buf[10usize] = buf[9usize] - 1.0f64
+    match tab.validate(buf) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == 4u32) // TableMismatch
+    }
+    // Wrong segment count mismatch
+    match spline.catmull_rom_path_sample_at_distance(all_same, false, tab, buf, 0.5f64) {
+        Ok(v) => expect(false)
+        Err(e) => expect(err_code(e) == 4u32) // TableMismatch
+    }
+    report("degenerate_paths_and_errors", true)
+}
+
+func test_camera_frame_and_parallel_transport() {
+    tol := 0.000000000001f64
+    pos := v3(1.0f64, 2.0f64, 3.0f64)
+    fwd := v3(0.0f64, 0.0f64, -1.0f64)
+    up := v3(0.0f64, 1.0f64, 0.0f64)
+    match spline.camera_frame(pos, fwd, up) {
+        Ok(tf) => {
+            expect(near3(tf.x_axis, v3(1.0f64, 0.0f64, 0.0f64), tol))
+            expect(near3(tf.y_axis, v3(0.0f64, 1.0f64, 0.0f64), tol))
+            expect(near3(tf.z_axis, v3(0.0f64, 0.0f64, 1.0f64), tol))
+            expect(near3(tf.origin, pos, 0.0f64))
+            // Right-handed check: x cross y == z
+            expect(near3(tf.x_axis.cross(tf.y_axis), tf.z_axis, tol))
+        }
+        Err(e) => expect(false)
+    }
+
+    // Collinear forward and up rejected as Degenerate
+    match spline.camera_frame(pos, v3(0.0f64, 2.0f64, 0.0f64), v3(0.0f64, 1.0f64, 0.0f64)) {
+        Ok(tf) => expect(false)
+        Err(e) => expect(err_code(e) == 7u32) // Degenerate
+    }
+
+    // Parallel transport along a vertical climbing loop passing straight through +Y
+    // where a fixed world_up = (0, 1, 0) would suffer gimbal lock!
+    vertical_loop := [
+        v3(0.0f64, 0.0f64, 4.0f64),
+        v3(0.0f64, 4.0f64, 0.0f64),
+        v3(0.0f64, 0.0f64, -4.0f64),
+        v3(0.0f64, -4.0f64, 0.0f64)
+    ]
+    var vbuf: [65]f64 = zero()
+    var vtab: spline.ArcTable = zero()
+    match spline.build_catmull_rom_arc_table_into(vertical_loop, true, 16usize, vbuf) {
+        Ok(tb) => vtab = tb
+        Err(e) => expect(false)
+    }
+    var vsamples: [32]spline.PathSample = zero()
+    match spline.catmull_rom_path_sample_uniform_into(vertical_loop, true, vtab, vbuf, false, vsamples) {
+        Ok(n) => expect(n == 32usize)
+        Err(e) => expect(false)
+    }
+
+    // Initialize up perpendicular to initial tangent (along +X)
+    var cur_up: geometry.Vec3 = v3(1.0f64, 0.0f64, 0.0f64)
+    var prev_tan: geometry.Vec3 = v3(0.0f64, 1.0f64, 0.0f64)
+    match vsamples[0usize].tangent {
+        Some(t0) => prev_tan = t0
+        None => expect(false)
+    }
+    for i in 1usize..32usize {
+        match vsamples[i].tangent {
+            Some(ti) => {
+                match spline.parallel_transport(prev_tan, ti, cur_up) {
+                    Ok(next_up) => {
+                        expect(near(next_up.length(), 1.0f64, tol))
+                        expect(math.abs(next_up.dot(ti)) < tol)
+                        match spline.camera_frame(vsamples[i].position, ti, next_up) {
+                            Ok(pose) => {
+                                expect(near(pose.x_axis.cross(pose.y_axis).dot(pose.z_axis), 1.0f64, tol))
+                            }
+                            Err(e) => expect(false)
+                        }
+                        cur_up = next_up
+                    }
+                    Err(e) => expect(false)
+                }
+                prev_tan = ti
+            }
+            None => expect(false)
+        }
+    }
+    // Around a planar vertical loop, parallel transport has zero holonomy: cur_up stays (1, 0, 0)
+    expect(near3(cur_up, v3(1.0f64, 0.0f64, 0.0f64), 0.000000001f64))
+
+    // Antiparallel transport (180-degree flip) stays orthogonal and unit-length
+    match spline.parallel_transport(v3(0.0f64, 0.0f64, -1.0f64), v3(0.0f64, 0.0f64, 1.0f64), v3(0.0f64, 1.0f64, 0.0f64)) {
+        Ok(u180) => expect(near3(u180, v3(0.0f64, 1.0f64, 0.0f64), tol))
+        Err(e) => expect(false)
+    }
+    report("camera_frame_and_parallel_transport", true)
+}
+
+func main() -> i32 {
+    test_bezier_path_and_arc_table()
+    test_catmull_rom_open_and_closed()
+    test_degenerate_paths_and_errors()
+    test_camera_frame_and_parallel_transport()
+    return 0i32
+}

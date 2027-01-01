@@ -1,0 +1,440 @@
+//! phase: 6
+//! expect: output spline_curves
+// std/spline: 3D cubic Bezier and centripetal Catmull-Rom segment evaluation,
+// derivatives, L'Hopital limiting tangents, subdivision, quadrature arc length,
+// single-segment inversion, degenerate segments, extreme scales, and wrapping.
+module t
+import "std/geometry"
+import "std/math"
+import "std/spline"
+import "std/str"
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func near(a: f64, b: f64, tol: f64) -> bool {
+    d := a - b
+    return d <= tol && -d <= tol
+}
+
+func near3(a: geometry.Vec3, b: geometry.Vec3, tol: f64) -> bool {
+    return near(a.x, b.x, tol) && near(a.y, b.y, tol) && near(a.z, b.z, tol)
+}
+
+func parsed(s: view[]u8) -> f64 {
+    match str.parse_f64(s) {
+        Some(x) => return x
+        None => trap()
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+// Direct Barry-Goldman evaluation of centripetal Catmull-Rom (alpha = 0.5)
+// for independent cross-checking against `CatmullRom.to_cubic_bezier()`.
+func barry_goldman_centripetal(
+    p0: geometry.Vec3,
+    p1: geometry.Vec3,
+    p2: geometry.Vec3,
+    p3: geometry.Vec3,
+    u: f64
+) -> geometry.Vec3 {
+    dt0 := sqrt(p1.subtract(p0).length())
+    dt1 := sqrt(p2.subtract(p1).length())
+    dt2 := sqrt(p3.subtract(p2).length())
+    t0 := 0.0f64
+    t1 := dt0
+    t2 := t1 + dt1
+    t3 := t2 + dt2
+    t := t1 + u * dt1
+
+    a1 := p0.scale((t1 - t) / (t1 - t0)).add(p1.scale((t - t0) / (t1 - t0)))
+    a2 := p1.scale((t2 - t) / (t2 - t1)).add(p2.scale((t - t1) / (t2 - t1)))
+    a3 := p2.scale((t3 - t) / (t3 - t2)).add(p3.scale((t - t2) / (t3 - t2)))
+    b1 := a1.scale((t2 - t) / (t2 - t0)).add(a2.scale((t - t0) / (t2 - t0)))
+    b2 := a2.scale((t3 - t) / (t3 - t1)).add(a3.scale((t - t1) / (t3 - t1)))
+    return b1.scale((t2 - t) / (t2 - t1)).add(b2.scale((t - t1) / (t2 - t1)))
+}
+
+func test_bezier_core() {
+    tol := 0.000000000001f64
+    b := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(1.0f64, 3.0f64, -1.0f64),
+        v3(4.0f64, -2.0f64, 2.0f64),
+        v3(6.0f64, 1.0f64, 3.0f64)
+    )
+    expect(b.is_finite())
+    expect(!b.is_degenerate())
+
+    // Exact clamped endpoints
+    expect(near3(b.position(-1.0f64), b.p0, 0.0f64))
+    expect(near3(b.position(0.0f64), b.p0, 0.0f64))
+    expect(near3(b.position(1.0f64), b.p3, 0.0f64))
+    expect(near3(b.position(2.5f64), b.p3, 0.0f64))
+
+    // Reversal symmetry for position, derivative, second_derivative, and arc length
+    rev := b.reversed()
+    expect(near(b.arc_length(), rev.arc_length(), tol))
+    for i in 0usize..11usize {
+        u := f64(i) * 0.1f64
+        expect(near3(b.position(u), rev.position(1.0f64 - u), tol))
+        expect(near3(b.derivative(u), rev.derivative(1.0f64 - u).scale(-1.0f64), tol))
+        expect(near3(b.second_derivative(u), rev.second_derivative(1.0f64 - u), tol))
+    }
+
+    // Finite-difference cross-check of derivative and second_derivative
+    h := 0.000001f64
+    for i in 1usize..10usize {
+        u := f64(i) * 0.1f64
+        fd1 := b.position(u + h).subtract(b.position(u - h)).over(2.0f64 * h)
+        expect(near3(b.derivative(u), fd1, 0.0000001f64))
+        fd2 := b.derivative(u + h).subtract(b.derivative(u - h)).over(2.0f64 * h)
+        expect(near3(b.second_derivative(u), fd2, 0.000001f64))
+        expect(near(b.speed(u), b.derivative(u).length(), tol))
+    }
+
+    // Subdivision exactness and arc-length additivity
+    sp := b.split(0.37f64)
+    expect(near3(sp.left.p3, b.position(0.37f64), tol))
+    expect(near3(sp.right.p0, sp.left.p3, 0.0f64))
+    expect(near3(sp.left.position(0.5f64), b.position(0.185f64), tol))
+    expect(near3(sp.right.position(0.5f64), b.position(0.685f64), tol))
+    expect(near(sp.left.arc_length() + sp.right.arc_length(), b.arc_length(), tol))
+    expect(near(sp.left.arc_length(), b.arc_length_interval(0.0f64, 0.37f64), tol))
+    expect(near(sp.right.arc_length(), b.arc_length_interval(0.37f64, 1.0f64), tol))
+
+    // Straight line (both uniform and smoothstep-parameterized) exact arc length & inversion
+    p0 := v3(1.0f64, 2.0f64, 3.0f64)
+    p3 := v3(4.0f64, 6.0f64, 15.0f64) // delta = (3, 4, 12), exact length = 13.0
+    line_slow_ends := spline.cubic_bezier(p0, p0, p3, p3)
+    expect(near(line_slow_ends.arc_length(), 13.0f64, tol))
+    for i in 0usize..14usize {
+        d := f64(i)
+        match line_slow_ends.param_at_distance(d) {
+            Ok(t_param) => {
+                pos := line_slow_ends.position(t_param)
+                want := p0.add(p3.subtract(p0).scale(d / 13.0f64))
+                expect(near3(pos, want, 0.000000001f64))
+            }
+            Err(e) => expect(false)
+        }
+    }
+
+    // General curved Bezier single-segment inversion roundtrip
+    total := b.arc_length()
+    for i in 0usize..9usize {
+        d := total * (f64(i) / 8.0f64)
+        match b.param_at_distance(d) {
+            Ok(t_param) => {
+                got_d := b.arc_length_interval(0.0f64, t_param)
+                expect(near(got_d, d, 0.000000001f64))
+            }
+            Err(e) => expect(false)
+        }
+    }
+    report("bezier_core", true)
+}
+
+func test_bezier_degenerate_and_extreme() {
+    tol := 0.000000000001f64
+    p := v3(2.0f64, -3.0f64, 5.0f64)
+
+    // 1. Wholly collapsed segment
+    col := spline.cubic_bezier(p, p, p, p)
+    expect(col.is_degenerate())
+    expect(near3(col.position(0.5f64), p, 0.0f64))
+    expect(near3(col.derivative(0.5f64), v3(0.0f64, 0.0f64, 0.0f64), 0.0f64))
+    expect(col.arc_length() == 0.0f64)
+    match col.tangent(0.5f64) {
+        Some(v) => expect(false)
+        None => {}
+    }
+    match col.param_at_distance(5.0f64) {
+        Ok(t_param) => expect(t_param == 0.0f64)
+        Err(e) => expect(false)
+    }
+
+    // 2. Coincident start handle (p0 == p1 != p2): L'Hopital limiting tangent at t = 0
+    s1 := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(0.0f64, 3.0f64, 4.0f64),
+        v3(5.0f64, 3.0f64, 4.0f64)
+    )
+    match s1.tangent(0.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.0f64, 0.6f64, 0.8f64), tol))
+        None => expect(false)
+    }
+    match s1.tangent(0.0000000000000001f64) {
+        Some(tan) => expect(near3(tan, v3(0.0f64, 0.6f64, 0.8f64), 0.000001f64))
+        None => expect(false)
+    }
+
+    // 3. Three coincident start points (p0 == p1 == p2 != p3)
+    s2 := spline.cubic_bezier(
+        v3(1.0f64, 1.0f64, 1.0f64),
+        v3(1.0f64, 1.0f64, 1.0f64),
+        v3(1.0f64, 1.0f64, 1.0f64),
+        v3(1.0f64, 1.0f64, 5.0f64)
+    )
+    match s2.tangent(0.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.0f64, 0.0f64, 1.0f64), tol))
+        None => expect(false)
+    }
+    expect(near(s2.arc_length(), 4.0f64, tol))
+
+    // 4. Coincident end handle (p2 == p3 != p1) and three coincident end points
+    s3 := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(3.0f64, 4.0f64, 0.0f64),
+        v3(6.0f64, 8.0f64, 0.0f64),
+        v3(6.0f64, 8.0f64, 0.0f64)
+    )
+    match s3.tangent(1.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.6f64, 0.8f64, 0.0f64), tol))
+        None => expect(false)
+    }
+    s4 := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(0.0f64, -7.0f64, 0.0f64),
+        v3(0.0f64, -7.0f64, 0.0f64),
+        v3(0.0f64, -7.0f64, 0.0f64)
+    )
+    match s4.tangent(1.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.0f64, -1.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+
+    // 5. Interior stationary inflection: B(t) = 0.5 + 4*(t - 0.5)^3 along +X
+    inflect := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(1.0f64, 0.0f64, 0.0f64),
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(1.0f64, 0.0f64, 0.0f64)
+    )
+    match inflect.tangent(0.5f64) {
+        Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+    expect(near(inflect.arc_length(), 1.0f64, tol))
+
+    // 6. Interior cusp: B'(0.5) == 0, B''(0.5) != 0 -> tangent is None, length > 0
+    cusp := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(1.0f64, 1.0f64, 0.0f64),
+        v3(0.0f64, 1.0f64, 0.0f64),
+        v3(1.0f64, 0.0f64, 0.0f64)
+    )
+    match cusp.tangent(0.5f64) {
+        Some(v) => expect(false)
+        None => {}
+    }
+    cusp_len := cusp.arc_length()
+    expect(cusp_len > 1.0f64 && math.is_finite(cusp_len))
+    match cusp.param_at_distance(0.5f64 * cusp_len) {
+        Ok(tm) => expect(near(tm, 0.5f64, 0.0000001f64))
+        Err(e) => expect(false)
+    }
+
+    // 7. Extreme scales: overflow-safe huge and underflow-safe tiny curves
+    big := parsed("1e307")
+    huge_line := spline.cubic_bezier(
+        v3(-big, 0.0f64, 0.0f64),
+        v3(-big, 0.0f64, 0.0f64),
+        v3(big, 0.0f64, 0.0f64),
+        v3(big, 0.0f64, 0.0f64)
+    )
+    match huge_line.tangent(0.5f64) {
+        Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+
+    tiny := parsed("1e-200")
+    tiny_line := spline.cubic_bezier(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(tiny, 0.0f64, 0.0f64),
+        v3(2.0f64 * tiny, 0.0f64, 0.0f64),
+        v3(3.0f64 * tiny, 0.0f64, 0.0f64)
+    )
+    match tiny_line.tangent(0.5f64) {
+        Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+    expect(near(tiny_line.arc_length() / tiny, 3.0f64, tol))
+    report("bezier_degenerate_and_extreme", true)
+}
+
+func test_catmull_rom_centripetal() {
+    tol := 0.000000000001f64
+    p0 := v3(-3.0f64, 1.0f64, 2.0f64)
+    p1 := v3(0.0f64, 0.0f64, 0.0f64)
+    p2 := v3(5.0f64, 2.5f64, -1.5f64)
+    p3 := v3(5.5f64, 6.0f64, 3.0f64)
+    cr := spline.catmull_rom(p0, p1, p2, p3)
+    expect(cr.is_finite())
+    expect(!cr.is_degenerate())
+
+    // Cross-check to_cubic_bezier() against direct Barry-Goldman evaluation
+    for i in 0usize..21usize {
+        u := f64(i) * 0.05f64
+        got := cr.position(u)
+        want := barry_goldman_centripetal(p0, p1, p2, p3, u)
+        expect(near3(got, want, tol))
+    }
+
+    // Exact endpoints and reversal symmetry
+    expect(near3(cr.position(0.0f64), p1, 0.0f64))
+    expect(near3(cr.position(1.0f64), p2, 0.0f64))
+    rev := cr.reversed()
+    expect(near(cr.arc_length(), rev.arc_length(), tol))
+    for i in 0usize..11usize {
+        u := f64(i) * 0.1f64
+        expect(near3(cr.position(u), rev.position(1.0f64 - u), tol))
+        expect(near3(cr.derivative(u), rev.derivative(1.0f64 - u).scale(-1.0f64), tol))
+    }
+
+    // Extreme chord ratio (1e-8 : 100 : 1e-8): centripetal must stay tight with no loops
+    eps := parsed("1e-8")
+    uneven := spline.catmull_rom(
+        v3(0.0f64, eps, 0.0f64),
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(100.0f64, 0.0f64, 0.0f64),
+        v3(100.0f64, eps, 0.0f64)
+    )
+    expect(uneven.arc_length() >= 100.0f64 && uneven.arc_length() < 100.01f64)
+    for i in 0usize..11usize {
+        pos := uneven.position(f64(i) * 0.1f64)
+        expect(pos.x >= -0.000001f64 && pos.x <= 100.000001f64)
+        expect(math.abs(pos.y) < 0.01f64)
+    }
+
+    // Tiny scale (1e-200): division-free centripetal formula preserves full precision
+    tiny := parsed("1e-200")
+    cr_tiny := spline.catmull_rom(
+        v3(0.0f64, 0.0f64, 0.0f64),
+        v3(tiny, 0.0f64, 0.0f64),
+        v3(2.0f64 * tiny, 0.0f64, 0.0f64),
+        v3(3.0f64 * tiny, 0.0f64, 0.0f64)
+    )
+    expect(near(cr_tiny.arc_length() / tiny, 1.0f64, tol))
+    match cr_tiny.tangent(0.5f64) {
+        Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+
+    // Degenerate Catmull-Rom configurations
+    // a) Collapsed span p1 == p2
+    d_col := spline.catmull_rom(v3(0.0f64, 0.0f64, 0.0f64), v3(2.0f64, 2.0f64, 2.0f64), v3(2.0f64, 2.0f64, 2.0f64), v3(5.0f64, 0.0f64, 0.0f64))
+    expect(d_col.is_degenerate())
+    expect(d_col.arc_length() == 0.0f64)
+    expect(near3(d_col.position(0.3f64), v3(2.0f64, 2.0f64, 2.0f64), 0.0f64))
+    match d_col.tangent(0.3f64) {
+        Some(v) => expect(false)
+        None => {}
+    }
+
+    // b) Coincident outer controls p0 == p1 and p2 == p3
+    d_outer := spline.catmull_rom(v3(1.0f64, 0.0f64, 0.0f64), v3(1.0f64, 0.0f64, 0.0f64), v3(4.0f64, 4.0f64, 0.0f64), v3(4.0f64, 4.0f64, 0.0f64))
+    expect(near(d_outer.arc_length(), 5.0f64, tol))
+    match d_outer.tangent(0.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.6f64, 0.8f64, 0.0f64), tol))
+        None => expect(false)
+    }
+    match d_outer.tangent(1.0f64) {
+        Some(tan) => expect(near3(tan, v3(0.6f64, 0.8f64, 0.0f64), tol))
+        None => expect(false)
+    }
+
+    // c) 180-degree hairpin p0 == p2
+    hairpin := spline.catmull_rom(v3(4.0f64, 0.0f64, 0.0f64), v3(0.0f64, 0.0f64, 0.0f64), v3(4.0f64, 0.0f64, 0.0f64), v3(8.0f64, 0.0f64, 0.0f64))
+    expect(near(hairpin.arc_length(), 4.0f64, tol))
+    match hairpin.tangent(0.0f64) {
+        Some(tan) => expect(near3(tan, v3(1.0f64, 0.0f64, 0.0f64), tol))
+        None => expect(false)
+    }
+
+    // Single-segment Catmull-Rom inversion
+    cr_len := cr.arc_length()
+    match cr.param_at_distance(0.4f64 * cr_len) {
+        Ok(t_param) => expect(near(cr.arc_length_interval(0.0f64, t_param), 0.4f64 * cr_len, 0.000000001f64))
+        Err(e) => expect(false)
+    }
+    report("catmull_rom_centripetal", true)
+}
+
+func test_wrapping_and_nonfinite() {
+    tol := 0.000000000001f64
+    expect(near(spline.wrap_distance(12.5f64, 10.0f64), 2.5f64, tol))
+    expect(near(spline.wrap_distance(-2.5f64, 10.0f64), 7.5f64, tol))
+    expect(spline.wrap_distance(100000000000000000000.0f64, 3.0f64) == 1.0f64)
+    expect(spline.wrap_distance(-100000000000000000000.0f64, 3.0f64) == 2.0f64)
+    expect(spline.wrap_distance(10.0f64, 10.0f64) == 0.0f64)
+    expect(spline.wrap_distance(-0.00000000000000000001f64, 1.0f64) == 0.0f64)
+    expect(spline.wrap_distance(5.0f64, 0.0f64) == 0.0f64)
+    expect(near(spline.wrap_fraction(2.25f64), 0.25f64, tol))
+    expect(near(spline.wrap_fraction(-0.25f64), 0.75f64, tol))
+    expect(spline.wrap_fraction(-0.00000000000000000001f64) == 0.0f64)
+
+    nan := 0.0f64 / 0.0f64
+    inf := 1.0f64 / 0.0f64
+    expect(math.is_nan(spline.wrap_distance(nan, 1.0f64)))
+    expect(math.is_nan(spline.wrap_distance(inf, 1.0f64)))
+    expect(math.is_nan(spline.wrap_fraction(nan)))
+    expect(math.is_nan(spline.wrap_fraction(-inf)))
+
+    bad_bez := spline.cubic_bezier(v3(nan, 0.0f64, 0.0f64), v3(1.0f64, 0.0f64, 0.0f64), v3(2.0f64, 0.0f64, 0.0f64), v3(3.0f64, 0.0f64, 0.0f64))
+    expect(!bad_bez.is_finite())
+    expect(math.is_nan(bad_bez.arc_length()))
+    match bad_bez.tangent(0.5f64) {
+        Some(v) => expect(false)
+        None => {}
+    }
+    match bad_bez.param_at_distance(0.5f64) {
+        Ok(v) => expect(false)
+        Err(e) => {
+            match e {
+                NonFinite => {}
+                _ => expect(false)
+            }
+        }
+    }
+
+    bad_cr := spline.catmull_rom(v3(0.0f64, 0.0f64, 0.0f64), v3(inf, 0.0f64, 0.0f64), v3(2.0f64, 0.0f64, 0.0f64), v3(3.0f64, 0.0f64, 0.0f64))
+    match bad_cr.to_cubic_bezier() {
+        Ok(v) => expect(false)
+        Err(e) => {
+            match e {
+                NonFinite => {}
+                _ => expect(false)
+            }
+        }
+    }
+
+    // arc_table_len zero and overflow checks
+    match spline.arc_table_len(0usize, 8usize) {
+        Some(n) => expect(false)
+        None => {}
+    }
+    match spline.arc_table_len(4usize, 0usize) {
+        Some(n) => expect(false)
+        None => {}
+    }
+    match spline.arc_table_len(4usize, 16usize) {
+        Some(n) => expect(n == 65usize)
+        None => expect(false)
+    }
+    report("wrapping_and_nonfinite", true)
+}
+
+func main() -> i32 {
+    test_bezier_core()
+    test_bezier_degenerate_and_extreme()
+    test_catmull_rom_centripetal()
+    test_wrapping_and_nonfinite()
+    return 0i32
+}

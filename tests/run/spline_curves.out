@@ -1,0 +1,4 @@
+bezier_core true
+bezier_degenerate_and_extreme true
+catmull_rom_centripetal true
+wrapping_and_nonfinite true

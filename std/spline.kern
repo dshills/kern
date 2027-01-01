@@ -1,0 +1,1636 @@
+// std/spline: pure-Kern, allocation-free 3D cubic Bezier and centripetal
+// Catmull-Rom splines, tangent evaluation, arc-length lookup, constant-speed
+// sampling with caller-owned memory, and camera framing helpers.
+// Imported with `import "std/spline"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic with no `unsafe` blocks, no heap
+// allocations, no traps, and no hosted runtime entries. It runs identically
+// in the interpreter, native builds, freestanding environments, and Wasm
+// (`wasm32` and `wasm64`).
+//
+// Conventions and reuse:
+//   - Reuses `std/geometry.Vec3` and `std/geometry.Transform` for all 3D
+//     points, derivatives, tangents, and right-handed camera poses, and
+//     delegates clamped scalar cubic Bezier evaluation to `std/animation`
+//     instead of duplicating scalar easing or interpolation.
+//   - Centripetal Catmull-Rom uses knot exponent alpha = 0.5 (`dt = sqrt(|dP|)`),
+//     which eliminates loops and cusps on unevenly spaced waypoints. Each
+//     segment converts algebraically to an equivalent `CubicBezier` using the
+//     endpoint tangent identity:
+//         M1 = (dt0 / (dt0 + dt1)) * d12 * (u01 + u12)
+//         M2 = (dt2 / (dt1 + dt2)) * d12 * (u12 + u23)
+//     so coincident outer controls (`p0 == p1` or `p2 == p3`) approach zero
+//     endpoint derivative smoothly without `0 / 0`, and collapsed spans
+//     (`p1 == p2`) yield exact constant segments of length `0.0`.
+//   - Open multi-waypoint Catmull-Rom paths synthesize reflected natural
+//     phantom endpoints (`2 * W[0] - W[1]` and `2 * W[n-1] - W[n-2]`), so
+//     evenly spaced collinear waypoints give constant-speed straight lines.
+//     Closed paths wrap cyclically across `W[n-1] -> W[0]` with unit
+//     tangent continuity at regular joins, including the seam.
+//   - `CubicBezier.tangent(t)` uses L'Hopital limiting derivatives when
+//     handles coincide with endpoints (`p0 == p1`, `p2 == p3`,
+//     `p0 == p1 == p2`, `p1 == p2 == p3`) or at stationary inflections
+//     (`B' == 0, B'' == 0, B''' != 0`), returning `None` only when no unique
+//     forward tangent exists (collapsed curve, interior cusp, or non-finite).
+//   - Multi-segment arc-length tables live in caller-owned `[]f64` buffers of
+//     length `arc_table_len(segment_count, steps_per_segment)`. Table lookups
+//     run in O(log M) and skip leading, interior, and trailing zero-length
+//     degenerate segments cleanly; path sampling refines within the bracketed
+//     cell via safeguarded Newton-Raphson with bisection fallback.
+module spline
+
+import "std/animation"
+import "std/geometry"
+import "std/math"
+
+// Error reports why a fallible spline operation failed.
+union Error {
+    TooFewPoints         // fewer than 2 waypoints, empty segment slice, or invalid Bezier chain length
+    InvalidSubdivisions  // steps_per_segment == 0 or table length overflows usize
+    BufferTooSmall       // caller-owned output slice is shorter than required
+    TableMismatch        // ArcTable metadata or table buffer is inconsistent, truncated, non-monotonic, or corrupt
+    IndexOutOfBounds     // segment index >= segment_count
+    NonFinite            // NaN or +/-Infinity in an input or computed result
+    Degenerate           // zero or collinear vectors where a non-degenerate direction/frame is required
+}
+
+// 8-point Gauss-Legendre quadrature nodes and weights on [-1, 1]
+// (4 symmetric pairs +/-x_k with weight w_k). Integrates polynomials up to
+// degree 15 exactly.
+const gl8_x0: f64 = 0.18343464249564980493947614236018f64
+const gl8_w0: f64 = 0.36268378337836198296515044927720f64
+const gl8_x1: f64 = 0.52553240991632898581773904918925f64
+const gl8_w1: f64 = 0.31370664587788728733796220198660f64
+const gl8_x2: f64 = 0.79666647741362673959155393647583f64
+const gl8_w2: f64 = 0.22238103445337447054435599442624f64
+const gl8_x3: f64 = 0.96028985649753623168356086856947f64
+const gl8_w3: f64 = 0.10122853629037625915253135430996f64
+
+const endpoint_lim_tol: f64 = 0.000000000001f64
+const newton_dist_rel_tol: f64 = 0.000000000001f64
+const newton_param_rel_tol: f64 = 0.00000000000001f64
+const newton_max_iters: usize = 32usize
+const transport_antiparallel_tol: f64 = 0.000000000001f64
+
+// ---- Internal vector helpers ----
+
+func vec3_zero() -> geometry.Vec3 {
+    return geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+}
+
+func vec3_nan() -> geometry.Vec3 {
+    q := 0.0f64 / 0.0f64
+    return geometry.vec3(q, q, q)
+}
+
+func vec3_is_finite(v: geometry.Vec3) -> bool {
+    return math.is_finite(v.x) && math.is_finite(v.y) && math.is_finite(v.z)
+}
+
+func vec3_negate(v: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(-v.x, -v.y, -v.z)
+}
+
+func vec3_lerp(a: geometry.Vec3, b: geometry.Vec3, t: f64) -> geometry.Vec3 {
+    return geometry.vec3(
+        math.lerp(a.x, b.x, t),
+        math.lerp(a.y, b.y, t),
+        math.lerp(a.z, b.z, t)
+    )
+}
+
+func vec3_eq(a: geometry.Vec3, b: geometry.Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+func bezier_peak(b: CubicBezier) -> f64 {
+    m0 := math.max(b.p0.largest(), b.p1.largest())
+    m1 := math.max(b.p2.largest(), b.p3.largest())
+    return math.max(m0, m1)
+}
+
+// bezier_scaled_diffs computes first differences (p1-p0, p2-p1, p3-p2)
+// rescaled by `scale` (either 1.0 or 0.0625) so finite extreme coordinates
+// never spuriously overflow during subtraction or derivative scaling.
+struct ScaledDiffs {
+    d0: geometry.Vec3
+    d1: geometry.Vec3
+    d2: geometry.Vec3
+    inv_scale: f64
+}
+
+func bezier_diffs(b: CubicBezier) -> ScaledDiffs {
+    peak := bezier_peak(b)
+    if math.is_finite(peak) && !math.is_finite(16.0f64 * peak) {
+        s := 0.0625f64
+        q0 := b.p0.scale(s)
+        q1 := b.p1.scale(s)
+        q2 := b.p2.scale(s)
+        q3 := b.p3.scale(s)
+        return ScaledDiffs {
+            d0: q1.subtract(q0),
+            d1: q2.subtract(q1),
+            d2: q3.subtract(q2),
+            inv_scale: 16.0f64
+        }
+    }
+    return ScaledDiffs {
+        d0: b.p1.subtract(b.p0),
+        d1: b.p2.subtract(b.p1),
+        d2: b.p3.subtract(b.p2),
+        inv_scale: 1.0f64
+    }
+}
+
+// ---- Core public types ----
+
+// CubicBezier is a 3D cubic Bezier segment defined by four `geometry.Vec3`
+// control points `(p0, p1, p2, p3)` over `t in [0.0, 1.0]`.
+struct CubicBezier {
+    p0: geometry.Vec3
+    p1: geometry.Vec3
+    p2: geometry.Vec3
+    p3: geometry.Vec3
+}
+
+// SplitBezier holds the two halves produced by `CubicBezier.split(t)`.
+struct SplitBezier {
+    left: CubicBezier
+    right: CubicBezier
+}
+
+// CatmullRom is a 3D centripetal Catmull-Rom segment (alpha = 0.5) over four
+// control points `(p0, p1, p2, p3)`. It interpolates from `p1` (at `t = 0.0`)
+// to `p2` (at `t = 1.0`) using `p0` and `p3` to shape the endpoint tangents.
+struct CatmullRom {
+    p0: geometry.Vec3
+    p1: geometry.Vec3
+    p2: geometry.Vec3
+    p3: geometry.Vec3
+}
+
+// CurveSample holds the position, parametric first derivative `dP/dt`, and
+// unit forward tangent evaluated at a parameter on a segment or path.
+struct CurveSample {
+    position: geometry.Vec3
+    derivative: geometry.Vec3
+    tangent: Option[geometry.Vec3]
+}
+
+// PathParam identifies a point along a multi-segment path: `segment` in
+// `0..segment_count`, local segment parameter `t` in `[0.0, 1.0]`, global
+// normalized parameter `u = (segment + t) / segment_count` in `[0.0, 1.0]`,
+// and cumulative arc-length `distance` in `[0.0, total_length]`.
+struct PathParam {
+    segment: usize
+    t: f64
+    u: f64
+    distance: f64
+}
+
+// PathSample holds an arc-length-parameterized sample on a multi-segment path.
+struct PathSample {
+    position: geometry.Vec3
+    derivative: geometry.Vec3
+    tangent: Option[geometry.Vec3]
+    segment: usize
+    t: f64
+    distance: f64
+}
+
+// ArcTable is a lightweight Copy descriptor for a caller-owned `[]f64`
+// cumulative arc-length lookup table populated by
+// `build_bezier_arc_table_into` or `build_catmull_rom_arc_table_into`.
+struct ArcTable {
+    segment_count: usize
+    steps_per_segment: usize
+    total_length: f64
+}
+
+// cubic_bezier constructs a 3D cubic Bezier segment.
+func cubic_bezier(p0: geometry.Vec3, p1: geometry.Vec3, p2: geometry.Vec3, p3: geometry.Vec3) -> CubicBezier {
+    return CubicBezier { p0: p0, p1: p1, p2: p2, p3: p3 }
+}
+
+// catmull_rom constructs a 3D centripetal Catmull-Rom segment (alpha = 0.5).
+func catmull_rom(p0: geometry.Vec3, p1: geometry.Vec3, p2: geometry.Vec3, p3: geometry.Vec3) -> CatmullRom {
+    return CatmullRom { p0: p0, p1: p1, p2: p2, p3: p3 }
+}
+
+// arc_table_len returns the required caller-owned `[]f64` buffer length
+// (`segment_count * steps_per_segment + 1`) for an `ArcTable`, or `None` when
+// either count is zero or the product overflows `usize`.
+func arc_table_len(segment_count: usize, steps_per_segment: usize) -> Option[usize] {
+    if segment_count == 0usize || steps_per_segment == 0usize { return None }
+    match checked_mul(segment_count, steps_per_segment) {
+        Some(total_steps) => return checked_add(total_steps, 1usize)
+        None => return None
+    }
+}
+
+// wrap_distance wraps a finite arc-length `distance` periodically into
+// `[0.0, total_length)` for looping camera paths. Returns `0.0` when
+// `total_length <= 0.0`, and `NaN` when either argument is non-finite.
+func wrap_distance(distance: f64, total_length: f64) -> f64 {
+    if !math.is_finite(distance) || !math.is_finite(total_length) {
+        return (distance - distance) + (total_length - total_length)
+    }
+    if total_length <= 0.0f64 { return 0.0f64 }
+    // Subtract binary multiples of the period. Forming a quotient first
+    // can discard the remainder or overflow for a very short path.
+    r := math.abs(distance)
+    span := total_length
+    while span + span <= r { span = span + span }
+    while true {
+        if r >= span { r = r - span }
+        if span == total_length { break }
+        span = span * 0.5f64
+    }
+    if r == 0.0f64 { return 0.0f64 }
+    if distance < 0.0f64 { r = total_length - r }
+    if r >= total_length { return 0.0f64 }
+    return r
+}
+
+// wrap_fraction wraps a finite normalized parameter `u` periodically into
+// `[0.0, 1.0)` for looping camera paths. Returns `NaN` for non-finite `u`.
+func wrap_fraction(u: f64) -> f64 {
+    if !math.is_finite(u) { return u - u }
+    r := u - math.floor(u)
+    if r < 0.0f64 || r >= 1.0f64 || r == 0.0f64 { return 0.0f64 }
+    return r
+}
+
+// ---- Quadrature helpers ----
+
+func gl8_panel(b: CubicBezier, a: f64, c: f64) -> f64 {
+    mid := 0.5f64 * (a + c)
+    half := 0.5f64 * (c - a)
+    if half <= 0.0f64 { return 0.0f64 }
+    s0 := b.speed(mid - half * gl8_x0) + b.speed(mid + half * gl8_x0)
+    s1 := b.speed(mid - half * gl8_x1) + b.speed(mid + half * gl8_x1)
+    s2 := b.speed(mid - half * gl8_x2) + b.speed(mid + half * gl8_x2)
+    s3 := b.speed(mid - half * gl8_x3) + b.speed(mid + half * gl8_x3)
+    return half * (gl8_w0 * s0 + gl8_w1 * s1 + gl8_w2 * s2 + gl8_w3 * s3)
+}
+
+func quad_panels_for_span(span: f64) -> usize {
+    if span <= 0.0625f64 { return 1usize }
+    if span <= 0.125f64 { return 2usize }
+    if span <= 0.25f64 { return 4usize }
+    if span <= 0.5f64 { return 8usize }
+    return 16usize
+}
+
+func gl8_composite(b: CubicBezier, a: f64, c: f64, panels: usize) -> f64 {
+    if c <= a { return 0.0f64 }
+    if panels <= 1usize { return gl8_panel(b, a, c) }
+    var sum: f64 = 0.0f64
+    var comp: f64 = 0.0f64
+    span := c - a
+    inv_p := 1.0f64 / f64(panels)
+    var prev_t: f64 = a
+    for i in 0usize..panels {
+        var next_t: f64 = c
+        if i + 1usize < panels {
+            next_t = a + span * (f64(i + 1usize) * inv_p)
+        }
+        seg_len := gl8_panel(b, prev_t, next_t)
+        t_sum := sum + seg_len
+        if math.abs(sum) >= math.abs(seg_len) {
+            comp = comp + ((sum - t_sum) + seg_len)
+        } else {
+            comp = comp + ((seg_len - t_sum) + sum)
+        }
+        sum = t_sum
+        prev_t = next_t
+    }
+    res := sum + comp
+    if res < 0.0f64 { return 0.0f64 }
+    return res
+}
+
+// refine_segment_param solves `gl8_composite(seg, t0, t, panels) == target`
+// for `t in [t0, t1]` using safeguarded Newton-Raphson with bisection fallback.
+func refine_segment_param(
+    seg: CubicBezier,
+    t0: f64,
+    t1: f64,
+    frac: f64,
+    panels: usize
+) -> f64 {
+    if frac <= 0.0f64 { return t0 }
+    if frac >= 1.0f64 { return t1 }
+    actual_len := gl8_composite(seg, t0, t1, panels)
+    if !math.is_finite(actual_len) || actual_len <= 0.0f64 {
+        return math.lerp(t0, t1, frac)
+    }
+    target := frac * actual_len
+    dist_tol := newton_dist_rel_tol * actual_len
+    param_tol := newton_param_rel_tol * (t1 - t0)
+    var lo: f64 = t0
+    var hi: f64 = t1
+    var t: f64 = math.lerp(t0, t1, frac)
+    for iter in 0usize..newton_max_iters {
+        cur := gl8_composite(seg, t0, t, panels)
+        err := cur - target
+        if math.abs(err) <= dist_tol || (hi - lo) <= param_tol {
+            break
+        }
+        if err < 0.0f64 {
+            lo = t
+        } else {
+            hi = t
+        }
+        spd := seg.speed(t)
+        var next_t: f64 = 0.5f64 * (lo + hi)
+        if spd > 0.0f64 && math.is_finite(spd) {
+            cand := t - err / spd
+            if math.is_finite(cand) && cand > lo && cand < hi {
+                next_t = cand
+            }
+        }
+        t = next_t
+    }
+    return math.clamp(t, t0, t1)
+}
+
+// ---- CubicBezier implementation ----
+
+impl CubicBezier {
+    // is_finite reports whether all four control points have finite coordinates.
+    func is_finite(view self) -> bool {
+        return vec3_is_finite(self.p0) && vec3_is_finite(self.p1) &&
+            vec3_is_finite(self.p2) && vec3_is_finite(self.p3)
+    }
+
+    // is_degenerate reports whether all four control points are identical
+    // (a zero-length curve collapsed to a single point).
+    func is_degenerate(view self) -> bool {
+        return vec3_eq(self.p0, self.p1) && vec3_eq(self.p1, self.p2) && vec3_eq(self.p2, self.p3)
+    }
+
+    // position evaluates the 3D cubic Bezier curve at clamped `t in [0.0, 1.0]`,
+    // reusing `std/animation.cubic_bezier` per axis. Returns exact `p0` at
+    // `t <= 0.0` and exact `p3` at `t >= 1.0`.
+    func position(view self, t: f64) -> geometry.Vec3 {
+        return geometry.vec3(
+            animation.cubic_bezier(self.p0.x, self.p1.x, self.p2.x, self.p3.x, t),
+            animation.cubic_bezier(self.p0.y, self.p1.y, self.p2.y, self.p3.y, t),
+            animation.cubic_bezier(self.p0.z, self.p1.z, self.p2.z, self.p3.z, t)
+        )
+    }
+
+    // derivative evaluates the first parametric derivative `B'(u)` at clamped
+    // `u in [0.0, 1.0]`. Rescales extreme finite controls to avoid spurious
+    // intermediate overflow.
+    func derivative(view self, t: f64) -> geometry.Vec3 {
+        u := animation.clamp_unit(t)
+        if math.is_nan(u) { return vec3_nan() }
+        if !self.is_finite() { return vec3_nan() }
+        if self.is_degenerate() { return vec3_zero() }
+        sd := bezier_diffs(self)
+        a0 := vec3_lerp(sd.d0, sd.d1, u)
+        a1 := vec3_lerp(sd.d1, sd.d2, u)
+        q := vec3_lerp(a0, a1, u)
+        return q.scale(3.0f64 * sd.inv_scale)
+    }
+
+    // second_derivative evaluates `B''(u)` at clamped `u in [0.0, 1.0]`.
+    func second_derivative(view self, t: f64) -> geometry.Vec3 {
+        u := animation.clamp_unit(t)
+        if math.is_nan(u) { return vec3_nan() }
+        if !self.is_finite() { return vec3_nan() }
+        if self.is_degenerate() { return vec3_zero() }
+        sd := bezier_diffs(self)
+        dd0 := sd.d1.subtract(sd.d0)
+        dd1 := sd.d2.subtract(sd.d1)
+        return vec3_lerp(dd0, dd1, u).scale(6.0f64 * sd.inv_scale)
+    }
+
+    // speed is the parametric speed `|B'(u)|` at clamped `u in [0.0, 1.0]`.
+    func speed(view self, t: f64) -> f64 {
+        u := animation.clamp_unit(t)
+        if math.is_nan(u) { return u }
+        if !self.is_finite() { return 0.0f64 / 0.0f64 }
+        if self.is_degenerate() { return 0.0f64 }
+        sd := bezier_diffs(self)
+        a0 := vec3_lerp(sd.d0, sd.d1, u)
+        a1 := vec3_lerp(sd.d1, sd.d2, u)
+        q := vec3_lerp(a0, a1, u)
+        return (3.0f64 * sd.inv_scale) * q.length()
+    }
+
+    // tangent returns the unit forward tangent at clamped `u in [0.0, 1.0]`.
+    // When `B'(u)` vanishes at an endpoint due to coincident handles
+    // (`p0 == p1` or `p2 == p3`), falls back to the L'Hopital limiting
+    // derivatives (`B''` / `B'''`) with the correct forward sign. At interior
+    // stationary inflections (`B' == 0, B'' == 0, B''' != 0`), returns the
+    // unit direction of `B'''`. Returns `None` for collapsed curves, interior
+    // cusps (`B' == 0, B'' != 0` with `0 < u < 1`), or non-finite inputs.
+    func tangent(view self, t: f64) -> Option[geometry.Vec3] {
+        u := animation.clamp_unit(t)
+        if math.is_nan(u) || !self.is_finite() || self.is_degenerate() { return None }
+        sd := bezier_diffs(self)
+        a0 := vec3_lerp(sd.d0, sd.d1, u)
+        a1 := vec3_lerp(sd.d1, sd.d2, u)
+        d1 := vec3_lerp(a0, a1, u)
+        // Guard against tiny cancellation residuals at exact endpoints when
+        // handles coincide, while still preserving valid tiny curves.
+        scale_ref := math.max(sd.d0.largest(), math.max(sd.d1.largest(), sd.d2.largest()))
+        if scale_ref == 0.0f64 { return None }
+        if d1.largest() > 0.0f64 {
+            // Check whether d1 is genuinely nonzero vs rounding noise at a
+            // stationary point.
+            if d1.largest() > scale_ref * 0.000000000000001f64 {
+                return d1.normalized()
+            }
+            // Near an interior stationary point, distinguish a stationary
+            // inflection (B'' == 0, B''' != 0) from a cusp (B'' != 0).
+            if u > endpoint_lim_tol && u < 1.0f64 - endpoint_lim_tol {
+                dd0 := sd.d1.subtract(sd.d0)
+                dd1 := sd.d2.subtract(sd.d1)
+                d2 := vec3_lerp(dd0, dd1, u)
+                d3 := dd1.subtract(dd0)
+                if d2.largest() <= scale_ref * 0.00000000000001f64 && d3.largest() > 0.0f64 {
+                    return d3.normalized()
+                }
+                return None
+            }
+        }
+        // Start endpoint L'Hopital fallback (u -> 0+):
+        // B(u) - p0 = 3u*d0 + 3u^2*(d1 - d0) + u^3*(d2 - 2*d1 + d0).
+        if u <= endpoint_lim_tol {
+            match sd.d0.normalized() {
+                Some(dir) => return Some(dir)
+                None => {}
+            }
+            match sd.d1.normalized() {
+                Some(dir) => return Some(dir)
+                None => {}
+            }
+            return sd.d2.normalized()
+        }
+        // End endpoint L'Hopital fallback (u -> 1-):
+        // B(1) - B(u) = 3s*d2 + 3s^2*(d1 - d2) + s^3*(d0 - 2*d1 + d2), s = 1-u.
+        if u >= 1.0f64 - endpoint_lim_tol {
+            match sd.d2.normalized() {
+                Some(dir) => return Some(dir)
+                None => {}
+            }
+            match sd.d1.normalized() {
+                Some(dir) => return Some(dir)
+                None => {}
+            }
+            return sd.d0.normalized()
+        }
+        // Interior stationary point: unique two-sided tangent exists iff
+        // B''(u) == 0 and B''' != 0 (stationary inflection).
+        dd0 := sd.d1.subtract(sd.d0)
+        dd1 := sd.d2.subtract(sd.d1)
+        d2 := vec3_lerp(dd0, dd1, u)
+        if d2.largest() <= scale_ref * 0.00000000000001f64 {
+            return dd1.subtract(dd0).normalized()
+        }
+        return None
+    }
+
+    // sample evaluates position, derivative, and unit tangent together at `t`.
+    func sample(view self, t: f64) -> CurveSample {
+        return CurveSample {
+            position: self.position(t),
+            derivative: self.derivative(t),
+            tangent: self.tangent(t)
+        }
+    }
+
+    // reversed returns the same geometric curve traversed from `p3` to `p0`.
+    func reversed(view self) -> CubicBezier {
+        return CubicBezier { p0: self.p3, p1: self.p2, p2: self.p1, p3: self.p0 }
+    }
+
+    // split subdivides the cubic Bezier at clamped `u in [0.0, 1.0]` using
+    // de Casteljau's algorithm. `left.p3 == right.p0 == self.position(u)`.
+    func split(view self, t: f64) -> SplitBezier {
+        u := animation.clamp_unit(t)
+        if math.is_nan(u) {
+            nv := vec3_nan()
+            nb := cubic_bezier(nv, nv, nv, nv)
+            return SplitBezier { left: nb, right: nb }
+        }
+        if u == 0.0f64 {
+            return SplitBezier {
+                left: cubic_bezier(self.p0, self.p0, self.p0, self.p0),
+                right: self
+            }
+        }
+        if u == 1.0f64 {
+            return SplitBezier {
+                left: self,
+                right: cubic_bezier(self.p3, self.p3, self.p3, self.p3)
+            }
+        }
+        q0 := vec3_lerp(self.p0, self.p1, u)
+        q1 := vec3_lerp(self.p1, self.p2, u)
+        q2 := vec3_lerp(self.p2, self.p3, u)
+        r0 := vec3_lerp(q0, q1, u)
+        r1 := vec3_lerp(q1, q2, u)
+        mid := vec3_lerp(r0, r1, u)
+        return SplitBezier {
+            left: cubic_bezier(self.p0, q0, r0, mid),
+            right: cubic_bezier(mid, r1, q2, self.p3)
+        }
+    }
+
+    // arc_length_interval integrates `|B'(u)|` over `[clamp(a), clamp(b)]`
+    // using composite 8-point Gauss-Legendre quadrature. Returns `0.0` when
+    // `a >= b` or the segment is collapsed, and `NaN` when inputs are non-finite.
+    func arc_length_interval(view self, a: f64, b: f64) -> f64 {
+        if math.is_nan(a) || math.is_nan(b) { return a + b }
+        if !self.is_finite() { return 0.0f64 / 0.0f64 }
+        ua := animation.clamp_unit(a)
+        ub := animation.clamp_unit(b)
+        if ub <= ua || self.is_degenerate() { return 0.0f64 }
+        panels := quad_panels_for_span(ub - ua)
+        return gl8_composite(self, ua, ub, panels)
+    }
+
+    // arc_length returns the total arc length of the segment over `[0.0, 1.0]`.
+    func arc_length(view self) -> f64 {
+        return self.arc_length_interval(0.0f64, 1.0f64)
+    }
+
+    // param_at_distance solves for the parameter `t in [0.0, 1.0]` whose arc
+    // length from `0.0` equals clamped `distance`, without needing an
+    // `ArcTable`. Returns `0.0` on a zero-length segment.
+    func param_at_distance(view self, distance: f64) -> Result[f64, Error] {
+        if !self.is_finite() || !math.is_finite(distance) {
+            return Err(Error.NonFinite)
+        }
+        if distance <= 0.0f64 || self.is_degenerate() { return Ok(0.0f64) }
+        total := gl8_composite(self, 0.0f64, 1.0f64, 16usize)
+        if !math.is_finite(total) { return Err(Error.NonFinite) }
+        if total <= 0.0f64 { return Ok(0.0f64) }
+        if distance >= total { return Ok(1.0f64) }
+        frac := distance / total
+        return Ok(refine_segment_param(self, 0.0f64, 1.0f64, frac, 16usize))
+    }
+}
+
+// ---- Centripetal CatmullRom implementation ----
+
+impl CatmullRom {
+    // is_finite reports whether all four control points have finite coordinates.
+    func is_finite(view self) -> bool {
+        return vec3_is_finite(self.p0) && vec3_is_finite(self.p1) &&
+            vec3_is_finite(self.p2) && vec3_is_finite(self.p3)
+    }
+
+    // is_degenerate reports whether the interpolated span is collapsed (`p1 == p2`).
+    func is_degenerate(view self) -> bool {
+        return vec3_eq(self.p1, self.p2)
+    }
+
+    // to_cubic_bezier converts this centripetal Catmull-Rom segment (alpha = 0.5)
+    // into its algebraically identical `CubicBezier` over `u in [0.0, 1.0]`.
+    // Handles all degenerate control coincidences without `0 / 0`:
+    //   - `p1 == p2`: collapsed Bezier at `p1`
+    //   - `p0 == p1`: continuous limit `M1 = 0` (`b1 = p1`)
+    //   - `p2 == p3`: continuous limit `M2 = 0` (`b2 = p2`)
+    func to_cubic_bezier(view self) -> Result[CubicBezier, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        if vec3_eq(self.p1, self.p2) {
+            return Ok(cubic_bezier(self.p1, self.p1, self.p2, self.p2))
+        }
+        v12 := self.p2.subtract(self.p1)
+        d12 := v12.length()
+        if !math.is_finite(d12) { return Err(Error.NonFinite) }
+        var u12: geometry.Vec3 = vec3_zero()
+        match v12.normalized() {
+            Some(dir) => u12 = dir
+            None => return Ok(cubic_bezier(self.p1, self.p1, self.p2, self.p2))
+        }
+        dt1 := sqrt(d12)
+
+        // Start tangent M1 = (dt0 / (dt0 + dt1)) * d12 * (u01 + u12)
+        var m1: geometry.Vec3 = vec3_zero()
+        if !vec3_eq(self.p0, self.p1) {
+            v01 := self.p1.subtract(self.p0)
+            d01 := v01.length()
+            if !math.is_finite(d01) { return Err(Error.NonFinite) }
+            match v01.normalized() {
+                Some(u01) => {
+                    dt0 := sqrt(d01)
+                    w1 := dt0 / (dt0 + dt1)
+                    m1 = u01.add(u12).scale(w1 * d12)
+                }
+                None => {}
+            }
+        }
+
+        // End tangent M2 = (dt2 / (dt1 + dt2)) * d12 * (u12 + u23)
+        var m2: geometry.Vec3 = vec3_zero()
+        if !vec3_eq(self.p2, self.p3) {
+            v23 := self.p3.subtract(self.p2)
+            d23 := v23.length()
+            if !math.is_finite(d23) { return Err(Error.NonFinite) }
+            match v23.normalized() {
+                Some(u23) => {
+                    dt2 := sqrt(d23)
+                    w2 := dt2 / (dt1 + dt2)
+                    m2 = u12.add(u23).scale(w2 * d12)
+                }
+                None => {}
+            }
+        }
+
+        b1 := self.p1.add(m1.over(3.0f64))
+        b2 := self.p2.subtract(m2.over(3.0f64))
+        res := cubic_bezier(self.p1, b1, b2, self.p2)
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        return Ok(res)
+    }
+
+    // position evaluates the centripetal Catmull-Rom segment at clamped `t in [0.0, 1.0]`.
+    func position(view self, t: f64) -> geometry.Vec3 {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.position(t)
+            Err(e) => return vec3_nan()
+        }
+    }
+
+    // derivative evaluates `dP/du` at clamped `u in [0.0, 1.0]`.
+    func derivative(view self, t: f64) -> geometry.Vec3 {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.derivative(t)
+            Err(e) => return vec3_nan()
+        }
+    }
+
+    // second_derivative evaluates `d^2P/du^2` at clamped `u in [0.0, 1.0]`.
+    func second_derivative(view self, t: f64) -> geometry.Vec3 {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.second_derivative(t)
+            Err(e) => return vec3_nan()
+        }
+    }
+
+    // speed is `|dP/du|` at clamped `u in [0.0, 1.0]`.
+    func speed(view self, t: f64) -> f64 {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.speed(t)
+            Err(e) => return 0.0f64 / 0.0f64
+        }
+    }
+
+    // tangent returns the unit forward tangent at clamped `u in [0.0, 1.0]`.
+    func tangent(view self, t: f64) -> Option[geometry.Vec3] {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.tangent(t)
+            Err(e) => return None
+        }
+    }
+
+    // sample evaluates position, derivative, and unit tangent together at `t`.
+    func sample(view self, t: f64) -> CurveSample {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.sample(t)
+            Err(e) => return CurveSample {
+                position: vec3_nan(),
+                derivative: vec3_nan(),
+                tangent: None
+            }
+        }
+    }
+
+    // reversed returns the same geometric segment traversed from `p2` to `p1`.
+    func reversed(view self) -> CatmullRom {
+        return CatmullRom { p0: self.p3, p1: self.p2, p2: self.p1, p3: self.p0 }
+    }
+
+    // arc_length_interval integrates arc length over `[clamp(a), clamp(b)]`.
+    func arc_length_interval(view self, a: f64, b: f64) -> f64 {
+        match self.to_cubic_bezier() {
+            Ok(bez) => return bez.arc_length_interval(a, b)
+            Err(e) => return 0.0f64 / 0.0f64
+        }
+    }
+
+    // arc_length returns the total arc length of the segment over `[0.0, 1.0]`.
+    func arc_length(view self) -> f64 {
+        return self.arc_length_interval(0.0f64, 1.0f64)
+    }
+
+    // param_at_distance solves for the parameter `t in [0.0, 1.0]` at clamped
+    // arc-length `distance` along this segment.
+    func param_at_distance(view self, distance: f64) -> Result[f64, Error] {
+        bez := self.to_cubic_bezier()?
+        return bez.param_at_distance(distance)
+    }
+}
+
+// ---- ArcTable lookup (O(log M), zero-length segment aware) ----
+
+struct TableBracket {
+    cell: usize
+    segment: usize
+    t0: f64
+    t1: f64
+    frac: f64
+    distance: f64
+}
+
+func check_table_header(table: ArcTable, table_buf: view[]f64) -> Result[usize, Error] {
+    var total_steps: usize = 0usize
+    var needed: usize = 0usize
+    if table.segment_count == 0usize || table.steps_per_segment == 0usize {
+        return Err(Error.TableMismatch)
+    }
+    match checked_mul(table.segment_count, table.steps_per_segment) {
+        Some(ts) => total_steps = ts
+        None => return Err(Error.TableMismatch)
+    }
+    match checked_add(total_steps, 1usize) {
+        Some(n) => needed = n
+        None => return Err(Error.TableMismatch)
+    }
+    if len(table_buf) < needed { return Err(Error.TableMismatch) }
+    if !math.is_finite(table.total_length) || table.total_length < 0.0f64 {
+        return Err(Error.TableMismatch)
+    }
+    first := table_buf[0usize]
+    last := table_buf[total_steps]
+    if !math.is_finite(first) || !math.is_finite(last) || first != 0.0f64 || last != table.total_length {
+        return Err(Error.TableMismatch)
+    }
+    return Ok(total_steps)
+}
+
+struct CellBounds {
+    segment: usize
+    t0: f64
+    t1: f64
+}
+
+func cell_bounds(cell: usize, steps_per_segment: usize) -> CellBounds {
+    seg := cell / steps_per_segment
+    step := cell % steps_per_segment
+    t0 := f64(step) / f64(steps_per_segment)
+    var t1: f64 = 1.0f64
+    if step + 1usize < steps_per_segment {
+        t1 = f64(step + 1usize) / f64(steps_per_segment)
+    }
+    return CellBounds { segment: seg, t0: t0, t1: t1 }
+}
+
+// locate_cell maps finite `distance` into the bracketing table cell in
+// O(log M), skipping leading, interior, and trailing zero-length segments
+// whenever `table.total_length > 0.0`.
+func locate_cell(table: ArcTable, table_buf: view[]f64, distance: f64) -> Result[TableBracket, Error] {
+    if !math.is_finite(distance) { return Err(Error.NonFinite) }
+    total_steps := check_table_header(table, table_buf)?
+    total := table.total_length
+    if total == 0.0f64 {
+        cb0 := cell_bounds(0usize, table.steps_per_segment)
+        return Ok(TableBracket {
+            cell: 0usize,
+            segment: 0usize,
+            t0: cb0.t0,
+            t1: cb0.t1,
+            frac: 0.0f64,
+            distance: 0.0f64
+        })
+    }
+
+    s := math.clamp(distance, 0.0f64, total)
+    var cell: usize = 0usize
+    if s <= 0.0f64 {
+        // upper_bound(0.0): smallest index hi in 0..=total_steps with table_buf[hi] > 0.0.
+        // Skips any leading zero-length degenerate segments in O(log M).
+        var lo: usize = 0usize
+        var hi: usize = total_steps + 1usize
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            v := table_buf[mid]
+            if !math.is_finite(v) || v < 0.0f64 || v > total {
+                return Err(Error.TableMismatch)
+            }
+            if v <= 0.0f64 {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0usize || lo > total_steps { return Err(Error.TableMismatch) }
+        cell = lo - 1usize
+    } else {
+        // lower_bound(s): smallest index lo in 0..=total_steps with table_buf[lo] >= s.
+        // Because s > 0 == table_buf[0] and s <= total == table_buf[total_steps],
+        // cell = lo - 1 is guaranteed to satisfy table_buf[cell] < s <= table_buf[cell+1],
+        // skipping all interior and trailing zero-length segments in O(log M).
+        var lo: usize = 0usize
+        var hi: usize = total_steps + 1usize
+        while lo < hi {
+            mid := lo + (hi - lo) / 2usize
+            v := table_buf[mid]
+            if !math.is_finite(v) || v < 0.0f64 || v > total {
+                return Err(Error.TableMismatch)
+            }
+            if v < s {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0usize || lo > total_steps { return Err(Error.TableMismatch) }
+        cell = lo - 1usize
+    }
+
+    s0 := table_buf[cell]
+    s1 := table_buf[cell + 1usize]
+    if !math.is_finite(s0) || !math.is_finite(s1) || s1 < s0 {
+        return Err(Error.TableMismatch)
+    }
+    cb := cell_bounds(cell, table.steps_per_segment)
+    var frac: f64 = 0.0f64
+    if s1 > s0 {
+        frac = animation.clamp_unit((s - s0) / (s1 - s0))
+    }
+    return Ok(TableBracket {
+        cell: cell,
+        segment: cb.segment,
+        t0: cb.t0,
+        t1: cb.t1,
+        frac: frac,
+        distance: s
+    })
+}
+
+impl ArcTable {
+    // entry_count returns the number of entries (`segment_count * steps_per_segment + 1`)
+    // owned by this table, or `None` if invalid.
+    func entry_count(view self) -> Option[usize] {
+        return arc_table_len(self.segment_count, self.steps_per_segment)
+    }
+
+    // validate checks the entire `table_buf` for finiteness, length, zero start,
+    // exact `total_length` end, and non-decreasing monotonicity in O(M).
+    func validate(view self, table_buf: view[]f64) -> Result[(), Error] {
+        total_steps := check_table_header(self, table_buf)?
+        var prev: f64 = 0.0f64
+        for i in 1usize..(total_steps + 1usize) {
+            v := table_buf[i]
+            if !math.is_finite(v) || v < prev {
+                return Err(Error.TableMismatch)
+            }
+            prev = v
+        }
+        return Ok(())
+    }
+
+    // distance_at_approx returns the piecewise-linear arc-length estimate at
+    // `(segment, t)` directly from `table_buf` in O(1) time.
+    func distance_at_approx(view self, table_buf: view[]f64, segment: usize, t: f64) -> Result[f64, Error] {
+        if !math.is_finite(t) { return Err(Error.NonFinite) }
+        check_table_header(self, table_buf)?
+        if segment >= self.segment_count { return Err(Error.IndexOutOfBounds) }
+        u := animation.clamp_unit(t)
+        base := segment * self.steps_per_segment
+        if u <= 0.0f64 {
+            v := table_buf[base]
+            if !math.is_finite(v) { return Err(Error.TableMismatch) }
+            return Ok(v)
+        }
+        if u >= 1.0f64 {
+            v := table_buf[base + self.steps_per_segment]
+            if !math.is_finite(v) { return Err(Error.TableMismatch) }
+            return Ok(v)
+        }
+        scaled := u * f64(self.steps_per_segment)
+        var step: usize = usize(i64(math.floor(scaled)))
+        if step >= self.steps_per_segment { step = self.steps_per_segment - 1usize }
+        frac := animation.clamp_unit(scaled - f64(step))
+        s0 := table_buf[base + step]
+        s1 := table_buf[base + step + 1usize]
+        if !math.is_finite(s0) || !math.is_finite(s1) || s1 < s0 {
+            return Err(Error.TableMismatch)
+        }
+        return Ok(math.lerp(s0, s1, frac))
+    }
+
+    // lookup_distance maps arc-length `distance` to a `PathParam` using only
+    // `table_buf` (O(log M) binary search + linear interpolation inside the
+    // bracketed cell). Skips zero-length segments when `total_length > 0.0`.
+    func lookup_distance(view self, table_buf: view[]f64, distance: f64) -> Result[PathParam, Error] {
+        br := locate_cell(self, table_buf, distance)?
+        t := math.lerp(br.t0, br.t1, br.frac)
+        u := (f64(br.segment) + t) / f64(self.segment_count)
+        return Ok(PathParam {
+            segment: br.segment,
+            t: t,
+            u: animation.clamp_unit(u),
+            distance: br.distance
+        })
+    }
+
+    // lookup_fraction maps normalized arc-length `fraction in [0.0, 1.0]` to a
+    // `PathParam` using only `table_buf`.
+    func lookup_fraction(view self, table_buf: view[]f64, fraction: f64) -> Result[PathParam, Error] {
+        if !math.is_finite(fraction) { return Err(Error.NonFinite) }
+        check_table_header(self, table_buf)?
+        f := animation.clamp_unit(fraction)
+        return self.lookup_distance(table_buf, f * self.total_length)
+    }
+}
+
+// ---- Global parameter helper ----
+
+struct SegmentParam {
+    segment: usize
+    t: f64
+}
+
+func map_global_u(segment_count: usize, u: f64) -> Result[SegmentParam, Error] {
+    if segment_count == 0usize { return Err(Error.TooFewPoints) }
+    if !math.is_finite(u) { return Err(Error.NonFinite) }
+    uc := animation.clamp_unit(u)
+    if uc <= 0.0f64 { return Ok(SegmentParam { segment: 0usize, t: 0.0f64 }) }
+    if uc >= 1.0f64 { return Ok(SegmentParam { segment: segment_count - 1usize, t: 1.0f64 }) }
+    scaled := uc * f64(segment_count)
+    var idx: usize = usize(i64(math.floor(scaled)))
+    if idx >= segment_count {
+        return Ok(SegmentParam { segment: segment_count - 1usize, t: 1.0f64 })
+    }
+    t := animation.clamp_unit(scaled - f64(idx))
+    return Ok(SegmentParam { segment: idx, t: t })
+}
+
+func uniform_fraction(index: usize, count: usize, include_end: bool) -> f64 {
+    if count <= 1usize { return 0.0f64 }
+    if include_end {
+        if index + 1usize == count { return 1.0f64 }
+        return f64(index) / f64(count - 1usize)
+    }
+    return f64(index) / f64(count)
+}
+
+// ---- Piecewise Cubic Bezier paths (caller-owned memory) ----
+
+// bezier_chain_segment_count returns the number of cubic Bezier segments in a
+// packed control-point chain `[p0, p1, p2, p3, p4, p5, p6, ...]` where adjacent
+// segments share anchor points (`len == 3 * k + 1` with `k >= 1`), or `None`
+// if `point_count` is not a valid chain length.
+func bezier_chain_segment_count(point_count: usize) -> Option[usize] {
+    if point_count < 4usize || (point_count - 1usize) % 3usize != 0usize {
+        return None
+    }
+    return Some((point_count - 1usize) / 3usize)
+}
+
+// bezier_chain_to_segments_into unpacks a shared-anchor Bezier control chain
+// into caller-owned `dst`, returning the number of segments written.
+func bezier_chain_to_segments_into(points: view[]geometry.Vec3, dst: edit[]CubicBezier) -> Result[usize, Error] {
+    var seg_count: usize = 0usize
+    match bezier_chain_segment_count(len(points)) {
+        Some(n) => seg_count = n
+        None => return Err(Error.TooFewPoints)
+    }
+    if len(dst) < seg_count { return Err(Error.BufferTooSmall) }
+    for p in points {
+        if !vec3_is_finite(p) { return Err(Error.NonFinite) }
+    }
+    for i in 0usize..seg_count {
+        base := i * 3usize
+        dst[i] = cubic_bezier(
+            points[base],
+            points[base + 1usize],
+            points[base + 2usize],
+            points[base + 3usize]
+        )
+    }
+    return Ok(seg_count)
+}
+
+// bezier_path_eval evaluates a piecewise cubic Bezier path at normalized
+// global parameter `u in [0.0, 1.0]`.
+func bezier_path_eval(segments: view[]CubicBezier, u: f64) -> Result[CurveSample, Error] {
+    sp := map_global_u(len(segments), u)?
+    seg := segments[sp.segment]
+    if !seg.is_finite() { return Err(Error.NonFinite) }
+    return Ok(seg.sample(sp.t))
+}
+
+// build_bezier_arc_table_into integrates every subinterval of `segments` with
+// composite 8-point Gauss-Legendre quadrature and writes the cumulative arc
+// lengths into caller-owned `table_buf` (`len >= arc_table_len(...)`).
+func build_bezier_arc_table_into(
+    segments: view[]CubicBezier,
+    steps_per_segment: usize,
+    table_buf: edit[]f64
+) -> Result[ArcTable, Error] {
+    seg_count := len(segments)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    var needed: usize = 0usize
+    match arc_table_len(seg_count, steps_per_segment) {
+        Some(n) => needed = n
+        None => return Err(Error.InvalidSubdivisions)
+    }
+    if len(table_buf) < needed { return Err(Error.BufferTooSmall) }
+    for seg in segments {
+        if !seg.is_finite() { return Err(Error.NonFinite) }
+    }
+
+    table_buf[0usize] = 0.0f64
+    var sum: f64 = 0.0f64
+    var comp: f64 = 0.0f64
+    var prev: f64 = 0.0f64
+    inv_steps := 1.0f64 / f64(steps_per_segment)
+    panels := quad_panels_for_span(inv_steps)
+    var out_idx: usize = 1usize
+
+    for s_idx in 0usize..seg_count {
+        seg := segments[s_idx]
+        if seg.is_degenerate() {
+            for step in 0usize..steps_per_segment {
+                table_buf[out_idx] = prev
+                out_idx = out_idx + 1usize
+            }
+            continue
+        }
+        var t0: f64 = 0.0f64
+        for step in 0usize..steps_per_segment {
+            var t1: f64 = 1.0f64
+            if step + 1usize < steps_per_segment {
+                t1 = f64(step + 1usize) * inv_steps
+            }
+            cell_len := gl8_composite(seg, t0, t1, panels)
+            if !math.is_finite(cell_len) { return Err(Error.NonFinite) }
+            t_sum := sum + cell_len
+            if !math.is_finite(t_sum) { return Err(Error.NonFinite) }
+            if math.abs(sum) >= math.abs(cell_len) {
+                comp = comp + ((sum - t_sum) + cell_len)
+            } else {
+                comp = comp + ((cell_len - t_sum) + sum)
+            }
+            sum = t_sum
+            var entry: f64 = sum + comp
+            if !math.is_finite(entry) { return Err(Error.NonFinite) }
+            if entry < prev { entry = prev }
+            table_buf[out_idx] = entry
+            prev = entry
+            out_idx = out_idx + 1usize
+            t0 = t1
+        }
+    }
+
+    return Ok(ArcTable {
+        segment_count: seg_count,
+        steps_per_segment: steps_per_segment,
+        total_length: prev
+    })
+}
+
+// bezier_path_distance_at computes the estimated cumulative arc length from the
+// start of `segments` to `(segment, t)` using the table prefix plus local
+// quadrature inside the current table subinterval.
+func bezier_path_distance_at(
+    segments: view[]CubicBezier,
+    table: ArcTable,
+    table_buf: view[]f64,
+    segment: usize,
+    t: f64
+) -> Result[f64, Error] {
+    if len(segments) == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != len(segments) { return Err(Error.TableMismatch) }
+    if !math.is_finite(t) { return Err(Error.NonFinite) }
+    check_table_header(table, table_buf)?
+    if segment >= table.segment_count { return Err(Error.IndexOutOfBounds) }
+    seg := segments[segment]
+    if !seg.is_finite() { return Err(Error.NonFinite) }
+    u := animation.clamp_unit(t)
+    base := segment * table.steps_per_segment
+    if u <= 0.0f64 {
+        v := table_buf[base]
+        if !math.is_finite(v) { return Err(Error.TableMismatch) }
+        return Ok(v)
+    }
+    if u >= 1.0f64 {
+        v := table_buf[base + table.steps_per_segment]
+        if !math.is_finite(v) { return Err(Error.TableMismatch) }
+        return Ok(v)
+    }
+    scaled := u * f64(table.steps_per_segment)
+    var step: usize = usize(i64(math.floor(scaled)))
+    if step >= table.steps_per_segment { step = table.steps_per_segment - 1usize }
+    t0 := f64(step) / f64(table.steps_per_segment)
+    var t1: f64 = 1.0f64
+    if step + 1usize < table.steps_per_segment {
+        t1 = f64(step + 1usize) / f64(table.steps_per_segment)
+    }
+    s0 := table_buf[base + step]
+    s1 := table_buf[base + step + 1usize]
+    if !math.is_finite(s0) || !math.is_finite(s1) || s1 < s0 {
+        return Err(Error.TableMismatch)
+    }
+    if s1 == s0 || seg.is_degenerate() { return Ok(s0) }
+    panels := quad_panels_for_span(t1 - t0)
+    part := gl8_composite(seg, t0, u, panels)
+    if !math.is_finite(part) { return Err(Error.NonFinite) }
+    return Ok(math.clamp(s0 + part, s0, s1))
+}
+
+// bezier_path_param_at_distance maps arc-length `distance` to the refined
+// `PathParam` by bracketing in `table_buf` and refining with safeguarded
+// Newton-Raphson + bisection.
+func bezier_path_param_at_distance(
+    segments: view[]CubicBezier,
+    table: ArcTable,
+    table_buf: view[]f64,
+    distance: f64
+) -> Result[PathParam, Error] {
+    if len(segments) == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != len(segments) { return Err(Error.TableMismatch) }
+    br := locate_cell(table, table_buf, distance)?
+    seg := segments[br.segment]
+    if !seg.is_finite() { return Err(Error.NonFinite) }
+    panels := quad_panels_for_span(br.t1 - br.t0)
+    t := refine_segment_param(seg, br.t0, br.t1, br.frac, panels)
+    u := (f64(br.segment) + t) / f64(table.segment_count)
+    return Ok(PathParam {
+        segment: br.segment,
+        t: t,
+        u: animation.clamp_unit(u),
+        distance: br.distance
+    })
+}
+
+// bezier_path_sample_at_distance evaluates position, derivative, and unit
+// tangent at requested arc-length `distance` along `segments`.
+func bezier_path_sample_at_distance(
+    segments: view[]CubicBezier,
+    table: ArcTable,
+    table_buf: view[]f64,
+    distance: f64
+) -> Result[PathSample, Error] {
+    param := bezier_path_param_at_distance(segments, table, table_buf, distance)?
+    cs := segments[param.segment].sample(param.t)
+    return Ok(PathSample {
+        position: cs.position,
+        derivative: cs.derivative,
+        tangent: cs.tangent,
+        segment: param.segment,
+        t: param.t,
+        distance: param.distance
+    })
+}
+
+// bezier_path_sample_at_fraction evaluates a constant-speed sample at
+// normalized arc-length `fraction in [0.0, 1.0]`.
+func bezier_path_sample_at_fraction(
+    segments: view[]CubicBezier,
+    table: ArcTable,
+    table_buf: view[]f64,
+    fraction: f64
+) -> Result[PathSample, Error] {
+    if !math.is_finite(fraction) { return Err(Error.NonFinite) }
+    if len(segments) == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != len(segments) { return Err(Error.TableMismatch) }
+    check_table_header(table, table_buf)?
+    f := animation.clamp_unit(fraction)
+    return bezier_path_sample_at_distance(segments, table, table_buf, f * table.total_length)
+}
+
+// bezier_path_sample_uniform_into fills caller-owned `dst` with `len(dst)`
+// constant-speed samples spaced uniformly by arc length.
+//   - `include_end == true`: samples fractions `0, 1/(n-1), ..., 1` (open path).
+//   - `include_end == false`: samples fractions `0, 1/n, ..., (n-1)/n` (periodic loop).
+func bezier_path_sample_uniform_into(
+    segments: view[]CubicBezier,
+    table: ArcTable,
+    table_buf: view[]f64,
+    include_end: bool,
+    dst: edit[]PathSample
+) -> Result[usize, Error] {
+    if len(segments) == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != len(segments) { return Err(Error.TableMismatch) }
+    check_table_header(table, table_buf)?
+    count := len(dst)
+    for i in 0usize..count {
+        frac := uniform_fraction(i, count, include_end)
+        dst[i] = bezier_path_sample_at_distance(segments, table, table_buf, frac * table.total_length)?
+    }
+    return Ok(count)
+}
+
+// ---- Multi-waypoint Centripetal Catmull-Rom paths (caller-owned memory) ----
+
+// catmull_rom_segment_count returns the number of curve segments defined by
+// `point_count` waypoints (`0` when `point_count < 2`, `point_count` when
+// `closed == true`, and `point_count - 1` when `closed == false`).
+func catmull_rom_segment_count(point_count: usize, closed: bool) -> usize {
+    if point_count < 2usize { return 0usize }
+    if closed { return point_count }
+    return point_count - 1usize
+}
+
+// catmull_rom_segment returns segment `index` of a centripetal Catmull-Rom path
+// through `points`. Closed paths wrap cyclically; open paths synthesize
+// reflected phantom endpoints (`2 * W[0] - W[1]` and `2 * W[n-1] - W[n-2]`).
+func catmull_rom_segment(points: view[]geometry.Vec3, closed: bool, index: usize) -> Result[CatmullRom, Error] {
+    n := len(points)
+    seg_count := catmull_rom_segment_count(n, closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if index >= seg_count { return Err(Error.IndexOutOfBounds) }
+
+    var p0: geometry.Vec3 = vec3_zero()
+    var p1: geometry.Vec3 = vec3_zero()
+    var p2: geometry.Vec3 = vec3_zero()
+    var p3: geometry.Vec3 = vec3_zero()
+
+    if closed {
+        i0 := (index + n - 1usize) % n
+        i1 := index
+        i2 := (index + 1usize) % n
+        i3 := (index + 2usize) % n
+        p0 = points[i0]
+        p1 = points[i1]
+        p2 = points[i2]
+        p3 = points[i3]
+    } else {
+        p1 = points[index]
+        p2 = points[index + 1usize]
+        if index == 0usize {
+            // Reflected natural phantom endpoint: p1 - p0 == p2 - p1.
+            p0 = p1.add(p1.subtract(p2))
+        } else {
+            p0 = points[index - 1usize]
+        }
+        if index + 2usize >= n {
+            // Reflected natural phantom endpoint: p3 - p2 == p2 - p1.
+            p3 = p2.add(p2.subtract(p1))
+        } else {
+            p3 = points[index + 2usize]
+        }
+    }
+
+    seg := catmull_rom(p0, p1, p2, p3)
+    if !seg.is_finite() { return Err(Error.NonFinite) }
+    return Ok(seg)
+}
+
+// catmull_rom_to_beziers_into converts every segment of a centripetal
+// Catmull-Rom path into its exact equivalent `CubicBezier` in caller-owned
+// `dst`, returning the number of segments written.
+func catmull_rom_to_beziers_into(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    dst: edit[]CubicBezier
+) -> Result[usize, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if len(dst) < seg_count { return Err(Error.BufferTooSmall) }
+    for p in points {
+        if !vec3_is_finite(p) { return Err(Error.NonFinite) }
+    }
+    for i in 0usize..seg_count {
+        cr := catmull_rom_segment(points, closed, i)?
+        dst[i] = cr.to_cubic_bezier()?
+    }
+    return Ok(seg_count)
+}
+
+// catmull_rom_path_eval evaluates a centripetal Catmull-Rom waypoint path at
+// normalized global parameter `u in [0.0, 1.0]`.
+func catmull_rom_path_eval(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    u: f64
+) -> Result[CurveSample, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    sp := map_global_u(seg_count, u)?
+    cr := catmull_rom_segment(points, closed, sp.segment)?
+    bez := cr.to_cubic_bezier()?
+    return Ok(bez.sample(sp.t))
+}
+
+// build_catmull_rom_arc_table_into integrates a centripetal Catmull-Rom path
+// directly from `points` and writes cumulative arc lengths into caller-owned
+// `table_buf` (`len >= arc_table_len(catmull_rom_segment_count(...), steps)`).
+func build_catmull_rom_arc_table_into(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    steps_per_segment: usize,
+    table_buf: edit[]f64
+) -> Result[ArcTable, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    var needed: usize = 0usize
+    match arc_table_len(seg_count, steps_per_segment) {
+        Some(n) => needed = n
+        None => return Err(Error.InvalidSubdivisions)
+    }
+    if len(table_buf) < needed { return Err(Error.BufferTooSmall) }
+    for p in points {
+        if !vec3_is_finite(p) { return Err(Error.NonFinite) }
+    }
+
+    table_buf[0usize] = 0.0f64
+    var sum: f64 = 0.0f64
+    var comp: f64 = 0.0f64
+    var prev: f64 = 0.0f64
+    inv_steps := 1.0f64 / f64(steps_per_segment)
+    panels := quad_panels_for_span(inv_steps)
+    var out_idx: usize = 1usize
+
+    for s_idx in 0usize..seg_count {
+        cr := catmull_rom_segment(points, closed, s_idx)?
+        seg := cr.to_cubic_bezier()?
+        if seg.is_degenerate() {
+            for step in 0usize..steps_per_segment {
+                table_buf[out_idx] = prev
+                out_idx = out_idx + 1usize
+            }
+            continue
+        }
+        var t0: f64 = 0.0f64
+        for step in 0usize..steps_per_segment {
+            var t1: f64 = 1.0f64
+            if step + 1usize < steps_per_segment {
+                t1 = f64(step + 1usize) * inv_steps
+            }
+            cell_len := gl8_composite(seg, t0, t1, panels)
+            if !math.is_finite(cell_len) { return Err(Error.NonFinite) }
+            t_sum := sum + cell_len
+            if !math.is_finite(t_sum) { return Err(Error.NonFinite) }
+            if math.abs(sum) >= math.abs(cell_len) {
+                comp = comp + ((sum - t_sum) + cell_len)
+            } else {
+                comp = comp + ((cell_len - t_sum) + sum)
+            }
+            sum = t_sum
+            var entry: f64 = sum + comp
+            if !math.is_finite(entry) { return Err(Error.NonFinite) }
+            if entry < prev { entry = prev }
+            table_buf[out_idx] = entry
+            prev = entry
+            out_idx = out_idx + 1usize
+            t0 = t1
+        }
+    }
+
+    return Ok(ArcTable {
+        segment_count: seg_count,
+        steps_per_segment: steps_per_segment,
+        total_length: prev
+    })
+}
+
+// catmull_rom_path_distance_at computes the estimated cumulative arc length from
+// the start of a centripetal Catmull-Rom path to `(segment, t)`.
+func catmull_rom_path_distance_at(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    table: ArcTable,
+    table_buf: view[]f64,
+    segment: usize,
+    t: f64
+) -> Result[f64, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != seg_count { return Err(Error.TableMismatch) }
+    if !math.is_finite(t) { return Err(Error.NonFinite) }
+    check_table_header(table, table_buf)?
+    if segment >= seg_count { return Err(Error.IndexOutOfBounds) }
+    cr := catmull_rom_segment(points, closed, segment)?
+    seg := cr.to_cubic_bezier()?
+    u := animation.clamp_unit(t)
+    base := segment * table.steps_per_segment
+    if u <= 0.0f64 {
+        v := table_buf[base]
+        if !math.is_finite(v) { return Err(Error.TableMismatch) }
+        return Ok(v)
+    }
+    if u >= 1.0f64 {
+        v := table_buf[base + table.steps_per_segment]
+        if !math.is_finite(v) { return Err(Error.TableMismatch) }
+        return Ok(v)
+    }
+    scaled := u * f64(table.steps_per_segment)
+    var step: usize = usize(i64(math.floor(scaled)))
+    if step >= table.steps_per_segment { step = table.steps_per_segment - 1usize }
+    t0 := f64(step) / f64(table.steps_per_segment)
+    var t1: f64 = 1.0f64
+    if step + 1usize < table.steps_per_segment {
+        t1 = f64(step + 1usize) / f64(table.steps_per_segment)
+    }
+    s0 := table_buf[base + step]
+    s1 := table_buf[base + step + 1usize]
+    if !math.is_finite(s0) || !math.is_finite(s1) || s1 < s0 {
+        return Err(Error.TableMismatch)
+    }
+    if s1 == s0 || seg.is_degenerate() { return Ok(s0) }
+    panels := quad_panels_for_span(t1 - t0)
+    part := gl8_composite(seg, t0, u, panels)
+    if !math.is_finite(part) { return Err(Error.NonFinite) }
+    return Ok(math.clamp(s0 + part, s0, s1))
+}
+
+// catmull_rom_path_param_at_distance maps arc-length `distance` to the refined
+// `PathParam` along a centripetal Catmull-Rom path.
+func catmull_rom_path_param_at_distance(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    table: ArcTable,
+    table_buf: view[]f64,
+    distance: f64
+) -> Result[PathParam, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != seg_count { return Err(Error.TableMismatch) }
+    br := locate_cell(table, table_buf, distance)?
+    cr := catmull_rom_segment(points, closed, br.segment)?
+    seg := cr.to_cubic_bezier()?
+    panels := quad_panels_for_span(br.t1 - br.t0)
+    t := refine_segment_param(seg, br.t0, br.t1, br.frac, panels)
+    u := (f64(br.segment) + t) / f64(seg_count)
+    return Ok(PathParam {
+        segment: br.segment,
+        t: t,
+        u: animation.clamp_unit(u),
+        distance: br.distance
+    })
+}
+
+// catmull_rom_path_sample_at_distance evaluates position, derivative, and unit
+// tangent at requested arc-length `distance` along a centripetal Catmull-Rom path.
+func catmull_rom_path_sample_at_distance(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    table: ArcTable,
+    table_buf: view[]f64,
+    distance: f64
+) -> Result[PathSample, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != seg_count { return Err(Error.TableMismatch) }
+    br := locate_cell(table, table_buf, distance)?
+    cr := catmull_rom_segment(points, closed, br.segment)?
+    seg := cr.to_cubic_bezier()?
+    panels := quad_panels_for_span(br.t1 - br.t0)
+    t := refine_segment_param(seg, br.t0, br.t1, br.frac, panels)
+    cs := seg.sample(t)
+    return Ok(PathSample {
+        position: cs.position,
+        derivative: cs.derivative,
+        tangent: cs.tangent,
+        segment: br.segment,
+        t: t,
+        distance: br.distance
+    })
+}
+
+// catmull_rom_path_sample_at_fraction evaluates a constant-speed sample at
+// normalized arc-length `fraction in [0.0, 1.0]` along a centripetal
+// Catmull-Rom path.
+func catmull_rom_path_sample_at_fraction(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    table: ArcTable,
+    table_buf: view[]f64,
+    fraction: f64
+) -> Result[PathSample, Error] {
+    if !math.is_finite(fraction) { return Err(Error.NonFinite) }
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != seg_count { return Err(Error.TableMismatch) }
+    check_table_header(table, table_buf)?
+    f := animation.clamp_unit(fraction)
+    return catmull_rom_path_sample_at_distance(points, closed, table, table_buf, f * table.total_length)
+}
+
+// catmull_rom_path_sample_uniform_into fills caller-owned `dst` with `len(dst)`
+// constant-speed samples spaced uniformly by arc length along a centripetal
+// Catmull-Rom path.
+//   - `include_end == true`: fractions `0, 1/(n-1), ..., 1` (endpoints included).
+//   - `include_end == false`: fractions `0, 1/n, ..., (n-1)/n` (periodic loop).
+func catmull_rom_path_sample_uniform_into(
+    points: view[]geometry.Vec3,
+    closed: bool,
+    table: ArcTable,
+    table_buf: view[]f64,
+    include_end: bool,
+    dst: edit[]PathSample
+) -> Result[usize, Error] {
+    seg_count := catmull_rom_segment_count(len(points), closed)
+    if seg_count == 0usize { return Err(Error.TooFewPoints) }
+    if table.segment_count != seg_count { return Err(Error.TableMismatch) }
+    check_table_header(table, table_buf)?
+    count := len(dst)
+    for i in 0usize..count {
+        frac := uniform_fraction(i, count, include_end)
+        dst[i] = catmull_rom_path_sample_at_distance(points, closed, table, table_buf, frac * table.total_length)?
+    }
+    return Ok(count)
+}
+
+// ---- Camera framing helpers (right-handed, reusing geometry.Transform) ----
+
+// camera_frame builds a right-handed camera-to-world `geometry.Transform` at
+// `position` looking along `forward` (mapped to local `-Z`) with reference
+// `up` (orthogonalized to local `+Y`) and local `+X` pointing right.
+// Fails with `NonFinite` on non-finite inputs and `Degenerate` when `forward`
+// or `up` is zero or collinear.
+func camera_frame(
+    position: geometry.Vec3,
+    forward: geometry.Vec3,
+    up: geometry.Vec3
+) -> Result[geometry.Transform, Error] {
+    if !vec3_is_finite(position) || !vec3_is_finite(forward) || !vec3_is_finite(up) {
+        return Err(Error.NonFinite)
+    }
+    var fwd: geometry.Vec3 = vec3_zero()
+    match forward.normalized() {
+        Some(v) => fwd = v
+        None => return Err(Error.Degenerate)
+    }
+    var up_u: geometry.Vec3 = vec3_zero()
+    match up.normalized() {
+        Some(v) => up_u = v
+        None => return Err(Error.Degenerate)
+    }
+    var right: geometry.Vec3 = vec3_zero()
+    match fwd.cross(up_u).normalized() {
+        Some(v) => right = v
+        None => return Err(Error.Degenerate)
+    }
+    z_axis := vec3_negate(fwd)
+    var true_up: geometry.Vec3 = vec3_zero()
+    match z_axis.cross(right).normalized() {
+        Some(v) => true_up = v
+        None => return Err(Error.Degenerate)
+    }
+    return Ok(geometry.Transform {
+        x_axis: right,
+        y_axis: true_up,
+        z_axis: z_axis,
+        origin: position
+    })
+}
+
+// parallel_transport propagates an up/normal vector `prev_up` along a curve
+// from `prev_tangent` to `next_tangent` using the rotation-minimizing (Bishop)
+// minimal-arc rotation, returning a unit vector orthogonal to `next_tangent`.
+// Avoids twist and vertical-tangent gimbal lock on 3D camera paths without
+// requiring trigonometry. Fails with `NonFinite` on non-finite inputs and
+// `Degenerate` when any tangent is zero or `prev_up` is parallel to
+// `prev_tangent`.
+func parallel_transport(
+    prev_tangent: geometry.Vec3,
+    next_tangent: geometry.Vec3,
+    prev_up: geometry.Vec3
+) -> Result[geometry.Vec3, Error] {
+    if !vec3_is_finite(prev_tangent) || !vec3_is_finite(next_tangent) || !vec3_is_finite(prev_up) {
+        return Err(Error.NonFinite)
+    }
+    var t0: geometry.Vec3 = vec3_zero()
+    var t1: geometry.Vec3 = vec3_zero()
+    match prev_tangent.normalized() {
+        Some(v) => t0 = v
+        None => return Err(Error.Degenerate)
+    }
+    match next_tangent.normalized() {
+        Some(v) => t1 = v
+        None => return Err(Error.Degenerate)
+    }
+    // Project prev_up orthogonal to t0 and normalize.
+    var u0: geometry.Vec3 = vec3_zero()
+    match prev_up.normalized() {
+        Some(v) => u0 = v
+        None => return Err(Error.Degenerate)
+    }
+    var n0: geometry.Vec3 = vec3_zero()
+    match u0.subtract(t0.scale(u0.dot(t0))).normalized() {
+        Some(v) => n0 = v
+        None => return Err(Error.Degenerate)
+    }
+
+    axis := t0.cross(t1)
+    c := t0.dot(t1)
+    var transported: geometry.Vec3 = n0
+    if 1.0f64 + c > transport_antiparallel_tol {
+        // Minimal Rodrigues rotation taking t0 -> t1:
+        // R(n0) = n0 * c + (axis x n0) + axis * ((axis . n0) / (1 + c))
+        inv := 1.0f64 / (1.0f64 + c)
+        term0 := n0.scale(c)
+        term1 := axis.cross(n0)
+        term2 := axis.scale(axis.dot(n0) * inv)
+        transported = term0.add(term1).add(term2)
+    }
+    // Re-orthogonalize against t1 so floating-point drift never accumulates.
+    ortho := transported.subtract(t1.scale(transported.dot(t1)))
+    match ortho.normalized() {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Degenerate)
+    }
+}

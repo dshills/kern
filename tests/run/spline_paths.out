@@ -1,0 +1,4 @@
+bezier_path_and_arc_table true
+catmull_rom_open_and_closed true
+degenerate_paths_and_errors true
+camera_frame_and_parallel_transport true
