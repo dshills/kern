@@ -100,7 +100,11 @@ rough.
 
 - A face with a hole is refused with `Error.Hole`, since `std/triangulate`
   takes none. Cutting the flange across its axis gives one.
-- An edge may be shared by four triangles where two outlines touch. The result
-  is still closed. At 1e-6 the sweep counted six such edges for the gasket
-  and none for the flange.
+- Balanced edges establish closure. They cannot establish that the surface
+  is manifold. At tolerance 1e-6, the cap touches the gasket bore along a
+  ridge in all 96 forward cuts through bore vertices at offset 1.1.
+  Only three cuts (30°, 90° and 150°) use that ridge as a cap diagonal.
+  Two wall triangles and two cap triangles then share it. The audit counts
+  one extra traversal in each direction, giving six crowded entries for
+  three ridges. The other 93 contacts are invisible to this edge count.
 - Only native arm64 macOS was measured. WebAssembly was not run.

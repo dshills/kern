@@ -11,8 +11,8 @@ if [ -z "${KERN:-}" ]; then
     KERN=$out/kern
     (cd ../../.. && go build -o "$KERN" ./cmd/kern)
 fi
-# One Solids takes 5 MB, and a debug build needs a few on its stack. kern test
-# does not read stack_bytes in kern.mod.
+# One Solids takes 5 MB. Keep enough stack for debug temporaries even
+# with older test drivers that ignore the manifest stack limit.
 export KERN_STACK_BYTES=67108864
 # The parts are the example's own sources. kern.mod cannot name files above
 # its directory, so they are given here.
