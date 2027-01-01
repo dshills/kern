@@ -1064,56 +1064,229 @@ func damZ(x: f32) -> f32 {
     return -465.0f32 - (x - 145.0f32) / 9.0f32
 }
 
+func dirYaw(ux: f32, uz: f32) -> scene.Quaternion {
+    if uz >= 0.0f32 {
+        c := sqrt((1.0f32 + uz) * 0.5f32)
+        return scene.quat(0.0f32, ux / (2.0f32 * c), 0.0f32, c)
+    }
+    s := sqrt((1.0f32 - uz) * 0.5f32)
+    return scene.quat(0.0f32, s, 0.0f32, ux / (2.0f32 * s))
+}
+
+// Offset a bank polyline laterally along each segment's riverward normal
+// (positive dist toward the river, negative toward land), mitering every
+// bend and collapsing any short concave segment whose miters cross.
+func bankOffset(pts: view[]scene.Vec3, count: usize, side: f32, dist: f32, dst: edit[]scene.Vec3) {
+    var segU: [36]scene.Vec3 = zero()
+    var segN: [36]scene.Vec3 = zero()
+    for i in 0usize..count - 1usize {
+        dx := pts[i + 1usize].x - pts[i].x
+        dz := pts[i + 1usize].z - pts[i].z
+        mag := sqrt(dx * dx + dz * dz)
+        segU[i] = scene.xyz(dx / mag, 0.0f32, dz / mag)
+        segN[i] = scene.xyz(-side * dz / mag, 0.0f32, side * dx / mag)
+    }
+    dst[0usize] = scene.xyz(pts[0usize].x + dist * segN[0usize].x, 0.0f32, pts[0usize].z + dist * segN[0usize].z)
+    last := count - 1usize
+    dst[last] = scene.xyz(pts[last].x + dist * segN[last - 1usize].x, 0.0f32, pts[last].z + dist * segN[last - 1usize].z)
+    for i in 1usize..last {
+        n0 := segN[i - 1usize]
+        n1 := segN[i]
+        scale := dist / (1.0f32 + n0.x * n1.x + n0.z * n1.z)
+        dst[i] = scene.xyz(pts[i].x + scale * (n0.x + n1.x), 0.0f32, pts[i].z + scale * (n0.z + n1.z))
+    }
+    for i in 1usize..count - 2usize {
+        dx := dst[i + 1usize].x - dst[i].x
+        dz := dst[i + 1usize].z - dst[i].z
+        if dx * segU[i].x + dz * segU[i].z <= 0.0f32 {
+            uA := segU[i - 1usize]
+            nA := segN[i - 1usize]
+            uB := segU[i + 1usize]
+            nB := segN[i + 1usize]
+            ax := pts[i].x + dist * nA.x
+            az := pts[i].z + dist * nA.z
+            rx := pts[i + 1usize].x + dist * nB.x - ax
+            rz := pts[i + 1usize].z + dist * nB.z - az
+            det := uA.z * uB.x - uA.x * uB.z
+            t := (rz * uB.x - rx * uB.z) / det
+            q := scene.xyz(ax + t * uA.x, 0.0f32, az + t * uA.z)
+            dst[i] = q
+            dst[i + 1usize] = q
+        }
+    }
+}
+
+struct Ribbon {
+    vs: [600]scene.Vertex
+    ix: [900]u32
+    vcount: usize
+    icount: usize
+}
+impl Ribbon {
+    // Give each face its own normal. At a pinched miter two corners
+    // coincide, so only the triangle with nonzero area gets indices.
+    func face(edit self, a: u32, b: u32, c: u32, n: scene.Vec3) {
+        p := self.vs[usize(a)].position
+        q := self.vs[usize(b)].position
+        r := self.vs[usize(c)].position
+        ux := q.x - p.x
+        uy := q.y - p.y
+        uz := q.z - p.z
+        vx := r.x - p.x
+        vy := r.y - p.y
+        vz := r.z - p.z
+        dot := (uy * vz - uz * vy) * n.x + (uz * vx - ux * vz) * n.y + (ux * vy - uy * vx) * n.z
+        if dot >= -0.000001f32 && dot <= 0.000001f32 { return }
+        self.ix[self.icount] = a
+        if dot > 0.0f32 {
+            self.ix[self.icount + 1usize] = b
+            self.ix[self.icount + 2usize] = c
+        } else {
+            self.ix[self.icount + 1usize] = c
+            self.ix[self.icount + 2usize] = b
+        }
+        self.icount = self.icount + 3usize
+    }
+    func quad(edit self, a: scene.Vec3, b: scene.Vec3, c: scene.Vec3, d: scene.Vec3, n: scene.Vec3) {
+        base := u32(self.vcount)
+        for p in [a, b, c, d] {
+            self.vs[self.vcount] = scene.vertex(p, n)
+            self.vcount = self.vcount + 1usize
+        }
+        self.face(base, base + 1u32, base + 2u32, n)
+        self.face(base, base + 2u32, base + 3u32, n)
+    }
+}
+
+func promenadeRibbon(s: edit[scene.Writer], geoId: u32, nodeId: u32, mat: u32, pts: view[]scene.Vec3, count: usize, side: f32, dLand: f32, dRiver: f32, y0: f32, y1: f32) -> Result[(), scene.Error] {
+    var land: [36]scene.Vec3 = zero()
+    var river: [36]scene.Vec3 = zero()
+    bankOffset(pts, count, side, dLand, land[:count])
+    bankOffset(pts, count, side, dRiver, river[:count])
+    var mesh: Ribbon = zero()
+    up := scene.xyz(0.0f32, 1.0f32, 0.0f32)
+    down := scene.xyz(0.0f32, -1.0f32, 0.0f32)
+    for i in 0usize..count - 1usize {
+        l0 := land[i]
+        l1 := land[i + 1usize]
+        r0 := river[i]
+        r1 := river[i + 1usize]
+        mesh.quad(scene.xyz(l0.x, y1, l0.z), scene.xyz(l1.x, y1, l1.z), scene.xyz(r1.x, y1, r1.z), scene.xyz(r0.x, y1, r0.z), up)
+        mesh.quad(scene.xyz(l0.x, y0, l0.z), scene.xyz(l1.x, y0, l1.z), scene.xyz(r1.x, y0, r1.z), scene.xyz(r0.x, y0, r0.z), down)
+        ldx := l1.x - l0.x
+        ldz := l1.z - l0.z
+        llen := sqrt(ldx * ldx + ldz * ldz)
+        if llen > 0.0001f32 {
+            nx := ldz / llen
+            nz := -ldx / llen
+            if nx * (l0.x + l1.x - r0.x - r1.x) + nz * (l0.z + l1.z - r0.z - r1.z) < 0.0f32 {
+                nx = -nx
+                nz = -nz
+            }
+            mesh.quad(scene.xyz(l0.x, y0, l0.z), scene.xyz(l1.x, y0, l1.z), scene.xyz(l1.x, y1, l1.z), scene.xyz(l0.x, y1, l0.z), scene.xyz(nx, 0.0f32, nz))
+        }
+        rdx := r1.x - r0.x
+        rdz := r1.z - r0.z
+        rlen := sqrt(rdx * rdx + rdz * rdz)
+        if rlen > 0.0001f32 {
+            nx := rdz / rlen
+            nz := -rdx / rlen
+            if nx * (r0.x + r1.x - l0.x - l1.x) + nz * (r0.z + r1.z - l0.z - l1.z) < 0.0f32 {
+                nx = -nx
+                nz = -nz
+            }
+            mesh.quad(scene.xyz(r0.x, y0, r0.z), scene.xyz(r1.x, y0, r1.z), scene.xyz(r1.x, y1, r1.z), scene.xyz(r0.x, y1, r0.z), scene.xyz(nx, 0.0f32, nz))
+        }
+    }
+    sdx := pts[1usize].x - pts[0usize].x
+    sdz := pts[1usize].z - pts[0usize].z
+    slen := sqrt(sdx * sdx + sdz * sdz)
+    mesh.quad(scene.xyz(land[0usize].x, y0, land[0usize].z), scene.xyz(river[0usize].x, y0, river[0usize].z), scene.xyz(river[0usize].x, y1, river[0usize].z), scene.xyz(land[0usize].x, y1, land[0usize].z), scene.xyz(-sdx / slen, 0.0f32, -sdz / slen))
+    last := count - 1usize
+    edx := pts[last].x - pts[last - 1usize].x
+    edz := pts[last].z - pts[last - 1usize].z
+    elen := sqrt(edx * edx + edz * edz)
+    mesh.quad(scene.xyz(land[last].x, y0, land[last].z), scene.xyz(river[last].x, y0, river[last].z), scene.xyz(river[last].x, y1, river[last].z), scene.xyz(land[last].x, y1, land[last].z), scene.xyz(edx / elen, 0.0f32, edz / elen))
+    s.indexed(scene.geometry(geoId), mesh.vs[:mesh.vcount], mesh.ix[:mesh.icount])?
+    return s.mesh(scene.node(nodeId), scene.root(), scene.geometry(geoId), scene.material(mat))
+}
+
 func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
     crossings := bridgeSpans()
-    for side in [-1.0f32, 1.0f32] {
+    for bank in 0usize..2usize {
+        side := -1.0f32
+        if bank == 1usize { side = 1.0f32 }
         edge := bankLine(side)
         count := len(edge)
         if side < 0.0f32 { count = count + 9usize }
+        var pts: [36]scene.Vec3 = zero()
+        for i in 0usize..count { pts[i] = bankPoint(edge, side, i) }
+        baseId := 500u32 + u32(bank) * 6u32
+        promenadeRibbon(s, baseId, baseId + 1u32, soffit, pts[:count], count, side, -2.15f32, 3.55f32, -1.7f32, 2.6f32)?
+        promenadeRibbon(s, baseId + 2u32, baseId + 3u32, cream, pts[:count], count, side, -2.3f32, 3.7f32, 2.57f32, 2.81f32)?
+        promenadeRibbon(s, baseId + 4u32, baseId + 5u32, zinc, pts[:count], count, side, 2.02f32, 2.18f32, 3.7075f32, 3.8525f32)?
+        var rail: [36]scene.Vec3 = zero()
+        bankOffset(pts[:count], count, side, 2.1f32, rail[:count])
+        var prevUx: f32 = 0.0f32
+        var prevUz: f32 = 1.0f32
         for j in 1usize..count {
-            start := bankPoint(edge, side, j - 1usize)
-            finish := bankPoint(edge, side, j)
-            x := start.x
-            xx := finish.x
-            z := start.z
-            dz := finish.z - z
-            off := side * 0.7f32
-            a := scene.xyz(x - off, 0.45f32, z)
-            c := scene.xyz(xx - off, 0.45f32, finish.z)
-            beam(b, soffit, a, c, 4.3f32, 5.7f32)
-            beam(b, cream, scene.xyz(x - off, 2.69f32, z), scene.xyz(xx - off, 2.69f32, finish.z), 0.24f32, 6.0f32)
-            beam(b, zinc, scene.xyz(x - 3.0f32 * off, 3.78f32, z), scene.xyz(xx - 3.0f32 * off, 3.78f32, finish.z), 0.145f32, 0.16f32)
-            posts := 1usize + usize(sqrt((xx - x) * (xx - x) + dz * dz) * 0.225f32)
+            start := pts[j - 1usize]
+            finish := pts[j]
+            r0 := rail[j - 1usize]
+            r1 := rail[j]
+            rdx := r1.x - r0.x
+            rdz := r1.z - r0.z
+            rlen := sqrt(rdx * rdx + rdz * rdz)
+            ux := rdx / rlen
+            uz := rdz / rlen
+            posts := 1usize + usize(rlen * 0.225f32)
             for k in 0usize..posts {
                 f := f32(k) / f32(posts)
-                p := x + (xx - x) * f
-                b.box(zinc, p - 3.0f32 * off, 3.21f32, z + dz * f, 0.13f32, 1.1f32, 0.13f32)
-                if dz >= 25.0f32 && k == posts / 2usize {
-                    // Use the bay center even when the railing has an odd post count.
-                    lx := (x + xx) * 0.5f32
-                    lz := z + dz * 0.5f32
-                    clear := true
-                    for span in crossings {
-                        sn := wave(1.0f32 + span[3])
-                        cs := wave(1.25f32 + span[3])
-                        dx := lx - span[0]
-                        dz := lz - span[1]
-                        along := dx * cs - dz * sn
-                        cross := dx * sn + dz * cs
-                        if along < 0.0f32 { along = -along }
-                        if cross < 0.0f32 { cross = -cross }
-                        if along < span[2] * 0.5f32 + 28.0f32 && cross < span[4] * 0.5f32 + 0.75f32 {
-                            clear = false
-                            break
-                        }
+                px := r0.x + rdx * f
+                pz := r0.z + rdz * f
+                tx := ux
+                tz := uz
+                if j == 1usize && k == 0usize {
+                    px = px + ux * 0.06f32
+                    pz = pz + uz * 0.06f32
+                } else if k == 0usize {
+                    bx := prevUx + ux
+                    bz := prevUz + uz
+                    bl := sqrt(bx * bx + bz * bz)
+                    tx = bx / bl
+                    tz = bz / bl
+                }
+                b.part(zinc, scene.xyz(px, 3.21f32, pz), dirYaw(tx, tz), scene.xyz(0.11f32, 1.1f32, 0.11f32))
+            }
+            prevUx = ux
+            prevUz = uz
+            dz := finish.z - start.z
+            if dz >= 25.0f32 {
+                lx := (start.x + finish.x) * 0.5f32
+                lz := start.z + dz * 0.5f32
+                clear := true
+                for span in crossings {
+                    sn := wave(1.0f32 + span[3])
+                    cs := wave(1.25f32 + span[3])
+                    dx := lx - span[0]
+                    ldz := lz - span[1]
+                    along := dx * cs - ldz * sn
+                    cross := dx * sn + ldz * cs
+                    if along < 0.0f32 { along = -along }
+                    if cross < 0.0f32 { cross = -cross }
+                    if along < span[2] * 0.5f32 + 28.0f32 && cross < span[4] * 0.5f32 + 0.75f32 {
+                        clear = false
+                        break
                     }
-                    if clear {
-                        b.box(black, lx, 4.94f32, lz, 0.155f32, 4.6f32, 0.155f32)
-                        b.box(cream, lx, 7.28f32, lz, 0.47f32, 0.34f32, 0.47f32)
-                    }
+                }
+                if clear {
+                    b.box(black, lx, 4.94f32, lz, 0.155f32, 4.6f32, 0.155f32)
+                    b.box(cream, lx, 7.28f32, lz, 0.47f32, 0.34f32, 0.47f32)
                 }
             }
         }
+        lastP := rail[count - 1usize]
+        b.part(zinc, scene.xyz(lastP.x - prevUx * 0.06f32, 3.21f32, lastP.z - prevUz * 0.06f32), dirYaw(prevUx, prevUz), scene.xyz(0.11f32, 1.1f32, 0.11f32))
         b.send(s, 0u32)?
     }
     // Dry concrete return between the promenade and the first spill bay.

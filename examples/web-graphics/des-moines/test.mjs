@@ -215,11 +215,6 @@ assert.equal(first.find((r) => r.op === 4 && r.id === 92).material, 5);
 assert.equal(poolMesh.vertices.length, poolRows * poolColumns * 6);
 const poolPoint = (i, j) =>
   new Vector3(...poolMesh.vertices.subarray((i * poolRows + j) * 6, (i * poolRows + j) * 6 + 3));
-const grow = (m, by) => {
-  const box = unitBox(new Matrix4().fromArray(m));
-  box.halfSize.addScalar(by);
-  return box;
-};
 const deck = first
   .filter((r) => r.op === 5 && r.parent === 77 && r.geometry === 1 && r.material === 16)
   .map((r) => r.matrices.subarray(0, 16))
@@ -245,28 +240,6 @@ for (let k = 0; k < poolMesh.indices.length; k += 3) {
   );
   assert.ok(b.sub(a).cross(c.sub(a)).y > 1e-3, 'Folded or inverted pool triangle');
 }
-const wallBoxes = boxes(0, 16).filter((m) => Math.abs(m[13] - 0.45) < 0.01 && Math.abs(m[5] - 4.3) < 0.01);
-assert.equal(wallBoxes.length, 26 + 35);
-const walls = wallBoxes.map((m) => grow(m, 0));
-const returns = [...boxes(0, 16), ...boxes(0, 15)]
-  .filter((m) => Math.abs(m[13] - 0.9) < 0.01 && Math.abs(m[5] - 3.2) < 0.01)
-  .map((m) => grow(m, 0));
-assert.equal(returns.length, 2);
-const inside = (solids, p) => solids.some((box) => box.containsPoint(p));
-// Check between the vertices as well, where a chord can cut a bend.
-const along = (a, b) => [0, 0.25, 0.5, 0.75, 1].map((f) => a.clone().lerp(b, f));
-for (let j = 1; j < poolRows; j++)
-  for (const i of [0, poolColumns - 1])
-    for (const p of along(poolPoint(i, j - 1), poolPoint(i, j)))
-      assert.ok(inside(walls, p), 'Pool outside the bank at ' + p.toArray());
-let joined = 0;
-for (let i = 1; i < poolColumns; i++)
-  for (const p of along(poolPoint(i - 1, poolRows - 1), poolPoint(i, poolRows - 1))) {
-    if (inside([...walls, ...returns], p)) continue;
-    assert.ok(sheetHeight(p.x, p.z) > p.y + 0.01, 'Pool edge above the spillway at ' + p.toArray());
-    joined++;
-  }
-assert.ok(joined > 400);
 for (let x = 60; x < 181; x += 0.5) {
   const z = damSpans.reduce((z, [a, w, k]) => z - Math.min(w, Math.max(0, x - a)) * k, -443);
   // At 36.17 s the pool is still visible. Dropping the reflection plane
@@ -336,6 +309,238 @@ for (const id of [32, 70, 71, 72, 73, 74, 75, 76, 77]) {
       }
     }
   }
+}
+
+// Promenade walls, copings and top rails must be continuous closed mitered
+// solids on both banks, with every rail edge and oriented post fully
+// supported on the coping and wall and seated under the top rail.
+function checkPromenadeRibbon(geoId, nodeId, material, yMin, yMax) {
+  const mesh = first.find((r) => r.op === 4 && r.id === nodeId);
+  assert.ok(mesh && mesh.parent === 0 && mesh.geometry === geoId && mesh.material === material);
+  const geom = first.find((r) => r.op === 2 && r.id === geoId);
+  assert.ok(geom && geom.vertices.length > 0 && geom.indices.length > 0);
+  const v = geom.vertices,
+    ix = geom.indices;
+  for (let i = 0; i < v.length; i++) assert.ok(Number.isFinite(v[i]), `Non-finite vertex in ${geoId}`);
+  const edges = new Map();
+  const topTris = [];
+  let loY = Infinity,
+    hiY = -Infinity;
+  const keyOf = (vi) =>
+    [Math.round(v[vi * 6] * 1e4), Math.round(v[vi * 6 + 1] * 1e4), Math.round(v[vi * 6 + 2] * 1e4)].join(',');
+  for (let t = 0; t < ix.length; t += 3) {
+    const a = ix[t],
+      b = ix[t + 1],
+      c = ix[t + 2];
+    const pa = v.subarray(a * 6, a * 6 + 3),
+      pb = v.subarray(b * 6, b * 6 + 3),
+      pc = v.subarray(c * 6, c * 6 + 3);
+    for (const p of [pa, pb, pc]) {
+      loY = Math.min(loY, p[1]);
+      hiY = Math.max(hiY, p[1]);
+    }
+    const e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+    const e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+    const cr = [
+      e1[1] * e2[2] - e1[2] * e2[1],
+      e1[2] * e2[0] - e1[0] * e2[2],
+      e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    const area2 = Math.hypot(...cr);
+    assert.ok(area2 > 1e-5, `Degenerate triangle in promenade mesh ${geoId}`);
+    const fn = cr.map((n) => n / area2);
+    for (const vi of [a, b, c]) {
+      const vn = v.subarray(vi * 6 + 3, vi * 6 + 6);
+      assert.ok(Math.abs(Math.hypot(...vn) - 1) < 1e-4, `Non-unit normal in ${geoId}`);
+      assert.ok(fn[0] * vn[0] + fn[1] * vn[1] + fn[2] * vn[2] > 0.999, `Inverted winding in ${geoId}`);
+    }
+    if (fn[1] > 0.999) {
+      topTris.push([
+        [pa[0], pa[2]],
+        [pb[0], pb[2]],
+        [pc[0], pc[2]],
+      ]);
+    }
+    const ks = [keyOf(a), keyOf(b), keyOf(c)];
+    for (let e = 0; e < 3; e++) {
+      const k = ks[e] + '->' + ks[(e + 1) % 3];
+      edges.set(k, (edges.get(k) ?? 0) + 1);
+    }
+  }
+  assert.ok(Math.abs(loY - yMin) < 1e-3 && Math.abs(hiY - yMax) < 1e-3, `Promenade Y bounds ${geoId}`);
+  for (const [k, n] of edges) {
+    assert.equal(n, 1, `Duplicate half-edge ${k} in ${geoId}`);
+    const [p, q] = k.split('->');
+    assert.equal(edges.get(q + '->' + p), 1, `Open seam edge ${k} in ${geoId}`);
+  }
+  // Top face triangles must form one connected component with no gaps at bends.
+  const topEdges = new Map();
+  const adj = topTris.map(() => []);
+  const k2 = ([x, z]) => `${Math.round(x * 1e4)},${Math.round(z * 1e4)}`;
+  for (let i = 0; i < topTris.length; i++) {
+    for (let e = 0; e < 3; e++) {
+      const a = topTris[i][e],
+        b = topTris[i][(e + 1) % 3];
+      const p = k2(a),
+        q = k2(b);
+      const key = p < q ? `${p}|${q}` : `${q}|${p}`;
+      if (!topEdges.has(key)) topEdges.set(key, []);
+      topEdges.get(key).push({tri: i, seg: [a, b]});
+    }
+  }
+  const boundary = [];
+  for (const list of topEdges.values()) {
+    assert.ok(list.length <= 2, `Non-manifold top edge in ${geoId}`);
+    if (list.length === 2) {
+      adj[list[0].tri].push(list[1].tri);
+      adj[list[1].tri].push(list[0].tri);
+    } else {
+      boundary.push(list[0].seg);
+    }
+  }
+  const seen = new Set([0]);
+  const stack = [0];
+  while (stack.length) {
+    for (const next of adj[stack.pop()]) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        stack.push(next);
+      }
+    }
+  }
+  assert.equal(seen.size, topTris.length, `Disconnected promenade top surface in ${geoId}`);
+  return {topTris, boundary};
+}
+function sdTopTri(tri, x, z) {
+  let inside = true,
+    minD = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const a = tri[i],
+      b = tri[(i + 1) % 3];
+    const ex = b[0] - a[0],
+      ez = b[1] - a[1],
+      l = Math.hypot(ex, ez);
+    if (ex * (z - a[1]) - ez * (x - a[0]) > 0) inside = false;
+    const t = Math.max(0, Math.min(1, ((x - a[0]) * ex + (z - a[1]) * ez) / (l * l)));
+    minD = Math.min(minD, Math.hypot(x - (a[0] + t * ex), z - (a[1] + t * ez)));
+  }
+  return inside ? -minD : minD;
+}
+function sdSurface({topTris, boundary}, x, z) {
+  const inside = topTris.some((t) => sdTopTri(t, x, z) <= 1e-4);
+  let minD = Infinity;
+  for (const [a, b] of boundary) {
+    const ex = b[0] - a[0],
+      ez = b[1] - a[1],
+      l2 = ex * ex + ez * ez;
+    const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - a[0]) * ex + (z - a[1]) * ez) / l2)) : 0;
+    minD = Math.min(minD, Math.hypot(x - (a[0] + t * ex), z - (a[1] + t * ez)));
+  }
+  return inside ? -minD : minD;
+}
+
+const promenadeBanks = [
+  {
+    name: 'west',
+    wall: checkPromenadeRibbon(500, 501, 16, -1.7, 2.6),
+    coping: checkPromenadeRibbon(502, 503, 15, 2.57, 2.81),
+    rail: checkPromenadeRibbon(504, 505, 17, 3.7075, 3.8525),
+  },
+  {
+    name: 'east',
+    wall: checkPromenadeRibbon(506, 507, 16, -1.7, 2.6),
+    coping: checkPromenadeRibbon(508, 509, 15, 2.57, 2.81),
+    rail: checkPromenadeRibbon(510, 511, 17, 3.7075, 3.8525),
+  },
+];
+const returns = [...boxes(0, 16), ...boxes(0, 15)]
+  .filter((m) => Math.abs(m[13] - 0.9) < 0.01 && Math.abs(m[5] - 3.2) < 0.01)
+  .map((m) => unitBox(new Matrix4().fromArray(m)));
+assert.equal(returns.length, 2);
+const inWall = (p) => p.y >= -1.7 && p.y <= 2.6 && promenadeBanks.some(({wall}) => sdSurface(wall, p.x, p.z) <= 0);
+// Check between the vertices as well, where a chord can cut a bend.
+const along = (a, b) => [0, 0.25, 0.5, 0.75, 1].map((f) => a.clone().lerp(b, f));
+for (let j = 1; j < poolRows; j++)
+  for (const i of [0, poolColumns - 1])
+    for (const p of along(poolPoint(i, j - 1), poolPoint(i, j)))
+      assert.ok(inWall(p), 'Pool outside the bank at ' + p.toArray());
+let joined = 0;
+for (let i = 1; i < poolColumns; i++)
+  for (const p of along(poolPoint(i - 1, poolRows - 1), poolPoint(i, poolRows - 1))) {
+    if (inWall(p) || returns.some((box) => box.containsPoint(p))) continue;
+    assert.ok(sheetHeight(p.x, p.z) > p.y + 0.01, 'Pool edge above the spillway at ' + p.toArray());
+    joined++;
+  }
+assert.ok(joined > 400);
+for (const bank of promenadeBanks) {
+  for (const tri of bank.rail.topTris) {
+    const mid = [(tri[0][0] + tri[1][0] + tri[2][0]) / 3, (tri[0][1] + tri[1][1] + tri[2][1]) / 3];
+    for (const [x, z] of [...tri, mid]) {
+      assert.ok(sdSurface(bank.coping, x, z) <= 1e-3, `${bank.name} rail off coping at ${x},${z}`);
+      assert.ok(sdSurface(bank.wall, x, z) <= 1e-3, `${bank.name} rail off wall at ${x},${z}`);
+    }
+  }
+}
+const railPosts = boxes(0, 17).filter((m) => Math.abs(m[13] - 3.21) < 0.01 && Math.abs(m[5] - 1.1) < 0.01);
+assert.ok(railPosts.length > 600);
+let westInletPosts = 0;
+for (const m of railPosts) {
+  const cx = m[12],
+    cy = m[13],
+    cz = m[14];
+  assert.ok(cy - m[5] / 2 < 2.81 && cy - m[5] / 2 > 2.57, 'Post base not embedded in coping');
+  assert.ok(cy + m[5] / 2 > 3.7075 && cy + m[5] / 2 < 3.8525, 'Post top not embedded in rail');
+  const hx = [m[0] * 0.5, m[2] * 0.5],
+    hz = [m[8] * 0.5, m[10] * 0.5];
+  const corners = [
+    [cx - hx[0] - hz[0], cz - hx[1] - hz[1]],
+    [cx + hx[0] - hz[0], cz + hx[1] - hz[1]],
+    [cx + hx[0] + hz[0], cz + hx[1] + hz[1]],
+    [cx - hx[0] + hz[0], cz - hx[1] + hz[1]],
+  ];
+  const supported = promenadeBanks.some((bank) =>
+    corners.every(
+      ([x, z]) =>
+        sdSurface(bank.coping, x, z) <= 1e-3 &&
+        sdSurface(bank.wall, x, z) <= 1e-3 &&
+        sdSurface(bank.rail, x, z) <= 1e-3,
+    ),
+  );
+  assert.ok(supported, `Unsupported or misaligned rail post at ${cx.toFixed(2)},${cz.toFixed(2)}`);
+  if (cx < 90 && cz >= -452 && cz <= -398) westInletPosts++;
+}
+assert.ok(westInletPosts >= 18, `Expected dense post support around west inlet, got ${westInletPosts}`);
+// Every bank must have posts supporting both terminal ends (no long cantilever)
+// and continuous post spacing along its railing.
+for (const [bankIdx, bank] of promenadeBanks.entries()) {
+  const bankPosts = railPosts.filter((m) => sdSurface(bank.rail, m[12], m[14]) <= 1e-3);
+  assert.ok(bankPosts.length > 300, `Missing posts on ${bank.name} bank`);
+  assert.ok(bankPosts.some((m) => m[14] < -748.5), `Missing north terminal post on ${bank.name} bank`);
+  assert.ok(bankPosts.some((m) => m[14] > 548.5), `Missing south terminal post on ${bank.name} bank`);
+  for (let i = 1; i < bankPosts.length; i++) {
+    const gap = Math.hypot(bankPosts[i][12] - bankPosts[i - 1][12], bankPosts[i][14] - bankPosts[i - 1][14]);
+    assert.ok(gap < 4.6, `Oversized post span (${gap.toFixed(2)} m) on ${bank.name} bank`);
+  }
+  if (bankIdx === 0) {
+    // Untouched dry concrete return (54,-445)->(64,-443.5) remains seated in the west wall.
+    const ret = boxes(0, 16).find((m) => Math.abs(m[12] - 59) < 0.1 && Math.abs(m[13] - 0.9) < 0.05);
+    assert.ok(ret, 'Missing dry concrete return');
+    const hx = [ret[0] * 0.5, ret[2] * 0.5],
+      hz = [ret[8] * 0.5, ret[10] * 0.5];
+    for (const s of [-1, 1]) {
+      const wx = ret[12] - hx[0] + s * hz[0],
+        wz = ret[14] - hx[1] + s * hz[1];
+      assert.ok(sdSurface(bank.wall, wx, wz) < -0.5, `Dry return west corner detached from west wall at ${wx},${wz}`);
+    }
+  }
+}
+for (const pole of poles) {
+  const x = pole[12],
+    z = pole[14];
+  const onBank = promenadeBanks.some(
+    (bank) => sdSurface(bank.coping, x, z) < -2.0 && sdSurface(bank.wall, x, z) < -2.0,
+  );
+  assert.ok(onBank, `Embankment lamp off promenade at ${x},${z}`);
 }
 
 const finials = capitolMeshes.filter((r) => r.geometry === 47);
