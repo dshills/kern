@@ -162,6 +162,39 @@ async function exercise({mode, data}) {
   await clean();
   check(!statuses.length && !errors.length && !updates, 'late renderer was published');
 
+  // A replacement can also finish after its owner has gone away.
+  start();
+  await ready();
+  release = undefined;
+  inject = () => new Promise(resolve => { release = resolve; });
+  const replacement = host.recover();
+  await until(() => release, 'delayed replacement');
+  host.dispose();
+  release();
+  await replacement;
+  check(statuses.length === 1 && !errors.length && !host.renderer(), 'late replacement was published');
+  await clean();
+
+  // Collapse a running stage while pausing. Neither loop should poll for
+  // layout. ResizeObserver must wake the paused scene at its original size.
+  start();
+  await ready();
+  const priorUpdates = updates, priorDraws = submissions;
+  stage.style.width = '0px';
+  host.pause(true);
+  await tick();
+  await tick();
+  await tick();
+  check(!app.size && updates === priorUpdates && submissions === priorDraws, 'zero-size app loop');
+  check(!internal.size, 'zero-size renderer loop');
+  stage.style.width = '192px';
+  await until(() => submissions > priorDraws, 'paused resize');
+  await tick();
+  check(internal.size === 1, 'renderer loop did not restart');
+  check(!app.size && updates === priorUpdates+1 && submissions === priorDraws+1 && !errors.length,
+    'paused resize did not draw exactly once');
+  await clean();
+
   // Report a first loss before selectRenderer resolves. Only publish the retry.
   const before = attempts;
   inject = r => r.onDeviceLost();

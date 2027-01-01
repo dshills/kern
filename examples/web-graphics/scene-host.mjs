@@ -99,7 +99,13 @@ export function mountScene(element, bytes, {
   }
   function resize() {
     const w = element.clientWidth, h = element.clientHeight;
-    if (!w || !h) { last = undefined; return false; }
+    if (!w || !h) {
+      last = undefined;
+      // Three r188 keeps a frame counter running even with a null animation
+      // callback. It has no public stop API. render() restarts it on resize.
+      renderer._animation?.stop?.();
+      return false;
+    }
     const ratio = Math.min(2,devicePixelRatio,limit/w,limit/h);
     if (!size || size.w !== w || size.h !== h || size.ratio !== ratio) {
       renderer.setPixelRatio(ratio);
