@@ -58,10 +58,14 @@ is not flat and convex, setup reports an error and draws nothing.
 pane has slightly different normals that tilt up toward its head, so the
 glass is uneven and catches the sun one pane at a time.
 
-**Cost.** Setup writes about 207,000 triangles in 12.5 MB. In 40 interleaved
-Node runs on an Apple silicon Mac, the fastest setup took 99.6 ms with the
-original clipper and 103.2 ms with `std/projectshadow` for the same casters.
-Including the end piers brought that to 121.5 ms. These are best-case times.
+**Cost.** Kern groups consecutive shadow casters in runs of 16. Nearby
+parts tend to occur together, so a single bounds check often skips the
+entire run. The remaining casters stay in their original order.
+
+Setup writes 206,574 triangles in 12,542,928 bytes. In 12 interleaved
+wasm32 release runs in Node on an Apple silicon Mac, median setup time
+including host decoding fell from 121 ms to 77 ms. The setup output
+was byte-for-byte identical. The extra bounds use about 68 KB of state.
 Each subsequent flight frame sends one camera record, 68 bytes including
 the frame header. Picking changes materials without uploading geometry.
 

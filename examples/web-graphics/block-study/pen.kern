@@ -3,15 +3,16 @@
 // The host has no shadow maps, so the shadows here are geometry. The city is
 // drawn several times. The first time the pen only collects the sunlit faces
 // of the large solids, as casters. After that, every sunlit face it draws is
-// compared with them: bounds across the light rule most of them out, and
-// std/projectshadow works out the shadow of the rest. It is drawn just above
-// the face with the same material, and with a normal turned square to the
-// sun. It loses the sun and keeps the sky, and it follows the building when a
-// pick changes its colors.
+// compared with them: bounds across the light rule most of them out, 16 at a
+// time where they can, and std/projectshadow works out the shadow of the
+// rest. It is drawn just above the face with the same material, and with a
+// normal turned square to the sun. It loses the sun and keeps the sky, and it
+// follows the building when a pick changes its colors.
 module blockstudy
 
 import "std/geometry"
 import "std/linalg"
+import "std/math"
 import "std/projectshadow"
 import "std/scene"
 
@@ -20,6 +21,10 @@ const MAX_VERTICES: usize = 131072usize
 const MAX_INDICES: usize = 196608usize
 const MAX_TREES: usize = 96usize
 const MAX_RING: usize = 32usize
+
+// How many casters in a row share one bound. A pen has room for
+// MAX_CASTERS / RUN runs.
+const RUN: usize = 16usize
 
 // Lifts a shadow off its face, and keeps a face out of its own shadow.
 const LIFT: f64 = 0.005f64
@@ -38,14 +43,11 @@ struct Side { normal: geometry.Vec3; limit: f64 }
 // The sunlight that passes through a polygon, as one side for each edge.
 struct Beam { n: usize; side: [8]Side }
 
-// A sunlit face, and its bounds in sun space: x and y across the light, z
-// toward the sun.
-struct Caster {
-    n: usize
-    at: [8]geometry.Vec3
-    beam: Beam
-    x0: f64; x1: f64; y0: f64; y1: f64; top: f64
-}
+// Bounds in sun space: x and y across the light, z toward the sun.
+struct Bounds { x0: f64; x1: f64; y0: f64; y1: f64; z0: f64; z1: f64 }
+
+// A sunlit face.
+struct Caster { n: usize; at: [8]geometry.Vec3; beam: Beam }
 
 struct Tree { at: geometry.Vec3; radius: f64; golden: bool }
 
@@ -64,6 +66,8 @@ struct Pen {
     trees: usize
     tree: [96]Tree
     caster: [6144]Caster
+    bound: [6144]Bounds   // of each caster, apart from it so that a scan is short
+    run: [384]Bounds      // of each RUN casters in a row
     vertex: [131072]scene.Vertex
     index: [196608]u32
     // storage for std/extrude
@@ -112,6 +116,51 @@ func sun_space(p: view[Pen], v: geometry.Vec3) -> geometry.Vec3 {
     return v3(v.dot(p.across), v.dot(p.along), v.dot(p.sun))
 }
 
+// The bounds of at least one point.
+func bounds(p: view[Pen], points: view[]geometry.Vec3) -> Bounds {
+    first := sun_space(p, points[0usize])
+    var b: Bounds = Bounds { x0: first.x, x1: first.x, y0: first.y, y1: first.y, z0: first.z, z1: first.z }
+    for i in 1usize..len(points) {
+        s := sun_space(p, points[i])
+        if s.x < b.x0 { b.x0 = s.x }
+        if s.x > b.x1 { b.x1 = s.x }
+        if s.y < b.y0 { b.y0 = s.y }
+        if s.y > b.y1 { b.y1 = s.y }
+        if s.z < b.z0 { b.z0 = s.z }
+        if s.z > b.z1 { b.z1 = s.z }
+    }
+    return b
+}
+
+func widened(a: Bounds, b: Bounds) -> Bounds {
+    return Bounds {
+        x0: math.min(a.x0, b.x0), x1: math.max(a.x1, b.x1),
+        y0: math.min(a.y0, b.y0), y1: math.max(a.y1, b.y1),
+        z0: math.min(a.z0, b.z0), z1: math.max(a.z1, b.z1)
+    }
+}
+
+// Whether a caster within a is clear of the light that falls on b.
+func clear(a: view[Bounds], b: view[Bounds]) -> bool {
+    return a.z1 <= b.z0 || a.x0 >= b.x1 || a.x1 <= b.x0 || a.y0 >= b.y1 || a.y1 <= b.y0
+}
+
+// The first caster from k on whose bounds are not clear of b, or p.casters.
+// The city is drawn part by part, so casters in a row are close together, and
+// most runs are clear as a whole. The order of the casters is kept.
+func next(p: view[Pen], b: view[Bounds], k: usize) -> usize {
+    var i: usize = k
+    while i < p.casters {
+        if i % RUN == 0usize && clear(p.run[i / RUN], b) {
+            i = i + RUN
+            continue
+        }
+        if !clear(p.bound[i], b) { return i }
+        i = i + 1usize
+    }
+    return p.casters
+}
+
 // The normal of a face in shadow: the sun's share removed, and a little more.
 func shaded_normal(p: view[Pen], n: geometry.Vec3) -> geometry.Vec3 {
     return unit_or(n.subtract(p.sun.scale(n.dot(p.sun) + 0.01f64)), p.along)
@@ -154,15 +203,11 @@ func cast(p: edit[Pen], corners: view[]geometry.Vec3) {
     var c: Caster = zero()
     c.n = len(corners)
     c.beam = beam(p.sun, corners)
-    for i in 0usize..c.n {
-        s := sun_space(p, corners[i])
-        c.at[i] = corners[i]
-        if i == 0usize || s.x < c.x0 { c.x0 = s.x }
-        if i == 0usize || s.x > c.x1 { c.x1 = s.x }
-        if i == 0usize || s.y < c.y0 { c.y0 = s.y }
-        if i == 0usize || s.y > c.y1 { c.y1 = s.y }
-        if i == 0usize || s.z > c.top { c.top = s.z }
-    }
+    for i in 0usize..c.n { c.at[i] = corners[i] }
+    b := bounds(p, corners)
+    run := p.casters / RUN
+    if p.casters % RUN == 0usize { p.run[run] = b } else { p.run[run] = widened(p.run[run], b) }
+    p.bound[p.casters] = b
     p.caster[p.casters] = c
     p.casters = p.casters + 1usize
 }
@@ -243,23 +288,13 @@ func shade(p: edit[Pen], corners: view[]geometry.Vec3, n: geometry.Vec3, look: g
     dim := shaded_normal(p, look)
     lift := n.scale(LIFT)
     speck := SPECK / n.dot(p.sun)
-    var x0: f64 = 0.0f64
-    var x1: f64 = 0.0f64
-    var y0: f64 = 0.0f64
-    var y1: f64 = 0.0f64
-    var low: f64 = 0.0f64
-    for i in 0usize..count {
-        s := sun_space(p, corners[i])
-        if i == 0usize || s.x < x0 { x0 = s.x }
-        if i == 0usize || s.x > x1 { x1 = s.x }
-        if i == 0usize || s.y < y0 { y0 = s.y }
-        if i == 0usize || s.y > y1 { y1 = s.y }
-        if i == 0usize || s.z < low { low = s.z }
-    }
+    box := bounds(p, corners)
     front := [Side { normal: n, limit: corners[0usize].dot(n) + CLEAR }]
     light := beam(p.sun, corners)
-    for k in 0usize..p.casters {
-        if p.caster[k].top <= low || p.caster[k].x0 >= x1 || p.caster[k].x1 <= x0 || p.caster[k].y0 >= y1 || p.caster[k].y1 <= y0 { continue }
+    var following: usize = next(p, box, 0usize)
+    while following < p.casters {
+        k := following
+        following = next(p, box, k + 1usize)
         if !meets(p.caster[k].at[:p.caster[k].n], front) || !meets(p.caster[k].at[:p.caster[k].n], light.side[:count]) || !meets(corners, p.caster[k].beam.side[:p.caster[k].n]) { continue }
         var cut: projectshadow.Shadow = zero()
         match projectshadow.shadow_into(p.caster[k].at[:p.caster[k].n], corners, p.sun, CLEAR, p.shadow, p.shadow_work) {
@@ -285,10 +320,12 @@ func shade(p: edit[Pen], corners: view[]geometry.Vec3, n: geometry.Vec3, look: g
 
 // Whether a caster stands well clear between a point and the sun.
 func hidden(p: view[Pen], at: geometry.Vec3) -> bool {
-    s := sun_space(p, at)
     point := [at]
-    for k in 0usize..p.casters {
-        if p.caster[k].top <= s.z || p.caster[k].x0 >= s.x || p.caster[k].x1 <= s.x || p.caster[k].y0 >= s.y || p.caster[k].y1 <= s.y { continue }
+    box := bounds(p, point)
+    var following: usize = next(p, box, 0usize)
+    while following < p.casters {
+        k := following
+        following = next(p, box, k + 1usize)
         if !meets(point, p.caster[k].beam.side[:p.caster[k].n]) { continue }
         // how far along the light the caster is
         a := p.caster[k].at[0usize]
