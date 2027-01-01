@@ -1,0 +1,129 @@
+//! phase: 6
+//! expect: output bvh_closest
+module t
+import "std/bvh"
+import "std/geometry"
+import "std/rand"
+
+func v(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func verify(hit: Option[bvh.SurfacePoint], point: geometry.Vec3, d: f64, a: f64, b: f64, c: f64) {
+    match hit {
+        Some(h) => {
+            expect(h.triangle == 0usize && h.point == point && h.distance_squared == d)
+            expect(h.a == a && h.b == b && h.c == c)
+        }
+        None => trap_kind(explicit)
+    }
+}
+
+func absent(hit: Option[bvh.SurfacePoint]) {
+    match hit {
+        Some(h) => trap_kind(explicit)
+        None => { }
+    }
+}
+
+func analytic(s: f64) {
+    o := v(0.0f64, 0.0f64, 0.0f64)
+    x := v(s, 0.0f64, 0.0f64)
+    y := v(0.0f64, s, 0.0f64)
+    positions := [o, x, y]
+    indices := [0u32, 1u32, 2u32]
+    match bvh.Bvh.build(positions, indices) {
+        Ok(tree) => {
+            q := s * 0.25f64
+            verify(tree.closest(v(q, q, -s)), v(q, q, 0.0f64), s*s, 0.5f64, 0.25f64, 0.25f64)
+            verify(tree.closest(v(s, s, 0.0f64)), v(q+q, q+q, 0.0f64), s*s*0.5f64, 0.0f64, 0.5f64, 0.5f64)
+            verify(tree.closest(x), x, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+            verify(tree.closest(v(-s, -s, s)), o, 3.0f64*s*s, 1.0f64, 0.0f64, 0.0f64)
+            absent(tree.closest(v(bvh.infinity, s, s)))
+            absent(tree.closest(v(s, bvh.infinity - bvh.infinity, s)))
+            absent(tree.closest(v(s, s, -2.0f64*bvh.coordinate_limit)))
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    match bvh.Bvh.build(positions, indices[0usize:0usize]) {
+        Ok(tree) => absent(tree.closest(o))
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func ties() {
+    // The negative half is visited first. Its twin in the deferred box
+    // must still win at exactly the same distance.
+    positions := [v(1.0f64, 0.0f64, 0.0f64), v(-1.0f64, 0.0f64, 0.0f64)]
+    indices := [0u32,0u32,0u32, 1u32,1u32,1u32, 0u32,0u32,0u32, 1u32,1u32,1u32, 0u32,0u32,0u32, 1u32,1u32,1u32]
+    match bvh.Bvh.build(positions, indices) {
+        Ok(tree) => verify(tree.closest(v(0.0f64, 0.0f64, 0.0f64)), positions[0usize], 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+        Err(e) => trap_kind(explicit)
+    }
+    line := [positions[0usize], positions[1usize], v(0.0f64, 0.0f64, 0.0f64)]
+    corners := [0u32, 1u32, 2u32]
+    match bvh.Bvh.build(line, corners) {
+        Ok(tree) => verify(tree.closest(v(0.5f64, 2.0f64, 0.0f64)), v(0.5f64, 0.0f64, 0.0f64), 4.0f64, 0.75f64, 0.25f64, 0.0f64)
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func random_point(r: edit[rand.Rng]) -> geometry.Vec3 {
+    x := f64(r.below(20u64))
+    y := f64(r.below(20u64))
+    return v(x, y, f64(r.below(20u64)))
+}
+
+func compare() {
+    var r: rand.Rng = rand.Rng.seeded(42u64)
+    var positions: [96]geometry.Vec3 = zero()
+    var indices: [96]u32 = zero()
+    var nodes: [32]bvh.Node = zero()
+    var triangles: [32]bvh.Triangle = zero()
+    for i in 0usize..96usize {
+        positions[i] = random_point(r)
+        indices[i] = u32(i)
+        if i % 9usize == 2usize { indices[i] = u32(i - 1usize) }
+    }
+    match bvh.build_into(positions, indices, nodes, triangles) {
+        Ok(used) => {
+            expect(used > 1usize)
+            for j in 0usize..128usize {
+                p := random_point(r)
+                var best: bvh.SurfacePoint = triangles[0usize].closest(p)
+                for tri in triangles {
+                    h := tri.closest(p)
+                    // The projection lies in the triangle and no direction
+                    // from it toward any corner reduces the distance.
+                    delta := p.subtract(h.point)
+                    expect(h.distance_squared == delta.dot(delta))
+                    expect(h.a >= 0.0f64 && h.b >= 0.0f64 && h.c >= 0.0f64)
+                    sum := h.a + h.b + h.c
+                    expect(sum > 0.99999999999f64 && sum < 1.00000000001f64)
+                    blend := tri.a.scale(h.a).add(tri.b.scale(h.b)).add(tri.c.scale(h.c))
+                    expect(blend.subtract(h.point).largest() < 0.0000000001f64)
+                    for corner in [tri.a, tri.b, tri.c] {
+                        expect(delta.dot(corner.subtract(h.point)) < 0.0000000001f64)
+                    }
+                    if h.distance_squared < best.distance_squared || (h.distance_squared == best.distance_squared && h.triangle < best.triangle) {
+                        best = h
+                    }
+                }
+                match bvh.closest_in(nodes[0usize:used], triangles, p) {
+                    Some(hit) => expect(hit == best)
+                    None => trap_kind(explicit)
+                }
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func main() -> i32 {
+    analytic(4.0f64)
+    analytic(bvh.coordinate_limit)
+    analytic(bvh.direction_minimum)
+    ties()
+    compare()
+    print_str("closest ok")
+    println()
+    return 0i32
+}

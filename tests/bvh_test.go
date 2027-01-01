@@ -257,7 +257,7 @@ func TestBVHExactOracle(t *testing.T) {
 // TestBVHSelfhostFixtures runs the fixtures with the self-hosted compiler.
 func TestBVHSelfhostFixtures(t *testing.T) {
 	bin := frontBinary(t)
-	for _, name := range []string{"bvh_nearest", "bvh_differential", "bvh_facing"} {
+	for _, name := range []string{"bvh_nearest", "bvh_differential", "bvh_facing", "bvh_closest"} {
 		path := filepath.Join("run", name+".kern")
 		want, err := os.ReadFile(filepath.Join("run", name+".out"))
 		if err != nil {
@@ -319,6 +319,12 @@ extern "C" func pick(x: f64, y: f64, want: u32) -> f64 {
         Ok(used) => {
             match bvh.nearest_in(nodes[0usize:used], triangles, ray, spatial.forward()) {
                 Some(hit) => {
+                    match bvh.closest_in(nodes[0usize:used], triangles, ray.origin) {
+                        Some(h) => {
+                            if h.triangle != hit.triangle || h.distance_squared != 9.0f64 || h.point != ray.at(hit.t) { return -4.0f64 }
+                        }
+                        None => return -5.0f64
+                    }
                     if hit.triangle == usize(want) { return hit.t }
                     return -3.0f64
                 }

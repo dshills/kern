@@ -1,0 +1,103 @@
+// std/meshlet: order-preserving clusters of indexed scene triangles.
+// All storage belongs to the caller. See docs/meshlet.md.
+module meshlet
+
+import "std/geometry"
+import "std/math"
+import "std/scene"
+import "std/spatial"
+
+union Error { InvalidLimits; Length; Index; NonFinite; Capacity }
+
+struct Limits { vertices: usize; triangles: usize }
+
+struct Cluster {
+    vertex_offset: usize  // first entry in the local-to-source remap
+    vertex_count: usize
+    index_offset: usize   // first corner in both index streams
+    triangle_count: usize
+    bounds: spatial.Aabb
+}
+
+struct Counts { clusters: usize; vertices: usize }
+
+func point(p: scene.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(f64(p.x), f64(p.y), f64(p.z))
+}
+
+func include_point(box: spatial.Aabb, p: geometry.Vec3) -> spatial.Aabb {
+    a := box.min
+    b := box.max
+    return spatial.Aabb {
+        min: geometry.vec3(math.min(a.x, p.x), math.min(a.y, p.y), math.min(a.z, p.z)),
+        max: geometry.vec3(math.max(b.x, p.x), math.max(b.y, p.y), math.max(b.z, p.z)),
+    }
+}
+
+// build packs the longest consecutive run fitting each cluster. Local
+// numbers follow first use. Only work may change on failure.
+func build(vertices: view[]scene.Vertex, indices: view[]u32, limits: Limits,
+           clusters: edit[]Cluster, remap: edit[]u32, local: edit[]u8,
+           work: edit[]usize) -> Result[Counts, Error] {
+    if limits.vertices < 3usize || limits.vertices > 256usize || limits.triangles == 0usize { return Err(InvalidLimits) }
+    if len(indices) % 3usize != 0usize { return Err(Length) }
+    if len(work) < len(vertices) || len(local) < len(indices) { return Err(Capacity) }
+    for v in vertices {
+        if !scene.finite3(v.position) { return Err(NonFinite) }
+    }
+    for i in indices {
+        if usize(i) >= len(vertices) { return Err(Index) }
+    }
+
+    // Count first, then replay the same decisions with known capacities.
+    // work[v] is one past v's absolute remap slot. Slots at or before
+    // base belong to earlier clusters, so no per-cluster clear is needed.
+    var used: Counts = zero()
+    for pass in 0usize..2usize {
+        for v in 0usize..len(vertices) { work[v] = 0usize }
+        used = zero()
+        first := 0usize
+        while first < len(indices) {
+            base := used.vertices
+            end := first
+            p := point(vertices[usize(indices[first])].position)
+            box := spatial.Aabb { min: p, max: p }
+            while end < len(indices) && (end - first) / 3usize < limits.triangles {
+                // Count each new source once even on a degenerate face.
+                a := usize(indices[end])
+                b := usize(indices[end + 1usize])
+                c := usize(indices[end + 2usize])
+                extra := 0usize
+                if work[a] <= base { extra = extra + 1usize }
+                if b != a && work[b] <= base { extra = extra + 1usize }
+                if c != a && c != b && work[c] <= base { extra = extra + 1usize }
+                if used.vertices - base + extra > limits.vertices { break }
+
+                for i in end..(end + 3usize) {
+                    v := usize(indices[i])
+                    if work[v] <= base {
+                        if pass == 1usize {
+                            remap[used.vertices] = indices[i]
+                            box = include_point(box, point(vertices[v].position))
+                        }
+                        used.vertices = used.vertices + 1usize
+                        work[v] = used.vertices
+                    }
+                    if pass == 1usize { local[i] = u8(work[v] - base - 1usize) }
+                }
+                end = end + 3usize
+            }
+            if pass == 1usize {
+                clusters[used.clusters] = Cluster {
+                    vertex_offset: base, vertex_count: used.vertices - base,
+                    index_offset: first, triangle_count: (end - first) / 3usize,
+                    bounds: box,
+                }
+            }
+            used.clusters = used.clusters + 1usize
+            first = end
+        }
+        if used.clusters > len(clusters) || used.vertices > len(remap) { return Err(Capacity) }
+    }
+    return Ok(used)
+}

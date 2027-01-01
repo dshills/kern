@@ -1,4 +1,4 @@
-// std/bvh: the nearest triangle of an indexed mesh along a ray, found
+// std/bvh: ray hits and closest surface points on an indexed mesh, found
 // through a bounding volume hierarchy. Imported with `import "std/bvh"`;
 // every declaration is exported (spec/types.md §1). The guide is
 // docs/bvh.md.
@@ -10,10 +10,10 @@
 //     }
 //
 // Everything here is safe Kern over std/geometry and std/spatial. build
-// allocates twice, up front; nearest allocates nothing. build_into and
-// nearest_in do the same work in the caller's slices, without a heap.
+// allocates twice, up front; queries allocate nothing. build_into and
+// the slice queries do the same work in the caller's slices, without a heap.
 //
-// The answer does not depend on the tree. It is exactly, to the last bit,
+// The ray answer does not depend on the tree. It is exactly, to the last bit,
 // what testing every triangle in turn would give:
 //   - Parent bounds contain child bounds exactly: they are minima and
 //     maxima of the vertices, and nothing rounds.
@@ -368,6 +368,13 @@ impl Bvh {
         return self.nodes.capacity() * size_of[Node]() + self.triangles.capacity() * size_of[Triangle]()
     }
 
+    // closest finds the surface point nearest p, including collapsed edges
+    // and vertices. Equal squared distances favor the lowest triangle index.
+    // An empty mesh or a point outside in_limit gives None.
+    func closest(view self, p: geometry.Vec3) -> Option[SurfacePoint] {
+        return closest_in(self.nodes.as_view(), self.triangles.as_view(), p)
+    }
+
     // nearest is the hit with the least t in limits, both ends included, or
     // None. spatial.forward() asks for the first hit from the origin
     // onwards.
@@ -689,4 +696,125 @@ func narrow(span: Span, low: f64, high: f64, inverse: f64) -> Span {
         return Span { start: greatest(span.start, high * inverse), end: least(span.end, low * inverse) }
     }
     return Span { start: greatest(span.start, low * inverse), end: least(span.end, high * inverse) }
+}
+
+// ---- closest surface point ----
+
+// SurfacePoint uses the original triangle number and corner order of Hit.
+struct SurfacePoint {
+    point: geometry.Vec3
+    distance_squared: f64
+    triangle: usize
+    a: f64
+    b: f64
+    c: f64
+}
+
+func box_point(box: spatial.Aabb, p: geometry.Vec3) -> geometry.Vec3 {
+    return lower(box.max, upper(box.min, p))
+}
+
+func box_distance_squared(box: spatial.Aabb, p: geometry.Vec3) -> f64 {
+    d := box_point(box, p).subtract(p)
+    return d.dot(d)
+}
+
+// Project onto a closed segment. Scaling one factor keeps the denominator
+// nonzero even for an edge whose squared length rounds to zero.
+func segment_weight(a: geometry.Vec3, b: geometry.Vec3, p: geometry.Vec3) -> f64 {
+    edge := b.subtract(a)
+    size := edge.largest()
+    if size == 0.0f64 { return 0.0f64 }
+    axis := edge.over(size)
+    along_edge := p.subtract(a).dot(axis)
+    if along_edge <= 0.0f64 { return 0.0f64 }
+    extent := edge.dot(axis)
+    if along_edge >= extent { return 1.0f64 }
+    return along_edge / extent
+}
+
+impl Triangle {
+    func surface(view self, p: geometry.Vec3, a: f64, b: f64, c: f64) -> SurfacePoint {
+        blended := self.a.scale(a).add(self.b.scale(b)).add(self.c.scale(c))
+        // Keep interpolation rounding inside every ancestor box. The same
+        // subtraction and dot as box_distance_squared then preserve its bound.
+        point := box_point(self.bounds(), blended)
+        d := point.subtract(p)
+        return SurfacePoint { point: point, distance_squared: d.dot(d), triangle: usize(self.index), a: a, b: b, c: c }
+    }
+
+    // closest assumes p and the corners are in_limit.
+    func closest(view self, p: geometry.Vec3) -> SurfacePoint {
+        ab := self.b.subtract(self.a)
+        ac := self.c.subtract(self.a)
+        normal := ab.cross(ac)
+        size := normal.largest()
+        if size > 0.0f64 {
+            // Signed projected areas. Scale the normal before taking dots:
+            // squaring the original normal could overflow at coordinate_limit.
+            axis := normal.over(size)
+            total := normal.dot(axis)
+            ap := p.subtract(self.a)
+            b := ap.cross(ac).dot(axis)
+            c := ab.cross(ap).dot(axis)
+            if b > 0.0f64 && c > 0.0f64 && b + c < total {
+                return self.surface(p, (total - (b + c)) / total, b / total, c / total)
+            }
+        }
+        // Outside the face or no area: the three closed segments include
+        // all vertices, even when two or three corners coincide.
+        u := segment_weight(self.a, self.b, p)
+        v := segment_weight(self.b, self.c, p)
+        w := segment_weight(self.c, self.a, p)
+        var best: SurfacePoint = self.surface(p, 1.0f64 - u, u, 0.0f64)
+        bc := self.surface(p, 0.0f64, 1.0f64 - v, v)
+        ca := self.surface(p, w, 0.0f64, 1.0f64 - w)
+        if bc.distance_squared < best.distance_squared { best = bc }
+        if ca.distance_squared < best.distance_squared { best = ca }
+        return best
+    }
+}
+
+// closest_in is Bvh.closest over the same slices as nearest_in.
+func closest_in(nodes: view[]Node, triangles: view[]Triangle, p: geometry.Vec3) -> Option[SurfacePoint] {
+    if len(nodes) == 0usize || !in_limit(p) { return None }
+    var best: SurfacePoint = zero()
+    best.distance_squared = infinity
+    var waiting: [64]u32 = zero()
+    var distances: [64]f64 = zero()
+    var depth: usize = 0usize
+    var at: usize = 0usize
+    while true {
+        node := nodes[at]
+        if node.count == 0u32 {
+            left := at + 1usize
+            right := usize(node.link)
+            l := box_distance_squared(nodes[left].bounds, p)
+            r := box_distance_squared(nodes[right].bounds, p)
+            if greatest(l, r) <= best.distance_squared {
+                if r < l { waiting[depth] = u32(left) } else { waiting[depth] = node.link }
+                distances[depth] = greatest(l, r)
+                depth = depth + 1usize
+            }
+            if least(l, r) <= best.distance_squared {
+                if r < l { at = right } else { at = left }
+                continue
+            }
+        } else {
+            first := usize(node.link)
+            for i in first..first + usize(node.count) {
+                hit := triangles[i].closest(p)
+                if hit.distance_squared < best.distance_squared || (hit.distance_squared == best.distance_squared && hit.triangle < best.triangle) {
+                    best = hit
+                }
+            }
+        }
+        // The nearer child may have lowered the bound since we deferred its sibling.
+        while depth > 0usize && distances[depth - 1usize] > best.distance_squared {
+            depth = depth - 1usize
+        }
+        if depth == 0usize { return Some(best) }
+        depth = depth - 1usize
+        at = usize(waiting[depth])
+    }
 }

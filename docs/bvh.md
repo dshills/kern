@@ -1,4 +1,4 @@
-# Triangle picking (`std/bvh`)
+# Triangle picking and closest points (`std/bvh`)
 
 `std/bvh` finds the nearest triangle of an indexed mesh along a ray: what is
 under the pointer, where a shot lands, how far down the ground is. It sorts
@@ -24,6 +24,14 @@ func main() -> i32 {
     indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
     match bvh.Bvh.build(positions, indices) {
         Ok(mesh) => {
+            match mesh.closest(geometry.vec3(1.0f64, 3.0f64, 5.0f64)) {
+                Some(h) => {
+                    expect(h.point == geometry.vec3(1.0f64, 3.0f64, 0.0f64))
+                    expect(h.distance_squared == 25.0f64 && h.triangle == 1usize)
+                    expect(h.a == 0.25f64 && h.b == 0.25f64 && h.c == 0.5f64)
+                }
+                None => return 1i32
+            }
             // from above, straight down
             ray := spatial.Ray {
                 origin: geometry.vec3(1.0f64, 3.0f64, 5.0f64),
@@ -70,6 +78,27 @@ without normalizing it, `t` means the same in both spaces.
 | `Short(n)` | a slice given to `build_into` has fewer than `n` entries, the number of triangles |
 
 An empty mesh is allowed, and nothing hits it.
+
+## Closest surface point
+
+`mesh.closest(p)` finds the point on the mesh closest to a position in mesh
+space. It returns `None` for an empty mesh or a nonfinite component or one
+whose magnitude exceeds `coordinate_limit`. Otherwise the `SurfacePoint`
+contains the position `point`, its unsigned squared Euclidean distance
+`distance_squared` from `p`, the original zero-based `triangle` number and
+weights `a`, `b`, `c` in index order. Equal computed distances favor the
+lowest triangle number. Nonuniform scaling can change which point is closest.
+
+Both sides count. A projection outside the face falls on an edge or vertex.
+A collapsed triangle still contributes its segments or single point. When
+several edges give the same minimum, the first in AB, BC, CA order supplies
+the weights. Very thin triangles can lose area to rounding, and very small
+squared distances can round to zero.
+
+The search visits the nearer child box first and skips a box only when its
+squared distance exceeds the best so far. It uses a fixed stack and no heap.
+For a tree built with `build_into`, use `bvh.closest_in(nodes[0usize:used],
+triangles[0usize:count], p)` with the same slices as `nearest_in`.
 
 ## Asking
 
