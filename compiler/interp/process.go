@@ -414,9 +414,13 @@ func procPid(it *Interp, a []Value, _ callCtx) []Value {
 	return []Value{mkInt(tyU32, 0)}
 }
 
+// FlushCapturedOnReap makes a successful try_wait publish inherited output
+// before the program resumes. Enable only before execution with in-memory
+// captures, since an arbitrary writer could block the poll indefinitely.
+func (it *Interp) FlushCapturedOnReap() { it.sh.flushOnReap = true }
+
 // procWait waits for the child (block) or checks whether it has ended: 1
-// with the status in st, 0 while it runs, or -errno. It only reaps;
-// forwarding is completed by procFlushInherited.
+// with the status in st, 0 while it runs, or -errno.
 func procWait(it *Interp, a []Value, _ callCtx) []Value {
 	callProcHook("wait")
 	p := it.proc(signedOf(a[0].(Int)))
@@ -449,6 +453,9 @@ func procWait(it *Interp, a []Value, _ callCtx) []Value {
 	it.sh.mu.Lock()
 	p.reaped = true
 	it.sh.mu.Unlock()
+	if opts == syscall.WNOHANG && it.sh.flushOnReap {
+		p.flushInherited()
+	}
 	kind, val := 0, ws.ExitStatus()
 	if ws.Signaled() {
 		kind, val = 1, int(ws.Signal())
@@ -487,13 +494,17 @@ func procRelease(it *Interp, a []Value, _ callCtx) []Value {
 // reaped child wrote to them is in the writers. It runs once per handle.
 func procFlushInherited(it *Interp, a []Value, _ callCtx) []Value {
 	if p := it.proc(signedOf(a[0].(Int))); p != nil {
-		p.flushOnce.Do(func() {
-			for _, f := range p.fwd {
-				f.flushNow()
-			}
-		})
+		p.flushInherited()
 	}
 	return nil
+}
+
+func (p *procEntry) flushInherited() {
+	p.flushOnce.Do(func() {
+		for _, f := range p.fwd {
+			f.flushNow()
+		}
+	})
 }
 
 // addFile enters f in the shared file table (std/io's descriptors, from 3

@@ -884,6 +884,7 @@ func RunProgram(mod *ir.Module, file string, o ProgramOptions) (*ProgramRun, err
 }
 
 func executeInterp(it *interp.Interp, out, errb *capture, timeout time.Duration, run func() int) (Run, bool, error) {
+	it.FlushCapturedOnReap()
 	type done struct {
 		status int
 		panic  any

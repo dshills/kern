@@ -253,10 +253,12 @@ collide with 0 to 2.
   stderr is a captured writer (the `lockedWriter` wraps anything other
   than `*os.File`), Inherit makes a pipe and a goroutine copies it into
   the `lockedWriter`. Reaping and the completion barrier are separate:
-  `proc_wait` (both `block` values) only reaps and reports, so `try_wait`
-  never waits for forwarding; the barrier is a separate intrinsic,
-  `proc_flush_inherited(h)`, that `wait` and `status` call after the
-  status is known, including when `try_wait` reaped the child earlier.
+  `wait` and `status` call `proc_flush_inherited(h)` after the status is
+  known. For in-memory test and program captures the runner also requests
+  this barrier when a poll reaps the child. This keeps inherited output
+  ahead of subsequent parent writes even if the program only calls
+  `try_wait`. A running child never triggers the barrier. Embedders with
+  potentially blocking writers retain the original nonblocking poll.
   The goroutine is the pipe's only reader and owns the read end; it
   closes it when it stops. Its states, each change made under the
   handle's mutex:

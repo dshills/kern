@@ -542,3 +542,53 @@ func TestProcNoZombies(t *testing.T) {
 		t.Fatalf("an unwaited child remains: pid %d, err %v", pid, err)
 	}
 }
+
+// Hold the forwarder until the poll requests a flush. Without the barrier
+// the parent prints AC before the child output is copied.
+func TestProcCapturedTryWaitOrder(t *testing.T) {
+	src := procPrelude + `func scenario() -> Result[(), io.IoErr] {
+    print_str("A")
+    cmd := sh("printf B")
+    child := cmd.spawn()?
+    while true {
+        match child.try_wait()? {
+            Some(s) => { break }
+            None => {}
+        }
+    }
+    print_str("C")
+    return Ok(())
+}
+func main() -> i32 {
+    r := scenario()
+    return 0i32
+}
+`
+	mod, msg := lowerFor([]*source.File{{Name: "t.kern", Bytes: []byte(src)}}, "debug")
+	if mod == nil {
+		t.Fatal(msg)
+	}
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	withHook(t, func(state string) {
+		switch state {
+		case "read":
+			<-release
+		case "requested":
+			unblock()
+		}
+	})
+	var out syncBuffer
+	it := New(mod, "t.kern", &out, os.Stderr)
+	it.FlushCapturedOnReap()
+	watchdog(t, "captured try_wait", func() {
+		if status := it.Run(); status != 0 {
+			t.Errorf("status %d", status)
+		}
+	})
+	if got := out.String(); got != "ABC" {
+		t.Fatalf("got %q, want ABC", got)
+	}
+}

@@ -110,6 +110,7 @@ func startHostPoller() {
 // sharedState is the process-wide interpreter state shared by every thread
 // (spawned threads are goroutines with their own Interp copy).
 type sharedState struct {
+	flushOnReap   bool // runner captures only, configured before execution
 	virtualTime   *atomic.Uint64
 	stdin         *string            // optional private input, consumed under mu
 	args          []string           // the program's arguments (std/io args)
