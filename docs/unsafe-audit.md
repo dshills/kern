@@ -42,16 +42,18 @@ Returning an access opened on raw memory (`ptr_view`, `ptr_edit`,
 rule (Rule 6.6); the resolver classifies these intrinsics as unsafe
 operations like every `ptr_*` function.
 
-The table below covers 87 functions and 91 unsafe blocks. The fixtures
+The table below covers all 90 functions and 95 `unsafe` blocks in
+`std/core.kern` (89 container and allocation functions with 94 blocks, plus
+`Mutex.try_with` with 1 block). The fixtures
 include `tests/run/containers.kern` (nested vectors,
 pool and arena elements with destructors, `Box.into`, `copy` of a vector,
-`pop`, `clear`), `tests/run/vec_resize.kern`, `tests/run/vec_extend.kern`, `tests/run/pool_handles.kern`, `tests/run/hello.kern`,
+`pop`, `clear`), `tests/run/vec_resize.kern`, `tests/run/vec_extend.kern`, `tests/run/vec_remove_prefix.kern`, `tests/run/pool_handles.kern`, `tests/run/hello.kern`, `tests/run/sync_basics.kern` (`Mutex.try_with` returning `false` without calling its closure when held, including by the caller),
 the in-place fixtures (`tests/run/{box,pool,arena}_*alloc_with*.kern`, `box_new_with*.kern`),
 the allocator-generic fixtures (`tests/run/vecin_*.kern`, `tests/run/{arenain_poolin,in_alloc_with,poolin_get2}.kern`, `tests/trap/{boxin_released,vecin_bounds,poolin_stale,poolin_get2_same,poolin_get2_stale}.kern`, `tests/freestanding/vecin.kern`, each with a budget allocator that traps on a `free` naming no live allocation), the fallible-allocation fixtures (`tests/run/{box_try_new,vec_try,vec_try_size,vec_reserved_append,string_try}*.kern`,
 `tests/freestanding/try_alloc.kern`), the
 examples and the container benchmarks; the failure paths are the trap
-fixtures `tests/trap/{bounds,vacant,generation,identity,disjoint,oom}.kern`, the `_oom` fixtures
-of the `alloc_with` and `try_` forms and `tests/trap/oom_vec_grow.kern` (`testing.fail_next_alloc`)
+fixtures `tests/trap/{bounds,vacant,generation,identity,disjoint,oom,vec_remove_prefix_bounds}.kern`, the `_oom` fixtures
+of the `alloc_with` and `try_` forms, `tests/trap/oom_vec_grow.kern` (`testing.fail_next_alloc`), `tests/negative/mutex_try_acquire_unsafe.kern` (rejecting `try_acquire` and `held` outside `unsafe`)
 (the span reported is the user-level call that entered the library, as the
 runtime's C containers reported it) and the `_fail` benchmark twins. The
 interpreter runs the same kern code over its byte-addressed heap, so the two
@@ -59,13 +61,13 @@ executions of every fixture compare the containers' behaviour directly.
 
 | Function | Blocks | Raw operations | Contract |
 |---|---|---|---|
-| `heap_alloc` | 1 | `heap_alloc`, `heap_try_alloc`, `ptr_addr` | requires "align is a power of two at most 4096 and size is a multiple of it" |
-| `heap_try_alloc` | 1 | `a.alloc`, `heap_try_alloc`, `ptr_null` | requires "align is a power of two at most 4096 and size is a multiple of it" |
+| `heap_alloc` | 1 | `ptr_addr` | requires "align is a power of two at most 4096 and size is a multiple of it" |
+| `heap_try_alloc` | 1 | `a.alloc`, `ptr_null` | requires "align is a power of two at most 4096 and size is a multiple of it" |
 | `heap_alloc_zeroed` | 1 | `a.alloc_zeroed` | requires "align is a power of two at most 4096 and size is a multiple of it" |
 | `heap_try_alloc_zeroed` | 1 | `a.alloc_zeroed`, `ptr_null` | requires "align is a power of two at most 4096 and size is a multiple of it" |
 | `heap_realloc` | 1 | `ptr_addr` | requires "p, old_size and align are those of one live allocation; new_size is a multiple of align" |
-| `heap_try_realloc` | 1 | `ptr_null` | requires "p, old_size and align are those of one live allocation; new_size is a multiple of align" |
-| `heap_free` | 1 | `a.free`, `heap_free` | requires "p, size and align are those of one live allocation" |
+| `heap_try_realloc` | 1 | `a.realloc`, `ptr_null` | requires "p, old_size and align are those of one live allocation; new_size is a multiple of align" |
+| `heap_free` | 1 | `a.free` | requires "p, size and align are those of one live allocation" |
 | `Box.new` | 1 | `heap_alloc`, `ptr_cast`, `ptr_store` | requires "the allocation holds one T until into or the destructor takes it" |
 | `Box.new_with` | 1 | `heap_alloc`, `heap_free`, `ptr_cast`, `ptr_init` | requires "init initializes the whole T through out on Ok and leaves the storage uninitialized on Err" |
 | `Box.new_with_ctx` | 1 | `heap_alloc`, `heap_free`, `ptr_cast`, `ptr_init_ctx` | requires "init initializes the whole T through out on Ok and leaves the storage uninitialized on Err" |
@@ -92,6 +94,8 @@ executions of every fixture compare the containers' behaviour directly.
 | `Vec.as_view` | 1 | `ptr_view_seq` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.as_edit` | 1 | `ptr_edit_seq` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.clear` | 1 | `ptr_offset`, `ptr_take` | requires "data addresses cap elements of which the first size are live" |
+| `Vec.remove_prefix` | 2 | `ptr_copy`, `ptr_offset`, `ptr_take` | requires "data addresses cap elements of which the first size are live" |
+| `Vec.clone` | 1 | `ptr_copy`, `ptr_offset`, `ptr_store`, `ptr_view` | requires "data addresses cap elements of which the first size are live" |
 | `Vec.release` | 1 | `heap_free`, `ptr_cast` | requires "data addresses cap elements of which the first size are live" |
 | `BoxIn.try_new_in` | 1 | `a.alloc`, `ptr_cast`, `ptr_store` | requires "the allocation from a holds one T until release takes it" |
 | `BoxIn.get` | 1 | `ptr_addr`, `ptr_view` | requires "p is null or addresses the live T allocated from a" |
@@ -146,14 +150,19 @@ executions of every fixture compare the containers' behaviour directly.
 | `Arena.get` | 1 | `ptr_offset`, `ptr_view` | requires "data addresses cap elements of which the first size are live" |
 | `Arena.at` | 1 | `ptr_edit`, `ptr_offset` | requires "data addresses cap elements of which the first size are live" |
 | `Arena.release` | 1 | `heap_free`, `ptr_cast`, `ptr_offset`, `ptr_take` | requires "data addresses cap elements of which the first size are live" |
+| `Mutex.try_with` | 1 | `self.try_acquire`, `self.held` | invariant "the lock is held from try_acquire to unlock, so the edit passed to f is exclusive for the call" |
 
-The runtime-provided objects keep their marker assertions; their obligations
-are met by the C runtime (`runtime/hosted/src/kern_rt.c`) and the interpreter:
+The four runtime-provided objects keep their marker assertions (`std/core.kern`
+also carries the contract `invariant "the lock guarantees exclusivity of the
+returned edit while it is live"` on the `Mutex.lock` intrinsic); their
+obligations are met by the C runtime (`runtime/hosted/src/kern_rt.c`) and the
+interpreter:
 
 | Declaration | Obligation | Exercised by |
 |---|---|---|
 | `unsafe assert Interior for Atomic` | every `Atomic` operation through a `view` is an atomic read-modify-write with the stated ordering (an LLVM atomic instruction on the inline cell natively, `atomicMu` in the interpreter) | `tests/concurrency/atomic_counter.kern` (two threads, 10,000 `fetch_add`), the litmus fixtures under `tests/concurrency/litmus/` |
-| `unsafe assert Interior for Mutex` | `lock` is runtime-exclusive escalation (Rule 5.3.6): one holder at a time, recursive acquisition traps `explicit` (natively the runtime's own parking lock, whose owner word only the holder writes and which a thread finding its own id in traps before any wait, `docs/reports/perf-gaps.md`; the owner thread identifier in the interpreter) | `tests/concurrency/mutex_counter.kern`, `tests/concurrency/mutex_parked.kern`, `tests/trap/mutex_recursive.kern`, `tests/native_test.go` (`TestNativeStackTrapUnderMutexWithHandler`) |
+| `unsafe assert Interior for Condvar` | `wait`, `wait_ns`, `notify_one` and `notify_all` update sequence and bound-mutex state through a `view` atomically (natively `_Atomic` sequence and mutex-identity fields with `kern_park`/`kern_park_ns`/`kern_unpark_*` in `runtime/hosted/src/rt_sync.c`; a channel and bound mutex in the interpreter); `wait`/`wait_ns` trap `explicit` when the guard is not held by the calling thread or names a different `Mutex` from the first wait | `tests/concurrency/condvar_handoff.kern`, `tests/concurrency/sync_timeouts.kern`, `tests/trap/condvar_mismatch.kern`, `tests/trap/condvar_wait_ns_mismatch.kern`, `tests/negative/condvar_guard.kern`, `tests/negative/condvar_wait_ns_guard.kern` |
+| `unsafe assert Interior for Mutex` | `lock` is runtime-exclusive escalation (Rule 5.3.6; `invariant "the lock guarantees exclusivity of the returned edit while it is live"`): one holder at a time, recursive acquisition traps `explicit` (natively the runtime's own parking lock, whose owner word only the holder writes and which a thread finding its own id in traps before any wait, `docs/reports/perf-gaps.md`; the owner thread identifier in the interpreter) | `tests/concurrency/mutex_counter.kern`, `tests/concurrency/mutex_parked.kern`, `tests/trap/mutex_recursive.kern`, `tests/native_test.go` (`TestNativeStackTrapUnderMutexWithHandler`) |
 | `unsafe assert Interior for Shared` | clones and drops update the count atomically (compare-exchange loop natively); overflow traps `overflow` | `tests/trap/overflow.kern` family (`testing.seed_shared_count`), `tests/concurrency/shared_handoff.kern` |
 
 `std/map` (`std/map.kern`): `Map[K, V]` is a `MapIn` over the system
@@ -223,15 +232,17 @@ in both engines.
 
 ## The runtime work's additions (`specs/runtime`, 2026-11-09)
 
-The prelude gained one function with an `unsafe` block, and two of the
-new modules hold raw memory. The other new modules (`std/net`,
+The prelude gained one function with an `unsafe` block (`Mutex.try_with`,
+which wraps `try_acquire` and `held` — the two operations Rule 5.3.6's
+escalation leaves unsafe — and is audited and counted in the `std/core.kern`
+table above rather than repeated here), and two of the new modules hold raw
+memory. The other new modules (`std/net`,
 `std/signal`, `std/rand`, and the additions to `std/io` and
 `std/process`) have none: they are checked kern over runtime entries
 that take and return plain values.
 
 | Function | Operations | Contract | Failure path |
 |---|---|---|---|
-| `Mutex.try_with` (`std/core.kern`) | `try_acquire` (a lock nothing releases) and `held` (the guarded value without a guard), the two operations rule 5.3.6's escalation leaves unsafe | invariant "the lock is held from try_acquire to unlock, so the edit passed to f is exclusive for the call" | `tests/run/sync_basics.kern` (false, closure not called, when held, by the caller too); `tests/negative/mutex_try_acquire_unsafe.kern` rejects both operations outside `unsafe` |
 | `RwLock.new`, `release` (`std/sync.kern`) | `heap_alloc`, `ptr_store`; `ptr_take`, `heap_free` | ensures "data addresses one live T until the destructor takes it"; requires "data addresses the live T, which nothing reads after this" | the sanitized run of `tests/concurrency/sync_types.kern` reports no leak and no use after free |
 | `RwLock.read`, `write` | `ptr_view`, `ptr_edit` on the held value | invariants: state counts the reader until `read_unlock` and no writer holds the lock meanwhile; state is `WRITER` until `write_unlock`, which no reader and no other writer gets past | `sync_types.kern` under the thread sanitizer: four writers and four readers, a torn pair would be a report and a wrong sum |
 | `Channel.new`, `release` | `heap_alloc`; `ptr_take` of each queued value, `heap_free` | ensures "buf addresses storage for capacity values of T, none of them live"; requires "no other thread uses the channel: the queued values are live and buf is its allocation" | `tests/run/sync_basics.kern` (a counted destructor: every queued value is destroyed once with the channel) |
