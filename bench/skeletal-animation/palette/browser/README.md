@@ -69,9 +69,12 @@ renderer errors. WebGPU rejects fallback adapters. WebGL 2 checks reported
 renderer strings heuristically. Inspect the adapter in the report.
 
 The checks cover submitted data only. No pixel comparison, presentation,
-picking, display cadence or isolated shader time is measured. Serial waits
-and between-pair JS verification limit pipelining and can affect caches,
-garbage collection and GPU idle time. Compare modes within a backend.
+picking, display cadence or isolated shader time is measured here. For
+rendered CPU vs PAL1 pixel parity on this exact 1- and 4-actor scene, run the
+separate opt-in [palette-pixels](../../../../tests/skeletal-animation/palette-pixels/README.md)
+test. Serial waits and between-pair JS verification limit pipelining and can
+affect caches, garbage collection and GPU idle time. Compare modes within a
+backend.
 
 ## Local reference run
 

@@ -294,6 +294,19 @@ With four actors the median of the five p95 measurements fell from 8.545
 to 3.150 ms on WebGPU and from 8.005 to 3.275 ms on WebGL 2. These detached
 canvases measure neither display cadence nor isolated shader execution.
 
+The opt-in [synthetic pixel parity test](../../tests/skeletal-animation/palette-pixels/README.md)
+reuses the same browser benchmark players and 1280 × 720 scene to compare
+actual rendered CPU and PAL1 pixels on Chrome 159 (Apple M4 Pro) across seven
+ticks (`0, 1, 40, 80, 119, 120, 180`). Across both hardware WebGL 2 and WebGPU
+for one and four actors, zero pixels differed visibly (`> 8/255`) and worst
+channel difference was `0` (1 actor) or `1/255` (4 actors), while one-tick
+staleness (`v1(120)` vs `pal1(119)`) differed visibly on `366`–`369` pixels
+(1 actor) and `2,340`–`2,344` pixels (4 actors). At tick 120 with four actors,
+both backends matched on inter-actor cast shadows (`613` WebGL 2 and `614`
+WebGPU shadowed pixels, `0` mask differences). The unmodified one-actor scene
+casts no self-shadow, and sampling covers seven ticks on detached diffuse
+canvases in Chrome on macOS only.
+
 ### Foreleg revision
 
 In Wildlife wasm32 build `961af643`, four rings share the elbow bend and

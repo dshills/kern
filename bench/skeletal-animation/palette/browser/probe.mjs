@@ -7,7 +7,7 @@ const now = () => performance.now();
 const equal = (a,b) => a.length === b.length && a.every((x,i) => x === b[i]);
 
 // Independent host blend, following the Wildlife parity test. Outside both timers.
-function verify(cpu, pal, actors) {
+export function verify(cpu, pal, actors) {
   if (!equal(cpu.viewProjection,pal.viewProjection)) throw Error('Camera mismatch');
   let worst = 0, count = 0;
   const out = new Float64Array(6);
@@ -105,7 +105,7 @@ function observeGL(canvas) {
 
 // The transport workload has no light or actor offsets. Decorate only the
 // renderer's view, preserving the staged records and original wire traffic.
-function litScene(candidate, profile, actors) {
+export function litScene(candidate, profile, actors) {
   const objects = new Map(candidate.objects);
   objects.set(5,{op:8,id:5,color:[1,1,1],intensity:3,direction:[-.36,-.48,-.8]});
   for (let i=0; i<actors; i++) {
@@ -116,7 +116,7 @@ function litScene(candidate, profile, actors) {
   return {...candidate,objects};
 }
 
-async function player(mode, {backend,width,height,actors,shadow}, errors) {
+export async function player(mode, {backend,width,height,actors,shadow}, errors) {
   const profile = mode === 'pal1' ? 'PAL1' : undefined;
   const signatures = {state_bytes:[],init:['usize','u32'],evaluate:['usize','u32'],
     submit:['usize','usize','usize','u32']};
@@ -142,6 +142,8 @@ async function player(mode, {backend,width,height,actors,shadow}, errors) {
   let frame;
   return {
     adapter:observer.adapter,
+    canvas,
+    renderer,
     sizes:{setupBytes,updateBytes,retainedBytes,memory},
     get frame() { return frame; },
     async step(tick, encoded) {
