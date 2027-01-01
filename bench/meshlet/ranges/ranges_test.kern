@@ -1,6 +1,8 @@
 module ranges
 import "std/meshlet"
 import "std/frustum"
+import "std/geometry"
+import "std/spatial"
 
 func cluster(first: usize, triangles: usize) -> meshlet.Cluster {
     var g: meshlet.Cluster = zero()
@@ -73,4 +75,44 @@ func test_gap_budget_resets() {
     p := Policy { merge: true, gap: 1usize }
     emit(groups, frames, visible, false, p, draws.as_edit(), counts)
     expect(counts[0usize] == 1usize && draws.as_view()[0usize].count == 15usize)
+}
+
+func test_frame_equality() {
+    draws := [Draw { first: 0usize, count: 3usize }, Draw { first: 6usize, count: 3usize }]
+    expected := [0usize, 1usize]
+    output := [meshlet.IndexRange { first: 99usize, count: 99usize },
+               meshlet.IndexRange { first: 6usize, count: 3usize }]
+    swapped := [1usize, 0usize]
+    expect(identical(1usize, draws, expected, output, expected))
+    expect(!identical(1usize, draws, expected, output, swapped))
+    output[1usize].first = 3usize
+    expect(!identical(1usize, draws, expected, output, expected))
+    output[1usize].first = 6usize
+    output[1usize].count = 6usize
+    expect(!identical(1usize, draws, expected, output, expected))
+}
+
+func test_production_flight() {
+    groups := [cluster(0usize, 2usize), cluster(6usize, 1usize), cluster(9usize, 1usize)]
+    target := geometry.vec3(106.0f64, 0.0f64, 92.0f64)
+    groups[0usize].bounds = spatial.Aabb { min: target, max: target }
+    groups[1usize].bounds = groups[0usize].bounds
+    frames := flight(12usize)
+    var draws: Vec[Draw] = Vec[Draw].new()
+    var output: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
+    var expected: Vec[usize] = Vec[usize].new()
+    var counts: Vec[usize] = Vec[usize].new()
+    draws.resize(36usize, zero())
+    output.resize(36usize, zero())
+    expected.resize(12usize, 0usize)
+    counts.resize(12usize, 0usize)
+    var flags: Vec[bool] = Vec[bool].new()
+    p := Policy { merge: true, gap: 0usize }
+    emit(groups, frames.as_view(), flags.as_view(), true, p, draws.as_edit(), expected.as_edit())
+    expect(expected.as_view()[0usize] == 1usize && draws.as_view()[0usize].count == 9usize)
+    expect(expected.as_view()[6usize] == 0usize)
+    for tight in [false, true] {
+        production(groups, frames.as_view(), 12usize, expected.as_view(), tight, output.as_edit(), counts.as_edit())
+        expect(identical(3usize, draws.as_view(), expected.as_view(), output.as_view(), counts.as_view()))
+    }
 }

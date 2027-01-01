@@ -1,6 +1,8 @@
 module ranges
 import "std/frustum"
 import "std/geometry"
+import "std/io"
+import "std/str"
 import "std/linalg"
 import "std/meshlet"
 import "std/scene"
@@ -151,7 +153,104 @@ func field(x: usize) {
     print_str(",")
 }
 
-func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]frustum.Frustum, tile: usize, cap: usize) {
+func production(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum, size: usize,
+                expected: view[]usize, tight: bool, output: edit[]meshlet.IndexRange, counts: edit[]usize) {
+    for k in 0usize..len(frames) {
+        base := k * len(groups)
+        capacity := len(groups)
+        if tight { capacity = expected[k] }
+        match meshlet.visible_ranges(groups, size, frames[k], output[base:base + capacity]) {
+            Ok(n) => counts[k] = n
+            Err(e) => trap_kind(explicit)
+        }
+    }
+}
+
+func identical(stride: usize, draws: view[]Draw, expected: view[]usize,
+               output: view[]meshlet.IndexRange, counts: view[]usize) -> bool {
+    if len(counts) != len(expected) { return false }
+    for k in 0usize..len(counts) {
+        if counts[k] != expected[k] || counts[k] > stride { return false }
+        for j in 0usize..counts[k] {
+            i := k * stride + j
+            if draws[i].first != output[i].first || draws[i].count != output[i].count { return false }
+        }
+    }
+    return true
+}
+
+// Standalone estimate of the full-buffer preflight in meshlet.visible_ranges.
+// Keep its result observable. The actual API is timed independently.
+func validate(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum, size: usize) {
+    for f in frames {
+        if !f.valid() { trap_kind(explicit) }
+        next := 0usize
+        for c in groups {
+            if c.index_offset != next || c.triangle_count == 0usize || c.triangle_count > (size - next) / 3usize {
+                trap_kind(explicit)
+            }
+            next = next + 3usize * c.triangle_count
+            if !c.bounds.valid() { trap_kind(explicit) }
+        }
+        if next != size { trap_kind(explicit) }
+    }
+}
+
+func compare(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum, visible: view[]bool,
+             size: usize, tile: usize, cap: usize) {
+    p := Policy { merge: true, gap: 0usize }
+    var draws: Vec[Draw] = Vec[Draw].new()
+    var expected: Vec[usize] = Vec[usize].new()
+    var output: Vec[meshlet.IndexRange] = Vec[meshlet.IndexRange].new()
+    var counts: Vec[usize] = Vec[usize].new()
+    draws.resize(len(visible), zero())
+    expected.resize(len(frames), 0usize)
+    output.resize(len(visible), zero())
+    counts.resize(len(frames), 0usize)
+    var samples: Vec[u64] = Vec[u64].new()
+    samples.resize(36usize, 0u64)
+    var totals: Stats = zero()
+    // Warmup starts with the reference, so exact capacities are always available.
+    for round in 0usize..10usize {
+        for step in 0usize..4usize {
+            id := (round + step) % 4usize
+            start := now_ns()
+            if id == 0usize {
+                emit(groups, frames, visible, true, p, draws.as_edit(), expected.as_edit())
+            } else if id == 3usize {
+                validate(groups, frames, size)
+            } else {
+                production(groups, frames, size, expected.as_view(), id == 2usize, output.as_edit(), counts.as_edit())
+            }
+            elapsed := now_ns() - start
+            if round > 0usize { samples.as_edit()[id * 9usize + round - 1usize] = elapsed }
+            if id == 0usize {
+                match check(groups, visible, p, draws.as_view(), expected.as_view(), size) {
+                    None => trap_kind(explicit)
+                    Some(s) => totals = s
+                }
+            } else if id != 3usize {
+                if !identical(len(groups), draws.as_view(), expected.as_view(), output.as_view(), counts.as_view()) {
+                    trap_kind(explicit)
+                }
+            }
+        }
+    }
+    field(tile)
+    field(cap)
+    field(len(groups))
+    field(totals.draws)
+    field(totals.retained)
+    for id in 0usize..4usize {
+        base := id * 9usize
+        sort.by(samples.as_edit()[base:base + 9usize], less)
+        print_u64(samples.as_view()[base + 4usize])
+        if id < 3usize { print_str(",") }
+    }
+    println()
+}
+
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]frustum.Frustum, tile: usize, cap: usize, api: bool) {
     var groups: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
     var remap: Vec[u32] = Vec[u32].new()
     var local: Vec[u8] = Vec[u8].new()
@@ -168,6 +267,10 @@ func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]fru
     var visible: Vec[bool] = Vec[bool].new()
     for f in frames {
         for g in groups.as_view() { visible.push(f.intersects_aabb(g.bounds)) }
+    }
+    if api {
+        compare(groups.as_view(), frames, visible.as_view(), len(indices), tile, cap)
+        return
     }
     var output: Vec[Draw] = Vec[Draw].new()
     var counts: Vec[usize] = Vec[usize].new()
@@ -217,14 +320,21 @@ func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]fru
 }
 
 func main() -> i32 {
+    args := io.args()
+    api := args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "production")
+    if !api && args.len() != 1usize { return 2i32 }
     vertices := terrain(128usize)
     frames := flight(180usize)
-    print_str("tile,cap,groups,policy,gap_triangles,draws,retained_triangles,extra_triangles,replay_ns,fused_ns")
+    if api {
+        print_str("tile,cap,groups,draws,retained_triangles,fused_ns,production_ns,exact_ns,validation_ns")
+    } else {
+        print_str("tile,cap,groups,policy,gap_triangles,draws,retained_triangles,extra_triangles,replay_ns,fused_ns")
+    }
     println()
     for tile in [128usize, 4usize] {
         indices := cells(128usize, tile)
         for cap in [32usize, 64usize, 128usize, 256usize] {
-            measure(vertices.as_view(), indices.as_view(), frames.as_view(), tile, cap)
+            measure(vertices.as_view(), indices.as_view(), frames.as_view(), tile, cap, api)
         }
     }
     return 0

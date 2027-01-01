@@ -74,3 +74,48 @@ checker sums skipped triangles between joined spans. Tests include
 empty frames, unequal lengths, repeated gaps, exact thresholds,
 truncation, forbidden extras and missing draws. Visibility itself
 uses the original AABB criterion.
+
+## Production contiguous ranges
+
+Use a reusable buffer with room for at least ceil(groups / 2) ranges.
+That covers alternating visible and hidden clusters, so
+`meshlet.visible_ranges` can validate the partition and bounds without
+also testing visibility during preflight.
+
+For 4×4 tiles at cap 128, the fused experimental policy took 4.371 µs
+per frame and the production API took 4.714 µs (+7.8%). The standalone
+validation scan took 0.315 µs. Giving the API exactly the space each
+frame needed raised the time to 8.976 µs. That smaller buffer triggers
+a visibility pass to check capacity before writing. The benchmark
+already knows the required count, so this excludes finding that count
+and allocating storage.
+
+Run the same release binary with `"$d/ranges" production` for the
+eight rows in [production.csv](production.csv). Both modes now require
+std/meshlet from 621a13d1 or a compatible version. The original CSV
+above remains the historical run. The production measurements used
+the 3855a6dc compiler on macOS arm64 (M4 Pro) built with the 4a7bce50
+meshlet module in a scratch copy.
+
+Each build rotates four cases through one warmup and nine measured
+flights. The CSV reports nanoseconds per 180-frame flight.
+
+- `fused_ns` reruns experimental policy 1 with inline AABB tests.
+- `production_ns` calls the public API with one slot per cluster.
+- `exact_ns` calls the same API with the reference count for that frame.
+- `validation_ns` times a standalone copy of the full-buffer frustum,
+  partition and bounds checks. This estimates the cost of validation.
+  Both API timings already include validation, and the difference from
+  fused also includes changes in merging, calls and slice handling.
+
+After each fused flight the independent partition checker verifies
+the reference. After each API flight the benchmark compares every
+frame's count and every ordered (first, count) pair with that reference,
+ignoring unused slots. API errors and mismatches trap outside normal
+reporting. Both buffer sizes matched across all 1,440 frames per run.
+
+For the recorded table, repeat the command five times and take the
+median of each timing column per build across the five run medians.
+Individual runs showed substantial stalls. Even after aggregation the
+row-order cap 32 exact case was 2.79× fused, while the other seven
+builds ranged from 1.98× to 2.07×. Treat the timings as machine-specific.
