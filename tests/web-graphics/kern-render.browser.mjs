@@ -269,6 +269,58 @@ async function runRenderPassInPage({
     });
   }
 
+  // Compare adjacent frames and hard cuts against the original caster
+  // batches. Keep camera and mirror culling identical on both paths.
+  // Run after timing so the extra uploads cannot affect measurements.
+  if (renderMode === 'all' || renderMode === 'lighting') {
+    const scene = view.scene;
+    const update = scene.onBeforeRender;
+    const count = actualBackend === 'webgpu' ? 3 : 2;
+    const pixels = (t) => {
+      copyCtx.drawImage(window.shoot(t, true), 0, 0, viewport.width, viewport.height);
+      return copyCtx.getImageData(0, 0, viewport.width, viewport.height).data;
+    };
+    const times = [16.5, 16.5 + 1 / 60, 43, 43 + 1 / 60, 56];
+    let culledTriangles = 0;
+    let originalTriangles = 0;
+    // Three advances frame IDs with the browser clock. Synchronous draws
+    // could otherwise reuse the same shadow maps for the entire sequence.
+    const frames = [];
+    for (const t of times) {
+      await nextFrame();
+      frames.push(pixels(t));
+      const stats = window.cityStats();
+      await waitGpu();
+      culledTriangles += stats.render.triangles;
+      for (let i = 0; i < count; i++) {
+        const pass = stats['shadow' + i];
+        if (!pass?.queries || pass.fallbacks) throw Error('Inactive shadow hierarchy ' + i);
+      }
+    }
+    try {
+      scene.onBeforeRender = function (driver, world, camera, ...rest) {
+        if (!camera.isOrthographicCamera) update.call(this, driver, world, camera, ...rest);
+      };
+      for (const [i, t] of times.entries()) {
+        await nextFrame();
+        const reference = pixels(t);
+        originalTriangles += window.cityStats().render.triangles;
+        await waitGpu();
+        // Match the film test's one-code-value allowance for GPU rounding.
+        let peak = 0;
+        for (let j = 0; j < reference.length; j++) {
+          peak = Math.max(peak, Math.abs(reference[j] - frames[i][j]));
+        }
+        if (peak > 1) throw Error('Shadow mismatch at ' + t + ', peak channel difference ' + peak);
+      }
+    } finally {
+      scene.onBeforeRender = update;
+    }
+    if (!(culledTriangles < originalTriangles)) throw Error('Shadow triangles ' + culledTriangles + ' vs ' + originalTriangles);
+    await waitGpu();
+    checkGlErrors('shadow comparison');
+  }
+
   return {
     renderMode,
     reportedRenderMode,

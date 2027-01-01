@@ -57,7 +57,7 @@ const finish = surface(maps, kind, uvMetres, tangentWorld, bitangentWorld);
 - [Lighting](lighting/main.kern) splits the camera frustum, snaps each
   shadow projection to its texel grid and sets biases in world units.
   WebGPU uses three maps (2048, 2048, 1024 square) and WebGL 2 uses two
-  (1024 square). The original tree batches cast shadows. The mirror and
+  (1024 square). Each cascade queries the tree hierarchy in light space. The mirror and
   main camera share each frame's maps. This relies on r188's CSM and shadow
   node internals. Recheck the reflection and layer tests before upgrading
   Three.js. Multiply linear color by the contact occlusion scalar before bloom.
@@ -90,6 +90,32 @@ these figures to locate expensive passes, not to predict playback FPS.
 | WebGPU | 10.4 | 11.1 | 9.4 | 20.5 | 16.3 |
 | WebGL 2 | 9.0 | 9.0 | 9.1 | 14.7 | 17.0 |
 
-The original map is cached. Cascades track a moving camera and redraw
+The classic map is cached. Cascades track a moving camera and redraw
 casters, raising median draw calls from 267 to 862 on WebGPU and 661 on
 WebGL 2. A smaller shadow texture budget alone does not cut drawing cost.
+
+### Shadow caster optimization
+
+The Des Moines adapter gives each cascade its own matrix buffer and layer.
+It queries the same Kern hierarchy as the main and reflected views, using
+the light camera before Three builds its draw list. This preserves trees
+outside the main view that cast shadows into it. The orthographic passes
+keep authored tree meshes even with camera LOD enabled. The original batches
+remain available for picking, classic shadows and the culling-off path.
+The Capitol also submits its 44 dormer frames and 44 panes in ten batches
+grouped by dome and material.
+
+On the same machine and five poses, these are whole-frame medians for
+`?render=all` measured immediately before and after the changes.
+
+| Backend | Draws | Triangles | Synchronized time |
+| --- | ---: | ---: | ---: |
+| WebGPU | 862 → 672 | 22.03M → 10.37M | 20.1 → 18.1 ms |
+| WebGL 2 | 661 → 516 | 16.25M → 8.35M | 14.7 → 12.8 ms |
+
+Frame times vary between runs. The Capitol shot alone went from 1,645
+to 1,113 draws on WebGPU and 1,346 to 978 on WebGL 2. Map resolution,
+cascade count and refresh frequency are unchanged. The browser check for
+lighting and all modes also compares consecutive samples and cuts with the
+original forest casters, requiring fewer triangles and at most one
+code value of difference per color channel.
