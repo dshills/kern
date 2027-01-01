@@ -72,7 +72,8 @@ run() {
 if [ -n "$LINUX_CHECK_RUNS" ]; then
   while IFS= read -r group; do
     [ -n "$group" ] || continue
-    eval "run $group"
+    # A parse error can prevent run from recording a failure.
+    eval "run $group" || status=1
   done <<<"$LINUX_CHECK_RUNS"
 else
   run ./tests -run "^TestFixtures\$/run/std_process"
