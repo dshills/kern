@@ -45,7 +45,12 @@ export function writerFrame(tick, pickId = 0) {
       camera,
       record(10, 9, words(1, 1)));
     case 1: return frame(transform);
-    case 2: return frame(record(12, 5, words(1024), matrices(1024, 2)));
+    case 2: {
+      const batch = matrices(1024, 2);
+      batch.writeFloatLE(-1, 0);
+      batch.writeFloatLE(-1, 20);
+      return frame(record(12, 5, words(1024), batch));
+    }
     case 3: return frame(record(11, 9));
     default: return pickId === 4 ? frame(record(3, 3, floats(0,0.5,1, 0.25,0))) : frame();
   }

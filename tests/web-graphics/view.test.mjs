@@ -191,7 +191,9 @@ test('validated binary frames update the live view and never retain reused outpu
   assert.deepEqual(view.get(1).position.toArray(), [1,2,3]);
   assert.deepEqual(view.pick(.1,.1),miss);
   step(2);
-  assert.equal(batch.boundingBox.min.y, 2);
+  // The first triangle rotates 180 degrees about Z before moving up two units.
+  assert.equal(batch.boundingBox.min.y, 1);
+  assert.equal(batch.boundingBox.max.y, 3);
   step(3);
   assert.equal(view.get(9),undefined);
   step(4);

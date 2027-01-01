@@ -30,18 +30,39 @@ func trs(p: Vec3, q: Quaternion, s: Vec3) -> Transform {
 func translation(p: Vec3) -> Transform { return trs(p, identity_rotation(), uniform(1.0f32)) }
 func vertex(p: Vec3, n: Vec3) -> Vertex { return Vertex { position: p, normal: n } }
 
-// Column-major T * R * S, with the translation in elements 12..14.
+func rotation_square(q: Quaternion) -> f64 {
+    x := f64(q.x)
+    y := f64(q.y)
+    z := f64(q.z)
+    w := f64(q.w)
+    return x*x + y*y + z*z + w*w
+}
+
+func unit_square(square: f64) -> bool {
+    return square >= 0.998001f64 && square <= 1.002001f64
+}
+
+// Column-major T * R * S. Invalid transforms give a zero matrix, rejected
+// by the instance writers. A subnormal scale can lose orthogonality when
+// the resulting columns are rounded to the protocol's f32 storage.
 func matrix(t: Transform) -> Matrix {
     q := t.rotation
-    a := 2.0f32 * q.x
-    b := 2.0f32 * q.y
-    c := 2.0f32 * q.z
+    square := rotation_square(q)
+    if !unit_square(square) || !positive(t.scale) || !finite3(t.position) { return zero[Matrix]() }
+    // Divide quadratic terms by |q|^2 to normalize as the host does.
+    k := 2.0f64 / square
+    x := f64(q.x)
+    y := f64(q.y)
+    z := f64(q.z)
+    w := f64(q.w)
     p := t.position
-    s := t.scale
+    a := f64(t.scale.x)
+    b := f64(t.scale.y)
+    c := f64(t.scale.z)
     return Matrix { values: [
-        (1.0f32 - b*q.y - c*q.z)*s.x, (a*q.y + c*q.w)*s.x, (a*q.z - b*q.w)*s.x, 0.0f32,
-        (a*q.y - c*q.w)*s.y, (1.0f32 - a*q.x - c*q.z)*s.y, (b*q.z + a*q.w)*s.y, 0.0f32,
-        (a*q.z + b*q.w)*s.z, (b*q.z - a*q.w)*s.z, (1.0f32 - a*q.x - b*q.y)*s.z, 0.0f32,
+        f32(a*(1.0f64-k*(y*y+z*z))), f32(a*(k*(x*y+z*w))), f32(a*(k*(x*z-y*w))), 0.0f32,
+        f32(b*(k*(x*y-z*w))), f32(b*(1.0f64-k*(x*x+z*z))), f32(b*(k*(y*z+x*w))), 0.0f32,
+        f32(c*(k*(x*z+y*w))), f32(c*(k*(y*z-x*w))), f32(c*(1.0f64-k*(x*x+y*y))), 0.0f32,
         p.x, p.y, p.z, 1.0f32
     ] }
 }
@@ -52,11 +73,11 @@ func positive(v: Vec3) -> bool { return finite3(v) && v.x > 0.0f32 && v.y > 0.0f
 func fraction(x: f32) -> bool { return x >= 0.0f32 && x <= 1.0f32 }
 func color(v: Vec3) -> bool { return fraction(v.x) && fraction(v.y) && fraction(v.z) }
 func dot(a: Vec3, b: Vec3) -> f32 { return a.x*b.x + a.y*b.y + a.z*b.z }
-func unit_length(square: f32) -> bool { return square >= 0.998001f32 && square <= 1.002001f32 }
-func unit(v: Vec3) -> bool { return unit_length(dot(v, v)) }
+func unit_length(square: f32) -> bool { return unit_square(f64(square)) }
+func unit(v: Vec3) -> bool { return unit_square(dot64(v, v)) }
 func perpendicular(a: Vec3, b: Vec3) -> bool {
-    d := dot(a, b)
-    return d >= -0.001f32 && d <= 0.001f32
+    d := dot64(a, b)
+    return d >= -0.001f64 && d <= 0.001f64
 }
 func cross(a: Vec3, b: Vec3) -> Vec3 {
     return xyz(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x)
@@ -71,13 +92,31 @@ func normalized(v: Vec3) -> Vec3 {
     r := sqrt(x*x + y*y + z*z)
     return xyz(f32(x/r), f32(y/r), f32(z/r))
 }
+// Keep all validation arithmetic in host precision, including the
+// normalized dot products near the protocol's shear tolerance.
+func dot64(a: Vec3, b: Vec3) -> f64 {
+    return f64(a.x)*f64(b.x) + f64(a.y)*f64(b.y) + f64(a.z)*f64(b.z)
+}
+func orthogonal(a: Vec3, b: Vec3, lengths: f64) -> bool {
+    d := dot64(a,b) / lengths
+    return d >= -0.001f64 && d <= 0.001f64
+}
 func valid_matrix(m: view[Matrix]) -> bool {
     for x in m.values { if !finite(x) { return false } }
     if m.values[3usize] != 0.0f32 || m.values[7usize] != 0.0f32 || m.values[11usize] != 0.0f32 || m.values[15usize] != 1.0f32 { return false }
-    a := normalized(xyz(m.values[0usize], m.values[1usize], m.values[2usize]))
-    b := normalized(xyz(m.values[4usize], m.values[5usize], m.values[6usize]))
-    c := normalized(xyz(m.values[8usize], m.values[9usize], m.values[10usize]))
-    return perpendicular(a,b) && perpendicular(a,c) && perpendicular(b,c) && dot(cross(a,b),c) > 0.0f32
+    a := xyz(m.values[0usize], m.values[1usize], m.values[2usize])
+    b := xyz(m.values[4usize], m.values[5usize], m.values[6usize])
+    c := xyz(m.values[8usize], m.values[9usize], m.values[10usize])
+    x := sqrt(dot64(a,a))
+    y := sqrt(dot64(b,b))
+    z := sqrt(dot64(c,c))
+    if !orthogonal(a,b,x*y) || !orthogonal(a,c,x*z) || !orthogonal(b,c,y*z) { return false }
+    // The determinant sign is unchanged by positive column lengths.
+    // Products of three finite f32 components fit in f64.
+    cx := f64(a.y)*f64(b.z) - f64(a.z)*f64(b.y)
+    cy := f64(a.z)*f64(b.x) - f64(a.x)*f64(b.z)
+    cz := f64(a.x)*f64(b.y) - f64(a.y)*f64(b.x)
+    return cx*f64(c.x) + cy*f64(c.y) + cz*f64(c.z) > 0.0f64
 }
 
 struct Frame {
@@ -206,7 +245,7 @@ impl Writer {
     }
     func transform(edit self, id: Node, t: Transform) -> Result[(), Error] {
         q := t.rotation
-        if !finite3(t.position) || !positive(t.scale) || !unit_length(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w) { return Err(Invalid) }
+        if !finite3(t.position) || !positive(t.scale) || !unit_square(rotation_square(q)) { return Err(Invalid) }
         self.record(6u32, id.id, 56u32)?
         self.vector(t.position)
         self.vector(xyz(q.x,q.y,q.z))

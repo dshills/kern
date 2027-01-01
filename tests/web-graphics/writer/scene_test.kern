@@ -30,6 +30,12 @@ func check_records(s: edit[scene.Writer], f: view[scene.Frame], count: edit[u32]
         Ok(v) => { expect(false) }
         Err(e) => { }
     }
+    // The nearest f32 to 1.001 lies just outside the host's tolerance.
+    q := scene.quat(1.001f32, 0.0f32, 0.0f32, 0.0f32)
+    match s.transform(scene.node(2u32), scene.trs(scene.white(), q, scene.white())) {
+        Ok(v) => { expect(false) }
+        Err(e) => { }
+    }
     return s.box(scene.geometry(1u32), 1.0f32, 2.0f32, 3.0f32)
 }
 
@@ -71,4 +77,22 @@ func test_writer_bounds() {
         expect(ptr_load(ptr_cast[u32, u8](storage)) == 2u32)
         heap_free(storage, 1024usize, 16usize)
     }
+}
+
+func test_rotation_tolerance() {
+    p := scene.uniform(0.0f32)
+    s := scene.xyz(2.0f32, 3.0f32, 4.0f32)
+    h := 0.70710678f32 * 0.9991f32
+    m := scene.matrix(scene.trs(p, scene.quat(h, h, 0.0f32, 0.0f32), s))
+    expect(scene.valid_matrix(m))
+    expect(m.values[1usize] == 2.0f32 && m.values[4usize] == 3.0f32 && m.values[10usize] == -4.0f32)
+    for z in [0.0f32, 1.001f32, 2.0f32] {
+        bad := scene.matrix(scene.trs(p, scene.quat(0.0f32, 0.0f32, z, 0.0f32), s))
+        expect(!scene.valid_matrix(bad))
+    }
+    expect(!scene.unit(scene.xyz(1.001f32, 0.0f32, 0.0f32)))
+    skew := scene.matrix(scene.translation(p))
+    skew.values[4usize] = 0.001f32
+    skew.values[5usize] = 0.9999995f32
+    expect(!scene.valid_matrix(skew))
 }
