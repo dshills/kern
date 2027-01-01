@@ -1,0 +1,71 @@
+module fly
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/meshlet"
+import "std/scene"
+
+func test_crossing_and_touching() {
+    var frames: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    match frustum.Frustum.from_matrix_webgl(linalg.Mat4.identity()) {
+        Ok(f) => frames.push(f)
+        Err(e) => trap_kind(explicit)
+    }
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    normal := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+    vertices.push(scene.vertex(scene.xyz(-2.0f32, 0.0f32, 0.0f32), normal))
+    vertices.push(scene.vertex(scene.xyz(2.0f32, 0.0f32, 0.0f32), normal))
+    vertices.push(scene.vertex(scene.xyz(2.0f32, 2.0f32, 0.0f32), normal))
+    vertices.push(scene.vertex(scene.xyz(1.0f32, 0.0f32, 0.0f32), normal))
+    masks := codes(vertices.as_view(), frames.as_view())
+    expect(masks.as_view()[3usize] == 0u32)
+    var groups: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    var g: meshlet.Cluster = zero()
+    g.triangle_count = 1usize
+    g.bounds.min = geometry.vec3(2.0f64, 0.0f64, 0.0f64)
+    g.bounds.max = geometry.vec3(2.0f64, 2.0f64, 0.0f64)
+    groups.push(g)
+    // All three vertices outside, but the interior crosses the view.
+    tri := [0u32, 1u32, 2u32]
+    match verify(groups.as_view(), frames.as_view(), tri, masks.as_view(), 4usize) {
+        None => expect(true)
+        Some(t) => expect(false)
+    }
+    groups.as_edit()[0usize].bounds.min.x = 1.0f64
+    touching := [3u32, 1u32, 2u32]
+    match verify(groups.as_view(), frames.as_view(), touching, masks.as_view(), 4usize) {
+        Some(t) => expect(t.submitted == 1usize && t.candidates == 1usize)
+        None => expect(false)
+    }
+}
+
+func test_small_flight() {
+    vertices := terrain(8usize)
+    frames := flight(4usize)
+    masks := codes(vertices.as_view(), frames.as_view())
+    rows := cells(8usize, 8usize)
+    tiles := cells(8usize, 4usize)
+    expect(rows.len() == 384usize && tiles.len() == rows.len())
+    expected := measure(vertices.as_view(), rows.as_view(), frames.as_view(), masks.as_view(), 8usize, 0usize, false)
+    expect(expected > 0usize && expected < 512usize)
+    expect(measure(vertices.as_view(), rows.as_view(), frames.as_view(), masks.as_view(), 8usize, 32usize, false) == expected)
+    expect(measure(vertices.as_view(), tiles.as_view(), frames.as_view(), masks.as_view(), 4usize, 32usize, false) == expected)
+}
+
+// Identify each cell by its first corner and check both faces in order.
+func test_same_faces() {
+    rows := cells(8usize, 8usize)
+    tiles := cells(8usize, 4usize)
+    var seen: Vec[u8] = Vec[u8].new()
+    seen.resize(64usize, 0u8)
+    for i in 0usize..64usize {
+        a := usize(tiles.as_view()[6usize * i])
+        cell := (a / 9usize) * 8usize + a % 9usize
+        expect(a % 9usize < 8usize && cell < 64usize)
+        expect(seen.as_view()[cell] == 0u8)
+        seen.as_edit()[cell] = 1u8
+        for j in 0usize..6usize {
+            expect(tiles.as_view()[6usize * i + j] == rows.as_view()[6usize * cell + j])
+        }
+    }
+}

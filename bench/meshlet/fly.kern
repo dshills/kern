@@ -1,0 +1,235 @@
+module fly
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/meshlet"
+import "std/scene"
+import "std/sort"
+import "std/time"
+
+func terrain(n: usize) -> Vec[scene.Vertex] {
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    for z in 0usize..(n + 1usize) {
+        for x in 0usize..(n + 1usize) {
+            u := f64(x) / f64(n)
+            v := f64(z) / f64(n)
+            h := 6.0f64 * linalg.sin_cos(16.0f64 * u).sin * linalg.sin_cos(21.0f64 * v).cos + 2.0f64 * linalg.sin_cos(35.0f64 * (u + v)).sin
+            p := scene.xyz(f32(128.0f64 * u), f32(h), f32(128.0f64 * v))
+            vertices.push(scene.vertex(p, scene.xyz(0.0f32, 1.0f32, 0.0f32)))
+        }
+    }
+    return vertices
+}
+
+// tile divides n. Only the order of the cells changes.
+func cells(n: usize, tile: usize) -> Vec[u32] {
+    var indices: Vec[u32] = Vec[u32].new()
+    for row in 0usize..(n / tile) {
+        for col in 0usize..(n / tile) {
+            for z in 0usize..tile {
+                for x in 0usize..tile {
+                    a := u32((row * tile + z) * (n + 1usize) + col * tile + x)
+                    b := a + u32(n) + 1u32
+                    indices.push(a)
+                    indices.push(b)
+                    indices.push(a + 1u32)
+                    indices.push(a + 1u32)
+                    indices.push(b)
+                    indices.push(b + 1u32)
+                }
+            }
+        }
+    }
+    return indices
+}
+
+func flight(count: usize) -> Vec[frustum.Frustum] {
+    var frames: Vec[frustum.Frustum] = Vec[frustum.Frustum].new()
+    match linalg.Mat4.perspective_zo(linalg.radians(60.0f64), 16.0f64 / 9.0f64, 0.25f64, 58.0f64) {
+        Ok(p) => {
+            for i in 0usize..count {
+                t := linalg.sin_cos(6.283185307179586f64 * f64(i) / f64(count))
+                x := 64.0f64 + 42.0f64 * t.cos
+                z := 64.0f64 + 42.0f64 * t.sin
+                eye := geometry.vec3(x, 18.0f64 + 5.0f64 * t.sin, z)
+                target := geometry.vec3(x - 28.0f64 * t.sin, 0.0f64, z + 28.0f64 * t.cos)
+                match linalg.Mat4.look_at(eye, target, geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+                    Ok(m) => {
+                        match frustum.Frustum.from_matrix_webgpu(p.mul(m)) {
+                            Ok(f) => frames.push(f)
+                            Err(e) => trap_kind(explicit)
+                        }
+                    }
+                    Err(e) => trap_kind(explicit)
+                }
+            }
+        }
+        Err(e) => trap_kind(explicit)
+    }
+    return frames
+}
+
+// One bit per strictly violated plane. A shared bit proves separation.
+func codes(vertices: view[]scene.Vertex, frames: view[]frustum.Frustum) -> Vec[u32] {
+    var masks: Vec[u32] = Vec[u32].new()
+    for f in frames {
+        for v in vertices {
+            p := meshlet.point(v.position)
+            mask := 0u32
+            for i in 0usize..6usize {
+                if f.planes[i].signed_distance(p) < 0.0f64 { mask = mask | (1u32 << u32(i)) }
+            }
+            masks.push(mask)
+        }
+    }
+    return masks
+}
+
+struct Totals { submitted: usize; candidates: usize }
+
+func verify(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum, indices: view[]u32, masks: view[]u32, stride: usize) -> Option[Totals] {
+    var result: Totals = zero()
+    for k in 0usize..len(frames) {
+        base := k * stride
+        next := 0usize
+        for g in groups {
+            if g.index_offset != next || g.triangle_count == 0usize { return None }
+            keep := frames[k].intersects_aabb(g.bounds)
+            if keep { result.submitted = result.submitted + g.triangle_count }
+            for j in 0usize..g.triangle_count {
+                a := masks[base + usize(indices[next])]
+                b := masks[base + usize(indices[next + 1usize])]
+                c := masks[base + usize(indices[next + 2usize])]
+                if (a & b & c) == 0u32 {
+                    if !keep { return None }
+                    result.candidates = result.candidates + 1usize
+                }
+                next = next + 3usize
+            }
+        }
+        if next != len(indices) { return None }
+    }
+    return Some(result)
+}
+
+func submit(groups: view[]meshlet.Cluster, frames: view[]frustum.Frustum) -> usize {
+    total := 0usize
+    for f in frames {
+        for g in groups {
+            if f.intersects_aabb(g.bounds) { total = total + g.triangle_count }
+        }
+    }
+    return total
+}
+
+func less(a: u64, b: u64) -> bool { return a < b }
+
+func field(x: usize) {
+    print_u64(u64(x))
+    print_str(",")
+}
+
+func measure(vertices: view[]scene.Vertex, indices: view[]u32, frames: view[]frustum.Frustum, masks: view[]u32, tile: usize, cap: usize, timed: bool) -> usize {
+    var groups: Vec[meshlet.Cluster] = Vec[meshlet.Cluster].new()
+    var remap: Vec[u32] = Vec[u32].new()
+    var local: Vec[u8] = Vec[u8].new()
+    var work: Vec[usize] = Vec[usize].new()
+    var builds: Vec[u64] = Vec[u64].new()
+    var scans: Vec[u64] = Vec[u64].new()
+    groups.resize(len(indices) / 3usize, zero())
+    remap.resize(len(indices), 0u32)
+    local.resize(len(indices), 0u8)
+    work.resize(len(vertices), 0usize)
+    rounds := 1usize
+    if timed { rounds = 10usize }
+    used := len(vertices)
+    if cap == 0usize {
+        p := meshlet.point(vertices[0usize].position)
+        var g: meshlet.Cluster = zero()
+        g.bounds.min = p
+        g.bounds.max = p
+        for v in vertices { g.bounds = meshlet.include_point(g.bounds, meshlet.point(v.position)) }
+        g.triangle_count = len(indices) / 3usize
+        groups.resize(1usize, g)
+        groups.as_edit()[0usize] = g
+    } else {
+        limits := meshlet.Limits { vertices: 256usize, triangles: cap }
+        count := 0usize
+        for r in 0usize..rounds {
+            start := now_ns()
+            built := meshlet.build(vertices, indices, limits, groups.as_edit(), remap.as_edit(), local.as_edit(), work.as_edit())
+            elapsed := now_ns() - start
+            match built {
+                Ok(size) => {
+                    count = size.clusters
+                    used = size.vertices
+                }
+                Err(e) => trap_kind(explicit)
+            }
+            if r > 0usize { builds.push(elapsed) }
+        }
+        groups.resize(count, zero())
+        offset := 0usize
+        for g in groups.as_view() {
+            if g.vertex_offset != offset || g.vertex_count > limits.vertices || g.triangle_count > cap { trap_kind(explicit) }
+            for i in g.index_offset..(g.index_offset + 3usize * g.triangle_count) {
+                j := usize(local.as_view()[i])
+                if j >= g.vertex_count || remap.as_view()[offset + j] != indices[i] { trap_kind(explicit) }
+            }
+            offset = offset + g.vertex_count
+        }
+        if offset != used { trap_kind(explicit) }
+    }
+    match verify(groups.as_view(), frames, indices, masks, len(vertices)) {
+        Some(t) => {
+            for r in 0usize..rounds {
+                start := now_ns()
+                drawn := submit(groups.as_view(), frames)
+                elapsed := now_ns() - start
+                if drawn != t.submitted { trap_kind(explicit) }
+                if r > 0usize { scans.push(elapsed) }
+            }
+            if !timed { return t.candidates }
+            sort.by(scans.as_edit(), less)
+            field(tile)
+            field(cap)
+            field(groups.len())
+            field(used)
+            field(t.submitted)
+            field(t.candidates)
+            if cap > 0usize {
+                sort.by(builds.as_edit(), less)
+                field(usize(builds.as_view()[4usize]))
+            } else { print_str(",") }
+            print_u64(scans.as_view()[4usize])
+            println()
+            return t.candidates
+        }
+        None => trap_kind(explicit)
+    }
+}
+
+func main() -> i32 {
+    n := 128usize
+    vertices := terrain(n)
+    frames := flight(180usize)
+    masks := codes(vertices.as_view(), frames.as_view())
+    print_str("tile,triangle_cap,groups,vertex_slots,submitted,candidates,build_ns,flight_ns")
+    println()
+    expected := 0usize
+    for order in 0usize..2usize {
+        tile := n
+        if order == 1usize { tile = 4usize }
+        indices := cells(n, tile)
+        if order == 0usize {
+            expected = measure(vertices.as_view(), indices.as_view(), frames.as_view(), masks.as_view(), tile, 0usize, true)
+            if expected == 0usize { return 1 }
+        }
+        cap := 32usize
+        while cap <= 256usize {
+            if measure(vertices.as_view(), indices.as_view(), frames.as_view(), masks.as_view(), tile, cap, true) != expected { return 1 }
+            cap = cap * 2usize
+        }
+    }
+    return 0
+}
