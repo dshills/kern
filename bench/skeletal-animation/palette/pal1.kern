@@ -1,0 +1,60 @@
+module palette
+
+import "std/scene"
+
+struct State {
+    rig: Rig
+    influences: [20000]scene.Influence4
+}
+
+extern "C" func state_bytes() -> u32 { return u32(size_of[State]()) }
+
+extern "C" func init(raw: RawPtr[u8], count: u32) -> i32 { return init_state(raw, count) }
+contract { requires "raw points to aligned exclusive State storage initialized by zeroing or init" }
+func init_state(raw: RawPtr[u8], count: u32) -> i32 {
+    unsafe {
+        with s := ptr_edit(ptr_cast[State, u8](raw)) {
+            if !init_rig(s.rig, count) { return -1i32 }
+            for i in 0usize..20000usize {
+                s.influences[i] = packed_influence(i)
+            }
+        }
+    }
+    return 0i32
+}
+
+extern "C" func evaluate(raw: RawPtr[u8], tick: u32) -> i32 { return evaluate_state(raw, tick) }
+contract { requires "raw points to aligned exclusive State storage initialized by zeroing or init" }
+func evaluate_state(raw: RawPtr[u8], tick: u32) -> i32 {
+    unsafe {
+        with s := ptr_edit(ptr_cast[State, u8](raw)) {
+            return evaluate_rig(s.rig, tick)
+        }
+    }
+}
+
+func draw(w: edit[scene.Writer], frame: view[scene.Frame], s: edit[State]) -> Result[(), scene.Error] {
+    key := scene.rig_key(1u32, 0u32)
+    if frame.setup {
+        w.orbit_camera(scene.node(1u32), scene.xyz(0.0f32, 0.0f32, 5.0f32))?
+        w.standard(scene.material(2u32), scene.white(), 0.5f32, 0.0f32)?
+        w.indexed(scene.geometry(3u32), s.rig.vertices, s.rig.indices)?
+        w.skin(scene.skin(4u32), scene.geometry(3u32), 64u32, key, s.influences)?
+        for i in 0usize..s.rig.count {
+            actor := scene.node(10u32 + u32(i))
+            pal := scene.palette(20u32 + u32(i))
+            w.group(actor, scene.root())?
+            w.palette(pal, actor, key, s.rig.palette[i])?
+            w.skinned_mesh(scene.node(30u32 + u32(i)), actor, scene.skin(4u32), pal, scene.material(2u32))?
+        }
+        return Ok(())
+    }
+    for i in 0usize..s.rig.count {
+        w.update_palette(scene.palette(20u32 + u32(i)), s.rig.palette[i])?
+    }
+    return Ok(())
+}
+
+extern "C" func submit(raw: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step_pal1(raw, input, output, capacity, draw)
+}

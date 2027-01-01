@@ -1,0 +1,78 @@
+module palette
+
+import "std/geometry"
+import "std/linalg"
+import "std/pose"
+import "std/scene"
+import "std/skeleton"
+import "std/skin"
+
+struct Rig {
+    joints: [64]skeleton.Joint
+    rest: [64]skeleton.Local
+    target: [64]skeleton.Local
+    inverse: [64]geometry.Transform
+    vertices: [20000]scene.Vertex
+    indices: [118206]u32
+    mixed: [4][64]skeleton.Local
+    globals: [4][64]geometry.Transform
+    palette: [4][64]geometry.Transform
+    count: usize
+}
+
+func init_rig(r: edit[Rig], count: u32) -> bool {
+    if count != 1u32 && count != 4u32 { return false }
+    r.count = usize(count)
+    // A spine along X. Each column blends four consecutive joints.
+    for j in 0usize..64usize {
+        t := geometry.vec3(0.03125f64, 0.0f64, 0.0f64)
+        bind := skeleton.Local { translation: t, rotation: linalg.quat(0.0f64, 0.0f64, 0.0f64, 1.0f64) }
+        r.joints[j] = skeleton.Joint { parent: i32(j) - 1i32, bind: bind }
+        r.target[j] = skeleton.Local { translation: t, rotation: linalg.quat(0.0f64, 0.0125f64, 0.0f64, 1.0f64) }
+    }
+    match pose.rest_into(r.joints, r.rest) { Ok(v) => {}; Err(e) => return false }
+    match skeleton.bind_inverse_into(r.joints, r.inverse) { Ok(v) => {}; Err(e) => return false }
+    for i in 0usize..20000usize {
+        x := i % 200usize
+        y := i / 200usize
+        p := scene.xyz(f32(x) / 100.0f32, f32(y) / 100.0f32, 0.0f32)
+        r.vertices[i] = scene.vertex(p, scene.xyz(0.0f32, 0.0f32, 1.0f32))
+        if x < 199usize && y < 99usize {
+            at := (y * 199usize + x) * 6usize
+            a := u32(i)
+            r.indices[at] = a
+            r.indices[at + 1usize] = a + 1u32
+            r.indices[at + 2usize] = a + 201u32
+            r.indices[at + 3usize] = a
+            r.indices[at + 4usize] = a + 201u32
+            r.indices[at + 5usize] = a + 200u32
+        }
+    }
+    return true
+}
+
+func packed_influence(vertex_index: usize) -> scene.Influence4 {
+    x := vertex_index % 200usize
+    j := u16(x * 61usize / 200usize)
+    return scene.influence4(
+        [j, j + 1u16, j + 2u16, j + 3u16],
+        [0.125f32, 0.375f32, 0.375f32, 0.125f32],
+    )
+}
+
+func evaluate_rig(r: edit[Rig], tick: u32) -> i32 {
+    for i in 0usize..r.count {
+        var phase: u32 = (tick + u32(i) * 29u32) % 240u32
+        if phase > 120u32 { phase = 240u32 - phase }
+        match pose.blend_into(r.rest, r.target, f64(phase) / 120.0f64, r.mixed[i]) {
+            Ok(v) => {}; Err(e) => return -1i32
+        }
+        match skeleton.globals_into(r.joints, r.mixed[i], r.globals[i]) {
+            Ok(v) => {}; Err(e) => return -2i32
+        }
+        match skin.palette_into(r.globals[i], r.inverse, r.palette[i]) {
+            Ok(v) => {}; Err(e) => return -3i32
+        }
+    }
+    return 0i32
+}
