@@ -224,53 +224,18 @@ func (g *callGraph) solve() callEffects {
 // called through any expression of their type. A callee is not such a use,
 // nor is the function a spawn starts.
 func (g *callGraph) findValues(f *ast.File, escaped map[*resolve.FuncDecl]bool) {
-	info := g.c.info
-	direct := map[ast.Expr]bool{}
-	var visit func(any) bool
-	visit = func(n any) bool {
-		switch x := n.(type) {
-		case *ast.For:
-			if b := x.Cursor(); b != nil {
-				ast.Walk(b, visit)
-			}
-		case *ast.Provide:
-			if b := x.Lowered(); b != nil {
-				ast.Walk(b, visit)
-			}
-		case *ast.CallExpr:
-			call := info.Calls[x]
-			if call == nil {
-				return false
-			}
-			callee := x.Fn
-			if call.Fn == nil {
-				if call.Intrinsic == "" || len(x.Args) == 0 {
-					return false
-				}
-				callee = unparen(x.Args[0].X)
-			}
-			direct[callee] = true
-			if ix, ok := callee.(*ast.IndexExpr); ok {
-				direct[ix.X] = true
-			}
-		case ast.Expr:
-			fd, subst := g.named(x)
-			if fd == nil || direct[x] {
-				return false
-			}
-			if ix, ok := x.(*ast.IndexExpr); ok {
-				direct[ix.X] = true
-			}
-			if t, ok := resolve.Subst(fd.Type, subst).(*resolve.Func); ok {
-				escaped[fd] = true
-				n := g.node()
-				n.calls(g.instance(fd, subst, true)...)
-				g.members = append(g.members, typeSet{t, n})
-			}
+	for _, x := range g.c.info.FuncValues[f.Name] {
+		fd, subst := g.named(x)
+		if fd == nil {
+			continue
 		}
-		return false
+		if t, ok := resolve.Subst(fd.Type, subst).(*resolve.Func); ok {
+			escaped[fd] = true
+			n := g.node()
+			n.calls(g.instance(fd, subst, true)...)
+			g.members = append(g.members, typeSet{t, n})
+		}
 	}
-	ast.Walk(f, visit)
 }
 
 // named returns the function an expression names as a value.

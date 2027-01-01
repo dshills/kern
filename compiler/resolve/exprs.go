@@ -227,13 +227,14 @@ func (c *fnCtx) needsProviders(f *FuncDecl, pos ast.Pos, name string) bool {
 	return true
 }
 
-// valueFunc reports whether f can be a function value. A function the
+// valueFunc checks and records a named function value. A function the
 // runtime provides has no body to refer to: a call of it is compiled in
 // place, so as a value it is refused (it was accepted, and failed in both
 // engines). An imported extern "C" function is a value only inside
 // unsafe: whoever holds the value calls C's code with no unsafe of its
 // own, so the obligation of rule 7.2 is taken where the value is made.
-func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
+func (c *fnCtx) valueFunc(f *FuncDecl, value ast.Expr, name string) bool {
+	pos := value.Span()
 	if f.Extern != "" && (f.AST == nil || f.AST.Body == nil) {
 		c.unsafeUse(pos, false)
 		if c.unsafe == 0 {
@@ -249,6 +250,9 @@ func (c *fnCtx) valueFunc(f *FuncDecl, pos ast.Pos, name string) bool {
 		return false
 	}
 	if !f.Intrinsic {
+		if values := c.r.prog.Info.FuncValues; values != nil && value != c.r.spawnTarget {
+			values[c.file] = append(values[c.file], value)
+		}
 		return true
 	}
 	c.errorf("TYPE_MISMATCH", pos, "%s is provided by the runtime and cannot be used as a function value; wrap it in a function", name)
@@ -381,7 +385,7 @@ func (c *fnCtx) ident(sc *scope, x *ast.Ident, want Type) Type {
 		}
 		if isUnsafeOp(sym.Func) {
 			c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", x.Pos, "%s is an unsafe operation and cannot be used as a function value", x.Name)
-		} else if !c.valueFunc(sym.Func, x.Pos, x.Name) {
+		} else if !c.valueFunc(sym.Func, x, x.Name) {
 			return &Bad{}
 		}
 		return sym.Func.Type
@@ -561,10 +565,11 @@ func (c *fnCtx) fieldWant(sc *scope, x *ast.FieldExpr, want Type) Type {
 // A callback must be fully specialized at the point it is taken. Bind
 // the implementation's parameter names, which can differ from the type's.
 func (c *fnCtx) memberValue(sc *scope, field *ast.FieldExpr, index *ast.IndexExpr, fd *FuncDecl, owner []Type, name string) Type {
-	pos := field.Pos
+	var value ast.Expr = field
 	if index != nil {
-		pos = index.Pos
+		value = index
 	}
+	pos := value.Span()
 	if len(fd.Params) > 0 && fd.Params[0].Self {
 		c.errorf("TYPE_MISMATCH", pos, "%s is a method; call it on a value", name)
 		return &Bad{}
@@ -580,7 +585,7 @@ func (c *fnCtx) memberValue(sc *scope, field *ast.FieldExpr, index *ast.IndexExp
 		c.errorf("UNSAFE_OP_OUTSIDE_UNSAFE", pos, "%s is an unsafe operation and cannot be used as a function value", name)
 		return &Bad{}
 	}
-	if !c.valueFunc(fd, pos, name) {
+	if !c.valueFunc(fd, value, name) {
 		return &Bad{}
 	}
 	subst := make(map[string]Type, len(owner)+len(fd.TypeParams))
@@ -816,7 +821,7 @@ func (c *fnCtx) index(sc *scope, x *ast.IndexExpr, want Type) Type {
 			for i, tp := range f.TypeParams {
 				c.r.checkConstraints(c.file, x.Args[i].Span(), args[i], tp, m)
 			}
-			if !c.valueFunc(f, x.Pos, f.Name) {
+			if !c.valueFunc(f, x, f.Name) {
 				return &Bad{}
 			}
 			c.r.prog.Info.FuncInsts[x] = m

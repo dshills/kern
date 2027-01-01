@@ -300,6 +300,9 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 		if len(prog.Diags) > 0 {
 			return prog
 		}
+		if len(m.Globals) != 0 && prog.Info.FuncValues == nil {
+			prog.Info.FuncValues = make(map[string][]ast.Expr)
+		}
 	}
 	prog.Main = byName[mainName].mod
 	if focus != nil {
@@ -332,6 +335,7 @@ func resolveFiles(files []*source.File, release bool, tokens parser.TokenCache, 
 }
 
 type resolver struct {
+	spawnTarget      ast.Expr // named function the worker runs, if any
 	globalSyms       map[*GlobalDecl]*Symbol
 	prog             *Program
 	core             *Module

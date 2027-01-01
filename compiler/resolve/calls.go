@@ -671,7 +671,12 @@ func (c *fnCtx) spawn(sc *scope, x *ast.CallExpr, info *CallInfo, kind string, w
 		c.errorf("CALL_ARITY", x.Pos, "spawn requires a function argument")
 		return &Bad{}
 	}
+	// Exclude only the target itself. Other function values nested in
+	// the expression computing it can still escape on this thread.
+	outer := c.r.spawnTarget
+	c.r.spawnTarget = unwrapParen(x.Args[0].X)
 	ft, ok := valueOf(c.expr(sc, x.Args[0].X, nil)).(*Func)
+	c.r.spawnTarget = outer
 	if !ok {
 		c.errorf("TYPE_MISMATCH", x.Args[0].Pos, "spawn requires a function value")
 		return &Bad{}

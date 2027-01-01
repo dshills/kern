@@ -7015,3 +7015,17 @@ wins. Reversing workload order gave 59.40 to 69.17 on the failure twin
 expected failures matched. Keep the original lowering. Widening the
 empty-scan rule to literal or argument returns also found no additional
 eligible loops across 31 programs.
+
+## 2027-01-01 · Record named callbacks during resolution
+
+The Go checker used to rediscover named function values by walking the
+whole project AST again for thread-local access checks. Record them when
+resolving the expression. Exclude the direct spawn target, including a
+parenthesized one, while retaining callback values used to compute it.
+
+Linux Ryzen, six alternating pairs of blocks of 40 kcache edits. Median
+block time per Session.Check fell from 11.20 to 10.63 ms, winning all six
+pairs. Both sides included the same in-progress destructor checks. This
+measures the Go development path and does not establish a speedup for
+the self-hosted driver. Tests cover edits switching an imported generic
+callback between a pure function and one writing borrowed storage.

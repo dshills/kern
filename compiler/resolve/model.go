@@ -244,6 +244,10 @@ type Info struct {
 	// substitution. The key is the selector, including for lib.f[T]
 	// and Type[Args].f[T] where the brackets form a separate AST node.
 	StaticFuncs map[*ast.FieldExpr]*StaticFunc
+	// FuncValues lists named functions used as values in each project file,
+	// excluding direct calls and the function a spawn starts. Only collected
+	// for the thread-local call graph.
+	FuncValues map[string][]ast.Expr
 	// Consumed maps a `move x` or `drop(x)` expression to the identifier
 	// record the resolver made for its variable (an entry of Idents).
 	Consumed map[ast.Expr]*ast.Ident
