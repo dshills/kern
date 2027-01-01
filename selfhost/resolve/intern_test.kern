@@ -52,3 +52,37 @@ func test_intern_index() {
     expect(c.intern(LINK, 0usize, U8, 0usize) == base)
     expect(c.intern(LINK, 0usize, I8, 0usize) == base + 1usize)
 }
+
+// Rehashing must preserve queue IDs, including ID zero. Changing only
+// the owner or type arguments must still create a distinct instance.
+func test_instance_index() {
+    g := new_graph()
+    errors := new_diagnostics()
+    idx := resolve_graph(g, errors)
+    c := new_typing(g, idx, errors)
+    ctx := lowering(g, c)
+    f := dev_unit("module app\nfunc f() {}\n")
+    n := f.ast.child(f.ast.declarations(), 0usize)
+    for i in 0usize..2048usize {
+        id := ctx.request(f, n, 1usize + i / 64usize, (i / 8usize) % 8usize, i % 8usize, errors)
+        expect(id == i)
+    }
+    for j in 0usize..2048usize {
+        i := 2047usize - j
+        expect(ctx.request(f, n, 1usize + i / 64usize, (i / 8usize) % 8usize, i % 8usize, errors) == i)
+    }
+    // A recursive hit at the depth limit is valid. A new expansion is
+    // diagnosed and must leave no phantom entry in the index.
+    for i in 0usize..32usize {
+        id := ctx.request(f, n, 33usize, 0usize, i, errors)
+        expect(id == 2048usize + i)
+        ctx.active = id + 1usize
+    }
+    expect(ctx.request(f, n, 33usize, 0usize, 0usize, errors) == 2048usize)
+    expect(errors.len() == 0usize)
+    expect(ctx.request(f, n, 33usize, 0usize, 32usize, errors) == 0usize)
+    expect(errors.len() == 1usize)
+    expect(errors.items.get(0usize).message.equals("generic specialization expands recursively"))
+    ctx.active = 0usize
+    expect(ctx.request(f, n, 33usize, 0usize, 32usize, errors) == 2080usize)
+}

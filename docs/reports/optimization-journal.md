@@ -5284,3 +5284,57 @@ the compiler byte for byte, passed 220 internal tests in each mode
 and reported no live debug allocations. The focused Go suite passed
 59 top-level tests on M4 and 39 on Linux, where 20 JIT tests skipped.
 Go seed check, bootstrap input hash and tests lint passed. No M1 rerun.
+
+## 2027-01-01 · Index the specialization queue
+
+On `d2655a46`, temporary phase timers on the self-live edit put about
+41 ms on Linux and 37 ms on M4 inside the loop lowering functions and
+building the test driver. Every call looked through all earlier requests
+for an identical specialization. Ordinary functions also take this path.
+
+Keep the append-only work queue in its original order. A per-lowering
+index probes for the full scope, owner and interned argument list, and
+stores one-based queue positions. No type IDs survive across builds.
+Parent and capture metadata are outside the key. Hits still precede
+the recursion limit check and errors do not populate a slot. The index
+costs a vector of machine words, doubling at half occupancy.
+
+With phase timers removed, 12 alternating pairs after two warmups
+using emit-llvm --release on identical baseline sources, wall medians
+in ms including startup and output capture. LLVM matched byte for byte.
+
+| Program | Linux 9800X3D | M4 Pro |
+| --- | ---: | ---: |
+| kload | 13.01 → 12.46 | 14.98 → 14.94 |
+| krg | 19.29 → 19.08 | 23.11 → 23.15 |
+| Compiler | 258.46 → 243.73 | 243.07 → 224.76 |
+
+Compiler emission improved in all 12 pairs on each host. For the
+development loop, ten alternating pairs after warmup with
+structural_edits.py --clean used LLVM workers, Linux LLD and M4 JIT.
+The selected test edit took 123.49 → 108.28 ms on Linux and 119.48 →
+90.53 on M4. The unselected body edit took 123.15 → 107.79 and
+119.25 → 89.86. Both applied edits improved in all pairs. No change
+in object counts or test selection. Smaller programs were mixed.
+Applied krg helper edits took 13.95 → 13.90 and 12.98 → 13.01,
+stream-log 10.89 → 10.91 and 10.20 → 10.13, kload 10.15 → 10.14 and
+9.16 → 9.15. The general 10 ms target remains open.
+
+Six pairs of complete clean release builds after warmup, isolated
+warm runtime, identical sources. Outputs were checked by running the
+scale-one checksum, krg search corpus and compiler self-check. Each
+workload produced a single executable hash per host across all builds.
+Linux measured 305.55 → 301.18, 207.32 → 217.24 and 2234.31 → 2228.75 ms
+respectively. M4 measured 319.76 → 320.99, 178.52 → 177.97 and
+1614.57 → 1581.10. Linux krg won only 1/6 and a 24-pair repeat took
+218.26 → 223.54 (11/24). The median regression warrants monitoring.
+The faster compiler frontend has no clear end-to-end release win.
+
+All 326 Linux tests/run fixtures matched LLVM bytes, exit status and
+stderr in debug and release. Both machines reproduced the compiler
+byte for byte, passed 221 internal tests in each mode and 49 focused
+Go tests including generic transitions, explicit methods, workers,
+callbacks and backtraces. Debug allocation reports showed zero live
+allocations. The new test exercises 2,048 distinct keys, reverse lookup,
+recursive hits at the expansion limit, rejection and subsequent retry.
+Go seed check and bootstrap hash passed. No M1 rerun.

@@ -9,11 +9,39 @@ struct Template { file: usize; source: usize; node: usize; owner: usize; vars: u
 struct Instance { scope: usize; owner: usize; args: usize; parent: usize; first: usize; captures: usize }
 
 impl Lowering {
-    func request(edit self, f: view[Unit], n: usize, scope: usize, owner: usize, args: usize, errors: edit[Diagnostics]) -> usize {
+    // The queue determines function numbering. Index it by the three
+    // immutable parts of a specialization, excluding parent and captures.
+    // A zero slot is empty, since queue position zero is a valid target.
+    func instance_slot(view self, scope: usize, owner: usize, args: usize) -> usize {
+        h := wrapping_mul(scope, 16777619usize) ^ owner
+        h = wrapping_mul(h, 16777619usize) ^ args
+        mask := self.instance_slots.len() - 1usize
+        slot := (h ^ (h >> 16u32)) & mask
+        while self.instance_slots.as_view()[slot] != 0usize {
+            item := self.work.as_view()[self.instance_slots.as_view()[slot] - 1usize]
+            if item.scope == scope && item.owner == owner && item.args == args { break }
+            slot = (slot + 1usize) & mask
+        }
+        return slot
+    }
+
+    func grow_instances(edit self) {
+        size := self.instance_slots.len() * 2usize
+        if size == 0usize { size = 16usize }
+        self.instance_slots.clear()
+        self.instance_slots.resize(size, 0usize)
         for i in 0usize..self.work.len() {
             item := self.work.as_view()[i]
-            if item.scope == scope && item.owner == owner && item.args == args { return i }
+            slot := self.instance_slot(item.scope, item.owner, item.args)
+            self.instance_slots.as_edit()[slot] = i + 1usize
         }
+    }
+
+    func request(edit self, f: view[Unit], n: usize, scope: usize, owner: usize, args: usize, errors: edit[Diagnostics]) -> usize {
+        if self.work.len() >= self.instance_slots.len() / 2usize { self.grow_instances() }
+        slot := self.instance_slot(scope, owner, args)
+        found := self.instance_slots.as_view()[slot]
+        if found != 0usize { return found - 1usize }
         // Ordinary recursion already hit the cache. Bound expanding
         // recursion (e.g. f[T] calling f[[1]T]) along this path only.
         ancestor := self.active
@@ -31,6 +59,7 @@ impl Lowering {
         }
         id := self.work.len()
         self.work.push(Instance { scope: scope, owner: owner, args: args, parent: self.active, first: 0usize, captures: 0usize })
+        self.instance_slots.as_edit()[slot] = id + 1usize
         return id
     }
 }
