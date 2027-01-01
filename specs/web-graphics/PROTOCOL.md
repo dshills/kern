@@ -96,11 +96,13 @@ Payloads are inline. No offsets into a later frame or target-sized fields.
 | 10 | Model placement | parent ID and manifest asset ID |
 | 11 | Remove | empty |
 | 12 | Instance transforms | count N, N replacement local matrices |
+| 13 | Geometry with UVs | vertex count V, index count I, V triples of position vec3, normal vec3 and UV vec2, then I u32 indices |
 
 Use one namespace of nonzero u32 IDs for subjects. Zero denotes the implicit
 root only in parent fields. Asset IDs have a separate namespace. Definitions
 create fresh IDs. IDs cannot be reused after removal until a new session.
-Only ops 2, 3, 7, 8 and 9 can also replace an existing definition of the
+Ops 2 and 13 define the same geometry kind and can replace each other.
+Only ops 2, 3, 7, 8, 9 and 13 can also replace an existing definition of the
 same kind. Replacing shared resources updates all users. Op 6 sets local
 TRS on a group, mesh, instanced mesh or model, initially identity. Compose
 as parent × translation × rotation × scale. Require positive scales,
@@ -118,9 +120,11 @@ orbit pose. Camera ID remains fixed after setup. Op 11 requires a live
 subject with no children or references and cannot remove the camera.
 
 Geometry requires V ≥ 3, I positive and divisible by three, and all indices
-below V. Triangles are counterclockwise from the front. Use the same
-24-byte vertex stride on both targets. Interleaved attribute offsets are
-0 and 3 in f32 components. This describes vertex fetch only.
+below V. Triangles are counterclockwise from the front. On both targets op 2 has a
+24-byte vertex stride and op 13 has a 32-byte stride. Position, normal and
+optional UV start at offsets 0, 3 and 6 in f32 components. UVs must be
+finite and may extend beyond [0,1] for tiling. Use op 2 for older hosts
+that reject the optional op 13. This describes vertex fetch only.
 [WGSL storage alignment](https://www.w3.org/TR/WGSL/#alignment-and-size)
 would pad a pair of vec3f members differently.
 

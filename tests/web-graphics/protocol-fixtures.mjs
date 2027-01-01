@@ -52,6 +52,8 @@ export function writerFrame(tick, pickId = 0) {
       return frame(record(12, 5, words(1024), batch));
     }
     case 3: return frame(record(11, 9));
+    case 6: return frame(record(13, 2, words(3,3), floats(
+      0,0,0, 0,0,1, -1,0, 1,0,0, 0,0,1, 2,0, 0,1,0, 0,0,1, 0,1), words(0,1,2)));
     default: return pickId === 4 ? frame(record(3, 3, floats(0,0.5,1, 0.25,0))) : frame();
   }
 }

@@ -146,21 +146,23 @@ function decodeRecord(view, start, end, op, id) {
     case 1:
       size(20);
       return {op, id, parent: word()};
-    case 2: {
+    case 2:
+    case 13: {
+      const stride = op === 13 ? 8 : 6;
       require(end - start >= 24, 'Missing geometry header');
       const v = word(), n = word();
       require(v >= 3 && n > 0 && n % 3 === 0, 'Invalid triangle counts');
-      size(24 + 24*v + 4*n);
-      const vertices = new Float32Array(6*v), indices = new Uint32Array(n);
-      for (let i = 0; i < vertices.length; i += 6) {
-        for (let j = 0; j < 6; j++) vertices[i+j] = number();
-        if (!unit([vertices[i+3], vertices[i+4], vertices[i+5]])) fail('Invalid normal', cursor-12, id);
+      size(24 + 4*stride*v + 4*n);
+      const vertices = new Float32Array(stride*v), indices = new Uint32Array(n);
+      for (let i = 0; i < vertices.length; i += stride) {
+        for (let j = 0; j < stride; j++) vertices[i+j] = number();
+        if (!unit([vertices[i+3], vertices[i+4], vertices[i+5]])) fail('Invalid normal', cursor-4*(stride-3), id);
       }
       for (let i = 0; i < n; i++) {
         indices[i] = word();
         if (indices[i] >= v) fail('Invalid index', cursor-4, id);
       }
-      return {op, id, vertices, indices};
+      return {op:2, id, vertices, indices, stride};
     }
     case 3: {
       size(36);
@@ -264,12 +266,13 @@ export class SceneRegistry {
     let offset = 16, worldChanged = false;
     for (let i = 0; i < count; i++) {
       if (offset + 16 > bytes.length) fail('Truncated record', offset);
-      const op = view.getUint32(offset, true), length = view.getUint32(offset + 4, true);
+      const wireOp = view.getUint32(offset, true), length = view.getUint32(offset + 4, true);
       const id = view.getUint32(offset + 8, true), end = offset + length;
       if (!id || view.getUint32(offset + 12, true) || length < 16 || length % 4 || end > bytes.length) {
         fail('Invalid record header', offset, id);
       }
-      const r = decodeRecord(view, offset, end, op, id);
+      const r = decodeRecord(view, offset, end, wireOp, id);
+      const op = r.op;
       const prior = objects.get(id);
       if (op === 6) {
         if (prior?.parent === undefined) fail('Transform requires a node', offset, id);

@@ -42,6 +42,16 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> 
         s.transform(group, scene.translation(scene.xyz(1.0f32, 2.0f32, 3.0f32)))?
     } else if frame.tick == 3u32 {
         s.remove(model)?
+    } else if frame.tick == 6u32 {
+        n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+        verts := [scene.vertex(scene.uniform(0.0f32), n), scene.vertex(scene.xyz(1.0f32, 0.0f32, 0.0f32), n), scene.vertex(scene.xyz(0.0f32, 1.0f32, 0.0f32), n)]
+        indices := [0u32, 1u32, 2u32]
+        uv := [scene.vec2(-1.0f32, 0.0f32), scene.vec2(2.0f32, 0.0f32), scene.vec2(0.0f32, 1.0f32)]
+        match s.indexed_uv(geometry, verts, indices, uv[0usize:2usize]) {
+            Ok(u) => return Err(scene.Error.Application)
+            Err(e) => { }
+        }
+        s.indexed_uv(geometry, verts, indices, uv)?
     } else if frame.picked(mesh) {
         s.standard(material, scene.rgb(0.0f32, 0.5f32, 1.0f32), 0.25f32, 0.0f32)?
     }

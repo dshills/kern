@@ -237,3 +237,17 @@ test('session retires on trap, changed buffer, malformed frame or failed return'
     assert.equal(s.registry.objects.size, 0);
   }
 });
+
+test('UV geometry replaces plain geometry with the same ID and rejects nonfinite UVs', () => {
+  const r = setup();
+  const bytes = writerFrame(6);
+  const initial = r.retainedBytes;
+  reject(r, changed(bytes, 16+24+6*4, Infinity, true));
+  reject(r, changed(bytes, 16, 2));
+  r.stage(bytes).commit();
+  assert.equal(r.retainedBytes, initial + 24);
+  assert.equal(r.objects.get(2).stride, 8);
+  r.stage(frame(triangle)).commit();
+  assert.equal(r.retainedBytes, initial);
+  assert.equal(r.objects.get(2).stride, 6);
+});

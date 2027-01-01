@@ -202,3 +202,17 @@ test('validated binary frames update the live view and never retain reused outpu
   assert.equal(view.stats.instanceUpdates, 2);
   view.dispose();
 });
+
+test('UVs share the geometry buffer and preserve tiling coordinates', () => {
+  const view = createSceneView(new Map());
+  try {
+    const r = new SceneRegistry({assets:[1]});
+    r.stage(writerFrame(0)).commit();
+    view.apply(r.stage(writerFrame(6)).records);
+    const {position, normal, uv} = view.get(2).attributes;
+    assert.equal(uv.data, position.data);
+    assert.equal(uv.data, normal.data);
+    assert.equal(uv.count, 3);
+    assert.deepEqual([uv.getX(0), uv.getX(1), uv.getY(2)], [-1, 2, 1]);
+  } finally { view.dispose(); }
+});

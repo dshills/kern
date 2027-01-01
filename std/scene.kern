@@ -13,6 +13,8 @@ func geometry(id: u32) -> Geometry { return Geometry { id: id } }
 func material(id: u32) -> Material { return Material { id: id } }
 func asset(id: u32) -> Asset { return Asset { id: id } }
 
+struct Vec2 { x: f32; y: f32 }
+func vec2(x: f32, y: f32) -> Vec2 { return Vec2 { x: x, y: y } }
 struct Vec3 { x: f32; y: f32; z: f32 }
 struct Quaternion { x: f32; y: f32; z: f32; w: f32 }
 struct Transform { position: Vec3; rotation: Quaternion; scale: Vec3 }
@@ -202,18 +204,38 @@ impl Writer {
         return Ok(())
     }
     func indexed(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32) -> Result[(), Error] {
+        var empty: [0]Vec2 = zero()
+        return self.indexed_data(id, vertices, indices, empty)
+    }
+    func indexed_uv(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2) -> Result[(), Error] {
+        if len(uvs) != len(vertices) { return Err(Invalid) }
+        return self.indexed_data(id, vertices, indices, uvs)
+    }
+    func indexed_data(edit self, id: Geometry, vertices: view[]Vertex, indices: view[]u32, uvs: view[]Vec2) -> Result[(), Error] {
+        var stride: u32 = 24u32
+        var op: u32 = 2u32
+        if len(uvs) != 0usize {
+            if len(uvs) != len(vertices) { return Err(Invalid) }
+            stride = 32u32
+            op = 13u32
+        }
         if len(vertices) < 3usize || len(indices) == 0usize || len(indices) % 3usize != 0usize { return Err(Invalid) }
-        if len(vertices) > 16777216usize / 24usize || len(indices) > 16777216usize / 4usize { return Err(Capacity) }
+        if len(vertices) > 16777216usize / usize(stride) || len(indices) > 16777216usize / 4usize { return Err(Capacity) }
         for v in vertices { if !finite3(v.position) || !unit(v.normal) { return Err(Invalid) } }
+        for uv in uvs { if !finite(uv.x) || !finite(uv.y) { return Err(Invalid) } }
         for i in indices { if usize(i) >= len(vertices) { return Err(Invalid) } }
         nv := u32(len(vertices))
         ni := u32(len(indices))
-        self.record(2u32, id.id, 24u32 + 24u32*nv + 4u32*ni)?
+        self.record(op, id.id, 24u32 + stride*nv + 4u32*ni)?
         self.word(nv)
         self.word(ni)
-        for v in vertices {
-            self.vector(v.position)
-            self.vector(v.normal)
+        for i in 0usize..len(vertices) {
+            self.vector(vertices[i].position)
+            self.vector(vertices[i].normal)
+            if len(uvs) != 0usize {
+                self.number(uvs[i].x)
+                self.number(uvs[i].y)
+            }
         }
         for i in indices { self.word(i) }
         return Ok(())
