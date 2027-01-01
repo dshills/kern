@@ -46,6 +46,8 @@ the dependencies below.
 with an original score. Dive down Grand Avenue, climb past 801 Grand
 and skim the river under four bridges. Two longer tours are also available. Run `npm --prefix examples/web-graphics run
 dev:des-moines` after installing the dependencies below.
+Add `?render=all` to try [Kern Render](render/README.md), which adds
+procedural surface finishes, atmospheric scattering and cascaded shadows.
 
 ## Run the examples
 

@@ -32,6 +32,12 @@ Open the printed loopback URL. For an offline copy, run
 wasm32 scene, host, survey, imagery, sky and score. No tile service, access key
 or Python environment is needed to watch or build the flight.
 
+Try [Kern Render](../render/README.md) with `?render=all`. For a direct
+comparison, pause at the same point with `?render=classic&t=16.5` and
+`?render=all&t=16.5`. The individual modes are `materials`, `atmosphere`
+and `lighting`. Use `cityStats().renderMode` to check the active mode.
+These options leave the flight, soundtrack and tree detail settings alone.
+
 | Control | Action |
 | --- | --- |
 | Click the scene or press Space | Pause or resume |
