@@ -118,9 +118,14 @@ func order(k: u32) -> u32 {
 
 // Keep the semantic result separate from the CLI. The graph owns source
 // bytes and nodes. The index refers to them only by file and node ID.
-func resolve_graph(g: view[Graph], errors: edit[Diagnostics]) -> Index {
+func collect_names(g: view[Graph], errors: edit[Diagnostics]) -> Index {
     idx := Index { modules: Vec[Names].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new(), locals: Vec[usize].new(), file: 0usize }
     idx.collect(g, errors)
+    return idx
+}
+
+func resolve_graph(g: view[Graph], errors: edit[Diagnostics]) -> Index {
+    idx := collect_names(g, errors)
     if errors.len() == 0usize {
         for f in g.files.as_view() {
             idx.walk(f, f.ast.declarations(), 0usize, errors)

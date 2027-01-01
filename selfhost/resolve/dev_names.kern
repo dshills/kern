@@ -1,0 +1,99 @@
+module resolve
+
+// The latest successful executable cycle owns the local declarations
+// and bindings in file order. Globals precede all these spans and are
+// always collected again, including their current syntax node IDs.
+struct NameSpan { mid: usize; standard: bool; decl: usize; bind: usize }
+struct DevNames nocopy {
+    files: Vec[NameSpan]
+    edges: Vec[Edge]
+    decls: Vec[Decl]
+    bindings: Vec[Binding]
+}
+
+func new_dev_names() -> DevNames {
+    return DevNames { files: Vec[NameSpan].new(), edges: Vec[Edge].new(), decls: Vec[Decl].new(), bindings: Vec[Binding].new() }
+}
+
+impl DevNames {
+    // Empty prior slots must be the very same trees moved by the loader.
+    // For replaced files require byte-identical text outside bodies, so
+    // the order, kind and spelling of every global and variant are stable.
+    // Check module grouping, visibility and import order separately.
+    func compatible(view self, g: view[Graph], globals: usize) -> bool {
+        if g.reused == 0usize || self.files.len() != g.files.len() || g.prior.len() != g.files.len() ||
+            g.edges.len() != self.edges.len() || self.files.as_view()[0usize].decl != globals { return false }
+        for i in 0usize..g.edges.len() {
+            a := g.edges.as_view()[i]
+            b := self.edges.as_view()[i]
+            if a.source != b.source || a.target != b.target { return false }
+        }
+        retained := 0usize
+        ignored := Vec[usize].new()
+        for i in 0usize..g.files.len() {
+            span := self.files.as_view()[i]
+            with f := g.files.get(i) {
+                if f.mid != span.mid || f.standard != span.standard { return false }
+                match g.prior.get(i) {
+                    None => retained = retained + 1usize
+                    Some(old) => {
+                        if !f.path.equals(old.path.as_view()) || !same_except_bodies(f, old, 0usize, ignored) { return false }
+                    }
+                }
+            }
+        }
+        return retained == g.reused
+    }
+
+    func replay(view self, idx: edit[Index]) {
+        start := self.files.as_view()[idx.file]
+        end := self.decls.len()
+        stop := self.bindings.len()
+        if idx.file + 1usize < self.files.len() {
+            next := self.files.as_view()[idx.file + 1usize]
+            end = next.decl
+            stop = next.bind
+        }
+        base := idx.decls.len()
+        idx.decls.extend(self.decls.as_view()[start.decl:end])
+        if base == start.decl { idx.bindings.extend(self.bindings.as_view()[start.bind:stop]); return }
+        // A binding can refer only to a global or to a local in its own
+        // file. Earlier files may have gained or lost locals. One-based
+        // IDs put the first local just above the old declaration count.
+        for row in self.bindings.as_view()[start.bind:stop] {
+            id := row.id
+            if id > start.decl { id = base + (id - start.decl) }
+            idx.bind(row.use_site, id)
+        }
+    }
+}
+
+impl DevSession {
+    func dev_index(edit self, g: view[Graph], errors: edit[Diagnostics]) -> Index {
+        idx := collect_names(g, errors)
+        spans := Vec[NameSpan].new()
+        if errors.len() == 0usize {
+            reuse := self.names.compatible(g, idx.decls.len())
+            if reuse {
+                idx.decls.reserve(self.names.decls.len())
+                idx.bindings.reserve(self.names.bindings.len())
+            }
+            for f in g.files.as_view() {
+                spans.push(NameSpan { mid: f.mid, standard: f.standard, decl: idx.decls.len(), bind: idx.bindings.len() })
+                cached := false
+                if reuse {
+                    match g.prior.get(idx.file) {
+                        None => { self.names.replay(idx); cached = true }
+                        Some(old) => {}
+                    }
+                }
+                if !cached { idx.walk(f, f.ast.declarations(), 0usize, errors) }
+                idx.file = idx.file + 1usize
+            }
+        }
+        self.names.files = move spans
+        self.names.edges.clear()
+        self.names.edges.extend(g.edges.as_view())
+        return idx
+    }
+}

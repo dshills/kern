@@ -110,7 +110,7 @@ impl DevSession {
         if c.cached {
             if testing { discover_tests(c.graph, false, tests, cfg.filter, c.errors) }
         } else if !same || testing || application {
-            idx := resolve_graph(c.graph, c.errors)
+            idx := self.dev_index(c.graph, c.errors)
             if c.errors.len() == 0usize {
                 emit := CHECK_ONLY
                 if testing || application { emit = cfg.emit }
@@ -140,6 +140,8 @@ impl DevSession {
                     with used := c.graph.numbering.lock() { self.numbering = replace(used, ir.NewNumbering()) }
                 }
             }
+            self.names.decls = take(idx.decls)
+            self.names.bindings = take(idx.bindings)
         }
         self.valid = c.errors.len() == 0usize
         if !self.valid || (!testing && !application) { return Ok(()) }

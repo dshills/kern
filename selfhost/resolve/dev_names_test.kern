@@ -1,0 +1,37 @@
+module resolve
+import "std/str"
+
+// A body edit in the first file shifts the second file's locals but
+// leaves its reference to the global f unchanged.
+func compare_dev_names(before: view[]u8, after: view[]u8, reuse: bool) {
+    g := new_graph()
+    g.files.push(dev_unit(before))
+    g.files.push(dev_unit("module app\nfunc h(y: u64) -> u64 { z := f(y); return z }\n"))
+    errors := new_diagnostics()
+    session := new_dev(0usize)
+    first := session.dev_index(g, errors)
+    expect(errors.len() == 0usize)
+    session.names.decls = take(first.decls)
+    session.names.bindings = take(first.bindings)
+    g.prior.push(Some(replace(g.files.at(0usize), dev_unit(after))))
+    g.prior.push(None)
+    g.reused = 1usize
+    expect(session.names.compatible(g, 2usize) == reuse)
+    actual := session.dev_index(g, errors)
+    fresh_errors := new_diagnostics()
+    fresh := resolve_graph(g, fresh_errors)
+    expect(errors.len() == fresh_errors.len())
+    expect((errors.len() == 0usize) == reuse)
+    expect(actual.decls.len() == fresh.decls.len())
+    expect(actual.bindings.len() == fresh.bindings.len())
+    for i in 0usize..fresh.decls.len() { expect(actual.decls.as_view()[i] == fresh.decls.as_view()[i]) }
+    for i in 0usize..fresh.bindings.len() { expect(actual.bindings.as_view()[i] == fresh.bindings.as_view()[i]) }
+}
+
+func test_dev_names() {
+    small := str.String.from("module app\nfunc f(x: u64) -> u64 { return x }\n")
+    large := str.String.from("module app\nfunc f(x: u64) -> u64 { a := x; b := a; return b }\n")
+    compare_dev_names(small.as_view(), large.as_view(), true)
+    compare_dev_names(large.as_view(), small.as_view(), true)
+    compare_dev_names(small.as_view(), "module app\nfunc g(x: u64) -> u64 { return x }\n", false)
+}

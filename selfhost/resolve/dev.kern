@@ -19,6 +19,7 @@ struct DevSession nocopy {
     baseline: TestBaseline; objects: DevObjects
     images: Vec[DevImage]; newest: usize
     watch: str.String; pending: str.String
+    names: DevNames
     check_cache: Option[DevCheckCache]
 }
 
@@ -36,7 +37,7 @@ func new_dev(opt: usize) -> DevSession {
         config: str.String.new(), runtime: str.String.new(), current: false, numbering: ir.NewNumbering(),
         refill: None, spares: empty_spares(), jit_sup: empty_jit_sup(),
         baseline: new_baseline(), objects: empty_objects(), images: Vec[DevImage].new(), newest: 0usize,
-        watch: str.String.new(), pending: str.String.new(), check_cache: None }
+        watch: str.String.new(), pending: str.String.new(), names: new_dev_names(), check_cache: None }
 }
 
 func run_dev(cfg: edit[Driver], cwd: view[]u8) -> Result[i32, io.IoErr] {
@@ -254,6 +255,8 @@ impl DevSession {
 
     func cycle(edit self, cfg: edit[Driver], host: edit[str.String], cwd: view[]u8, action: view[]u8, watch: bool) -> Result[i32, io.IoErr] {
         started := time.now()
+        // The check-only path maintains a separate, potentially partial index.
+        if str.equal(action, "check") { self.names = new_dev_names() }
         scanned_changes := Vec[bool].new()
         if !watch && str.equal(action, "check") && self.valid {
             match self.try_fast_check(cfg, cwd, started, scanned_changes)? {
@@ -353,6 +356,7 @@ impl DevSession {
         }
         // Compare repairs to the last successful check, including every
         // body still changed since then. Never certify a broken edit.
+        if !self.valid { self.names = new_dev_names() }
         if had_valid && !self.valid {
             restore_prior(c.graph)
             self.last = take(c.graph.prior)

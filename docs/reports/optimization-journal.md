@@ -6168,3 +6168,45 @@ Both machines matched the previous corpus comparison on all 614 inputs,
 produced byte-identical successive compiler builds and passed 231 tests
 in each of debug and release. Focused bounds, budget, trap and inlining
 tests passed. The Mac JIT standby test skipped on Linux. No M1 rerun.
+
+### Replay lexical bindings in dev after body edits
+
+Linux CPU sampling across 44 warm self-live edits and reverts found
+Index.walk the largest named sample group (288 samples). A scratch
+leaf shortcut alone moved Linux self-live from 107.60 to 107.83 ms
+and M4 from 91.63 to 91.05. Dropped that change.
+
+Instead, keep one executable cycle's declaration and binding vectors.
+Collect globals anew. Replay a file only for a retained tree with
+matching module layout, visibility, imports and unchanged declarations
+outside edited bodies. Rebase local IDs after earlier files gain or lose
+locals. Type, access and lowering checks still run. Check-only cycles
+and invalid graphs discard the cache. The extra retained index costs
+memory proportional to declarations and references.
+
+Against 49a1214a, 12 alternating pairs after warmup using
+structural_edits.py --clean, LLVM workers, M4 JIT and Linux LLD.
+Applied edit medians in ms, including the test response.
+
+| Edit | M4 Pro | Linux 9800X3D |
+| --- | ---: | ---: |
+| Compiler selected test | 92.87 → 82.77 | 108.30 → 102.10 |
+| Compiler unselected body | 92.63 → 83.11 | 108.01 → 102.19 |
+| krg body | 11.93 → 11.17 | 12.88 → 12.21 |
+| krg helper extraction | 12.56 → 12.67 | 13.49 → 13.79 |
+| stream-log limit | 10.15 → 9.67 | 10.80 → 10.19 |
+| kload addition | 9.17 → 8.59 | 10.01 → 9.47 |
+
+The selected edit and revert won all pairs on both hosts. Adding a
+helper changes declarations, so the walk is repeated. The helper revert
+was mixed at 12.66 → 12.57 and 13.57 → 13.60. Hits and selection matched.
+A separate instrumented build checked every declaration and binding
+against fresh resolution across 20 structural edits and their reversions
+on both hosts. The permanent tests shift local IDs in both directions
+and rename a referenced global without changing declaration count.
+
+Both machines reproduced compiler bytes across successive stages and
+passed 232 self-tests in each mode. The same 614 corpus runs matched
+exit status and both output streams. 30 focused Go tests passed on
+Linux, 29 on Mac with the Linux linker test skipped. Go seed check
+passed in the shared checkout. No M1 Pro rerun.
