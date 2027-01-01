@@ -6,6 +6,8 @@ module resolve
 import "syntax"
 import "std/str"
 
+struct BoundList { vars: usize; args: usize; scope: usize; depth: usize }
+
 struct Destructor { key: usize; node: usize }
 
 // What a statement undoes when control leaves its body. Its locals go
@@ -175,10 +177,15 @@ impl Typing {
         return a
     }
 
-    func bound_binds(view self, variable: usize, actual: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]]) {
+    func list_bound_binds(view self, variables: usize, actuals: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]]) {
+        seen := Vec[BoundList].new()
+        self.visit_binds(variables, actuals, scope, depth, dst, seen)
+    }
+
+    func bound_binds(view self, variable: usize, actual: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]], seen: edit[Vec[BoundList]]) {
         if depth == 0usize || actual == 0usize { return }
         t := self.shape(actual)
-        if t.tag == ARRAY { self.bound_binds(variable, t.a, scope, depth, dst); return }
+        if t.tag == ARRAY { self.bound_binds(variable, t.a, scope, depth, dst, seen); return }
         for i in 0usize..self.bounds.len() {
             b := self.bounds.as_view()[i]
             if b.variable != variable || b.iface == 0usize || (b.scope != 0usize && b.scope != scope) { continue }
@@ -190,17 +197,29 @@ impl Typing {
                 m := self.member_index(self.owner_key(actual), name.as_view(), syntax.N_FUNC)
                 if m == self.members.len() { continue }
                 rem := self.bind_args(self.members.get(m).pattern, t.a, dst)
-                self.list_bound_binds(self.members.get(m).pattern, t.a, self.members.get(m).scope, depth - 1usize, dst)
+                self.follow_binds(self.members.get(m).pattern, t.a, self.members.get(m).scope, depth - 1usize, dst, seen)
             }
         }
-        if t.tag == NAMED { self.list_bound_binds(self.symbols.as_view()[t.key].params, t.a, 0usize, depth - 1usize, dst) }
+        if t.tag == NAMED { self.follow_binds(self.symbols.as_view()[t.key].params, t.a, 0usize, depth - 1usize, dst, seen) }
     }
 
-    func list_bound_binds(view self, variables: usize, actuals: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]]) {
+    func follow_binds(view self, variables: usize, actuals: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]], seen: edit[Vec[BoundList]]) {
+        if variables == 0usize || actuals == 0usize || depth == 0usize { return }
+        // Method patterns and named type parameters can reach the same
+        // inner bounds. A walk only appends bindings, so a second visit
+        // with identical inputs cannot add any new pairs.
+        key := BoundList { vars: variables, args: actuals, scope: scope, depth: depth }
+        for prev in seen.as_view() { if prev == key { return } }
+        // Limit cache storage only. Misses still expand when it fills.
+        if seen.len() < 32usize { seen.push(key) }
+        self.visit_binds(variables, actuals, scope, depth, dst, seen)
+    }
+
+    func visit_binds(view self, variables: usize, actuals: usize, scope: usize, depth: usize, dst: edit[Vec[ValueFlow]], seen: edit[Vec[BoundList]]) {
         v := variables
         a := actuals
         while v != 0usize && a != 0usize {
-            self.bound_binds(self.shape(v).a, self.shape(a).a, scope, depth, dst)
+            self.bound_binds(self.shape(v).a, self.shape(a).a, scope, depth, dst, seen)
             v = self.shape(v).b
             a = self.shape(a).b
         }
@@ -352,7 +371,8 @@ impl Typing {
                 for j in 0usize..call.provider_count {
                     if need == 0usize { break }
                     binding := self.cap_uses.as_view()[call.provider_start + j].binding
-                    self.bound_binds(self.symbols.as_view()[need].ty, self.symbols.as_view()[binding].ty, 0usize, 8usize, binds)
+                    seen := Vec[BoundList].new()
+                    self.bound_binds(self.symbols.as_view()[need].ty, self.symbols.as_view()[binding].ty, 0usize, 8usize, binds, seen)
                     need = self.symbols.as_view()[need].next_need
                 }
             }

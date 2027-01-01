@@ -7407,3 +7407,23 @@ deeply nested case in the reference compiler only.
 An independent attempt to track abandoned scoped results remains outside
 main. Both proposed checkers still disagree with parts of the shared
 fixture set. Some expectations overlook destructor order on failed spawns.
+
+## 2027-01-01 · Self-hosted bound traversal
+
+The native checker revisits the same lists of method constraints during
+destructor analysis. Remember up to 32 exact tuples of variables, actuals,
+scope and depth within a walk. A full cache still visits every miss. A
+34-argument test puts the only conflicting owner last and compares edited
+and clean diagnostics. The existing depth policy is unchanged.
+
+Release compilers built by the same RC2 kit checked a Watch containing
+24 nested Wrap values. Across 12 alternating pairs after two warmups,
+the conflicting and clean cases went from 7.75 to 7.17 ms and 7.03 to
+6.53 ms on M4, and 4.33 to 3.90 ms and 4.59 to 3.77 ms on Linux amd64.
+Each host won 23 of 24 pairs. Diagnostics matched byte for byte.
+At depth four the M4 medians increased by about 0.1 ms.
+
+Twenty balanced pairs on the M4 showed little difference on actual programs.
+Median check times in ms were 11.45 to 11.25 for krg, 8.70 to 8.81 for
+kdb and 82.81 to 82.44 for the compiler. Outputs matched. These timings
+include process startup and exclude code generation.

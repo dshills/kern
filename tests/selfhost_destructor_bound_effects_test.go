@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -52,10 +53,15 @@ func relay[C: Run](w: own Watch[C]) { hold(w) }
 		return "relay(Watch[" + typ + "] { c: " + value + " })"
 	}
 
+	extra, wide := wideBoundRelay()
+
 	for _, tc := range []struct {
-		name, mainBody string
-		conflict       bool
+		name, mainBody, extraDefs string
+		conflict                  bool
 	}{
+		{
+			name: "wide_relay/last_owner", mainBody: wide, extraDefs: extra, conflict: true,
+		},
 		{
 			name: "deep_relay/owner", mainBody: deep("Owner"), conflict: true,
 		},
@@ -100,7 +106,7 @@ func relay[C: Run](w: own Watch[C]) { hold(w) }
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, write, clean := selfhostJSONProject(t)
-			write("main.kern", pre+"func main() { "+tc.mainBody+" }\n")
+			write("main.kern", pre+tc.extraDefs+"func main() { "+tc.mainBody+" }\n")
 			edit := func(body string) { write("leaf.kern", "module app\nfunc touch() { "+body+" }\n") }
 			args := []string{"main.kern", "leaf.kern"}
 			edit("")
@@ -120,6 +126,32 @@ func relay[C: Run](w: own Watch[C]) { hold(w) }
 			}
 		})
 	}
+}
+
+func wideBoundRelay() (string, string) {
+	// Use distinct impl patterns to fill the bound cache. The only
+	// potential conflict is in the last argument, after it fills.
+	const width = 34
+	var wrappers strings.Builder
+	var params, names, fields, calls, types, values []string
+	for i := range width {
+		fmt.Fprintf(&wrappers, "struct W%d[R: Run] { inner: R }\nimpl[R: Run] Run for W%d[R] { func run(view self) { self.inner.run() } }\n", i, i)
+		params = append(params, fmt.Sprintf("R%d: Run", i))
+		names = append(names, fmt.Sprintf("R%d", i))
+		fields = append(fields, fmt.Sprintf("v%d: R%d", i, i))
+		calls = append(calls, fmt.Sprintf("self.v%d.run()", i))
+		arg := "Phantom[Other]"
+		if i == width-1 {
+			arg = "Phantom[Owner]"
+		}
+		typ := fmt.Sprintf("W%d[%s]", i, arg)
+		types = append(types, typ)
+		values = append(values, fmt.Sprintf("v%d: %s { inner: %s { tag: 0u8 } }", i, typ, arg))
+	}
+	bounds := strings.Join(params, ", ")
+	fmt.Fprintf(&wrappers, "struct Group[%s] { %s }\nimpl[%s] Run for Group[%s] { func run(view self) { %s } }\n", bounds, strings.Join(fields, "; "), bounds, strings.Join(names, ", "), strings.Join(calls, "; "))
+	group := "Group[" + strings.Join(types, ", ") + "]"
+	return wrappers.String(), "relay(Watch[" + group + "] { c: " + group + " { " + strings.Join(values, ", ") + " } })"
 }
 
 // Directly constructed generic destructor types with no generic function
