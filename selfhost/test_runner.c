@@ -158,7 +158,14 @@ static int observe(char **argv, int empty_input, char **envp) {
     long seconds = strtol(argv[2], &end, 10);
     if (*end || seconds < 1 || seconds > 3600 || strlen(argv[3]) != 1 ||
         !strchr("nwrg", argv[3][0])) return 2;
-    struct capture c = {.mode = argv[3][0], .path = argv[4]};
+    // Only initialized bytes up to out and the last min(err, capture_limit)
+    // bytes of the ring are sent. Avoid zeroing 128 KiB per silent trial.
+    struct capture c;
+    c.out = c.err = 0;
+    c.truncated = c.different = 0;
+    c.spill = NULL;
+    c.mode = argv[3][0];
+    c.path = argv[4];
     char *args[] = {executable, "--kern-observed", argv[5], NULL};
     FILE *backing = NULL;
     unsigned char *bitmap = MAP_FAILED;

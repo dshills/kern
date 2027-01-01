@@ -6943,3 +6943,24 @@ scans to 16 respectively gave 276.89/271.87/277.42/273.76 ms generated,
 297.96/297.50/299.85/300.96 kawk and 217.79/200.62/205.47/205.47 krg
 (including its sibling sources). No general win worth changing emitted
 code or depending on internal LLVM switches.
+
+## 2027-01-01 · Sample distributed test edits and trim trial setup
+
+Added bench/dev/distributed_edits.py to measure real source edits
+spread across test files, validate selection and compare normalized
+replies. With Linux LLVM and linker workers on the fixed 233-test tree,
+the pre-partition build and the build including 169b1426 gave 113.91
+to 84.38 ms combined, faster on 26/26 applies and 26/26 reversions.
+Startup was 495.85 to 459.08 in this single pair. Prefer the six-pair
+startup result above. The current Mac copy discovers 235 tests and
+exercised 27 samples in JIT mode, plus a native full-suite smoke test.
+
+The native property supervisor now initializes only the capture metadata.
+It writes and reads only occupied output bytes. This saves clearing
+128 KiB per trial, about 50 MiB for property_lab. Same compiler, two
+support trees, native jit_standby.py with ten rounds per block on Linux.
+property_lab rerun median 77.637 to 77.192 ms (31/40 faster), properties
+19.168 to 19.117 (20/40). The protocol test passed on Mac and Linux.
+Also waiting for pidfd readiness before waitpid gave 77.898 to 77.101
+and 19.136 to 19.079 versus the original. Leave the wait logic alone
+for now given the small incremental benefit and timing sensitivity.
