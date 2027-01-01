@@ -1,0 +1,1244 @@
+// std/sqlite: optional native SQLite interface over system libsqlite3 and the
+// opt-in C bridge (extras/sqlite/sqlite_bridge.c). Imported with
+// `import "std/sqlite"`.
+//
+// Native builds only: this module calls C functions exported by
+// extras/sqlite/sqlite_bridge.c and linked against -lsqlite3. Ordinary Kern
+// builds that do not import std/sqlite have no SQLite dependency.
+//
+//     conn := sqlite.open_memory()?
+//     conn.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+//     stmt := conn.prepare("INSERT INTO items (name) VALUES (?1)")?
+//     stmt.bind_text(1i32, "widget")?
+//     stmt.execute()?
+//
+// Resource ownership:
+// - Conn and Stmt are move-only (nocopy) handles with destructors.
+// - Explicit Conn.close and Stmt.finalize surface close/finalize errors;
+//   dropping either handle releases its underlying SQLite resource safely.
+// - The C bridge reference-counts the database handle across Conn and its
+//   live Stmt values, so dropping or closing Conn before a Stmt never leaves
+//   a dangling pointer or zombie SQLite connection.
+// - Parameter indices are 1-based; column indices are 0-based.
+module sqlite
+import "std/str"
+
+// Primary SQLite result codes.
+const OK: i32 = 0i32
+const ERROR: i32 = 1i32
+const INTERNAL: i32 = 2i32
+const PERM: i32 = 3i32
+const ABORT: i32 = 4i32
+const BUSY: i32 = 5i32
+const LOCKED: i32 = 6i32
+const NOMEM: i32 = 7i32
+const READONLY: i32 = 8i32
+const INTERRUPT: i32 = 9i32
+const IOERR: i32 = 10i32
+const CORRUPT: i32 = 11i32
+const NOTFOUND: i32 = 12i32
+const FULL: i32 = 13i32
+const CANTOPEN: i32 = 14i32
+const PROTOCOL: i32 = 15i32
+const SCHEMA: i32 = 17i32
+const TOOBIG: i32 = 18i32
+const CONSTRAINT: i32 = 19i32
+const MISMATCH: i32 = 20i32
+const MISUSE: i32 = 21i32
+const RANGE: i32 = 25i32
+const NOTADB: i32 = 26i32
+const ROW: i32 = 100i32
+const DONE: i32 = 101i32
+
+// SQLite dynamic column type codes returned by sqlite3_column_type.
+const TYPE_INTEGER: i32 = 1i32
+const TYPE_FLOAT: i32 = 2i32
+const TYPE_TEXT: i32 = 3i32
+const TYPE_BLOB: i32 = 4i32
+const TYPE_NULL: i32 = 5i32
+
+// Opt-in C bridge symbols (extras/sqlite/sqlite_bridge.c).
+extern "C" func kern_sqlite_libversion_number() -> i32
+extern "C" func kern_sqlite_libversion_ptr() -> RawPtr[u8]
+extern "C" func kern_sqlite_libversion_len() -> usize
+
+extern "C" func kern_sqlite_open(path: RawPtr[u8], path_len: usize, flags: i32, out_codes: RawPtr[i32], out_msg: RawPtr[u8], out_msg_cap: usize, out_msg_len: RawPtr[usize]) -> RawPtr[u8]
+extern "C" func kern_sqlite_close(h: RawPtr[u8], out_codes: RawPtr[i32], out_msg: RawPtr[u8], out_msg_cap: usize, out_msg_len: RawPtr[usize]) -> i32
+extern "C" func kern_sqlite_drop_db(h: RawPtr[u8])
+
+extern "C" func kern_sqlite_exec(h: RawPtr[u8], sql: RawPtr[u8], sql_len: usize) -> i32
+extern "C" func kern_sqlite_busy_timeout(h: RawPtr[u8], ms: i32) -> i32
+extern "C" func kern_sqlite_changes(h: RawPtr[u8]) -> i64
+extern "C" func kern_sqlite_total_changes(h: RawPtr[u8]) -> i64
+extern "C" func kern_sqlite_last_insert_rowid(h: RawPtr[u8]) -> i64
+extern "C" func kern_sqlite_get_autocommit(h: RawPtr[u8]) -> i32
+
+extern "C" func kern_sqlite_err_code(h: RawPtr[u8]) -> i32
+extern "C" func kern_sqlite_err_extended(h: RawPtr[u8]) -> i32
+extern "C" func kern_sqlite_err_msg_ptr(h: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_sqlite_err_msg_len(h: RawPtr[u8]) -> usize
+
+extern "C" func kern_sqlite_prepare(h: RawPtr[u8], sql: RawPtr[u8], sql_len: usize) -> RawPtr[u8]
+extern "C" func kern_sqlite_stmt_db(s: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_sqlite_stmt_finalize(s: RawPtr[u8], out_codes: RawPtr[i32], out_msg: RawPtr[u8], out_msg_cap: usize, out_msg_len: RawPtr[usize]) -> i32
+extern "C" func kern_sqlite_stmt_drop(s: RawPtr[u8])
+
+extern "C" func kern_sqlite_bind_parameter_count(s: RawPtr[u8]) -> i32
+extern "C" func kern_sqlite_bind_parameter_index(s: RawPtr[u8], name: RawPtr[u8], name_len: usize) -> i32
+extern "C" func kern_sqlite_bind_null(s: RawPtr[u8], index: i32) -> i32
+extern "C" func kern_sqlite_bind_int64(s: RawPtr[u8], index: i32, value: i64) -> i32
+extern "C" func kern_sqlite_bind_double(s: RawPtr[u8], index: i32, value: f64) -> i32
+extern "C" func kern_sqlite_bind_text(s: RawPtr[u8], index: i32, data: RawPtr[u8], data_len: usize) -> i32
+extern "C" func kern_sqlite_bind_blob(s: RawPtr[u8], index: i32, data: RawPtr[u8], data_len: usize) -> i32
+extern "C" func kern_sqlite_clear_bindings(s: RawPtr[u8]) -> i32
+
+extern "C" func kern_sqlite_step(s: RawPtr[u8]) -> i32
+extern "C" func kern_sqlite_reset(s: RawPtr[u8]) -> i32
+
+extern "C" func kern_sqlite_column_count(s: RawPtr[u8]) -> i32
+extern "C" func kern_sqlite_column_name_fetch(s: RawPtr[u8], col: i32) -> i32
+extern "C" func kern_sqlite_column_type(s: RawPtr[u8], col: i32) -> i32
+extern "C" func kern_sqlite_column_int64(s: RawPtr[u8], col: i32) -> i64
+extern "C" func kern_sqlite_column_double(s: RawPtr[u8], col: i32) -> f64
+extern "C" func kern_sqlite_column_text_fetch(s: RawPtr[u8], col: i32) -> i32
+extern "C" func kern_sqlite_column_blob_fetch(s: RawPtr[u8], col: i32) -> i32
+extern "C" func kern_sqlite_stmt_buf_ptr(s: RawPtr[u8]) -> RawPtr[u8]
+extern "C" func kern_sqlite_stmt_buf_len(s: RawPtr[u8]) -> usize
+
+// ErrorKind classifies a primary SQLite result code.
+union ErrorKind {
+    Error
+    Internal
+    Perm
+    Abort
+    Busy
+    Locked
+    NoMem
+    ReadOnly
+    Interrupt
+    IoErr
+    Corrupt
+    NotFound
+    Full
+    CantOpen
+    Protocol
+    Schema
+    TooBig
+    Constraint
+    Mismatch
+    Misuse
+    Range
+    NotADb
+    Other
+}
+
+// Error describes a failed SQLite operation: primary code, extended result
+// code, classified kind, and an owned UTF-8 message copied from SQLite.
+struct Error {
+    code: i32
+    extended_code: i32
+    kind: ErrorKind
+    message: str.String
+}
+
+// OpenOptions configures open_with. When read_only is true, create is ignored.
+// no_mutex and full_mutex cannot both be true.
+struct OpenOptions {
+    read_only: bool
+    create: bool
+    uri: bool
+    memory: bool
+    no_mutex: bool
+    full_mutex: bool
+}
+
+// TxMode selects the SQLite locking mode for a transaction.
+union TxMode { Deferred; Immediate; Exclusive }
+
+// Step is the outcome of advancing a prepared statement.
+union Step { Row; Done }
+
+// ColumnType is the SQLite storage class of a column in the current row.
+union ColumnType { Null; Integer; Float; Text; Blob }
+
+// Value is an owned SQLite value of any storage class.
+union Value {
+    Null
+    Integer(v: i64)
+    Float(v: f64)
+    Text(v: str.String)
+    Blob(v: Vec[u8])
+}
+
+// Conn is an owned SQLite database connection. Its fields are private to
+// std/sqlite. Dropping Conn releases its reference to the database handle.
+struct Conn nocopy { handle: RawPtr[u8] }
+
+// Stmt is an owned prepared SQLite statement. Its fields are private to
+// std/sqlite. Dropping Stmt finalizes the statement and releases its
+// reference to the owning database handle.
+struct Stmt nocopy { handle: RawPtr[u8]; has_row: bool }
+
+// open_options returns the default OpenOptions: read-write, create if missing.
+func open_options() -> OpenOptions {
+    return OpenOptions {
+        read_only: false,
+        create: true,
+        uri: false,
+        memory: false,
+        no_mutex: false,
+        full_mutex: false,
+    }
+}
+
+// error_kind maps a primary SQLite result code to ErrorKind.
+func error_kind(code: i32) -> ErrorKind {
+    if code == ERROR { return ErrorKind.Error }
+    if code == INTERNAL { return ErrorKind.Internal }
+    if code == PERM { return ErrorKind.Perm }
+    if code == ABORT { return ErrorKind.Abort }
+    if code == BUSY { return ErrorKind.Busy }
+    if code == LOCKED { return ErrorKind.Locked }
+    if code == NOMEM { return ErrorKind.NoMem }
+    if code == READONLY { return ErrorKind.ReadOnly }
+    if code == INTERRUPT { return ErrorKind.Interrupt }
+    if code == IOERR { return ErrorKind.IoErr }
+    if code == CORRUPT { return ErrorKind.Corrupt }
+    if code == NOTFOUND { return ErrorKind.NotFound }
+    if code == FULL { return ErrorKind.Full }
+    if code == CANTOPEN { return ErrorKind.CantOpen }
+    if code == PROTOCOL { return ErrorKind.Protocol }
+    if code == SCHEMA { return ErrorKind.Schema }
+    if code == TOOBIG { return ErrorKind.TooBig }
+    if code == CONSTRAINT { return ErrorKind.Constraint }
+    if code == MISMATCH { return ErrorKind.Mismatch }
+    if code == MISUSE { return ErrorKind.Misuse }
+    if code == RANGE { return ErrorKind.Range }
+    if code == NOTADB { return ErrorKind.NotADb }
+    return ErrorKind.Other
+}
+
+func make_error(code: i32, extended_code: i32, msg: view[]u8) -> Error {
+    return Error {
+        code: code,
+        extended_code: extended_code,
+        kind: error_kind(code),
+        message: str.String.from(msg),
+    }
+}
+
+func copy_bytes(data: view[]u8) -> Vec[u8] {
+    buf := Vec[u8].with_capacity(len(data))
+    buf.extend(data)
+    return buf
+}
+
+contract { requires "p is either null (when n is 0) or addresses n readable bytes" }
+func string_from_raw(p: RawPtr[u8], n: usize) -> str.String {
+    if n == 0usize { return str.String.new() }
+    res := str.String.new()
+    unsafe {
+        if ptr_addr(p) != 0usize {
+            with s := ptr_view_seq(p, n) { res.push_str(s) }
+        }
+    }
+    return res
+}
+
+contract { requires "p is either null (when n is 0) or addresses n readable bytes" }
+func vec_from_raw(p: RawPtr[u8], n: usize) -> Vec[u8] {
+    if n == 0usize { return Vec[u8].new() }
+    res := Vec[u8].with_capacity(n)
+    unsafe {
+        if ptr_addr(p) != 0usize {
+            with s := ptr_view_seq(p, n) { res.extend(s) }
+        }
+    }
+    return res
+}
+
+contract { requires "h is a live kern_sqlite_db handle or null" }
+func db_last_error(h: RawPtr[u8], fallback_code: i32) -> Error {
+    var code: i32 = fallback_code
+    var ext: i32 = fallback_code
+    var msg: str.String = str.String.new()
+    unsafe {
+        if ptr_addr(h) != 0usize {
+            c := kern_sqlite_err_code(h)
+            e := kern_sqlite_err_extended(h)
+            if c != OK || code == OK {
+                code = c
+                ext = e
+            }
+            p := kern_sqlite_err_msg_ptr(h)
+            n := kern_sqlite_err_msg_len(h)
+            msg = string_from_raw(p, n)
+        }
+    }
+    if msg.len() == 0usize { msg.push_str("sqlite error") }
+    return Error {
+        code: code,
+        extended_code: ext,
+        kind: error_kind(code),
+        message: msg,
+    }
+}
+
+func error_from_buffers(codes: view[Vec[i32]], msg_buf: view[Vec[u8]], msg_len: usize, fallback_code: i32) -> Error {
+    var code: i32 = codes.get(0usize)
+    var ext: i32 = codes.get(1usize)
+    if code == OK {
+        code = fallback_code
+        ext = fallback_code
+    }
+    var n: usize = msg_len
+    if n > msg_buf.len() { n = msg_buf.len() }
+    msg := str.String.new()
+    with v := msg_buf.as_view() { msg.push_str(v[0usize:n]) }
+    if msg.len() == 0usize { msg.push_str("sqlite error") }
+    return Error {
+        code: code,
+        extended_code: ext,
+        kind: error_kind(code),
+        message: msg,
+    }
+}
+
+// version returns the linked SQLite library version string (for example "3.54.0").
+contract { requires "the SQLite bridge and libsqlite3 are linked" }
+func version() -> str.String {
+    var p: RawPtr[u8] = zero()
+    var n: usize = 0usize
+    unsafe {
+        p = kern_sqlite_libversion_ptr()
+        n = kern_sqlite_libversion_len()
+    }
+    return string_from_raw(p, n)
+}
+
+// version_number returns the linked SQLite library version as X*1000000 + Y*1000 + Z.
+contract { requires "the SQLite bridge and libsqlite3 are linked" }
+func version_number() -> i32 {
+    unsafe { return kern_sqlite_libversion_number() }
+}
+
+func encode_open_options(opts: OpenOptions) -> i32 {
+    var bits: i32 = 0i32
+    if opts.read_only { bits = bits | 1i32 }
+    if opts.create { bits = bits | 2i32 }
+    if opts.uri { bits = bits | 4i32 }
+    if opts.memory { bits = bits | 8i32 }
+    if opts.no_mutex { bits = bits | 16i32 }
+    if opts.full_mutex { bits = bits | 32i32 }
+    return bits
+}
+
+// open_with opens a SQLite database at path with explicit OpenOptions.
+contract { requires "the SQLite bridge and libsqlite3 are linked; buffer pointers remain live for the call" }
+func open_with(path: view[]u8, opts: OpenOptions) -> Result[Conn, Error] {
+    if opts.no_mutex && opts.full_mutex {
+        return Err(make_error(MISUSE, MISUSE, "no_mutex and full_mutex cannot both be set"))
+    }
+    path_buf := copy_bytes(path)
+    codes := Vec[i32].new()
+    codes.resize(2usize, 0i32)
+    msg_buf := Vec[u8].new()
+    msg_buf.resize(512usize, 0u8)
+    msg_len := Vec[usize].new()
+    msg_len.resize(1usize, 0usize)
+
+    var p_path: RawPtr[u8] = zero()
+    if path_buf.len() > 0usize { p_path = path_buf.ptr_at(0usize) }
+    p_codes := codes.ptr_at(0usize)
+    p_msg := msg_buf.ptr_at(0usize)
+    p_msg_len := msg_len.ptr_at(0usize)
+    flags := encode_open_options(opts)
+
+    var h: RawPtr[u8] = zero()
+    unsafe {
+        h = kern_sqlite_open(p_path, path_buf.len(), flags, p_codes, p_msg, msg_buf.len(), p_msg_len)
+        if ptr_addr(h) == 0usize {
+            return Err(error_from_buffers(codes, msg_buf, msg_len.get(0usize), CANTOPEN))
+        }
+    }
+    return Ok(Conn { handle: h })
+}
+
+// open opens a file-backed SQLite database for reading and writing, creating
+// it if it does not exist.
+func open(path: view[]u8) -> Result[Conn, Error] {
+    return open_with(path, open_options())
+}
+
+// open_read_only opens an existing file-backed SQLite database in read-only mode.
+func open_read_only(path: view[]u8) -> Result[Conn, Error] {
+    o := open_options()
+    o.read_only = true
+    o.create = false
+    return open_with(path, o)
+}
+
+// open_memory opens a private in-memory SQLite database.
+func open_memory() -> Result[Conn, Error] {
+    o := open_options()
+    o.memory = true
+    return open_with(":memory:", o)
+}
+
+func valid_savepoint_name(name: view[]u8) -> bool {
+    if len(name) == 0usize { return false }
+    var i: usize = 0usize
+    while i < len(name) {
+        b := name[i]
+        is_alpha := (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        is_digit := b >= 48u8 && b <= 57u8
+        if i == 0usize {
+            if !is_alpha { return false }
+        } else {
+            if !is_alpha && !is_digit { return false }
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+impl Value {
+    // kind reports the storage class of this value.
+    func kind(view self) -> ColumnType {
+        match self {
+            Null => return ColumnType.Null
+            Integer(v) => return ColumnType.Integer
+            Float(v) => return ColumnType.Float
+            Text(v) => return ColumnType.Text
+            Blob(v) => return ColumnType.Blob
+        }
+    }
+
+    // is_null reports whether this value is SQL NULL.
+    func is_null(view self) -> bool {
+        match self {
+            Null => return true
+            _ => return false
+        }
+    }
+}
+
+impl Conn {
+    // exec executes one or more semicolon-separated SQL statements that do not
+    // return rows.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func exec(edit self, sql: view[]u8) -> Result[(), Error] {
+        sql_buf := copy_bytes(sql)
+        var p_sql: RawPtr[u8] = zero()
+        if sql_buf.len() > 0usize { p_sql = sql_buf.ptr_at(0usize) }
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "database connection is closed"))
+            }
+            rc = kern_sqlite_exec(self.handle, p_sql, sql_buf.len())
+        }
+        if rc != OK { return Err(db_last_error(self.handle, rc)) }
+        return Ok(())
+    }
+
+    // prepare compiles a single SQL statement into a reusable Stmt.
+    // Empty SQL or trailing extra statements return Misuse.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func prepare(view self, sql: view[]u8) -> Result[Stmt, Error] {
+        sql_buf := copy_bytes(sql)
+        var p_sql: RawPtr[u8] = zero()
+        if sql_buf.len() > 0usize { p_sql = sql_buf.ptr_at(0usize) }
+        var s: RawPtr[u8] = zero()
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "database connection is closed"))
+            }
+            s = kern_sqlite_prepare(self.handle, p_sql, sql_buf.len())
+            if ptr_addr(s) == 0usize {
+                return Err(db_last_error(self.handle, ERROR))
+            }
+        }
+        return Ok(Stmt { handle: s, has_row: false })
+    }
+
+    // busy_timeout sets the busy handler timeout in milliseconds. A value <= 0
+    // disables the busy timeout.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func busy_timeout(edit self, ms: i32) -> Result[(), Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "database connection is closed"))
+            }
+            rc = kern_sqlite_busy_timeout(self.handle, ms)
+        }
+        if rc != OK { return Err(db_last_error(self.handle, rc)) }
+        return Ok(())
+    }
+
+    // changes returns the number of rows modified by the most recent INSERT,
+    // UPDATE, or DELETE statement on this connection.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func changes(view self) -> i64 {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return 0i64 }
+            return kern_sqlite_changes(self.handle)
+        }
+    }
+
+    // total_changes returns the cumulative number of rows modified since this
+    // connection was opened.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func total_changes(view self) -> i64 {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return 0i64 }
+            return kern_sqlite_total_changes(self.handle)
+        }
+    }
+
+    // last_insert_rowid returns the rowid of the most recent successful INSERT
+    // into a rowid table on this connection.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func last_insert_rowid(view self) -> i64 {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return 0i64 }
+            return kern_sqlite_last_insert_rowid(self.handle)
+        }
+    }
+
+    // in_transaction reports whether an explicit transaction is currently open
+    // (that is, autocommit mode is off).
+    contract { requires "self.handle is a live kern_sqlite_db handle or null" }
+    func in_transaction(view self) -> bool {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return false }
+            return kern_sqlite_get_autocommit(self.handle) == 0i32
+        }
+    }
+
+    // begin starts a deferred transaction.
+    func begin(edit self) -> Result[(), Error] {
+        return self.begin_with(TxMode.Deferred)
+    }
+
+    // begin_with starts a transaction with the chosen SQLite locking mode.
+    func begin_with(edit self, mode: TxMode) -> Result[(), Error] {
+        match mode {
+            Deferred => return self.exec("BEGIN DEFERRED")
+            Immediate => return self.exec("BEGIN IMMEDIATE")
+            Exclusive => return self.exec("BEGIN EXCLUSIVE")
+        }
+    }
+
+    // commit commits the current transaction.
+    func commit(edit self) -> Result[(), Error] {
+        return self.exec("COMMIT")
+    }
+
+    // rollback aborts the current transaction.
+    func rollback(edit self) -> Result[(), Error] {
+        return self.exec("ROLLBACK")
+    }
+
+    // transaction runs f inside a deferred transaction, committing on Ok and
+    // rolling back on Err. If COMMIT fails while the transaction is still open,
+    // transaction rolls back before returning the commit error.
+    func transaction(edit self, f: closure(edit[Conn]) -> Result[(), Error]) -> Result[(), Error] {
+        return self.transaction_with(TxMode.Deferred, f)
+    }
+
+    // transaction_with runs f inside a transaction with the chosen TxMode,
+    // committing on Ok and rolling back on Err.
+    func transaction_with(edit self, mode: TxMode, f: closure(edit[Conn]) -> Result[(), Error]) -> Result[(), Error] {
+        return self.transaction_with_value[()](mode, f)
+    }
+
+    // transaction_value runs f inside a deferred transaction and returns its
+    // Ok value on commit, rolling back on Err.
+    func transaction_value[T](edit self, f: closure(edit[Conn]) -> Result[T, Error]) -> Result[T, Error] {
+        return self.transaction_with_value[T](TxMode.Deferred, f)
+    }
+
+    // transaction_with_value runs f inside a transaction with the chosen
+    // TxMode and returns its Ok value on commit, rolling back on Err.
+    func transaction_with_value[T](edit self, mode: TxMode, f: closure(edit[Conn]) -> Result[T, Error]) -> Result[T, Error] {
+        self.begin_with(mode)?
+        match f(self) {
+            Ok(v) => {
+                match self.commit() {
+                    Ok(u) => return Ok(v)
+                    Err(e) => {
+                        if self.in_transaction() {
+                            match self.rollback() {
+                                Ok(r) => { }
+                                Err(re) => { }
+                            }
+                        }
+                        return Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                if self.in_transaction() {
+                    match self.rollback() {
+                        Ok(r) => { }
+                        Err(re) => { }
+                    }
+                }
+                return Err(e)
+            }
+        }
+    }
+
+    // savepoint runs f inside a named SQLite SAVEPOINT, allowing nested
+    // transactional scopes. name must be a non-empty ASCII identifier
+    // ([A-Za-z_][A-Za-z0-9_]*). On Ok the savepoint is released; on Err it is
+    // rolled back and released, preserving the error returned by f.
+    func savepoint(edit self, name: view[]u8, f: closure(edit[Conn]) -> Result[(), Error]) -> Result[(), Error] {
+        return self.savepoint_value[()](name, f)
+    }
+
+    // savepoint_value is savepoint returning a value T on release.
+    func savepoint_value[T](edit self, name: view[]u8, f: closure(edit[Conn]) -> Result[T, Error]) -> Result[T, Error] {
+        if !valid_savepoint_name(name) {
+            return Err(make_error(MISUSE, MISUSE, "savepoint name must be a non-empty ASCII identifier"))
+        }
+        start_sql := str.String.from("SAVEPOINT ")
+        start_sql.push_str(name)
+        self.exec(start_sql.as_view())?
+
+        release_sql := str.String.from("RELEASE SAVEPOINT ")
+        release_sql.push_str(name)
+
+        rollback_sql := str.String.from("ROLLBACK TO SAVEPOINT ")
+        rollback_sql.push_str(name)
+
+        match f(self) {
+            Ok(v) => {
+                match self.exec(release_sql.as_view()) {
+                    Ok(u) => return Ok(v)
+                    Err(e) => {
+                        match self.exec(rollback_sql.as_view()) {
+                            Ok(r) => { }
+                            Err(re) => { }
+                        }
+                        match self.exec(release_sql.as_view()) {
+                            Ok(r) => { }
+                            Err(re) => { }
+                        }
+                        return Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                match self.exec(rollback_sql.as_view()) {
+                    Ok(r) => { }
+                    Err(re) => { }
+                }
+                match self.exec(release_sql.as_view()) {
+                    Ok(r) => { }
+                    Err(re) => { }
+                }
+                return Err(e)
+            }
+        }
+    }
+
+    // close closes the connection explicitly and reports any SQLite close
+    // error. If statements prepared from this connection are still live, close
+    // returns Busy and defers closing the underlying sqlite3 handle until the
+    // last statement is finalized or dropped.
+    contract { requires "self.handle is a live kern_sqlite_db handle or null; Conn is consumed" }
+    func close(own self) -> Result[(), Error] {
+        h := self.handle
+        unsafe { self.handle = ptr_null[u8]() }
+        unsafe {
+            if ptr_addr(h) == 0usize { return Ok(()) }
+        }
+        codes := Vec[i32].new()
+        codes.resize(2usize, 0i32)
+        msg_buf := Vec[u8].new()
+        msg_buf.resize(512usize, 0u8)
+        msg_len := Vec[usize].new()
+        msg_len.resize(1usize, 0usize)
+
+        p_codes := codes.ptr_at(0usize)
+        p_msg := msg_buf.ptr_at(0usize)
+        p_msg_len := msg_len.ptr_at(0usize)
+        var rc: i32 = OK
+        unsafe {
+            rc = kern_sqlite_close(h, p_codes, p_msg, msg_buf.len(), p_msg_len)
+        }
+        if rc != OK {
+            return Err(error_from_buffers(codes, msg_buf, msg_len.get(0usize), rc))
+        }
+        return Ok(())
+    }
+
+    contract { requires "self.handle is null (after close) or a live kern_sqlite_db handle owned by this Conn" }
+    func release(edit self) {
+        unsafe {
+            if ptr_addr(self.handle) != 0usize {
+                h := self.handle
+                self.handle = ptr_null[u8]()
+                kern_sqlite_drop_db(h)
+            }
+        }
+    }
+
+    destructor(edit self) { self.release() }
+}
+
+impl Stmt {
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func stmt_error(view self, fallback_code: i32) -> Error {
+        var db: RawPtr[u8] = zero()
+        unsafe {
+            if ptr_addr(self.handle) != 0usize {
+                db = kern_sqlite_stmt_db(self.handle)
+            }
+        }
+        return db_last_error(db, fallback_code)
+    }
+
+    // param_count returns the highest bind parameter index in the statement.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func param_count(view self) -> i32 {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return 0i32 }
+            return kern_sqlite_bind_parameter_count(self.handle)
+        }
+    }
+
+    // param_index looks up a named parameter (including its prefix such as
+    // ":name", "@name", or "$name") and returns its 1-based index, or None.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func param_index(view self, name: view[]u8) -> Option[i32] {
+        if len(name) == 0usize { return None }
+        name_buf := copy_bytes(name)
+        p_name := name_buf.ptr_at(0usize)
+        var idx: i32 = 0i32
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return None }
+            idx = kern_sqlite_bind_parameter_index(self.handle, p_name, name_buf.len())
+        }
+        if idx <= 0i32 { return None }
+        return Some(idx)
+    }
+
+    func resolve_named(view self, name: view[]u8) -> Result[i32, Error] {
+        match self.param_index(name) {
+            Some(idx) => return Ok(idx)
+            None => {
+                msg := str.String.from("unknown SQL parameter: ")
+                msg.push_str(name)
+                return Err(make_error(RANGE, RANGE, msg.as_view()))
+            }
+        }
+    }
+
+    // bind_null binds SQL NULL to 1-based parameter index.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func bind_null(edit self, index: i32) -> Result[(), Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_bind_null(self.handle, index)
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // bind_int binds a 64-bit signed integer to 1-based parameter index.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func bind_int(edit self, index: i32, value: i64) -> Result[(), Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_bind_int64(self.handle, index, value)
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // bind_bool binds true as 1 and false as 0 to 1-based parameter index.
+    func bind_bool(edit self, index: i32, value: bool) -> Result[(), Error] {
+        if value { return self.bind_int(index, 1i64) }
+        return self.bind_int(index, 0i64)
+    }
+
+    // bind_float binds a 64-bit IEEE-754 float to 1-based parameter index.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func bind_float(edit self, index: i32, value: f64) -> Result[(), Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_bind_double(self.handle, index, value)
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // bind_text binds UTF-8 bytes as TEXT (copied with SQLITE_TRANSIENT) to
+    // 1-based parameter index. An empty slice binds "", not SQL NULL.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func bind_text(edit self, index: i32, value: view[]u8) -> Result[(), Error] {
+        buf := copy_bytes(value)
+        var p: RawPtr[u8] = zero()
+        if buf.len() > 0usize { p = buf.ptr_at(0usize) }
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_bind_text(self.handle, index, p, buf.len())
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // bind_blob binds raw bytes as BLOB (copied with SQLITE_TRANSIENT) to
+    // 1-based parameter index. An empty slice binds X'', not SQL NULL.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func bind_blob(edit self, index: i32, value: view[]u8) -> Result[(), Error] {
+        buf := copy_bytes(value)
+        var p: RawPtr[u8] = zero()
+        if buf.len() > 0usize { p = buf.ptr_at(0usize) }
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_bind_blob(self.handle, index, p, buf.len())
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // bind_value binds a dynamic Value to 1-based parameter index.
+    func bind_value(edit self, index: i32, value: view[Value]) -> Result[(), Error] {
+        match value {
+            Null => return self.bind_null(index)
+            Integer(v) => return self.bind_int(index, v)
+            Float(v) => return self.bind_float(index, v)
+            Text(v) => return self.bind_text(index, v.as_view())
+            Blob(v) => return self.bind_blob(index, v.as_view())
+        }
+    }
+
+    // Named-parameter binding helpers.
+    func bind_null_named(edit self, name: view[]u8) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_null(idx)
+    }
+
+    func bind_int_named(edit self, name: view[]u8, value: i64) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_int(idx, value)
+    }
+
+    func bind_bool_named(edit self, name: view[]u8, value: bool) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_bool(idx, value)
+    }
+
+    func bind_float_named(edit self, name: view[]u8, value: f64) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_float(idx, value)
+    }
+
+    func bind_text_named(edit self, name: view[]u8, value: view[]u8) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_text(idx, value)
+    }
+
+    func bind_blob_named(edit self, name: view[]u8, value: view[]u8) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_blob(idx, value)
+    }
+
+    func bind_value_named(edit self, name: view[]u8, value: view[Value]) -> Result[(), Error] {
+        idx := self.resolve_named(name)?
+        return self.bind_value(idx, value)
+    }
+
+    // clear_bindings resets all bound parameters to SQL NULL.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func clear_bindings(edit self) -> Result[(), Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_clear_bindings(self.handle)
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // step advances the statement: Ok(Step.Row) when a row is ready to read,
+    // Ok(Step.Done) when execution finished, or Err on failure.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func step(edit self) -> Result[Step, Error] {
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                self.has_row = false
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_step(self.handle)
+        }
+        if rc == ROW {
+            self.has_row = true
+            return Ok(Step.Row)
+        }
+        self.has_row = false
+        if rc == DONE { return Ok(Step.Done) }
+        return Err(self.stmt_error(rc))
+    }
+
+    // next_row advances the statement and returns true if a row is available
+    // or false when done.
+    func next_row(edit self) -> Result[bool, Error] {
+        s := self.step()?
+        match s {
+            Row => return Ok(true)
+            Done => return Ok(false)
+        }
+    }
+
+    // has_row reports whether the statement is currently positioned on a row
+    // produced by step or next_row.
+    func has_row(view self) -> bool { return self.has_row }
+
+    // reset rewinds a statement so it can be re-executed. Note that SQLite
+    // keeps existing parameter bindings until clear_bindings is called, and
+    // sqlite3_reset returns any error recorded by the previous step.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func reset(edit self) -> Result[(), Error] {
+        self.has_row = false
+        var rc: i32 = OK
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_reset(self.handle)
+        }
+        if rc != OK { return Err(self.stmt_error(rc)) }
+        return Ok(())
+    }
+
+    // reset_and_clear rewinds the statement and clears all bindings to NULL.
+    func reset_and_clear(edit self) -> Result[(), Error] {
+        self.reset()?
+        return self.clear_bindings()
+    }
+
+    // execute runs a prepared DML statement to completion, resets it for
+    // reuse, and returns the connection's row change count. Returns Misuse if
+    // the statement produces a result row.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func execute(edit self) -> Result[i64, Error] {
+        match self.step() {
+            Ok(step_res) => {
+                match step_res {
+                    Row => {
+                        match self.reset() {
+                            Ok(u) => { }
+                            Err(re) => { }
+                        }
+                        return Err(make_error(MISUSE, MISUSE, "execute called on statement that returned rows"))
+                    }
+                    Done => {
+                        var changed: i64 = 0i64
+                        unsafe {
+                            db := kern_sqlite_stmt_db(self.handle)
+                            changed = kern_sqlite_changes(db)
+                        }
+                        self.reset()?
+                        return Ok(changed)
+                    }
+                }
+            }
+            Err(e) => {
+                match self.reset() {
+                    Ok(u) => { }
+                    Err(re) => { }
+                }
+                return Err(e)
+            }
+        }
+    }
+
+    // column_count returns the number of result columns in the statement.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_count(view self) -> i32 {
+        unsafe {
+            if ptr_addr(self.handle) == 0usize { return 0i32 }
+            return kern_sqlite_column_count(self.handle)
+        }
+    }
+
+    // column_name returns the name of 0-based result column col.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_name(view self, col: i32) -> Result[str.String, Error] {
+        var rc: i32 = OK
+        var p: RawPtr[u8] = zero()
+        var n: usize = 0usize
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_column_name_fetch(self.handle, col)
+            if rc != OK { return Err(self.stmt_error(rc)) }
+            p = kern_sqlite_stmt_buf_ptr(self.handle)
+            n = kern_sqlite_stmt_buf_len(self.handle)
+        }
+        return Ok(string_from_raw(p, n))
+    }
+
+    // column_type returns the storage class of 0-based column col in the
+    // current row. Returns Misuse when not positioned on a row and Range when
+    // col is out of bounds.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_type(view self, col: i32) -> Result[ColumnType, Error] {
+        if !self.has_row {
+            return Err(make_error(MISUSE, MISUSE, "statement is not positioned on a row"))
+        }
+        var t: i32 = 0i32
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            t = kern_sqlite_column_type(self.handle, col)
+        }
+        if t < 0i32 { return Err(self.stmt_error(RANGE)) }
+        if t == TYPE_INTEGER { return Ok(ColumnType.Integer) }
+        if t == TYPE_FLOAT { return Ok(ColumnType.Float) }
+        if t == TYPE_TEXT { return Ok(ColumnType.Text) }
+        if t == TYPE_BLOB { return Ok(ColumnType.Blob) }
+        return Ok(ColumnType.Null)
+    }
+
+    // column_is_null reports whether 0-based column col in the current row is
+    // SQL NULL.
+    func column_is_null(view self, col: i32) -> Result[bool, Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(true)
+            _ => return Ok(false)
+        }
+    }
+
+    // column_int reads 0-based column col as i64. Returns Mismatch if the
+    // column's storage class is not Integer.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_int(view self, col: i32) -> Result[i64, Error] {
+        t := self.column_type(col)?
+        match t {
+            Integer => {
+                unsafe { return Ok(kern_sqlite_column_int64(self.handle, col)) }
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not INTEGER"))
+        }
+    }
+
+    // column_float reads 0-based column col as f64. Returns Mismatch if the
+    // column's storage class is not Float.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_float(view self, col: i32) -> Result[f64, Error] {
+        t := self.column_type(col)?
+        match t {
+            Float => {
+                unsafe { return Ok(kern_sqlite_column_double(self.handle, col)) }
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not FLOAT"))
+        }
+    }
+
+    // column_text reads 0-based column col as an owned UTF-8 String. Returns
+    // Mismatch if the column's storage class is not Text.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_text(view self, col: i32) -> Result[str.String, Error] {
+        if !self.has_row {
+            return Err(make_error(MISUSE, MISUSE, "statement is not positioned on a row"))
+        }
+        var rc: i32 = OK
+        var p: RawPtr[u8] = zero()
+        var n: usize = 0usize
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_column_text_fetch(self.handle, col)
+            if rc != OK { return Err(self.stmt_error(rc)) }
+            p = kern_sqlite_stmt_buf_ptr(self.handle)
+            n = kern_sqlite_stmt_buf_len(self.handle)
+        }
+        return Ok(string_from_raw(p, n))
+    }
+
+    // column_blob reads 0-based column col as an owned byte vector. Returns
+    // Mismatch if the column's storage class is not Blob.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null" }
+    func column_blob(view self, col: i32) -> Result[Vec[u8], Error] {
+        if !self.has_row {
+            return Err(make_error(MISUSE, MISUSE, "statement is not positioned on a row"))
+        }
+        var rc: i32 = OK
+        var p: RawPtr[u8] = zero()
+        var n: usize = 0usize
+        unsafe {
+            if ptr_addr(self.handle) == 0usize {
+                return Err(make_error(MISUSE, MISUSE, "statement is finalized"))
+            }
+            rc = kern_sqlite_column_blob_fetch(self.handle, col)
+            if rc != OK { return Err(self.stmt_error(rc)) }
+            p = kern_sqlite_stmt_buf_ptr(self.handle)
+            n = kern_sqlite_stmt_buf_len(self.handle)
+        }
+        return Ok(vec_from_raw(p, n))
+    }
+
+    // Nullable typed column readers: Ok(None) on SQL NULL, Ok(Some(v)) on a
+    // matching type, Err(Mismatch) on any other non-NULL storage class.
+    func column_opt_int(view self, col: i32) -> Result[Option[i64], Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(None)
+            Integer => {
+                v := self.column_int(col)?
+                return Ok(Some(v))
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not NULL or INTEGER"))
+        }
+    }
+
+    func column_opt_float(view self, col: i32) -> Result[Option[f64], Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(None)
+            Float => {
+                v := self.column_float(col)?
+                return Ok(Some(v))
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not NULL or FLOAT"))
+        }
+    }
+
+    func column_opt_text(view self, col: i32) -> Result[Option[str.String], Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(None)
+            Text => {
+                v := self.column_text(col)?
+                return Ok(Some(v))
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not NULL or TEXT"))
+        }
+    }
+
+    func column_opt_blob(view self, col: i32) -> Result[Option[Vec[u8]], Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(None)
+            Blob => {
+                v := self.column_blob(col)?
+                return Ok(Some(v))
+            }
+            _ => return Err(make_error(MISMATCH, MISMATCH, "column is not NULL or BLOB"))
+        }
+    }
+
+    // column_value reads 0-based column col into a tagged Value matching its
+    // SQLite storage class.
+    func column_value(view self, col: i32) -> Result[Value, Error] {
+        t := self.column_type(col)?
+        match t {
+            Null => return Ok(Value.Null)
+            Integer => {
+                v := self.column_int(col)?
+                return Ok(Value.Integer(v))
+            }
+            Float => {
+                v := self.column_float(col)?
+                return Ok(Value.Float(v))
+            }
+            Text => {
+                v := self.column_text(col)?
+                return Ok(Value.Text(v))
+            }
+            Blob => {
+                v := self.column_blob(col)?
+                return Ok(Value.Blob(v))
+            }
+        }
+    }
+
+    // row_values snapshots all columns of the current row into a Vec[Value].
+    func row_values(view self) -> Result[Vec[Value], Error] {
+        if !self.has_row {
+            return Err(make_error(MISUSE, MISUSE, "statement is not positioned on a row"))
+        }
+        count := self.column_count()
+        res := Vec[Value].with_capacity(usize(count))
+        var i: i32 = 0i32
+        while i < count {
+            v := self.column_value(i)?
+            res.push(v)
+            i = i + 1i32
+        }
+        return Ok(res)
+    }
+
+    // finalize explicitly finalizes the prepared statement and surfaces any
+    // SQLite error recorded by its most recent evaluation.
+    contract { requires "self.handle is a live kern_sqlite_stmt handle or null; Stmt is consumed" }
+    func finalize(own self) -> Result[(), Error] {
+        s := self.handle
+        self.has_row = false
+        unsafe { self.handle = ptr_null[u8]() }
+        unsafe {
+            if ptr_addr(s) == 0usize { return Ok(()) }
+        }
+        codes := Vec[i32].new()
+        codes.resize(2usize, 0i32)
+        msg_buf := Vec[u8].new()
+        msg_buf.resize(512usize, 0u8)
+        msg_len := Vec[usize].new()
+        msg_len.resize(1usize, 0usize)
+
+        p_codes := codes.ptr_at(0usize)
+        p_msg := msg_buf.ptr_at(0usize)
+        p_msg_len := msg_len.ptr_at(0usize)
+        var rc: i32 = OK
+        unsafe {
+            rc = kern_sqlite_stmt_finalize(s, p_codes, p_msg, msg_buf.len(), p_msg_len)
+        }
+        if rc != OK {
+            return Err(error_from_buffers(codes, msg_buf, msg_len.get(0usize), rc))
+        }
+        return Ok(())
+    }
+
+    contract { requires "self.handle is null (after finalize) or a live kern_sqlite_stmt handle owned by this Stmt" }
+    func release(edit self) {
+        self.has_row = false
+        unsafe {
+            if ptr_addr(self.handle) != 0usize {
+                s := self.handle
+                self.handle = ptr_null[u8]()
+                kern_sqlite_stmt_drop(s)
+            }
+        }
+    }
+
+    destructor(edit self) { self.release() }
+}

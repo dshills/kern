@@ -6,7 +6,7 @@ front="$root/dist/bootstrap/kern-self"
 if [[ ! -x $front ]]; then front="$root/dist/bootstrap/kern-front"; fi
 front=${KERN_FRONT:-"$front"}
 if [[ $# -lt 2 || $1 != -o || -z $2 ]]; then
-    echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sanitize=address|thread] [FILE...]' >&2
+    echo 'usage: scripts/selfhost-build.sh -o OUTPUT [--tests] [--test-hooks] [--release] [--stack-bytes=N] [--c-source=FILE.c] [--sqlite] [--sanitize=address|thread] [FILE...]' >&2
     exit 2
 fi
 output=$2
@@ -18,6 +18,7 @@ fi
 emitter=emit-llvm
 level=-O0
 sanitizer=
+sqlite=0
 runtime_flags=(-fno-omit-frame-pointer)
 sources=("$root/runtime/hosted/src/kern_rt.c")
 front_flags=(--std "$root/std")
@@ -27,6 +28,7 @@ while (( $# )); do
         --test-hooks) runtime_flags+=(-DKERN_TEST_HOOKS) ;;
         --release) level=-O2; front_flags+=(--release); runtime_flags+=(-DKERN_RELEASE) ;;
         --stack-bytes=*) front_flags+=("$1") ;;
+        --sqlite) sqlite=1 ;;
         --c-source=*)
             source_file=${1#*=}
             if [[ $source_file != *.c || ! -f $source_file ]]; then
@@ -42,6 +44,15 @@ while (( $# )); do
     esac
     shift
 done
+if (( sqlite )); then
+    sources+=("$root/extras/sqlite/sqlite_bridge.c")
+    if command -v pkg-config >/dev/null && pkg-config --exists sqlite3; then
+        read -r -a sqlite_flags <<< "$(pkg-config --cflags --libs sqlite3)"
+        sources+=("${sqlite_flags[@]}")
+    else
+        sources+=(-lsqlite3)
+    fi
+fi
 if [[ $emitter == emit-tests ]]; then sources+=("$root/selfhost/test_runner.c"); fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

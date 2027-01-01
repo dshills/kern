@@ -1,0 +1,523 @@
+// Local end-to-end test suite for std/sqlite.
+// Invoked by extras/sqlite/test.sh with two arguments:
+//   argv[1]: temporary directory for file-backed database tests
+//   argv[2]: path to extras/sqlite/schema.sql
+module sqlite_suite
+import "std/io"
+import "std/str"
+import "std/sqlite"
+
+func kind_eq(a: sqlite.ErrorKind, b: sqlite.ErrorKind) -> bool {
+    return a == b
+}
+
+func col_type_eq(a: sqlite.ColumnType, b: sqlite.ColumnType) -> bool {
+    return a == b
+}
+
+func must_ok[T](label: view[]u8, r: own Result[T, sqlite.Error]) -> T {
+    match move r {
+        Ok(v) => return v
+        Err(e) => {
+            eprint_str("FAIL ")
+            eprint_str(label)
+            eprint_str(": ")
+            eprint_str(e.message.as_view())
+            eprint_str("\n")
+            trap()
+        }
+    }
+}
+
+func expect_err_kind[T](label: view[]u8, r: own Result[T, sqlite.Error], want: sqlite.ErrorKind) {
+    match r {
+        Ok(v) => {
+            eprint_str("FAIL ")
+            eprint_str(label)
+            eprint_str(": expected Err, got Ok\n")
+            trap()
+        }
+        Err(e) => {
+            if !kind_eq(e.kind, want) {
+                eprint_str("FAIL ")
+                eprint_str(label)
+                eprint_str(": wrong error kind, code=")
+                print_i64(i64(e.code))
+                eprint_str(" msg=")
+                eprint_str(e.message.as_view())
+                eprint_str("\n")
+                trap()
+            }
+            expect(e.message.len() > 0usize)
+        }
+    }
+}
+
+func test_version() {
+    v := sqlite.version()
+    n := sqlite.version_number()
+    expect(v.len() > 0usize)
+    expect(n >= 3000000i32)
+}
+
+func test_open_options_and_errors(tmp_dir: view[]u8) {
+    // Missing file with open_read_only fails with CantOpen.
+    missing := io.join(tmp_dir, "does_not_exist.db")
+    expect_err_kind("open_read_only missing", sqlite.open_read_only(missing.as_view()), sqlite.ErrorKind.CantOpen)
+
+    // Missing file with create = false fails with CantOpen.
+    no_create := sqlite.open_options()
+    no_create.create = false
+    expect_err_kind("open_with create=false missing", sqlite.open_with(missing.as_view(), no_create), sqlite.ErrorKind.CantOpen)
+
+    // Contradictory mutex options fail with Misuse.
+    bad_opts := sqlite.open_options()
+    bad_opts.no_mutex = true
+    bad_opts.full_mutex = true
+    expect_err_kind("open_with conflicting mutex", sqlite.open_with(":memory:", bad_opts), sqlite.ErrorKind.Misuse)
+
+    // Embedded NUL byte in path fails with Misuse.
+    nul_path := Vec[u8].new()
+    nul_path.push(97u8)
+    nul_path.push(0u8)
+    nul_path.push(98u8)
+    expect_err_kind("open NUL path", sqlite.open(nul_path.as_view()), sqlite.ErrorKind.Misuse)
+}
+
+func test_file_backed_persistence_and_readonly(tmp_dir: view[]u8, schema_sql: view[]u8) {
+    db_path := io.join(tmp_dir, "persist.db")
+
+    // Create, populate, and explicitly close.
+    conn := must_ok("open file db", sqlite.open(db_path.as_view()))
+    must_ok("exec schema", conn.exec(schema_sql))
+    stmt := must_ok("prepare insert", conn.prepare("INSERT INTO accounts (name, balance) VALUES (?1, ?2)"))
+    must_ok("bind name", stmt.bind_text(1i32, "alice"))
+    must_ok("bind balance", stmt.bind_int(2i32, 500i64))
+    changed := must_ok("execute insert", stmt.execute())
+    expect(changed == 1i64)
+    expect(conn.last_insert_rowid() == 1i64)
+    expect(conn.changes() == 1i64)
+    expect(conn.total_changes() >= 1i64)
+    must_ok("finalize insert", stmt.finalize())
+    must_ok("close rw db", conn.close())
+
+    // Reopen read-only and verify persistence and write rejection.
+    ro := must_ok("open ro db", sqlite.open_read_only(db_path.as_view()))
+    q := must_ok("prepare select", ro.prepare("SELECT name, balance FROM accounts WHERE id = 1"))
+    expect(must_ok("next_row ro", q.next_row()))
+    name := must_ok("col name", q.column_text(0i32))
+    bal := must_ok("col balance", q.column_int(1i32))
+    expect(name.equals("alice"))
+    expect(bal == 500i64)
+    expect(!must_ok("next_row ro done", q.next_row()))
+    must_ok("finalize ro select", q.finalize())
+
+    expect_err_kind("write on ro db", ro.exec("INSERT INTO accounts (name, balance) VALUES ('bob', 10)"), sqlite.ErrorKind.ReadOnly)
+    must_ok("close ro db", ro.close())
+}
+
+func test_typed_bindings_and_reads(schema_sql: view[]u8) {
+    conn := must_ok("open mem", sqlite.open_memory())
+    must_ok("exec schema", conn.exec(schema_sql))
+
+    ins := must_ok("prepare typed insert", conn.prepare("INSERT INTO records (id, tag, i_val, f_val, t_val, b_val) VALUES (:id, @tag, $iv, ?4, ?5, ?6)"))
+    expect(ins.param_count() == 6i32)
+
+    match ins.param_index(":id") {
+        Some(idx) => expect(idx == 1i32)
+        None => trap()
+    }
+    match ins.param_index("@tag") {
+        Some(idx) => expect(idx == 2i32)
+        None => trap()
+    }
+    match ins.param_index("$iv") {
+        Some(idx) => expect(idx == 3i32)
+        None => trap()
+    }
+    match ins.param_index(":nope") {
+        Some(idx) => trap()
+        None => { }
+    }
+
+    // Row 1: full typed values including extreme i64, float, UTF-8 text, binary blob with NULs.
+    blob := Vec[u8].new()
+    blob.push(0u8)
+    blob.push(1u8)
+    blob.push(2u8)
+    blob.push(0u8)
+    blob.push(255u8)
+    blob.push(128u8)
+
+    text_with_nul := Vec[u8].new()
+    text_with_nul.extend("café")
+    text_with_nul.push(0u8)
+    text_with_nul.extend("end")
+
+    min_i64 := 0i64 - 9223372036854775807i64 - 1i64
+    must_ok("bind :id", ins.bind_int_named(":id", 1i64))
+    must_ok("bind @tag", ins.bind_text_named("@tag", "full"))
+    must_ok("bind $iv", ins.bind_int_named("$iv", min_i64))
+    must_ok("bind float", ins.bind_float(4i32, -123.625f64))
+    must_ok("bind text", ins.bind_text(5i32, text_with_nul.as_view()))
+    must_ok("bind blob", ins.bind_blob(6i32, blob.as_view()))
+    expect(must_ok("exec row 1", ins.execute()) == 1i64)
+
+    // Row 2: all optional columns SQL NULL.
+    must_ok("reset_and_clear", ins.reset_and_clear())
+    must_ok("bind row 2 id", ins.bind_int(1i32, 2i64))
+    must_ok("bind row 2 tag", ins.bind_text(2i32, "nulls"))
+    must_ok("bind row 2 i null", ins.bind_null(3i32))
+    must_ok("bind row 2 f null", ins.bind_null(4i32))
+    must_ok("bind row 2 t null", ins.bind_null(5i32))
+    must_ok("bind row 2 b null", ins.bind_null(6i32))
+    expect(must_ok("exec row 2", ins.execute()) == 1i64)
+
+    // Row 3: empty string "" and empty blob X'' (must NOT become NULL!), plus max i64 and bool.
+    must_ok("reset_and_clear 3", ins.reset_and_clear())
+    empty_bytes := Vec[u8].new()
+    must_ok("bind row 3 id", ins.bind_int(1i32, 3i64))
+    must_ok("bind row 3 tag", ins.bind_text(2i32, "empty"))
+    must_ok("bind row 3 bool", ins.bind_bool(3i32, true))
+    must_ok("bind row 3 float 0", ins.bind_float(4i32, 0.0f64))
+    must_ok("bind row 3 empty text", ins.bind_text(5i32, ""))
+    must_ok("bind row 3 empty blob", ins.bind_blob(6i32, empty_bytes.as_view()))
+    expect(must_ok("exec row 3", ins.execute()) == 1i64)
+
+    // Row 4: dynamic Value bindings.
+    must_ok("reset_and_clear 4", ins.reset_and_clear())
+    v_id := sqlite.Value.Integer(4i64)
+    v_tag := sqlite.Value.Text(str.String.from("dynamic"))
+    v_int := sqlite.Value.Integer(9223372036854775807i64)
+    v_flt := sqlite.Value.Float(3.5f64)
+    v_nul := sqlite.Value.Null
+    v_raw := Vec[u8].new()
+    v_raw.push(42u8)
+    v_raw.push(99u8)
+    v_blb := sqlite.Value.Blob(v_raw)
+    expect(!v_id.is_null())
+    expect(v_nul.is_null())
+    expect(col_type_eq(v_blb.kind(), sqlite.ColumnType.Blob))
+
+    must_ok("bind_value 1", ins.bind_value(1i32, v_id))
+    must_ok("bind_value 2", ins.bind_value(2i32, v_tag))
+    must_ok("bind_value 3", ins.bind_value(3i32, v_int))
+    must_ok("bind_value 4", ins.bind_value(4i32, v_flt))
+    must_ok("bind_value 5", ins.bind_value(5i32, v_nul))
+    must_ok("bind_value 6", ins.bind_value(6i32, v_blb))
+    expect(must_ok("exec row 4", ins.execute()) == 1i64)
+
+    // Query back and verify column names, types, typed reads, opt reads, and row_values.
+    q := must_ok("prepare select all", conn.prepare("SELECT id, tag, i_val, f_val, t_val, b_val FROM records ORDER BY id"))
+    expect(q.column_count() == 6i32)
+    expect(must_ok("col_name 0", q.column_name(0i32)).equals("id"))
+    expect(must_ok("col_name 1", q.column_name(1i32)).equals("tag"))
+    expect(must_ok("col_name 5", q.column_name(5i32)).equals("b_val"))
+    expect_err_kind("col_name oob", q.column_name(6i32), sqlite.ErrorKind.Range)
+    expect_err_kind("col_type before step", q.column_type(0i32), sqlite.ErrorKind.Misuse)
+
+    // Row 1
+    expect(must_ok("step row 1", q.next_row()))
+    expect(q.has_row())
+    expect(must_ok("r1 id", q.column_int(0i32)) == 1i64)
+    expect(must_ok("r1 tag", q.column_text(1i32)).equals("full"))
+    expect(must_ok("r1 i", q.column_int(2i32)) == min_i64)
+    expect(must_ok("r1 f", q.column_float(3i32)) == -123.625f64)
+    got_t1 := must_ok("r1 t", q.column_text(4i32))
+    expect(str.equal(got_t1.as_view(), text_with_nul.as_view()))
+    got_b1 := must_ok("r1 b", q.column_blob(5i32))
+    expect(str.equal(got_b1.as_view(), blob.as_view()))
+
+    // Strict type mismatch checks on row 1.
+    expect_err_kind("int on text", q.column_int(1i32), sqlite.ErrorKind.Mismatch)
+    expect_err_kind("float on int", q.column_float(0i32), sqlite.ErrorKind.Mismatch)
+    expect_err_kind("text on blob", q.column_text(5i32), sqlite.ErrorKind.Mismatch)
+    expect_err_kind("blob on text", q.column_blob(1i32), sqlite.ErrorKind.Mismatch)
+    expect_err_kind("col_type oob", q.column_type(99i32), sqlite.ErrorKind.Range)
+
+    // Row 2 (NULLs)
+    expect(must_ok("step row 2", q.next_row()))
+    expect(must_ok("r2 is_null 2", q.column_is_null(2i32)))
+    expect(col_type_eq(must_ok("r2 type 3", q.column_type(3i32)), sqlite.ColumnType.Null))
+    expect_err_kind("int on null", q.column_int(2i32), sqlite.ErrorKind.Mismatch)
+    match must_ok("opt_int null", q.column_opt_int(2i32)) {
+        None => { }
+        Some(v) => trap()
+    }
+    match must_ok("opt_float null", q.column_opt_float(3i32)) {
+        None => { }
+        Some(v) => trap()
+    }
+    match must_ok("opt_text null", q.column_opt_text(4i32)) {
+        None => { }
+        Some(v) => trap()
+    }
+    match must_ok("opt_blob null", q.column_opt_blob(5i32)) {
+        None => { }
+        Some(v) => trap()
+    }
+
+    // Row 3 (empty text & empty blob are distinct from NULL!)
+    expect(must_ok("step row 3", q.next_row()))
+    expect(must_ok("r3 i", q.column_int(2i32)) == 1i64)
+    expect(must_ok("r3 f", q.column_float(3i32)) == 0.0f64)
+    expect(col_type_eq(must_ok("r3 t type", q.column_type(4i32)), sqlite.ColumnType.Text))
+    expect(col_type_eq(must_ok("r3 b type", q.column_type(5i32)), sqlite.ColumnType.Blob))
+    expect(!must_ok("r3 t not null", q.column_is_null(4i32)))
+    expect(!must_ok("r3 b not null", q.column_is_null(5i32)))
+    expect(must_ok("r3 empty text", q.column_text(4i32)).len() == 0usize)
+    expect(must_ok("r3 empty blob", q.column_blob(5i32)).len() == 0usize)
+
+    // Row 4 via row_values()
+    expect(must_ok("step row 4", q.next_row()))
+    vals := must_ok("row_values", q.row_values())
+    expect(vals.len() == 6usize)
+    match vals.get(2usize) {
+        Integer(n) => expect(n == 9223372036854775807i64)
+        _ => trap()
+    }
+    match vals.get(3usize) {
+        Float(f) => expect(f == 3.5f64)
+        _ => trap()
+    }
+    match vals.get(4usize) {
+        Null => { }
+        _ => trap()
+    }
+    match vals.get(5usize) {
+        Blob(b) => {
+            expect(b.len() == 2usize)
+            expect(b.get(0usize) == 42u8)
+            expect(b.get(1usize) == 99u8)
+        }
+        _ => trap()
+    }
+
+    // Done
+    match must_ok("step done", q.step()) {
+        Done => { }
+        Row => trap()
+    }
+    expect(!q.has_row())
+    expect_err_kind("col after done", q.column_int(0i32), sqlite.ErrorKind.Misuse)
+
+    // Parameter errors.
+    expect_err_kind("bind idx 0", ins.bind_int(0i32, 1i64), sqlite.ErrorKind.Range)
+    expect_err_kind("bind idx 99", ins.bind_int(99i32, 1i64), sqlite.ErrorKind.Range)
+    expect_err_kind("bind unknown named", ins.bind_int_named(":unknown", 1i64), sqlite.ErrorKind.Range)
+}
+
+func test_sql_and_constraint_errors(schema_sql: view[]u8) {
+    conn := must_ok("open err db", sqlite.open_memory())
+    must_ok("exec schema", conn.exec(schema_sql))
+
+    // Empty / whitespace / multi-statement / syntax errors on prepare.
+    expect_err_kind("prepare empty", conn.prepare(""), sqlite.ErrorKind.Misuse)
+    expect_err_kind("prepare spaces", conn.prepare("   \n\t  "), sqlite.ErrorKind.Misuse)
+    expect_err_kind("prepare multi", conn.prepare("SELECT 1; SELECT 2"), sqlite.ErrorKind.Misuse)
+    expect_err_kind("prepare syntax", conn.prepare("SELECT FROM WHERE"), sqlite.ErrorKind.Error)
+
+    // Trailing semicolon and comment in prepare are accepted cleanly.
+    ok_stmt := must_ok("prepare trailing comment", conn.prepare("SELECT 42; -- trailing comment"))
+    expect_err_kind("execute on SELECT", ok_stmt.execute(), sqlite.ErrorKind.Misuse)
+    must_ok("finalize ok_stmt", ok_stmt.finalize())
+
+    // Empty exec is a harmless no-op.
+    must_ok("exec empty", conn.exec(""))
+
+    // exec errors: syntax & embedded NUL.
+    expect_err_kind("exec syntax", conn.exec("CREATE TABL broken"), sqlite.ErrorKind.Error)
+    nul_sql := Vec[u8].new()
+    nul_sql.extend("SELECT 1")
+    nul_sql.push(0u8)
+    nul_sql.extend("; SELECT 2")
+    expect_err_kind("exec NUL", conn.exec(nul_sql.as_view()), sqlite.ErrorKind.Misuse)
+
+    // UNIQUE and CHECK constraint violations with extended error code.
+    must_ok("seed alice", conn.exec("INSERT INTO accounts (name, balance) VALUES ('alice', 100)"))
+    match conn.exec("INSERT INTO accounts (name, balance) VALUES ('alice', 200)") {
+        Ok(u) => trap()
+        Err(e) => {
+            expect(kind_eq(e.kind, sqlite.ErrorKind.Constraint))
+            expect(e.code == sqlite.CONSTRAINT)
+            expect(e.extended_code != 0i32)
+        }
+    }
+    expect_err_kind("check constraint", conn.exec("INSERT INTO accounts (name, balance) VALUES ('bob', -5)"), sqlite.ErrorKind.Constraint)
+    expect_err_kind("fk constraint", conn.exec("INSERT INTO ledger (account_id, delta) VALUES (999, 10)"), sqlite.ErrorKind.Constraint)
+}
+
+func count_accounts(conn: view[sqlite.Conn]) -> i64 {
+    q := must_ok("prepare count", conn.prepare("SELECT COUNT(*) FROM accounts"))
+    expect(must_ok("step count", q.next_row()))
+    return must_ok("read count", q.column_int(0i32))
+}
+
+func test_transactions_and_savepoints(tmp_dir: view[]u8, schema_sql: view[]u8) {
+    conn := must_ok("open tx db", sqlite.open_memory())
+    must_ok("exec schema", conn.exec(schema_sql))
+    expect(!conn.in_transaction())
+
+    // Explicit begin / rollback.
+    must_ok("begin", conn.begin())
+    expect(conn.in_transaction())
+    must_ok("insert rolled back", conn.exec("INSERT INTO accounts (name, balance) VALUES ('temp', 10)"))
+    must_ok("rollback", conn.rollback())
+    expect(!conn.in_transaction())
+    expect(count_accounts(conn) == 0i64)
+
+    // Explicit begin_with(Immediate) / commit.
+    must_ok("begin immediate", conn.begin_with(sqlite.TxMode.Immediate))
+    expect(conn.in_transaction())
+    must_ok("insert committed", conn.exec("INSERT INTO accounts (name, balance) VALUES ('alice', 100)"))
+    must_ok("commit", conn.commit())
+    expect(!conn.in_transaction())
+    expect(count_accounts(conn) == 1i64)
+
+    // Scoped closure transaction: Ok commits and returns value.
+    res_id := must_ok("tx ok", conn.transaction_value[i64](|c| {
+        c.exec("INSERT INTO accounts (name, balance) VALUES ('bob', 250)")?
+        return Ok(c.last_insert_rowid())
+    }))
+    expect(res_id == 2i64)
+    expect(!conn.in_transaction())
+    expect(count_accounts(conn) == 2i64)
+
+    // Scoped closure transaction: Err rolls back earlier work inside the closure.
+    expect_err_kind("tx rollback on err", conn.transaction_with(sqlite.TxMode.Exclusive, |c| {
+        c.exec("INSERT INTO accounts (name, balance) VALUES ('charlie', 300)")?
+        // Violates UNIQUE constraint -> triggers rollback of charlie too.
+        c.exec("INSERT INTO accounts (name, balance) VALUES ('alice', 999)")?
+        return Ok(())
+    }), sqlite.ErrorKind.Constraint)
+    expect(!conn.in_transaction())
+    expect(count_accounts(conn) == 2i64)
+
+    // Nested savepoint inside an outer transaction.
+    must_ok("outer tx with savepoint", conn.transaction(|c| {
+        c.exec("INSERT INTO accounts (name, balance) VALUES ('dave', 400)")?
+        // Inner savepoint fails and rolls back only 'eve'.
+        match c.savepoint("inner_fail", |sc| {
+            sc.exec("INSERT INTO accounts (name, balance) VALUES ('eve', 500)")?
+            sc.exec("INSERT INTO accounts (name, balance) VALUES ('bad_neg', -1)")?
+            return Ok(())
+        }) {
+            Ok(u) => trap()
+            Err(e) => expect(kind_eq(e.kind, sqlite.ErrorKind.Constraint))
+        }
+        // Inner savepoint succeeds and keeps 'frank'.
+        c.savepoint("inner_ok", |sc| {
+            sc.exec("INSERT INTO accounts (name, balance) VALUES ('frank', 600)")?
+            return Ok(())
+        })?
+        return Ok(())
+    }))
+    expect(!conn.in_transaction())
+    expect(count_accounts(conn) == 4i64)
+
+    // Deferred foreign-key failure at COMMIT rolls back cleanly and leaves autocommit on.
+    must_ok("deferred fk ddl", conn.exec("CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);"))
+    expect_err_kind("tx commit failure rolls back", conn.transaction(|c| {
+        c.exec("INSERT INTO child VALUES (404)")?
+        return Ok(())
+    }), sqlite.ErrorKind.Constraint)
+    expect(!conn.in_transaction())
+
+    // Invalid savepoint names rejected with Misuse.
+    expect_err_kind("sp empty", conn.savepoint("", |c| { return Ok(()) }), sqlite.ErrorKind.Misuse)
+    expect_err_kind("sp injection", conn.savepoint("a; DROP TABLE accounts", |c| { return Ok(()) }), sqlite.ErrorKind.Misuse)
+    expect_err_kind("sp leading digit", conn.savepoint("1sp", |c| { return Ok(()) }), sqlite.ErrorKind.Misuse)
+
+    // Busy lock contention across two connections on a file-backed database.
+    lock_path := io.join(tmp_dir, "lock.db")
+    c1 := must_ok("open c1", sqlite.open(lock_path.as_view()))
+    must_ok("c1 schema", c1.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)"))
+    c2 := must_ok("open c2", sqlite.open(lock_path.as_view()))
+    must_ok("c2 busy_timeout", c2.busy_timeout(10i32))
+    must_ok("c1 begin immediate", c1.begin_with(sqlite.TxMode.Immediate))
+    must_ok("c1 insert", c1.exec("INSERT INTO kv VALUES ('a', 1)"))
+    expect_err_kind("c2 busy write", c2.exec("INSERT INTO kv VALUES ('b', 2)"), sqlite.ErrorKind.Busy)
+    must_ok("c1 commit", c1.commit())
+    must_ok("c2 write after commit", c2.exec("INSERT INTO kv VALUES ('b', 2)"))
+    must_ok("c2 close", c2.close())
+    must_ok("c1 close", c1.close())
+}
+
+// Returns a Stmt whose originating Conn was dropped before return, verifying
+// the bridge keeps the underlying sqlite3 handle alive until Stmt drops.
+func make_detached_stmt() -> sqlite.Stmt {
+    conn := must_ok("open detached", sqlite.open_memory())
+    must_ok("detached ddl", conn.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (10), (20), (30);"))
+    stmt := must_ok("prepare detached", conn.prepare("SELECT x FROM t ORDER BY x"))
+    return stmt
+}
+
+func test_resource_ownership() {
+    // 1. Stmt outlives dropped Conn safely.
+    detached := make_detached_stmt()
+    var sum: i64 = 0i64
+    while must_ok("detached step", detached.next_row()) {
+        sum = sum + must_ok("detached col", detached.column_int(0i32))
+    }
+    expect(sum == 60i64)
+    must_ok("finalize detached", detached.finalize())
+
+    // 2. Explicit Conn.close while a Stmt is live returns Busy and keeps Stmt valid.
+    conn := must_ok("open busy close", sqlite.open_memory())
+    must_ok("busy close ddl", conn.exec("CREATE TABLE items (v TEXT); INSERT INTO items VALUES ('ok');"))
+    stmt := must_ok("prepare busy close", conn.prepare("SELECT v FROM items"))
+    expect_err_kind("close with live stmt", conn.close(), sqlite.ErrorKind.Busy)
+    expect(must_ok("stmt still works after busy close", stmt.next_row()))
+    expect(must_ok("stmt col after busy close", stmt.column_text(0i32)).equals("ok"))
+    must_ok("finalize after busy close", stmt.finalize())
+
+    // 3. Explicit Stmt.finalize after a failed step surfaces the error cleanly.
+    c2 := must_ok("open finalize err", sqlite.open_memory())
+    must_ok("ddl finalize err", c2.exec("CREATE TABLE u (k INTEGER PRIMARY KEY); INSERT INTO u VALUES (1);"))
+    bad := must_ok("prepare dup", c2.prepare("INSERT INTO u VALUES (1)"))
+    expect_err_kind("step dup", bad.step(), sqlite.ErrorKind.Constraint)
+    expect_err_kind("finalize dup", bad.finalize(), sqlite.ErrorKind.Constraint)
+    must_ok("close c2", c2.close())
+
+    // 4. Stress open/prepare/drop cycles for leak checking.
+    var i: i32 = 0i32
+    while i < 100i32 {
+        c := must_ok("stress open", sqlite.open_memory())
+        s := must_ok("stress prepare", c.prepare("SELECT ?1 + 1"))
+        must_ok("stress bind", s.bind_int(1i32, i64(i)))
+        expect(must_ok("stress step", s.next_row()))
+        expect(must_ok("stress read", s.column_int(0i32)) == i64(i) + 1i64)
+        i = i + 1i32
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 3usize {
+        eprint_str("usage: sqlite_suite <tmp_dir> <schema.sql>\n")
+        return 2i32
+    }
+    schema_bytes := Vec[u8].new()
+    with schema_path := args.get(2usize).as_view() {
+        match io.read_file(schema_path) {
+            Ok(b) => { schema_bytes = b }
+            Err(e) => {
+                eprint_str("failed to read schema fixture\n")
+                return 2i32
+            }
+        }
+    }
+    with tmp_dir := args.get(1usize).as_view() {
+        test_version()
+        test_open_options_and_errors(tmp_dir)
+        test_file_backed_persistence_and_readonly(tmp_dir, schema_bytes.as_view())
+        test_typed_bindings_and_reads(schema_bytes.as_view())
+        test_sql_and_constraint_errors(schema_bytes.as_view())
+        test_transactions_and_savepoints(tmp_dir, schema_bytes.as_view())
+        test_resource_ownership()
+    }
+
+    print_str("std/sqlite suite: all tests passed")
+    println()
+    return 0i32
+}

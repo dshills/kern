@@ -266,6 +266,15 @@ a type that is not `Send` refused across threads, and
 exchanges the elements' bytes, so no value is duplicated or lost and no
 destructor runs (`tests/run/swap_at.kern`, with a move-only element type).
 
+## SQLite bridge (`std/sqlite.kern`)
+
+The [SQLite module](sqlite.md) calls `extras/sqlite/sqlite_bridge.c` through
+the C ABI. Each live statement retains its connection until finalization.
+The bridge uses `SQLITE_TRANSIENT` to copy bound text and blobs before the
+Kern borrow ends. Column data is copied into owned storage before stepping,
+resetting or finalizing the statement. Run `extras/sqlite/test.sh` for
+lifetime, error and empty-value cases, including sanitizer builds.
+
 ## Scene adapter (`std/scene.kern`)
 
 The [scene protocol](../specs/web-graphics/PROTOCOL.md) requires the host
