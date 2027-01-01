@@ -914,7 +914,10 @@ function city(view, ortho, infrared, grain, sky, facades, closeup, photo, ground
   // Culling moves instances within their buffers, so the crowns it draws
   // read the original index that forest.mjs stores in the matrix.
   const order = varying(referenceAttribute('instanceMatrix', 'mat4').element(0).w, 'vTreeIndex');
-  return {bark, crown: pigmented(crown.clone(), order.setInterpolation('flat'))};
+  return {
+    trees: {bark, crown: pigmented(crown.clone(), order.setInterpolation('flat'))},
+    surfaces: {buildings: mat, copper, glass: gloss},
+  };
 }
 
 // Draw the city trees from per-camera lists made by std/cull. The original
@@ -1915,7 +1918,7 @@ async function start() {
   const state = view.get(4).position;
   const grain = grainMap(),
     sky = panorama();
-  const treeMaterials = city(view, ortho, infrared, grain, sky, facades, closeup, photo, grounds);
+  const {trees: treeMaterials, surfaces} = city(view, ortho, infrared, grain, sky, facades, closeup, photo, grounds);
   photo.anisotropy = 8;
   grand(view, photo, sky, grain, closeup);
   storefronts(view, grain, sky, photo, closeup);
@@ -1926,7 +1929,7 @@ async function start() {
   const waterline = mirror.target;
   lighting(view, renderer, sky);
   const renderMode = query.get('render') || 'classic';
-  configureRender(view, renderer, sky, renderMode);
+  configureRender(view, renderer, sky, renderMode, surfaces);
   // ?cull=0 keeps the renderer's own culling of each whole batch. ?lod=1
   // adapts the detail of the trees that remain, so it needs culling.
   if (query.get('cull') !== '0')

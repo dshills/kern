@@ -1,0 +1,172 @@
+// Surface finishes for the city: which one each survey style wears, its
+// physical parameters, and the tileable maps that give it relief and wear.
+// All exports take and return numbers, so a page needs no memory protocol.
+module materials
+import "std/math"
+import "std/noise"
+
+const stone: i32 = 0i32
+const brick: i32 = 1i32
+const metal: i32 = 2i32
+const roof: i32 = 3i32
+const kinds: i32 = 4i32
+const map_size: u32 = 256u32
+
+// Tile is the edge of one map repeat and relief its full depth, in metres.
+// Slope is the steepest gradient the eight-bit normal channels can hold, so
+// nearly flat sheet metal keeps its precision beside coarse gravel.
+// Range and contrast are the full swings of roughness and of albedo.
+struct Finish {
+    tile: f64
+    relief: f64
+    slope: f64
+    roughness: f64
+    range: f64
+    metalness: f64
+    contrast: f64
+}
+
+func finish(kind: i32) -> Finish {
+    if kind == stone { return Finish{tile: 2.4f64, relief: 0.004f64, slope: 0.25f64, roughness: 0.74f64, range: 0.3f64, metalness: 0.0f64, contrast: 0.3f64} }
+    if kind == brick { return Finish{tile: 1.9f64, relief: 0.005f64, slope: 0.35f64, roughness: 0.87f64, range: 0.2f64, metalness: 0.0f64, contrast: 0.36f64} }
+    if kind == metal { return Finish{tile: 5.6f64, relief: 0.012f64, slope: 0.05f64, roughness: 0.43f64, range: 0.34f64, metalness: 0.55f64, contrast: 0.12f64} }
+    return Finish{tile: 3.7f64, relief: 0.014f64, slope: 0.5f64, roughness: 0.91f64, range: 0.16f64, metalness: 0.0f64, contrast: 0.34f64}
+}
+
+func known(kind: i32) -> bool { return kind >= 0i32 && kind < kinds }
+
+func fract(x: f64) -> f64 { return x - math.floor(x) }
+
+// Value noise on a wrapped lattice, so opposite edges of the map agree.
+func tiled(seed: u64, u: f64, v: f64, across: i64, up: i64) -> f64 {
+    x := u * f64(across)
+    y := v * f64(up)
+    ix := i64(math.floor(x))
+    iy := i64(math.floor(y))
+    fx := x - f64(ix)
+    fy := y - f64(iy)
+    sx := fx * fx * (3.0f64 - 2.0f64 * fx)
+    sy := fy * fy * (3.0f64 - 2.0f64 * fy)
+    x0 := ix % across
+    y0 := iy % up
+    x1 := (ix + 1i64) % across
+    y1 := (iy + 1i64) % up
+    low := math.lerp(noise.lattice_2d(seed, x0, y0), noise.lattice_2d(seed, x1, y0), sx)
+    high := math.lerp(noise.lattice_2d(seed, x0, y1), noise.lattice_2d(seed, x1, y1), sx)
+    return math.lerp(low, high, sy)
+}
+
+func ramp(x: f64, lo: f64, hi: f64) -> f64 {
+    t := math.clamp((x - lo) / (hi - lo), 0.0f64, 1.0f64)
+    return t * t * (3.0f64 - 2.0f64 * t)
+}
+
+// Joints and courses come from the city's facade shader. These surfaces
+// only hold what lies between them, so the two never fall out of step.
+func height(kind: i32, u: f64, v: f64) -> f64 {
+    if kind == stone {
+        // Bush-hammered face with scattered open pores.
+        face := 0.3f64 * tiled(11u64, u, v, 9i64, 9i64) + 0.3f64 * tiled(12u64, u, v, 31i64, 31i64) + 0.4f64 * tiled(13u64, u, v, 64i64, 64i64)
+        pores := ramp(tiled(14u64, u, v, 47i64, 47i64), 0.74f64, 0.93f64)
+        return face * (1.0f64 - 0.7f64 * pores)
+    }
+    if kind == brick {
+        // Wire-cut clay: horizontal drag marks, pitted by the kiln.
+        drag := 0.45f64 * tiled(21u64, u, v, 12i64, 64i64) + 0.2f64 * tiled(22u64, u, v, 7i64, 7i64) + 0.35f64 * tiled(23u64, u, v, 64i64, 64i64)
+        return drag * (1.0f64 - 0.8f64 * ramp(tiled(24u64, u, v, 53i64, 53i64), 0.7f64, 0.9f64))
+    }
+    if kind == metal {
+        // Panels bow between fixings. The rolled grain is far shallower.
+        return 0.86f64 * tiled(31u64, u, v, 4i64, 3i64) + 0.11f64 * tiled(32u64, u, v, 9i64, 7i64) + 0.03f64 * tiled(33u64, u, v, 64i64, 5i64)
+    }
+    // Ballast over a membrane that ponds slightly.
+    gravel := tiled(41u64, u, v, 64i64, 64i64)
+    return 0.2f64 * tiled(42u64, u, v, 5i64, 5i64) + 0.3f64 * tiled(43u64, u, v, 29i64, 29i64) + 0.5f64 * gravel * gravel
+}
+
+// Soiling is independent of the relief: runs on walls, patches on roofs.
+func soiling(kind: i32, u: f64, v: f64) -> f64 {
+    seed := 50u64 + u64(kind) * 2u64
+    if kind == roof { return 0.6f64 * tiled(seed, u, v, 4i64, 4i64) + 0.4f64 * tiled(seed + 1u64, u, v, 13i64, 13i64) }
+    return 0.6f64 * tiled(seed, u, v, 11i64, 3i64) + 0.4f64 * tiled(seed + 1u64, u, v, 23i64, 9i64)
+}
+
+// A signed value in [-1, 1] as a byte, with an exact zero at 128. NaN is 0.
+func signed_byte(x: f64) -> u32 {
+    if !(x > -1.0f64) {
+        if math.is_nan(x) { return 128u32 }
+        return 1u32
+    }
+    return u32(math.round(128.0f64 + 127.0f64 * math.min(x, 1.0f64)))
+}
+
+extern "C" func material_kinds() -> i32 { return kinds }
+extern "C" func material_map_size() -> u32 { return map_size }
+
+// Styles below 1 are roof decks. Above 20 is the same style on another
+// part of the survey, as in the facade shader. Unknown walls are stone.
+extern "C" func material_for_style(code: i32) -> i32 {
+    style := code
+    if code > 20i32 { style = code - 20i32 }
+    if style < 1i32 { return roof }
+    for s in [2i32, 3i32, 8i32, 11i32, 16i32, 18i32] { if s == style { return brick } }
+    for s in [5i32, 9i32, 10i32, 12i32, 13i32, 14i32] { if s == style { return metal } }
+    return stone
+}
+
+// The parameters of a finish, or -1 for an unknown kind.
+extern "C" func material_tile(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).tile
+}
+extern "C" func material_slope(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).slope
+}
+extern "C" func material_roughness(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).roughness
+}
+extern "C" func material_roughness_range(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).range
+}
+extern "C" func material_metalness(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).metalness
+}
+extern "C" func material_contrast(kind: i32) -> f64 {
+    if !known(kind) { return -1.0f64 }
+    return finish(kind).contrast
+}
+
+// Relief in [0, 1] at a point of the tile. It repeats at whole coordinates.
+extern "C" func material_height(kind: i32, u: f64, v: f64) -> f64 {
+    if !known(kind) || !noise.in_range(u) || !noise.in_range(v) { return -1.0f64 }
+    return height(kind, fract(u), fract(v))
+}
+
+// The gradient of the relief from two heights, two texels apart.
+extern "C" func material_gradient(kind: i32, before: f64, after: f64) -> f64 {
+    if !known(kind) { return 0.0f64 }
+    f := finish(kind)
+    return (after - before) * f.relief * f64(map_size) / (2.0f64 * f.tile)
+}
+
+// One RGBA texel, red in the low byte: the two normal slopes, roughness and
+// cavity. Each is signed about 128. Level is height less the tile's mean.
+extern "C" func material_texel(kind: i32, u: f64, v: f64, du: f64, dv: f64, level: f64) -> u32 {
+    if !known(kind) || !noise.in_range(u) || !noise.in_range(v) { return 2155905152u32 }
+    f := finish(kind)
+    worn := 2.0f64 * soiling(kind, fract(u), fract(v)) - 1.0f64 - 0.5f64 * level
+    return signed_byte(-du / f.slope) | (signed_byte(-dv / f.slope) << 8u32) | (signed_byte(worn) << 16u32) | (signed_byte(2.0f64 * level) << 24u32)
+}
+
+// Roughness once relief is too distant to resolve. Averaging the normals
+// loses their spread, so widen the lobe by it: alpha^2 + 2 x the variance
+// of the slope along one axis, where alpha is roughness squared.
+extern "C" func material_filtered_roughness(roughness: f64, variance: f64) -> f64 {
+    r := math.clamp(roughness, 0.0f64, 1.0f64)
+    if !(variance > 0.0f64) { return r }
+    return math.min(sqrt(sqrt(r * r * r * r + 2.0f64 * variance)), 1.0f64)
+}
