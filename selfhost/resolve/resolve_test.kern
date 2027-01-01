@@ -307,6 +307,8 @@ func test_dev_numeric_instances() {
     expect(!numeric_edits(old.ast, suffix.ast))
     expect(!numeric_edits(old.ast, kind.ast))
     expect(!numeric_edits(old.ast, sign.ast))
+    note := dev_unit("module app\n// Note.\nfunc f() { var a: [2]u8;  x := 7u8; y := 1.5f64 } // End.\n")
+    expect(numeric_edits(old.ast, note.ast))
 
     g := new_graph()
     g.prior.push(Some(dev_unit("module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\nfunc f() { x := 1u8; y := dup(x) }\n")))
@@ -333,6 +335,32 @@ func test_dev_body_edits() {
     expect(next.check_body(next.ast.child(list, 0usize)))
     expect(!next.check_body(next.ast.child(list, 1usize)))
     expect(next.check_body(next.ast.child(list, 2usize)))
+}
+
+func check_trivia(text: view[]u8, same: bool) {
+    old := dev_unit("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8\nfunc f(x: u8) -> u8 { return x }\nfunc g() {}\n")
+    next := dev_unit(text)
+    names := Vec[str.String].new()
+    initializers := Vec[str.String].new()
+    instances := false
+    expect(next.changes(old, names, initializers, instances) == same)
+    if same {
+        expect(next.dirty.len() == 0usize && names.len() == 0usize && initializers.len() == 0usize)
+        expect(next.ast.node_count() == old.ast.node_count())
+    }
+}
+
+// Comments move declarations without changing what they mean. Newlines
+// that end a statement and test directives still count.
+func test_dev_trivia_edits() {
+    check_trivia("// Top.\nmodule app\nstruct S { n: u8 }\nconst k: u8 = 1u8\nfunc f(x: u8) -> u8 { return x }\nfunc g() {}\n", true)
+    check_trivia("module app\nstruct S { // Size.\n n: u8 }\nconst k: u8 = 1u8 // One.\n\n// Two.\nfunc f(x:  u8) -> u8 { return x }\nfunc g() {} // End.\n", true)
+    check_trivia("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8\nfunc f(x: u8) -> u8 { return x }\n//! prop: cases=10\nfunc g() {}\n", false)
+    check_trivia("module app\nstruct S { n: u16 }\nconst k: u8 = 1u8\nfunc f(x: u8) -> u8 { return x }\nfunc g() {}\n", false)
+    check_trivia("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8\nfunc f(y: u8) -> u8 { return x }\nfunc g() {}\n", false)
+    check_trivia("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8;func f(x: u8) -> u8 { return x }\nfunc g() {}\n", false)
+    check_trivia("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8\nfunc f(x: u8) -> u8 { return x }\nfunc g() {}\nfunc h() {}\n", false)
+    check_trivia("module app\nstruct S { n: u8 }\nconst k: u8 = 1u8\n// func f(x: u8) -> u8 { return x }\nfunc g() {}\n", false)
 }
 
 func test_dev_value_edits() {

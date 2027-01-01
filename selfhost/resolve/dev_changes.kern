@@ -1,5 +1,7 @@
 // A valid prior check is a certificate for unchanged bodies only while
-// declaration headers, imports and directives are unchanged. Constants
+// declaration headers, imports and directives are unchanged. Comments and
+// spacing between tokens don't affect it. Identical tokens produce the
+// same tree, so node indices stay valid even if the bytes move. Constants
 // and thread-local values have explicit types. The checker always
 // validates their initializers, even when it skips unchanged bodies.
 // Never splice node indices or type IDs from one file arena into another.
@@ -25,8 +27,8 @@ func needs_instance_check(f: view[Unit], n: usize) -> bool {
     return false
 }
 
-// Compare every byte outside numeric expression literals, including the
-// type suffixes. Array lengths belong to N_ARRAY, not N_INT. Signs,
+// Compare every token outside numeric expression literals, as well as
+// their type suffixes. Array lengths belong to N_ARRAY, not N_INT. Signs,
 // operators, type arguments and control flow must stay identical. Each
 // tree supplies its own byte offsets, so a value can grow or shrink.
 func numeric_edits(old: view[syntax.File], next: view[syntax.File]) -> bool {
@@ -39,11 +41,17 @@ func numeric_edits(old: view[syntax.File], next: view[syntax.File]) -> bool {
         if k != syntax.N_INT && k != syntax.N_FLOAT { continue }
         x := old.name_start(i)
         y := next.name_start(i)
-        if x < a || y < b || !str.equal(old.source()[a:x], next.source()[b:y]) { return false }
-        a = old.name_end(i) - len(old.suffix(i))
-        b = next.name_end(i) - len(next.suffix(i))
+        if x < a || y < b || !old.same_range(a, x, next, b, y) || !str.equal(old.suffix(i), next.suffix(i)) { return false }
+        a = old.name_end(i)
+        b = next.name_end(i)
     }
-    return str.equal(old.source()[a:], next.source()[b:])
+    return old.same_range(a, len(old.source()), next, b, len(next.source()))
+}
+
+// Test directives are comments with meaning. They belong to the comment
+// block above a declaration, so the whole gap around one must match.
+func has_directive(gap: view[]u8) -> bool {
+    match str.find(gap, "//!") { Some(at) => return true; None => return false }
 }
 
 impl Unit {
@@ -143,6 +151,12 @@ impl Unit {
         } else { names.push(self.dev_name(body)) }
     }
 
+    func same_header(view self, start: usize, end: usize, old: view[Unit], old_start: usize, old_end: usize) -> bool {
+        if str.equal(self.ast.source()[start:end], old.ast.source()[old_start:old_end]) { return true }
+        if has_directive(self.ast.source()[start:end]) || has_directive(old.ast.source()[old_start:old_end]) { return false }
+        return self.ast.same_range(start, end, old.ast, old_start, old_end)
+    }
+
     func changes(edit self, old: view[Unit], names: edit[Vec[str.String]], initializers: edit[Vec[str.String]], instances: edit[bool]) -> bool {
         if self.standard || old.standard || !self.path.equals(old.path.as_view()) { return false }
         before := Vec[DevBody].new()
@@ -155,7 +169,7 @@ impl Unit {
             x := before.as_view()[i]
             y := after.as_view()[i]
             if old.ast.kind(x.node) != self.ast.kind(y.node) { return false }
-            if x.start < a || y.start < b || !str.equal(old.ast.source()[a:x.start], self.ast.source()[b:y.start]) { return false }
+            if x.start < a || y.start < b || !self.same_header(b, y.start, old, a, x.start) { return false }
             if !str.equal(old.ast.source()[x.start:x.end], self.ast.source()[y.start:y.end]) {
                 // An access constant can change the storage borrowed in
                 // an unchanged caller, even in a different module.
@@ -169,7 +183,7 @@ impl Unit {
             a = x.end
             b = y.end
         }
-        return str.equal(old.ast.source()[a:], self.ast.source()[b:])
+        return self.same_header(b, len(self.ast.source()), old, a, len(old.ast.source()))
     }
 }
 

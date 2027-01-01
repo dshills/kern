@@ -3105,3 +3105,20 @@ release builds of the generated program, krg, Forge, kawk, kzip and
 the compiler. Both hosts passed the object reuse, worker, parallel
 code generation and trap location tests, plus 193 compiler tests with
 zero live allocations. Linux stages 2 and 3 matched byte for byte.
+
+M1 Pro follow-up on 7b372ac3 to 81bedd57, ten paired release builds
+after two warmups with shared runtime cache. krg took 291.01 → 287.36 ms
+(9 wins), generated took 583.73 → 585.54 ms (5 wins). Both bootstrapped.
+The candidate passed 193 compiler tests and the bounds and parallel tests.
+
+### Warm checks for comments and syntax errors
+
+Thirty paired edits per case with bench/dev/selfhost_check_edits.py.
+On M4 Pro, krg comment edits took 4.360 → 0.439 ms and a syntax
+error took 2.309 → 0.309 ms. For the compiler these were 48.678 → 2.722
+and 30.220 → 2.551 ms. Linux krg took 4.788 → 0.388 and 2.227 → 0.102 ms,
+the compiler 55.193 → 0.876 and 27.645 → 0.449 ms. Each won 30/30.
+Both hosts passed TestSelfhostDev including cold diagnostic comparison.
+Function edits remain expensive on the compiler (M4 Pro 52.641 → 53.744,
+Linux 62.973 → 61.673 ms, both 15/30). Reusing a successful check for
+unchanged tokens cannot solve invalidation after a declaration changes.

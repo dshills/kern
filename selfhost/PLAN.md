@@ -1004,11 +1004,21 @@ with another keeps the selective path.
 Generic copies and defaults can depend on concrete types supplied by
 distant callers. In these projects the live checker can reuse the last
 successful specialization check for numeric edits within bodies. It
-compares both syntax trees and requires identical source bytes outside
+compares both syntax trees and requires identical tokens outside
 the numeric values, including signs, suffixes and array lengths. The
 edited bodies still undergo type and ownership checks. Initializer edits
 and other changes trigger full checking. The on-disk check cache lacks
 the previous syntax trees and still requires a whole-project match.
+
+Comments and spacing between tokens don't affect a check. Adding a note
+above a function keeps every module result, including in projects with
+generic copies. The new tree replaces the old one, so later errors use
+current byte offsets. Text between bodies that contains `//!` must match
+byte for byte because test directives depend on the lines around them.
+
+If a single changed file fails to parse, a live `check` reports its syntax
+errors without loading the project again. It counts that file's module as
+rechecked. With several changed files it uses the ordinary loader.
 
 A failed check preserves the last successful snapshot. The next
 check compares every file against that snapshot, so a second edit cannot

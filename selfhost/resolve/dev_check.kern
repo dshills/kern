@@ -630,6 +630,23 @@ impl DevCheckCache {
     }
 }
 
+// With one broken file and an otherwise matching inventory, the loader
+// only reports that file's syntax errors. Every other import still finds
+// its directory. A test whose module changed may instead be skipped.
+func only_syntax_errors(ast: view[syntax.File], old: view[Unit], errors: edit[Diagnostics]) -> bool {
+    if str.ends_with(old.path.as_view(), "_test.kern") {
+        source := Vec[u8].new()
+        source.extend(ast.source())
+        name := syntax.TestModule(source)
+        if name.len() != 0usize && !name.equals(old.ast.module_name()) { return false }
+    }
+    for i in 0usize..ast.error_count() {
+        issue := ast.issue(i)
+        errors.add(old.path.as_view(), issue.Start, issue.End, "SYNTAX", issue.Message.as_view())
+    }
+    return errors.len() != 0usize
+}
+
 impl DevSession {
     // Fast-path check for warm sessions: verify manifest, directory listings
     // and actual file bytes without reconstructing Graph, NameTables or import
@@ -699,7 +716,22 @@ impl DevSession {
                     with flag := is_changed.at(file) { flag = true }
                     ast := syntax.ParseFile(take(changed_src.at(ci).data), false)
                     if !ast.valid() {
-                        return Ok(None)
+                        if changed_src.len() != 1usize { return Ok(None) }
+                        errors := new_diagnostics()
+                        broken := Vec[str.String].new()
+                        match self.last.get(file) {
+                            None => return Ok(None)
+                            Some(old) => {
+                                if !only_syntax_errors(ast, old, errors) { return Ok(None) }
+                                broken.push(str.String.from(old.ast.module_name()))
+                            }
+                        }
+                        // Keep the last successful trees for the repair.
+                        self.seq = self.seq + 1u64
+                        self.current = false
+                        code := write_dev_reply(cfg, self.seq, "check", started, cache.modules, broken, names, initializers,
+                            self.last.len() - 1usize, "", 0i32, errors)?
+                        return Ok(Some(code))
                     }
                     ok_change := false
                     path_copy := str.String.new()

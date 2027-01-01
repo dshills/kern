@@ -175,6 +175,25 @@ impl File {
         return lo
     }
 
+    // Compare byte ranges of two files by token kind and spelling. Only
+    // spaces and comments may differ. Newline tokens must still line up.
+    func same_range(view self, start: usize, end: usize, other: view[File], other_start: usize, other_end: usize) -> bool {
+        if str.equal(self.source()[start:end], other.source()[other_start:other_end]) { return true }
+        i := self.token_start(start)
+        j := other.token_start(other_start)
+        while true {
+            more := i < self.tree.toks.len() && self.tree.toks.as_view()[i].s < end
+            other_more := j < other.tree.toks.len() && other.tree.toks.as_view()[j].s < other_end
+            if !more || !other_more { return more == other_more }
+            x := self.tree.toks.as_view()[i]
+            y := other.tree.toks.as_view()[j]
+            if x.k != y.k { return false }
+            if x.k != NL && !str.equal(self.source()[x.s:x.e], other.source()[y.s:y.e]) { return false }
+            i = i + 1usize
+            j = j + 1usize
+        }
+    }
+
     func same_tokens(view self, a: usize, b: usize) -> bool {
         i := self.token_start(self.start(a))
         j := self.token_start(self.start(b))
