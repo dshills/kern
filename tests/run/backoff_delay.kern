@@ -204,6 +204,9 @@ func main() {
     jittered("one", 1u64, 1u64, 1u64, 12usize)
     jittered("wide", 1u64, max, max, 3usize)
     jittered("wide-1", 1u64, max - 1u64, max - 1u64, 3usize)
+    // With 2^63 + 1 choices, the fourth sample requires a redraw.
+    // Plain modulo would keep the rejected draw and bias the delay.
+    jittered("reject", 1u64, half, half, 4usize)
     check_last()
     check_repeat()
     check_ends()
