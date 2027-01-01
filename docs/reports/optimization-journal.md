@@ -5017,3 +5017,41 @@ Both hosts reproduced the compiler byte for byte and passed 215 tests
 per mode with zero live debug allocations. Focused object, worker,
 source location, diagnostic and callback checks passed, including JIT
 on M4. The bootstrap hash matched and 17 Python harness tests passed.
+
+## 2027-01-01 · Separate support objects in medium programs
+
+Linux worker traces on `afa81b78` showed that the kload edit rebuilt a
+60 KB entry in about 2 ms and a 41 KB object in 5.5 ms. The latter had
+a 63-line addition routine sharing code generation with five other
+functions, including two with 256 and 194 lines of LLVM. Separating
+support code within 16 objects left only eight application objects.
+That trial lost all ten Linux pairs for both edits (stream-log 12.38 →
+13.33 ms, kload 16.32 → 16.89). Reuse the existing 24 application,
+seven support and one entry layout for qualifying medium programs.
+Keep the regular 16-object spread when the support heuristic declines.
+
+Median wall ms from 12 alternating pairs against `afa81b78` using
+`bench/dev/structural_edits.py --clean --edits stream-limit kload-add`.
+Same LLVM worker setup as above, native LLD on Linux and JIT on M4.
+Both versions rebuilt two objects. The candidate won all Linux pairs
+and 45/48 on M4.
+
+| Request | Linux | M4 Pro |
+| --- | ---: | ---: |
+| stream-log apply | 12.37 → 11.12 | 11.47 → 10.63 |
+| stream-log revert | 12.33 → 11.05 | 11.48 → 10.64 |
+| kload apply | 16.33 → 12.74 | 13.71 → 12.26 |
+| kload revert | 16.22 → 12.63 | 13.85 → 12.17 |
+
+Six paired initial test requests took 284.85 → 283.35 and 101.03 →
+98.99 on Linux (stream-log and kload). M4 took 1190.63 → 1191.01
+and 109.86 → 114.23. The last M4 samples overlapped a compiler rebuild.
+Repeating kload after the checks finished gave 94.40 → 95.02 ms
+over ten pairs on M4. No clear first-request improvement.
+
+Both hosts passed 216 internal tests per mode with byte-identical
+compiler rebuilds and zero live debug allocations. Focused worker,
+object reuse, diagnostic, callback and trap checks passed, with JIT
+also covered on M4. Native dev builds of both applications matched
+the checked-in output bytes before, during and after each change on
+both hosts. The bootstrap hash matched. The 10 ms target remains open.

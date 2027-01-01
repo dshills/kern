@@ -648,3 +648,20 @@ func test_debug_object_count() {
     expect(DebugObjectCount(191usize, 8usize) == 16usize)
     expect(DebugObjectCount(192usize, 8usize) == 32usize)
 }
+
+func test_medium_library_partition() {
+    p := blank_program()
+    for i in 0usize..48usize { add_function(p, "", i < 17usize, 0usize, 0usize) }
+    session := NewNumbering()
+    expect(!p.separate_libraries(session))
+    add_function(p, "", false, 0usize, 0usize)
+    expect(!p.separate_libraries(session))
+    fresh := NewNumbering()
+    separate := p.separate_libraries(fresh)
+    expect(separate)
+    units := Vec[str.String].new()
+    p.object_units(units, zero[HostedCode](), "", "aarch64-apple-macosx", 2usize, separate)
+    expect(units.len() == 32usize)
+    expect(has_ir_text(units.get(17usize).as_view(), "define hidden void @f.16("))
+    expect(has_ir_text(units.get(28usize).as_view(), "define hidden void @f.17("))
+}
