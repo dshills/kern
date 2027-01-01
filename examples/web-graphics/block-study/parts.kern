@@ -1,0 +1,367 @@
+// Architectural parts, drawn with the pen: solids from std/extrude, facades
+// with real depth, cornices, mansards and roof furniture.
+module blockstudy
+
+import "std/extrude"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/noise"
+
+// What the walls of a solid are made of. Without piers they are plain.
+// Otherwise the wall itself is glass, and piers and bands stand out from it.
+struct Skin {
+    wall: u32; bands: u32; pane: u32; lamp: u32
+    bay: f64; pier: f64; pier_depth: f64
+    storey: f64; band: f64; band_depth: f64
+    shop: f64      // height of a taller ground floor, or 0
+    lit: f64       // the share of windows with a light on
+}
+
+// A wall seen from outside, from its lower left corner.
+struct Wall { at: geometry.Vec3; right: geometry.Vec3; outward: geometry.Vec3; width: f64; height: f64 }
+
+func plain(part: u32) -> Skin {
+    var s: Skin = zero()
+    s.wall = part
+    return s
+}
+
+func on(w: view[Wall], x: f64, y: f64, d: f64) -> geometry.Vec3 {
+    return w.at.add(w.right.scale(x)).add(v3(0.0f64, y, 0.0f64)).add(w.outward.scale(d))
+}
+
+// ---- footprints ----
+
+func ring(points: view[]linalg.Vec2) -> Ring {
+    var r: Ring = zero()
+    for q in points { add(r, q) }
+    return r
+}
+
+func add(r: edit[Ring], q: linalg.Vec2) {
+    r.at[r.n] = q
+    r.n = r.n + 1usize
+}
+
+func rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring {
+    corners := [v2(x0, y0), v2(x1, y0), v2(x1, y1), v2(x0, y1)]
+    return ring(corners)
+}
+
+// Points on an arc, in degrees, both ends included.
+func arc(r: edit[Ring], c: linalg.Vec2, radius: f64, from: f64, to: f64, steps: usize) {
+    for i in 0usize..steps + 1usize {
+        q := linalg.sin_cos(linalg.radians(math.lerp(from, to, f64(i) / f64(steps))))
+        add(r, v2(c.x + radius * q.cos, c.y + radius * q.sin))
+    }
+}
+
+func circle(c: linalg.Vec2, radius: f64, sides: usize) -> Ring {
+    var r: Ring = zero()
+    arc(r, c, radius, 0.0f64, 360.0f64 * f64(sides - 1usize) / f64(sides), sides - 1usize)
+    return r
+}
+
+func rounded_rect(x: f64, y: f64, radius: f64) -> Ring {
+    var r: Ring = zero()
+    arc(r, v2(x - radius, radius - y), radius, -90.0f64, 0.0f64, 5usize)
+    arc(r, v2(x - radius, y - radius), radius, 0.0f64, 90.0f64, 5usize)
+    arc(r, v2(radius - x, y - radius), radius, 90.0f64, 180.0f64, 5usize)
+    arc(r, v2(radius - x, radius - y), radius, 180.0f64, 270.0f64, 5usize)
+    return r
+}
+
+// A rectangle about c with all four corners cut back: twelve corners, four of
+// them concave.
+func cruciform(c: linalg.Vec2, x: f64, y: f64, notch: f64) -> Ring {
+    a := x - notch
+    b := y - notch
+    corners := [
+        v2(c.x - a, c.y - y), v2(c.x + a, c.y - y), v2(c.x + a, c.y - b), v2(c.x + x, c.y - b),
+        v2(c.x + x, c.y + b), v2(c.x + a, c.y + b), v2(c.x + a, c.y + y), v2(c.x - a, c.y + y),
+        v2(c.x - a, c.y + b), v2(c.x - x, c.y + b), v2(c.x - x, c.y - b), v2(c.x - a, c.y - b)
+    ]
+    return ring(corners)
+}
+
+func outside(a: linalg.Vec2, b: linalg.Vec2) -> linalg.Vec2 {
+    d := b.subtract(a)
+    size := d.length()
+    return v2(d.y / size, -d.x / size)
+}
+
+// Every edge moved out by d, or in if it is negative, with mitred corners.
+func offset(r: Ring, d: f64) -> Ring {
+    var moved: Ring = zero()
+    for i in 0usize..r.n {
+        a := outside(r.at[(i + r.n - 1usize) % r.n], r.at[i])
+        b := outside(r.at[i], r.at[(i + 1usize) % r.n])
+        add(moved, r.at[i].add(a.add(b).scale(d / (1.0f64 + a.dot(b)))))
+    }
+    return moved
+}
+
+// ---- solids ----
+
+// Extrude a footprint. Its roof goes to the pen as triangles and each wall
+// as one facade.
+func solid(p: edit[Pen], r: Ring, base: f64, height: f64, skin: Skin, roof: u32) {
+    shape := extrude.Prism { origin: v2(0.0f64, 0.0f64), base: base, height: height }
+    var m: usize = 0usize
+    match extrude.extrude_into(r.at[:r.n], shape, p.work, p.scratch, p.solid, p.uv, p.facet) {
+        Ok(e) => m = e.corners
+        Err(e) => {
+            p.failed = true
+            return
+        }
+    }
+    for i in 0usize..m - 2usize {
+        a := widen(p.solid[usize(p.facet[3usize * i])].position)
+        b := widen(p.solid[usize(p.facet[3usize * i + 1usize])].position)
+        c := widen(p.solid[usize(p.facet[3usize * i + 2usize])].position)
+        triangle(p, a, b, c, roof)
+    }
+    for i in 0usize..m {
+        v := 2usize * m + 4usize * i
+        a := widen(p.solid[v].position)
+        b := widen(p.solid[v + 1usize].position)
+        // the texture coordinates are lengths
+        width := f64(p.uv[v + 1usize].x - p.uv[v].x)
+        w := Wall { at: a, right: b.subtract(a).scale(1.0f64 / width), outward: widen(p.solid[v].normal), width: width, height: f64(p.uv[v + 2usize].y) }
+        facade(p, w, skin)
+        p.walls = p.walls + 1i64
+    }
+}
+
+func slab(p: edit[Pen], r: Ring, base: f64, height: f64, part: u32) {
+    solid(p, r, base, height, plain(part), part)
+    if p.failed { return }
+    // The underside is the second cap of the extrusion.
+    cap := r.n - 2usize
+    for i in cap..2usize * cap {
+        a := widen(p.solid[usize(p.facet[3usize * i])].position)
+        b := widen(p.solid[usize(p.facet[3usize * i + 1usize])].position)
+        c := widen(p.solid[usize(p.facet[3usize * i + 2usize])].position)
+        triangle(p, a, b, c, part)
+    }
+}
+
+func block(p: edit[Pen], x0: f64, y0: f64, x1: f64, y1: f64, base: f64, height: f64, part: u32) {
+    solid(p, rect(x0, y0, x1, y1), base, height, plain(part), part)
+}
+
+func panel(p: edit[Pen], w: view[Wall], x0: f64, x1: f64, y0: f64, y1: f64, d: f64, part: u32) {
+    if x1 - x0 < 0.001f64 || y1 - y0 < 0.001f64 { return }
+    quad(p, on(w, x0, y0, d), on(w, x1, y0, d), on(w, x1, y1, d), on(w, x0, y1, d), part)
+}
+
+// Everything but the back of a bar on the wall.
+func bar(p: edit[Pen], w: view[Wall], x0: f64, x1: f64, y0: f64, y1: f64, d: f64, part: u32) {
+    if !wants(p, part) { return }
+    panel(p, w, x0, x1, y0, y1, d, part)
+    quad(p, on(w, x0, y0, 0.0f64), on(w, x0, y0, d), on(w, x0, y1, d), on(w, x0, y1, 0.0f64), part)
+    quad(p, on(w, x1, y0, d), on(w, x1, y0, 0.0f64), on(w, x1, y1, 0.0f64), on(w, x1, y1, d), part)
+    quad(p, on(w, x0, y1, d), on(w, x1, y1, d), on(w, x1, y1, 0.0f64), on(w, x0, y1, 0.0f64), part)
+    quad(p, on(w, x0, y0, 0.0f64), on(w, x1, y0, 0.0f64), on(w, x1, y0, d), on(w, x0, y0, d), part)
+}
+
+func whole(x: f64) -> usize { return usize(i64(math.max(1.0f64, math.round(x)))) }
+
+func facade(p: edit[Pen], w: view[Wall], skin: Skin) {
+    // The bare wall casts the shadow. Short returns stay bare as well.
+    if p.collecting || skin.bay == 0.0f64 || w.width < 0.6f64 * skin.bay {
+        panel(p, w, 0.0f64, w.width, 0.0f64, w.height, 0.0f64, skin.wall)
+        return
+    }
+    bays := whole(w.width / skin.bay)
+    bay := w.width / f64(bays)
+    storeys := whole((w.height - skin.shop) / skin.storey)
+    storey := (w.height - skin.shop) / f64(storeys)
+    half := 0.5f64 * skin.pier
+    var rows: usize = storeys
+    if skin.shop > 0.0f64 { rows = rows + 1usize }
+
+    if wants(p, skin.wall) {
+        for i in 0usize..bays + 1usize {
+            x := f64(i) * bay
+            bar(p, w, math.max(0.0f64, x - half), math.min(w.width, x + half), 0.0f64, w.height, skin.pier_depth, skin.wall)
+        }
+    }
+
+    // The shadows that piers and bands throw on the glass behind them are
+    // the same for every window.
+    facing := w.outward.dot(p.sun)
+    var side: f64 = 0.0f64
+    var fall: f64 = 0.0f64
+    if facing > 0.02f64 {
+        side = skin.pier_depth * w.right.dot(p.sun) / facing
+        fall = skin.band_depth * p.sun.y / facing
+    }
+    for j in 0usize..rows {
+        var y0: f64 = f64(j) * storey
+        var y1: f64 = y0 + storey
+        if skin.shop > 0.0f64 {
+            y0 = y0 + skin.shop - storey
+            y1 = y0 + storey
+            if j == 0usize { y0 = 0.0f64 }
+        }
+        sill := y0 + skin.band
+        if skin.band > 0.0f64 {
+            bar(p, w, 0.0f64, w.width, y0, sill, skin.band_depth, skin.bands)
+        }
+        for i in 0usize..bays {
+            h := noise.hash_2d(u64(p.walls), i64(i), i64(j))
+            var lit: f64 = skin.lit
+            if skin.shop > 0.0f64 && j == 0usize { lit = 0.6f64 }
+            var part: u32 = skin.pane
+            if noise.unit_from_u64(h) < lit { part = skin.lamp }
+            if !wants(p, part) { continue }
+            left := f64(i) * bay + half
+            right := f64(i + 1usize) * bay - half
+            window(p, w, left, right, sill, y1, side, fall, h, part)
+        }
+    }
+}
+
+// One pane, in up to three pieces: in the sun, under the band above, and
+// beside the pier toward the sun. No two panes hang quite true, and each
+// reflects more sky toward the top.
+func window(p: edit[Pen], w: view[Wall], left: f64, right: f64, sill: f64, head: f64, side: f64, fall: f64, h: u64, part: u32) {
+    wide := right - left
+    tall := head - sill
+    if wide <= 0.0f64 || tall <= 0.0f64 { return }
+    var x0: f64 = left
+    var x1: f64 = right
+    if side > 0.0f64 { x1 = math.max(left, right - side) } else { x0 = math.min(right, left - side) }
+    top := math.max(sill, head - fall)
+    if top < head { dark(p, on(w, left, top, 0.0f64), on(w, right, top, 0.0f64), on(w, right, head, 0.0f64), on(w, left, head, 0.0f64), w.outward, part) }
+    if top <= sill { return }
+    if x1 < right { dark(p, on(w, x1, sill, 0.0f64), on(w, right, sill, 0.0f64), on(w, right, top, 0.0f64), on(w, x1, top, 0.0f64), w.outward, part) }
+    if x0 > left { dark(p, on(w, left, sill, 0.0f64), on(w, x0, sill, 0.0f64), on(w, x0, top, 0.0f64), on(w, left, top, 0.0f64), w.outward, part) }
+    if x1 <= x0 { return }
+    sway := 0.16f64 * (noise.unit_from_u64(noise.mix64(h)) - 0.5f64)
+    nod := 0.22f64 * (noise.unit_from_u64(noise.mix64(h ^ 77u64)) - 0.5f64)
+    lean := w.outward.add(w.right.scale(sway))
+    low := unit_or(lean.add(v3(0.0f64, nod - 0.12f64, 0.0f64)), w.outward)
+    high := unit_or(lean.add(v3(0.0f64, nod + 0.42f64, 0.0f64)), w.outward)
+    corners := [on(w, x0, sill, 0.0f64), on(w, x1, sill, 0.0f64), on(w, x1, top, 0.0f64), on(w, x0, top, 0.0f64)]
+    glazed(p, corners, w.outward, low, high, part)
+}
+
+// ---- along an outline ----
+
+// A band around a footprint, from outer to inner, for cornices, parapets,
+// curbs and the undersides of slabs.
+func rim(p: edit[Pen], r: Ring, outer: f64, inner: f64, y0: f64, y1: f64, part: u32) {
+    if !wants(p, part) { return }
+    o := offset(r, outer)
+    n := offset(r, inner)
+    for i in 0usize..r.n {
+        k := (i + 1usize) % r.n
+        quad(p, stand(o.at[i], y0), stand(o.at[k], y0), stand(o.at[k], y1), stand(o.at[i], y1), part)
+        quad(p, stand(o.at[i], y1), stand(o.at[k], y1), stand(n.at[k], y1), stand(n.at[i], y1), part)
+        quad(p, stand(n.at[k], y0), stand(n.at[i], y0), stand(n.at[i], y1), stand(n.at[k], y1), part)
+        quad(p, stand(o.at[i], y0), stand(n.at[i], y0), stand(n.at[k], y0), stand(o.at[k], y0), part)
+    }
+}
+
+// Sloping faces between two offsets of a footprint. The upper one may
+// shrink to a point.
+func slope(p: edit[Pen], r: Ring, d0: f64, y0: f64, d1: f64, y1: f64, part: u32) {
+    a := offset(r, d0)
+    b := offset(r, d1)
+    for i in 0usize..r.n {
+        k := (i + 1usize) % r.n
+        tip := b.at[k].subtract(b.at[i]).length()
+        if tip < 0.001f64 { triangle(p, stand(a.at[i], y0), stand(a.at[k], y0), stand(b.at[i], y1), part) } else { quad(p, stand(a.at[i], y0), stand(a.at[k], y0), stand(b.at[k], y1), stand(b.at[i], y1), part) }
+    }
+}
+
+// Two projecting courses with a row of small blocks under them, and a
+// parapet behind.
+func cornice(p: edit[Pen], r: Ring, top: f64, reach: f64, part: u32) {
+    rim(p, r, 0.55f64 * reach, -0.14f64, top - 0.10f64, top, part)
+    rim(p, r, reach, -0.14f64, top, top + 0.09f64, part)
+    rim(p, r, 0.3f64 * reach, -0.14f64, top + 0.09f64, top + 0.26f64, part)
+    if p.collecting || !wants(p, part) { return }
+    for i in 0usize..r.n {
+        a := r.at[i]
+        b := r.at[(i + 1usize) % r.n]
+        d := b.subtract(a)
+        width := d.length()
+        o := outside(a, b)
+        w := Wall { at: stand(a, top - 0.2f64), right: v3(d.x / width, 0.0f64, -d.y / width), outward: v3(o.x, 0.0f64, -o.y), width: width, height: 0.1f64 }
+        count := whole(width / 0.27f64)
+        for j in 0usize..count {
+            x := (f64(j) + 0.5f64) * width / f64(count)
+            bar(p, w, x - 0.05f64, x + 0.05f64, 0.0f64, 0.1f64, 0.5f64 * reach, part)
+        }
+    }
+}
+
+// ---- on the roof ----
+
+func tank(p: edit[Pen], c: linalg.Vec2, base: f64, size: f64, barrel: u32, legs: u32) {
+    q := 0.55f64 * size
+    for s in [v2(-q, -q), v2(q, -q), v2(q, q), v2(-q, q)] {
+        x := c.x + s.x
+        y := c.y + s.y
+        block(p, x - 0.035f64, y - 0.035f64, x + 0.035f64, y + 0.035f64, base, 0.75f64, legs)
+    }
+    drum := circle(c, size, 14usize)
+    slab(p, offset(drum, 0.05f64), base + 0.7f64, 0.06f64, legs)
+    solid(p, drum, base + 0.76f64, 1.5f64 * size, plain(barrel), barrel)
+    shadows := p.casts
+    p.casts = false
+    rim(p, drum, 0.02f64, -0.02f64, base + 1.0f64, base + 1.04f64, legs)
+    rim(p, drum, 0.02f64, -0.02f64, base + 1.25f64, base + 1.29f64, legs)
+    p.casts = shadows
+    slope(p, drum, 0.08f64, base + 0.76f64 + 1.5f64 * size, -0.96f64 * size, base + 0.76f64 + 2.3f64 * size, legs)
+}
+
+// A cooling unit: a box, a fan ring and a base.
+func plant(p: edit[Pen], x: f64, y: f64, base: f64, wide: f64, deep: f64, part: u32, fan_part: u32) {
+    block(p, x - wide, y - deep, x + wide, y + deep, base, 0.42f64, part)
+    drum := circle(v2(x, y), 0.7f64 * math.min(wide, deep), 10usize)
+    solid(p, drum, base + 0.42f64, 0.08f64, plain(fan_part), fan_part)
+}
+
+// A gabled roof with its ridge from south to north, over a rectangle.
+func gable(p: edit[Pen], x0: f64, y0: f64, x1: f64, y1: f64, base: f64, rise: f64, eaves: f64, roof: u32, wall: u32) {
+    xm := 0.5f64 * (x0 + x1)
+    k := 2.0f64 * rise / (x1 - x0)
+    low := base - k * eaves + 0.04f64
+    top := base + rise + 0.04f64
+    a := x0 - eaves
+    b := x1 + eaves
+    s := y0 - eaves
+    n := y1 + eaves
+    quad(p, v3(a, low, -n), v3(a, low, -s), v3(xm, top, -s), v3(xm, top, -n), roof)
+    quad(p, v3(b, low, -s), v3(b, low, -n), v3(xm, top, -n), v3(xm, top, -s), roof)
+    // the edge of the roof seen from the south and the north, 0.1 thick
+    d := 0.1f64
+    quad(p, v3(a, low - d, -s), v3(xm, top - d, -s), v3(xm, top, -s), v3(a, low, -s), roof)
+    quad(p, v3(xm, top - d, -s), v3(b, low - d, -s), v3(b, low, -s), v3(xm, top, -s), roof)
+    quad(p, v3(b, low - d, -n), v3(xm, top - d, -n), v3(xm, top, -n), v3(b, low, -n), roof)
+    quad(p, v3(xm, top - d, -n), v3(a, low - d, -n), v3(a, low, -n), v3(xm, top, -n), roof)
+    triangle(p, v3(x0, base, -y0), v3(x1, base, -y0), v3(xm, base + rise, -y0), wall)
+    triangle(p, v3(x1, base, -y1), v3(x0, base, -y1), v3(xm, base + rise, -y1), wall)
+}
+
+// A window with a little roof, standing out of a slope. at is the foot of
+// its middle.
+func dormer(p: edit[Pen], at: linalg.Vec2, outward: linalg.Vec2, base: f64, wide: f64, tall: f64, deep: f64, frame: u32, pane: u32) {
+    right := v2(-outward.y, outward.x)
+    l := at.subtract(right.scale(0.5f64 * wide))
+    r := at.add(right.scale(0.5f64 * wide))
+    back := outward.scale(-deep)
+    corners := [l, r, r.add(back), l.add(back)]
+    solid(p, ring(corners), base, tall, plain(frame), frame)
+    shadows := p.casts
+    p.casts = false
+    w := Wall { at: stand(l, base), right: v3(right.x, 0.0f64, -right.y), outward: v3(outward.x, 0.0f64, -outward.y), width: wide, height: tall }
+    panel(p, w, 0.18f64 * wide, 0.82f64 * wide, 0.16f64 * tall, 0.84f64 * tall, 0.015f64, pane)
+    bar(p, w, -0.04f64, wide + 0.04f64, tall, tall + 0.05f64, 0.05f64, frame)
+    p.casts = shadows
+}

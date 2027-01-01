@@ -1,0 +1,168 @@
+// The board the city stands on: streets, pavements, a garden and traffic.
+module blockstudy
+
+import "std/math"
+
+// Materials of the ground, numbered like the parts of a building.
+const ASPHALT: u32 = 0u32
+const PAVING: u32 = 1u32
+const LAWN: u32 = 2u32
+const PAINT: u32 = 3u32
+const WATER: u32 = 4u32
+const IRON: u32 = 5u32
+const TIMBER: u32 = 6u32
+const RED_CAR: u32 = 7u32
+const PALE_CAR: u32 = 8u32
+const STREET_LAMP: u32 = 9u32
+const BRASS: u32 = 10u32
+const GROUND_PARTS: u32 = 11u32
+
+func ground(p: edit[Pen]) {
+    p.casts = true
+    p.walls = 9000i64
+    board := rounded_rect(20.0f64, 16.0f64, 1.0f64)
+    solid(p, board, -1.3f64, 1.05f64, plain(TIMBER), TIMBER)
+    rim(p, board, 0.03f64, -0.05f64, -0.42f64, -0.34f64, BRASS)
+    solid(p, offset(board, -0.4f64), -0.3f64, 0.3f64, plain(ASPHALT), ASPHALT)
+    rim(p, board, -0.06f64, -1.5f64, -0.2f64, GROUND, PAVING)
+    island := rounded_rect(15.7f64, 11.7f64, 1.4f64)
+    solid(p, island, -0.1f64, GROUND + 0.1f64, plain(PAVING), PAVING)
+
+    markings(p)
+    garden(p)
+    traffic(p)
+    planting(p)
+}
+
+// A flat piece just above the ground, without sides.
+func sheet(p: edit[Pen], x0: f64, y0: f64, x1: f64, y1: f64, h: f64, part: u32) {
+    shadows := p.casts
+    p.casts = false
+    quad(p, stand(v2(x0, y0), h), stand(v2(x1, y0), h), stand(v2(x1, y1), h), stand(v2(x0, y1), h), part)
+    p.casts = shadows
+}
+
+func markings(p: edit[Pen]) {
+    h := 0.012f64
+    // center lines of the four streets
+    for i in 0usize..15usize {
+        x := -13.6f64 + 1.9f64 * f64(i)
+        for y in [-13.1f64, 13.1f64] { sheet(p, x, y - 0.035f64, x + 0.95f64, y + 0.035f64, h, PAINT) }
+    }
+    for i in 0usize..11usize {
+        y := -9.8f64 + 1.9f64 * f64(i)
+        for x in [-17.1f64, 17.1f64] { sheet(p, x - 0.035f64, y, x + 0.035f64, math.min(10.6f64, y + 0.95f64), h, PAINT) }
+    }
+    // crossings at the corners of the block
+    for k in 0usize..6usize {
+        d := 0.42f64 * f64(k)
+        for x in [-14.0f64, 13.1f64] {
+            for y in [-14.25f64, 11.85f64] { sheet(p, x, y + d, x + 0.9f64, y + d + 0.22f64, h, PAINT) }
+        }
+        for y in [-10.1f64, 9.2f64] {
+            for x in [-18.25f64, 15.85f64] { sheet(p, x + d, y, x + d + 0.22f64, y + 0.9f64, h, PAINT) }
+        }
+    }
+}
+
+func garden(p: edit[Pen]) {
+    top := GROUND + 0.05f64
+    // lawns, one of them cut to follow the crescent
+    lawns := [
+        rect(-9.6f64, 0.9f64, -5.0f64, 2.3f64), rect(-9.6f64, -2.6f64, -6.2f64, -0.1f64),
+        rect(-4.2f64, 4.8f64, 3.4f64, 6.1f64), rect(-4.0f64, -2.6f64, 4.2f64, -1.4f64)
+    ]
+    for r in lawns { solid(p, r, GROUND, 0.05f64, plain(LAWN), LAWN) }
+    corners := [v2(6.7f64, -2.9f64)]
+    var bend: Ring = ring(corners)
+    arc(bend, v2(6.7f64, -2.9f64), 3.3f64, -88.0f64, 0.0f64, 9usize)
+    solid(p, bend, GROUND, 0.05f64, plain(LAWN), LAWN)
+    solid(p, rect(-1.2f64, -9.7f64, 1.4f64, -7.6f64), GROUND, 0.05f64, plain(LAWN), LAWN)
+    // a pool with a stone edge
+    pool := rect(-5.4f64, -0.7f64, 3.6f64, 0.1f64)
+    solid(p, pool, GROUND, 0.02f64, plain(WATER), WATER)
+    rim(p, pool, 0.14f64, 0.0f64, GROUND, GROUND + 0.1f64, PAINT)
+    // stepping stones, benches and hedges
+    for i in 0usize..9usize { sheet(p, -5.0f64 + 0.98f64 * f64(i), -1.28f64, -4.35f64 + 0.98f64 * f64(i), -0.95f64, GROUND + 0.012f64, PAINT) }
+    for i in 0usize..5usize {
+        x := -4.6f64 + 1.9f64 * f64(i)
+        block(p, x, 0.38f64, x + 0.7f64, 0.56f64, GROUND + 0.1f64, 0.05f64, TIMBER)
+        block(p, x + 0.05f64, 0.4f64, x + 0.12f64, 0.54f64, GROUND, 0.1f64, IRON)
+        block(p, x + 0.58f64, 0.4f64, x + 0.65f64, 0.54f64, GROUND, 0.1f64, IRON)
+    }
+    block(p, -9.6f64, 2.5f64, -5.2f64, 2.7f64, GROUND, 0.3f64, LAWN)
+    block(p, -1.3f64, -9.95f64, -0.35f64, -9.75f64, top, 0.28f64, LAWN)
+    block(p, 0.55f64, -9.95f64, 1.5f64, -9.75f64, top, 0.28f64, LAWN)
+}
+
+// A car along a street, heading east, or north if turned.
+func car(p: edit[Pen], x: f64, y: f64, turned: bool, part: u32) {
+    var a: f64 = 0.46f64
+    var b: f64 = 0.2f64
+    if turned {
+        a = 0.2f64
+        b = 0.46f64
+    }
+    block(p, x - a, y - b, x + a, y + b, 0.07f64, 0.17f64, part)
+    block(p, x - 0.62f64 * a, y - 0.84f64 * b, x + 0.55f64 * a, y + 0.84f64 * b, 0.24f64, 0.14f64, IRON)
+    block(p, x - 0.5f64 * a, y - 0.78f64 * b, x + 0.42f64 * a, y + 0.78f64 * b, 0.38f64, 0.02f64, part)
+    block(p, x - 0.8f64 * a, y - 0.9f64 * b, x + 0.8f64 * a, y + 0.9f64 * b, 0.01f64, 0.07f64, IRON)
+}
+
+func traffic(p: edit[Pen]) {
+    for x in [-11.2f64, -3.1f64, -1.6f64, 8.4f64] { car(p, x, -13.75f64, false, PALE_CAR) }
+    for x in [-7.4f64, 4.2f64, 11.0f64] { car(p, x, -12.45f64, false, RED_CAR) }
+    for x in [-9.0f64, 0.8f64, 6.6f64] { car(p, x, 12.45f64, false, PALE_CAR) }
+    for x in [-2.0f64, 10.4f64] { car(p, x, 13.75f64, false, RED_CAR) }
+    for y in [-7.6f64, 1.3f64, 6.8f64] { car(p, -17.75f64, y, true, RED_CAR) }
+    for y in [-3.2f64, 4.4f64] { car(p, -16.45f64, y, true, PALE_CAR) }
+    for y in [-6.3f64, 2.4f64] { car(p, 17.75f64, y, true, PALE_CAR) }
+    for y in [-1.0f64, 7.3f64] { car(p, 16.45f64, y, true, RED_CAR) }
+}
+
+// A planted tree: a square grate, a trunk and a crown.
+func street_tree(p: edit[Pen], x: f64, y: f64, radius: f64, golden: bool) {
+    sheet(p, x - 0.2f64, y - 0.2f64, x + 0.2f64, y + 0.2f64, GROUND + 0.065f64, IRON)
+    block(p, x - 0.045f64, y - 0.045f64, x + 0.045f64, y + 0.045f64, GROUND, 1.5f64 * radius, TIMBER)
+    tree(p, v2(x, y), GROUND, radius, golden)
+}
+
+func street_lamp(p: edit[Pen], x: f64, y: f64, reach: f64) {
+    block(p, x - 0.025f64, y - 0.025f64, x + 0.025f64, y + 0.025f64, GROUND, 1.35f64, IRON)
+    block(p, math.min(x, x + reach), y - 0.02f64, math.max(x, x + reach), y + 0.02f64, GROUND + 1.35f64, 0.035f64, IRON)
+    slab(p, rect(x + reach - 0.09f64, y - 0.05f64, x + reach + 0.09f64, y + 0.05f64), GROUND + 1.29f64, 0.06f64, STREET_LAMP)
+}
+
+func planting(p: edit[Pen]) {
+    // along the streets, clear of the crossings
+    for i in 0usize..11usize {
+        x := -11.5f64 + 2.3f64 * f64(i)
+        street_tree(p, x, -11.2f64, 0.42f64 + 0.05f64 * f64(i % 3usize), i % 4usize == 1usize)
+        street_tree(p, x + 0.5f64, 15.2f64, 0.5f64, i % 3usize == 0usize)
+    }
+    for i in 0usize..6usize {
+        street_tree(p, -15.2f64, -7.4f64 + 2.9f64 * f64(i), 0.45f64, i % 3usize == 2usize)
+        street_tree(p, 15.1f64, -7.9f64 + 2.9f64 * f64(i), 0.47f64, i % 3usize == 1usize)
+    }
+    for x in [-10.3f64, -5.8f64, -1.0f64, 3.5f64, 8.1f64, 12.6f64] {
+        street_lamp(p, x, -11.45f64, 0.35f64)
+        street_lamp(p, x, 11.4f64, -0.35f64)
+    }
+    // in the garden
+    street_tree(p, -8.9f64, 1.6f64, 0.66f64, false)
+    street_tree(p, -7.3f64, 1.5f64, 0.56f64, true)
+    street_tree(p, -5.7f64, 1.7f64, 0.5f64, false)
+    street_tree(p, -8.9f64, -1.7f64, 0.6f64, true)
+    street_tree(p, -7.2f64, -0.9f64, 0.72f64, false)
+    street_tree(p, -3.2f64, 5.5f64, 0.56f64, false)
+    street_tree(p, -1.5f64, 5.4f64, 0.48f64, true)
+    street_tree(p, 0.6f64, 5.6f64, 0.6f64, false)
+    street_tree(p, 2.6f64, 5.4f64, 0.5f64, false)
+    street_tree(p, -2.9f64, -2.0f64, 0.45f64, true)
+    street_tree(p, -0.6f64, -2.0f64, 0.5f64, false)
+    street_tree(p, 1.8f64, -2.0f64, 0.45f64, false)
+    street_tree(p, 7.6f64, -4.2f64, 0.66f64, false)
+    street_tree(p, 9.0f64, -3.9f64, 0.52f64, true)
+    street_tree(p, 6.0f64, 2.9f64, 0.55f64, true)
+    street_tree(p, 0.1f64, -8.7f64, 0.5f64, true)
+}

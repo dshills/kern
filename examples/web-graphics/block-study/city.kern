@@ -1,0 +1,341 @@
+// The seven buildings. North is up in plan, the sun is in the south-west.
+module blockstudy
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+
+const BUILDINGS: usize = 7usize
+const TOWER: usize = 0usize
+const DECO: usize = 1usize
+const CORNER: usize = 2usize
+const COURT: usize = 3usize
+const CRESCENT: usize = 4usize
+const ROW: usize = 5usize
+const PAVILION: usize = 6usize
+
+// The six materials of each building.
+const WALL: u32 = 0u32
+const TRIM: u32 = 1u32
+const GLASS: u32 = 2u32
+const LAMP: u32 = 3u32
+const ROOF: u32 = 4u32
+const ACCENT: u32 = 5u32
+const PARTS: u32 = 6u32
+
+// The pavement is this high.
+const GROUND: f64 = 0.1f64
+
+func building(p: edit[Pen], which: usize) {
+    p.casts = true
+    p.walls = i64(which) * 1000i64
+    if which == TOWER { tower(p) } else if which == DECO { deco(p) } else if which == CORNER { corner_block(p) } else if which == COURT { brick_court(p) } else if which == CRESCENT { crescent(p) } else if which == ROW { row(p) } else { pavilion(p) }
+}
+
+// Punched windows in masonry.
+func masonry(wall: u32, bands: u32, lit: f64) -> Skin {
+    return Skin {
+        wall: wall, bands: bands, pane: GLASS, lamp: LAMP,
+        bay: 0.56f64, pier: 0.27f64, pier_depth: 0.09f64,
+        storey: 0.68f64, band: 0.25f64, band_depth: 0.065f64,
+        shop: 0.0f64, lit: lit
+    }
+}
+
+// Fine metal fins in front of glass.
+func curtain(fins: u32, bands: u32) -> Skin {
+    return Skin {
+        wall: fins, bands: bands, pane: GLASS, lamp: LAMP,
+        bay: 0.38f64, pier: 0.05f64, pier_depth: 0.13f64,
+        storey: 0.52f64, band: 0.09f64, band_depth: 0.05f64,
+        shop: 0.0f64, lit: 0.05f64
+    }
+}
+
+// An L of stone shops carries a glass tower that steps back twice and ends in
+// a crown of fins and a mast.
+func tower(p: edit[Pen]) {
+    corners := [v2(7.3f64, 2.0f64), v2(14.2f64, 2.0f64), v2(14.2f64, 10.2f64), v2(5.0f64, 10.2f64), v2(5.0f64, 4.3f64), v2(7.3f64, 4.3f64)]
+    base := ring(corners)
+    var shops: Skin = masonry(TRIM, TRIM, 0.16f64)
+    shops.bay = 0.92f64
+    shops.pier = 0.2f64
+    shops.shop = 1.15f64
+    shops.storey = 0.75f64
+    solid(p, base, GROUND, 2.0f64, shops, ROOF)
+    cornice(p, base, GROUND + 2.0f64, 0.2f64, TRIM)
+
+    c := v2(9.9f64, 6.3f64)
+    glass := curtain(WALL, WALL)
+    lower := cruciform(c, 3.2f64, 2.8f64, 0.75f64)
+    middle := cruciform(c, 2.6f64, 2.25f64, 0.65f64)
+    upper := cruciform(c, 1.95f64, 1.65f64, 0.5f64)
+    solid(p, lower, 2.1f64, 7.3f64, glass, ROOF)
+    rim(p, lower, 0.14f64, -0.12f64, 9.4f64, 9.62f64, WALL)
+    solid(p, middle, 9.4f64, 3.7f64, glass, ROOF)
+    rim(p, middle, 0.14f64, -0.12f64, 13.1f64, 13.32f64, WALL)
+    solid(p, upper, 13.1f64, 2.5f64, glass, ROOF)
+    rim(p, upper, 0.14f64, -0.12f64, 15.6f64, 15.78f64, WALL)
+
+    // terraces
+    for s in [v2(-1.0f64, -1.0f64), v2(1.0f64, -1.0f64), v2(1.0f64, 1.0f64), v2(-1.0f64, 1.0f64)] {
+        tree(p, v2(c.x + 1.0f64 * s.x, c.y + 2.5f64 * s.y), 9.4f64, 0.2f64, s.x < 0.0f64)
+    }
+    // the crown: fins that rise toward the middle of each side
+    lantern := cruciform(c, 1.25f64, 1.05f64, 0.35f64)
+    solid(p, lantern, 15.6f64, 1.15f64, glass, ACCENT)
+    for i in 0usize..9usize {
+        t := f64(i) / 4.0f64 - 1.0f64
+        high := 1.25f64 + 0.85f64 * (1.0f64 - t * t)
+        x := c.x + 1.4f64 * t
+        y := c.y + 1.15f64 * t
+        block(p, x - 0.035f64, c.y - 1.62f64, x + 0.035f64, c.y - 1.3f64, 15.6f64, high, WALL)
+        block(p, x - 0.035f64, c.y + 1.3f64, x + 0.035f64, c.y + 1.62f64, 15.6f64, high, WALL)
+        block(p, c.x - 1.9f64, y - 0.035f64, c.x - 1.55f64, y + 0.035f64, 15.6f64, high, WALL)
+        block(p, c.x + 1.55f64, y - 0.035f64, c.x + 1.9f64, y + 0.035f64, 15.6f64, high, WALL)
+    }
+    mast := circle(c, 0.13f64, 8usize)
+    slope(p, mast, 0.0f64, 16.75f64, -0.085f64, 20.3f64, ACCENT)
+    solid(p, circle(c, 0.34f64, 10usize), 16.75f64, 0.35f64, plain(ACCENT), ACCENT)
+    solid(p, circle(c, 0.2f64, 10usize), 18.1f64, 0.06f64, plain(ACCENT), ACCENT)
+    // plant on the wing of the podium
+    plant(p, 13.6f64, 3.0f64, 2.1f64, 0.35f64, 0.45f64, WALL, ROOF)
+    plant(p, 12.5f64, 2.75f64, 2.1f64, 0.35f64, 0.3f64, WALL, ROOF)
+    plant(p, 5.8f64, 9.4f64, 2.1f64, 0.4f64, 0.35f64, WALL, ROOF)
+}
+
+// Four masonry tiers with strong upright piers, under a stepped copper cap.
+func deco(p: edit[Pen]) {
+    c := v2(-10.3f64, 6.5f64)
+    var stone: Skin = masonry(WALL, TRIM, 0.13f64)
+    stone.pier = 0.3f64
+    stone.pier_depth = 0.14f64
+    stone.band = 0.22f64
+    stone.band_depth = 0.04f64
+    var base: Skin = stone
+    base.shop = 1.0f64
+    tiers := [
+        cruciform(c, 3.9f64, 3.6f64, 0.7f64), cruciform(c, 3.0f64, 2.75f64, 0.6f64),
+        cruciform(c, 2.2f64, 2.0f64, 0.5f64), cruciform(c, 1.45f64, 1.3f64, 0.35f64)
+    ]
+    rises := [3.9f64, 3.0f64, 2.4f64, 1.3f64]
+    var y: f64 = GROUND
+    for i in 0usize..4usize {
+        if i == 0usize { solid(p, tiers[i], y, rises[i], base, ROOF) } else { solid(p, tiers[i], y, rises[i], stone, ROOF) }
+        y = y + rises[i]
+        rim(p, tiers[i], 0.17f64, -0.12f64, y - 0.12f64, y + 0.2f64, TRIM)
+        // a finial on every outer corner
+        for k in 0usize..tiers[i].n {
+            if k % 3usize == 2usize { continue }
+            q := tiers[i].at[k]
+            block(p, q.x - 0.11f64, q.y - 0.11f64, q.x + 0.11f64, q.y + 0.11f64, y, 0.52f64, TRIM)
+        }
+    }
+    cap := rect(c.x - 0.95f64, c.y - 0.85f64, c.x + 0.95f64, c.y + 0.85f64)
+    for i in 0usize..4usize {
+        d := 0.2f64 * f64(i)
+        solid(p, offset(cap, -d), y + 0.3f64 * f64(i), 0.3f64, plain(ACCENT), ACCENT)
+    }
+    needle := circle(c, 0.16f64, 8usize)
+    slope(p, needle, 0.0f64, y + 1.2f64, -0.12f64, y + 2.7f64, ACCENT)
+    plant(p, -12.9f64, 9.1f64, 4.0f64, 0.3f64, 0.25f64, TRIM, ROOF)
+}
+
+// An L on the corner with a rounded prow, a mansard and a dome.
+func corner_block(p: edit[Pen]) {
+    corners := [
+        v2(-6.6f64, -10.2f64), v2(-6.6f64, -6.3f64), v2(-9.5f64, -6.3f64),
+        v2(-10.6f64, -5.2f64), v2(-10.6f64, -1.2f64), v2(-14.2f64, -1.2f64)
+    ]
+    var plan: Ring = ring(corners)
+    prow := v2(-12.2f64, -8.2f64)
+    arc(plan, prow, 2.0f64, 180.0f64, 270.0f64, 7usize)
+    var stone: Skin = masonry(WALL, TRIM, 0.18f64)
+    stone.shop = 1.05f64
+    solid(p, plan, GROUND, 4.4f64, stone, ROOF)
+    eaves := GROUND + 4.4f64
+    rim(p, plan, 0.16f64, 0.0f64, GROUND + 1.0f64, GROUND + 1.14f64, TRIM)
+    cornice(p, plan, eaves, 0.24f64, TRIM)
+    slope(p, plan, -0.16f64, eaves, -0.62f64, eaves + 1.25f64, ROOF)
+    attic := offset(plan, -0.62f64)
+    solid(p, attic, eaves + 1.2f64, 0.07f64, plain(TRIM), TRIM)
+    rim(p, attic, 0.05f64, -0.05f64, eaves + 1.2f64, eaves + 1.36f64, ACCENT)
+    south := v2(0.0f64, -1.0f64)
+    west := v2(-1.0f64, 0.0f64)
+    for i in 0usize..4usize {
+        dormer(p, v2(-10.6f64 + 1.05f64 * f64(i), -9.95f64), south, eaves + 0.2f64, 0.5f64, 0.68f64, 0.6f64, TRIM, GLASS)
+        dormer(p, v2(-13.95f64, -6.6f64 + 1.4f64 * f64(i)), west, eaves + 0.2f64, 0.5f64, 0.68f64, 0.6f64, TRIM, GLASS)
+    }
+    dormer(p, v2(-10.85f64, -3.9f64), v2(1.0f64, 0.0f64), eaves + 0.2f64, 0.5f64, 0.68f64, 0.6f64, TRIM, GLASS)
+    dormer(p, v2(-10.85f64, -2.5f64), v2(1.0f64, 0.0f64), eaves + 0.2f64, 0.5f64, 0.68f64, 0.6f64, TRIM, GLASS)
+    // the dome over the prow
+    drum := circle(prow, 1.55f64, 16usize)
+    var windows: Skin = masonry(WALL, TRIM, 0.3f64)
+    windows.storey = 1.3f64
+    windows.pier = 0.16f64
+    solid(p, drum, eaves, 1.5f64, windows, ROOF)
+    rim(p, drum, 0.2f64, -0.1f64, eaves + 1.5f64, eaves + 1.64f64, TRIM)
+    var d: f64 = 0.0f64
+    var y: f64 = eaves + 1.6f64
+    for i in 1usize..6usize {
+        q := linalg.sin_cos(linalg.radians(15.0f64 * f64(i)))
+        d1 := -1.5f64 * (1.0f64 - q.cos)
+        y1 := eaves + 1.6f64 + 1.35f64 * q.sin
+        slope(p, drum, d, y, d1, y1, ACCENT)
+        d = d1
+        y = y1
+    }
+    light := circle(prow, 0.34f64, 8usize)
+    solid(p, light, y - 0.1f64, 0.5f64, plain(LAMP), TRIM)
+    slope(p, light, 0.07f64, y + 0.4f64, -0.3f64, y + 0.95f64, ACCENT)
+    tank(p, v2(-8.1f64, -8.2f64), eaves + 1.27f64, 0.42f64, TRIM, ACCENT)
+    plant(p, -12.4f64, -3.0f64, eaves + 1.27f64, 0.3f64, 0.4f64, TRIM, ROOF)
+}
+
+// A brick U around an entrance court, open to the south.
+func brick_court(p: edit[Pen]) {
+    corners := [
+        v2(-4.4f64, -10.2f64), v2(-1.5f64, -10.2f64), v2(-1.5f64, -6.4f64), v2(1.7f64, -6.4f64),
+        v2(1.7f64, -10.2f64), v2(4.6f64, -10.2f64), v2(4.6f64, -3.3f64), v2(-4.4f64, -3.3f64)
+    ]
+    plan := ring(corners)
+    var brick: Skin = masonry(WALL, WALL, 0.2f64)
+    brick.pier = 0.3f64
+    solid(p, plan, GROUND, 5.3f64, brick, ROOF)
+    top := GROUND + 5.3f64
+    rim(p, plan, 0.12f64, 0.0f64, GROUND, GROUND + 0.16f64, TRIM)
+    rim(p, plan, 0.13f64, 0.0f64, GROUND + 1.3f64, GROUND + 1.4f64, TRIM)
+    rim(p, plan, 0.13f64, 0.0f64, top - 1.35f64, top - 1.27f64, TRIM)
+    cornice(p, plan, top, 0.2f64, TRIM)
+    // a porch in the court
+    slab(p, rect(-0.6f64, -7.1f64, 0.8f64, -6.4f64), GROUND + 1.0f64, 0.12f64, TRIM)
+    for x in [-0.5f64, 0.7f64] { block(p, x - 0.06f64, -7.05f64, x + 0.06f64, -6.93f64, GROUND, 1.0f64, TRIM) }
+    block(p, -0.6f64, -7.2f64, 0.8f64, -6.4f64, GROUND, 0.1f64, TRIM)
+    // stair heads, a tank, skylights and a roof garden
+    for x in [-3.4f64, 3.6f64] {
+        block(p, x - 0.55f64, -5.0f64, x + 0.55f64, -3.9f64, top, 0.85f64, WALL)
+        slab(p, rect(x - 0.63f64, -5.08f64, x + 0.63f64, -3.82f64), top + 0.85f64, 0.08f64, TRIM)
+    }
+    tank(p, v2(3.3f64, -7.2f64), top, 0.55f64, ACCENT, TRIM)
+    for i in 0usize..3usize {
+        x := -1.3f64 + 1.05f64 * f64(i)
+        gable(p, x, -5.6f64, x + 0.7f64, -4.3f64, top, 0.32f64, 0.02f64, GLASS, TRIM)
+    }
+    for i in 0usize..3usize {
+        y := -9.2f64 + 1.0f64 * f64(i)
+        block(p, -3.9f64, y, -2.1f64, y + 0.3f64, top, 0.22f64, ACCENT)
+        tree(p, v2(-3.5f64 + 0.5f64 * f64(i), y + 0.15f64), top + 0.1f64, 0.24f64, i == 1usize)
+    }
+}
+
+// A quarter ring of terraces. Every floor is a slab of its own.
+func crescent(p: edit[Pen]) {
+    c := v2(6.7f64, -2.7f64)
+    var plan: Ring = zero()
+    arc(plan, c, 7.1f64, -90.0f64, 5.0f64, 12usize)
+    arc(plan, c, 4.5f64, 5.0f64, -90.0f64, 12usize)
+    var glass: Skin = curtain(TRIM, TRIM)
+    glass.bay = 0.62f64
+    glass.pier = 0.08f64
+    glass.pier_depth = 0.05f64
+    glass.storey = 0.8f64
+    glass.band = 0.0f64
+    glass.lit = 0.14f64
+    for i in 0usize..6usize {
+        y := GROUND + 0.8f64 * f64(i)
+        solid(p, plan, y, 0.8f64, glass, ROOF)
+        slab(p, offset(plan, 0.3f64), y + 0.68f64, 0.12f64, WALL)
+        if i < 5usize { rim(p, plan, 0.3f64, 0.25f64, y + 0.8f64, y + 1.02f64, WALL) }
+    }
+    top := GROUND + 4.8f64
+    rim(p, plan, 0.3f64, 0.2f64, top, top + 0.16f64, WALL)
+    // a set-back attic under a thin roof
+    attic := offset(plan, -0.7f64)
+    solid(p, attic, top, 0.75f64, glass, ROOF)
+    slab(p, offset(attic, 0.22f64), top + 0.75f64, 0.09f64, ACCENT)
+    for i in 0usize..8usize {
+        q := linalg.sin_cos(linalg.radians(-84.0f64 + 12.0f64 * f64(i)))
+        r := 6.85f64
+        tree(p, v2(c.x + r * q.cos, c.y + r * q.sin), top, 0.2f64, i % 3usize == 0usize)
+    }
+}
+
+// Five narrow houses, none quite like its neighbor.
+func row(p: edit[Pen]) {
+    wide := 1.86f64
+    heights := [3.3f64, 2.75f64, 3.6f64, 3.0f64, 3.35f64]
+    walls := [WALL, ACCENT, TRIM, WALL, ACCENT]
+    for i in 0usize..5usize {
+        x0 := -5.6f64 + wide * f64(i)
+        x1 := x0 + wide
+        south := 6.7f64 + 0.14f64 * f64(i % 2usize)
+        h := heights[i]
+        var skin: Skin = masonry(walls[i], TRIM, 0.28f64)
+        skin.bay = 0.6f64
+        skin.storey = 0.8f64
+        skin.band = 0.3f64
+        house := rect(x0, south, x1, 10.2f64)
+        solid(p, house, GROUND, h, skin, ROOF)
+        top := GROUND + h
+        rim(p, house, 0.1f64, -0.05f64, top - 0.08f64, top + 0.04f64, TRIM)
+        if i == 2usize {
+            // a flat one, with a garden on top
+            cornice(p, house, top, 0.14f64, TRIM)
+            block(p, x0 + 0.4f64, 8.6f64, x1 - 0.4f64, 9.6f64, top, 0.6f64, TRIM)
+            tree(p, v2(x0 + 0.6f64, 7.4f64), top, 0.26f64, false)
+            tree(p, v2(x0 + 1.25f64, 7.9f64), top, 0.22f64, true)
+        } else {
+            gable(p, x0, south, x1, 10.2f64, top, 0.95f64, 0.06f64, ROOF, walls[i])
+            stack := x0 + 0.36f64
+            block(p, stack - 0.13f64, 8.9f64, stack + 0.13f64, 9.3f64, top + 0.1f64, 1.05f64, walls[i])
+            block(p, stack - 0.17f64, 8.86f64, stack + 0.17f64, 9.34f64, top + 1.15f64, 0.08f64, TRIM)
+        }
+        // steps and a hood at the door
+        block(p, x0 + 0.25f64, south - 0.45f64, x0 + 0.85f64, south, GROUND, 0.13f64, TRIM)
+        slab(p, rect(x0 + 0.2f64, south - 0.3f64, x0 + 0.9f64, south), GROUND + 0.84f64, 0.07f64, TRIM)
+    }
+}
+
+// A glass chevron in the garden under a roof that sails out over it.
+func pavilion(p: edit[Pen]) {
+    corners := [
+        v2(-4.2f64, 1.9f64), v2(-0.4f64, 0.9f64), v2(3.0f64, 2.6f64),
+        v2(2.5f64, 4.3f64), v2(-0.5f64, 3.0f64), v2(-4.0f64, 3.8f64)
+    ]
+    plan := ring(corners)
+    var glass: Skin = curtain(TRIM, TRIM)
+    glass.bay = 0.5f64
+    glass.pier = 0.07f64
+    glass.pier_depth = 0.06f64
+    glass.storey = 1.15f64
+    glass.band = 0.07f64
+    glass.lit = 0.5f64
+    slab(p, offset(plan, 0.55f64), GROUND, 0.08f64, WALL)
+    solid(p, plan, GROUND + 0.08f64, 1.15f64, glass, ROOF)
+    slab(p, offset(plan, 0.45f64), GROUND + 1.23f64, 0.14f64, WALL)
+    rim(p, plan, -0.15f64, -0.3f64, GROUND + 1.37f64, GROUND + 1.5f64, ACCENT)
+    solid(p, offset(plan, -0.32f64), GROUND + 1.37f64, 0.07f64, plain(ROOF), ROOF)
+    for i in 0usize..plan.n {
+        q := offset(plan, 0.36f64).at[i]
+        block(p, q.x - 0.04f64, q.y - 0.04f64, q.x + 0.04f64, q.y + 0.04f64, GROUND + 0.08f64, 1.15f64, ACCENT)
+    }
+}
+
+// A tree is an instance of the crown in main.kern. Here it only takes its
+// place in the list, and throws an eight-sided shadow.
+func tree(p: edit[Pen], at: linalg.Vec2, base: f64, radius: f64, golden: bool) {
+    if !p.collecting { return }
+    if p.trees == MAX_TREES {
+        p.failed = true
+        return
+    }
+    middle := stand(at, base + 1.9f64 * radius)
+    p.tree[p.trees] = Tree { at: middle, radius: radius, golden: golden }
+    p.trees = p.trees + 1usize
+    var disc: [8]geometry.Vec3 = zero()
+    for i in 0usize..8usize {
+        q := linalg.sin_cos(0.25f64 * math.pi * f64(i))
+        disc[i] = middle.add(p.across.scale(radius * q.cos)).add(p.along.scale(radius * q.sin))
+    }
+    cast(p, disc)
+}

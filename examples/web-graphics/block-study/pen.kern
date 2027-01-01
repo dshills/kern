@@ -1,0 +1,318 @@
+// The pen: draws flat faces into one mesh, with exact sun shadows.
+//
+// The host has no shadow maps, so the shadows here are geometry. The city is
+// drawn several times. The first time the pen only collects the sunlit faces
+// of the large solids, as casters. After that, every sunlit face it draws is
+// compared with them: a caster is clipped to the space in front of the face,
+// projected along the sun and clipped to the face's outline. What is left is
+// drawn just above the face with the same material, and with a normal turned
+// square to the sun. It loses the sun and keeps the sky, and it follows the
+// building when a pick changes its colors.
+module blockstudy
+
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+
+const MAX_CASTERS: usize = 6144usize
+const MAX_VERTICES: usize = 131072usize
+const MAX_INDICES: usize = 196608usize
+const MAX_TREES: usize = 96usize
+const MAX_RING: usize = 32usize
+
+// Lifts a shadow off its face, and keeps a face out of its own shadow.
+const LIFT: f64 = 0.005f64
+const CLEAR: f64 = 0.004f64
+
+// A footprint, counter-clockwise seen from above, x to the east and y to the
+// north. Plan point (x, y) at height h is at (x, h, -y) in the scene.
+struct Ring { n: usize; at: [32]linalg.Vec2 }
+
+// A caster in sun space: x and y across the light, z toward the sun.
+struct Caster {
+    n: usize
+    at: [8]geometry.Vec3
+    x0: f64; x1: f64; y0: f64; y1: f64; top: f64
+}
+
+struct Polygon { n: usize; at: [16]geometry.Vec3 }
+
+struct Tree { at: geometry.Vec3; radius: f64; golden: bool }
+
+struct Pen {
+    sun: geometry.Vec3    // toward the sun
+    across: geometry.Vec3
+    along: geometry.Vec3
+    collecting: bool      // the first pass
+    casts: bool           // whether what is drawn now throws shadows
+    part: u32             // the one material of this pass
+    walls: i64            // numbers the walls, as a seed for their windows
+    failed: bool          // something did not fit, or had no valid shape
+    casters: usize
+    vertices: usize
+    indices: usize
+    trees: usize
+    tree: [96]Tree
+    caster: [6144]Caster
+    vertex: [131072]scene.Vertex
+    index: [196608]u32
+    // storage for std/extrude
+    work: [32]linalg.Vec2
+    scratch: [96]u32
+    solid: [192]scene.Vertex
+    uv: [192]scene.Vec2
+    facet: [384]u32
+}
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+func v2(x: f64, y: f64) -> linalg.Vec2 { return linalg.vec2(x, y) }
+func narrow(v: geometry.Vec3) -> scene.Vec3 { return scene.xyz(f32(v.x), f32(v.y), f32(v.z)) }
+func widen(v: scene.Vec3) -> geometry.Vec3 { return v3(f64(v.x), f64(v.y), f64(v.z)) }
+func stand(p: linalg.Vec2, h: f64) -> geometry.Vec3 { return v3(p.x, h, -p.y) }
+
+func unit_or(v: geometry.Vec3, other: geometry.Vec3) -> geometry.Vec3 {
+    match v.normalized() {
+        Some(u) => return u
+        None => return other
+    }
+}
+
+func aim_sun(p: edit[Pen], toward: geometry.Vec3) {
+    up := v3(0.0f64, 1.0f64, 0.0f64)
+    p.sun = unit_or(toward, up)
+    p.across = unit_or(up.cross(p.sun), v3(1.0f64, 0.0f64, 0.0f64))
+    p.along = p.sun.cross(p.across)
+}
+
+// Start a pass over the city, or over one building of it.
+func begin(p: edit[Pen], part: u32) {
+    p.part = part
+    p.walls = 0i64
+    p.casts = true
+    p.vertices = 0usize
+    p.indices = 0usize
+}
+
+func wants(p: view[Pen], part: u32) -> bool { return p.collecting || part == p.part }
+
+func sun_space(p: view[Pen], v: geometry.Vec3) -> geometry.Vec3 {
+    return v3(v.dot(p.across), v.dot(p.along), v.dot(p.sun))
+}
+
+// The normal of a face in shadow: the sun's share removed, and a little more.
+func shaded_normal(p: view[Pen], n: geometry.Vec3) -> geometry.Vec3 {
+    return unit_or(n.subtract(p.sun.scale(n.dot(p.sun) + 0.01f64)), p.along)
+}
+
+// Twice the area in x and y, positive if counter-clockwise.
+func spread(g: view[Polygon]) -> f64 {
+    var sum: f64 = 0.0f64
+    for i in 0usize..g.n {
+        a := g.at[i]
+        b := g.at[(i + 1usize) % g.n]
+        sum = sum + a.x * b.y - a.y * b.x
+    }
+    return sum
+}
+
+// Keep the side of a plane where n . v >= limit (Sutherland and Hodgman).
+// Each clip of a convex polygon adds at most one corner: 8 for a caster, one
+// for the plane of the face and four for its edges leave room in 16.
+func keep(g: edit[Polygon], n: geometry.Vec3, limit: f64) {
+    if g.n == 0usize { return }
+    var cut: Polygon = zero()
+    var a: geometry.Vec3 = g.at[g.n - 1usize]
+    var da: f64 = a.dot(n) - limit
+    for i in 0usize..g.n {
+        b := g.at[i]
+        db := b.dot(n) - limit
+        if (da >= 0.0f64) != (db >= 0.0f64) && cut.n < 16usize {
+            cut.at[cut.n] = a.add(b.subtract(a).scale(da / (da - db)))
+            cut.n = cut.n + 1usize
+        }
+        if db >= 0.0f64 && cut.n < 16usize {
+            cut.at[cut.n] = b
+            cut.n = cut.n + 1usize
+        }
+        a = b
+        da = db
+    }
+    g.n = cut.n
+    for i in 0usize..cut.n { g.at[i] = cut.at[i] }
+}
+
+func cast(p: edit[Pen], corners: view[]geometry.Vec3) {
+    if p.casters == MAX_CASTERS || len(corners) > 8usize {
+        p.failed = true
+        return
+    }
+    var c: Caster = zero()
+    c.n = len(corners)
+    for i in 0usize..c.n {
+        s := sun_space(p, corners[i])
+        c.at[i] = s
+        if i == 0usize || s.x < c.x0 { c.x0 = s.x }
+        if i == 0usize || s.x > c.x1 { c.x1 = s.x }
+        if i == 0usize || s.y < c.y0 { c.y0 = s.y }
+        if i == 0usize || s.y > c.y1 { c.y1 = s.y }
+        if i == 0usize || s.z > c.top { c.top = s.z }
+    }
+    p.caster[p.casters] = c
+    p.casters = p.casters + 1usize
+}
+
+func put(p: edit[Pen], at: geometry.Vec3, n: geometry.Vec3) {
+    p.vertex[p.vertices] = scene.vertex(narrow(at), narrow(n))
+    p.vertices = p.vertices + 1usize
+}
+
+// Triangles for a convex polygon whose n corners were just put.
+func fan(p: edit[Pen], n: usize) {
+    first := p.vertices - n
+    for i in 2usize..n {
+        p.index[p.indices] = u32(first)
+        p.index[p.indices + 1usize] = u32(first + i - 1usize)
+        p.index[p.indices + 2usize] = u32(first + i)
+        p.indices = p.indices + 3usize
+    }
+}
+
+func fits(p: edit[Pen], n: usize) -> bool {
+    if p.vertices + n <= MAX_VERTICES && p.indices + 3usize * n <= MAX_INDICES { return true }
+    p.failed = true
+    return false
+}
+
+// A convex face of 3 or 4 corners, counter-clockwise seen from outside. n is
+// its true normal. The light falls on it as if its first two corners had the
+// normal low and the others high.
+func glazed(p: edit[Pen], corners: view[]geometry.Vec3, n: geometry.Vec3, low: geometry.Vec3, high: geometry.Vec3, part: u32) {
+    if !wants(p, part) { return }
+    facing := n.dot(p.sun)
+    if p.collecting {
+        if p.casts && facing > 0.001f64 { cast(p, corners) }
+        return
+    }
+    count := len(corners)
+    if !fits(p, count) { return }
+    for i in 0usize..count {
+        if i < 2usize { put(p, corners[i], low) } else { put(p, corners[i], high) }
+    }
+    fan(p, count)
+    if facing > 0.01f64 { shade(p, corners, n, unit_or(low.add(high), n)) }
+}
+
+func face(p: edit[Pen], corners: view[]geometry.Vec3, part: u32) {
+    if !wants(p, part) { return }
+    n := corners[1usize].subtract(corners[0usize]).cross(corners[2usize].subtract(corners[0usize]))
+    match n.normalized() {
+        Some(u) => glazed(p, corners, u, u, u, part)
+        None => { p.failed = true }
+    }
+}
+
+func quad(p: edit[Pen], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3, d: geometry.Vec3, part: u32) {
+    corners := [a, b, c, d]
+    face(p, corners, part)
+}
+
+func triangle(p: edit[Pen], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3, part: u32) {
+    corners := [a, b, c]
+    face(p, corners, part)
+}
+
+// A quad already in shadow, so that nothing else can shade it.
+func dark(p: edit[Pen], a: geometry.Vec3, b: geometry.Vec3, c: geometry.Vec3, d: geometry.Vec3, n: geometry.Vec3, part: u32) {
+    if p.collecting || part != p.part || !fits(p, 4usize) { return }
+    m := shaded_normal(p, n)
+    for v in [a, b, c, d] { put(p, v, m) }
+    fan(p, 4usize)
+}
+
+// Lay the shadows of all casters on the face that was just drawn.
+func shade(p: edit[Pen], corners: view[]geometry.Vec3, n: geometry.Vec3, look: geometry.Vec3) {
+    count := len(corners)
+    face_v := p.vertices - count
+    face_i := p.indices
+    dim := shaded_normal(p, look)
+    m := sun_space(p, n)
+    var floor: Polygon = zero()
+    floor.n = count
+    var x0: f64 = 0.0f64
+    var x1: f64 = 0.0f64
+    var y0: f64 = 0.0f64
+    var y1: f64 = 0.0f64
+    var low: f64 = 0.0f64
+    for i in 0usize..count {
+        s := sun_space(p, corners[i])
+        floor.at[i] = s
+        if i == 0usize || s.x < x0 { x0 = s.x }
+        if i == 0usize || s.x > x1 { x1 = s.x }
+        if i == 0usize || s.y < y0 { y0 = s.y }
+        if i == 0usize || s.y > y1 { y1 = s.y }
+        if i == 0usize || s.z < low { low = s.z }
+    }
+    whole := spread(floor)
+    plane := floor.at[0usize].dot(m)
+    for k in 0usize..p.casters {
+        if p.caster[k].top <= low || p.caster[k].x0 >= x1 || p.caster[k].x1 <= x0 || p.caster[k].y0 >= y1 || p.caster[k].y1 <= y0 { continue }
+        var g: Polygon = zero()
+        g.n = p.caster[k].n
+        for i in 0usize..g.n { g.at[i] = p.caster[k].at[i] }
+        keep(g, m, plane + CLEAR)
+        for i in 0usize..count {
+            a := floor.at[i]
+            b := floor.at[(i + 1usize) % count]
+            inward := v3(a.y - b.y, b.x - a.x, 0.0f64)
+            keep(g, inward, inward.dot(a))
+        }
+        if g.n < 3usize { continue }
+        size := spread(g)
+        if size < 0.00002f64 { continue }
+        if size > 0.999f64 * whole {
+            // All of it is dark: drop the shadows and turn the face itself.
+            for i in 0usize..count { p.vertex[face_v + i].normal = narrow(dim) }
+            p.vertices = face_v + count
+            p.indices = face_i
+            return
+        }
+        if !fits(p, g.n) { return }
+        for i in 0usize..g.n {
+            // back onto the face, along the sun
+            c := g.at[i]
+            depth := (plane - c.x * m.x - c.y * m.y) / m.z
+            at := p.across.scale(c.x).add(p.along.scale(c.y)).add(p.sun.scale(depth))
+            put(p, at.add(n.scale(LIFT)), dim)
+        }
+        fan(p, g.n)
+    }
+}
+
+// Whether a caster stands well clear between a point and the sun.
+func hidden(p: view[Pen], at: geometry.Vec3) -> bool {
+    s := sun_space(p, at)
+    for k in 0usize..p.casters {
+        if p.caster[k].top <= s.z || p.caster[k].x0 >= s.x || p.caster[k].x1 <= s.x || p.caster[k].y0 >= s.y || p.caster[k].y1 <= s.y { continue }
+        n := p.caster[k].n
+        a := p.caster[k].at[0usize]
+        normal := p.caster[k].at[1usize].subtract(a).cross(p.caster[k].at[2usize].subtract(a))
+        height := a.z - ((s.x - a.x) * normal.x + (s.y - a.y) * normal.y) / normal.z
+        if height < s.z + 0.05f64 { continue }
+        var inside: bool = true
+        for i in 0usize..n {
+            b := p.caster[k].at[i]
+            c := p.caster[k].at[(i + 1usize) % n]
+            if (c.x - b.x) * (s.y - b.y) - (c.y - b.y) * (s.x - b.x) < 0.0f64 { inside = false }
+        }
+        if inside { return true }
+    }
+    return false
+}
+
+// Send what this pass has drawn. Returns false if that was nothing.
+func send(s: edit[scene.Writer], p: view[Pen], id: scene.Geometry) -> Result[bool, scene.Error] {
+    if p.failed { return Err(scene.Error.Application) }
+    if p.indices == 0usize { return Ok(false) }
+    s.indexed(id, p.vertex[:p.vertices], p.index[:p.indices])?
+    return Ok(true)
+}

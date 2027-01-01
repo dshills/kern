@@ -1,0 +1,281 @@
+// Block Study: an architect's model of a city block in late sun. Tap a
+// building to bring it forward. See README.md.
+module blockstudy
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/noise"
+import "std/scene"
+
+const CAMERA: u32 = 1u32
+const SKYLIGHT: u32 = 2u32
+const SUN: u32 = 3u32
+const ZENITH: u32 = 4u32
+const BOUNCE: u32 = 5u32
+
+// Building b has materials, geometries and nodes at these plus 10 b, one for
+// each part. The ground and the trees come after the buildings.
+const MATERIALS: u32 = 100u32
+const GEOMETRIES: u32 = 200u32
+const NODES: u32 = 300u32
+const GROUND_IDS: u32 = 80u32
+const TREE_IDS: u32 = 400u32
+
+const MOOD_SECONDS: f32 = 0.45f32
+
+struct State {
+    pen: Pen
+    flight: Flight
+    chosen: u32          // a building plus one, or 0
+    mood: [7]f32         // 1 brought forward, 0 as built, -1 set back
+}
+
+struct Finish { tint: scene.Vec3; roughness: f32; metalness: f32 }
+func finish(r: f32, g: f32, b: f32, roughness: f32) -> Finish {
+    return Finish { tint: scene.rgb(r, g, b), roughness: roughness, metalness: 0.0f32 }
+}
+
+// Colors are linear. Parts are in the order wall, trim, glass, lamp, roof,
+// accent.
+func as_built(b: usize, part: u32) -> Finish {
+    if part == LAMP { return finish(1.0f32, 0.62f32, 0.24f32, 0.6f32) }
+    if b == TOWER {
+        if part == WALL { return finish(0.50f32, 0.44f32, 0.36f32, 0.4f32) }
+        if part == TRIM { return finish(0.66f32, 0.58f32, 0.47f32, 0.85f32) }
+        if part == GLASS { return finish(0.055f32, 0.15f32, 0.19f32, 0.14f32) }
+        if part == ROOF { return finish(0.30f32, 0.28f32, 0.25f32, 0.9f32) }
+        return finish(0.62f32, 0.37f32, 0.13f32, 0.35f32)
+    }
+    if b == DECO {
+        if part == WALL { return finish(0.72f32, 0.57f32, 0.39f32, 0.9f32) }
+        if part == TRIM { return finish(0.80f32, 0.69f32, 0.52f32, 0.85f32) }
+        if part == GLASS { return finish(0.05f32, 0.075f32, 0.085f32, 0.2f32) }
+        if part == ROOF { return finish(0.34f32, 0.29f32, 0.23f32, 0.95f32) }
+        return finish(0.13f32, 0.36f32, 0.29f32, 0.6f32)
+    }
+    if b == CORNER {
+        if part == WALL { return finish(0.77f32, 0.66f32, 0.50f32, 0.9f32) }
+        if part == TRIM { return finish(0.85f32, 0.77f32, 0.64f32, 0.85f32) }
+        if part == GLASS { return finish(0.05f32, 0.085f32, 0.10f32, 0.2f32) }
+        if part == ROOF { return finish(0.085f32, 0.115f32, 0.14f32, 0.7f32) }
+        return finish(0.15f32, 0.39f32, 0.31f32, 0.55f32)
+    }
+    if b == COURT {
+        if part == WALL { return finish(0.42f32, 0.115f32, 0.06f32, 0.95f32) }
+        if part == TRIM { return finish(0.78f32, 0.68f32, 0.53f32, 0.85f32) }
+        if part == GLASS { return finish(0.05f32, 0.08f32, 0.095f32, 0.2f32) }
+        if part == ROOF { return finish(0.27f32, 0.23f32, 0.19f32, 0.95f32) }
+        return finish(0.34f32, 0.17f32, 0.075f32, 0.9f32)
+    }
+    if b == CRESCENT {
+        if part == WALL { return finish(0.84f32, 0.80f32, 0.72f32, 0.7f32) }
+        if part == TRIM { return finish(0.33f32, 0.19f32, 0.10f32, 0.7f32) }
+        if part == GLASS { return finish(0.05f32, 0.12f32, 0.14f32, 0.15f32) }
+        if part == ROOF { return finish(0.45f32, 0.38f32, 0.29f32, 0.9f32) }
+        return finish(0.40f32, 0.22f32, 0.11f32, 0.7f32)
+    }
+    if b == ROW {
+        if part == WALL { return finish(0.60f32, 0.25f32, 0.12f32, 0.95f32) }
+        if part == TRIM { return finish(0.82f32, 0.74f32, 0.60f32, 0.85f32) }
+        if part == GLASS { return finish(0.05f32, 0.08f32, 0.095f32, 0.2f32) }
+        if part == ROOF { return finish(0.10f32, 0.09f32, 0.10f32, 0.85f32) }
+        return finish(0.68f32, 0.45f32, 0.19f32, 0.95f32)
+    }
+    if part == WALL { return finish(0.80f32, 0.74f32, 0.64f32, 0.8f32) }
+    if part == TRIM { return finish(0.09f32, 0.085f32, 0.08f32, 0.5f32) }
+    if part == GLASS { return finish(0.07f32, 0.17f32, 0.18f32, 0.12f32) }
+    if part == ROOF { return finish(0.16f32, 0.25f32, 0.07f32, 1.0f32) }
+    return finish(0.42f32, 0.24f32, 0.12f32, 0.6f32)
+}
+
+func ground_finish(part: u32) -> Finish {
+    if part == ASPHALT { return finish(0.088f32, 0.090f32, 0.096f32, 0.95f32) }
+    if part == PAVING { return finish(0.47f32, 0.42f32, 0.35f32, 0.95f32) }
+    if part == LAWN { return finish(0.13f32, 0.23f32, 0.055f32, 1.0f32) }
+    if part == PAINT { return finish(0.74f32, 0.70f32, 0.62f32, 0.9f32) }
+    if part == WATER { return finish(0.045f32, 0.20f32, 0.24f32, 0.08f32) }
+    if part == IRON { return finish(0.035f32, 0.038f32, 0.042f32, 0.6f32) }
+    if part == TIMBER { return finish(0.16f32, 0.075f32, 0.035f32, 0.6f32) }
+    if part == RED_CAR { return finish(0.55f32, 0.085f32, 0.035f32, 0.3f32) }
+    if part == PALE_CAR { return finish(0.66f32, 0.60f32, 0.49f32, 0.3f32) }
+    if part == STREET_LAMP { return finish(1.0f32, 0.78f32, 0.45f32, 0.6f32) }
+    return finish(0.72f32, 0.44f32, 0.15f32, 0.3f32)
+}
+
+func mix(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t }
+func toward(f: Finish, tint: scene.Vec3, t: f32) -> Finish {
+    return Finish {
+        tint: scene.rgb(mix(f.tint.x, tint.x, t), mix(f.tint.y, tint.y, t), mix(f.tint.z, tint.z, t)),
+        roughness: f.roughness, metalness: f.metalness
+    }
+}
+
+// A building brought forward glows like brass. One set back turns to
+// plaster, as if nobody had painted it yet.
+func in_mood(b: usize, part: u32, mood: f32) -> Finish {
+    f := as_built(b, part)
+    if mood >= 0.0f32 {
+        if part == GLASS { return toward(f, scene.rgb(0.55f32, 0.24f32, 0.045f32), 0.75f32 * mood) }
+        if part == LAMP { return toward(f, scene.rgb(1.0f32, 0.86f32, 0.55f32), mood) }
+        return toward(f, scene.rgb(1.0f32, 0.50f32, 0.11f32), 0.62f32 * mood)
+    }
+    if part == GLASS || part == LAMP { return toward(f, scene.rgb(0.30f32, 0.31f32, 0.32f32), -0.85f32 * mood) }
+    return toward(f, scene.rgb(0.60f32, 0.58f32, 0.55f32), -0.85f32 * mood)
+}
+
+func paint(s: edit[scene.Writer], b: usize, mood: f32) -> Result[(), scene.Error] {
+    for part in 0u32..PARTS {
+        f := in_mood(b, part, mood)
+        s.standard(scene.material(MATERIALS + 10u32 * u32(b) + part), f.tint, f.roughness, f.metalness)?
+    }
+    return Ok(())
+}
+
+// ---- setup ----
+
+// A crown is a rough ball with flat facets. Trees are instances of it, so a
+// tree in the shadow of a building needs a second crown that never saw sun.
+func crown(s: edit[scene.Writer], p: view[Pen], id: scene.Geometry, sunny: bool) -> Result[(), scene.Error] {
+    var vertices: [288]scene.Vertex = zero()
+    var indices: [288]u32 = zero()
+    var n: usize = 0usize
+    for i in 0usize..6usize {
+        for j in 0usize..8usize {
+            patch := [knob(i, j), knob(i + 1usize, j), knob(i + 1usize, j + 1usize), knob(i, j + 1usize)]
+            for t in [[0usize, 1usize, 2usize], [0usize, 2usize, 3usize]] {
+                a := patch[t[0usize]]
+                b := patch[t[1usize]]
+                c := patch[t[2usize]]
+                // triangles at the poles have no area
+                match b.subtract(a).cross(c.subtract(a)).normalized() {
+                    Some(m) => {
+                        var normal: geometry.Vec3 = m
+                        if !sunny && m.dot(p.sun) > 0.0f64 { normal = shaded_normal(p, m) }
+                        for v in [a, b, c] {
+                            vertices[n] = scene.vertex(narrow(v), narrow(normal))
+                            indices[n] = u32(n)
+                            n = n + 1usize
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    return s.indexed(id, vertices[:n], indices[:n])
+}
+
+func knob(i: usize, j: usize) -> geometry.Vec3 {
+    if i == 0usize { return v3(0.0f64, 1.02f64, 0.0f64) }
+    if i == 6usize { return v3(0.0f64, -0.86f64, 0.0f64) }
+    side := linalg.sin_cos(2.0f64 * math.pi * (f64(j % 8usize) + 0.5f64 * f64(i % 2usize)) / 8.0f64)
+    down := linalg.sin_cos(math.pi * f64(i) / 6.0f64)
+    r := 0.84f64 + 0.26f64 * noise.lattice_2d(5u64, i64(i), i64(j % 8usize))
+    return v3(r * down.sin * side.sin, r * down.cos, r * down.sin * side.cos)
+}
+
+func plant_trees(s: edit[scene.Writer], p: view[Pen]) -> Result[(), scene.Error] {
+    s.standard(scene.material(TREE_IDS), scene.rgb(0.15f32, 0.24f32, 0.055f32), 1.0f32, 0.0f32)?
+    s.standard(scene.material(TREE_IDS + 1u32), scene.rgb(0.62f32, 0.27f32, 0.035f32), 1.0f32, 0.0f32)?
+    crown(s, p, scene.geometry(TREE_IDS + 2u32), true)?
+    crown(s, p, scene.geometry(TREE_IDS + 3u32), false)?
+    for kind in 0u32..4u32 {
+        golden := kind % 2u32 == 1u32
+        shady := kind >= 2u32
+        var at: [96]scene.Matrix = zero()
+        var n: usize = 0usize
+        for i in 0usize..p.trees {
+            t := p.tree[i]
+            if t.golden != golden || hidden(p, t.at) != shady { continue }
+            size := scene.xyz(f32(t.radius), f32(1.12f64 * t.radius), f32(t.radius))
+            at[n] = scene.matrix(scene.trs(narrow(t.at), scene.identity_rotation(), size))
+            n = n + 1usize
+        }
+        if n == 0usize { continue }
+        s.instances(scene.node(TREE_IDS + 4u32 + kind), scene.root(), scene.geometry(TREE_IDS + 2u32 + kind / 2u32), scene.material(TREE_IDS + kind % 2u32), at[:n])?
+    }
+    return Ok(())
+}
+
+func build(s: edit[scene.Writer], p: edit[Pen]) -> Result[(), scene.Error] {
+    p.collecting = true
+    begin(p, 0u32)
+    ground(p)
+    for b in 0usize..BUILDINGS { building(p, b) }
+    p.collecting = false
+
+    for part in 0u32..GROUND_PARTS {
+        id := GROUND_IDS + part
+        f := ground_finish(part)
+        s.standard(scene.material(MATERIALS + id), f.tint, f.roughness, f.metalness)?
+        begin(p, part)
+        ground(p)
+        if send(s, p, scene.geometry(GEOMETRIES + id))? {
+            s.mesh(scene.node(NODES + id), scene.root(), scene.geometry(GEOMETRIES + id), scene.material(MATERIALS + id))?
+        }
+    }
+    for b in 0usize..BUILDINGS {
+        paint(s, b, 0.0f32)?
+        for part in 0u32..PARTS {
+            id := 10u32 * u32(b) + part
+            begin(p, part)
+            building(p, b)
+            if send(s, p, scene.geometry(GEOMETRIES + id))? {
+                s.mesh(scene.node(NODES + id), scene.root(), scene.geometry(GEOMETRIES + id), scene.material(MATERIALS + id))?
+            }
+        }
+    }
+    return plant_trees(s, p)
+}
+
+func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    aim_sun(st.pen, v3(-0.60f64, 0.60f64, 0.53f64))
+    down := narrow(st.pen.sun.scale(-1.0f64))
+    s.ambient(scene.node(SKYLIGHT), scene.rgb(0.62f32, 0.72f32, 0.95f32), 0.85f32)?
+    s.directional(scene.node(SUN), scene.rgb(1.0f32, 0.80f32, 0.55f32), 3.9f32, down)?
+    s.directional(scene.node(ZENITH), scene.rgb(0.55f32, 0.74f32, 1.0f32), 0.75f32, scene.normalized(scene.xyz(-0.25f32, -1.0f32, 0.30f32)))?
+    s.directional(scene.node(BOUNCE), scene.rgb(1.0f32, 0.72f32, 0.50f32), 0.42f32, scene.normalized(scene.xyz(-0.7f32, 0.28f32, 0.6f32)))?
+    build(s, st.pen)?
+    prepare(st.flight)?
+    return send_camera(s, st.flight)
+}
+
+// ---- interaction ----
+
+func choose(st: edit[State], node: u32) {
+    var b: u32 = 0u32
+    if node >= NODES && node < NODES + GROUND_IDS { b = (node - NODES) / 10u32 + 1u32 }
+    // the chosen building again, the ground or the sky lets go
+    if b == st.chosen { b = 0u32 }
+    st.chosen = b
+}
+
+func settle(s: edit[scene.Writer], st: edit[State], delta: f32) -> Result[(), scene.Error] {
+    for b in 0usize..BUILDINGS {
+        var goal: f32 = 0.0f32
+        if st.chosen == u32(b) + 1u32 { goal = 1.0f32 } else if st.chosen != 0u32 { goal = -1.0f32 }
+        if st.mood[b] == goal { continue }
+        step := delta / MOOD_SECONDS
+        gap := goal - st.mood[b]
+        // while paused there is no time to take
+        if delta == 0.0f32 || math.abs_f32(gap) <= step { st.mood[b] = goal } else if gap > 0.0f32 { st.mood[b] = st.mood[b] + step } else { st.mood[b] = st.mood[b] - step }
+        paint(s, b, st.mood[b])?
+    }
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup { return setup(s, st) }
+    if frame.pick { choose(st, frame.pick_node) }
+    settle(s, st, frame.delta)?
+    if fly(st.flight, frame)? { return send_camera(s, st.flight) }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 16777216u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

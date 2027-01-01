@@ -1,0 +1,119 @@
+// The camera: a closed spline around the block, and how it gives way to the
+// visitor's hand.
+module blockstudy
+
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+import "std/spline"
+
+const LOOP_SECONDS: f64 = 64.0f64
+const HOLD_SECONDS: f64 = 2.5f64
+const RETURN_SECONDS: f64 = 3.5f64
+const GATHER_SECONDS: f64 = 1.5f64
+const STEPS: usize = 16usize
+
+struct Pose { eye: geometry.Vec3; target: geometry.Vec3 }
+
+struct Flight {
+    way: [9]geometry.Vec3
+    arcs: [145]f64
+    table: spline.ArcTable
+    distance: f64
+    shown: Pose      // where the camera was last seen
+    from: Pose       // where the way back starts
+    yielded: bool    // the visitor has moved the camera
+    hold: f64        // seconds before the flight takes it back
+    back: f64        // 0 to 1 along the way back
+    pace: f64        // 0 to 1, full speed
+}
+
+func prepare(f: edit[Flight]) -> Result[(), scene.Error] {
+    f.way = [
+        v3(-30.0f64, 25.0f64, 41.0f64),   // the whole model from the south-west
+        v3(-9.0f64, 12.0f64, 33.0f64),
+        v3(9.0f64, 6.5f64, 27.0f64),      // low along the south street
+        v3(27.0f64, 9.0f64, 19.0f64),
+        v3(37.0f64, 17.0f64, -5.0f64),    // up past the crescent
+        v3(24.0f64, 27.0f64, -30.0f64),
+        v3(-7.0f64, 25.0f64, -37.0f64),   // over the roofs from the north
+        v3(-33.0f64, 17.0f64, -21.0f64),
+        v3(-43.0f64, 18.0f64, 13.0f64)    // back along the west, into the light
+    ]
+    match spline.build_catmull_rom_arc_table_into(f.way, true, STEPS, f.arcs) {
+        Ok(t) => f.table = t
+        Err(e) => return Err(scene.Error.Application)
+    }
+    f.pace = 1.0f64
+    f.shown = pose(f)?
+    return Ok(())
+}
+
+// The eye moves along the spline at constant speed. The target drifts once
+// around the heart of the block in the same time.
+func pose(f: view[Flight]) -> Result[Pose, scene.Error] {
+    match spline.catmull_rom_path_sample_at_distance(f.way, true, f.table, f.arcs, f.distance) {
+        Ok(at) => {
+            q := linalg.sin_cos(2.0f64 * math.pi * f.distance / f.table.total_length)
+            return Ok(Pose { eye: at.position, target: v3(0.6f64 + 1.8f64 * q.sin, 4.6f64 + 0.6f64 * q.cos, 0.6f64 + 1.4f64 * q.cos) })
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+// The way back goes around the block, never through it: turn, distance and
+// height each ease on their own.
+func around(a: view[Pose], b: view[Pose], t: f64) -> Pose {
+    from := linalg.atan2_f64(a.eye.z, a.eye.x)
+    var turn: f64 = linalg.atan2_f64(b.eye.z, b.eye.x) - from
+    if turn > math.pi { turn = turn - 2.0f64 * math.pi }
+    if turn < -math.pi { turn = turn + 2.0f64 * math.pi }
+    q := linalg.sin_cos(from + t * turn)
+    far := math.lerp(v2(a.eye.x, a.eye.z).length(), v2(b.eye.x, b.eye.z).length(), t)
+    return Pose { eye: v3(far * q.cos, math.lerp(a.eye.y, b.eye.y, t), far * q.sin), target: linalg.vec3_lerp(a.target, b.target, t) }
+}
+
+// Advance by one frame. Returns whether the camera has to be sent.
+func fly(f: edit[Flight], frame: view[scene.Frame]) -> Result[bool, scene.Error] {
+    dt := f64(frame.delta)
+    now := Pose { eye: widen(frame.eye), target: widen(frame.target) }
+    moved := now.eye.subtract(f.shown.eye).length() + now.target.subtract(f.shown.target).length() > 0.02f64
+    if moved {
+        // The host has turned the camera for the visitor. Wait until it
+        // rests, or only for Play if the scene is paused.
+        f.shown = now
+        f.from = now
+        f.yielded = true
+        f.back = 0.0f64
+        f.hold = 0.0f64
+        if dt > 0.0f64 { f.hold = HOLD_SECONDS }
+        return Ok(false)
+    }
+    if dt == 0.0f64 { return Ok(false) }
+    if f.yielded {
+        if f.hold > 0.0f64 {
+            f.hold = f.hold - dt
+            return Ok(false)
+        }
+        f.back = math.min(1.0f64, f.back + dt / RETURN_SECONDS)
+        goal := pose(f)?
+        f.shown = around(f.from, goal, animation.smootherstep(f.back))
+        f.pace = 0.0f64
+        if f.back == 1.0f64 { f.yielded = false }
+        return Ok(true)
+    }
+    f.pace = math.min(1.0f64, f.pace + dt / GATHER_SECONDS)
+    speed := animation.smootherstep(f.pace) * f.table.total_length / LOOP_SECONDS
+    f.distance = spline.wrap_distance(f.distance + speed * dt, f.table.total_length)
+    f.shown = pose(f)?
+    return Ok(true)
+}
+
+func send_camera(s: edit[scene.Writer], f: edit[Flight]) -> Result[(), scene.Error] {
+    eye := narrow(f.shown.eye)
+    target := narrow(f.shown.target)
+    f.shown = Pose { eye: widen(eye), target: widen(target) }
+    return s.camera(scene.node(CAMERA), eye, target, 0.66f32, 0.5f32, 140.0f32)
+}
