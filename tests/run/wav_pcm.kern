@@ -401,9 +401,24 @@ func test_validation() {
     expect(is_length_overflow(wav.encoded_len(wav.Channels.Stereo, usize_max - 1usize)))
 }
 
+// Both size fields exceed one byte, with different low bytes.
+func test_multibyte_sizes() {
+    var samples: [129]i16 = zero()
+    samples[128usize] = -1234i16
+    var buf: [302]u8 = zero()
+    match wav.encode_mono(8000u32, samples, buf) {
+        Ok(n) => {
+            expect(n == len(buf))
+            verify_wav(buf, wav.Channels.Mono, 8000u32, samples)
+        }
+        Err(e) => expect(false)
+    }
+}
+
 func main() -> i32 {
     test_channels()
     test_vectors()
+    test_multibyte_sizes()
     test_validation()
     print_str("validation ok")
     println()

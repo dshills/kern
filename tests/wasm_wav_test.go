@@ -114,6 +114,21 @@ extern "C" func encode_byte(mode: u32, vec_id: u32, rate: u32, cap: usize, at: u
     }
 }
 
+contract { requires "src addresses n aligned i16 samples and dst addresses 44 + 2*n disjoint writable bytes" }
+func write_stereo(src: RawPtr[i16], n: usize, dst: RawPtr[u8]) -> u64 {
+    unsafe {
+        with samples := ptr_view_seq(src, n) {
+            with buf := ptr_edit_seq(dst, 44usize + 2usize * n) {
+                return pack_result(wav.encode_stereo(48000u32, samples, buf))
+            }
+        }
+    }
+}
+
+extern "C" func encode_large(src: RawPtr[i16], n: usize, dst: RawPtr[u8]) -> u64 {
+    return write_stereo(src, n, dst)
+}
+
 extern "C" func encode_pair(channels: u32, rate: u32, a: i32, b: i32, cap: usize, at: usize) -> u64 {
     match wav.Channels.from_count(u16(channels)) {
         None => return 6u64 << 56u32
@@ -157,6 +172,7 @@ const lib = openLibrary(
     encoded_len: ["u32", "usize"],
     encode_check: ["u32", "u32", "u32", "usize"],
     encode_byte: ["u32", "u32", "u32", "usize", "usize"],
+    encode_large: ["usize", "usize", "usize"],
     encode_pair: ["u32", "u32", "i32", "i32", "usize", "usize"],
   },
   arch,
@@ -165,6 +181,7 @@ const lib = openLibrary(
     encoded_len: "u64",
     encode_check: "u64",
     encode_byte: "u32",
+    encode_large: "u64",
     encode_pair: "u64",
   },
 );
@@ -283,6 +300,20 @@ assert.equal(lib.call("encode_check", 3, 3, 0, word(0)), invalidRate);
 assert.equal(lib.call("encode_check", 3, 4, 1073741824, word(0)), invalidRate);
 assert.equal(lib.call("encode_check", 3, 3, 44100, word(0)), unaligned);
 assert.equal(lib.call("encode_check", 3, 2, 44100, word(0)), tooSmall(60));
+
+// Distinct nonzero bytes in both little-endian size fields. Use host memory
+// for the silent frames so neither buffer consumes the Wasm stack.
+const dataSize = 0x01020304;
+const src = lib.reserve(dataSize);
+const dst = lib.reserve(44 + dataSize);
+const input = lib.view(src, dataSize);
+input.set([0x34, 0x12, 0xfe, 0xff], dataSize - 4);
+assert.equal(lib.call("encode_large", src, word(dataSize / 2), dst), ok(44 + dataSize));
+const file = lib.view(dst, 44 + dataSize);
+const header = new DataView(file.buffer, file.byteOffset, 44);
+assert.equal(header.getUint32(4, true), 36 + dataSize);
+assert.equal(header.getUint32(40, true), dataSize);
+assert.deepEqual(file.subarray(-4), input.subarray(-4));
 
 // On wasm32 the whole file must fit usize. On wasm64 only the RIFF
 // chunk size (file length minus eight) must fit a 32-bit field.
