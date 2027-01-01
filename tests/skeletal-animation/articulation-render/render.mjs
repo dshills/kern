@@ -9,6 +9,7 @@ import {withBrowser} from '../../../examples/web-graphics/test/launch.mjs';
 
 const root = resolve(import.meta.dirname,'../../..'), web = join(root,'examples/web-graphics');
 const {build} = createRequire(join(web,'package.json'))('esbuild');
+const capture = process.env.ARTICULATION_CAPTURE;
 const scratch = mkdtempSync(join(tmpdir(),'articulation-render-'));
 try {
   const kern = process.env.KERN || join(scratch,'kern');
@@ -30,7 +31,8 @@ try {
       page.on('console',m => { if (m.type() === 'error') errors.push(m.text()); });
       try {
         await page.goto(pathToFileURL(file).href);
-        const r = await page.evaluate(mode => articulation.run(mode),mode);
+        const {png,...r} = await page.evaluate(args => articulation.run(...args),[mode,!!capture]);
+        if (capture) writeFileSync(join(capture,mode+'.png'),Buffer.from(png.split(',')[1],'base64'));
         console.log(JSON.stringify(r));
         assert.deepEqual(errors,[]);
         assert.equal(r.backend,mode);

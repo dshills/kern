@@ -9,7 +9,7 @@ const width = 1200, height = 780;
 const probes = [[.39,-.22],[.25,.245],[.04,.44],[-.22,.245]];
 const copy = new OffscreenCanvas(width,height).getContext('2d',{willReadFrequently:true});
 
-export async function run(mode) {
+export async function run(mode, capture) {
   trackUploads();
   // Inspect the adapter the renderer actually uses, in this disposable page.
   let adapter;
@@ -40,6 +40,23 @@ export async function run(mode) {
     copy.drawImage(canvas,0,0);
     return copy.getImageData(0,0,width,height).data;
   }
+  // Columns are bends, rows are camera directions. Keep the pivot clear
+  // of the axis markers, comparison mesh and shadow receiver.
+  const sheet = capture ? document.createElement('canvas') : null;
+  if (sheet) Object.assign(sheet,{width:4*width,height:3*height});
+  function inspect(column) {
+    if (!sheet) return;
+    const objects = new Map(registry.objects);
+    for (const id of [7,9,10,11]) objects.delete(id);
+    // Look into the crease along its bisector, just above the bend plane.
+    const half = column*Math.PI/8;
+    const views = [[0,0,2],[2,0,0],[-2*Math.sin(half),2*Math.cos(half),.25]];
+    for (const [row,eye] of views.entries()) {
+      const camera = {...registry.camera,eye,target:[0,0,0]};
+      renderer.draw(directFrame({objects,camera},width,height,renderer.backend,{shading:'pbr'}));
+      sheet.getContext('2d').drawImage(canvas,column*width,row*height);
+    }
+  }
   function pose() {
     const hits = probes.map(([x,y]) => pick(registry,width,height,x,y));
     // Reuse the axis box as a silver backdrop in a private draw list. It
@@ -60,8 +77,10 @@ export async function run(mode) {
   try {
     step();
     const bind = pose();
+    inspect(0);
     step(bind.hits[0]);
     const halfway = pose();
+    inspect(1);
     step(halfway.hits[1]);
     const bent = pose();
     window.uploads = 0;
@@ -79,10 +98,12 @@ export async function run(mode) {
       if ([0,1,2].some(c => Math.abs(bent.shaded[i+c]-paused.shaded[i+c]) > 8)) changed++;
     }
     const uploads = window.uploads;
+    inspect(2);
     step(bent.hits[2]);
     const folded = pose();
+    inspect(3);
     const sample = p => ({ids:p.hits.map(h => h.id),sleeve:p.sleeve});
-    return {backend:renderer.backend,adapter,bind:sample(bind),halfway:sample(halfway),bent:sample(bent),
+    return {png:sheet?.toDataURL(),backend:renderer.backend,adapter,bind:sample(bind),halfway:sample(halfway),bent:sample(bent),
       folded:sample(folded),lost,gained,idle:{bytes,uploads,changed}};
   } finally {
     renderer.dispose();
