@@ -4456,3 +4456,52 @@ helper edits at 5.827 ms and fresh compiler checks lost 19/24 pairs
 (85.47 → 87.69 ms). Mac fresh checks moved 76.70 → 76.49 ms. Keep
 the simpler table. Signature collection costs more than the entire
 global insertion phase and is a better next target.
+
+## 2027-01-01 · Generic signature checks
+
+A nominal type such as `Vec[T]` built a substitution vector and scanned
+all global bounds for each argument, even when the vector's element
+parameter had no constraints. Record global bounds as they are added,
+including capability requirements. Method-specific clauses still go
+through the separate scope check. Build the complete substitution on
+the first constrained parameter, since it may reference earlier ones.
+Check arity, storage and closures even without a substitution.
+
+Against the compiler from `19e8dd08`, a flag alone moved fresh compiler
+checks 85.81 → 88.86 ms Linux and 78.71 → 78.03 ms M4. A one-argument
+shortcut helped generic-heavy inputs but only handled one arity.
+An unconditional prepass penalized small Linux checks (kawk 12.71 →
+13.37 ms). The final version stops at the first constrained parameter.
+
+24 alternating pairs, median ms. Fresh checks matched status and output.
+Warm edits used `bench/dev/selfhost_check_edits.py`.
+
+| Workload | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 8.56 → 8.49 | 10.44 → 10.43 |
+| kawk | 12.48 → 12.49 | 13.93 → 13.80 |
+| ksort | 5.55 → 5.53 | 7.46 → 7.34 |
+| Compiler | 85.90 → 86.45 | 78.40 → 78.70 |
+| Warm compiler helper | 5.757 → 5.746 | 7.087 → 7.002 |
+| 1,500 signatures with Vec[T] | 7.56 → 6.08 | 9.60 → 8.52 |
+| 1,500 signatures with Vec[usize] | 7.43 → 6.11 | 9.57 → 8.50 |
+
+The signature stress cases improved in 47/48 Linux and 48/48 Mac
+pairs. Ordinary workloads show little change. Structural edits still
+exceed 5 ms. Constrained parameters still scan all bounds.
+
+Repeat with `bench/dev/selfhost_frontend.py --signatures 3000 --rounds 12`
+and the two compiler paths. Generic and concrete checks improved 26.3%
+and 25.0% on Linux, 21.9% and 23.6% on M4. Compiler checks were 0.7%
+and 0.5% slower respectively. Emitting identical LLVM took 1.2% less
+time on Linux and 1.0% more on M4. Retain the change for the scaling
+improvement on unconstrained applications of generic types.
+
+Both hosts passed byte-identical compiler rebuilds, 206 debug and
+release tests with zero live debug allocations, and focused dev, LSP,
+type corpus, resolver, access, capability, generic and interface groups.
+Platform-specific skips matched the preceding run. The extra diagnostics
+tests passed before and after. For a closure in a generic field, both
+drivers report two storage errors. The self-hosted JSON orders them by
+source position and Go reports the inner error first. This predates the
+change. The Go parity helper stops at the first failing engine.

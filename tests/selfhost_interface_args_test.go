@@ -135,6 +135,10 @@ func use(x: view[Holder[u16]]) { need(x) }`, "need(x)", "CONSTRAINT_UNSATISFIED"
 		{"where", wide + `struct Holder[T] { v: T }
 impl Holder[T] { func require(view self) where T: A[u8] {} }
 func use(x: Holder[u16]) { x.require() }`, "x.require()", "CONSTRAINT_UNSATISFIED"},
+		{"later bound uses first argument", wide + `struct Pair[X, Y: A[X]] { first: X; second: Y }
+func use(x: Pair[u8, u16]) {}`, "u16", "CONSTRAINT_UNSATISFIED"},
+		{"unconstrained second argument", `struct Pair[X, Y] { first: X; second: Y }
+struct S { v: Pair[u8, view[]u8] }`, "view[]u8", "ACC_ESCAPE_STORE"},
 		{"nominal", wide + `struct Holder[T: A[u8]] { v: T }
 func use(x: Holder[u16]) {}`, "u16", "CONSTRAINT_UNSATISFIED"},
 		{"provider", wide + `capability sample: A[u8]
@@ -154,6 +158,31 @@ func use[X: B[Vec[u8]]](x: view[X]) {}`, "Vec[u8]", "CONSTRAINT_UNSATISFIED"},
 			}
 			checkFlowFindings(t, src, []flowFinding{{tc.code, diag.Span{Start: at, End: at + len(tc.site)}}})
 		})
+	}
+}
+
+// An unconstrained argument still gets both storage checks. The self-hosted
+// JSON driver reports the enclosing field first in source order.
+func TestSelfhostInterfaceUnboundedClosure(t *testing.T) {
+	const src = `module demo
+struct Pair[X, Y] { first: X; second: Y }
+struct S { v: Pair[u8, closure()] }
+`
+	_, write, run := selfhostJSONProject(t)
+	write("main.kern", src)
+	want := []string{"v: Pair[u8, closure()]", "closure()"}
+	for _, mode := range []string{"debug", "release"} {
+		ds := run(2, &diag.CheckResult{}, "check", "--opt="+mode, "main.kern")
+		if len(ds) != len(want) {
+			t.Fatalf("%s: expected both storage diagnostics, got %v", mode, ds)
+		}
+		for i, site := range want {
+			at := strings.Index(src, site)
+			span := diag.Span{Start: at, End: at + len(site)}
+			if ds[i].Code != "ACC_ESCAPE_STORE" || ds[i].Span != span {
+				t.Errorf("%s: expected storage error on %q, got %v", mode, site, ds[i])
+			}
+		}
 	}
 }
 

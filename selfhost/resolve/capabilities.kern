@@ -78,7 +78,7 @@ impl Typing {
             id := self.id(ref)
             cap := self.symbols.as_view()[self.symbol(ref).capability]
             variable := self.intern(PARAM, id, 0usize, 0usize)
-            self.bounds.push(Bound { args: cap.cap_args, variable: variable, iface: cap.cap_iface, marker: 0usize, scope: 0usize })
+            self.add_bound(Bound { args: cap.cap_args, variable: variable, iface: cap.cap_iface, marker: 0usize, scope: 0usize })
             with param := self.symbols.at(id) {
                 param.ty = variable
                 param.convention = cap.convention

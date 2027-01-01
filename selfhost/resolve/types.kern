@@ -90,6 +90,7 @@ struct SymbolType {
     nocopy_type: bool
     intrinsic: bool
     unsafe_op: bool
+    has_bounds: bool
 }
 
 // A bound method's signature omits self. Preserve its convention and

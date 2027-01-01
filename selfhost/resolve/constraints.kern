@@ -14,6 +14,14 @@ struct MarkerCheck { offset: usize; context: usize; site: usize; actual: usize; 
 struct Implementation { owner: usize; iface: usize; pattern: usize; args: usize }
 
 impl Typing {
+    func add_bound(edit self, b: Bound) {
+        variable := self.shape(b.variable)
+        if variable.tag == PARAM && b.scope == 0usize {
+            with sym := self.symbols.at(variable.key) { sym.has_bounds = true }
+        }
+        self.bounds.push(b)
+    }
+
     func record_bounds(edit self, f: view[Unit], n: usize, scope: usize, sites: edit[Vec[BoundSite]], errors: edit[Diagnostics]) {
         variable := self.symbol(n).ty
         list := f.ast.child(n, 0usize)
@@ -37,7 +45,7 @@ impl Typing {
             }
             actuals := self.type_list(f, args, false, errors)
             if actuals != 0usize { sites.push(BoundSite { index: self.bounds.len(), offset: self.offset, name: b }) }
-            self.bounds.push(Bound { args: actuals, variable: variable, iface: iface, marker: marker, scope: scope })
+            self.add_bound(Bound { args: actuals, variable: variable, iface: iface, marker: marker, scope: scope })
         }
     }
 
@@ -168,7 +176,15 @@ impl Typing {
         f.error(site, "CONSTRAINT_UNSATISFIED", msg.as_view(), errors)
     }
 
+    // Only global bounds apply here. Method-specific clauses are checked
+    // separately at the call site by check_where.
+    func needs_constraints(view self, variable: usize) -> bool {
+        param := self.shape(variable)
+        return param.tag != PARAM || self.symbols.as_view()[param.key].has_bounds
+    }
+
     func check_constraints(edit self, f: view[Unit], site: usize, variable: usize, actual: usize, subst: view[Vec[Argument]], errors: edit[Diagnostics]) {
+        if !self.needs_constraints(variable) { return }
         j := 0usize
         while j < self.bounds.len() {
             b := self.bounds.as_view()[j]

@@ -102,12 +102,26 @@ impl Typing {
         return ty
     }
 
+    // Preserve the arity check even without bounds. Once any parameter
+    // has a bound, substitute the entire list (including earlier arguments).
+    func bind_constrained(view self, params: usize, children: usize, subst: edit[Vec[Argument]]) -> bool {
+        vars := params
+        actuals := children
+        while vars != 0usize && actuals != 0usize {
+            v := self.shape(vars)
+            if self.needs_constraints(v.a) { return self.bind_types(params, children, subst) }
+            vars = v.b
+            actuals = self.shape(actuals).b
+        }
+        return vars == actuals
+    }
+
     func check_type_arguments(edit self, f: view[Unit], args: usize, params: usize, children: usize, errors: edit[Diagnostics]) {
         if params == 0usize { return }
         vars := params
         actuals := children
         subst := Vec[Argument].new()
-        if !self.bind_types(vars, actuals, subst) { return }
+        if !self.bind_constrained(vars, actuals, subst) { return }
         i := 0usize
         while vars != 0usize && actuals != 0usize {
             v := self.shape(vars)
@@ -116,7 +130,7 @@ impl Typing {
             if self.holds_closure(t.a) {
                 f.error(f.ast.child(args, i), "ACC_ESCAPE_STORE", "closure used as a type argument", errors)
             }
-            self.check_constraints(f, f.ast.child(args, i), v.a, t.a, subst, errors)
+            if subst.len() != 0usize { self.check_constraints(f, f.ast.child(args, i), v.a, t.a, subst, errors) }
             vars = v.b
             actuals = t.b
             i = i + 1usize
