@@ -146,6 +146,12 @@ before deciding whether to update the [baseline](examples/gate/kern.gate.json).
 
 **[Take the assembly apart](examples/web-graphics/direct/demo/README.md)** · [Read the geometry](examples/web-graphics/technical/parts.kern) · [Follow a click](examples/web-graphics/README.md#trace-a-click-from-the-browser-to-kern)
 
+**[Open the geometry lab](https://kernlang.org/#surface)** and sweep an
+ellipse around a circle. Add three twists, raise a wave and switch from
+the shaded surface to its triangles. Double the ring count and watch the
+position buffer grow. The **Kern source** tab shows the function running
+in your browser.
+
 Change a surface, cut through it, then find the triangle under the cursor.
 Kern ships the math for all three operations. The same geometry code can
 run in a native tool or a browser through WebAssembly.
