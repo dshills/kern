@@ -429,8 +429,8 @@ func test_object_units_shift_invariance() {
     p1 := make_shift_program(48usize)
     u0 := Vec[str.String].new()
     u1 := Vec[str.String].new()
-    p0.object_units(u0, opts, "", "aarch64-apple-macosx", 0usize)
-    p1.object_units(u1, opts, "", "aarch64-apple-macosx", 0usize)
+    p0.object_units(u0, opts, "", "aarch64-apple-macosx", 0usize, false)
+    p1.object_units(u1, opts, "", "aarch64-apple-macosx", 0usize, false)
     expect(u0.len() == 2usize && u1.len() == 2usize)
     expect(!u0.get(0usize).equals(u1.get(0usize).as_view()))
     expect(u0.get(1usize).equals(u1.get(1usize).as_view()))
@@ -605,4 +605,32 @@ func test_repeated_procedure() {
     expect(arm.repeated.end == 0usize)
     debug := fn.inline_limits(p.Layouts, zero[HostedCode]())
     expect(debug.repeated.end == 0usize)
+}
+
+func test_debug_library_partition() {
+    p := blank_program()
+    session := NewNumbering()
+    for i in 0usize..191usize { add_function(p, "", i < 96usize, 0usize, 0usize) }
+    expect(!p.separate_libraries(session))
+    add_function(p, "", false, 0usize, 0usize)
+    expect(!p.separate_libraries(session))
+    // The boundary must not reshuffle a warm session in either direction.
+    add_function(p, "", false, 0usize, 0usize)
+    expect(!p.separate_libraries(session))
+    fresh := NewNumbering()
+    expect(p.separate_libraries(fresh))
+    units := Vec[str.String].new()
+    p.object_units(units, zero[HostedCode](), "", "aarch64-apple-macosx", 1usize, true)
+    expect(units.len() == 32usize)
+    expect(has_ir_text(units.get(0usize).as_view(), "define hidden void @f.0("))
+    expect(has_ir_text(units.get(2usize).as_view(), "define hidden void @f.1("))
+    expect(has_ir_text(units.get(30usize).as_view(), "define hidden void @f.96("))
+    with fn := p.Funcs.at(192usize) { fn.Omitted = true }
+    expect(p.separate_libraries(fresh))
+    another := NewNumbering()
+    expect(!p.separate_libraries(another))
+    // Large support bodies need the full set of workers.
+    add_function(p, "", false, 14000usize, 0usize)
+    heavy := NewNumbering()
+    expect(!p.separate_libraries(heavy))
 }

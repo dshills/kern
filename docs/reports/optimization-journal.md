@@ -4922,3 +4922,60 @@ on both hosts. Both reproduced the compiler byte for byte and passed
 213 internal tests per build mode, focused dev, callback, trap location,
 backtrace, guided testing and cleanup tests. M4 also passed JIT parity.
 The Go seed check, stage0 hash check and test package lint passed.
+
+## 2027-01-01 · Separate support code in debug objects
+
+A Linux trace of a live field edit in krg had five dirty objects. The
+108,640-byte entry took 3.44 ms, while a 46,740-byte object containing
+application and library code took 7.89 ms. Byte count alone was a poor
+predictor. Keep the entry and 24 application objects separate from seven
+support objects in eligible worker sessions. Choose once per numbering
+session to avoid invalidating the cache when reachability changes.
+
+A 16/15 split hurt Linux generic edits (16.38 → 17.56 ms) and deletion
+(15.56 → 16.77). Unconditional 24/7 and 32/15 splits hurt a filtered
+compiler test edit badly. Across four pairs Linux went from 255 to 591
+or 362 ms and M4 from 184 to 361 or 244. Counting functions alone still
+put 352,569 compiler IR steps into seven objects. Forge and krg had
+8,164 and 8,013 support steps respectively. Limit grouping to at most
+14,000 steps and at least 32 support bodies outnumbering located bodies.
+Count only emitted definitions without a C name. Source location is a
+proxy for edit frequency, so a specialization can still dirty support code.
+
+Median wall ms against `c7f07029`, Linux 9800X3D with LLVM and LLD workers
+and M4 Pro with LLVM worker and warmed JIT. Twelve alternating pairs
+after warmup in `bench/dev/structural_edits.py --clean` on krg. Both
+versions used 32 objects with matching hit counts and test outcomes.
+
+| Apply edit | Linux | M4 Pro |
+| --- | ---: | ---: |
+| Helper | 17.18 → 14.10 | 14.52 → 12.77 |
+| Body | 14.67 → 13.93 | 13.10 → 12.71 |
+| Page field | 14.83 → 14.51 | 13.65 → 13.26 |
+| Live Pattern field | 20.22 → 19.87 | 16.40 → 16.27 |
+| New test | 17.26 → 14.33 | 15.71 → 13.89 |
+| Generic | 16.27 → 15.41 | 14.30 → 13.81 |
+| Record | 15.18 → 14.38 | 13.57 → 12.78 |
+| Failing test | 14.79 → 13.86 | 13.44 → 12.77 |
+| Delete | 15.67 → 14.85 | 13.81 → 13.25 |
+| Closure | 17.62 → 15.40 | 14.64 → 13.40 |
+| Invalid helper | 3.13 → 3.19 | 3.46 → 3.44 |
+
+The live field won only 6/12 Linux and 8/12 Mac pairs. No clear gain
+there or for diagnostics. Six fresh session pairs showed a cost on the
+initial krg test request (Linux 103.02 → 106.29, M4 97.75 → 97.04).
+The compiler's filtered front.test_bad_lexeme initial request was
+631.99 → 627.32 and 386.24 → 383.94, then a body edit took
+254.72 → 253.27 and 177.30 → 178.65.
+
+Sixteen alternating warm assertion edits with one affected test and
+matching normalized replies improved Forge test_graph_parse from
+17.54 → 12.15 and 14.04 → 11.17. Two-object kload test_u128_arithmetic
+was flat at 31.07 → 30.95 and 20.17 → 20.20. The 10 ms goal remains open.
+
+Both hosts reproduced the compiler byte for byte, passed 214 internal
+tests in each mode, focused dev and diagnostic tests and explicit LLD
+checks. M4 also exercised JIT. Debug allocation reports showed zero live
+allocations. Baseline and candidate krg binaries produced matching
+fixture digests before, during and after the live field change on both
+hosts. The bootstrap input hash matched.

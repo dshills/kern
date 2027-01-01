@@ -225,6 +225,13 @@ For programs with at least 192 functions, enabling the worker divides
 debug code into 32 cache entries instead of eight. The initial build can
 take longer, but an edit generally recompiles smaller objects. See the
 [measured tradeoff](reports/optimization-journal.md#smaller-debug-objects).
+Kern can reserve seven of those entries for functions without an
+application source location, such as library and generated helpers.
+It does so when at least 32 such bodies outnumber the remaining bodies
+and together contain at most 14,000 IR instructions. This reduces
+the amount of unrelated code compiled after a source edit. Kern keeps
+that choice for the session so a small edit cannot change the layout
+of all 32 entries.
 
 Debug sessions can reuse objects across function, type and test additions,
 removals and renames. Where possible, functions and types keep their previous

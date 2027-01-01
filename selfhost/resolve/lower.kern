@@ -359,8 +359,14 @@ func generate_into(g: view[Graph], idx: view[Index], c: edit[Typing], emit: usiz
         // which functions are likely to share the first object.
         stride := 8usize
         if jobs != 0usize { stride = 32usize }
-        with numbering := g.numbering.lock() { program.renumber(numbering, stride) }
-        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs)
+        separate := false
+        with numbering := g.numbering.lock() {
+            if jobs != 0usize && !g.debugger && !g.profile && !g.guided {
+                separate = program.separate_libraries(numbering)
+            }
+            program.renumber(numbering, stride)
+        }
+        program.object_units(units, options, g.trim_prefix.as_view(), g.codegen_target.as_view(), jobs, separate)
     } else {
         if g.codegen_jobs > 1usize {
             plan := program.clean_plan(options, g.codegen_target.as_view(), g.codegen_jobs)

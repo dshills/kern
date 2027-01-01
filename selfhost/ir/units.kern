@@ -3,6 +3,10 @@
 module ir
 import "std/str"
 
+// The remaining debug object owns dispatch and source tables.
+const UserObjects: usize = 24usize
+const SupportObjects: usize = 7usize
+
 struct UnitPlan { Count: usize; Small: bool }
 
 struct UnitHelpers nocopy { reductions: str.String; bodies: str.String }
@@ -228,7 +232,33 @@ impl Program {
         }
     }
 
-    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize) {
+    // Choose once per numbering session. A small change in reachability
+    // must not flip the policy and move every surviving function.
+    func separate_libraries(view self, last: edit[Numbering]) -> bool {
+        if self.Funcs.len() < 192usize { return false }
+        match last.separate { Some(use) => return use; None => {} }
+        user := 0usize
+        other := 0usize
+        support_steps := 0usize
+        for fn in self.Funcs.as_view() {
+            if fn.Omitted || fn.Imported || fn.CName.len() != 0usize { continue }
+            if fn.has_location() {
+                user = user + 1usize
+            } else {
+                other = other + 1usize
+                support_steps = support_steps + fn.code.len()
+            }
+        }
+        // Keep the ordinary spread for large applications with few
+        // library functions and for programs with little live code.
+        // A layout or specialization edit can still touch support code.
+        // Avoid concentrating large modules in a handful of expensive jobs.
+        separate := other >= 32usize && other > user && support_steps <= SupportObjects * 2000usize
+        last.separate = Some(separate)
+        return separate
+    }
+
+    func object_units(edit self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, worker_jobs: usize, separate: bool) {
         self.trim_object_sources()
         // A separate object has a fixed clang startup cost. Bound both
         // the number of processes and duplicated declarations and glue.
@@ -242,6 +272,18 @@ impl Program {
             if worker_jobs != 0usize { count = 32usize }
         }
         part := partition(count)
+        if count == 1usize + UserObjects + SupportObjects && separate {
+            // Unit zero holds dispatch and source tables. Give frequently
+            // edited user code 24 small objects, leaving seven for library
+            // and generated helpers. Entry and C symbols still use zero.
+            for i in 0usize..self.Funcs.len() {
+                if self.Funcs.get(i).has_location() {
+                    part.owners.push(1usize + i % UserObjects)
+                } else {
+                    part.owners.push(1usize + UserObjects + i % SupportObjects)
+                }
+            }
+        }
         // A split duplicates helper bodies across objects. For a single
         // cached unit the scan costs more than it saves on small edits.
         part.prune = count > 1usize && !options.Optimized && !options.DebugInfo && !options.Profile
