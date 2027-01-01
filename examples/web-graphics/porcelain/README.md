@@ -1,0 +1,94 @@
+# Porcelain
+
+Four hollow ceramic vessels stand on plinths in a dark room. Kern models
+them as signed distance fields, turns the fields into meshes and lights
+them. There are no model files and no textures.
+
+- **Meridian:** a high shoulder, a drawn neck and a rolled lip
+- **Oculus:** a full moon with a passage through it
+- **Corolla:** an open flower of nine petals
+- **Sway:** a tall reed that leans twice on its way up
+
+Tap a vessel or its plinth to bring it to the front. Tap the front one to
+change its glaze: bone, celadon, smoke blue, blush or iron. While no time
+passes, as in a paused host, picks take effect at once.
+
+## Build and test
+
+With Go, Clang with a WebAssembly backend, `wasm-ld`, Node and desktop Chrome,
+from the repository root:
+
+```sh
+npm --prefix examples/web-graphics ci
+node examples/web-graphics/porcelain/test.mjs
+```
+
+Set `KERN` to the absolute path of a compiler to skip building one. The test
+writes `scene.wasm` and its captures to `dist/web-graphics/porcelain`. It
+checks the meshes, the openings, every pick and the motion in Node. Then it
+draws the scene offline with the [direct renderer](../direct/README.md) on
+WebGPU and WebGL 2 and compares the two. To run parts side by side, name
+them: `mesh`, `motion`, `webgpu` or `webgl2`.
+
+To view the scene in the standard host:
+
+```sh
+npm --prefix examples/web-graphics run dev -- --project "$PWD/examples/web-graphics/porcelain"
+```
+
+## How it is made
+
+| File | Contents |
+| --- | --- |
+| [vessel.kern](vessel.kern) | The four forms and their distance field |
+| [kiln.kern](kiln.kern) | Sampling, extraction, normals and occlusion |
+| [room.kern](room.kern) | Lamps, plinths and the floor with its shadows |
+| [main.kern](main.kern) | Setup, picks, motion and the scene exports |
+
+**The field.** A vessel is a turned profile with twisted flutes. `std/sdf`
+cuts the hollow, rounds the edges, opens the passage in Oculus and adds the
+bead of the lip. Distances are divided by the slope of the surface. Otherwise
+the clay would be too thin wherever it is steep.
+
+**The pieces.** `std/isosurface` extracts the fluted skin in cells of about
+0.03 and the smooth hollow in coarser ones. Because they are separate, a thin
+wall cannot fall between two samples. They meet under the lip, which has the
+finest cells and overlaps both.
+
+**The normals.** Each vertex moves onto the true surface along the gradient
+of the field, which also gives its normal. The gradient is taken over about a
+cell, since anything sharper makes the light look serrated. `std/mesh`
+computes the normals of the plinths.
+
+**The shadows.** The default diffuse pass uses ambient light and lamps. No
+lamp here shines from below. So a normal turned toward the ground receives
+less light, as if something stood in the way. Kern uses this to darken the
+flutes, the hollows and the floor around each plinth. The floor is rebuilt for
+every frame in which the plinths move.
+
+## For a host
+
+- The setup frame is 14.9 MB of the 16 MiB that the scene protocol allows, with
+  615,000 triangles in 29 draws. Finer cells need a smaller vessel elsewhere.
+- Kern sets the camera once. The vessels have nodes 300 to 335, ten to a
+  vessel, and the plinths 120 to 123. A page can send these as picks, for
+  example for keyboard controls.
+- The floor fades to the default background of the direct renderer, sRGB
+  (0.13, 0.17, 0.23). Over another background, such as the one in the
+  standard host, its far edge shows.
+- The view is framed for a wide picture. In a tall one the outer vessels are
+  cut off unless the host widens the field of view.
+
+## Measurements
+
+On an Apple M4 Pro with other work running, setup took about 0.4 s in Node
+26 and in Chrome. A step during a glide took 1.3 to 1.6 ms in Node. Both
+backends held 60 frames a second at 1440 × 900. The module is 57 KB. Safari,
+Firefox and phones are untested.
+
+## Limits
+
+- The standard smoke test leaves cast shadows off. The soft shadow beside each plinth follows the
+  plinth and not the vessel on it.
+- Up close, a little serration remains on some of Corolla's folds, where the
+  surface bends within one cell.

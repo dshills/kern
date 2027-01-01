@@ -1,0 +1,159 @@
+// From field to fired surface: sample, extract, settle every vertex on the
+// true surface, and shade its hollows.
+module porcelain
+
+import "std/geometry"
+import "std/isosurface"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+
+const MAX_SAMPLES: usize = 196608usize
+const MAX_VERTICES: usize = 40960usize
+const MAX_INDICES: usize = 245760usize
+const MAX_WORK: usize = 65536usize
+const MAX_TURNED: usize = 8192usize
+
+// Storage for one piece at a time. The host keeps the finished mesh.
+struct Kiln {
+    sample: [196608]f64
+    vertex: [40960]scene.Vertex
+    index: [245760]u32
+    work: [65536]u32
+    sum: [8192]mesh.Sum
+}
+
+func mesh_error[T: Copy](r: Result[T, isosurface.Error]) -> Result[T, scene.Error] {
+    match r {
+        Ok(x) => return Ok(x)
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+// The renderer has no occlusion: its light is ambient plus lamps, and no lamp
+// shines from below. So turning a normal toward the ground dims a surface as
+// if something hid the lamps, down to the ambient light alone.
+func dim(n: geometry.Vec3, occlusion: f64) -> geometry.Vec3 {
+    if occlusion <= 0.0f64 { return n }
+    q := linalg.sin_cos(math.min(occlusion, 1.0f64) * 2.0f64)
+    // from straight up, any way down will do
+    aside := v3(n.x * n.y, n.y * n.y - 1.0f64, n.z * n.y)
+    if aside.length() < 0.001f64 { aside = v3(1.0f64, 0.0f64, 0.0f64) }
+    match aside.normalized() {
+        Some(d) => {
+            if q.cos <= 0.0f64 - n.y { return v3(0.0f64, -1.0f64, 0.0f64) }
+            return n.scale(q.cos).add(d.scale(q.sin))
+        }
+        None => return n
+    }
+}
+
+// A vessel is fired in pieces. The skin has fine cells because it is fluted,
+// and the hollow coarser ones because it is smooth. Apart, neither can slip
+// between two samples however thin the clay is. They meet in the lip, which
+// has the finest cells of all.
+union Part { Skin; Hollow; Lip }
+
+func surface(f: view[Form], part: Part, p: geometry.Vec3) -> f64 {
+    at := locate(f, p)
+    match part {
+        Skin => return at.skin
+        Hollow => return 0.0f64 - at.hollow
+        Lip => return at.clay
+    }
+}
+
+// How much of the sky the clay hides from a point on its surface.
+func shade(f: view[Form], p: geometry.Vec3, n: geometry.Vec3) -> f64 {
+    hidden := 0.0f64
+    reach := 0.05f64
+    for i in 0usize..3usize {
+        open := locate(f, p.add(n.scale(reach))).clay
+        hidden = hidden + math.clamp((reach - open) / reach, 0.0f64, 1.0f64)
+        reach = reach * 2.4f64
+    }
+    // Three short steps cannot see how deep the hollow goes.
+    at := locate(f, p)
+    within := 0.0f64
+    if math.abs(at.hollow) < math.abs(at.skin) {
+        mouth := f.radius[KNOTS - 1usize]
+        within = math.clamp((f.height - p.y) / (1.1f64 * mouth), 0.0f64, 1.0f64)
+    }
+    foot := 0.45f64 * (1.0f64 - ramp(0.0f64, 0.30f64, p.y))
+    return math.clamp(0.24f64 * hidden + within + foot, 0.0f64, 1.0f64)
+}
+
+// Extraction puts vertices on straight lines between samples. One Newton step
+// along the gradient settles them on the surface, and the gradient is the
+// normal there, without facets. It is taken over about a cell, because a
+// crest sharper than that would comb the light into teeth.
+func settle(f: view[Form], part: Part, vertices: edit[]scene.Vertex, cell: f64) -> Result[(), scene.Error] {
+    e := 0.6f64 * cell
+    for i in 0usize..len(vertices) {
+        p := mesh.wide(vertices[i].position)
+        a := surface(f, part, v3(p.x + e, p.y - e, p.z - e))
+        b := surface(f, part, v3(p.x - e, p.y - e, p.z + e))
+        c := surface(f, part, v3(p.x - e, p.y + e, p.z - e))
+        d := surface(f, part, v3(p.x + e, p.y + e, p.z + e))
+        g := v3(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25f64 / e)
+        square := g.dot(g)
+        match g.normalized() {
+            Some(n) => {
+                off := math.clamp(0.25f64 * (a + b + c + d) / sqrt(square), -0.5f64 * cell, 0.5f64 * cell)
+                q := p.subtract(n.scale(off))
+                lit := dim(n, shade(f, q, n))
+                vertices[i] = scene.vertex(mesh.narrow(q), scene.normalized(mesh.narrow(lit)))
+            }
+            None => return Err(scene.Error.Application)
+        }
+    }
+    return Ok(())
+}
+
+// fire makes the piece of a vessel between two heights, in cells of these
+// sizes, and sends it to the host.
+func fire(s: edit[scene.Writer], k: edit[Kiln], f: view[Form], part: Part, id: scene.Geometry, low: f64, rows: usize, wide: f64, cell: f64, rise: f64) -> Result[(), scene.Error] {
+    across := usize(2.0f64 * wide / cell) + 2usize
+    half := 0.5f64 * f64(across - 1usize) * cell
+    grid := isosurface.Grid { origin: v3(0.0f64 - half, low, 0.0f64 - half), spacing: v3(cell, rise, cell), nx: across, ny: rows + 1usize, nz: across }
+    count := across * across * (rows + 1usize)
+    if count > MAX_SAMPLES { return Err(scene.Error.Application) }
+    mesh_error(isosurface.sample(grid, |p| surface(f, part, p), k.sample[0usize:count]))?
+    size := mesh_error(isosurface.extract(grid, k.sample[0usize:count], k.vertex, k.index, k.work))?
+    settle(f, part, k.vertex[0usize:size.vertices], cell)?
+    return s.indexed(id, k.vertex[0usize:size.vertices], k.index[0usize:size.indices])
+}
+
+// The lip reaches down over the other pieces by more than a cell, so no seam
+// can open.
+const SLABS: usize = 4usize  // of skin
+const PIECES: usize = SLABS + 2usize
+
+func vessel_pieces(s: edit[scene.Writer], k: edit[Kiln], f: view[Form], first: u32) -> Result[(), scene.Error] {
+    wide := widest(f) + math.abs(f.sway) * 0.8f64 + 0.04f64
+    below := 0.04f64
+    top := f.height - 0.07f64 - f.petal
+    tall := top + below
+    skin := 0.027f64
+    hollow := 0.055f64
+    fine := 0.0165f64
+    if f.petal > 0.0f64 {
+        // Petals are folded on both sides, and make a wide and wavy mouth.
+        skin = 0.030f64
+        hollow = 0.037f64
+        fine = 0.021f64
+    }
+    rows := usize(tall / (f64(SLABS) * skin * 1.25f64)) + 1usize
+    rise := tall / f64(SLABS * rows)
+    for i in 0usize..SLABS {
+        fire(s, k, f, Skin, scene.geometry(first + u32(i)), f64(i * rows) * rise - below, rows, wide, skin, rise)?
+    }
+    levels := usize(tall / (hollow * 1.1f64)) + 1usize
+    fire(s, k, f, Hollow, scene.geometry(first + u32(SLABS)), 0.0f64 - below, levels, wide, hollow, tall / f64(levels))?
+
+    mouth := f.radius[KNOTS - 1usize] + 0.06f64
+    from := top - 0.02f64
+    lip := usize((f.height + f.lip - from) / fine) + 2usize
+    return fire(s, k, f, Lip, scene.geometry(first + u32(SLABS) + 1u32), from, lip, mouth, fine, fine)
+}

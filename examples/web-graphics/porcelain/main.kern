@@ -1,0 +1,193 @@
+// Porcelain: four hollow vessels in a dark room. Tap one to bring it forward,
+// and tap it again to change its glaze. See README.md.
+module porcelain
+
+import "std/animation"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+const CAMERA: u32 = 1u32
+const AMBIENT: u32 = 2u32
+const LAMP_IDS: u32 = 3u32
+const FLOOR_SHAPE: u32 = 10u32
+const FLOOR_FINISH: u32 = 11u32
+const FLOOR_NODE: u32 = 12u32
+const PLINTH_FINISH: u32 = 13u32
+// Exhibit i has these plus i. Its pieces have SHAPES and NODES plus 10 i.
+const STANDS: u32 = 100u32
+const PLINTH_SHAPES: u32 = 110u32
+const PLINTH_NODES: u32 = 120u32
+const TURNTABLES: u32 = 130u32
+const GLAZES: u32 = 140u32
+const SHAPES: u32 = 200u32
+const NODES: u32 = 300u32
+
+// A glide takes this long, plus as much again for each place it passes.
+const GLIDE_SECONDS: f64 = 0.95f64
+const GLAZE_SECONDS: f64 = 0.7f64
+const TINTS: usize = 5usize
+
+struct Exhibit { glaze: usize; from: scene.Vec3; tint: scene.Vec3; fresh: f64; angle: f64 }
+
+struct State {
+    kiln: Kiln
+    dimmer: Dimmer
+    exhibit: [4]Exhibit
+    front: usize
+    turn: f64  // exhibit i stands at place i - turn
+    turn_from: f64
+    turn_to: f64
+    glide: f64  // 0 to 1
+}
+
+// Linear colors: bone, celadon, smoke blue, blush and iron.
+func tint_of(i: usize) -> scene.Vec3 {
+    tints := [scene.rgb(0.87f32, 0.84f32, 0.78f32), scene.rgb(0.36f32, 0.56f32, 0.45f32), scene.rgb(0.10f32, 0.19f32, 0.40f32), scene.rgb(0.78f32, 0.40f32, 0.29f32), scene.rgb(0.075f32, 0.068f32, 0.070f32)]
+    return tints[i]
+}
+
+func blend(a: scene.Vec3, b: scene.Vec3, t: f64) -> scene.Vec3 {
+    if t == 1.0f64 { return b }
+    k := f32(t)
+    return scene.rgb(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k)
+}
+
+// The four places, on a closed smooth path. Place 0 is the front.
+func place(at: f64) -> geometry.Vec3 {
+    xs := [-0.55f64, 2.90f64, 1.35f64, -2.85f64]
+    zs := [3.0f64, -0.3f64, -3.9f64, -2.1f64]
+    wrapped := at - 4.0f64 * math.floor(at / 4.0f64)
+    i := usize(wrapped) % 4usize
+    t := wrapped - math.floor(wrapped)
+    a := (i + 3usize) % 4usize
+    c := (i + 1usize) % 4usize
+    d := (i + 2usize) % 4usize
+    return v3(animation.catmull_rom(xs[a], xs[i], xs[c], xs[d], t), 0.0f64, animation.catmull_rom(zs[a], zs[i], zs[c], zs[d], t))
+}
+
+func places(turn: f64) -> [4]geometry.Vec3 {
+    return [place(0.0f64 - turn), place(1.0f64 - turn), place(2.0f64 - turn), place(3.0f64 - turn)]
+}
+
+func moved(p: geometry.Vec3) -> scene.Transform {
+    return scene.trs(scene.xyz(f32(p.x), f32(p.y), f32(p.z)), scene.identity_rotation(), scene.uniform(1.0f32))
+}
+
+func arrange(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    at := places(st.turn)
+    for i in 0usize..FORMS { s.transform(scene.node(STANDS + u32(i)), moved(at[i]))? }
+    return floor(s, st.kiln, st.dimmer, scene.geometry(FLOOR_SHAPE), at)
+}
+
+func revolve(s: edit[scene.Writer], i: usize, angle: f64) -> Result[(), scene.Error] {
+    q := linalg.sin_cos(0.5f64 * angle)
+    spun := scene.quat(0.0f32, f32(q.sin), 0.0f32, f32(q.cos))
+    return s.transform(scene.node(TURNTABLES + u32(i)), scene.trs(scene.xyz(0.0f32, f32(plinth_height(i)), 0.0f32), spun, scene.uniform(1.0f32)))
+}
+
+func glaze(s: edit[scene.Writer], i: usize, tint: scene.Vec3) -> Result[(), scene.Error] {
+    return s.standard(scene.material(GLAZES + u32(i)), tint, 0.34f32, 0.0f32)
+}
+
+func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
+    set_dimmer(st.dimmer)
+    s.camera(scene.node(CAMERA), scene.xyz(0.0f32, 4.3f32, 11.4f32), scene.xyz(0.0f32, 1.62f32, 0.0f32), 0.49f32, 0.5f32, 80.0f32)?
+    s.ambient(scene.node(AMBIENT), scene.rgb(0.42f32, 0.62f32, 1.0f32), 0.50f32)?
+    for i in 0usize..LAMPS {
+        l := lamp_of(i)
+        d := toward(i)
+        s.directional(scene.node(LAMP_IDS + u32(i)), l.tint, f32(l.power), scene.normalized(scene.xyz(f32(0.0f64 - d.x), f32(0.0f64 - d.y), f32(0.0f64 - d.z))))?
+    }
+    // In ambient light alone this is exactly the background of the direct
+    // renderer, sRGB (0.13, 0.17, 0.23), so the floor has no edge.
+    s.standard(scene.material(FLOOR_FINISH), scene.rgb(0.2293f32, 0.2484f32, 0.2716f32), 0.95f32, 0.0f32)?
+    s.standard(scene.material(PLINTH_FINISH), scene.rgb(0.30f32, 0.29f32, 0.275f32), 0.9f32, 0.0f32)?
+    glazes := [0usize, 1usize, 3usize, 2usize]
+    for i in 0usize..FORMS {
+        id := u32(i)
+        st.exhibit[i].glaze = glazes[i]
+        st.exhibit[i].tint = tint_of(glazes[i])
+        st.exhibit[i].from = st.exhibit[i].tint
+        st.exhibit[i].fresh = 1.0f64
+        glaze(s, i, st.exhibit[i].tint)?
+        f := form_of(i)
+        plinth(s, st.kiln, st.dimmer, scene.geometry(PLINTH_SHAPES + id), plinth_height(i), f.radius[0usize])?
+        s.group(scene.node(STANDS + id), scene.root())?
+        s.mesh(scene.node(PLINTH_NODES + id), scene.node(STANDS + id), scene.geometry(PLINTH_SHAPES + id), scene.material(PLINTH_FINISH))?
+        s.group(scene.node(TURNTABLES + id), scene.node(STANDS + id))?
+        vessel_pieces(s, st.kiln, f, SHAPES + 10u32 * id)?
+        for j in 0u32..u32(PIECES) {
+            s.mesh(scene.node(NODES + 10u32 * id + j), scene.node(TURNTABLES + id), scene.geometry(SHAPES + 10u32 * id + j), scene.material(GLAZES + id))?
+        }
+        revolve(s, i, 0.0f64)?
+    }
+    st.glide = 1.0f64
+    arrange(s, st)?
+    return s.mesh(scene.node(FLOOR_NODE), scene.root(), scene.geometry(FLOOR_SHAPE), scene.material(FLOOR_FINISH))
+}
+
+func picked(frame: view[scene.Frame]) -> Option[usize] {
+    id := frame.pick_node
+    if !frame.pick { return None }
+    if id >= PLINTH_NODES && id < PLINTH_NODES + u32(FORMS) { return Some(usize(id - PLINTH_NODES)) }
+    if id >= NODES && id < NODES + 10u32 * u32(FORMS) { return Some(usize((id - NODES) / 10u32)) }
+    return None
+}
+
+func choose(st: edit[State], i: usize) {
+    if i == st.front {
+        next := (st.exhibit[i].glaze + 1usize) % TINTS
+        st.exhibit[i].from = st.exhibit[i].tint
+        st.exhibit[i].glaze = next
+        st.exhibit[i].fresh = 0.0f64
+        return
+    }
+    st.front = i
+    st.turn_from = st.turn
+    // the shorter way around
+    way := f64(i) - st.turn
+    st.turn_to = st.turn + way - 4.0f64 * math.floor(way / 4.0f64 + 0.5f64)
+    st.glide = 0.0f64
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup { return setup(s, st) }
+    dt := f64(frame.delta)
+    match picked(frame) {
+        Some(i) => choose(st, i)
+        None => { }
+    }
+    // With no time passing, as in a paused host, changes finish at once.
+    if st.glide < 1.0f64 {
+        st.glide = math.min(1.0f64, st.glide + dt / (GLIDE_SECONDS * (1.0f64 + math.abs(st.turn_to - st.turn_from))))
+        if dt == 0.0f64 { st.glide = 1.0f64 }
+        st.turn = math.lerp(st.turn_from, st.turn_to, animation.smootherstep(st.glide))
+        arrange(s, st)?
+    }
+    for i in 0usize..FORMS {
+        if st.exhibit[i].fresh < 1.0f64 {
+            st.exhibit[i].fresh = math.min(1.0f64, st.exhibit[i].fresh + dt / GLAZE_SECONDS)
+            if dt == 0.0f64 { st.exhibit[i].fresh = 1.0f64 }
+            st.exhibit[i].tint = blend(st.exhibit[i].from, tint_of(st.exhibit[i].glaze), animation.smoothstep(st.exhibit[i].fresh))
+            glaze(s, i, st.exhibit[i].tint)?
+        }
+        if dt > 0.0f64 {
+            speed := 0.10f64
+            if i == st.front { speed = 0.22f64 }
+            angle := st.exhibit[i].angle + speed * dt
+            if angle > 2.0f64 * math.pi { angle = angle - 2.0f64 * math.pi }
+            st.exhibit[i].angle = angle
+            revolve(s, i, angle)?
+        }
+    }
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 16777216u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}

@@ -1,0 +1,172 @@
+// The room around the vessels: four lamps, four turned plinths and a floor
+// that sinks into the dark.
+module porcelain
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/mesh"
+import "std/scene"
+import "std/sdf"
+
+const LAMPS: usize = 4usize
+struct Lamp { to: geometry.Vec3; tint: scene.Vec3; power: f64 }
+
+// A raking key, a cool edge from behind, a dim fill and a little from above.
+func lamp_of(i: usize) -> Lamp {
+    if i == 0usize { return Lamp { to: v3(-0.74f64, 0.52f64, 0.42f64), tint: scene.rgb(1.0f32, 0.93f32, 0.82f32), power: 2.55f64 } }
+    if i == 1usize { return Lamp { to: v3(0.80f64, 0.34f64, -0.50f64), tint: scene.rgb(0.62f32, 0.80f32, 1.0f32), power: 1.55f64 } }
+    if i == 2usize { return Lamp { to: v3(0.30f64, 0.08f64, 0.95f64), tint: scene.rgb(0.80f32, 0.88f32, 1.0f32), power: 0.62f64 } }
+    return Lamp { to: v3(0.05f64, 1.0f64, 0.05f64), tint: scene.rgb(1.0f32, 0.96f32, 0.90f32), power: 0.45f64 }
+}
+func toward(i: usize) -> geometry.Vec3 { return lamp_of(i).to.over(lamp_of(i).to.length()) }
+
+// A level surface is dimmed to a fraction of its lamp light by leaning its
+// normal over. leans[i] is the angle for fraction i / 512. The key and the
+// edge lamp stand on opposite sides, so leaning at a right angle to both dims
+// them together and the floor keeps its color. Shadows fall along cast.
+const LEANS: usize = 513usize
+struct Dimmer { away: geometry.Vec3; cast: geometry.Vec3; leans: [513]f64 }
+
+func lamp_light(n: geometry.Vec3) -> f64 {
+    sum := 0.0f64
+    for i in 0usize..LAMPS { sum = sum + lamp_of(i).power * math.max(0.0f64, n.dot(toward(i))) }
+    return sum
+}
+
+func leaning(away: geometry.Vec3, angle: f64) -> geometry.Vec3 {
+    q := linalg.sin_cos(angle)
+    return v3(away.x * q.sin, q.cos, away.z * q.sin)
+}
+
+func set_dimmer(d: edit[Dimmer]) {
+    key := toward(0usize)
+    across := sqrt(key.x * key.x + key.z * key.z)
+    d.cast = v3(0.0f64 - key.x / across, 0.0f64, 0.0f64 - key.z / across)
+    d.away = v3(d.cast.z, 0.0f64, 0.0f64 - d.cast.x)
+    full := lamp_light(v3(0.0f64, 1.0f64, 0.0f64))
+    angle := 0.0f64
+    for i in 0usize..LEANS {
+        goal := full * f64(LEANS - 1usize - i) / f64(LEANS - 1usize)
+        while angle < math.pi && lamp_light(leaning(d.away, angle)) > goal { angle = angle + 0.001f64 }
+        d.leans[LEANS - 1usize - i] = math.min(angle, math.pi)
+    }
+}
+
+func level_normal(d: view[Dimmer], fraction: f64) -> scene.Vec3 {
+    at := math.clamp(fraction, 0.0f64, 1.0f64) * f64(LEANS - 1usize)
+    i := usize(math.min(at, f64(LEANS - 2usize)))
+    return scene.normalized(mesh.narrow(leaning(d.away, math.lerp(d.leans[i], d.leans[i + 1usize], at - f64(i)))))
+}
+
+const PLINTH: f64 = 0.62f64  // radius
+const SIDES: usize = 128usize
+const RINGS: usize = 20usize
+
+func plinth_height(i: usize) -> f64 {
+    heights := [1.05f64, 1.22f64, 1.38f64, 0.78f64]
+    return heights[i]
+}
+
+// A plinth is turned from a profile that runs up the side and in across the
+// top: a shadow gap at the floor, a small round on the edge, and enough rings
+// on top to hold the shadow of the foot.
+func plinth(s: edit[scene.Writer], k: edit[Kiln], d: view[Dimmer], id: scene.Geometry, height: f64, foot: f64) -> Result[(), scene.Error] {
+    var at: [20]scene.Vec2 = zero()
+    at[0usize] = scene.vec2(f32(PLINTH - 0.05f64), 0.0f32)
+    at[1usize] = scene.vec2(f32(PLINTH - 0.05f64), 0.035f32)
+    at[2usize] = scene.vec2(f32(PLINTH - 0.05f64), 0.045f32)
+    at[3usize] = scene.vec2(f32(PLINTH), 0.045f32)
+    at[4usize] = scene.vec2(f32(PLINTH), 0.06f32)
+    at[5usize] = scene.vec2(f32(PLINTH), 0.30f32)
+    at[6usize] = scene.vec2(f32(PLINTH), f32(height - 0.03f64))
+    for i in 7usize..11usize {
+        q := linalg.sin_cos(0.5f64 * math.pi * f64(i - 7usize) / 3.0f64)
+        at[i] = scene.vec2(f32(PLINTH - 0.014f64 + 0.014f64 * q.cos), f32(height - 0.014f64 + 0.014f64 * q.sin))
+    }
+    for i in 11usize..RINGS {
+        t := f64(i - 11usize) / f64(RINGS - 12usize)
+        at[i] = scene.vec2(f32(math.lerp(PLINTH - 0.03f64, 0.5f64 * foot, t)), f32(height))
+    }
+    for i in 0usize..RINGS {
+        for j in 0usize..SIDES {
+            q := linalg.sin_cos(2.0f64 * math.pi * f64(j) / f64(SIDES))
+            k.vertex[i * SIDES + j] = scene.vertex(scene.xyz(at[i].x * f32(q.cos), at[i].y, at[i].x * f32(q.sin)), scene.uniform(0.0f32))
+        }
+    }
+    n := 0usize
+    for i in 0usize..RINGS - 1usize {
+        for j in 0usize..SIDES {
+            next := (j + 1usize) % SIDES
+            corners := [i * SIDES + j, (i + 1usize) * SIDES + j, (i + 1usize) * SIDES + next, i * SIDES + j, (i + 1usize) * SIDES + next, i * SIDES + next]
+            for c in corners {
+                k.index[n] = u32(c)
+                n = n + 1usize
+            }
+        }
+    }
+    count := RINGS * SIDES
+    match mesh.normals(k.vertex[0usize:count], k.index[0usize:n], k.sum) {
+        Ok(report) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    for i in 0usize..count {
+        v := k.vertex[i]
+        p := mesh.wide(v.position)
+        if i >= 11usize * SIDES {
+            k.vertex[i].normal = level_normal(d, daylight(d, p.x, p.z, foot, 0.30f64, 0.55f64))
+        } else {
+            near := 0.55f64 * (1.0f64 - ramp(0.0f64, 0.8f64, p.y))
+            if p.y < 0.05f64 { near = 1.0f64 }
+            k.vertex[i].normal = scene.normalized(mesh.narrow(dim(mesh.wide(v.normal), near)))
+        }
+    }
+    return s.indexed(id, k.vertex[0usize:count], k.index[0usize:n])
+}
+
+// The fraction of the lamp light that reaches a level surface beside an
+// upright round thing at the origin: contact all around it, and a soft shadow
+// drawn out away from the lamps.
+func daylight(d: view[Dimmer], x: f64, z: f64, radius: f64, soft: f64, long: f64) -> f64 {
+    p := v3(x, 0.0f64, z)
+    contact := 1.0f64 - ramp(-0.05f64, soft, sdf.sphere(p, v3(0.0f64, 0.0f64, 0.0f64), radius))
+    cast := sdf.capsule(p, v3(0.0f64, 0.0f64, 0.0f64), d.cast.scale(long), radius * 0.9f64)
+    along := math.clamp(p.dot(d.cast) / (long + radius), 0.0f64, 1.0f64)
+    shadow := (1.0f64 - ramp(-0.25f64 * radius, soft * (0.5f64 + along), cast)) * (1.0f64 - along * along)
+    return (1.0f64 - 0.55f64 * contact) * (1.0f64 - 0.62f64 * shadow)
+}
+
+const FLOOR: usize = 88usize
+const FLOOR_HALF: f64 = 15.0f64
+
+// A square of floor, finer toward the middle. It is painted again for every
+// frame in which a plinth moves.
+func floor(s: edit[scene.Writer], k: edit[Kiln], d: view[Dimmer], id: scene.Geometry, at: [4]geometry.Vec3) -> Result[(), scene.Error] {
+    side := FLOOR + 1usize
+    for j in 0usize..side {
+        for i in 0usize..side {
+            x := spread(i)
+            z := spread(j)
+            away := sqrt(x * x + (z - 0.3f64) * (z - 0.3f64))
+            open := 1.0f64 - ramp(1.5f64, 8.2f64, away)
+            for c in at { open = open * daylight(d, x - c.x, z - c.z, PLINTH, 0.55f64, 1.9f64) }
+            k.vertex[j * side + i] = scene.vertex(scene.xyz(f32(x), 0.0f32, f32(z)), level_normal(d, open))
+        }
+    }
+    n := 0usize
+    for j in 0usize..FLOOR {
+        for i in 0usize..FLOOR {
+            a := j * side + i
+            for c in [a, a + side, a + side + 1usize, a, a + side + 1usize, a + 1usize] {
+                k.index[n] = u32(c)
+                n = n + 1usize
+            }
+        }
+    }
+    return s.indexed(id, k.vertex[0usize:side * side], k.index[0usize:n])
+}
+
+func spread(i: usize) -> f64 {
+    t := 2.0f64 * f64(i) / f64(FLOOR) - 1.0f64
+    return FLOOR_HALF * t * (0.34f64 + 0.66f64 * t * t)
+}

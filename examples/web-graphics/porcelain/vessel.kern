@@ -1,0 +1,233 @@
+// The four vessels, as solids. Each is a turned profile, fluted and twisted,
+// then hollowed with std/sdf. A vessel stands on y = 0 about the y axis.
+module porcelain
+
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/sdf"
+
+const FORMS: usize = 4usize
+const KNOTS: usize = 8usize
+
+struct Form {
+    height: f64  // to the center of the lip
+    radius: [8]f64  // of the crests, at even steps from foot to lip
+    flutes: usize
+    depth: f64  // of a flute where the vessel is widest
+    edge: f64  // softness of the crests where widest: 0 is a knife edge
+    twist: f64  // radians from foot to lip
+    fade: f64  // the flutes die away above this fraction of the height
+    wall: f64
+    lip: f64  // radius of the bead around the mouth
+    petal: f64  // how far the mouth dips between crests
+    sway: f64  // how far the axis wanders
+    eye: f64  // radius of the opening through the body, or 0
+    eye_height: f64
+}
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func form_of(i: usize) -> Form {
+    if i == 0usize {
+        // Meridian: a high shoulder, a drawn neck and a wide flat lip.
+        return Form {
+            height: 2.45f64,
+            radius: [0.29f64, 0.33f64, 0.47f64, 0.68f64, 0.84f64, 0.70f64, 0.24f64, 0.37f64],
+            flutes: 15usize,
+            depth: 0.11f64,
+            edge: 0.55f64,
+            twist: -1.15f64,
+            fade: 0.74f64,
+            wall: 0.045f64,
+            lip: 0.030f64,
+            petal: 0.0f64,
+            sway: 0.0f64,
+            eye: 0.0f64,
+            eye_height: 0.0f64,
+        }
+    }
+    if i == 1usize {
+        // Oculus: a full moon with a way through it.
+        return Form {
+            height: 2.05f64,
+            radius: [0.33f64, 0.60f64, 0.85f64, 0.95f64, 0.90f64, 0.62f64, 0.25f64, 0.30f64],
+            flutes: 20usize,
+            depth: 0.065f64,
+            edge: 0.50f64,
+            twist: -0.55f64,
+            fade: 0.76f64,
+            wall: 0.045f64,
+            lip: 0.032f64,
+            petal: 0.0f64,
+            sway: 0.0f64,
+            eye: 0.33f64,
+            eye_height: 0.96f64,
+        }
+    }
+    if i == 2usize {
+        // Corolla: an open flower of nine petals.
+        return Form {
+            height: 1.75f64,
+            radius: [0.31f64, 0.27f64, 0.34f64, 0.50f64, 0.62f64, 0.69f64, 0.78f64, 0.98f64],
+            flutes: 9usize,
+            depth: 0.19f64,
+            edge: 0.30f64,
+            twist: 0.75f64,
+            fade: 9.0f64,
+            wall: 0.050f64,
+            lip: 0.029f64,
+            petal: 0.17f64,
+            sway: 0.0f64,
+            eye: 0.0f64,
+            eye_height: 0.0f64,
+        }
+    }
+    // Sway: a tall reed leaning twice on its way up.
+    return Form {
+        height: 2.75f64,
+        radius: [0.36f64, 0.44f64, 0.53f64, 0.50f64, 0.385f64, 0.29f64, 0.24f64, 0.34f64],
+        flutes: 12usize,
+        depth: 0.080f64,
+        edge: 0.42f64,
+        twist: -2.3f64,
+        fade: 0.80f64,
+        wall: 0.045f64,
+        lip: 0.028f64,
+        petal: 0.0f64,
+        sway: 0.24f64,
+        eye: 0.0f64,
+        eye_height: 0.0f64,
+    }
+}
+
+// value is a smooth curve through the knots and slope its derivative, both
+// in units of one knot interval.
+struct Curve { value: f64; slope: f64 }
+func curve(knots: [8]f64, t: f64) -> Curve {
+    at := math.clamp(t, 0.0f64, 1.0f64) * 7.0f64
+    i := usize(math.min(at, 6.0f64))
+    u := at - f64(i)
+    b := knots[i]
+    c := knots[i + 1usize]
+    a := b
+    if i > 0usize { a = knots[i - 1usize] }
+    d := c + 1.5f64 * (c - b)  // the lip curls out as it ends
+    if i < 6usize { d = knots[i + 2usize] }
+    from := 0.5f64 * (c - a)
+    to := 0.5f64 * (d - b)
+    square := 3.0f64 * (c - b) - 2.0f64 * from - to
+    cube := 2.0f64 * (b - c) + from + to
+    return Curve { value: b + u * (from + u * (square + u * cube)), slope: from + u * (2.0f64 * square + 3.0f64 * u * cube) }
+}
+
+func ramp(from: f64, to: f64, x: f64) -> f64 {
+    t := math.clamp((x - from) / (to - from), 0.0f64, 1.0f64)
+    return t * t * (3.0f64 - 2.0f64 * t)
+}
+
+func widest(f: view[Form]) -> f64 {
+    most := 0.0f64
+    for r in f.radius { most = math.max(most, r) }
+    return most
+}
+
+// groove is 0 along each crest and 1 along the bottom of each flute. It is
+// |sin(n a / 2)| with its cusps softened. The cosine of n a is a power of a
+// complex number, so there are no angles to find. slope is per radian.
+func groove(f: view[Form], x: f64, z: f64, r: f64, t: f64, edge: f64) -> Curve {
+    if r < 0.000001f64 { return Curve { value: 0.0f64, slope: 0.0f64 } }
+    turn := linalg.sin_cos(f.twist * t)
+    // one flute's worth of turning, raised to the number of flutes
+    re := (x * turn.cos + z * turn.sin) / r
+    im := (z * turn.cos - x * turn.sin) / r
+    power := f.flutes
+    pr := 1.0f64
+    pi := 0.0f64
+    while power != 0usize {
+        if power % 2usize == 1usize {
+            next := pr * re - pi * im
+            pi = pr * im + pi * re
+            pr = next
+        }
+        next := re * re - im * im
+        im = 2.0f64 * re * im
+        re = next
+        power = power / 2usize
+    }
+    half := math.max(0.0f64, 0.5f64 - 0.5f64 * pr)
+    soft := edge * edge
+    root := sqrt(half + soft)
+    span := sqrt(1.0f64 + soft) - edge
+    return Curve { value: (root - edge) / span, slope: 0.25f64 * f64(f.flutes) * pi / (root * span) }
+}
+
+// The smooth forms of sdf.intersect and sdf.subtract, by way of the union of
+// the complements.
+func smooth_intersect(a: f64, b: f64, width: f64) -> f64 { return 0.0f64 - sdf.smooth_unite(0.0f64 - a, 0.0f64 - b, width) }
+func smooth_subtract(a: f64, b: f64, width: f64) -> f64 { return smooth_intersect(a, 0.0f64 - b, width) }
+
+// Where a point is: its distance to the finished vessel, to the same vessel
+// without its hollow, and to the hollow. Each is negative inside its solid,
+// close to the true distance near the surface, and right in sign everywhere.
+struct Place { clay: f64; skin: f64; hollow: f64 }
+
+func locate(f: view[Form], p: geometry.Vec3) -> Place {
+    t := math.clamp(p.y / f.height, 0.0f64, 1.0f64)
+    x := p.x - f.sway * 9.0f64 * t * (1.0f64 - t) * (1.0f64 - 1.5f64 * t) * t
+    r := sqrt(x * x + p.z * p.z)
+    c := curve(f.radius, t)
+    steep := c.slope * 7.0f64 / f.height
+    // Turns a horizontal distance into one across the clay.
+    lean := 1.0f64 / sqrt(1.0f64 + steep * steep)
+    rough := (r - c.value) * lean
+    // Far from the clay, its details do not matter.
+    if rough > 0.4f64 { return Place { clay: rough, skin: rough, hollow: rough } }
+    deep := 0.0f64 - rough - f.depth - f.wall
+    if deep > 0.3f64 && f.eye == 0.0f64 && p.y > 0.6f64 && p.y < f.height - 0.3f64 {
+        return Place { clay: deep, skin: rough, hollow: 0.0f64 - deep }
+    }
+
+    swell := c.value / widest(f) * ramp(0.02f64, 0.36f64, t) * (1.0f64 - ramp(f.fade, f.fade + 0.16f64, t))
+    eye := sdf.empty
+    if f.eye > 0.0f64 {
+        eye = sdf.capsule(p, v3(0.0f64, f.eye_height, -4.0f64), v3(0.0f64, f.eye_height, 4.0f64), f.eye)
+        swell = swell * ramp(0.04f64, 0.20f64, eye)
+    }
+    depth := f.depth * swell
+    cut := 0.0f64
+    dip := 1.0f64  // the same for the slope of a wavy rim
+    if depth > 0.0f64 {
+        // A crest is as round at the slim foot as at the shoulder. If it
+        // narrowed with the body, no grid could follow it.
+        g := groove(f, x, p.z, r, t, f.edge * widest(f) / c.value)
+        cut = g.value
+        across := depth * g.slope / math.max(r, 0.5f64 * c.value)
+        lean = 1.0f64 / sqrt(1.0f64 + steep * steep + across * across)
+        fall := f.petal * t * t * t * g.slope / math.max(r, 0.5f64 * c.value)
+        dip = 1.0f64 / sqrt(1.0f64 + fall * fall)
+    }
+    y := p.y + f.petal * cut * t * t * t
+    face := c.value - depth * cut
+    outer := smooth_intersect((r - face) * lean, 0.0f64 - y, 0.07f64)
+
+    // Petals are as thin in the flutes as on the crests. Elsewhere the inside
+    // is thrown round, whatever was carved outside.
+    // Measured across the clay, so a shallow shoulder is no thinner.
+    wall := f.wall / math.max(lean, 0.25f64)
+    bore := c.value - depth - wall
+    if f.petal > 0.0f64 { bore = face - wall }
+    hollow := smooth_intersect((r - bore) * lean, 0.11f64 - y, 0.16f64)
+    if f.eye > 0.0f64 {
+        outer = smooth_subtract(outer, eye, 0.13f64)
+        hollow = smooth_subtract(hollow, eye - f.wall, 0.10f64)
+    }
+    shell := sdf.subtract(sdf.intersect(outer, (y - f.height) * dip), hollow)
+
+    middle := 0.5f64 * (face + bore)
+    bead := 0.0f64
+    if f.petal > 0.0f64 { bead = v3((r - middle) * lean, (y - f.height) * dip, 0.0f64).length() - f.lip } else {
+        bead = sdf.torus(p, v3(0.0f64, f.height, 0.0f64), v3(0.0f64, 1.0f64, 0.0f64), middle, f.lip)
+    }
+    return Place { clay: sdf.smooth_unite(shell, bead, 0.035f64), skin: outer, hollow: hollow }
+}
