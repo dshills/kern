@@ -7,7 +7,10 @@ For a moving camera, procedural car bodies and a wet road that mirrors
 the skyline, [build Nightline](nightline/README.md), the README film.
 
 The experimental [direct renderer](direct/README.md) draws a subset of Kern
-scenes in WebGPU or WebGL 2 without Three.js.
+scenes in WebGPU or WebGL 2 without Three.js. [Porcelain](porcelain/README.md)
+turns signed distance fields into four hollow vessels with interactive glazes
+and shadows. [Flange Assembly](direct/demo/README.md) shows technical drawing
+and picking in the same renderer.
 
 [![Teal knot above the sculpture’s gold pins in the wasm32 WebGPU example](../../docs/images/kinetic-knot.png)](sculpture/main.kern)
 

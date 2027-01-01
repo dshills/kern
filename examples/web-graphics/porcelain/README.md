@@ -20,10 +20,19 @@ from the repository root:
 
 ```sh
 npm --prefix examples/web-graphics ci
+node examples/web-graphics/porcelain/build.mjs
+node examples/web-graphics/porcelain/viewer.test.mjs
 node examples/web-graphics/porcelain/test.mjs
 ```
 
-Set `KERN` to the absolute path of a compiler to skip building one. The test
+Open `dist/web-graphics/porcelain/porcelain.html` directly from disk. The
+offline viewer uses the direct renderer with PBR shading, directional shadows
+and orbit controls. Drag to orbit, scroll or pinch to zoom, or choose Reset
+view. The header reports the active backend. Append `?renderer=webgl2` or
+`?renderer=webgpu` to force one. The viewer test checks both and auto in
+Chrome, including a phone-sized viewport.
+
+Set `KERN` to the absolute path of a compiler to skip building one. The separate diffuse scene test
 writes `scene.wasm` and its captures to `dist/web-graphics/porcelain`. It
 checks the meshes, the openings, every pick and the motion in Node. Then it
 draws the scene offline with the [direct renderer](../direct/README.md) on
@@ -73,7 +82,7 @@ every frame in which the plinths move.
 - Kern sets the camera once. The vessels have nodes 300 to 335, ten to a
   vessel, and the plinths 120 to 123. A page can send these as picks, for
   example for keyboard controls.
-- The floor fades to the default background of the direct renderer, sRGB
+- Under diffuse lighting the floor fades to the default background of the direct renderer, sRGB
   (0.13, 0.17, 0.23). Over another background, such as the one in the
   standard host, its far edge shows.
 - The view is framed for a wide picture. In a tall one the outer vessels are
