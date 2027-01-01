@@ -367,3 +367,13 @@ gaps in all four WebGPU pairs. WebGL 2 results varied. The viewer counts
 CPU draws and awaited PAL1 submissions at different synchronization points.
 These measurements support keeping CPU skinning as the Wildlife default.
 They do not establish physical display timing.
+
+### Wildlife compiler agreement
+
+The [cross-driver regression](../../tests/skeletal-animation/driver-parity/wildlife.test.mjs)
+compared release wasm32 from the Go seed built at `bca8a0c9` and installed
+self-hosted Kern `b979351db2e1`. For each profile (shared CPU and PAL1),
+all 842 scene packets and their decoded records matched across compilers.
+The sequence includes setup, 780 updates at 60 Hz, a replay pick and another
+60 updates. This compares output for the same profile across drivers.
+CPU and PAL1 use different wire formats.
