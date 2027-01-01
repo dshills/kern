@@ -123,6 +123,16 @@ Run `node tests/skeletal-animation/attachments/check.mjs` for the 32-pose
 standing gesture. The seams stayed closed and no triangle flipped. This
 check does not measure hoof contact during the walk.
 
+### Hoof contact
+
+The [sole regression](../../tests/skeletal-animation/hoof/hoof.test.mjs)
+samples all 244 vertices per hoof at 120 Hz on flat terrain and an 8%
+ramp. With the hoof and pastern turning together, worst horizontal drift
+in full stance rounds to 0.000 mm on both native and wasm32. The
+[seam regression](../../tests/skeletal-animation/attachment/attachment.test.mjs)
+also checks leg thickness and stretch. The sharper crease at the fetlock
+still warrants close-up inspection.
+
 ## P6 · Palette transport
 
 The Go and self-hosted drivers produced identical [PAL1 fixture bytes](../../specs/skeletal-animation/palette/README.md)
@@ -140,7 +150,7 @@ CPU picking against the posed mesh and numeric bounds. The view checks
 run independently of device preparation. They do not establish that
 either browser backend renders a PAL1 draw or recovers after submission.
 
-## P7 · WebGPU feasibility
+## P7 · GPU feasibility
 
 The [storage-buffer probe](../../tests/skeletal-animation/palette-webgpu/README.md)
 ran on Chrome 159 with a non-fallback Apple Metal 3 adapter. For 45
@@ -149,3 +159,24 @@ normal error was 6.0786e-8. This is a compute readback, not a rendering
 benchmark. The opt-in direct frame tests also check mixed static and
 skinned draw lists, sharing and rejection of unsafe placements before
 publication. Device preparation, drawing and presentation remain separate.
+
+Chrome 159 on Apple M4 Pro also passed the isolated
+[WebGPU](../../tests/skeletal-animation/palette-webgpu-render/README.md)
+and [WebGL 2](../../tests/skeletal-animation/palette-webgl-render/README.md)
+color and moving-shadow tests. Those tests draw controlled fixtures.
+The [player](../../examples/web-graphics/direct/palette-player.mjs) tests
+use simulated transactions to check failure before commit, redraw after
+submission loss and disposal during preparation. Real device recovery and
+Safari remain unqualified.
+
+The [Wildlife variant comparison](../../tests/skeletal-animation/wildlife-palette/wildlife-palette.test.mjs)
+replays the same 60 Hz motion in debug and release. Setup grows from
+1,139,456 to 1,297,320 bytes. A typical animated packet drops from
+308,112 to 1,536 bytes. These are Wasm output lengths. They measure
+neither GPU bus traffic nor frame time. The default demo still uses v1.
+
+```sh
+node --test tests/skeletal-animation/{hoof,attachment,wildlife-palette}/*.test.mjs
+node --test tests/skeletal-animation/palette-webgpu-render/render.mjs
+node --test tests/skeletal-animation/palette-webgl-render/render.test.mjs
+```
