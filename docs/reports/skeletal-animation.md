@@ -82,3 +82,16 @@ This does not check moving attachments or hoof placement.
 bash tests/skeletal-animation/anatomy/run.sh
 node tests/skeletal-animation/binding/check.mjs
 ```
+
+## P5 · First animated wildlife scene
+
+On macOS both drivers passed 29 attention tests and 31 gait tests each.
+The shared Chrome viewer advanced the doe uphill, paused and replayed
+on a mouse pick in auto (WebGPU), WebGPU and WebGL 2. The initial
+[scene](../../examples/web-graphics/wildlife/README.md) has no terrain yet.
+
+The two wasm32 builds each ran 10,000 updates at a simulated 0.1 s per
+step, restarting every 180 steps. Each held 4,259,840 Wasm bytes and
+307,920 retained registry payload bytes with a peak update of 308,164
+bytes after setup. These are scene and draw-list checks, not frame
+timings. Physical hoof and attachment checks remain separate.
