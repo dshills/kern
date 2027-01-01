@@ -1,5 +1,7 @@
 memfs:true true
 removed:false true not_found
+remove_again:not_found
+retained:keep
 memfs_len:1
 direct:4 abcd
 buffered:2 ef

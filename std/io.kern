@@ -1449,7 +1449,9 @@ impl Fs for HostFs {
 struct MemEntry { path: Vec[u8]; data: Vec[u8] }
 
 // MemFs is a pure in-memory Fs implementation for deterministic testing
-// without host filesystem access.
+// without host filesystem access. Paths are exact byte keys, including
+// empty keys and embedded NULs. MemFs neither validates nor normalizes
+// paths and requires no parent directories.
 struct MemFs nocopy { entries: Vec[MemEntry] }
 
 impl MemFs {

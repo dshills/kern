@@ -85,6 +85,20 @@ func main() -> i32 {
             }
         }
         println()
+        match io.fs.remove("a.txt") {
+            Ok(u) => return 12i32
+            Err(e) => {
+                match e {
+                    io.IoErr.NotFound => print_line("remove_again", "not_found")
+                    _ => return 13i32
+                }
+            }
+        }
+        // Removing the first entry moved the last one into its slot.
+        match io.fs.read("b.txt") {
+            Ok(data) => print_line("retained", data.as_view())
+            Err(e) => return 14i32
+        }
     }
     print_str("memfs_len:")
     print_u64(u64(mfs.len()))

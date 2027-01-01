@@ -84,6 +84,11 @@ production and deterministic test providers:
 | `std/time` | `time.clock` (`view`) | `time.Clock` (`now_ns`, `wall_nanos`) | `time.SystemClock` | `time.FakeClock` (`new`, `with_wall`, `advance`, `set`) |
 | `std/io` | `io.fs` (`edit`) | `io.Fs` (`read`, `write`, `exists`, `remove`) | `io.HostFs` | `io.MemFs` |
 
+`io.MemFs` stores paths as exact byte keys. It accepts empty paths and
+embedded NUL bytes, and treats `a/b` and `a/./b` as distinct keys.
+Writing `a/b` succeeds even when directory `a` is missing. Use `io.HostFs`
+in a temporary directory to test host path validation and directory rules.
+
 Example:
 
 ```kern
