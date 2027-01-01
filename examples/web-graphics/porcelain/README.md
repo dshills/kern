@@ -81,7 +81,7 @@ first build takes some seconds more to bake, and later ones reuse the result.
 On an Apple M4 Pro the first picture came after 387 ms on WebGPU and 414 ms on
 WebGL 2, against 438 and 459 ms for the original page (medians of nine local
 loads in Chrome). Setup no longer samples the field for shade. The module grows from
-59,377 to 307,456 bytes, or from 22 to 116 KB with gzip. The setup frame is
+59,865 to 307,969 bytes, or from 22 to 116 KB with gzip. The setup frame is
 14.1 MB.
 
 ## How it is made
@@ -136,8 +136,8 @@ every frame in which the plinths move.
 ## Measurements
 
 On an Apple M4 Pro with other work running, setup took about 0.4 s in Node
-26 and in Chrome. A step during a glide took 1.3 to 1.6 ms in Node. Both
-backends held 60 frames a second at 1440 × 900. The module is 59,377 bytes. Safari,
+26 and in Chrome. A step during a glide took 0.7 to 0.9 ms in Node. Both
+backends held 60 frames a second at 1440 × 900. The module is 59,865 bytes. Safari,
 Firefox and phones are untested.
 
 ## Limits

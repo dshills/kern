@@ -126,8 +126,14 @@ func plinth(s: edit[scene.Writer], k: edit[Kiln], d: view[Dimmer], id: scene.Geo
 
 // The fraction of the lamp light that reaches a level surface beside an
 // upright round thing at the origin: contact all around it, and a soft shadow
-// drawn out away from the lamps.
+// drawn out away from the lamps. long may not be less than soft.
 func daylight(d: view[Dimmer], x: f64, z: f64, radius: f64, soft: f64, long: f64) -> f64 {
+    // Outside this box, in line with the shadow, the rest gives exactly 1.
+    // The reach has a tenth of the radius to spare, and along is 1 at the far end.
+    reach := radius + 1.5f64 * soft
+    down := x * d.cast.x + z * d.cast.z
+    if down <= 0.0f64 - reach || down >= long + radius { return 1.0f64 }
+    if math.abs(x * d.away.x + z * d.away.z) >= reach { return 1.0f64 }
     p := v3(x, 0.0f64, z)
     contact := 1.0f64 - ramp(-0.05f64, soft, sdf.sphere(p, v3(0.0f64, 0.0f64, 0.0f64), radius))
     cast := sdf.capsule(p, v3(0.0f64, 0.0f64, 0.0f64), d.cast.scale(long), radius * 0.9f64)
@@ -143,14 +149,19 @@ const FLOOR_HALF: f64 = 15.0f64
 // frame in which a plinth moves.
 func floor(s: edit[scene.Writer], k: edit[Kiln], d: view[Dimmer], id: scene.Geometry, at: [4]geometry.Vec3) -> Result[(), scene.Error] {
     side := FLOOR + 1usize
+    dark := level_normal(d, 0.0f64)  // where the floor has faded out
     for j in 0usize..side {
         for i in 0usize..side {
             x := spread(i)
             z := spread(j)
             away := sqrt(x * x + (z - 0.3f64) * (z - 0.3f64))
             open := 1.0f64 - ramp(1.5f64, 8.2f64, away)
-            for c in at { open = open * daylight(d, x - c.x, z - c.z, PLINTH, 0.55f64, 1.9f64) }
-            k.vertex[j * side + i] = scene.vertex(scene.xyz(f32(x), 0.0f32, f32(z)), level_normal(d, open))
+            normal := dark
+            if open > 0.0f64 {
+                for c in at { open = open * daylight(d, x - c.x, z - c.z, PLINTH, 0.55f64, 1.9f64) }
+                normal = level_normal(d, open)
+            }
+            k.vertex[j * side + i] = scene.vertex(scene.xyz(f32(x), 0.0f32, f32(z)), normal)
         }
     }
     n := 0usize
