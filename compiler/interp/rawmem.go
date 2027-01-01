@@ -181,7 +181,8 @@ func (h *rawHeap) is(addr, size, align uint64) bool {
 // power of two), or returns 0 when the request cannot be honoured
 // (allocation failure). The bytes are zero: a chunk starts zeroed and a
 // reused block is cleared, so that what a program reads from memory it did
-// not write does not depend on what was freed before.
+// not write does not depend on what was freed before. Both mem_map and
+// SystemAllocator.alloc_zeroed rely on this guarantee.
 func (h *rawHeap) alloc(size, align uint64) uint64 {
 	if size > maxAllocSize || align > chunkSize || align == 0 || align&(align-1) != 0 {
 		return 0
@@ -402,14 +403,6 @@ func (h *rawHeap) realloc(addr, oldSize, size, align uint64) (uint64, bool) {
 	}
 	h.free(addr)
 	return n, true
-}
-
-// zero clears the n bytes at addr (alloc_zeroed: alloc's bytes are zero
-// already, but the guarantee belongs to the call).
-func (h *rawHeap) zero(addr, n uint64) {
-	if n > 0 {
-		clear(h.bytes(addr, n))
-	}
 }
 
 // chunkOf is the chunk that maps addr, or nil: a binary search of the

@@ -419,11 +419,9 @@ func init() {
 			if bytes == 0 || bytes%page != 0 {
 				return []Value{mkInt(tyUsize, 0)}
 			}
-			addr := it.heap.alloc(bytes, page)
-			if addr != 0 {
-				it.heap.zero(addr, bytes)
-			}
-			return []Value{mkInt(tyUsize, addr)}
+			// rawHeap.alloc supplies zeroed bytes. Clearing them again
+			// would touch every page of an otherwise sparse mapping.
+			return []Value{mkInt(tyUsize, it.heap.alloc(bytes, page))}
 		},
 		"mem_unmap": func(it *Interp, a []Value, c callCtx) []Value {
 			it.unmapFile(u64(a[0])) // a file mapping's changes go to its file first
@@ -742,7 +740,6 @@ func init() {
 			if addr == 0 {
 				return []Value{&Union{Tag: 1, Fields: []Value{&Union{Tag: 0}}}} // Err(OutOfMemory)
 			}
-			it.heap.zero(addr, size)
 			return []Value{&Union{Tag: 0, Fields: []Value{mkInt(tyUsize, addr)}}}
 		},
 		"SystemAllocator.realloc": func(it *Interp, a []Value, c callCtx) []Value {
