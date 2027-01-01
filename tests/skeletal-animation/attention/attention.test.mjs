@@ -201,6 +201,9 @@ each('an error leaves the destination alone', run => {
     [{seconds: NaN}, 2, -1], [{rig: rig(5, {parent: 5})}, 3, -1], [{rig: rig(12, {turn: turn([1, 0, 0], 5)})}, 4, 12],
     [{walking: pose(20, {turn: [0, 0, 0, 0]})}, 6, -1], [{walking: pose(4, {move: [NaN, 0, 0]})}, 6, -1],
   ];
+  for (const seconds of [-1, 0, 3, 4]) {
+    cases.push([{seconds, walking: pose(28, {turn: [0, 0, 0, 0]})}, 6, -1]);
+  }
   const replies = run(cases.map(([c]) => request({seconds: 1, ...c})));
   cases.forEach(([, code, joint], i) => {
     assert.deepEqual([...replies[i].slice(0, 2)], [code, joint], `case ${i}`);

@@ -168,8 +168,17 @@ func check(joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds:
 // Joints that take no part are an exact copy at any time.
 func Apply(joints: view[]skeleton.Joint, walking: view[]skeleton.Local, seconds: f64, dst: edit[]skeleton.Local) -> Result[(), Error] {
     check(joints, walking, seconds, len(dst))?
-    // Every weight is 0 at both ends, so times outside may stop there.
-    t := math.clamp(seconds, 0.0f64, duration)
+    // The gesture is inactive for most frames. Preserve the same validation
+    // and atomic error behavior as blend_masked_into before copying.
+    if seconds <= 0.0f64 || seconds >= duration {
+        match skeleton.validate_locals(walking) {
+            Err(e) => return Err(Pose(pose.Error.From(e)))
+            Ok(done) => { }
+        }
+        for j in 0usize..joint_count { dst[j] = walking[j] }
+        return Ok(())
+    }
+    t := seconds
     var clip: Clip = zero()
     build(clip)
     var turned: [29]skeleton.Local = zero()
