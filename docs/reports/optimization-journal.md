@@ -7201,3 +7201,25 @@ Together on Linux, check medians in ms went from 8.88 to 8.86 kcache,
 the standard batch worker and byte-identical executables gave generated
 260.36 to 261.39, kawk 277.98 to 278.64, krg 206.96 to 204.65.
 No consistent full release win. Retain for reduced checking work.
+
+### Release unit balancing trial
+
+For the generated build on Linux, ten post-warm batches gave a median
+202.55 ms final object finish and 181.93 ms mean finish. Equal work
+distribution could recover at most about 21 ms at fixed total work.
+Charging 32 extra cost units per definition after grouping improved a
+local LLVM instruction-count estimate on all three programs.
+
+Actual Linux release medians, 20 alternating pairs, standard worker
+then 20 reversed with the optional jemalloc worker, in milliseconds:
+
+| Workload | Standard, baseline → trial | jemalloc, baseline → trial |
+| --- | ---: | ---: |
+| Generated | 261.92 → 259.52 | 255.86 → 253.85 |
+| kawk | 277.90 → 270.34 | 269.41 → 264.11 |
+| krg | 204.32 → 208.65 | 201.64 → 204.97 |
+
+Checks covered the generated checksum, field extraction and search.
+Held out the cost change. Both worker configurations regressed on krg,
+and generated remained above 250 ms. The instruction estimate was useful
+for screening candidates but failed to predict the krg result.
