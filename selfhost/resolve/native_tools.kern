@@ -42,22 +42,33 @@ func native_marker(binary: view[]u8) -> str.String {
     return marker
 }
 
+// On Linux we need only the link job. Probe with an object just as
+// in dev, preserving Clang's default linker and every driver flag.
+func probe_jobs(cc: own process.Command, output: own str.String, marker: own str.String, elf: bool) -> NativePlan {
+    if !elf { return probe_native(cc, output) }
+    plan := probe_dev_link(cc, str.String.from(marker.as_view()), output, false)
+    return NativePlan { link: plan, code: Vec[str.String].new(), object: marker }
+}
+
 func prepare_native(cfg: own Driver, release: bool, units: usize, binary: own str.String) -> NativeTools {
     support := Vec[str.String].new()
     marker := native_marker(binary.as_view())
+    elf := cfg.target.equals("x86_64-unknown-linux-gnu")
+    if elf { marker.push_str(".o") }
     match io.write_file(marker.as_view(), "") {
         Ok(u) => {}
         Err(e) => return NativeTools { plan: empty_native_plan(), support: support, status: Err(e) }
     }
-    cc := native_command(cfg, release)
+    language := str.String.new()
+    if !elf { language.push_str("ir") }
+    cc := clang_command(cfg, release, language.as_view())
     cc.arg("-###")
-    cc.arg("-x")
-    cc.arg("ir")
+    if !elf { cc.arg("-x"); cc.arg("ir") }
     cc.arg(marker.as_view())
     link_flags(cfg, cc, binary.as_view())
     c_input := str.String.from(binary.as_view())
     c_input.push_str(".i")
-    match thread.spawn(probe_native, cc, str.String.from(binary.as_view())) {
+    match thread.spawn(probe_jobs, cc, str.String.from(binary.as_view()), marker, elf) {
         Ok(worker) => {
             status := runtime_objects(cfg, release, units, c_input.as_view(), support)
             return NativeTools { plan: worker.join(), support: support, status: status }

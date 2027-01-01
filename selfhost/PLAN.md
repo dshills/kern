@@ -437,14 +437,16 @@ An ordinary debug build also [removes generated helpers](ir/llvm_prune.kern)
 that a unit never uses, such as drops and constructors. An optimizer would
 delete them, but `-O0` compiles every one. Source functions always stay.
 
-On macOS an ordinary native build also overlaps application compilation,
-runtime preparation and a `clang -###` query for its jobs. The
+On macOS and in split x86-64 Linux builds, Kern can overlap application
+compilation, runtime preparation and a `clang -###` query for its jobs. The
 [native linker](resolve/native_link.kern) then runs the link command directly.
+Linux uses only a recognized `/usr/bin/ld` job with relocatable x86-64
+ELF inputs. It keeps the driver's linker flags and object order.
 It omits the LTO library only for the recognized Homebrew command with
 native Mach-O inputs. Unfamiliar commands, bitcode or a failed link go
 back to Clang. Adding C sources or requesting `--debug` also uses Clang.
 
-Debug builds [start the runtime and the query](resolve/native_tools.kern) once
+macOS debug builds [start the runtime and the query](resolve/native_tools.kern) once
 lowering and IR validation succeed, before LLVM emission. With Homebrew
 Clang on Apple silicon they also compile LLVM IR with
 [the `llc` next to Clang](resolve/native_codegen.kern), which skips loading the

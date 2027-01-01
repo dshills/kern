@@ -3301,3 +3301,36 @@ Ryzen 7 9800X3D (Clang 18.1.3, Go 1.27.3) measured krg release at 250.63 ms.
 Scale one debug took 120.41 ms in Kern and 211.36 ms in Go, release
 313.89 and 408.93 ms. These larger workloads fall outside the changed
 release partitions. This is a target check, not evidence for the policy.
+
+### Hide Linux Clang link preparation behind object generation
+
+On x86-64 Linux, a process trace of the scale-one debug build showed a
+fresh Clang invocation between the final object and GNU ld. For split
+builds, ask Clang for its link command concurrently with object compilation.
+Keep its default system linker, arguments and object order. Require a
+recognized /usr/bin/ld invocation and relocatable x86-64 ELF objects.
+Clang still handles script wrappers, unfamiliar jobs and retries.
+
+Ryzen 7 9800X3D, Ubuntu Clang 18.1.3. Baseline self-hosted compiler from
+0597c0c, candidate with the linker changes against the same application
+sources. Two warmups and 12 alternating pairs per row, fresh program
+objects and warm runtime support. Wall medians in ms. Every executable
+matched byte for byte, including warmups.
+
+| Program | Debug before → after | Wins | Release before → after | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Generated scale one | 119.91 → 111.67 | 12 | 316.93 → 310.95 | 11 |
+| krg | 83.07 → 76.73 | 10 | 251.99 → 240.73 | 8 |
+| ksort | 57.08 → 52.14 | 7 | 228.08 → 221.27 | 12 |
+| kawk | 100.15 → 92.61 | 12 | 334.22 → 330.56 | 8 |
+
+The generated checksum was 12749891652333117353 in each build and in
+separate runs with a spaced temporary directory, a single worker and
+runtime caching disabled. Linux debug remains above 100 ms on scale one.
+Baseline Clang time traces put the slowest of 16 units at 43–45 ms,
+with instruction selection and other code generation still prominent.
+
+Both Linux and M4 Pro passed 196 release compiler tests, parallel code
+generation, build and runtime cache, and shifted trap/backtrace checks.
+The M4 Pro exercises the existing Mach-O probe. The Linux path was
+confirmed with a process trace showing the driver query and direct ld.

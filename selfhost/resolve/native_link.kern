@@ -1,7 +1,6 @@
-// Native builds on macOS overlap three independent jobs: compiling the
-// application, preparing the C runtime and asking Clang for its linker
-// command. Then run that command directly. Starting Clang again only to
-// link costs more than the link. Anything unfamiliar goes back to Clang.
+// On macOS and in split Linux x86-64 builds, compile the application,
+// prepare the runtime and ask Clang for its link command concurrently.
+// Run that command directly. Anything unfamiliar goes back to Clang.
 module resolve
 import "std/io"
 import "std/process"
@@ -10,6 +9,12 @@ import "std/str"
 func direct_native(cfg: view[Driver]) -> bool {
     return !cfg.debug_info && cfg.companions.len() == 0usize && runtime_cache_enabled() &&
         str.ends_with(cfg.target.as_view(), "-apple-macosx") && direct_clang()
+}
+
+// Single-module builds already compile and link in one Clang invocation.
+func direct_elf(cfg: view[Driver]) -> bool {
+    return cfg.target.equals("x86_64-unknown-linux-gnu") && !cfg.debug_info &&
+        cfg.companions.len() == 0usize && runtime_cache_enabled() && direct_clang()
 }
 
 // The optimized job is the recognized debug job without -no_deduplicate.
@@ -25,14 +30,23 @@ func brew_release_job(args: view[Vec[str.String]], marker: view[]u8) -> bool {
 
 // Runtime preparation can hand back a C source, and an object can hold
 // bitcode. Both still need Clang or its LTO library.
-func native_objects(paths: view[Vec[str.String]]) -> bool {
+func native_objects(paths: view[Vec[str.String]], elf: bool) -> bool {
     for path in paths.as_view() {
         match io.open_read(path.as_view()) {
             Err(e) => return false
             Ok(file) => {
                 var header: [32]u8 = zero()
                 match file.read(header[:]) {
-                    Ok(n) => { if n != 32usize || !native_macho(header[:]) { return false } }
+                    Ok(n) => {
+                        if n != 32usize { return false }
+                        if elf {
+                            if load_le[u16](header[:], 16usize) != 1u16 { return false }
+                            match elf_target(header[:]) {
+                                Some(target) => { if !target.equals("x86_64-unknown-linux-gnu") { return false } }
+                                None => return false
+                            }
+                        } else if !native_macho(header[:]) { return false }
+                    }
                     Err(e) => return false
                 }
             }
@@ -42,10 +56,12 @@ func native_objects(paths: view[Vec[str.String]]) -> bool {
 }
 
 // Forward linker warnings, which Clang would also have shown.
-func run_linker(plan: view[DevLinkPlan], marker: view[]u8, binary: view[]u8, paths: view[Vec[str.String]], release: bool) -> bool {
-    if plan.args.len() == 0usize || !native_objects(paths) { return false }
+func run_linker(plan: view[DevLinkPlan], marker: view[]u8, binary: view[]u8, paths: view[Vec[str.String]], release: bool, elf: bool) -> bool {
+    if plan.args.len() == 0usize || !native_objects(paths, elf) { return false }
     omit_lto := false
-    if release { omit_lto = brew_release_job(plan.args, marker) } else { omit_lto = brew_native_job(plan.args, marker) }
+    if elf {
+        if !plan.args.get(0usize).equals("/usr/bin/ld") { return false }
+    } else if release { omit_lto = brew_release_job(plan.args, marker) } else { omit_lto = brew_native_job(plan.args, marker) }
     ld := process.Command.new(plan.args.get(0usize).as_view())
     for i in 1usize..plan.args.len() {
         if omit_lto && (i == 2usize || i == 3usize) { continue }
@@ -127,7 +143,7 @@ func link_prepared(cfg: view[Driver], release: bool, tool: view[Backend], tools:
     }
     if tools.support.len() != 0usize {
         for path in tools.support.as_view() { paths.push(str.String.from(path.as_view())) }
-        if run_linker(tools.plan.link, tools.plan.object.as_view(), binary, paths, release) { return Ok(0i32) }
+        if run_linker(tools.plan.link, tools.plan.object.as_view(), binary, paths, release, cfg.target.equals("x86_64-unknown-linux-gnu")) { return Ok(0i32) }
         discard_file(binary)
         return link_objects(cfg, release, paths, binary)
     }

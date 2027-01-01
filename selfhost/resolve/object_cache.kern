@@ -696,7 +696,7 @@ func runtime_cache_enabled() -> bool {
 }
 
 func link_units(cfg: view[Driver], release: bool, units: view[Vec[str.String]], input: view[]u8, binary: view[]u8, start: edit[NativeStart]) -> Result[i32, io.IoErr] {
-    if direct_native(cfg) { return link_direct(cfg, release, units, input, binary, start) }
+    if direct_native(cfg) || (units.len() != 0usize && direct_elf(cfg)) { return link_direct(cfg, release, units, input, binary, start) }
     none := no_backend()
     language := str.String.new()
     if units.len() == 0usize { language.push_str("ir") }

@@ -24,7 +24,7 @@ func test_brew_release_job() {
 // A runtime source or a bitcode object must go through Clang.
 func test_native_objects() {
     paths := Vec[str.String].new()
-    expect(!native_objects(paths))
+    expect(!native_objects(paths, false))
     match io.make_temp_dir("kern-native-link-") {
         Err(e) => expect(false)
         Ok(root) => {
@@ -39,14 +39,36 @@ func test_native_objects() {
             match io.write_file(object.as_view(), header[:]) { Ok(u) => {}; Err(e) => expect(false) }
             match io.write_file(source.as_view(), "int kern_runtime_source_text(void);\n") { Ok(u) => {}; Err(e) => expect(false) }
             paths.push(str.String.from(object.as_view()))
-            expect(native_objects(paths))
+            expect(native_objects(paths, false))
+            expect(!native_objects(paths, true))
+            macho := header
+            header = zero[[32]u8]()
+            header[0usize] = 127u8
+            header[1usize] = 69u8
+            header[2usize] = 76u8
+            header[3usize] = 70u8
+            header[4usize] = 2u8
+            header[5usize] = 1u8
+            header[16usize] = 1u8
+            header[18usize] = 62u8
+            match io.write_file(object.as_view(), header[:]) { Ok(u) => {}; Err(e) => expect(false) }
+            expect(native_objects(paths, true))
+            expect(!native_objects(paths, false))
+            header[16usize] = 2u8
+            match io.write_file(object.as_view(), header[:]) { Ok(u) => {}; Err(e) => expect(false) }
+            expect(!native_objects(paths, true))
+            header[16usize] = 1u8
+            header[18usize] = 183u8
+            match io.write_file(object.as_view(), header[:]) { Ok(u) => {}; Err(e) => expect(false) }
+            expect(!native_objects(paths, true))
+            match io.write_file(object.as_view(), macho[:]) { Ok(u) => {}; Err(e) => expect(false) }
             // The linker never runs without a recognized plan.
             plan := empty_link_plan()
-            expect(!run_linker(plan, "/in.o", "/out", paths, false))
+            expect(!run_linker(plan, "/in.o", "/out", paths, false, false))
             paths.push(str.String.from(source.as_view()))
-            expect(!native_objects(paths))
+            expect(!native_objects(paths, false))
             with path := paths.at(1usize) { path.push_str(".missing") }
-            expect(!native_objects(paths))
+            expect(!native_objects(paths, false))
             match io.remove_dir_all(root.as_view()) { Ok(u) => {}; Err(e) => {} }
         }
     }
