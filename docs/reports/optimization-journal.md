@@ -5338,3 +5338,23 @@ callbacks and backtraces. Debug allocation reports showed zero live
 allocations. The new test exercises 2,048 distinct keys, reverse lookup,
 recursive hits at the expansion limit, rejection and subsequent retry.
 Go seed check and bootstrap hash passed. No M1 rerun.
+
+### Sparse lowering templates, deferred
+
+Scratch experiment against `d4ae61ba`. Replace the five-word template
+per syntax node with a one-word index, a shared zero row for missing
+scopes and dense rows for declarations and synthesized bodies. On the
+compiler's release LLVM emission, median peak RSS over six alternating
+pairs fell from 183.0 to 177.9 MiB on Linux and 204.6 to 193.1 on M4
+(wait4 ru_maxrss converted from KiB and bytes respectively). Checking
+alone showed no clear memory improvement. Linux LLVM output, status
+and stderr matched for all 326 tests/run inputs in both modes.
+
+Twelve paired compiler emissions measured 242.14 → 243.54 ms on Linux
+and 229.32 → 224.99 on M4. Ten paired structural edits with the same
+workers as above went the other way. The self-live edit took 109.04 →
+107.95 on Linux and 93.10 → 94.08 on M4. Reverts took 108.64 → 107.62
+and 92.33 → 94.45. On M4 just one revert won and all six applied edit
+medians rose, including stream-log 10.33 → 10.46 and krg body 12.25 →
+12.36. Keep the direct table for now. The memory saving could justify
+revisiting this if larger projects become memory constrained.
