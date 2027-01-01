@@ -961,8 +961,11 @@ func runNativeWith(exe string, index int, timeout time.Duration, env map[string]
 		return classify(-1, true, false, out.output(), nil, elapsed), nil
 	}
 	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
-		return Run{}, err // the process did not start
+	// ErrWaitDelay means the test exited successfully but a descendant
+	// kept a capture pipe open. Classify the completed test using the
+	// bytes collected before the drain deadline, just as for a nonzero exit.
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) && !errors.As(err, &exitErr) {
+		return Run{}, err
 	}
 	status, signaled := 0, false
 	if ps := cmd.ProcessState; ps != nil {

@@ -629,3 +629,19 @@ func TestExpectMessageLong(t *testing.T) {
 		t.Fatalf("message of %d bytes, want 4096 newlines", len(got))
 	}
 }
+
+func TestNativeInheritedStderr(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "test")
+	// The direct child exits successfully. Its descendant inherits only
+	// the stderr pipe and outlives the driver's one-second drain limit.
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nsleep 2 >/dev/null &\nprintf done\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := runNative(exe, 0, 5*time.Second)
+	if err != nil || r.Status != 0 || r.Outcome != "return" || r.Stdout != "done" {
+		t.Fatalf("inherited stderr: %+v, %v", r, err)
+	}
+	if _, err := runNative(exe+".missing", 0, 5*time.Second); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing executable: %v", err)
+	}
+}
