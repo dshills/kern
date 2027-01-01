@@ -29,8 +29,9 @@
 //   - All inputs are checked before any result is written. After an Err, the
 //     results are as they were.
 //
-// The time is O(n log n) in the number of indices. docs/refine.md describes
-// the module.
+// The time is O(n) in the number of indices when the vertex count does not
+// exceed it and vertex degrees are bounded, and O(n log n) in the worst case.
+// docs/refine.md describes the module.
 module refine
 
 import "std/geometry"
@@ -71,24 +72,295 @@ func following(c: usize) -> usize {
     return c + 1usize
 }
 
+const bucket_insert_limit: usize = 24usize
+// The bucket helpers below sort work[lo..hi) by b without touching a, so
+// work[0..count].a stays intact as the bucket start table.
+
+func swap_bc(work: edit[]Side, i: usize, j: usize) {
+    tb := work[i].b
+    work[i].b = work[j].b
+    work[j].b = tb
+    tc := work[i].corner
+    work[i].corner = work[j].corner
+    work[j].corner = tc
+}
+
+func sift_bc(work: edit[]Side, base: usize, from: usize, n: usize) {
+    vb := work[base + from].b
+    vc := work[base + from].corner
+    var root: usize = from
+    half := n / 2usize
+    while root < half {
+        var child: usize = 2usize * root + 1usize
+        if child + 1usize < n && work[base + child].b < work[base + child + 1usize].b {
+            child = child + 1usize
+        }
+        if !(vb < work[base + child].b) { break }
+        work[base + root].b = work[base + child].b
+        work[base + root].corner = work[base + child].corner
+        root = child
+    }
+    work[base + root].b = vb
+    work[base + root].corner = vc
+}
+
+func heapsort_bc(work: edit[]Side, lo: usize, hi: usize) {
+    n := hi - lo
+    if n < 2usize { return }
+    var i: usize = n / 2usize
+    while i > 0usize {
+        i = i - 1usize
+        sift_bc(work, lo, i, n)
+    }
+    var end: usize = n
+    while end > 1usize {
+        end = end - 1usize
+        swap_bc(work, lo, lo + end)
+        sift_bc(work, lo, 0usize, end)
+    }
+}
+
+func count_edge(work: edit[]Side, from: u32, to: u32) {
+    if from != to {
+        low := from
+        if to < low { low = to }
+        work[usize(low)].a = wrapping_add(work[usize(low)].a, 1u32)
+    }
+}
+
+func scatter_b(work: edit[]Side, from: u32, to: u32) {
+    if from != to {
+        low := from
+        high := to
+        if to < from {
+            low = to
+            high = from
+        }
+        at := wrapping_sub(work[usize(low)].a, 1u32)
+        work[usize(low)].a = at
+        work[usize(at)].b = high
+    }
+}
+
+func scatter_bc(work: edit[]Side, from: u32, to: u32, corner: u32) {
+    if from != to {
+        low := from
+        high := to
+        if to < from {
+            low = to
+            high = from
+        }
+        at := wrapping_sub(work[usize(low)].a, 1u32)
+        work[usize(low)].a = at
+        work[usize(at)].b = high
+        work[usize(at)].corner = corner
+    }
+}
+
+// bucket_counts fills work[0..count].a with the end offset of each vertex's
+// bucket and returns the total number of non-degenerate sides.
+func bucket_counts(count: usize, indices: view[]u32, work: edit[]Side) -> usize {
+    for v in 0usize..count { work[v].a = 0u32 }
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        base := 3usize * t
+        i0 := indices[base]
+        i1 := indices[base + 1usize]
+        i2 := indices[base + 2usize]
+        count_edge(work, i0, i1)
+        count_edge(work, i1, i2)
+        count_edge(work, i2, i0)
+    }
+    var total: u32 = 0u32
+    for v in 0usize..count {
+        total = wrapping_add(total, work[v].a)
+        work[v].a = total
+    }
+    return usize(total)
+}
+
+// bucket_measure counts distinct edges using work[0..count].a as bucket
+// offsets and work[0..used].b for the higher endpoints. Requires count <= len(work).
+func bucket_measure(count: usize, indices: view[]u32, work: edit[]Side) -> usize {
+    used := bucket_counts(count, indices, work)
+    if used == 0usize { return 0usize }
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        base := 3usize * t
+        i0 := indices[base]
+        i1 := indices[base + 1usize]
+        i2 := indices[base + 2usize]
+        scatter_b(work, i0, i1)
+        scatter_b(work, i1, i2)
+        scatter_b(work, i2, i0)
+    }
+    var midpoints: usize = 0usize
+    var start: usize = usize(work[0usize].a)
+    for v in 0usize..count {
+        var end: usize = used
+        if v + 1usize < count { end = usize(work[v + 1usize].a) }
+        k := end - start
+        if k == 1usize {
+            midpoints = wrapping_add(midpoints, 1usize)
+        } else if k == 2usize {
+            if work[start].b == work[start + 1usize].b {
+                midpoints = wrapping_add(midpoints, 1usize)
+            } else {
+                midpoints = wrapping_add(midpoints, 2usize)
+            }
+        } else if k > 2usize {
+            if k <= bucket_insert_limit {
+                var i: usize = wrapping_add(start, 1usize)
+                while i < end {
+                    vb := work[i].b
+                    if vb < work[wrapping_sub(i, 1usize)].b {
+                        var j: usize = i
+                        while j > start && vb < work[wrapping_sub(j, 1usize)].b {
+                            work[j].b = work[wrapping_sub(j, 1usize)].b
+                            j = wrapping_sub(j, 1usize)
+                        }
+                        work[j].b = vb
+                    }
+                    i = wrapping_add(i, 1usize)
+                }
+            } else {
+                heapsort_bc(work, start, end)
+            }
+            var distinct: usize = 1usize
+            var prev: u32 = work[start].b
+            var p: usize = wrapping_add(start, 1usize)
+            while p < end {
+                cur := work[p].b
+                if cur != prev {
+                    distinct = wrapping_add(distinct, 1usize)
+                    prev = cur
+                }
+                p = wrapping_add(p, 1usize)
+            }
+            midpoints = wrapping_add(midpoints, distinct)
+        }
+        start = end
+    }
+    return midpoints
+}
+
+struct Bucketed { used: usize; midpoints: usize }
+
+// bucket_sort_sides groups sides by lower vertex in work[0..count].a (which
+// becomes the bucket start table) and sorts each bucket's (b, corner) by b.
+// Requires count <= len(work).
+func bucket_sort_sides(count: usize, indices: view[]u32, work: edit[]Side) -> Bucketed {
+    used := bucket_counts(count, indices, work)
+    if used == 0usize { return Bucketed { used: 0usize, midpoints: 0usize } }
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        base := 3usize * t
+        i0 := indices[base]
+        i1 := indices[base + 1usize]
+        i2 := indices[base + 2usize]
+        c0 := u32(base)
+        scatter_bc(work, i0, i1, c0)
+        scatter_bc(work, i1, i2, wrapping_add(c0, 1u32))
+        scatter_bc(work, i2, i0, wrapping_add(c0, 2u32))
+    }
+    var midpoints: usize = 0usize
+    var start: usize = usize(work[0usize].a)
+    for v in 0usize..count {
+        var end: usize = used
+        if v + 1usize < count { end = usize(work[v + 1usize].a) }
+        k := end - start
+        if k == 1usize {
+            midpoints = wrapping_add(midpoints, 1usize)
+        } else if k == 2usize {
+            b0 := work[start].b
+            b1 := work[start + 1usize].b
+            if b0 > b1 {
+                work[start].b = b1
+                work[start + 1usize].b = b0
+                c0 := work[start].corner
+                work[start].corner = work[start + 1usize].corner
+                work[start + 1usize].corner = c0
+                midpoints = wrapping_add(midpoints, 2usize)
+            } else if b0 < b1 {
+                midpoints = wrapping_add(midpoints, 2usize)
+            } else {
+                midpoints = wrapping_add(midpoints, 1usize)
+            }
+        } else if k > 2usize {
+            if k <= bucket_insert_limit {
+                var i: usize = wrapping_add(start, 1usize)
+                while i < end {
+                    vb := work[i].b
+                    if vb < work[wrapping_sub(i, 1usize)].b {
+                        vc := work[i].corner
+                        var j: usize = i
+                        while j > start && vb < work[wrapping_sub(j, 1usize)].b {
+                            work[j].b = work[wrapping_sub(j, 1usize)].b
+                            work[j].corner = work[wrapping_sub(j, 1usize)].corner
+                            j = wrapping_sub(j, 1usize)
+                        }
+                        work[j].b = vb
+                        work[j].corner = vc
+                    }
+                    i = wrapping_add(i, 1usize)
+                }
+            } else {
+                heapsort_bc(work, start, end)
+            }
+            var distinct: usize = 1usize
+            var prev: u32 = work[start].b
+            var p: usize = wrapping_add(start, 1usize)
+            while p < end {
+                cur := work[p].b
+                if cur != prev {
+                    distinct = wrapping_add(distinct, 1usize)
+                    prev = cur
+                }
+                p = wrapping_add(p, 1usize)
+            }
+            midpoints = wrapping_add(midpoints, distinct)
+        }
+        start = end
+    }
+    return Bucketed { used: used, midpoints: midpoints }
+}
+
+func emit_side(work: edit[]Side, used: edit[usize], from: u32, to: u32, corner: u32) {
+    if from != to {
+        low := from
+        high := to
+        if to < from {
+            low = to
+            high = from
+        }
+        work[used] = Side { a: low, b: high, corner: corner }
+        used = used + 1usize
+    }
+}
+
 // sort_sides writes the sides of every triangle in order of their edges, and
 // returns their number. A side from a vertex to itself is a point, not an
 // edge, and is left out.
 func sort_sides(indices: view[]u32, work: edit[]Side) -> usize {
     used := 0usize
-    for c in 0usize..len(indices) {
-        from := indices[c]
-        to := indices[following(c)]
-        if from < to {
-            work[used] = Side { a: from, b: to, corner: u32(c) }
-            used = used + 1usize
-        } else if to < from {
-            work[used] = Side { a: to, b: from, corner: u32(c) }
-            used = used + 1usize
-        }
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        base := 3usize * t
+        i0 := indices[base]
+        i1 := indices[base + 1usize]
+        i2 := indices[base + 2usize]
+        c0 := u32(base)
+        emit_side(work, used, i0, i1, c0)
+        emit_side(work, used, i1, i2, c0 + 1u32)
+        emit_side(work, used, i2, i0, c0 + 2u32)
     }
     sort.by(work[0usize:used], before)
     return used
+}
+
+func checked_size(count: usize, indices: usize, midpoints: usize) -> Result[Size, mesh.Error] {
+    if midpoints > 4294967295usize - count || indices > 4294967295usize / 4usize { return Err(mesh.Error.Capacity) }
+    return Ok(Size { midpoints: midpoints, vertices: count + midpoints, indices: 4usize * indices })
 }
 
 // size_of measures the results from sorted sides. count and the number of
@@ -98,8 +370,7 @@ func size_of(count: usize, indices: usize, sides: view[]Side) -> Result[Size, me
     for i in 0usize..len(sides) {
         if i == 0usize || !same_edge(sides[i - 1usize], sides[i]) { midpoints = midpoints + 1usize }
     }
-    if midpoints > 4294967295usize - count || indices > 4294967295usize / 4usize { return Err(mesh.Error.Capacity) }
-    return Ok(Size { midpoints: midpoints, vertices: count + midpoints, indices: 4usize * indices })
+    return checked_size(count, indices, midpoints)
 }
 
 func check(count: usize, indices: view[]u32, work: view[]Side) -> Result[(), mesh.Error] {
@@ -116,11 +387,128 @@ func check(count: usize, indices: view[]u32, work: view[]Side) -> Result[(), mes
 // are always enough, and 4 * len(indices) indices.
 func measure(count: usize, indices: view[]u32, work: edit[]Side) -> Result[Size, mesh.Error] {
     check(count, indices, work)?
+    if len(indices) == 0usize { return Ok(Size { midpoints: 0usize, vertices: count, indices: 0usize }) }
+    if count <= len(indices) {
+        midpoints := bucket_measure(count, indices, work)
+        return checked_size(count, len(indices), midpoints)
+    }
     used := sort_sides(indices, work)
     return size_of(count, len(indices), work[0usize:used])
 }
 
 func halfway(a: f32, b: f32) -> f32 { return f32((f64(a) + f64(b)) * 0.5f64) }
+
+func expand_triangles(indices: view[]u32, refined: edit[]u32, mbase: usize) {
+    tris := len(indices) / 3usize
+    for t in 0usize..tris {
+        base := 3usize * t
+        a := indices[base]
+        b := indices[base + 1usize]
+        c := indices[base + 2usize]
+        ab := refined[mbase + base]
+        bc := refined[mbase + base + 1usize]
+        ca := refined[mbase + base + 2usize]
+        first := 12usize * t
+        refined[first] = a
+        refined[first + 1usize] = ab
+        refined[first + 2usize] = ca
+        refined[first + 3usize] = ab
+        refined[first + 4usize] = b
+        refined[first + 5usize] = bc
+        refined[first + 6usize] = ca
+        refined[first + 7usize] = bc
+        refined[first + 8usize] = c
+        refined[first + 9usize] = ab
+        refined[first + 10usize] = bc
+        refined[first + 11usize] = ca
+    }
+}
+
+func subdivide_bucketed(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]Side) -> Result[Report, mesh.Error] {
+    count := len(vertices)
+    b := bucket_sort_sides(count, indices, work)
+    size := checked_size(count, len(indices), b.midpoints)?
+    if len(results) < size.vertices || len(refined) < size.indices { return Err(mesh.Error.Capacity) }
+
+    report := Report { size: size, fallbacks: 0usize }
+    for i in 0usize..count { results[i] = vertices[i] }
+    // Stash bucket starts in refined[0..count], disjoint from the per-corner
+    // midpoint table in refined[3*n..4*n] because count <= n.
+    for v in 0usize..count { refined[v] = work[v].a }
+    mbase := 3usize * len(indices)
+    for c in 0usize..len(indices) { refined[mbase + c] = indices[c] }
+    if b.used > 0usize {
+        next := 0usize
+        var start: usize = usize(refined[0usize])
+        for v in 0usize..count {
+            var end: usize = b.used
+            if v + 1usize < count { end = usize(refined[v + 1usize]) }
+            if start < end {
+                a := vertices[v]
+                na := mesh.unit_normal(a)
+                var prev_b: u32 = 0u32
+                for i in start..end {
+                    side_b := work[i].b
+                    side_corner := work[i].corner
+                    if i == start || side_b != prev_b {
+                        prev_b = side_b
+                        bv := vertices[usize(side_b)]
+                        normal := a.normal
+                        sum := na.add(mesh.unit_normal(bv))
+                        if sum.length() > mesh.flat {
+                            normal = mesh.narrow(sum.over(sum.length()))
+                        } else {
+                            report.fallbacks = report.fallbacks + 1usize
+                        }
+                        position := scene.xyz(halfway(a.position.x, bv.position.x), halfway(a.position.y, bv.position.y), halfway(a.position.z, bv.position.z))
+                        results[count + next] = scene.vertex(position, normal)
+                        work[next] = Side { a: u32(v), b: side_b, corner: side_corner }
+                        next = next + 1usize
+                    }
+                    refined[mbase + usize(side_corner)] = u32(count + next - 1usize)
+                }
+            }
+            start = end
+        }
+    }
+    expand_triangles(indices, refined, mbase)
+    return Ok(report)
+}
+
+func subdivide_sorted(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]scene.Vertex, refined: edit[]u32, work: edit[]Side) -> Result[Report, mesh.Error] {
+    count := len(vertices)
+    used := sort_sides(indices, work)
+    size := size_of(count, len(indices), work[0usize:used])?
+    if len(results) < size.vertices || len(refined) < size.indices { return Err(mesh.Error.Capacity) }
+
+    report := Report { size: size, fallbacks: 0usize }
+    for i in 0usize..count { results[i] = vertices[i] }
+    mbase := 3usize * len(indices)
+    for c in 0usize..len(indices) { refined[mbase + c] = indices[c] }
+    next := 0usize
+    for i in 0usize..used {
+        side := work[i]
+        // Entry next - 1 is the edge before, merged into its place.
+        if next == 0usize || !same_edge(work[next - 1usize], side) {
+            a := vertices[usize(side.a)]
+            b := vertices[usize(side.b)]
+            normal := a.normal
+            sum := mesh.unit_normal(a).add(mesh.unit_normal(b))
+            if sum.length() > mesh.flat {
+                normal = mesh.narrow(sum.over(sum.length()))
+            } else {
+                report.fallbacks = report.fallbacks + 1usize
+            }
+            position := scene.xyz(halfway(a.position.x, b.position.x), halfway(a.position.y, b.position.y), halfway(a.position.z, b.position.z))
+            results[count + next] = scene.vertex(position, normal)
+            work[next] = side
+            next = next + 1usize
+        }
+        refined[mbase + usize(side.corner)] = u32(count + next - 1usize)
+    }
+    expand_triangles(indices, refined, mbase)
+    return Ok(report)
+}
 
 // subdivide divides each triangle into four by joining the midpoints of its
 // sides, and keeps its winding. vertices are copied to the start of results,
@@ -141,46 +529,13 @@ func subdivide(vertices: view[]scene.Vertex, indices: view[]u32, results: edit[]
     mesh.check_positions(vertices)?
     for v in vertices { if !scene.unit(v.normal) { return Err(mesh.Error.Normal) } }
     check(count, indices, work)?
-    used := sort_sides(indices, work)
-    size := size_of(count, len(indices), work[0usize:used])?
-    if len(results) < size.vertices || len(refined) < size.indices { return Err(mesh.Error.Capacity) }
-
-    report := Report { size: size, fallbacks: 0usize }
-    for i in 0usize..count { results[i] = vertices[i] }
-    // The middle triangle holds the midpoint of the side after each corner.
-    // First each is the corner itself, which is right for a side that is a
-    // point. Then the runs of sides on one edge fill in the others.
-    for c in 0usize..len(indices) { refined[middle(c)] = indices[c] }
-    next := 0usize
-    for i in 0usize..used {
-        side := work[i]
-        // Entry next - 1 is the edge before, merged into its place.
-        if next == 0usize || !same_edge(work[next - 1usize], side) {
-            a := vertices[usize(side.a)]
-            b := vertices[usize(side.b)]
-            normal := a.normal
-            sum := mesh.unit_normal(a).add(mesh.unit_normal(b))
-            if sum.length() > mesh.flat {
-                normal = mesh.narrow(sum.over(sum.length()))
-            } else {
-                report.fallbacks = report.fallbacks + 1usize
-            }
-            position := scene.xyz(halfway(a.position.x, b.position.x), halfway(a.position.y, b.position.y), halfway(a.position.z, b.position.z))
-            results[count + next] = scene.vertex(position, normal)
-            work[next] = side
-            next = next + 1usize
-        }
-        refined[middle(usize(side.corner))] = u32(count + next - 1usize)
+    if len(indices) == 0usize {
+        if len(results) < count { return Err(mesh.Error.Capacity) }
+        for i in 0usize..count { results[i] = vertices[i] }
+        return Ok(Report { size: Size { midpoints: 0usize, vertices: count, indices: 0usize }, fallbacks: 0usize })
     }
-    for t in 0usize..len(indices) / 3usize {
-        first := 12usize * t
-        ab := refined[first + 9usize]
-        bc := refined[first + 10usize]
-        ca := refined[first + 11usize]
-        corners := [indices[3usize * t], ab, ca, ab, indices[3usize * t + 1usize], bc, ca, bc, indices[3usize * t + 2usize]]
-        for j in 0usize..9usize { refined[first + j] = corners[j] }
-    }
-    return Ok(report)
+    if count <= len(indices) { return subdivide_bucketed(vertices, indices, results, refined, work) }
+    return subdivide_sorted(vertices, indices, results, refined, work)
 }
 
 // middle is the place of corner c's midpoint in the middle triangle.
