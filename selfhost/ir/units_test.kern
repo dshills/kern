@@ -536,20 +536,23 @@ func test_shared_import_bodies() {
     p.Files.push(Source("main.kern", "leaf\n"))
     at := Span { Start: 0usize, End: 4usize }
     for id in 0usize..4usize {
-        fn := NewFunction(str.String.new(), 0usize, U64, 0usize)
+        fn := NewFunction(str.String.new(), 0usize, Float, 0usize)
         fn.Declaration = at
         entry := fn.label()
         fn.start(entry, at)
         if id == 2usize {
-            one := fn.literal(U64, 41u64, false, at)
-            sum := fn.emit(Op(Add, U64, one, one, 0usize, at))
-            fn.effect(Return, sum, 0usize, 0usize, at)
+            // The decimal spelling is in the string pool, but neither
+            // the owner nor the shared rendering needs a private global.
+            fn.Strings.push(str.String.from("0.25"))
+            value := fn.emit(Op(Decimal, Float, 0usize, 0usize, 0usize, at))
+            fn.effect(Return, value, 0usize, 0usize, at)
         } else {
-            value := fn.emit(Op(Call, U64, 2usize, 0usize, 0usize, at))
+            value := fn.emit(Op(Call, Float, 2usize, 0usize, 0usize, at))
             fn.effect(Return, value, 0usize, 0usize, at)
         }
         p.Funcs.push(fn)
     }
+    expect(p.Funcs.get(2usize).share_body())
     expect(p.validate_module(false))
     opts := optimized_code()
     plain := Vec[str.String].new()
@@ -564,11 +567,26 @@ func test_shared_import_bodies() {
         p.emit_units(units, opts, "", "aarch64-apple-macosx", part, Vec[Expansion].new(), jobs)
         expect(units.len() == 4usize)
         for i in 0usize..4usize {
-            expect(has_ir_text(units.get(i).as_view(), "define available_externally hidden i64 @f.2(") == (i < 2usize))
-            expect(has_ir_text(units.get(i).as_view(), "define hidden i64 @f.2(") == (i == 2usize))
+            expect(has_ir_text(units.get(i).as_view(), "define available_externally hidden double @f.2(") == (i < 2usize))
+            expect(has_ir_text(units.get(i).as_view(), "define hidden double @f.2(") == (i == 2usize))
+            expect(has_ir_text(units.get(i).as_view(), "freeze double 0.25") == (i < 3usize))
+            expect(!has_ir_text(units.get(i).as_view(), "@str.2."))
             if mode != 0usize { expect(units.get(i).equals(plain.get(i).as_view())) }
         }
         if mode == 0usize { plain = take(units) }
+    }
+}
+
+// Adding a real string use to a decimal body must still block imports.
+func test_private_string_storage() {
+    at := zero[Span]()
+    for op in [Text, Bytes, RunTest] {
+        fn := NewFunction(str.String.new(), 0usize, Float, 0usize)
+        fn.Strings.push(str.String.from("0.25"))
+        fn.emit(Op(Decimal, Float, 0usize, 0usize, 0usize, at))
+        expect(fn.share_body())
+        fn.effect(op, 0usize, 0usize, 0usize, at)
+        expect(!fn.share_body())
     }
 }
 

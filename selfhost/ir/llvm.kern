@@ -510,18 +510,22 @@ impl Function {
             }
         }
         i := 0usize
+        strings := false
         for j in 0usize..self.code.len() {
             step := self.code.as_view()[j]
+            if references_string(step.op) { strings = true }
             if step.op == BoxBuild { self.box_builder(o, id, j, step, layouts, rel) }
         }
-        for text in self.Strings.as_view() {
-            ref(o, "@str.", id)
-            ref(o, ".", i)
-            ref(o, " = private constant [", text.len())
-            o.push_str(" x i8] c\"")
-            escaped(o, text.as_view())
-            o.push_str("\"\n")
-            i = i + 1usize
+        if strings {
+            for text in self.Strings.as_view() {
+                ref(o, "@str.", id)
+                ref(o, ".", i)
+                ref(o, " = private constant [", text.len())
+                o.push_str(" x i8] c\"")
+                escaped(o, text.as_view())
+                o.push_str("\"\n")
+                i = i + 1usize
+            }
         }
         reduces := self.reduce_loops(layouts, options)
         count := self.argument_count(layouts)

@@ -5850,3 +5850,50 @@ were 279.87 → 280.38 and 281.54 → 284.42 ms across the two hosts.
 Bootstrap with refreshed pin and the LLVM and native backend suites
 passed on both machines. Mac LLVM lint and focused race tests passed.
 No M1 Pro rerun.
+
+## 2027-01-01 · Inline floating-point helpers across self-hosted release units
+
+Decimal spellings share the IR string pool with text. The import planner
+excluded even helpers using only 0.0. Their emitted private constants
+also preceded the definition, breaking linkage rewriting if imported.
+Skip unused storage and let floating-point results and predicates through
+the existing import budget. Text, bytes and test references stay private.
+
+Four alternating blocks of six welding rounds, median thread CPU µs per
+call, 64 small or four large calls per sample. Linux pinned to CPU 2.
+All non-timing records matched. Third column gives the original single
+unit build for comparison.
+
+| Host and operation | Split before → after | Single unit |
+|---|---:|---:|
+| M4 Pro small normals | 175.56 → 151.14 | 147.39 |
+| M4 Pro large normals | 2766.38 → 2373.11 | 2316.39 |
+| M4 Pro large edges | 9201.06 → 8772.42 | 8618.88 |
+| M4 Pro large weld | 1202.37 → 1232.91 | 1179.24 |
+| Linux small normals | 296.08 → 219.75 | 219.44 |
+| Linux large normals | 4764.17 → 3517.83 | 3510.32 |
+| Linux large edges | 11532.06 → 10591.60 | 10683.64 |
+| Linux large weld | 1477.07 → 1480.66 | 1417.62 |
+
+Small weld regressed 36.11 → 36.63 and 37.33 → 38.22. A 32-step cap
+left Linux large normals at 4161 µs. Allowing all decimal helpers raised
+kawk build CPU about 4% on both hosts. Excluding only aggregates still
+cost 2% on Linux, so prefer the narrower rule.
+
+Clean release wall ms, warm runtime, eight alternating pairs after two
+warmups. Checked mesh completion, kawk output, krg matches and generated
+checksum. krg and generated binaries remained byte-identical per host.
+
+| Host | Mesh | kawk | krg | Generated scale one |
+|---|---:|---:|---:|---:|
+| M4 Pro | 155.92 → 155.96 | 235.02 → 242.04 | 176.97 → 179.88 | 324.79 → 323.19 |
+| Linux | 155.36 → 155.51 | 299.76 → 305.38 | 225.50 → 216.72 | 294.80 → 290.58 |
+
+kawk build CPU rose about 1.2% on both hosts. Keep the change for
+smoothing. The 250 ms clean release goal remains open.
+
+Both hosts reproduced stages 2 and 3 byte for byte and passed 228 debug
+and release self-tests, aggregate fixtures, inlining, parallel emission,
+library trap and dev rerun checks. The kawk corpus matched 562 cases on
+Mac and 535 on Linux in both modes. Linux skipped 27 Mac-specific cases
+and both Wasm library subtests. Mac passed both widths. No M1 Pro rerun.

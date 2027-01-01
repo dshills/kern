@@ -383,16 +383,25 @@ func emit_worker(program: view[Program], options: HostedCode, trim_prefix: view[
 // a loop. Clang usually inlines small helpers even at a single site.
 const SingleSiteSteps: usize = 32usize
 
+// Decimal literals share the string pool but lower to immediate numbers.
+// Only instructions referencing @str need private storage in their unit.
+func references_string(op: usize) -> bool {
+    return op == Text || op == Bytes || op == RunTest
+}
+
 // Make short helpers available for inlining in their callers' units.
 // available_externally preserves one address and one emitted definition.
 // Leave private storage, wrappers and generated glue with the owner.
 impl Function {
     func share_body(view self) -> bool {
         if self.code.len() > 256usize || self.ClosureType != Void || self.CName.len() != 0usize ||
-            self.TestWrapper || self.Strings.len() != 0usize || self.edge_base != 0usize { return false }
+            self.TestWrapper || self.edge_base != 0usize { return false }
+        // Limit decimal imports to numeric helpers and predicates. Copying
+        // larger conversion and parsing routines costs LLVM time in each unit.
+        if self.Strings.len() != 0usize && self.Result != Bool && !Floating(self.Result) { return false }
         for s in self.code.as_view() {
             if s.op == InlineAsm || s.op == BoxBuild || s.op == Spawn || s.op == MakeClosure ||
-                s.op == RunTest || s.op == FunctionRef || s.op == HostCall { return false }
+                references_string(s.op) || s.op == FunctionRef || s.op == HostCall { return false }
         }
         return true
     }
