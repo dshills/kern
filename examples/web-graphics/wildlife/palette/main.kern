@@ -20,26 +20,22 @@ const RigHigh: u32 = 0u32
 const Joints: usize = 29usize
 
 // bind sends one part's rest mesh, its weights, its material and its leaf.
-func bind(s: edit[scene.Writer], st: view[rig.State], i: usize) -> Result[(), scene.Error] {
+func bind(s: edit[scene.Writer], st: view[rig.PaletteState], i: usize) -> Result[(), scene.Error] {
     p := st.Body.Parts[i]
     var data: [7000]scene.Influence4 = zero()
-    if p.VertexCount > len(data) { return Err(scene.Error.Application) }
-    for k in 0usize..p.VertexCount {
-        w := st.Weights[p.FirstVertex + k]
-        data[k] = scene.influence4(w.joints, w.weights)
-    }
+    n := rig.PartInfluences(st.Body, i, data)?
     shape := scene.geometry(10u32+u32(i))
     binding := scene.skin(40u32+u32(i))
     s.indexed(shape, st.Body.Vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.Body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
-    rig.Finish(s, st, i)?
-    s.skin(binding, shape, u32(Joints), scene.rig_key(RigLow, RigHigh), data[:p.VertexCount])?
+    rig.Finish(s, st.Body, i)?
+    s.skin(binding, shape, u32(Joints), scene.rig_key(RigLow, RigHigh), data[:n])?
     return s.skinned_mesh(scene.node(30u32+u32(i)), scene.node(1u32), binding, scene.palette(50u32), scene.material(20u32+u32(i)))
 }
 
-func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> Result[(), scene.Error] {
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.PaletteState]) -> Result[(), scene.Error] {
     plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
     if f.setup {
-        rig.Bind(st)?
+        rig.BindPalette(st)?
         clearing.Setup(s, rig.Grade)?
         s.group(scene.node(1u32), scene.root())?
         s.ambient(scene.node(2u32), scene.rgb(0.83f32,0.91f32,1.0f32), 1.6f32)?
@@ -81,7 +77,7 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> R
 }
 
 extern "C" func scene_version() -> u32 { return 4u32 }
-extern "C" func scene_state_bytes() -> u32 { return u32(size_of[rig.State]()) }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[rig.PaletteState]()) }
 extern "C" func scene_output_bytes() -> u32 { return 2097152u32 }
 extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
     return scene.step_pal1(state, input, output, capacity, draw)

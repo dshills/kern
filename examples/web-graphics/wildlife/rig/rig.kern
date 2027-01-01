@@ -20,23 +20,45 @@ struct State {
     Actor: geometry.Vec3
 }
 
-func Bind(st: edit[State]) -> Result[(), scene.Error] {
-    anatomy.Build(st.Body)
-    var points: [29]scene.Vec3 = zero()
+// PaletteState holds the bind mesh and joint state needed by the PAL1 variant
+// without reserving CPU deformation buffers (Weights and Vertices). Body stays
+// in state because anatomy.Build writes the whole bind mesh during setup and
+// exceeds the module stack.
+struct PaletteState {
+    Body: anatomy.Mesh
+    Joints: [29]skeleton.Joint
+    inverse: [29]geometry.Transform
+    Seconds: f64
+    Actor: geometry.Vec3
+}
+
+func landmarkPoints(points: edit[]scene.Vec3) {
+    for i in 0usize..anatomy.JointCount {
+        points[i] = anatomy.Joint(i).Position
+    }
+}
+
+func bindSkeleton(body: edit[anatomy.Mesh], joints: edit[]skeleton.Joint, inverse: edit[]geometry.Transform, points: edit[]scene.Vec3) -> Result[(), scene.Error] {
+    anatomy.Build(body)
     var parents: [29]i32 = zero()
     for i in 0usize..anatomy.JointCount {
         landmark := anatomy.Joint(i)
         points[i] = landmark.Position
         parents[i] = landmark.Parent
     }
-    match binding.BindInto(points, parents, st.Joints) {
+    match binding.BindInto(points, parents, joints) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
-    match skeleton.bind_inverse_into(st.Joints, st.inverse) {
+    match skeleton.bind_inverse_into(joints, inverse) {
         Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
+        Ok(u) => return Ok(())
     }
+}
+
+func Bind(st: edit[State]) -> Result[(), scene.Error] {
+    var points: [29]scene.Vec3 = zero()
+    bindSkeleton(st.Body, st.Joints, st.inverse, points)?
     n := st.Body.VertexCount
     match binding.WeightsInto(points, st.Body.Vertices[:n], st.Body.Regions[:n], st.Weights) {
         Err(e) => return Err(scene.Error.Application)
@@ -44,34 +66,71 @@ func Bind(st: edit[State]) -> Result[(), scene.Error] {
     }
 }
 
-// Palette evaluates the pose at st.Seconds without touching a vertex. Both
-// destinations hold one model-space transform per joint.
-func Palette(st: view[State], plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
+// BindPalette builds the bind mesh, skeleton and inverse bind transforms for
+// PAL1 without retaining a whole-mesh CPU weight buffer in persistent state.
+func BindPalette(st: edit[PaletteState]) -> Result[(), scene.Error] {
+    var points: [29]scene.Vec3 = zero()
+    return bindSkeleton(st.Body, st.Joints, st.inverse, points)
+}
+
+// PartInfluences computes one part's scene skin influences in bounded stack
+// chunks using the same binding.WeightsInto rules as Bind.
+func PartInfluences(body: view[anatomy.Mesh], i: usize, dst: edit[]scene.Influence4) -> Result[usize, scene.Error] {
+    p := body.Parts[i]
+    if p.VertexCount > len(dst) { return Err(scene.Error.Application) }
+    var points: [29]scene.Vec3 = zero()
+    landmarkPoints(points)
+    var chunk: [256]skin.Influence4 = zero()
+    var done: usize = 0usize
+    while done < p.VertexCount {
+        var count: usize = len(chunk)
+        if p.VertexCount - done < count { count = p.VertexCount - done }
+        first := p.FirstVertex + done
+        match binding.WeightsInto(points, body.Vertices[first:first+count], body.Regions[first:first+count], chunk[:count]) {
+            Err(e) => return Err(scene.Error.Application)
+            Ok(u) => { }
+        }
+        for k in 0usize..count {
+            w := chunk[k]
+            dst[done + k] = scene.influence4(w.joints, w.weights)
+        }
+        done = done + count
+    }
+    return Ok(p.VertexCount)
+}
+
+func paletteAt(joints: view[]skeleton.Joint, inverse: view[]geometry.Transform, seconds: f64, plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var walk: [29]skeleton.Local = zero()
     var locals: [29]skeleton.Local = zero()
     var moment: gait.Moment = zero()
-    match gait.PoseInto(plan, st.Joints, st.Seconds, walk) {
+    match gait.PoseInto(plan, joints, seconds, walk) {
         Err(e) => return Err(scene.Error.Application)
         Ok(now) => { moment = now }
     }
-    match attention.Apply(st.Joints, walk, st.Seconds - plan.stops(), locals) {
+    match attention.Apply(joints, walk, seconds - plan.stops(), locals) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
-    match skeleton.globals_into(st.Joints, locals, globals) {
+    match skeleton.globals_into(joints, locals, globals) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => { }
     }
-    match skin.palette_into(globals, st.inverse, palette) {
+    match skin.palette_into(globals, inverse, palette) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => return Ok(moment)
     }
 }
 
+// Palette evaluates the pose at st.Seconds without touching a vertex. Both
+// destinations hold one model-space transform per joint.
+func Palette(st: view[PaletteState], plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
+    return paletteAt(st.Joints, st.inverse, st.Seconds, plan, globals, palette)
+}
+
 // Pose also deforms the bind vertices into st.Vertices on the CPU.
 func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var palette: [29]geometry.Transform = zero()
-    moment := Palette(st, plan, globals, palette)?
+    moment := paletteAt(st.Joints, st.inverse, st.Seconds, plan, globals, palette)?
     n := st.Body.VertexCount
     match skin.deform_into(st.Body.Vertices[:n], st.Weights[:n], palette, st.Vertices[:n]) {
         Err(e) => return Err(scene.Error.Application)
@@ -80,10 +139,10 @@ func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -
 }
 
 // Finish writes the material of one part.
-func Finish(s: edit[scene.Writer], st: view[State], i: usize) -> Result[(), scene.Error] {
+func Finish(s: edit[scene.Writer], body: view[anatomy.Mesh], i: usize) -> Result[(), scene.Error] {
     var roughness: f32 = 0.85f32
     if i == 3usize { roughness = 0.19f32 }
-    return s.standard(scene.material(20u32+u32(i)),st.Body.Parts[i].Color,roughness,0.0f32)
+    return s.standard(scene.material(20u32+u32(i)),body.Parts[i].Color,roughness,0.0f32)
 }
 
 func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool) -> Result[(), scene.Error] {
@@ -92,7 +151,7 @@ func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool)
         shape := scene.geometry(10u32+u32(i))
         s.indexed(shape, st.Vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.Body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
         if setup || restore {
-            Finish(s,st,i)?
+            Finish(s,st.Body,i)?
             if setup { s.mesh(scene.node(30u32+u32(i)),scene.node(1u32),shape,scene.material(20u32+u32(i)))? }
         }
     }

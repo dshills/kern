@@ -23,8 +23,9 @@ const ACTOR = 1, CAMERA = 5, GEOMETRY = 10, MATERIAL = 20, MESH = 30, SKIN = 40,
 const JOINTS = 29, VERTICES = 6510;
 const POSE_BYTES = 20 + 48*JOINTS;
 const MOVING = 16 + POSE_BYTES + 56 + 52, RESTING = MOVING - 52;
-// rig.State ends with Vertices, then Seconds (f64) and Actor (three f64).
-const CLOCK = 32, DEFORMED = 16000*24;
+// rig.State ends with Weights, Vertices, then Seconds (f64) and Actor (three f64).
+// rig.PaletteState omits Weights and Vertices, ending directly with Seconds and Actor.
+const CLOCK = 32, WEIGHTS = 16000*24, DEFORMED = 16000*24;
 const STACK = 524288; // kern.mod
 
 // Rows are rounded to f32, at most 2^-25 each on entries up to 1. Vertices
@@ -174,6 +175,7 @@ for (const build of builds) {
     assert.equal(objects.size, p.cpu.registry.objects.size + 6);
     assert.equal(p.palette.registry.retainedBytes - p.cpu.registry.retainedBytes, 24*VERTICES + 48*JOINTS);
     t.diagnostic(JSON.stringify({cpuSetup: cpu.length, paletteSetup: bytes.length,
+      cpuState: p.cpu.state().length, paletteState: p.palette.state().length,
       cpuStack: p.cpu.stack(), paletteStack: p.palette.stack()}));
   });
 
@@ -219,22 +221,23 @@ for (const build of builds) {
     }
   });
 
-  test('no vertex is deformed in Wasm (' + build.level + ')', () => {
+  test('no vertex is deformed in Wasm and PAL1 omits CPU deformation scratch (' + build.level + ')', () => {
     const p = pair(build);
     const buffer = state => state.subarray(state.length - CLOCK - DEFORMED, state.length - CLOCK);
     p.step();
     const before = [p.cpu, p.palette].map(x => x.state());
+    assert.equal(before[0].length - before[1].length, WEIGHTS + DEFORMED);
     for (let i = 0; i < 30; i++) p.step({delta: 0.1});
     const after = [p.cpu, p.palette].map(x => x.state());
-    // The CPU build shows that this is where deformed vertices would be.
+    // The CPU build shows that this is where deformed vertices live and change.
     assert.ok(buffer(after[0]).some(x => x !== 0));
     assert.ok(!Buffer.from(buffer(after[0])).equals(buffer(before[0])));
-    assert.ok(buffer(after[1]).every(x => x === 0));
+    // The PAL1 build omits Weights and Vertices and leaves everything before CLOCK immutable after setup.
     const end = before[1].length - CLOCK;
     assert.ok(Buffer.from(after[1].subarray(0, end)).equals(before[1].subarray(0, end)));
   });
 
-  test('a PAL1 session admits each pose and replays a skinned pick (' + build.level + ')', () => {
+  test('a PAL1 session admits each pose and replays a skinned pick (' + build.level + ')', t => {
     const size = {width: 1200, height: 780};
     assert.throws(() => openScene(build.palette), /version/);
     let admitted = 0;
@@ -264,6 +267,10 @@ for (const build of builds) {
     }
     assert.equal(admitted, 411);
     assert.equal(session.memoryBytes, memoryBytes);
+    const cpuSession = openScene(build.cpu);
+    t.diagnostic(JSON.stringify({cpuMemory: cpuSession.memoryBytes, paletteMemory: memoryBytes}));
+    assert.ok(memoryBytes < cpuSession.memoryBytes);
+    cpuSession.dispose();
     session.dispose();
   });
 }
