@@ -51,7 +51,22 @@ function locate(surface, world, normal) {
   const axes = columns.map(unit), offset = world.map((x,k) => x-surface.matrix[12+k]);
   const part = {material:surface.material,geometry:surface.geometry,size};
   const at = place(part,axes.map((axis,k) => dot(axis,offset)/size[k]),axes.map(axis => dot(axis,normal)));
-  return at && {...at,axes};
+  return at && {...vary(at,part.material,surface.part),axes};
+}
+
+// How a tile lies on the instance 'part' of a batch: moved by 'pockets', which
+// are a quarter by half a tile, and mirrored where 'flip' is true.
+export function variant(part) {
+  const bits = part*13%32;
+  return {pockets:[bits&3,bits>>2&1],flip:[!!(bits&8),!!(bits&16)]};
+}
+// Keeps 'turn', the unvaried place around a lathe, to find the seam.
+export function vary(at, material, part) {
+  const {u,v,U,V} = at;
+  if (material !== FOIL) return {...at,turn:u};
+  const {pockets:[across,down],flip:[left,up]} = variant(part);
+  return {...at,turn:u,u:across/4+(left ? -u : u),v:down/2+(up ? -v : v),
+    U:left ? U.map(x => -x) : U,V:up ? V.map(x => -x) : V};
 }
 
 const linear = x => x <= .04045 ? x/12.92 : ((x+.055)/1.055)**2.4;
@@ -88,7 +103,7 @@ export function createSurfaceReader(tiles, {width, inputs, owner, surfaces}) {
     if (facing < .01) normal = unit(sum([normal,1],[input.view,.01-facing]));
     const roughness = [[e,0],[-e,0],[0,e],[0,-e]].reduce((total,[a,b]) => total+sample(relief,u+a,v+b,channel(1)),0)/4;
     const color = [0,1,2].map(k => sample(albedo,u,v,(data,i) => linear(data[i+k]/255)));
-    return {...input,normal,flat:n,roughness,mapped:true,texels,turn:around && u/around,
+    return {...input,normal,flat:n,roughness,mapped:true,texels,turn:around && at.turn/around,
       albedo:surface.material === SOLAR ? color : color.map((x,k) => x*input.albedo[k])};
   };
 }

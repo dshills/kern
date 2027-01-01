@@ -98,6 +98,11 @@ coordinates of each part:
   lines, stay plain. So do all other materials, including bolts.
 - The tile keeps its proportions, except on the inside and sloped edges of a
   foil ring, where it can be up to 27% narrower around the axis.
+- Foil parts of the same shape and size get different folds. Each part's place
+  in its batch picks one of 32 variants, which move the tile by whole quilted
+  pockets and may mirror it. Seams, stitches and tile size stay the same, and
+  cylinders still close. Moves alone give eight variants, too few for the
+  station's 12 equal boxes. Solar cells do not vary.
 
 Kern generates two 512×512 materials once per page. JavaScript then builds
 the smaller mip levels, because a GPU would average the two bytes of each
@@ -114,8 +119,11 @@ restored context or device uploads them again without running Kern again.
 
 Limitations:
 
-- Parts of the same shape and size show the same folds, and large panels
-  repeat every four cells.
+- Every variant comes from one tile, so a fold seen on one part may turn up
+  elsewhere on another, perhaps mirrored. Opposite faces of a box share
+  their folds, and large panels repeat every four cells.
+- Variants repeat after 32 parts in a batch, and start over in each batch.
+  Equal parts in two batches could match, but ORB1 has none.
 - Folds do not line up across the edges of a box or the rim of a cylinder.
 - Distant folds average out to a smooth surface. The lost roughness is not
   added back, so highlights are a little too sharp far away.
@@ -147,7 +155,8 @@ camera from the host's Three.js view. For PBR shading they compare the
 hardware with a separate double precision reference, and every pixel,
 including the sky, between the two APIs. For shadows they trace sun rays
 through the host's triangles in double precision. For surface maps they sample
-Kern's tiles in double precision at eight close-ups. They need Chrome with a WebGPU
+Kern's tiles in double precision at ten close-ups, and compare equal foil
+parts from the same angle. They need Chrome with a WebGPU
 adapter, as described in the [host README](../../README.md).
 
 ## Camera math

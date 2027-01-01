@@ -11,7 +11,7 @@ import {openChrome} from '../../../examples/web-graphics/test/launch.mjs';
 import {createOracle, compare} from './diagnostic-oracle.mjs';
 import {shade} from './diagnostic-pbr-oracle.mjs';
 import {createSunTracer} from './diagnostic-shadow-oracle.mjs';
-import {createSurfaceReader, generate, place} from './diagnostic-surface-oracle.mjs';
+import {createSurfaceReader, generate, place, variant, vary} from './diagnostic-surface-oracle.mjs';
 
 const dist = new URL('../../../dist/web-graphics/orbital/diagnostic/',import.meta.url);
 const captures = new URL('captures/',dist);
@@ -632,6 +632,9 @@ const closeups = {
   rods:near(['foil','plain','small','dark'],[1.0,.1,65.6],[.75,0,64.8]),
   'sunlit panel':near(['solar','plain','lit'],[-5.1,.42,63.58],[-5.2,0,63.35]),
   'sunlit blanket':near(['foil','lit'],[-2.6,.42,-2.0],[-1.723,.304,-2.0]),
+  // Parts whose tile is moved and mirrored, the first across its own seam.
+  'varied seam':near(['foil','seam','dark'],[2.9,.45,-18.1],[1.88,.33,-18.2]),
+  'varied box':near(['foil','lit'],[-11.07,-.33,-9.8],[-9.99,-.285,-9.96]),
 };
 
 for (const [name,pose] of Object.entries(closeups)) test('surface maps match Kern\'s tiles on both APIs: '+name,async t => {
@@ -747,6 +750,131 @@ test('maps keep their real size on every part',t => {
   oracle.dispose();
   session.dispose();
 });
+
+// Foil parts that show a map, grouped by shape and size.
+function foilTwins(registry) {
+  const groups = new Map();
+  for (const r of registry.objects.values()) {
+    if (r.material !== 23) continue;
+    for (let i = 0; i < r.matrices.length; i += 16) {
+      const size = [0,4,8].map(c => Math.hypot(...r.matrices.subarray(i+c,i+c+3)));
+      if (!place({material:23,geometry:r.geometry,size},[.25,.25,.5],[0,0,1])) continue;
+      const key = r.geometry+': '+size.map(x => x.toFixed(3)).join(' x ');
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push({geometry:r.geometry,size,part:i/16});
+    }
+  }
+  return groups;
+}
+
+test('equal foil parts never share folds, and every cylinder still closes',t => {
+  const {session,oracle} = mirror(640,400), groups = foilTwins(session.registry);
+  for (const [name,parts] of groups) {
+    assert.equal(new Set(parts.map(({part}) => JSON.stringify(variant(part)))).size,parts.length,name);
+    for (const {geometry,size,part} of parts) if (geometry !== 10) {
+      const [a,b] = [1e-9,-1e-9].map(angle => vary(place({material:23,geometry,size},
+        [Math.cos(angle),Math.sin(angle),.1],[1,0,0]),23,part));
+      assert.ok(Math.abs(b.u-a.u) > .5 && Math.abs(b.u-a.u-Math.round(b.u-a.u)) < 1e-6,name+' seam');
+      assert.equal(a.v,b.v);
+    }
+  }
+  t.diagnostic(JSON.stringify([...groups].map(([name,parts]) => [name,parts.length])));
+  assert.equal(Math.max(...[...groups.values()].map(parts => parts.length)),12,'more than the eight phases alone could tell apart');
+  oracle.dispose();
+  session.dispose();
+});
+
+test('all 32 foil variants keep Kern\'s seams and stitches but move the folds',t => {
+  const size = 512, {albedo,relief} = generate(surfaceWasm)[23], variants = Array.from({length:32},(_,i) => i);
+  // Where variant 'part' puts texel (x, y). Texel centers land on centers.
+  const texel = (part, x, y) => {
+    const {u,v} = vary({u:(x+.5)/size,v:(y+.5)/size,U:[],V:[]},23,part), at = [u,v].map(c => (c%1+1)%1*size-.5);
+    for (const c of at) assert.equal(c,Math.round(c));
+    return 4*(at[1]*size+at[0]);
+  };
+  const height = i => relief[i]*256+relief[i+2];
+  let seam = 0, shape = 0, color = 0;
+  // Kern's seams run along both texels beside each quarter of U and half of V.
+  for (let a = 0; a < size; a++) for (const [x,y] of [...[0,127,128,255,256,383,384,511].map(x => [x,a]),...[0,255,256,511].map(y => [a,y])]) {
+    const from = 4*(y*size+x);
+    for (const part of variants) {
+      const to = texel(part,x,y);
+      seam++;
+      shape = Math.max(shape,Math.abs(height(from)-height(to))/65535,Math.abs(relief[from+1]-relief[to+1])/255);
+      color = Math.max(color,Math.abs(albedo[from]-albedo[to])/255);
+    }
+  }
+  // The pockets' common shape is the mean of all variants. Folds are the rest.
+  const grid = [];
+  for (let y = 2; y < size; y += 5) for (let x = 2; x < size; x += 5) grid.push([x,y]);
+  const maps = variants.map(part => grid.map(([x,y]) => height(texel(part,x,y))));
+  const mean = grid.map((_,i) => maps.reduce((sum,map) => sum+map[i],0)/32);
+  const folds = maps.map(map => map.map((h,i) => h-mean[i]));
+  const product = (a,b) => a.reduce((sum,x,i) => sum+x*b[i],0);
+  let alike = -1;
+  for (const a of variants) for (let b = 0; b < a; b++) {
+    alike = Math.max(alike,product(folds[a],folds[b])/Math.sqrt(product(folds[a],folds[a])*product(folds[b],folds[b])));
+  }
+  t.diagnostic(JSON.stringify({seam,shape,color,alike}));
+  assert.ok(shape <= 1/255+1e-9,'seams and stitches stay put');
+  assert.ok(color < .03,'a fifth of the folds\' color shows through a seam'); // 11% at most, before that.
+  assert.ok(alike < .6,'no two variants share their folds');
+});
+
+for (const backend of ['webgl2','webgpu']) for (const shadows of [false,true]) {
+  test(backend+(shadows ? ' shadows' : '')+' shows different folds on equal parts from the same angle',async t => {
+    const width = 320, height = 240;
+    const pages = await Promise.all([openSurfaces(t,backend,shadows,width,height,pointSample),
+      (shadows ? openShadows : openPBR)(t,backend,width,height,pointSample)]);
+    const {session,oracle} = mirror(width,height,() => [0,0,0]); // Only to find the parts.
+    oracle.apply([aside]);
+    const groups = new Map(), pairs = {compared:0,unlike:0};
+    for (const surface of oracle.render().surfaces) {
+      if (surface?.material !== 23) continue;
+      const size = [0,4,8].map(c => Math.hypot(...surface.matrix.slice(c,c+3)));
+      if (!place({material:23,geometry:surface.geometry,size},[.25,.25,.5],[0,0,1])) continue;
+      const key = surface.geometry+': '+size.map(x => x.toFixed(3)).join(' x ');
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push({center:surface.matrix.slice(12,15),reach:Math.max(...size)});
+    }
+    for (const [name,parts] of groups) {
+      if (parts.length < 2) continue;
+      const shots = [];
+      for (const {center:[x,y,z],reach} of parts) {
+        const camera = {op:9,id:2,eye:[x+.5*reach,y+.3*reach,z+3*reach],target:[x,y,z],fov:.6,near:.05,far:2000};
+        const images = await Promise.all(pages.map(({page}) => advance(page,[],{transform:aside,camera})));
+        oracle.apply([camera]);
+        const {owner,surfaces} = oracle.render();
+        shots.push({mapped:images[0].pixels,plain:images[1].pixels,
+          shows:i => { const s = surfaces[owner[i]]; return s?.material === 23 && Math.hypot(...s.matrix.slice(12,15).map((c,k) => c-[x,y,z][k])) < 1e-6; }});
+      }
+      // Count only pixels that look the same on both parts without the maps.
+      let least = 1, common = width*height;
+      for (let a = 0; a < shots.length; a++) for (let b = 0; b < a; b++) {
+        let same = 0, differ = 0;
+        for (let i = 0; i < width*height; i++) {
+          const j = 4*((height-1-Math.floor(i/width))*width+i%width);
+          if (!shots[a].shows(i) || !shots[b].shows(i) || apart(shots[a].plain,shots[b].plain,j) > 1) continue;
+          same++;
+          if (apart(shots[a].mapped,shots[b].mapped,j) > 4) differ++;
+        }
+        // Sun on one part and shade on the other leave nothing to compare.
+        if (shadows && same <= 500) { pairs.unlike++; continue; }
+        pairs.compared++;
+        common = Math.min(common,same);
+        least = Math.min(least,differ/same);
+      }
+      t.diagnostic(name+' '+JSON.stringify({parts:parts.length,common,least:+least.toFixed(3)}));
+      assert.ok(common > 500,name+' compares enough of the parts');
+      assert.ok(least > .3,name+' shows its own folds');
+    }
+    t.diagnostic(JSON.stringify(pairs));
+    assert.ok(pairs.unlike < pairs.compared,'most pairs are lit alike');
+    for (const {problems} of pages) assert.deepEqual(problems,[]);
+    oracle.dispose();
+    session.dispose();
+  });
+}
 
 test('mip levels average light and 16-bit heights down to one texel',() => {
   const maps = createMaps(surfaceWasm), tiles = generate(surfaceWasm);

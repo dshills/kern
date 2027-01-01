@@ -36,7 +36,7 @@ struct Varyings {
   @location(5) gradientV: vec3f,` : ''}
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) normal: vec3f,
-    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f${surfaces ? ', @location(6) uv: vec2f' : ''}) -> Varyings {
+    @location(2) i0: vec4f, @location(3) i1: vec4f, @location(4) i2: vec4f, @location(5) i3: vec4f${surfaces ? ', @location(6) uv: vec2f, @builtin(instance_index) instance: u32' : ''}) -> Varyings {
   let p = node.world*mat4x4f(i0,i1,i2,i3)*vec4f(position,1);
   // Instance axes are orthogonal, so the inverse transpose is a rescale.
   let a = i0.xyz; let b = i1.xyz; let c = i2.xyz;
@@ -60,9 +60,11 @@ const surfaceVertex = `
     let axes = mat3x3f(m[0].xyz,m[1].xyz,m[2].xyz);
     let size = vec3f(length(axes[0]),length(axes[1]),length(axes[2]));
     let side = facing(normal/size,node.turned);
-    mapAt = vec3f(mapPoint(position,size,side,node.surface,uv.x),mapped(size,side,node.surface,node.turned));
-    gradientU = axes*(alongU(position,size,side,node.surface)/size);
-    gradientV = axes*(alongV(size,side,node.surface)/size);
+    let part = f32(instance);
+    let way = mirror(part,node.surface);
+    mapAt = vec3f(phase(part,node.surface)+way*mapPoint(position,size,side,node.surface,uv.x),mapped(size,side,node.surface,node.turned));
+    gradientU = axes*(way.x*alongU(position,size,side,node.surface)/size);
+    gradientV = axes*(way.y*alongV(size,side,node.surface)/size);
   }`;
 
 const instanceLayout = {arrayStride:64,stepMode:'instance',

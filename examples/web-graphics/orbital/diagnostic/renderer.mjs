@@ -29,9 +29,11 @@ void main() {
     mat3 axes = mat3(world*instance);
     vec3 size = vec3(length(axes[0]),length(axes[1]),length(axes[2]));
     float side = facing(normal/size,turned);
-    mapAt = vec3(mapPoint(position,size,side,surface,uv.x),mapped(size,side,surface,turned));
-    gradientU = axes*(alongU(position,size,side,surface)/size);
-    gradientV = axes*(alongV(size,side,surface)/size);
+    float part = float(gl_InstanceID);
+    vec2 way = mirror(part,surface);
+    mapAt = vec3(phase(part,surface)+way*mapPoint(position,size,side,surface,uv.x),mapped(size,side,surface,turned));
+    gradientU = axes*(way.x*alongU(position,size,side,surface)/size);
+    gradientV = axes*(way.y*alongV(size,side,surface)/size);
   }` : ''}
 }`;
 const surfaceVertex = `

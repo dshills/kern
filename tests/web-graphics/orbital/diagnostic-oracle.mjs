@@ -109,7 +109,7 @@ export function createOracle(width, height, shade) {
           n.fromBufferAttribute(normal,i).applyMatrix3(normals).normalize();
           points.push({world,normal:n.toArray(),clip:v.applyMatrix4(viewProjection).toArray()});
         }
-        if (shade) surfaces.push({index,points:points.map(p => p.world),vehicle:vehicle(node),plume:node.material === view.get(32),
+        if (shade) surfaces.push({index,part:j,points:points.map(p => p.world),vehicle:vehicle(node),plume:node.material === view.get(32),
           matrix:matrix.toArray(),material:named(20,33,node.material),geometry:named(10,16,node.geometry)});
         for (let i = 0; i < index.length; i += 3) {
           clipped([points[index[i]],points[index[i+1]],points[index[i+2]]],node.material);

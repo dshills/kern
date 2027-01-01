@@ -107,6 +107,20 @@ vec2 mapPoint(vec3 p, vec3 size, float side, float layer, float turn) {
   float u = dot(alongU(p,size,side,layer),q);
   if (side > 2.5) { u = turn*rounds(size.x); }
   return vec2(u,dot(alongV(size,side,layer),q));
+}
+// Foil of the same shape and size still gets its own folds. 'part' counts the
+// instances of a draw. Each moves its tile by whole quilted pockets, which are
+// 1/4 by 1/2 tile, and may mirror it. Seams and stitches repeat with the
+// pockets and are symmetric, so they stay where they were. The folds do not.
+// The 32 variants are exact in binary. An odd factor visits them all and sets
+// neighbors apart. Solar cells never vary.
+vec2 phase(float part, float layer) {
+  float k = 13.*part;
+  return layer*vec2(fract(k/4.),.5*floor(2.*fract(k/8.)));
+}
+vec2 mirror(float part, float layer) {
+  float k = 13.*part;
+  return vec2(1.)-2.*layer*floor(2.*fract(vec2(k/16.,k/32.)));
 }`;
 // 'reliefAt' samples the map, which each API declares for itself.
 export const reliefSource = `
