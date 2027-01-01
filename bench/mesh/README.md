@@ -83,16 +83,38 @@ The errors are distances between unit vectors, the largest on each mesh.
 The cost of smoothing grows in proportion to the mesh. The other two steps
 sort, so they cost more per triangle on the large one.
 
+## How compiler partitioning affects the results
+
+On the M4 Pro, the Go-built release compiler at `8670e863` split the
+benchmark across three LLVM modules. The sort inside `mesh.weld` could
+see only a declaration of `mesh.before`. Its machine code contained 28
+direct call sites for that comparator. The same happened to
+`edges.link_before` inside `edges.grouped_links`.
+
+To reproduce the sensitivity, change the odd-round expression in `turn`
+from `(round + n - i) % n` to `(round + n - i % n) % n`. The caller
+always supplies `i < n`, and the timer excludes `turn`. This change put
+`mesh.before` in the same module as its sort. All 28 call sites disappeared.
+The edge comparator stayed separate. Module placement can vary by host.
+
+The table shows medians of nine interleaved release runs per build, each
+with six rounds and the usual 64 small and four large calls per sample.
+The visibility experiments supplied comparator bodies as
+`available_externally` in the calling LLVM module before compilation.
+
+| Build | Small weld | Large weld | Large edge preparation |
+| --- | ---: | ---: | ---: |
+| Original | 46.3 µs | 1.308 ms | 10.40 ms |
+| Original with both bodies visible | 31.1 µs | 1.167 ms | 8.60 ms |
+| Equivalent expression | 30.6 µs | 1.169 ms | 10.41 ms |
+| Equivalent expression with comparator inlining disabled for welding | 44.0 µs | 1.276 ms | 10.39 ms |
+
+Changing object link order moved welding times by less than 1%. All
+builds produced identical check records. Check comparator placement before
+attributing a timing change to a library edit.
+
 ## Limits
 
-- **The `weld` times depend on how the benchmark happens to compile.** An
-  equivalent change to the arithmetic in `turn`, which no timed call uses,
-  gave fastest times of 30 µs instead of 46 µs on the small mesh and 1.1 ms instead of 1.25 ms
-  on the large one, every time. In the faster program the comparison
-  passed to the sort was inlined without branches; in this one it jumps to
-  `mesh.before`. That is the likely cause, but it was not tested alone.
-  Compare the machine code before crediting a change in `weld` of this size to
-  the library.
 - Both meshes are regular grids with their vertices in order. Scanned or
   shuffled meshes give the sorts other work.
 - Every call repeats the same input, so the processor can learn the small
