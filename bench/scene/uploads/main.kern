@@ -1,0 +1,216 @@
+// Workloads for counting what the direct renderers upload. The pointer's x in
+// the setup frame chooses one. After that, each frame depends only on its tick.
+//
+// The surface is a 64 by 64 grid of cells, either one mesh or 8 by 8 patches
+// of 8 by 8 cells, with the same vertices. A small bump moves over it.
+module uploads
+import "std/scene"
+
+const cells: usize = 64usize
+const patch_cells: usize = 8usize
+const patches: usize = 8usize  // along each side
+const batch: usize = 256usize
+
+// Keep the order of bench.mjs.
+const still: u32 = 0u32
+const camera: u32 = 1u32
+const resend: u32 = 2u32
+const transform: u32 = 3u32
+const rebake: u32 = 4u32
+const batch_node: u32 = 5u32
+const batch_all: u32 = 6u32
+const batch_one: u32 = 7u32
+const bump_whole: u32 = 8u32
+const bump_patches: u32 = 9u32
+const hole: u32 = 10u32
+
+struct State {
+    workload: u32
+    vertices: [4225]scene.Vertex
+    indices: [24576]u32
+    matrices: [256]scene.Matrix
+}
+
+struct Point { x: i32; y: i32 }
+
+// The bump moves one cell right in each frame, and one up in every other.
+func center(tick: u32) -> Point {
+    return Point { x: 2i32 + i32(tick % 61u32), y: 17i32 + i32(tick % 61u32) / 2i32 }
+}
+
+func square(x: i32) -> i32 { return x * x }
+
+// The bump covers the vertices within 2.5 cells.
+const reach: f32 = 6.25f32
+
+func grid_vertex(x: usize, y: usize, bump: Point) -> scene.Vertex {
+    u := f32(x) / 32.0f32 - 1.0f32
+    v := f32(y) / 32.0f32 - 1.0f32
+    var z: f32 = 0.125f32 * (u * u - v * v)
+    var dx: f32 = 0.25f32 * u
+    var dy: f32 = -0.25f32 * v
+    a := f32(i32(x) - bump.x)
+    b := f32(i32(y) - bump.y)
+    k := 1.0f32 - (a * a + b * b) / reach
+    if k > 0.0f32 {
+        z = z + 0.0625f32 * k * k
+        // One cell is 1/32 wide.
+        slope := 0.0625f32 * 2.0f32 * k * (-2.0f32 / reach) * 32.0f32
+        dx = dx + slope * a
+        dy = dy + slope * b
+    }
+    return scene.vertex(scene.xyz(u, v, z), scene.normalized(scene.xyz(-dx, -dy, 1.0f32)))
+}
+
+func put_vertices(out_vertices: edit[]scene.Vertex, x0: usize, y0: usize, n: usize, bump: Point) {
+    for j in 0usize..n + 1usize {
+        for i in 0usize..n + 1usize {
+            out_vertices[j * (n + 1usize) + i] = grid_vertex(x0 + i, y0 + j, bump)
+        }
+    }
+}
+
+func put_indices(out_indices: edit[]u32, n: usize) {
+    for j in 0usize..n {
+        for i in 0usize..n {
+            a := u32(j * (n + 1usize) + i)
+            c := a + u32(n) + 1u32
+            at := 6usize * (j * n + i)
+            out_indices[at] = a
+            out_indices[at + 1usize] = a + 1u32
+            out_indices[at + 2usize] = c + 1u32
+            out_indices[at + 3usize] = a
+            out_indices[at + 4usize] = c + 1u32
+            out_indices[at + 5usize] = c
+        }
+    }
+}
+
+// The same rigid motion for every way of moving something: a turn about the
+// vertical axis and a shift. tan(angle/2) is t, so no trigonometry is needed.
+func motion(tick: u32) -> scene.Transform {
+    t := f32(tick) / 128.0f32
+    r := sqrt(1.0f32 + t * t)
+    return scene.trs(scene.xyz(0.25f32 * t, 0.0f32, -0.5f32 * t), scene.quat(0.0f32, t / r, 0.0f32, 1.0f32 / r), scene.uniform(1.0f32))
+}
+
+func turn(m: view[scene.Matrix], v: scene.Vec3, shift: f32) -> scene.Vec3 {
+    return scene.xyz(m.values[0usize] * v.x + m.values[4usize] * v.y + m.values[8usize] * v.z + shift * m.values[12usize], m.values[1usize] * v.x + m.values[5usize] * v.y + m.values[9usize] * v.z + shift * m.values[13usize], m.values[2usize] * v.x + m.values[6usize] * v.y + m.values[10usize] * v.z + shift * m.values[14usize])
+}
+
+func whole(s: edit[scene.Writer], state: edit[State], tick: u32) -> Result[(), scene.Error] {
+    var bump: Point = Point { x: -9i32, y: -9i32 }
+    if state.workload == bump_whole { bump = center(tick) }
+    put_vertices(state.vertices, 0usize, 0usize, cells, bump)
+    put_indices(state.indices, cells)
+    if state.workload == rebake {
+        m := scene.matrix(motion(tick))
+        for i in 0usize..4225usize {
+            v := state.vertices[i]
+            state.vertices[i] = scene.vertex(turn(m, v.position, 1.0f32), turn(m, v.normal, 0.0f32))
+        }
+    }
+    if state.workload == hole {
+        // Two degenerate triangles remove a cell and keep the index count.
+        at := 6usize * (65usize * usize(tick % 64u32))
+        for i in 0usize..6usize { state.indices[at + i] = 0u32 }
+    }
+    return s.indexed(scene.geometry(1u32), state.vertices, state.indices)
+}
+
+func patch(s: edit[scene.Writer], state: edit[State], px: usize, py: usize, bump: Point) -> Result[(), scene.Error] {
+    put_vertices(state.vertices[0usize:81usize], px * patch_cells, py * patch_cells, patch_cells, bump)
+    put_indices(state.indices[0usize:384usize], patch_cells)
+    return s.indexed(scene.geometry(100u32 + u32(py * patches + px)), state.vertices[0usize:81usize], state.indices[0usize:384usize])
+}
+
+func gap(x: i32, low: i32) -> i32 {
+    if x < low { return low - x }
+    if x > low + 8i32 { return x - low - 8i32 }
+    return 0i32
+}
+
+func touches(px: usize, py: usize, bump: Point) -> bool {
+    return f32(square(gap(bump.x, 8i32 * i32(px))) + square(gap(bump.y, 8i32 * i32(py)))) < reach
+}
+
+// Put one instance of the small mesh in its place on a 16 by 16 board.
+func placed(i: usize, tick: u32) -> scene.Matrix {
+    m := motion(tick)
+    p := scene.xyz(m.position.x + 0.25f32 * f32(i % 16usize) - 2.0f32, 0.25f32 * f32(i / 16usize) - 2.0f32, m.position.z)
+    return scene.matrix(scene.trs(p, m.rotation, scene.uniform(0.1f32)))
+}
+
+func setup(s: edit[scene.Writer], state: edit[State]) -> Result[(), scene.Error] {
+    shape := scene.geometry(1u32)
+    finish := scene.material(2u32)
+    body := scene.node(3u32)
+    s.standard(finish, scene.rgb(0.2f32, 0.5f32, 0.7f32), 0.5f32, 0.0f32)?
+    s.ambient(scene.node(4u32), scene.white(), 0.6f32)?
+    s.directional(scene.node(5u32), scene.white(), 2.5f32, scene.xyz(-0.48f32, -0.64f32, -0.6f32))?
+    s.orbit_camera(scene.node(6u32), scene.xyz(0.0f32, 0.0f32, 3.0f32))?
+    if state.workload == bump_patches {
+        for y in 0usize..patches {
+            for x in 0usize..patches {
+                patch(s, state, x, y, center(0u32))?
+                i := u32(y * patches + x)
+                s.mesh(scene.node(200u32 + i), scene.root(), scene.geometry(100u32 + i), finish)?
+            }
+        }
+        return Ok(())
+    }
+    if state.workload >= batch_node && state.workload <= batch_one {
+        put_vertices(state.vertices[0usize:81usize], 28usize, 28usize, patch_cells, Point { x: 32i32, y: 32i32 })
+        put_indices(state.indices[0usize:384usize], patch_cells)
+        s.indexed(shape, state.vertices[0usize:81usize], state.indices[0usize:384usize])?
+        for i in 0usize..batch { state.matrices[i] = placed(i, 0u32) }
+        return s.instances(body, scene.root(), shape, finish, state.matrices)
+    }
+    whole(s, state, 0u32)?
+    return s.mesh(body, scene.root(), shape, finish)
+}
+
+func update(s: edit[scene.Writer], state: edit[State], tick: u32) -> Result[(), scene.Error] {
+    w := state.workload
+    body := scene.node(3u32)
+    if w == camera { return s.orbit_camera(scene.node(6u32), scene.xyz(f32(tick) / 64.0f32, 0.0f32, 3.0f32)) }
+    if w == transform || w == batch_node { return s.transform(body, motion(tick)) }
+    if w == resend || w == rebake || w == bump_whole || w == hole { return whole(s, state, tick) }
+    if w == batch_all || w == batch_one {
+        if w == batch_one {
+            // Each frame moves the next instance, which then stays there.
+            i := usize(tick) % batch
+            state.matrices[i] = placed(i, 16u32)
+        } else {
+            for i in 0usize..batch { state.matrices[i] = placed(i, tick) }
+        }
+        return s.instance_transforms(body, state.matrices)
+    }
+    if w == bump_patches {
+        // Send the patches that the bump leaves or enters.
+        for y in 0usize..patches {
+            for x in 0usize..patches {
+                if touches(x, y, center(tick)) || touches(x, y, center(tick - 1u32)) {
+                    patch(s, state, x, y, center(tick))?
+                }
+            }
+        }
+    }
+    return Ok(())
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[State]) -> Result[(), scene.Error] {
+    if frame.setup {
+        if !(frame.x >= 0.0f32 && frame.x <= f32(hole)) { return Err(scene.Error.Application) }
+        state.workload = u32(frame.x)
+        return setup(s, state)
+    }
+    return update(s, state, frame.tick)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 262144u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
