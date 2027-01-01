@@ -7,6 +7,21 @@ import "std/str"
 
 const BulkBytes: usize = 128usize
 
+// LLVM scalarizes a by-value record into its fields, even a dense
+// record of byte-sized flags that fits well below the bulk byte limit.
+func dense_record(layout: view[Layout]) -> bool {
+    if layout.Kind != Record || layout.Owned || layout.Fields.len() < 24usize { return false }
+    for field in layout.Fields.as_view() { if field == Void || field >= Aggregate { return false } }
+    return true
+}
+
+func bulk_copy_type(layouts: view[Vec[Layout]], ty: usize, optimized: bool) -> bool {
+    if ty < Aggregate { return false }
+    with layout := layouts.get(ty - Aggregate) {
+        return layout.ABI.Size > BulkBytes || (optimized && dense_record(layout))
+    }
+}
+
 func bulky(layouts: view[Vec[Layout]], ty: usize) -> bool {
     return ty >= Aggregate && representation(layouts, ty).Size > BulkBytes
 }
@@ -27,7 +42,7 @@ impl Program {
         for layout in self.Layouts.as_view() {
             // Packed fields need unaligned accesses throughout the program.
             if layout.Packed { return }
-            if layout.ABI.Size > BulkBytes { needed = true }
+            if layout.ABI.Size > BulkBytes || (options.Optimized && dense_record(layout)) { needed = true }
         }
         if !needed { return }
         other := Vec[bool].new()
@@ -45,7 +60,7 @@ impl Program {
             inputs := Vec[bool].new()
             for j in 0usize..self.Funcs.get(i).params {
                 slot := self.Funcs.get(i).Slots.as_view()[j]
-                inputs.push(!slot.Borrowed && !slot.Output && bulky(self.Layouts, slot.ty))
+                inputs.push(!slot.Borrowed && !slot.Output && bulk_copy_type(self.Layouts, slot.ty, options.Optimized))
             }
             with fn := self.Funcs.at(i) {
                 fn.keeps_bulk = true
@@ -108,7 +123,7 @@ impl Function {
         held := Vec[bool].new()
         if !self.keeps_bulk { return held }
         found := false
-        for s in self.code.as_view() { if bulky(layouts, s.ty) { found = true; break } }
+        for s in self.code.as_view() { if bulk_copy_type(layouts, s.ty, optimized) { found = true; break } }
         if !found { return held }
         uses.resize(self.code.len(), 0usize)
         users.resize(self.code.len(), 0usize)
@@ -139,13 +154,19 @@ impl Function {
             if uses.as_view()[i] != 1usize || s.ty < Aggregate { continue }
             j := users.as_view()[i]
             user := self.code.as_view()[j]
-            // A nested array can fill its parent's storage directly even
-            // at the bulk threshold. Keep standalone values on the usual
-            // ABI and require two full shuffle stores for the exception.
             if !bulky(layouts, s.ty) {
-                if !optimized || s.op != Construct || user.op != Construct || !held.as_view()[j] ||
-                    layouts.get(s.ty - Aggregate).Kind != Fixed || self.repeated_bytes(s, layouts) == 0usize ||
-                    !self.can_shuffle_repeat(layouts, s) { continue }
+                if !optimized { continue }
+                if s.op == Read || s.op == Load {
+                    // Keep small, field-heavy copies in memory only for a
+                    // local store or a private argument. Results keep their ABI.
+                    if (user.op != Store && !direct_call(user.op)) || !dense_record(layouts.get(s.ty - Aggregate)) { continue }
+                } else {
+                    // A nested array may fill its parent's storage directly
+                    // when there are two full shuffle stores.
+                    if s.op != Construct || user.op != Construct || !held.as_view()[j] ||
+                        layouts.get(s.ty - Aggregate).Kind != Fixed || self.repeated_bytes(s, layouts) == 0usize ||
+                        !self.can_shuffle_repeat(layouts, s) { continue }
+                }
             }
             if user.op == Return && inspect_result { continue }
             final := ((user.op == Store || user.op == Write) && user.y == i) || (user.op == Return && self.bulk_result) ||

@@ -286,3 +286,68 @@ func test_bulk_unpack() {
         expect(bulk_has(text, "@llvm.memcpy.p0.p0.i64(ptr %s2, ptr %src9.1, i64 4096, i1 false)") == bulk)
     }
 }
+
+// A flag record fits below the byte threshold but still has many ABI
+// components. Private copies can use memory, unlike an escaping callback.
+func test_bulk_dense_record() {
+    for mode in 0usize..7usize {
+        p := New()
+        p.Files.push(Source("flags.kern", "func main() {}"))
+        flags := NewLayout(Record, "Flags", 24usize, false)
+        flags.Fields.resize(24usize, Bool)
+        if mode == 1usize { flags.Fields.pop() }
+        if mode == 2usize { flags.Packed = true }
+        flags.ABI = flags.measure(p.Layouts)
+        p.Layouts.push(flags)
+
+        at := Span { Start: 0usize, End: 14usize }
+        main := NewFunction(str.String.from("demo.main"), 0usize, Void, 0usize)
+        main.Declaration = at
+        src := main.slot(1usize, Aggregate)
+        local := main.slot(2usize, Aggregate)
+        entry := main.label()
+        main.start(entry, at)
+        zeroed := main.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
+        main.effect(Store, src, zeroed, 0usize, at)
+        ptr := main.emit(Op(SlotAddr, Aggregate, src, 0usize, 0usize, at))
+        value := main.emit(Op(Read, Aggregate, ptr, 0usize, 0usize, at))
+        main.effect(Store, local, value, 0usize, at)
+        arg := main.emit(Op(Load, Aggregate, local, 0usize, 0usize, at))
+        if mode == 3usize { main.effect(Store, local, zeroed, 0usize, at) }
+        main.Args.push(arg)
+        main.effect(Call, 1usize, 0usize, 1usize, at)
+        if mode == 4usize {
+            cb := NewLayout(Callback, "callback", 1usize, false)
+            cb.Fields.push(Aggregate)
+            cb.Fields.push(Void)
+            cb.ABI = cb.measure(p.Layouts)
+            p.Layouts.push(cb)
+            main.emit(Op(FunctionRef, Aggregate + 1usize, 1usize, 0usize, 0usize, at))
+        }
+        main.effect(Return, 0usize, 0usize, 0usize, at)
+        p.Funcs.push(main)
+        callee := NewFunction(str.String.from("demo.take"), 0usize, Void, 1usize)
+        callee.Declaration = at
+        callee.slot(1usize, Aggregate)
+        start := callee.label()
+        callee.start(start, at)
+        callee.effect(Return, 0usize, 0usize, 0usize, at)
+        p.Funcs.push(callee)
+        p.Entry = 0usize
+
+        options := optimized_code()
+        if mode == 5usize { options.Optimized = false }
+        if mode == 6usize { options.DebugInfo = true }
+        p.bulk_results(options)
+        plan := p.Funcs.get(0usize).plan_bulk(p.Layouts, p.Funcs, options.Optimized)
+        expect(p.Funcs.get(1usize).bulk_input(0usize) == (mode == 0usize || mode == 3usize))
+        expect(plan.holds(value) == (mode == 0usize || mode == 3usize || mode == 4usize))
+        expect(plan.holds(arg) == (mode == 0usize))
+        if mode == 0usize {
+            text := str.String.new()
+            p.llvm(text, options, "", "aarch64-apple-macosx")
+            expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %copy"))
+            expect(bulk_has(text, "call void @llvm.memcpy.p0.p0.i64(ptr %s1, ptr %v"))
+        }
+    }
+}

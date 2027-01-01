@@ -7119,3 +7119,32 @@ Generated release regressed 258.51 to 260.72 ms (5/12 wins), with matching
 checksum but changed executable. In seven additional instrumented builds,
 median last minus mean object completion grew from 24.1 to 30.6 ms.
 No convincing improvement for kawk or krg either.
+
+## 2027-01-01 · Release copies of records with many scalar fields
+
+A 72-byte flag record in krg fits below the 128-byte bulk threshold, but
+LLVM scalarized it across calls. Use the existing private argument copy
+path for non-owning records with at least 24 scalar fields. The result ABI
+and address-taken function signatures stay unchanged. Keep the existing
+guards for packed layouts, debug information and profiling.
+
+Linux Ryzen, 800,000 rows repeating blocks of 1,000. Every third row
+within each block contained timeout and the others success. All rows
+contained status=200. In 18 alternating pairs, median wall ms for count
+timeout 19.65 to 18.04, whole-word success 17.66 to 16.28 and status=200
+19.56 to 17.96. Each won 18/18 and again 32/32 reversing the first order.
+All checks compared output and exit status. Mac M4 Pro CPU medians for
+the same searches improved in two trials under load. Skip wall claims there.
+
+Regression: the absent literal rare-event-X cost 2.70 to 2.90 ms, then
+3.07 to 3.29 ms on Linux. Across 23 absent literals in 14 alternating
+pairs each, the geometric mean ratio was 1.003. Mixed results included
+timed-out at 2.79 to 3.06 ms and unknown at 3.05 to 2.84 ms. Retain the
+change for the consistent gains scanning matching lines. No evidence
+of a general speedup for no-match inputs.
+
+Eleven-round Linux realworld run with release batches and early preparation
+before the record change: krg release 208.80 ms, shifted fail/repair
+9.30/9.36 ms, 30 of 32 object hits. Matched generated debug/release
+97.81/262.41 ms vs Go 212.24/407.37 ms. One warmup, warm runtime cache,
+no application object cache for clean builds.
