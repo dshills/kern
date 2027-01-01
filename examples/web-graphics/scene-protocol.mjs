@@ -1,4 +1,4 @@
-// Scene protocol v1. All offsets, counts and byte products stay exact in
+// Scene protocol v1 and opt-in PAL1. All offsets, counts and byte products stay exact in
 // Number even at the largest u32 counts. Never narrow a range with bit ops.
 export const MAX_BYTES = 16 * 1024 * 1024;
 const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
@@ -161,7 +161,18 @@ function validateVertices(vertices, stride, offset, id) {
   }
 }
 
-function decodeRecord(view, start, end, op, id) {
+// PAL1 encodes three rows of an affine matrix. Check the rotation columns
+// directly in f64, without normalizing away a scale error.
+function rigidRows(rows, i) {
+  const column = k => [rows[i+k], rows[i+k+4], rows[i+k+8]];
+  const x = column(0), y = column(1), z = column(2);
+  const cross = [x[1]*y[2] - x[2]*y[1], x[2]*y[0] - x[0]*y[2], x[0]*y[1] - x[1]*y[0]];
+  return [x,y,z].every(v => Math.abs(dot(v,v) - 1) <= 1e-5) &&
+    Math.abs(dot(x,y)) <= 1e-5 && Math.abs(dot(x,z)) <= 1e-5 &&
+    Math.abs(dot(y,z)) <= 1e-5 && dot(cross,z) > 0;
+}
+
+function decodeRecord(view, start, end, op, id, pal1) {
   let cursor = start + 16;
   function require(ok, message) {
     if (!ok) fail(message, start, id);
@@ -206,6 +217,28 @@ function decodeRecord(view, start, end, op, id) {
     return matrices;
   }
 
+  function jointCount() {
+    const count = word();
+    require(count >= 1 && count <= 256, 'Invalid joint count');
+    return count;
+  }
+  function rig() {
+    const rigLow = word(), rigHigh = word();
+    require(rigLow || rigHigh, 'Missing rig key');
+    return {rigLow, rigHigh};
+  }
+  function pose(count) {
+    require(end - cursor === 48*count, 'Invalid palette size');
+    const rows = new Float32Array(12*count);
+    for (let i = 0; i < rows.length; i += 12) {
+      for (let j = i; j < i+12; j++) rows[j] = number();
+      require(rigidRows(rows, i), 'Invalid joint transform');
+    }
+    // Identity, not a per-ID counter: competing stages must never alias.
+    return {rows, revision: Object.freeze({})};
+  }
+
+  if (!pal1 && op > 17) fail('Unknown scene opcode', start, id);
   switch (op) {
     case 1:
       size(20);
@@ -325,6 +358,49 @@ function decodeRecord(view, start, end, op, id) {
       }
       return {op, id, width, height, radiance};
     }
+    case 18: {
+      require(end - start >= 36, 'Missing skin header');
+      const geometry = word(), vertexCount = word(), count = jointCount(), key = rig();
+      require(vertexCount >= 3, 'Invalid skin vertex count');
+      size(36 + 24*vertexCount);
+      const joints = new Uint16Array(4*vertexCount), weights = new Float32Array(4*vertexCount);
+      for (let i = 0; i < joints.length; i += 4) {
+        for (let j = i; j < i+4; j++) {
+          joints[j] = view.getUint16(cursor, true);
+          cursor += 2;
+          require(joints[j] < count, 'Invalid joint index');
+        }
+        let sum = 0;
+        for (let j = i; j < i+4; j++) {
+          const w = weights[j] = number();
+          require(w >= 0, 'Negative skin weight');
+          if (w === 0) {
+            require(joints[j] === 0, 'Invalid skin padding');
+            continue;
+          }
+          if (j > i) require(w < weights[j-1] || (w === weights[j-1] && joints[j] > joints[j-1]),
+            'Unordered skin influences');
+          for (let k = i; k < j; k++) require(joints[k] !== joints[j], 'Duplicate joint');
+          sum += w;
+        }
+        require(Math.abs(sum - 1) <= 1e-5, 'Invalid skin weight sum');
+        for (let j = i; j < i+4; j++) weights[j] /= sum;
+      }
+      return {op, id, geometry, vertexCount, jointCount: count, ...key, joints, weights};
+    }
+    case 19: {
+      require(end - start >= 32, 'Missing palette header');
+      const owner = word(), count = jointCount();
+      return Object.freeze({op, id, owner, jointCount: count, ...rig(), ...pose(count)});
+    }
+    case 20:
+      size(32);
+      return {op, id, parent: word(), skin: word(), palette: word(), material: word()};
+    case 21: {
+      require(end - start >= 20, 'Missing palette count');
+      const count = jointCount();
+      return {op, id, jointCount: count, ...pose(count)};
+    }
     default:
       fail('Unknown scene opcode', start, id);
   }
@@ -334,7 +410,9 @@ function decodeRecord(view, start, end, op, id) {
 // be replaced on its own. Tangents are optional, the shader can derive them.
 function validateMaps(objects, offset) {
   for (const r of objects.values()) {
-    if ((r.op === 4 || r.op === 5) && objects.get(r.material).normalMap && objects.get(r.geometry).stride < 8) {
+    if (r.op !== 4 && r.op !== 5 && r.op !== 20) continue;
+    const geometry = r.op === 20 ? objects.get(r.skin).geometry : r.geometry;
+    if (objects.get(r.material).normalMap && objects.get(geometry).stride < 8) {
       fail('Normal map requires UVs', offset, r.id);
     }
   }
@@ -344,6 +422,8 @@ function payload(r) {
   if (r?.op === 2) return r.vertices.byteLength + r.indices.byteLength;
   if (r?.op === 15) return r.byteLength;
   if (r?.op === 17) return r.radiance.byteLength;
+  if (r?.op === 18) return r.joints.byteLength + r.weights.byteLength;
+  if (r?.op === 19) return r.rows.byteLength;
   return r?.matrices?.byteLength ?? 0;
 }
 
@@ -353,13 +433,18 @@ export class SceneRegistry {
   #assets = new Set();
   #issued = new Set();
   #references = new Map();
+  #pal1;
+  #skinUsers = new Map();
+  #owners = new Set();
   #revision = 0;
   objects = new Map();
   camera = null;
   environment = null;
   retainedBytes = 0;
 
-  constructor({assets = []} = {}) {
+  constructor({assets = [], profile} = {}) {
+    if (profile !== undefined && profile !== 'PAL1') throw Error('Unknown scene profile');
+    this.#pal1 = profile === 'PAL1';
     for (const id of assets) {
       if (!u32(id) || !id || this.#assets.has(id)) throw Error('Invalid asset ID ' + id);
       this.#assets.add(id);
@@ -371,7 +456,7 @@ export class SceneRegistry {
         bytes.length % 4 || bytes.byteOffset % 4) fail('Invalid frame range', 0);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
     if (view.getUint32(0, true) !== 0x4e43534b) fail('Expected KSCN frame', 0);
-    if (view.getUint32(4, true) !== 1) fail('Unsupported scene version', 4);
+    if (view.getUint32(4, true) !== (this.#pal1 ? 4 : 1)) fail('Unsupported scene version', 4);
     if (view.getUint32(8, true) !== bytes.length) fail('Incorrect frame length', 8);
     const count = view.getUint32(12, true);
     if (count > MAX_COUNT || 16 + count*16 > bytes.length) fail('Invalid record count', 12);
@@ -379,14 +464,29 @@ export class SceneRegistry {
     const revision = this.#revision, records = [];
     let {objects, camera, environment, retainedBytes} = this;
     let issued = this.#issued, references = this.#references;
+    let skinUsers = this.#skinUsers, owners = this.#owners;
+    const writes = this.#pal1 ? new Set() : null;
     if (count) {
+      if (this.#pal1) {
+        skinUsers = new Map(skinUsers);
+        owners = new Set(owners);
+      }
       objects = new Map(objects);
       issued = new Set(issued);
       references = new Map(references);
     }
     function ref(r, delta) {
-      for (const id of [r.parent, r.geometry, r.material, r.normalMap]) {
+      for (const id of [r.parent, r.geometry, r.material, r.normalMap, r.owner, r.skin, r.palette]) {
         if (id) references.set(id, (references.get(id) ?? 0) + delta);
+      }
+      if (r.op === 18) {
+        const users = (skinUsers.get(r.geometry) ?? 0) + delta;
+        if (users) skinUsers.set(r.geometry, users);
+        else skinUsers.delete(r.geometry);
+      }
+      if (r.op === 19) {
+        if (delta > 0) owners.add(r.owner);
+        else owners.delete(r.owner);
       }
     }
 
@@ -398,11 +498,18 @@ export class SceneRegistry {
       if (!id || view.getUint32(offset + 12, true) || length < 16 || length % 4 || end > bytes.length) {
         fail('Invalid record header', offset, id);
       }
-      const r = decodeRecord(view, offset, end, wireOp, id);
+      const r = decodeRecord(view, offset, end, wireOp, id, this.#pal1);
       const op = r.op;
       const prior = objects.get(id);
-      if (op === 6) {
-        if (prior?.parent === undefined) fail('Transform requires a node', offset, id);
+      if (op === 19 || op === 21) {
+        if (writes.has(id)) fail('Duplicate palette write', offset, id);
+        writes.add(id);
+      }
+      if (op === 21) {
+        if (prior?.op !== 19 || prior.jointCount !== r.jointCount) fail('Palette mismatch', offset, id);
+        objects.set(id, Object.freeze({...prior, rows: r.rows, revision: r.revision}));
+      } else if (op === 6) {
+        if (prior?.parent === undefined || prior.op === 20) fail('Transform requires a node', offset, id);
         objects.set(id, {...prior, transform: r});
         worldChanged = true;
       } else if (op === 12) {
@@ -434,6 +541,25 @@ export class SceneRegistry {
             (objects.get(r.geometry)?.op !== 2 || objects.get(r.material)?.op !== 3)) {
           fail('Invalid mesh resources', offset, id);
         }
+        if (op === 2 && skinUsers.has(id)) fail('Geometry held by skin', offset, id);
+        if (op === 18) {
+          const geometry = objects.get(r.geometry);
+          if (geometry?.op !== 2 || geometry.vertices.length !== geometry.stride*r.vertexCount) {
+            fail('Invalid skin geometry', offset, id);
+          }
+        }
+        if (op === 19 && (objects.get(r.owner)?.op !== 1 || owners.has(r.owner))) {
+          fail('Invalid palette owner', offset, id);
+        }
+        if (op === 20) {
+          const skin = objects.get(r.skin), palette = objects.get(r.palette);
+          if (skin?.op !== 18 || palette?.op !== 19 || objects.get(r.material)?.op !== 3 ||
+              palette.owner !== r.parent || skin.jointCount !== palette.jointCount ||
+              skin.rigLow !== palette.rigLow || skin.rigHigh !== palette.rigHigh) {
+            fail('Invalid skinned mesh resources', offset, id);
+          }
+          resourcesChanged = true;
+        }
         if (r.normalMap && objects.get(r.normalMap)?.op !== 15) fail('Invalid normal map', offset, id);
         if (op >= 2 && op <= 5) resourcesChanged = true;
         if (op === 9) {
@@ -461,11 +587,14 @@ export class SceneRegistry {
     if (resourcesChanged) validateMaps(objects, offset);
     if (worldChanged) validateWorld(objects, this.objects, offset);
 
-    return {records, bytes: bytes.length, commit: () => {
+    const candidate = Object.freeze({objects, camera, environment, retainedBytes});
+    return {records, bytes: bytes.length, candidate, commit: () => {
       if (revision !== this.#revision) fail('Stale scene transaction', 0);
       this.#revision++;
       this.#issued = issued;
       this.#references = references;
+      this.#skinUsers = skinUsers;
+      this.#owners = owners;
       this.objects = objects;
       this.camera = camera;
       this.environment = environment;
