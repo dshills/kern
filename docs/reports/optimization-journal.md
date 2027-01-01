@@ -3494,3 +3494,35 @@ fixtures in debug and release, parallel code generation and focused
 literal, aggregate and array tests. New coverage checks negative zero,
 f32 rounding, mutation across calls, a dynamic tail and LLVM copy sizes.
 These timings measure the array probe only.
+
+### First native test launch on Apple silicon
+
+The M4 Pro compiler built for 748d5fbc rejected the installed KERNLLVM1
+helper under strict verification. Rebuilding the matching KERNLLVM2 worker
+restored compilation. The native krg edits reused the link plan and ran
+the fast linker, yet took 78.41/73.59 ms for failure/repair over seven
+rounds after two warmups. In a scratch instrumented compiler, the largest
+delay followed linking. Testing 1, 2, 4 and 8 jobs gave no configuration
+near 25 ms. Preserve the default parallelism. The prewarmed JIT in that
+instrumented session took 16.21/16.75 ms (four rounds after one warmup).
+
+Run `python3 bench/dev/supervisor_startup.py --compiler PATH` to isolate
+launch. Build the krg test suite once, then write identical bytes to a
+new file per pair. Time process creation through the KTS1 greeting and
+two separate guest trials. Relaunch the same file for the second sample.
+All four guest trials must return success with empty output. These are
+wall medians in ms for 20 pairs after four warmups, excluding file writes.
+
+| Host and launch | Ready | First guest | Second guest |
+| --- | ---: | ---: | ---: |
+| M4 Pro fresh | 37.366 | 8.309 | 6.097 |
+| M4 Pro repeat | 7.358 | 7.701 | 5.992 |
+| Linux x86-64 fresh | 0.192 | 0.242 | 0.208 |
+| Linux x86-64 repeat | 0.186 | 0.235 | 0.208 |
+
+Fresh launch cost more in all 20 Mac pairs. The median paired difference
+was 29.54 ms. This measures a new file with known contents, not a cold
+filesystem or a build of changed code. Linux used the array optimization
+on the earlier 0469fe79 snapshot. Host load and toolchains differ. The
+Mac observation supports using the JIT for rapid edits while retaining
+native testing for parity. It establishes no universal launch floor.
