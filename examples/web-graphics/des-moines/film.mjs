@@ -1,5 +1,6 @@
 import {damSpans, mirrorLevel} from './waterline.mjs';
 import {openForest} from './forest.mjs';
+import forestBytes from './forest/kern.mod';
 import * as T from 'three/webgpu';
 import {
   attribute,
@@ -936,7 +937,7 @@ function cullForest(view, mirror, materials, lod) {
     crown.layers.set(treeLayers.source);
   }
   const forest = openForest(
-    bytes(FOREST_BYTES),
+    forestBytes,
     Array.from(kinds, ([trunk, {crown, batches}]) => {
       const box = trunk.boundingBox.clone().union(crown.boundingBox);
       return {bounds: [...box.min.toArray(), ...box.max.toArray()], batches, ...shapes.get(trunk)};
