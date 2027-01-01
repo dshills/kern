@@ -1,0 +1,77 @@
+// A scene whose normal maps come from std/texture, for normal-scene.test.mjs.
+// Each frame after the first makes one kind of change to the same material.
+module demo
+import "std/scene"
+import "std/texture"
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return 4u32 }
+extern "C" func scene_output_bytes() -> u32 { return 2048u32 }
+
+// Converts a small height map and writes it with every mip level.
+func relief(s: edit[scene.Writer], id: scene.Texture, width: u32, height: u32, strength: f64, edge: texture.Edge) -> Result[(), scene.Error] {
+    var heights: [160]u8 = zero()
+    var chain: [256]u8 = zero()
+    w := usize(width)
+    h := usize(height)
+    size := w * h * 4usize
+    if size > 160usize { return Err(scene.Error.Application) }
+    for y in 0usize..h {
+        for x in 0usize..w {
+            i := (y * w + x) * 4usize
+            heights[i] = truncate[u8](x * x * 23usize + y * y * 5usize + y * 41usize + x * y * 17usize)
+            // Green and blue must not matter. Alpha is filtered on its own.
+            heights[i + 1usize] = truncate[u8](x * 91usize)
+            heights[i + 2usize] = truncate[u8](y * 53usize)
+            heights[i + 3usize] = truncate[u8](250usize - x * 13usize - y * 9usize)
+        }
+    }
+    match texture.height_to_normal(w, h, heights[0usize:size], strength, edge, chain) {
+        Ok(n) => { }
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match texture.generate_chain_in_place(w, h, texture.Mode.NormalMap, chain) {
+        Ok(total) => return s.normal_texture(id, width, height, chain[0usize:total])
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], state: edit[u32]) -> Result[(), scene.Error] {
+    panel := scene.geometry(1u32)
+    finish := scene.material(2u32)
+    first := scene.texture(10u32)
+    second := scene.texture(11u32)
+    third := scene.texture(12u32)
+    tint := scene.rgb(1.0f32, 0.5f32, 0.25f32)
+    if frame.setup {
+        n := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+        verts := [
+            scene.vertex(scene.xyz(-1.0f32, -1.0f32, 0.0f32), n), scene.vertex(scene.xyz(1.0f32, -1.0f32, 0.0f32), n),
+            scene.vertex(scene.xyz(1.0f32, 1.0f32, 0.0f32), n), scene.vertex(scene.xyz(-1.0f32, 1.0f32, 0.0f32), n),
+        ]
+        uv := [scene.vec2(0.0f32, 0.0f32), scene.vec2(1.0f32, 0.0f32), scene.vec2(1.0f32, 1.0f32), scene.vec2(0.0f32, 1.0f32)]
+        indices := [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        s.indexed_uv(panel, verts, indices, uv)?
+        relief(s, first, 7u32, 5u32, 3.0f64, texture.Edge.Repeat)?
+        s.standard_normal(finish, tint, 0.25f32, 0.5f32, first)?
+        s.mesh(scene.node(3u32), scene.root(), panel, finish)?
+        s.camera(scene.node(4u32), scene.xyz(0.0f32, 0.0f32, 5.0f32), scene.uniform(0.0f32), 1.0f32, 0.125f32, 256.0f32)?
+    } else if frame.tick == 1u32 {
+        // Swap maps while the first one is still resident.
+        relief(s, second, 13u32, 3u32, -1.5f64, texture.Edge.Clamp)?
+        s.standard_normal(finish, tint, 0.75f32, 0.5f32, second)?
+    } else if frame.tick == 2u32 {
+        s.remove_texture(first)?
+    } else if frame.tick == 3u32 {
+        s.standard(finish, tint, 0.75f32, 0.5f32)?
+        s.remove_texture(second)?
+    } else if frame.tick == 4u32 {
+        relief(s, third, 1u32, 7u32, 0.75f64, texture.Edge.Clamp)?
+        s.standard_normal(finish, tint, 0.75f32, 0.5f32, third)?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
