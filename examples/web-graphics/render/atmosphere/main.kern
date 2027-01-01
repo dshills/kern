@@ -1,0 +1,131 @@
+// Single scattering with a two-stream estimate of the diffuse light, for a
+// spherical Earth with Rayleigh air, aerosol and ozone. Lengths are metres.
+// Solar irradiance is 1. Channels 0, 1, 2 sample 680, 550 and 440 nm.
+// Every export is pure and takes numbers only, so a host needs no memory.
+module atmosphere
+import "std/math"
+
+const ground: f64 = 6360000.0f64
+const top: f64 = 6460000.0f64
+const rayleigh_height: f64 = 8000.0f64
+const mie_height: f64 = 1200.0f64
+const mie_scattering: f64 = 0.000003996f64
+const mie_extinction: f64 = 0.00000444f64
+
+func rayleigh(channel: u32) -> f64 {
+    if channel == 0u32 { return 0.000005802f64 }
+    if channel == 1u32 { return 0.000013558f64 }
+    return 0.0000331f64
+}
+
+func ozone(channel: u32) -> f64 {
+    if channel == 0u32 { return 0.00000065f64 }
+    if channel == 1u32 { return 0.000001881f64 }
+    return 0.000000085f64
+}
+
+// e to the -x for x >= 0, by halving into a short series.
+func decay(x: f64) -> f64 {
+    if !(x > 0.0f64) { return 1.0f64 }
+    if x > 700.0f64 { return 0.0f64 }
+    t := -x
+    halvings := 0u32
+    while t < -0.25f64 {
+        t = t * 0.5f64
+        halvings = halvings + 1u32
+    }
+    y := 1.0f64 + t * (1.0f64 + t / 2.0f64 * (1.0f64 + t / 3.0f64 * (1.0f64 + t / 4.0f64 * (1.0f64 + t / 5.0f64 * (1.0f64 + t / 6.0f64 * (1.0f64 + t / 7.0f64 * (1.0f64 + t / 8.0f64)))))))
+    for k in 0u32..halvings { y = y * y }
+    return y
+}
+
+func extinction(height: f64, aerosol: f64, channel: u32) -> f64 {
+    layer := math.max(0.0f64, 1.0f64 - math.abs(height - 25000.0f64) / 15000.0f64)
+    return rayleigh(channel) * decay(height / rayleigh_height) + aerosol * mie_extinction * decay(height / mie_height) + ozone(channel) * layer
+}
+
+// Distance from radius r to the top of the atmosphere along a ray with
+// upward cosine mu.
+func exit(r: f64, mu: f64) -> f64 {
+    return sqrt(math.max(0.0f64, r * r * (mu * mu - 1.0f64) + top * top)) - r * mu
+}
+
+func shadowed(r: f64, mu: f64) -> bool {
+    return mu < 0.0f64 && r * r * (mu * mu - 1.0f64) + ground * ground > 0.0f64
+}
+
+// Quadratic steps put most samples in the dense air near the start.
+func transmittance(r: f64, mu: f64, aerosol: f64, channel: u32, steps: u32) -> f64 {
+    if shadowed(r, mu) { return 0.0f64 }
+    length := exit(r, mu)
+    depth := 0.0f64
+    for i in 0u32..steps {
+        a := f64(i) / f64(steps)
+        b := f64(i + 1u32) / f64(steps)
+        m := (a + b) * 0.5f64
+        s := length * m * m
+        height := math.max(0.0f64, sqrt(r * r + s * s + 2.0f64 * r * s * mu) - ground)
+        depth = depth + extinction(height, aerosol, channel) * length * (b * b - a * a)
+    }
+    return decay(depth)
+}
+
+func start(altitude: f64) -> f64 { return ground + math.clamp(altitude, 1.0f64, 90000.0f64) }
+
+// The fraction of direct sunlight that reaches the altitude.
+extern "C" func atmosphere_sun(sun_y: f64, altitude: f64, aerosol: f64, channel: u32) -> f64 {
+    return transmittance(start(altitude), math.clamp(sun_y, -1.0f64, 1.0f64), math.max(0.0f64, aerosol), channel, 64u32)
+}
+
+// Light scattered toward the viewer from the whole ray, for a view and sun
+// of upward cosines view_y and sun_y at an angle whose cosine is nu. Term 0
+// is Rayleigh and term 1 aerosol, both before their phase functions. Term 2
+// is diffuse light and already a radiance.
+extern "C" func atmosphere_scatter(view_y: f64, sun_y: f64, nu: f64, altitude: f64, aerosol: f64, channel: u32, term: u32) -> f64 {
+    r := start(altitude)
+    mu := math.clamp(view_y, 0.0f64, 1.0f64)
+    sun := math.clamp(sun_y, -1.0f64, 1.0f64)
+    dust := math.max(0.0f64, aerosol)
+    length := exit(r, mu)
+    steps := 32u32
+    depth := 0.0f64
+    sum := 0.0f64
+    for i in 0u32..steps {
+        a := f64(i) / f64(steps)
+        b := f64(i + 1u32) / f64(steps)
+        m := (a + b) * 0.5f64
+        s := length * m * m
+        ds := length * (b * b - a * a)
+        radius := sqrt(r * r + s * s + 2.0f64 * r * s * mu)
+        height := math.max(0.0f64, radius - ground)
+        part := extinction(height, dust, channel) * ds
+        air := rayleigh(channel) * decay(height / rayleigh_height)
+        haze := dust * mie_scattering * decay(height / mie_height)
+        // The sun's elevation changes along the curve of the Earth.
+        local := math.clamp((r * sun + s * nu) / radius, -1.0f64, 1.0f64)
+        light := transmittance(radius, local, dust, channel, 12u32)
+        source := air * light
+        if term == 1u32 { source = haze * light }
+        if term == 2u32 {
+            // Half the light lost from the beam goes down, spread evenly.
+            source = (air + haze) * 0.5f64 * (1.0f64 - light) * math.max(0.0f64, local) / math.pi
+        }
+        // Integrate the step exactly for a constant source.
+        gain := ds
+        if part > 0.000001f64 { gain = ds * (1.0f64 - decay(part)) / part }
+        sum = sum + source * decay(depth) * gain
+        depth = depth + part
+    }
+    return sum
+}
+
+// Ground-level extinction per metre for a visibility under Koschmieder's 2%
+// contrast limit at 550 nm. Haze particles favour blue by an exponent of 1.3.
+extern "C" func atmosphere_haze(visibility: f64, channel: u32) -> f64 {
+    clear := rayleigh(1u32)
+    particles := math.max(0.0f64, 3.912f64 / math.max(100.0f64, visibility) - clear)
+    spectrum := 1.0f64
+    if channel == 0u32 { spectrum = 0.759f64 }
+    if channel == 2u32 { spectrum = 1.337f64 }
+    return rayleigh(channel) + particles * spectrum
+}

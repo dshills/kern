@@ -1,5 +1,6 @@
 import {damSpans, mirrorLevel} from './waterline.mjs';
 import {openForest} from './forest.mjs';
+import {configureRender} from './render-modes.mjs';
 import forestBytes from './forest/kern.mod';
 import * as T from 'three/webgpu';
 import {
@@ -1924,6 +1925,8 @@ async function start() {
   const mirror = river(view, grain);
   const waterline = mirror.target;
   lighting(view, renderer, sky);
+  const renderMode = query.get('render') || 'classic';
+  configureRender(view, renderer, sky, renderMode);
   // ?cull=0 keeps the renderer's own culling of each whole batch. ?lod=1
   // adapts the detail of the trees that remain, so it needs culling.
   if (query.get('cull') !== '0')
@@ -1933,6 +1936,7 @@ async function start() {
   window.cityStats = () => {
     const {frameCalls, drawCalls, triangles} = renderer.info.render;
     return {
+      renderMode,
       cull: !!forest,
       lod: !!forest?.lod,
       backend,
