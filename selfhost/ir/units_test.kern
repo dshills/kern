@@ -573,3 +573,36 @@ func test_clean_plan() {
     with fn := p.Funcs.at(0usize) { fn.Imported = false; fn.Omitted = true }
     expect(p.clean_plan(opts, "x86_64-unknown-linux-gnu", 16usize).Count == 0usize)
 }
+
+// Distinct callees cancel. A scalar call cannot contribute a vote.
+func test_repeated_procedure() {
+    p := New()
+    fn := NewFunction(str.String.new(), 0usize, Void, 0usize)
+    text := fn.emit(Op(Bytes, Aggregate, 0usize, 0usize, 0usize, zero[Span]()))
+    fn.Args.push(text)
+    a := Op(Call, Void, 0usize, 0usize, 1usize, zero[Span]())
+    b := Op(Call, Void, 1usize, 0usize, 1usize, zero[Span]())
+    for i in 0usize..256usize { fn.emit(a); fn.emit(b) }
+    fn.emit(Op(Call, U64, 2usize, 0usize, 0usize, zero[Span]()))
+    dynamic := fn.emit(Op(Load, Aggregate, 0usize, 0usize, 0usize, zero[Span]()))
+    fn.Args.push(dynamic)
+    other := Op(Call, Void, 0usize, 1usize, 1usize, zero[Span]())
+    for i in 0usize..256usize { fn.emit(other) }
+    for i in 0usize..63usize { fn.emit(a) }
+    opts := zero[HostedCode]()
+    opts.Optimized = true
+    before := fn.inline_limits(p.Layouts, opts)
+    expect(before.repeated.end == 0usize)
+    last := fn.emit(a)
+    after := fn.inline_limits(p.Layouts, opts)
+    expect(after.repeated.contains(last, a))
+    expect(!after.repeated.contains(last, b))
+    plan := Vec[Expansion].new()
+    expect(fn.retain_call(last, a, after, p.Layouts, 0usize, plan.as_view()))
+    expect(!fn.retain_call(last, other, after, p.Layouts, 0usize, plan.as_view()))
+    opts.Arm64 = true
+    arm := fn.inline_limits(p.Layouts, opts)
+    expect(arm.repeated.end == 0usize)
+    debug := fn.inline_limits(p.Layouts, zero[HostedCode]())
+    expect(debug.repeated.end == 0usize)
+}

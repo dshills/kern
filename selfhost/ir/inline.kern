@@ -15,7 +15,7 @@ const InlineFanout: usize = 4096usize
 // bodies than compiling the rest of a large function. Limit only selected
 // call sites. Keep the callee eligible for inlining everywhere else.
 struct CallRange { first: usize; end: usize; callee: usize }
-struct InlineLimits { setup: CallRange; arms: CallRange; records: usize }
+struct InlineLimits { setup: CallRange; arms: CallRange; repeated: CallRange; records: usize }
 const InlinePrefix: usize = 4usize
 const RecordBlocks: usize = 16usize
 const WideMatchTests: usize = 16usize
@@ -99,17 +99,46 @@ impl Function {
     func retain_call(view self, i: usize, s: Step, limits: view[InlineLimits], layouts: view[Vec[Layout]],
                      id: usize, plan: view[]Expansion) -> bool {
         return self.TestWrapper || limit_expansion(plan, id, s) || limits.setup.contains(i, s) || limits.arms.contains(i, s) ||
+            (limits.repeated.contains(i, s) && self.literal_argument(s)) ||
             (limits.records != 0usize && i >= limits.records && self.record_call(s, layouts))
     }
 
     func inline_limits(view self, layouts: view[Vec[Layout]], options: HostedCode) -> InlineLimits {
         limits := zero[InlineLimits]()
         if !options.Optimized || options.DebugInfo || options.Profile || options.Freestanding || options.Wasm ||
-            self.code.len() < 512usize || self.labels.len() < 32usize { return limits }
+            self.code.len() < 512usize { return limits }
+        if !options.Arm64 && !options.MachO { limits.repeated = self.repeated_procedure() }
+        if self.labels.len() < 32usize { return limits }
         limits.setup = self.entry_calls()
         limits.arms = self.match_calls()
         limits.records = self.record_limit(layouts)
         return limits
+    }
+
+    // Preserve scalar specialization, including repeated calls whose
+    // arguments LLVM can fold after inlining the enclosing loop.
+    func literal_argument(view self, s: Step) -> bool {
+        for j in 0usize..s.z {
+            if self.code.as_view()[self.Args.as_view()[s.y + j]].op == Bytes { return true }
+        }
+        return false
+    }
+
+    // Large emitters can expand the same mutating helper hundreds of times.
+    // Cancel pairs of different void calls to find one heavily repeated
+    // callee without allocating a histogram. Surviving votes are a lower
+    // bound on actual sites, even when there is no absolute majority.
+    func repeated_procedure(view self) -> CallRange {
+        candidate := 0usize
+        votes := 0usize
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            if s.op != Call || s.ty != Void || !self.literal_argument(s) { continue }
+            if votes == 0usize { candidate = s.x }
+            if candidate == s.x { votes = votes + 1usize } else { votes = votes - 1usize }
+        }
+        if votes < 64usize { return zero[CallRange]() }
+        return CallRange { first: 1usize, end: self.code.len(), callee: candidate }
     }
 
     // A long series of different record producers in separate blocks can

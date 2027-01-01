@@ -3630,3 +3630,45 @@ The candidate passed Mac and Linux layout and scoped mutex tests and
 20 Linux release runs each of mutex_parked, mutex_counter and
 condvar_handoff. Keep the existing path. Future work should track
 handoff latency alongside throughput from the first experiment.
+
+### Limit repeated literal calls in x86-64 Linux release builds
+
+The 8b29e333 Linux snapshot rebuilt the compiler in 2501 ms against
+1310 ms for Go (five alternating clean rounds, Go 1.27.3, Ryzen 9800X3D,
+Clang 18.1.3). Three LLVM traces gave a mean 2243 ms for unit 10 versus
+1511 ms for unit 8. Two checked vector reduction emitters on unit 10
+accounted for 304 and 267 ms of detailed function work. Tripling the
+weight of steps above 256 in large bodies widened the spread. Blocking
+inlining of every void call in large functions slowed LLVM emission by
+3.5%. An initial output mismatch was a leftover guard-release source
+in the scratch directory. Restored sources before the comparison.
+
+Restricting only heavily repeated callees still prevented LLVM from
+simplifying 256 conditional additions in a helper called in a loop.
+100,000 iterations with checked output took 0.32 → 21.61 ms. Rejected.
+The final rule only counts and retains direct void calls with literal
+byte-string arguments. In callers with at least 512 steps, cancel
+different callees in pairs and require at least 64 unmatched sites.
+No per-function table. Dynamic arguments remain eligible even when
+the same callee is selected. The arithmetic probe now compiles to
+byte-identical executables. Other targets and debug builds are unchanged.
+
+Eight alternating release pairs after warmup on identical candidate
+sources, using the old compiler and one built with the change. Each
+compiler produced stable binaries across all builds. Output checked on
+every run. The compiler rebuild won 8/8 at 2448.69 → 2292.83 ms.
+krg took 227.57 → 216.24 ms (6/8), generated stress 309.49 → 304.99
+ms (5/8). Both application binaries were identical between compilers.
+Treat those smaller timing differences as noise. Earlier directory
+invocations failed before timing krg and were replaced with project
+builds from its directory.
+
+201 release tests passed on Linux and M4 Pro. Linux stages two and
+three were identical. The M1 Pro was not rerun for this Linux-only rule.
+On identical source, the new compiler built by the old and new policies
+gave matching check output and LLVM in selfhost_frontend.py. Across 11
+pairs self-check took 105.43 → 104.12 ms and emission 269.61 → 267.51.
+A tiny check took 2.66 → 2.80 ms, then 2.58 → 2.51 over 100 pairs.
+Five clean compiler_rebuild.py rounds using the fixed point gave
+2265.57 ms Kern and 1318.02 ms Go (1.72×). These are different
+implementations. The generated release workload still exceeds 250 ms.
