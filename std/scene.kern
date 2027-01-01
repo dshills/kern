@@ -333,6 +333,23 @@ impl Writer {
         self.vector(t.scale)
         return Ok(())
     }
+    // Emit a 2:1 equirectangular map of linear RGB radiance, north (+Y)
+    // first. Values above 1 produce highlights. The background stays unchanged.
+    // Replace with the same ID and dimensions, or clear with remove(id).
+    func environment(edit self, id: Node, width: u32, height: u32, radiance: view[]Vec3) -> Result[(), Error] {
+        if height == 0u32 || height > 128u32 { return Err(Invalid) }
+        if width != 2u32 * height || len(radiance) != usize(width * height) { return Err(Invalid) }
+        for v in radiance {
+            if !finite3(v) || v.x < 0.0f32 || v.y < 0.0f32 || v.z < 0.0f32 { return Err(Invalid) }
+            if v.x > 65504.0f32 || v.y > 65504.0f32 || v.z > 65504.0f32 { return Err(Invalid) }
+        }
+        self.record(17u32, id.id, 28u32 + 12u32 * width * height)?
+        self.word(width)
+        self.word(height)
+        self.word(1u32)
+        for v in radiance { self.vector(v) }
+        return Ok(())
+    }
     func ambient(edit self, id: Node, tint: Vec3, intensity: f32) -> Result[(), Error] {
         if !color(tint) || !finite(intensity) || intensity < 0.0f32 { return Err(Invalid) }
         self.record(7u32, id.id, 32u32)?

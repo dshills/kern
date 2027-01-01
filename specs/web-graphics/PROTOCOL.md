@@ -100,13 +100,14 @@ Payloads are inline. No offsets into a later frame or target-sized fields.
 | 14 | Geometry with UVs and tangents | vertex count V, index count I, V groups of position vec3, normal vec3, UV vec2 and tangent vec4, then I u32 indices |
 | 15 | Normal texture | width, height, format 1, then a complete RGBA8 mip chain |
 | 16 | Standard material with a normal map | RGB vec3, roughness and metalness f32, all components in [0,1], then normal texture ID |
+| 17 | Environment lighting | width, height, format 1, then linear RGB f32 triples |
 
 Use one namespace of nonzero u32 IDs for subjects. Zero denotes the implicit
 root only in parent fields. Asset IDs have a separate namespace. Definitions
 create fresh IDs. IDs cannot be reused after removal until a new session.
 Ops 2, 13 and 14 define the same geometry kind and can replace each other.
 Ops 3 and 16 likewise define the same material kind. Op 3 clears the map.
-Only ops 2, 3, 7, 8, 9, 13, 14 and 16 can also replace an existing definition of the
+Only ops 2, 3, 7, 8, 9, 13, 14, 16 and 17 can also replace an existing definition of the
 same kind. Replacing shared resources updates all users. Op 6 sets local
 TRS on a group, mesh, instanced mesh or model, initially identity. Compose
 as parent × translation × rotation × scale. Require positive scales,
@@ -117,7 +118,7 @@ products within 0.001 of zero. Op 12 preserves the original count.
 Limit N to 1–65,535. Use f32-representable finite world transforms.
 
 Parents must be root or earlier live groups. Lights and the sole active
-camera attach to root. Require nonnegative intensities, RGB in [0,1],
+camera attach to root. Require nonnegative intensities, light tints in [0,1],
 distinct eye and target, view direction nonparallel to +Y, field of view
 strictly between 0 and π and 0 < near < far. A camera record resets the
 orbit pose. Camera ID remains fixed after setup. Op 11 requires a live
@@ -139,6 +140,25 @@ follows w × (normal cross tangent). No tolerance applies to w. A tangent
 needs UVs, so there is no op for tangents alone. Older hosts reject the
 optional ops 13 and 14 as unknown. Use op 2 for hosts without op 13, and
 op 2 or 13 for hosts without op 14.
+
+## Environment lighting
+
+Op 17 sets indirect light and reflections without changing the background.
+The width must be twice the height and the height must be in 1–128.
+Format 1 stores a single equirectangular image in row order, with three
+finite linear RGB radiance values in [0, 65504] per texel. The record is
+`28 + 12 × width × height` bytes. Count the image bytes toward retained
+payload. Values above 1 must survive upload.
+
+For texel centers `u = (column + 0.5) / width` and `v = (row + 0.5) / height`,
+let `a = 2π(u − 0.5)` and `b = π(0.5 − v)`. The direction toward the light is
+`(cos(b) cos(a), sin(b), cos(b) sin(a))`. Row zero is nearest +Y, the
+equator faces +X at u = 0.5 and +Z at u = 0.75. Wrap horizontally and
+clamp vertically.
+
+Only one environment can be live. Replace it with op 17 using the same ID
+and dimensions. Remove it with op 11 before changing size and use a fresh
+ID afterward. Older hosts reject op 17.
 
 ## Normal textures
 
@@ -182,7 +202,7 @@ Reject unknown commands, trailing data and invalid references. Simulate
 records in order against a shadow of the live registry. Validate the final
 camera invariant before committing. Limit depth to 64 edges, IDs issued per
 session to 65,535, records per step to 65,535 and retained geometry,
-instance and texture payloads to 64 MiB in aggregate. Bound packaged assets separately
+instance, environment and texture payloads to 64 MiB in aggregate. Bound packaged assets separately
 at build time and report counts and decoded sizes. Never use input counts
 to allocate before validation.
 
