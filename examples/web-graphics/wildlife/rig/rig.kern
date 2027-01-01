@@ -44,10 +44,11 @@ func Bind(st: edit[State]) -> Result[(), scene.Error] {
     }
 }
 
-func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
+// Palette evaluates the pose at st.Seconds without touching a vertex. Both
+// destinations hold one model-space transform per joint.
+func Palette(st: view[State], plan: gait.Plan, globals: edit[]geometry.Transform, palette: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
     var walk: [29]skeleton.Local = zero()
     var locals: [29]skeleton.Local = zero()
-    var palette: [29]geometry.Transform = zero()
     var moment: gait.Moment = zero()
     match gait.PoseInto(plan, st.Joints, st.Seconds, walk) {
         Err(e) => return Err(scene.Error.Application)
@@ -63,13 +64,26 @@ func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -
     }
     match skin.palette_into(globals, st.inverse, palette) {
         Err(e) => return Err(scene.Error.Application)
-        Ok(u) => { }
+        Ok(u) => return Ok(moment)
     }
+}
+
+// Pose also deforms the bind vertices into st.Vertices on the CPU.
+func Pose(st: edit[State], plan: gait.Plan, globals: edit[]geometry.Transform) -> Result[gait.Moment, scene.Error] {
+    var palette: [29]geometry.Transform = zero()
+    moment := Palette(st, plan, globals, palette)?
     n := st.Body.VertexCount
     match skin.deform_into(st.Body.Vertices[:n], st.Weights[:n], palette, st.Vertices[:n]) {
         Err(e) => return Err(scene.Error.Application)
         Ok(u) => return Ok(moment)
     }
+}
+
+// Finish writes the material of one part.
+func Finish(s: edit[scene.Writer], st: view[State], i: usize) -> Result[(), scene.Error] {
+    var roughness: f32 = 0.85f32
+    if i == 3usize { roughness = 0.19f32 }
+    return s.standard(scene.material(20u32+u32(i)),st.Body.Parts[i].Color,roughness,0.0f32)
 }
 
 func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool) -> Result[(), scene.Error] {
@@ -78,11 +92,8 @@ func Surface(s: edit[scene.Writer], st: view[State], setup: bool, restore: bool)
         shape := scene.geometry(10u32+u32(i))
         s.indexed(shape, st.Vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.Body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
         if setup || restore {
-            finish := scene.material(20u32+u32(i))
-            var roughness: f32 = 0.85f32
-            if i == 3usize { roughness = 0.19f32 }
-            s.standard(finish,p.Color,roughness,0.0f32)?
-            if setup { s.mesh(scene.node(30u32+u32(i)),scene.node(1u32),shape,finish)? }
+            Finish(s,st,i)?
+            if setup { s.mesh(scene.node(30u32+u32(i)),scene.node(1u32),shape,scene.material(20u32+u32(i)))? }
         }
     }
     return Ok(())

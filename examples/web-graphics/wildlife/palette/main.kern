@@ -1,0 +1,88 @@
+// Optional PAL1 build of wildlife. The host keeps the bind mesh and blends it
+// on the GPU, so an animated frame sends 29 joint transforms and no vertices.
+// The clock, scene, camera, picks and IDs match ../main.kern. Keep the two in
+// step: tests/skeletal-animation/wildlife-palette compares their frames.
+//
+// Open it with an explicit PAL1 session. Every other host needs ../main.kern.
+// It shares that module's name and therefore its capabilities in kern.mod.
+module wildlife
+import "rig"
+import "clearing"
+import "gait"
+import "std/geometry"
+import "std/scene"
+
+// Names the joint order and bind landmarks of anatomy.Joint: the bytes "DOE"
+// and a revision. Raise the revision whenever either changes.
+const RigLow: u32 = 21319492u32
+const RigHigh: u32 = 0u32
+
+const Joints: usize = 29usize
+
+// bind sends one part's rest mesh, its weights, its material and its leaf.
+func bind(s: edit[scene.Writer], st: view[rig.State], i: usize) -> Result[(), scene.Error] {
+    p := st.Body.Parts[i]
+    var data: [7000]scene.Influence4 = zero()
+    if p.VertexCount > len(data) { return Err(scene.Error.Application) }
+    for k in 0usize..p.VertexCount {
+        w := st.Weights[p.FirstVertex + k]
+        data[k] = scene.influence4(w.joints, w.weights)
+    }
+    shape := scene.geometry(10u32+u32(i))
+    binding := scene.skin(40u32+u32(i))
+    s.indexed(shape, st.Body.Vertices[p.FirstVertex:p.FirstVertex+p.VertexCount], st.Body.Indices[p.FirstIndex:p.FirstIndex+p.IndexCount])?
+    rig.Finish(s, st, i)?
+    s.skin(binding, shape, u32(Joints), scene.rig_key(RigLow, RigHigh), data[:p.VertexCount])?
+    return s.skinned_mesh(scene.node(30u32+u32(i)), scene.node(1u32), binding, scene.palette(50u32), scene.material(20u32+u32(i)))
+}
+
+func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[rig.State]) -> Result[(), scene.Error] {
+    plan := gait.Walk(gait.Ramp(rig.Grade), 7u64, 4u32, 3.0f64, 4u32)
+    if f.setup {
+        rig.Bind(st)?
+        clearing.Setup(s, rig.Grade)?
+        s.group(scene.node(1u32), scene.root())?
+        s.ambient(scene.node(2u32), scene.rgb(0.83f32,0.91f32,1.0f32), 1.6f32)?
+        s.directional(scene.node(3u32), scene.rgb(1.0f32,0.86f32,0.65f32), 3.0f32, scene.xyz(-0.48f32,-0.64f32,0.60f32))?
+        s.directional(scene.node(4u32), scene.rgb(1.0f32,0.86f32,0.70f32), 1.8f32, scene.xyz(0.8f32,-0.6f32,0.0f32))?
+    } else {
+        if f.pick && f.pick_node >= 30u32 && f.pick_node < 35u32 {
+            st.Seconds = 0.0f64
+        } else {
+            if f.delta == 0.0f32 { return Ok(()) }
+            st.Seconds = st.Seconds + f64(f.delta)
+        }
+    }
+    var globals: [29]geometry.Transform = zero()
+    var pose: [29]geometry.Transform = zero()
+    moment := rig.Palette(st, plan, globals, pose)?
+    actor := moment.Actor
+    if f.setup {
+        // One palette drives all five parts.
+        s.palette(scene.palette(50u32), scene.node(1u32), scene.rig_key(RigLow, RigHigh), pose)?
+        for i in 0usize..5usize { bind(s, st, i)? }
+    } else {
+        s.update_palette(scene.palette(50u32), pose)?
+    }
+    s.transform(scene.node(1u32), scene.translation(rig.Shifted(scene.uniform(0.0f32),actor)))?
+    // Translate the user's orbit with the actor, preserving its direction.
+    delta := actor.subtract(st.Actor)
+    if f.setup || delta.length() > 0.0f64 {
+        var eye: scene.Vec3 = f.eye
+        var target: scene.Vec3 = f.target
+        if f.setup {
+            eye = scene.xyz(2.75f32,0.81f32,-1.58f32)
+            target = scene.xyz(0.0f32,0.68f32,-0.12f32)
+        }
+        s.camera(scene.node(5u32),rig.Shifted(eye,delta),rig.Shifted(target,delta),0.58f32,0.025f32,65.0f32)?
+    }
+    st.Actor = actor
+    return Ok(())
+}
+
+extern "C" func scene_version() -> u32 { return 4u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[rig.State]()) }
+extern "C" func scene_output_bytes() -> u32 { return 2097152u32 }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step_pal1(state, input, output, capacity, draw)
+}
