@@ -987,3 +987,51 @@ func main() {
 		}
 	}
 }
+
+// Cleanup must not reserve two 5.6 MB stack copies for an empty drop.
+// Keep the allocation free, real destruction and a take whose value escapes.
+func TestLargeTrivialContainerCleanup(t *testing.T) {
+	const src = `module t
+struct Big { data: [700000]u64 }
+union E { Fail }
+func clear(x: out Big) -> Result[(), E] { x.data = zero(); return Ok(()) }
+struct Item nocopy { data: [128]u64 }
+impl Item { destructor(edit self) { print_u64(self.data[0usize]) } }
+struct Used { data: [128]u64 }
+func main() {
+    match Box[Big].new_with(clear) {
+        Ok(b) => print_u64(b.get().data[699999usize])
+        Err(e) => trap()
+    }
+    v := Vec[Big].new()
+    v.clear()
+    q := Vec[Item].new()
+    q.push(Item { data: zero() })
+    q.clear()
+    b := Box[Used].new(zero())
+    u := b.into()
+    print_u64(u.data[0usize])
+}`
+	for _, dwarf := range []bool{false, true} {
+		opts := llvm.Options{Triple: "aarch64-apple-macosx"}
+		if dwarf {
+			opts.Sources = map[string][]byte{"t.kern": []byte(src)}
+		}
+		text := emitWith(t, src, opts)
+		if strings.Contains(text, `alloca %"T.Big"`) {
+			t.Errorf("DWARF %t: cleanup materialized Big", dwarf)
+		}
+		for _, check := range []struct{ fn, want string }{
+			{"Vec.clear[T=Big]", "store i64 0"},
+			{"Box.release[T=Big]", `call void @"core.heap_free"`},
+			{"Vec.clear[T=Item]", `call void @"drop.Item"`},
+			{"Box.into[T=Used]", `call void @llvm.memcpy.p0.p0.i64(ptr %ret.out`},
+		} {
+			_, tail, found := strings.Cut(text, `define internal void @"`+check.fn+`"(`)
+			body, _, _ := strings.Cut(tail, "\n}")
+			if !found || !strings.Contains(body, check.want) {
+				t.Errorf("DWARF %t: %s missing %q", dwarf, check.fn, check.want)
+			}
+		}
+	}
+}

@@ -25,12 +25,12 @@ type ssaPlan struct {
 	// deadLocal marks unreferenced non-parameter locals whose stack alloca can
 	// be omitted altogether.
 	deadLocal map[*ir.Local]bool
+	discard   map[ir.Instr]bool // dead large ptr_take and its store
 }
 
 func planSSA(e *emitter, f *ir.Func) ssaPlan {
-	// Keep all stack allocas intact when emitting DWARF debug info so
-	// llvm.dbg.declare always has a stable stack home for every variable.
-	if e.dbg != nil {
+	// Keep DWARF stack homes except for discarded prelude temporaries.
+	if e.dbg != nil && !f.Library {
 		return ssaPlan{}
 	}
 	plan := ssaPlan{
@@ -63,9 +63,14 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 		}
 	}
 
+	var takes []*ir.Call
 	for _, b := range f.Blocks {
 		for _, in := range b.Instrs {
 			switch i := in.(type) {
+			case *ir.Call:
+				if f.Library && i.Intrinsic == "ptr_take" && len(i.Dsts) == 1 && e.isLarge(i.Dsts[0].Type) && !needsDrop(i.Dsts[0].Type) {
+					takes = append(takes, i)
+				}
 			case *ir.Load:
 				if l := i.Place.Local; l != nil {
 					refs[l]++
@@ -136,6 +141,12 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 		}
 	}
 
+	if len(takes) > 0 {
+		plan.discardTakes(f, takes)
+	}
+	if e.dbg != nil {
+		return plan
+	}
 	entryFirst := len(f.Blocks) > 0 && f.Blocks[0] == f.Entry
 	for _, l := range f.Locals {
 		if idx, isP := paramIdx[l]; isP {
@@ -181,4 +192,43 @@ func (p *ssaPlan) skipAlloca(l *ir.Local) bool {
 		return true
 	}
 	return p.localPromoted[l] || p.deadLocal[l]
+}
+
+// Container cleanup takes an element into a local solely to drop it.
+// For a trivial drop, omit both copies, which otherwise reserve two
+// whole elements on the stack even in unreachable debug loop bodies.
+// The pointer expression and every other instruction still execute.
+func (p *ssaPlan) discardTakes(f *ir.Func, calls []*ir.Call) {
+	uses := map[*ir.Value]int{}
+	stores := map[*ir.Value]*ir.Store{}
+	for _, b := range f.Blocks {
+		for _, in := range b.Instrs {
+			for _, v := range ir.Uses(in) {
+				uses[v]++
+			}
+			if s, ok := in.(*ir.Store); ok {
+				stores[s.Src] = s
+			}
+		}
+		// Large aggregate values cannot be branch conditions or switch tags.
+		if r, ok := b.Term.(*ir.Ret); ok {
+			for _, v := range r.Vals {
+				uses[v]++
+			}
+		}
+	}
+	p.discard = map[ir.Instr]bool{}
+	for _, c := range calls {
+		v := c.Dsts[0]
+		s := stores[v]
+		if uses[v] != 1 || s == nil || len(s.Place.Path) != 0 {
+			continue
+		}
+		l := s.Place.Local
+		if l == nil || p.refs[l] != 1 || isParam(f, l) || needsDrop(l.Type) {
+			continue
+		}
+		p.deadLocal[l] = true
+		p.discard[c], p.discard[s] = true, true
+	}
 }

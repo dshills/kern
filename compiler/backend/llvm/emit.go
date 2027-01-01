@@ -890,7 +890,7 @@ func (e *emitter) function(f *ir.Func, imported bool) {
 		sub := e.dbg.subprogram(f)
 		loc := e.dbg.location(f, nil, f.Pos)
 		for _, l := range f.Locals {
-			if l.Temp || l.Name == "" || l.Name == "_" {
+			if l.Temp || l.Name == "" || l.Name == "_" || fe.ssa.deadLocal[l] {
 				continue
 			}
 			pIdx := paramIndex(f, l)
@@ -916,6 +916,9 @@ func (e *emitter) function(f *ir.Func, imported bool) {
 		fmt.Fprintf(&fe.body, "%s:\n", fe.labels[b])
 		fe.curLabel = fe.labels[b]
 		for _, in := range b.Instrs {
+			if fe.ssa.discard != nil && fe.ssa.discard[in] {
+				continue
+			}
 			if e.dbg != nil {
 				fe.dbgLoc = e.dbg.location(f, b, instrPos(in))
 			}
