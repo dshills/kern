@@ -3,6 +3,14 @@ import "std/str"
 import "syntax"
 
 impl Typing {
+    // Function types can accept accesses. Only the element or argument
+    // itself must be a value.
+    func check_element(view self, f: view[Unit], n: usize, ty: usize, errors: edit[Diagnostics]) {
+        if self.access_result(ty) || self.shape(ty).tag == SLICE {
+            f.error(n, "ACC_ESCAPE_STORE", "an access or unsized slice cannot be used as an element or type argument", errors)
+        }
+    }
+
     // Type arguments in calls share index syntax with subscripts. Use the
     // binding of the base to disambiguate, then read the same type grammar.
     func read_type(edit self, f: view[Unit], n: usize, errors: edit[Diagnostics]) -> usize {
@@ -19,6 +27,10 @@ impl Typing {
         }
         if k == syntax.N_ARRAY || k == syntax.N_RAWPTR || k == syntax.N_SLICE || k == syntax.N_ACCESS {
             elem := self.read_type(f, a, errors)
+            // A non-sequence access can borrow a slice as view[[]T].
+            if k != syntax.N_ACCESS || f.ast.flagged(n, syntax.F_SEQ) || f.ast.kind(a) != syntax.N_SLICE {
+                self.check_element(f, a, elem, errors)
+            }
             if k == syntax.N_ARRAY {
                 count := f.ast.number(n)
                 // Length itself must fit usize, even for zero-sized elements.
@@ -56,6 +68,7 @@ impl Typing {
                     return 0usize
                 }
                 elem := self.read_type(f, f.ast.child(args, 0usize), errors)
+                self.check_element(f, f.ast.child(args, 0usize), elem, errors)
                 return self.intern(PTR, 0usize, elem, 0usize)
             }
         }
@@ -99,6 +112,7 @@ impl Typing {
         while vars != 0usize && actuals != 0usize {
             v := self.shape(vars)
             t := self.shape(actuals)
+            self.check_element(f, f.ast.child(args, i), t.a, errors)
             if self.holds_closure(t.a) {
                 f.error(f.ast.child(args, i), "ACC_ESCAPE_STORE", "closure used as a type argument", errors)
             }

@@ -77,6 +77,17 @@ func (s *scope) child() *scope {
 	return &scope{parent: s, vars: map[string]*Symbol{}, module: s.module}
 }
 
+// Accesses are second-class. Check the element itself, without rejecting
+// function values that take accesses as parameters.
+func (r *resolver) resolveElement(m *Module, file string, sc *scope, t ast.TypeExpr) Type {
+	elem := r.resolveType(m, file, sc, t)
+	switch elem.(type) {
+	case *Access, *Slice:
+		r.errorf("ACC_ESCAPE_STORE", file, t.Span(), "an access or unsized slice cannot be used as an element or type argument")
+	}
+	return elem
+}
+
 // resolveType converts a syntactic type to a Type.
 func (r *resolver) resolveType(m *Module, file string, sc *scope, t ast.TypeExpr) Type {
 	switch t := t.(type) {
@@ -87,18 +98,22 @@ func (r *resolver) resolveType(m *Module, file string, sc *scope, t ast.TypeExpr
 	case *ast.UnitType:
 		return &Unit{}
 	case *ast.ArrayType:
-		elem := r.resolveType(m, file, sc, t.Elem)
+		elem := r.resolveElement(m, file, sc, t.Elem)
 		if r.prog.Target == target.Wasm32 && t.Len > math.MaxUint32 {
 			r.errorf("WASM_ABI", file, t.Pos, "array length %d for [%d]%s does not fit usize on %s", t.Len, t.Len, typeString(elem), r.prog.Target)
 			return &Bad{}
 		}
 		return &Array{Len: t.Len, Elem: elem}
 	case *ast.SliceType:
-		return &Slice{Elem: r.resolveType(m, file, sc, t.Elem)}
+		return &Slice{Elem: r.resolveElement(m, file, sc, t.Elem)}
 	case *ast.AccessType:
-		return &Access{Edit: t.Edit, Seq: t.Seq, Elem: r.resolveType(m, file, sc, t.Elem)}
+		// view[[]T] and edit[[]T] can borrow a slice directly.
+		if _, ok := t.Elem.(*ast.SliceType); ok && !t.Seq {
+			return &Access{Edit: t.Edit, Elem: r.resolveType(m, file, sc, t.Elem)}
+		}
+		return &Access{Edit: t.Edit, Seq: t.Seq, Elem: r.resolveElement(m, file, sc, t.Elem)}
 	case *ast.RawPtrType:
-		return &RawPtr{Elem: r.resolveType(m, file, sc, t.Elem)}
+		return &RawPtr{Elem: r.resolveElement(m, file, sc, t.Elem)}
 	case *ast.FuncType:
 		f := &Func{Closure: t.Closure}
 		for _, p := range t.Params {
@@ -162,7 +177,7 @@ func (r *resolver) instantiate(m *Module, file string, sc *scope, td *TypeDecl, 
 	}
 	n := &Named{Decl: td}
 	for _, a := range t.Args {
-		at := r.noClosure(file, a.Span(), r.resolveType(m, file, sc, a), "a closure type cannot be a type argument")
+		at := r.noClosure(file, a.Span(), r.resolveElement(m, file, sc, a), "a closure type cannot be a type argument")
 		n.Args = append(n.Args, at)
 	}
 	r.checkTypeArgs(file, t.Args, td.TypeParams, n.Args)

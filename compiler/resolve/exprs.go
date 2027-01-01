@@ -769,7 +769,7 @@ func (c *fnCtx) typeExprOf(sc *scope, e ast.Expr) (*TypeDecl, []Type, bool) {
 				c.errorf("TYPE_MISMATCH", a.Span(), "expected a type argument")
 				return td, nil, true
 			}
-			args = append(args, c.r.resolveType(c.m, c.file, sc, te))
+			args = append(args, c.r.resolveElement(c.m, c.file, sc, te))
 		}
 		if len(args) != len(td.TypeParams) {
 			c.errorf("TYPE_ARITY", x.Pos, "%s expects %d type arguments, got %d", td.Name, len(td.TypeParams), len(args))
@@ -857,7 +857,7 @@ func (c *fnCtx) typeArgsOf(sc *scope, es []ast.Expr) []Type {
 			out = append(out, &Unit{})
 			continue
 		}
-		out = append(out, c.r.resolveType(c.m, c.file, sc, te))
+		out = append(out, c.r.resolveElement(c.m, c.file, sc, te))
 	}
 	return out
 }

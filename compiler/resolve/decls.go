@@ -957,7 +957,7 @@ func (r *resolver) interfaceArgs(m *Module, file string, sc *scope, name *ast.Ty
 	}
 	var args []Type
 	for _, a := range name.Args {
-		args = append(args, r.noClosure(file, a.Span(), r.resolveType(m, file, sc, a), "a closure type cannot be a type argument"))
+		args = append(args, r.noClosure(file, a.Span(), r.resolveElement(m, file, sc, a), "a closure type cannot be a type argument"))
 	}
 	r.checkTypeArgs(file, name.Args, id.TypeParams, args)
 	return args

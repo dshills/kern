@@ -90,7 +90,9 @@ impl Typing {
             link := self.shape(p)
             actual := 0usize
             if args.len() < f.ast.child_count(explicit) {
-                actual = self.read_type(f, f.ast.child(explicit, args.len()), errors)
+                arg := f.ast.child(explicit, args.len())
+                actual = self.read_type(f, arg, errors)
+                self.check_element(f, arg, actual, errors)
             }
             args.push(Argument { variable: link.a, actual: actual })
             p = link.b
