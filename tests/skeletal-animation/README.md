@@ -82,7 +82,7 @@ BACKEND=webgl2 node "$s/wildlife-render/render.mjs"
 
 ## Viewers
 
-Build serially, including offline builds. By default the scene builder
+Run the following viewer builds serially. By default the scene builder
 writes `dist/kern-scenes` even with different output directories. Avoid
 other builds in this checkout while tests read the generated files.
 Rebuild after source changes since the direct check can reuse Wildlife's
@@ -97,15 +97,16 @@ node "$s/wildlife.mjs"
 
 Run the shared pages and direct renderer in Chrome with both backends.
 The [offline demo](wildlife-demo/README.md) suite builds
-`dist/web-graphics/direct/wildlife.html` itself. Touch uses a temporary
-build and desktop emulation.
+`dist/web-graphics/direct/wildlife.html` itself. The touch suite uses desktop emulation and
+builds its compiler and page in a temporary directory, so these two
+suites can run together. Both honor an explicit `KERN` path.
 
 ```sh
 node tests/web-graphics/articulation.browser.mjs
 node tests/web-graphics/wildlife.browser.mjs
 node tests/web-graphics/inspect.browser.mjs
 node "$s/direct/wildlife.browser.mjs"
-node --test --test-concurrency=1 "$s"/{wildlife-demo,wildlife-touch}/*.test.mjs
+node --test --test-concurrency=2 "$s"/{wildlife-demo,wildlife-touch}/*.test.mjs
 ```
 
 For [Firefox](firefox/README.md), install Playwright Firefox and build

@@ -17,7 +17,11 @@ const root = resolve(import.meta.dirname,'../../..');
 const dist = mkdtempSync(resolve(tmpdir(),'kern-wildlife-touch-'));
 let browser, decode, bodyIndices;
 before(async () => {
-  execFileSync(process.execPath,[resolve(root,'examples/web-graphics/direct/wildlife-demo/build.mjs'),'--out',dist],{stdio:'inherit'});
+  // --out isolates the page and modules, but build-scenes defaults to dist/kern-scenes.
+  const kern = process.env.KERN || resolve(dist,'kern-scenes');
+  if (!process.env.KERN) execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
+  execFileSync(process.execPath,[resolve(root,'examples/web-graphics/direct/wildlife-demo/build.mjs'),'--out',dist],
+    {stdio:'inherit',env:{...process.env,KERN:kern}});
   const {cpu} = JSON.parse(readFileSync(resolve(dist,'wildlife/wildlife-pair.json'),'utf8'));
   const scene = openScene(readFileSync(resolve(dist,'wildlife',cpu.path)));
   scene.step({width:780,height:946}).commit();
