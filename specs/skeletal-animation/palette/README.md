@@ -1,6 +1,6 @@
 # PAL1 · Skeletal palette transport
 
-**P6 review draft.** Proposed addition to [scene v1](../../web-graphics/PROTOCOL.md)
+**P6 protocol appendix.** Reviewed addition to [scene v1](../../web-graphics/PROTOCOL.md)
 for [R3 and R6](../SPEC.md). No implementation or version reservation is
 implied. The [P5 measurement gate](../PLAN.md) still applies. The unit of
 animation is an actor's palette. Geometry and influences can outlive any
@@ -246,6 +246,9 @@ that palette and placement. Never use bind-only geometry caches. Key
 refits and scratch results by the same dependencies. Compare against
 ordinary draws with v1 front-face, inclusive camera-plane, nearest and
 tie rules. Return the leaf ID, never the group, skin or palette.
+The [session input check](../../../examples/web-graphics/scene-session.mjs)
+must accept a live op 20 leaf with instance 0xffffffff in PAL1 only.
+Test a hit through the following scene step as well as the renderer.
 
 ## Golden frames
 

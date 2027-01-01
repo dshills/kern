@@ -153,11 +153,11 @@ If shading dominates, address that first.
 
 ## P6 · Design the optional GPU path
 
-The [PAL1 review draft and fixtures](palette/README.md) define the
-proposed wire format. The fixtures specify expected results. Runtime
+The [PAL1 appendix and fixtures](palette/README.md) define the
+reviewed wire format. The fixtures specify expected results. Runtime
 qualification still requires the writer, registry and renderer checks below.
 
-- [ ] Write a protocol appendix and golden bytes before changing
+- [x] Write a protocol appendix and golden bytes before changing
   `std/scene`. Specify version negotiation, exact records, count limits,
   binding ownership, multiple actors sharing geometry, teardown, retained
   accounting and behavior on a rejected frame.
