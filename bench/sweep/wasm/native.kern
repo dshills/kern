@@ -1,0 +1,216 @@
+// Runs mesh.kern as a program, checks it, and writes the file that mesh.mjs
+// gives to the wasm32 library. sweeping_wasm.py builds it as one module with
+// mesh.kern and ../sweeping.kern, which has the shapes, checks and clock.
+//
+//     native SHAPE INPUT OUTPUT ROUNDS CALLS CLOCK
+//
+// It writes INPUT, described in mesh.kern, and prints
+//
+//     shape SHAPE STATIONS CLOSED CORNERS VERTICES INDICES SCRATCH
+//     sizes FRAME VERTEX UV
+//     normals KIND DIFFERENCE
+//     mesh KIND ROUND NS
+//     done
+//
+// as ../sweeping.kern does. OUTPUT gets the output block of each kind in
+// turn, without the scratch. All of it that no sweep wrote is filler.
+module sweeping
+import "std/geometry"
+import "std/io"
+import "std/linalg"
+import "std/scene"
+import "std/sweep"
+
+const filler: u8 = 165u8  // as in mesh.mjs
+
+// Block is memory that lives as long as the program.
+struct Block { base: RawPtr[u8]; size: usize }
+
+impl Block {
+    contract { ensures "base addresses size bytes of filler, aligned to 8, that are never freed" }
+    func new(size: usize) -> Block {
+        unsafe {
+            block := Block { base: heap_alloc((size + 7usize) / 8usize * 8usize, 8usize), size: size }
+            block.fill()
+            return block
+        }
+    }
+
+    contract { requires "base addresses size writable bytes" }
+    func fill(view self) { unsafe { for i in 0usize..self.size { ptr_store(ptr_offset(self.base, isize(i)), filler) } } }
+
+    contract { requires "the block holds size initialized bytes that nothing else uses" }
+    func append_to(view self, size: usize, all: edit[Vec[u8]]) {
+        if size > self.size { trap_kind(explicit) }
+        unsafe {
+            with bytes := ptr_view_seq(self.base, size) { all.extend(bytes) }
+        }
+    }
+
+    contract { requires "both blocks hold as many initialized bytes as their sizes" }
+    func equal(view self, other: Block) -> bool {
+        unsafe {
+            with a := ptr_view_seq(self.base, self.size) { with b := ptr_view_seq(other.base, other.size) { return a == b } }
+        }
+    }
+}
+
+// Writer fills a block with 8-byte numbers in the machine's order, which is
+// little-endian on every host that Kern has.
+struct Writer { block: Block; at: usize }
+
+impl Writer {
+    contract { requires "the block has room for 8 more bytes" }
+    func count(edit self, n: u64) {
+        if self.at + 8usize > self.block.size { trap_kind(explicit) }
+        unsafe { ptr_store(ptr_cast[u64, u8](ptr_offset(self.block.base, isize(self.at))), n) }
+        self.at = self.at + 8usize
+    }
+
+    contract { requires "the block has room for 8 more bytes" }
+    func put(edit self, x: f64) {
+        if self.at + 8usize > self.block.size { trap_kind(explicit) }
+        unsafe { ptr_store(ptr_cast[f64, u8](ptr_offset(self.block.base, isize(self.at))), x) }
+        self.at = self.at + 8usize
+    }
+
+    func put3(edit self, v: geometry.Vec3) { for x in [v.x, v.y, v.z] { self.put(x) } }
+
+    func put_pairs(edit self, pairs: view[]linalg.Vec2) { for p in pairs { for x in [p.x, p.y] { self.put(x) } } }
+}
+
+func flag(b: bool) -> u64 {
+    if b { return 1u64 }
+    return 0u64
+}
+
+// input_of is the whole input file.
+func input_of(s: view[Shape], e: Expected) -> Block {
+    n := s.frames.len()
+    var w: Writer = Writer { block: Block.new(header_bytes + (104usize + 64usize) * n + 16usize * s.profile.len()), at: 0usize }
+    for c in [u64(n), u64(s.profile.len()), flag(s.surface.ring), flag(s.surface.caps), flag(s.path.closed), u64(e.vertices), u64(e.indices), u64(e.scratch)] { w.count(c) }
+    for x in [s.path.length, s.path.twist, s.surface.crease, s.surface.tile.x, s.surface.tile.y] { w.put(x) }
+    for f in s.frames.as_view() {
+        for v in [f.position, f.tangent, f.right, f.up] { w.put3(v) }
+        w.put(f.distance)
+    }
+    w.put_pairs(s.profile.as_view())
+    for x in s.ones.as_view() { w.put(x) }
+    for x in s.taper.as_view() { w.put(x) }
+    w.put_pairs(s.pairs_of_ones.as_view())
+    w.put_pairs(s.pairs.as_view())
+    w.put_pairs(s.both.as_view())
+    if w.at != w.block.size { trap_kind(explicit) }
+    return w.block
+}
+
+// matches holds the output block to a mesh that check passed.
+contract { requires "output is the block for a mesh of this size" }
+func matches(output: Block, want: view[Mesh], e: Expected) -> bool {
+    uvs_at := size_of[scene.Vertex]() * (e.vertices + 1usize)
+    indices_at := uvs_at + size_of[scene.Vec2]() * (e.vertices + 1usize)
+    unsafe {
+        with vertices := ptr_view_seq(ptr_cast[scene.Vertex, u8](output.base), e.vertices) {
+            for i in 0usize..e.vertices { if vertices[i] != want.vertices.as_view()[i] { return false } }
+        }
+        with uvs := ptr_view_seq(ptr_cast[scene.Vec2, u8](ptr_offset(output.base, isize(uvs_at))), e.vertices) {
+            for i in 0usize..e.vertices { if uvs[i] != want.uvs.as_view()[i] { return false } }
+        }
+        with indices := ptr_view_seq(ptr_cast[u32, u8](ptr_offset(output.base, isize(indices_at))), e.indices) {
+            for i in 0usize..e.indices { if indices[i] != want.indices.as_view()[i] { return false } }
+        }
+    }
+    return true
+}
+
+contract { requires "input is a whole input file for the shape" }
+func run(input: Block, output_path: view[]u8, s: view[Shape], meshes: view[]Mesh, e: Expected, rounds: usize, calls: usize, clock: Clock) -> bool {
+    size := 32usize * (e.vertices + 1usize) + 4usize * (e.indices + 1usize)
+    unused := Block.new(size + 4usize * e.scratch)
+    var outputs: Vec[Block] = Vec[Block].new()
+    var all: Vec[u8] = Vec[u8].new()
+    unsafe {
+        for kind in 0usize..kinds {
+            output := Block.new(size + 4usize * e.scratch)
+            for short in 1u32..5u32 {
+                if short == 1u32 && e.scratch == 0usize { continue }
+                if mesh_refuse(input.base, u32(kind), output.base, short) != 1u32 { return fail("a short list was not refused") }
+            }
+            if !output.equal(unused) { return fail("a refused sweep wrote something") }
+            if mesh_make(input.base, u32(kind), output.base, 1usize) != f64(meshes[kind].vertices.as_view()[0].position.x) { return fail("a sweep failed") }
+            if !matches(output, meshes[kind], e) { return fail("the library makes another mesh") }
+            output.append_to(size, all)
+            outputs.push(output)
+        }
+        again := Block.new(size + 4usize * e.scratch)
+        for round in 0usize..rounds {
+            for i in 0usize..kinds {
+                kind := turn(round, i, kinds)
+                // new contents, and one call outside the clock for the caches
+                again.fill()
+                mesh_make(input.base, u32(kind), again.base, 1usize)
+                begun := clock.now()
+                sum := mesh_make(input.base, u32(kind), again.base, calls)
+                spent := clock.now() - begun
+                var wanted: f64 = 0.0f64
+                for call in 0usize..calls { wanted = wanted + f64(meshes[kind].vertices.as_view()[call % e.vertices].position.x) }
+                if sum != wanted || !again.equal(outputs.as_view()[kind]) { return fail("a timed sweep differs") }
+                print_str("mesh ")
+                print_kind(kind)
+                field(u64(round))
+                field(spent)
+                println()
+            }
+        }
+    }
+    match io.write_file(output_path, all.as_view()) {
+        Ok(u) => return true
+        Err(why) => return fail("the output cannot be written")
+    }
+}
+
+func main() -> i32 {
+    args := io.args()
+    if args.len() != 7usize {
+        fail("usage: native SHAPE INPUT OUTPUT ROUNDS CALLS CLOCK")
+        return 1i32
+    }
+    name := args.as_view()[1usize].clone()
+    var s: Shape = shape_of(name.as_view())
+    if s.profile.len() == 0usize {
+        fail("no such shape")
+        return 1i32
+    }
+    var room: Room = zero()
+    closed := s.path.closed
+    for stage in first_stage(closed)..stages {
+        if !run_stage(stage, closed, s, room) {
+            fail("the path failed")
+            return 1i32
+        }
+    }
+    e := expected(s)
+    print_str("shape ")
+    print_str(name.as_view())
+    for n in [u64(s.frames.len()), flag(closed), u64(s.profile.len()), u64(e.vertices), u64(e.indices), u64(e.scratch)] { field(n) }
+    println()
+    print_str("sizes")
+    for n in [mesh_frame_bytes(), mesh_vertex_bytes(), mesh_uv_bytes()] { field(u64(n)) }
+    println()
+    var meshes: Vec[Mesh] = Vec[Mesh].new()
+    if !check(s, e, meshes) { return 1i32 }
+    input := input_of(s, e)
+    var bytes: Vec[u8] = Vec[u8].new()
+    input.append_to(input.size, bytes)
+    match io.write_file(args.as_view()[2usize].as_view(), bytes.as_view()) {
+        Ok(u) => { }
+        Err(why) => {
+            fail("the input cannot be written")
+            return 1i32
+        }
+    }
+    if !run(input, args.as_view()[3usize].as_view(), s, meshes.as_view(), e, number(args, 4usize), number(args, 5usize), Clock.new(i32(number(args, 6usize)))) { return 1i32 }
+    print_str("done")
+    println()
+    return 0i32
+}

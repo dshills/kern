@@ -147,4 +147,5 @@ scale still needs those angles when the caller supplies upright frames.
 and `frames` the frames from those. The rib's points are given, and only its
 frames are timed. The loop's rows are the same work, measured twice.
 
-Only native arm64 code was measured. The demo itself runs as wasm32.
+These measurements use native arm64. The [wasm32 benchmark](wasm/README.md)
+compares the same inputs in Node and native Kern.

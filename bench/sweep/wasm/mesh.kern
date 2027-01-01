@@ -1,0 +1,177 @@
+// The three sweeps of std/sweep in the caller's memory, without a heap.
+// sweeping_wasm.py builds this file alone as a wasm32 library, and the same
+// file with native.kern as a program, so that both run the same source.
+//
+// The caller holds two blocks, aligned to 8. The input is the file that
+// native.kern writes, all little-endian:
+//
+//     8 u64        stations, corners, ring, caps, closed, vertices, indices,
+//                  scratch: the last three are the exact size of the mesh
+//     5 f64        length and twist of the path; crease, tile.x and tile.y
+//     frames       13 f64 for each station
+//     profile      2 f64 for each corner
+//     scales       for each station: 1 f64 of ones, 1 f64 of the taper,
+//                  2 f64 of ones, 2 f64 of the same taper, 2 f64 of a taper
+//                  for each axis; each list is whole before the next begins
+//
+// The output has room for one element more than the mesh in each list:
+//
+//     vertices     6 f32 each, position and normal
+//     uvs          2 f32 each
+//     indices      u32
+//     scratch      u32, exactly as many as needed
+//
+// KIND counts as in ../sweeping.kern: 0 is sweep_into; 1 and 3 are
+// sweep_scaled_into with scales of 1 and a taper; 2, 4 and 5 are
+// sweep_scaled_xy_into with scales of 1, the same taper, and one per axis.
+module sweeping
+import "std/geometry"
+import "std/linalg"
+import "std/scene"
+import "std/sweep"
+
+const header_bytes: usize = 104usize
+
+// Job is the header of the input.
+struct Job {
+    stations: usize
+    corners: usize
+    vertices: usize
+    indices: usize
+    scratch: usize
+    path: sweep.Path
+    surface: sweep.Surface
+}
+
+contract { requires "input is a whole input file, aligned to 8" }
+func job_at(input: RawPtr[u8]) -> Job {
+    unsafe {
+        counts := ptr_load(ptr_cast[[8]u64, u8](input))
+        numbers := ptr_load(ptr_cast[[5]f64, u8](ptr_offset(input, 64isize)))
+        return Job {
+            stations: usize(counts[0]),
+            corners: usize(counts[1]),
+            vertices: usize(counts[5]),
+            indices: usize(counts[6]),
+            scratch: usize(counts[7]),
+            path: sweep.Path { closed: counts[4] != 0u64, length: numbers[0], twist: numbers[1] },
+            surface: sweep.Surface { ring: counts[2] != 0u64, caps: counts[3] != 0u64, crease: numbers[2], tile: linalg.vec2(numbers[3], numbers[4]) },
+        }
+    }
+}
+
+func sweep_kind(kind: u32, job: Job, frames: view[]sweep.Frame, profile: view[]linalg.Vec2, uniform: view[]f64, axes: view[]linalg.Vec2, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32) -> Result[sweep.Size, sweep.ScaledError] {
+    if kind == 0u32 {
+        match sweep.sweep_into(frames, job.path, profile, job.surface, scratch, vertices, uvs, indices) {
+            Ok(size) => return Ok(size)
+            Err(e) => return Err(sweep.ScaledError.Mesh(e))
+        }
+    }
+    if kind == 1u32 || kind == 3u32 {
+        return sweep.sweep_scaled_into(frames, job.path, uniform, profile, job.surface, scratch, vertices, uvs, indices)
+    }
+    return sweep.sweep_scaled_xy_into(frames, job.path, axes, profile, job.surface, scratch, vertices, uvs, indices)
+}
+
+// sweep_times makes the mesh calls times. Each call adds the x of a vertex of
+// its own to the result, so that none can be dropped. NaN is an error.
+func sweep_times(kind: u32, job: Job, frames: view[]sweep.Frame, profile: view[]linalg.Vec2, uniform: view[]f64, axes: view[]linalg.Vec2, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32, calls: usize) -> f64 {
+    var sum: f64 = 0.0f64
+    for call in 0usize..calls {
+        match sweep_kind(kind, job, frames, profile, uniform, axes, scratch, vertices, uvs, indices) {
+            Ok(made) => {
+                if made.vertices != job.vertices || made.indices != job.indices { return 0.0f64 / 0.0f64 }
+                sum = sum + f64(vertices[call % made.vertices].position.x)
+            }
+            Err(e) => return 0.0f64 / 0.0f64
+        }
+    }
+    return sum
+}
+
+// sweep_refused says that a sweep with one element too few in the named list
+// fails, with the error for that list and the number it needs.
+func sweep_refused(kind: u32, job: Job, frames: view[]sweep.Frame, profile: view[]linalg.Vec2, uniform: view[]f64, axes: view[]linalg.Vec2, scratch: edit[]u32, vertices: edit[]scene.Vertex, uvs: edit[]scene.Vec2, indices: edit[]u32, short: u32) -> bool {
+    match sweep_kind(kind, job, frames, profile, uniform, axes, scratch, vertices, uvs, indices) {
+        Ok(made) => return false
+        Err(e) => {
+            match e {
+                Mesh(why) => {
+                    match why {
+                        ScratchTooSmall(need) => return short == 1u32 && need == job.scratch
+                        VerticesTooSmall(need) => return short == 2u32 && need == job.vertices
+                        UvsTooSmall(need) => return short == 3u32 && need == job.vertices
+                        IndicesTooSmall(need) => return short == 4u32 && need == job.indices
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+// room is how many elements of a list the sweep may use.
+func room(need: usize, extra: usize, short: bool) -> usize {
+    if short { return need - 1usize }
+    return need + extra
+}
+
+// run_at is both exports. With short not 0 it makes no mesh, and returns 1 if
+// that was refused as it should be and 0 if not.
+contract { requires "input is a whole input file; output has room for its mesh as described above, all of it initialized; both are aligned to 8 and do not overlap; kind is below 6; short is at most 4, and not 1 if scratch is 0" }
+func run_at(input: RawPtr[u8], kind: u32, output: RawPtr[u8], calls: usize, short: u32) -> f64 {
+    job := job_at(input)
+    n := job.stations
+    // where the scales of this kind start, in f64 for each station
+    var uniform_at: usize = 0usize
+    if kind == 3u32 { uniform_at = 1usize }
+    var axes_at: usize = 2usize
+    if kind == 4u32 { axes_at = 4usize }
+    if kind == 5u32 { axes_at = 6usize }
+    profile_at := header_bytes + size_of[sweep.Frame]() * n
+    scales_at := profile_at + 16usize * job.corners
+    uvs_at := size_of[scene.Vertex]() * (job.vertices + 1usize)
+    indices_at := uvs_at + size_of[scene.Vec2]() * (job.vertices + 1usize)
+    scratch_at := indices_at + 4usize * (job.indices + 1usize)
+    unsafe {
+        with frames := ptr_view_seq(ptr_cast[sweep.Frame, u8](ptr_offset(input, isize(header_bytes))), n) {
+            with profile := ptr_view_seq(ptr_cast[linalg.Vec2, u8](ptr_offset(input, isize(profile_at))), job.corners) {
+                with uniform := ptr_view_seq(ptr_cast[f64, u8](ptr_offset(input, isize(scales_at + 8usize * n * uniform_at))), n) {
+                    with axes := ptr_view_seq(ptr_cast[linalg.Vec2, u8](ptr_offset(input, isize(scales_at + 8usize * n * axes_at))), n) {
+                        with vertices := ptr_edit_seq(ptr_cast[scene.Vertex, u8](output), room(job.vertices, 1usize, short == 2u32)) {
+                            with uvs := ptr_edit_seq(ptr_cast[scene.Vec2, u8](ptr_offset(output, isize(uvs_at))), room(job.vertices, 1usize, short == 3u32)) {
+                                with indices := ptr_edit_seq(ptr_cast[u32, u8](ptr_offset(output, isize(indices_at))), room(job.indices, 1usize, short == 4u32)) {
+                                    with scratch := ptr_edit_seq(ptr_cast[u32, u8](ptr_offset(output, isize(scratch_at))), room(job.scratch, 0usize, short == 1u32)) {
+                                        if short == 0u32 { return sweep_times(kind, job, frames, profile, uniform, axes, scratch, vertices, uvs, indices, calls) }
+                                        if sweep_refused(kind, job, frames, profile, uniform, axes, scratch, vertices, uvs, indices, short) { return 1.0f64 }
+                                        return 0.0f64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- exports: the host must meet the contract above ----
+
+extern "C" func mesh_frame_bytes() -> u32 { return u32(size_of[sweep.Frame]()) }
+extern "C" func mesh_vertex_bytes() -> u32 { return u32(size_of[scene.Vertex]()) }
+extern "C" func mesh_uv_bytes() -> u32 { return u32(size_of[scene.Vec2]()) }
+
+// mesh_make makes the mesh calls times and returns the sum over the calls of
+// the x of vertex number call, starting again after the last, or NaN.
+extern "C" func mesh_make(input: RawPtr[u8], kind: u32, output: RawPtr[u8], calls: usize) -> f64 {
+    return run_at(input, kind, output, calls, 0u32)
+}
+
+// mesh_refuse gives one element too few of scratch (1), vertices (2),
+// uvs (3) or indices (4), and returns 1 if the sweep says just that.
+extern "C" func mesh_refuse(input: RawPtr[u8], kind: u32, output: RawPtr[u8], short: u32) -> u32 {
+    if run_at(input, kind, output, 0usize, short) == 1.0f64 { return 1u32 }
+    return 0u32
+}
