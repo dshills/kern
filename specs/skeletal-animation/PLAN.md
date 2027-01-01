@@ -126,7 +126,7 @@ targets must produce finite poses and measurable residuals.
   deer, neutral lighting, slope and reference grid. Expose fixed poses,
   single stepping, contact markers, skeleton overlay and weight inspection.
   Reuse the same binding for body and independently drawn details.
-- [ ] Combine walk, stop and idle clips with a masked head turn and ear
+- [x] Combine walk, stop and idle clips with a masked head turn and ear
   motion. Add hock offsets and world-space hoof locks. Verify transitions
   in close-up before adding foliage, moving cameras or atmospheric effects.
 - [ ] Test wasm32 auto, explicit WebGPU and WebGL 2 on both hosts.
@@ -147,7 +147,8 @@ The [carriage clips](../../examples/web-graphics/wildlife/carriage/README.md)
 animate the neck, head, ears and tail through walk, stop and idle. The
 [gait solver](../../examples/web-graphics/wildlife/gait/README.md) retains
 the root and legs so the hooves stay planted. The masked listening gesture
-runs after the clips. Close-up review of the revised transitions is pending.
+runs after the clips. The [close-up review](../../docs/reports/skeletal-animation.md#walk-stop-and-idle-clips)
+covered a full stride, the final landing and the return to walking.
 
 Chrome exercised both hosts. The graphics suite passed `--fast` and `--ci`. The
 [Safari run](../../docs/reports/skeletal-animation.md#foreleg-revision) stopped before

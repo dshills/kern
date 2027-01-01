@@ -367,6 +367,23 @@ contact, inspector parity, CPU and PAL1 scene comparisons and picking.
 The revised shared wasm32 replay completed 10,000 steps with 4,259,840
 bytes of linear memory and 1,135,464 retained scene bytes.
 
+Chrome 159 captured 39 [inspection sheets](../../tests/skeletal-animation/cycle/README.md)
+per backend on WebGL 2 and WebGPU using build `cf73abde`. Both passed
+the movement checks on the 8% slope. In each phase every hoof reached at
+least 42.8 mm of clearance and the lowest sole height rounded to 0.00 mm.
+The final landing at 4.6512 s and restart at 7.6512 s held the same actor
+position. In the WebGL 2 close-ups the planted hooves held their ground
+marks as the neck lifted and lowered. The earlier elbow slit and shoulder
+spur were no longer visible. Soft seams remain where the shoulder and
+neck overlap the torso. The sheets sample every 76–95 ms. The 120 Hz
+[hoof checks](#hoof-contact) cover contact between those samples.
+
+Across the 39 paired sheets, 1,859,775 of 256,988,160 pixels (0.72%)
+differed by more than 8/255 in at least one RGB channel between APIs.
+The three profile sheets with the full clearing accounted for 1,267,126
+of those pixels. This compares two renderers using the same CPU animation,
+separate from the CPU versus PAL1 comparison within each renderer.
+
 Firefox 148.0.2 on macOS arm64 repeated the interaction checks with
 the clips enabled. The shared viewer and direct CPU build used the same
 wasm32 module (`cf73abde`). Shared auto selected WebGPU headless and
