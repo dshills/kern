@@ -206,7 +206,41 @@ func apply(line: view[]u8) {
     println()
 }
 
+// Caller-built arguments can contain NUL. It must not match the short-name
+// sentinel of a long-only option or consume the following flag as its value.
+func check_nul_short() {
+    opts := [cli.value(Id.Color, "", "color"), cli.flag(Id.Dry, "n", "dry-run")]
+    owned := split("forge -\x00n")
+    scan := cli.Scanner.new(1usize)
+    with args := owned.as_view() {
+        match scan.next(args, opts) {
+            Err(e) => {
+                match e.kind {
+                    Unknown => {}
+                    _ => expect(false)
+                }
+                expect(e.name.arg == 1usize && e.name.lo == 1usize && e.name.hi == 2usize)
+            }
+            Ok(found) => expect(false)
+        }
+        match scan.next(args, opts) {
+            Ok(found) => match found {
+                Some(it) => match it {
+                    Opt(id, value) => match id {
+                        Dry => {}
+                        _ => expect(false)
+                    }
+                    Positional(arg) => expect(false)
+                }
+                None => expect(false)
+            }
+            Err(e) => expect(false)
+        }
+    }
+}
+
 func main() -> i32 {
+    check_nul_short()
     print_str("-- forms\n")
     show("forge")
     show("forge -f Forgefile -j 4 -n -B app")
