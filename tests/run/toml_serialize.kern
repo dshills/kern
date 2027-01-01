@@ -1,0 +1,146 @@
+//! phase: 6
+//! expect: output
+// std/toml: programmatic construction, cycle rejection, mutation, and
+// deterministic canonical serialization with idempotent round-trips.
+module t
+
+import "std/str"
+import "std/toml"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func show_bool(b: bool) {
+    if b { say("true") } else { say("false") }
+}
+
+func main() -> i32 {
+    // Build doc1 in one key/section order
+    doc1 := toml.Document.new()
+    r1 := doc1.root()
+    ok := doc1.set_i64(r1, "z_num", 7i64)
+    ok = doc1.set_f64(r1, "whole_float", 42.0f64)
+    ok = doc1.set_f64(r1, "neg_zero", -1.0f64 * 0.0f64)
+    ok = doc1.set_bool(r1, "a_flag", true)
+    ok = doc1.set_string(r1, "special.key", "line1\nline2\t\"q\"\\")
+    ok = doc1.set_datetime(r1, "when", toml.DateTime.offset_date_time(2026u16, 12u8, 31u8, 23u8, 59u8, 59u8, 500000000u32, 0i16))
+
+    empty_arr := doc1.new_array()
+    ok = doc1.table_set(r1, "empty_arr", empty_arr)
+
+    mixed := doc1.new_array()
+    one := doc1.new_i64(1i64)
+    ok = doc1.array_push(mixed, one)
+    inline_t := doc1.new_table()
+    ok = doc1.set_string(inline_t, "b", "two")
+    ok = doc1.set_i64(inline_t, "a", 1i64)
+    ok = doc1.array_push(mixed, inline_t)
+    ok = doc1.table_set(r1, "mixed", mixed)
+
+    // Cycle protection: attaching r1 into inline_t or mixed must be rejected.
+    show_bool(doc1.table_set(inline_t, "loop", r1))
+    show_bool(doc1.array_push(mixed, mixed))
+
+    match doc1.ensure_table(r1, "empty_tbl") {
+        Some(et) => {}
+        None => say("unexpected none")
+    }
+    match doc1.ensure_table(r1, "db") {
+        Some(db) => {
+            ok = doc1.set_i64(db, "port", 5432i64)
+            ok = doc1.set_string(db, "host", "db.internal")
+            ok = doc1.set_bool(db, "temp", false)
+            show_bool(doc1.table_remove(db, "temp"))
+            show_bool(doc1.table_remove(db, "missing"))
+        }
+        None => say("unexpected none")
+    }
+
+    // Array of tables with nested AOT and empty element
+    items := doc1.new_array()
+    item0 := doc1.new_table()
+    ok = doc1.array_push(items, item0)
+    item1 := doc1.new_table()
+    ok = doc1.set_string(item1, "name", "widget")
+    sub_items := doc1.new_array()
+    sub0 := doc1.new_table()
+    ok = doc1.set_i64(sub0, "id", 10i64)
+    ok = doc1.array_push(sub_items, sub0)
+    ok = doc1.table_set(item1, "tags", sub_items)
+    ok = doc1.array_push(items, item1)
+    ok = doc1.table_set(r1, "items", items)
+
+    // Build doc2 with the exact same logical data in reversed key order
+    src2 := str.String.new()
+    src2.push_str("[[items]]\n\n[[items]]\nname = \"widget\"\n[[items.tags]]\nid = 10\n\n")
+    src2.push_str("[empty_tbl]\n\n[db]\nhost = \"db.internal\"\nport = 5432\n")
+    src2.push_str("when = 2026-12-31T23:59:59.5Z\n")
+    // Put root keys in a fresh parse from top:
+    src_same := str.String.new()
+    src_same.push_str("when = 2026-12-31T23:59:59.500000+00:00\n")
+    src_same.push_str("\"special.key\" = \"line1\\nline2\\t\\\"q\\\"\\\\\"\n")
+    src_same.push_str("mixed = [1, { a = 1, b = \"two\" }]\n")
+    src_same.push_str("empty_arr = []\n")
+    src_same.push_str("a_flag = true\n")
+    src_same.push_str("neg_zero = -0.0\n")
+    src_same.push_str("whole_float = 42.0\n")
+    src_same.push_str("z_num = 7\n\n")
+    src_same.push_str("[db]\nhost = \"db.internal\"\nport = 5432\n\n")
+    src_same.push_str("[empty_tbl]\n\n")
+    src_same.push_str("[[items]]\n\n[[items]]\nname = \"widget\"\n[[items.tags]]\nid = 10\n")
+
+    out1 := doc1.to_string()
+    say("--- OUT1 ---")
+    print_str(out1.as_view())
+    say("--- END ---")
+
+    with r2 := toml.parse(src_same.as_view()) {
+        match r2 {
+            Ok(doc2) => {
+                out2 := doc2.to_string()
+                say("same_as_doc2:")
+                show_bool(str.equal(out1.as_view(), out2.as_view()))
+            }
+            Err(e) => {
+                msg := e.to_string()
+                say(msg.as_view())
+                return 1i32
+            }
+        }
+    }
+
+    // Round-trip out1 -> parse -> to_string must be byte-for-byte identical,
+    // and whole_float must remain Float (not Int).
+    with r3 := toml.parse(out1.as_view()) {
+        match r3 {
+            Ok(doc3) => {
+                out3 := doc3.to_string()
+                say("idempotent:")
+                show_bool(str.equal(out1.as_view(), out3.as_view()))
+                say("whole_float_is_f64:")
+                match doc3.get("whole_float") {
+                    Some(id) => show_bool(doc3.is_f64(id))
+                    None => say("false")
+                }
+            }
+            Err(e) => {
+                msg := e.to_string()
+                say(msg.as_view())
+                return 1i32
+            }
+        }
+    }
+
+    // Invalid UTF-8 bytes in a programmatically constructed string are
+    // replaced with U+FFFD so output remains valid UTF-8 TOML.
+    doc_bad := toml.Document.new()
+    bad := Vec[u8].new()
+    bad.push(97u8)
+    bad.push(255u8)
+    bad.push(98u8)
+    ok = doc_bad.set_string(doc_bad.root(), "s", bad.as_view())
+    out_bad := doc_bad.to_string()
+    say("bad_utf8_valid:")
+    show_bool(str.utf8_valid(out_bad.as_view()))
+    print_str(out_bad.as_view())
+    return 0i32
+}

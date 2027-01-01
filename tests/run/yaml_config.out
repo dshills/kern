@@ -1,0 +1,11 @@
+localhost 9000 true
+/usr/share/app
+./local
+port: 9001
+debug: true
+paths:
+  - /usr/share/app
+  - "./local"
+motd: |
+  welcome
+  to kern

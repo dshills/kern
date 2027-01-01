@@ -1,0 +1,37 @@
+false
+false
+true
+false
+--- OUT1 ---
+a_flag = true
+empty_arr = []
+mixed = [1, { a = 1, b = "two" }]
+neg_zero = -0.0
+"special.key" = "line1\nline2\t\"q\"\\"
+when = 2026-12-31T23:59:59.5Z
+whole_float = 42.0
+z_num = 7
+
+[db]
+host = "db.internal"
+port = 5432
+
+[empty_tbl]
+
+[[items]]
+
+[[items]]
+name = "widget"
+
+[[items.tags]]
+id = 10
+--- END ---
+same_as_doc2:
+true
+idempotent:
+true
+whole_float_is_f64:
+true
+bad_utf8_valid:
+true
+s = "a�b"

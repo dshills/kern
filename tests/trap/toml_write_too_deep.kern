@@ -1,0 +1,27 @@
+//! phase: 6
+//! expect: trap explicit
+// std/toml: a document built by hand that nests past max_depth traps when
+// it is written, rather than losing the values below that depth.
+module t
+import "std/str"
+import "std/toml"
+
+func main() -> i32 {
+    doc := toml.Document.new()
+    table := doc.root()
+    for i in 0usize..toml.max_depth {
+        child := doc.new_table()
+        ok := doc.table_set(table, "k", child)
+        expect(ok)
+        table = child
+    }
+    ok := doc.set_i64(table, "x", 7i64)
+    expect(ok)
+    text := doc.to_string()
+    expect(str.ends_with(text.as_view(), "]\nx = 7\n"))
+    deeper := doc.new_array()
+    ok = doc.table_set(table, "y", deeper)
+    expect(ok)
+    lost := doc.to_string()
+    return 0i32
+}

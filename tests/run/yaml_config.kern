@@ -1,0 +1,97 @@
+//! phase: 6
+//! expect: output
+// std/yaml as a program uses it (docs/yaml.md): read a configuration into
+// a struct with defaults, change one setting and write the document back.
+module t
+import "std/str"
+import "std/yaml"
+
+struct Config { host: str.String; port: u64; debug: bool; paths: Vec[str.String] }
+
+func load(doc: view[yaml.Value]) -> Config {
+    c := Config { host: str.String.from("localhost"), port: 8080u64, debug: false, paths: Vec[str.String].new() }
+    match doc {
+        Mapping(entries) => {
+            for e in entries.as_view() {
+                if e.key.equals("port") {
+                    match yaml.as_u64(e.value) {
+                        Some(n) => { c.port = n }
+                        None => { }
+                    }
+                } else if e.key.equals("debug") {
+                    match yaml.as_bool(e.value) {
+                        Some(b) => { c.debug = b }
+                        None => { }
+                    }
+                } else if e.key.equals("host") {
+                    match e.value {
+                        Text(s) => { c.host = s.clone() }
+                        _ => { }
+                    }
+                } else if e.key.equals("paths") {
+                    match e.value {
+                        Sequence(items) => {
+                            for x in items.as_view() {
+                                match x {
+                                    Text(s) => c.paths.push(s.clone())
+                                    _ => { }
+                                }
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+        _ => { }
+    }
+    return c
+}
+
+// set gives key a value, in its place when the mapping has it, else last.
+func set(doc: edit[yaml.Value], key: view[]u8, value: own yaml.Value) {
+    at := yaml.find(doc, key)
+    match doc {
+        Mapping(entries) => {
+            match at {
+                Some(i) => { entries.at(i).value = value }
+                None => entries.push(yaml.Entry { key: str.String.from(key), value: value })
+            }
+        }
+        _ => drop(value)
+    }
+}
+
+func main() -> i32 {
+    match yaml.parse("# the server\nport: 9000\ndebug: true\npaths:\n  - /usr/share/app\n  - ./local\n") {
+        Ok(found) => {
+            doc := found
+            c := load(doc)
+            print_str(c.host.as_view())
+            print_str(" ")
+            print_u64(c.port)
+            print_str(" ")
+            print_bool(c.debug)
+            println()
+            for p in c.paths.as_view() {
+                print_str(p.as_view())
+                println()
+            }
+            set(doc, "port", yaml.number_u64(9001u64))
+            set(doc, "motd", yaml.text("welcome\nto kern\n"))
+            out_text := str.String.new()
+            match yaml.write(doc, out_text) {
+                Ok(u) => print_str(out_text.as_view())
+                Err(e) => return 1i32
+            }
+            return 0i32
+        }
+        Err(e) => {
+            line := str.String.new()
+            yaml.describe(e, line)
+            print_str(line.as_view())
+            println()
+            return 1i32
+        }
+    }
+}

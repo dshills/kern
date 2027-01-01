@@ -1,0 +1,41 @@
+Kern	TOML
+C:\Users\kern
+line1joined
+"quoted" ""two""
+no \escapes 'here' ''ok''
+true
+false
+-9223372036854775808
+9223372036854775807
+3735928559
+493
+214
+-1000.25
+1000
+inf
+-inf
+nan
+1979-05-27T07:32:00.123456789-07:00
+1979-05-27T07:32:00.5
+2000-02-29
+07:32:00.0005
+kept
+kept
+empty-key
+42
+99
+hi
+127.0.0.1
+8080
+/etc/cert.pem
+none
+none
+3
+true
+2
+alpha
+4
+no-env
+beta
+8
+prod

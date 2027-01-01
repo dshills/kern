@@ -1,0 +1,2603 @@
+// std/toml: TOML 1.0 configuration parser, typed lookups and deterministic
+// serializer. Imported with `import "std/toml"`.
+//
+// A Document owns every parsed or constructed Value in a flat node table
+// addressed by copyable ValueId handles, with node 0 as the root table.
+// That lets callers traverse arbitrary paths, inspect values without copying
+// strings, and build documents safely with no unsafe code or borrow friction.
+//
+//     doc := toml.parse(src)?
+//     port := doc.get_i64("server.port")
+//     host := doc.get_string("server.host")
+//
+// Supported TOML 1.0 features:
+//   - Standard tables `[a.b]`, arrays of tables `[[items]]`, inline tables
+//     `{ a = 1 }`, and nested arrays `[1, [2, 3]]`
+//   - Bare, basic-quoted, literal-quoted, and dotted keys
+//   - Basic, multi-line basic, literal, and multi-line literal strings
+//   - Booleans, 64-bit signed integers (dec, 0x, 0o, 0b), IEEE 754 f64
+//     floats (including inf, +inf, -inf, nan, +nan, -nan)
+//   - RFC 3339 offset date-time, local date-time, local date, and local time
+//   - Comments (`# ...`) and UTF-8 + control-character validation
+//   - Helpful location errors (byte offset, 1-based line and column)
+//   - Deterministic canonical serialization (lexicographically sorted keys)
+//
+// Documented TOML 1.0 limitations (rejected or normalized explicitly):
+//   - Integers must fit signed 64-bit i64 (IntOverflow outside i64 range).
+//   - Arrays and tables nest at most max_depth (128) deep below the root,
+//     however they are spelled, to prevent stack exhaustion (TooDeep).
+//   - Fractional seconds past 9 digits (nanoseconds) are truncated per TOML 1.0.
+//   - Offset -00:00 is stored as UTC offset 0 and serialized as Z.
+//   - Multi-line string CRLF line endings are normalized to LF.
+//   - TOML 1.1 extensions (\e, \xHH, trailing commas or newlines in inline
+//     tables, times omitting seconds) are rejected.
+module toml
+
+import "std/str"
+
+// max_depth bounds how many arrays and tables enclose a value below the
+// root. Each key of a path opens one table, and an element of an array of
+// tables is two deep: the array and its table. parse refuses a deeper
+// document (TooDeep), so whatever it returns can be written in full.
+const max_depth: usize = 128usize
+
+// ValueId is a copyable handle to a Value stored inside a Document.
+struct ValueId { index: usize }
+
+impl ValueId {
+    func equals(view self, other: ValueId) -> bool {
+        return self.index == other.index
+    }
+}
+
+// DateTimeKind distinguishes the four TOML 1.0 temporal value types.
+union DateTimeKind {
+    OffsetDateTime
+    LocalDateTime
+    LocalDate
+    LocalTime
+}
+
+// DateTime holds a TOML 1.0 date, time, local date-time, or offset date-time.
+// Unused fields for a given kind are zero (e.g. hour..offset_minutes for
+// LocalDate; year..day and offset_minutes for LocalTime).
+struct DateTime {
+    kind: DateTimeKind
+    year: u16
+    month: u8
+    day: u8
+    hour: u8
+    minute: u8
+    second: u8
+    nanos: u32
+    offset_minutes: i16
+}
+
+impl DateTime {
+    func offset_date_time(
+        year: u16, month: u8, day: u8,
+        hour: u8, minute: u8, second: u8,
+        nanos: u32, offset_minutes: i16
+    ) -> DateTime {
+        return DateTime {
+            kind: DateTimeKind.OffsetDateTime,
+            year: year, month: month, day: day,
+            hour: hour, minute: minute, second: second,
+            nanos: nanos, offset_minutes: offset_minutes
+        }
+    }
+
+    func local_date_time(
+        year: u16, month: u8, day: u8,
+        hour: u8, minute: u8, second: u8,
+        nanos: u32
+    ) -> DateTime {
+        return DateTime {
+            kind: DateTimeKind.LocalDateTime,
+            year: year, month: month, day: day,
+            hour: hour, minute: minute, second: second,
+            nanos: nanos, offset_minutes: 0i16
+        }
+    }
+
+    func local_date(year: u16, month: u8, day: u8) -> DateTime {
+        return DateTime {
+            kind: DateTimeKind.LocalDate,
+            year: year, month: month, day: day,
+            hour: 0u8, minute: 0u8, second: 0u8,
+            nanos: 0u32, offset_minutes: 0i16
+        }
+    }
+
+    func local_time(hour: u8, minute: u8, second: u8, nanos: u32) -> DateTime {
+        return DateTime {
+            kind: DateTimeKind.LocalTime,
+            year: 0u16, month: 0u8, day: 0u8,
+            hour: hour, minute: minute, second: second,
+            nanos: nanos, offset_minutes: 0i16
+        }
+    }
+
+    func equals(view self, other: DateTime) -> bool {
+        if dt_kind_tag(self.kind) != dt_kind_tag(other.kind) { return false }
+        return self.year == other.year &&
+            self.month == other.month &&
+            self.day == other.day &&
+            self.hour == other.hour &&
+            self.minute == other.minute &&
+            self.second == other.second &&
+            self.nanos == other.nanos &&
+            self.offset_minutes == other.offset_minutes
+    }
+
+    // format appends the canonical RFC 3339 / TOML 1.0 representation to dst.
+    func format(view self, dst: edit[str.String]) {
+        match self.kind {
+            LocalDate => {
+                push_date(self.year, self.month, self.day, dst)
+            }
+            LocalTime => {
+                push_time(self.hour, self.minute, self.second, self.nanos, dst)
+            }
+            LocalDateTime => {
+                push_date(self.year, self.month, self.day, dst)
+                dst.push(84u8) // 'T'
+                push_time(self.hour, self.minute, self.second, self.nanos, dst)
+            }
+            OffsetDateTime => {
+                push_date(self.year, self.month, self.day, dst)
+                dst.push(84u8) // 'T'
+                push_time(self.hour, self.minute, self.second, self.nanos, dst)
+                if self.offset_minutes == 0i16 {
+                    dst.push(90u8) // 'Z'
+                } else {
+                    var abs_min: u64 = 0u64
+                    if self.offset_minutes < 0i16 {
+                        dst.push(45u8) // '-'
+                        abs_min = u64(0i32 - i32(self.offset_minutes))
+                    } else {
+                        dst.push(43u8) // '+'
+                        abs_min = u64(self.offset_minutes)
+                    }
+                    dst.push_padded(abs_min / 60u64, 2usize, 48u8)
+                    dst.push(58u8) // ':'
+                    dst.push_padded(abs_min % 60u64, 2usize, 48u8)
+                }
+            }
+        }
+    }
+
+    func to_string(view self) -> str.String {
+        dst := str.String.new()
+        self.format(dst)
+        return dst
+    }
+}
+
+func dt_kind_tag(k: DateTimeKind) -> u8 {
+    match k {
+        OffsetDateTime => return 0u8
+        LocalDateTime => return 1u8
+        LocalDate => return 2u8
+        LocalTime => return 3u8
+    }
+}
+
+func push_date(year: u16, month: u8, day: u8, dst: edit[str.String]) {
+    dst.push_padded(u64(year), 4usize, 48u8)
+    dst.push(45u8) // '-'
+    dst.push_padded(u64(month), 2usize, 48u8)
+    dst.push(45u8) // '-'
+    dst.push_padded(u64(day), 2usize, 48u8)
+}
+
+func push_time(hour: u8, minute: u8, second: u8, nanos: u32, dst: edit[str.String]) {
+    dst.push_padded(u64(hour), 2usize, 48u8)
+    dst.push(58u8) // ':'
+    dst.push_padded(u64(minute), 2usize, 48u8)
+    dst.push(58u8) // ':'
+    dst.push_padded(u64(second), 2usize, 48u8)
+    if nanos > 0u32 {
+        dst.push(46u8) // '.'
+        var buf: [9]u8 = zero()
+        var v: u32 = nanos
+        var i: usize = 9usize
+        while i > 0usize {
+            i = i - 1usize
+            buf[i] = truncate[u8](v % 10u32) + 48u8
+            v = v / 10u32
+        }
+        var end: usize = 9usize
+        while end > 1usize && buf[end - 1usize] == 48u8 {
+            end = end - 1usize
+        }
+        dst.push_str(buf[0usize:end])
+    }
+}
+
+// Entry is one key-value pair inside a TOML table.
+struct Entry {
+    key: str.String
+    value: ValueId
+}
+
+// Kind identifies the variant of a Value without borrowing it.
+union Kind {
+    Bool
+    Int
+    Float
+    String
+    DateTime
+    Array
+    Table
+}
+
+// Value is one node stored inside a Document.
+union Value {
+    Bool(b: bool)
+    Int(n: i64)
+    Float(f: f64)
+    String(s: str.String)
+    DateTime(dt: DateTime)
+    Array(items: Vec[ValueId])
+    Table(entries: Vec[Entry])
+}
+
+// ErrorKind classifies why TOML parsing failed.
+union ErrorKind {
+    UnexpectedEof
+    InvalidUtf8
+    InvalidControlChar
+    InvalidEscape
+    InvalidUnicodeScalar
+    UnterminatedString
+    InvalidKey
+    InvalidNumber
+    IntOverflow
+    InvalidDateTime
+    ExpectedEquals
+    ExpectedValue
+    ExpectedNewline
+    ExpectedCloseBracket
+    ExpectedCloseBrace
+    ExpectedComma
+    DuplicateKey
+    TableRedefined
+    ImmutableTable
+    Unsupported
+    TooDeep
+    UnexpectedToken
+}
+
+// Error reports a TOML parse failure with byte offset and 1-based line/column.
+struct Error {
+    kind: ErrorKind
+    offset: usize
+    line: usize
+    column: usize
+}
+
+impl Error {
+    func push_message(view self, dst: edit[str.String]) {
+        match self.kind {
+            UnexpectedEof => dst.push_str("unexpected end of input")
+            InvalidUtf8 => dst.push_str("invalid UTF-8 sequence")
+            InvalidControlChar => dst.push_str("prohibited control character")
+            InvalidEscape => dst.push_str("invalid escape sequence")
+            InvalidUnicodeScalar => dst.push_str("invalid Unicode scalar value")
+            UnterminatedString => dst.push_str("unterminated string literal")
+            InvalidKey => dst.push_str("invalid key")
+            InvalidNumber => dst.push_str("invalid number literal")
+            IntOverflow => dst.push_str("integer out of 64-bit signed range")
+            InvalidDateTime => dst.push_str("invalid date or time literal")
+            ExpectedEquals => dst.push_str("expected '=' after key")
+            ExpectedValue => dst.push_str("expected value")
+            ExpectedNewline => dst.push_str("expected newline or end of input")
+            ExpectedCloseBracket => dst.push_str("expected ']'")
+            ExpectedCloseBrace => dst.push_str("expected '}'")
+            ExpectedComma => dst.push_str("expected ',' or closing delimiter")
+            DuplicateKey => dst.push_str("duplicate key")
+            TableRedefined => dst.push_str("cannot redefine table")
+            ImmutableTable => dst.push_str("cannot modify inline table or static array")
+            Unsupported => dst.push_str("unsupported TOML syntax")
+            TooDeep => dst.push_str("nesting exceeds maximum depth")
+            UnexpectedToken => dst.push_str("unexpected token")
+        }
+    }
+
+    func message(view self) -> str.String {
+        dst := str.String.new()
+        self.push_message(dst)
+        return dst
+    }
+
+    func format(view self, dst: edit[str.String]) {
+        dst.push_str("line ")
+        dst.push_u64(u64(self.line))
+        dst.push_str(", column ")
+        dst.push_u64(u64(self.column))
+        dst.push_str(": ")
+        self.push_message(dst)
+    }
+
+    func to_string(view self) -> str.String {
+        dst := str.String.new()
+        self.format(dst)
+        return dst
+    }
+}
+
+// Document holds an acyclic graph of TOML values rooted at node 0 (a Table).
+struct Document nocopy {
+    nodes: Vec[Value]
+}
+
+impl Document {
+    // new creates an empty TOML document with an empty root table.
+    func new() -> Document {
+        nodes := Vec[Value].new()
+        nodes.push(Value.Table(Vec[Entry].new()))
+        return Document { nodes: nodes }
+    }
+
+    // root returns the ValueId of the top-level document table.
+    func root(view self) -> ValueId {
+        return ValueId { index: 0usize }
+    }
+
+    // len returns the number of allocated value nodes in the document.
+    func len(view self) -> usize {
+        return self.nodes.len()
+    }
+
+    // is_valid reports whether id refers to a live node in self.
+    func is_valid(view self, id: ValueId) -> bool {
+        return id.index < self.nodes.len()
+    }
+
+    // value views the Value stored at id; traps bounds if id is invalid.
+    func value(view self, id: ValueId) -> view[Value] {
+        return self.nodes.get(id.index)
+    }
+
+    // kind returns the Kind of id, or None if id is invalid.
+    func kind(view self, id: ValueId) -> Option[Kind] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            Bool(b) => return Some(Kind.Bool)
+            Int(n) => return Some(Kind.Int)
+            Float(f) => return Some(Kind.Float)
+            String(s) => return Some(Kind.String)
+            DateTime(dt) => return Some(Kind.DateTime)
+            Array(items) => return Some(Kind.Array)
+            Table(entries) => return Some(Kind.Table)
+        }
+    }
+
+    func is_bool(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { Bool(b) => return true; _ => return false }
+    }
+    func is_i64(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { Int(n) => return true; _ => return false }
+    }
+    func is_f64(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { Float(f) => return true; _ => return false }
+    }
+    func is_string(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { String(s) => return true; _ => return false }
+    }
+    func is_datetime(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { DateTime(dt) => return true; _ => return false }
+    }
+    func is_array(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { Array(items) => return true; _ => return false }
+    }
+    func is_table(view self, id: ValueId) -> bool {
+        if id.index >= self.nodes.len() { return false }
+        match self.nodes.get(id.index) { Table(entries) => return true; _ => return false }
+    }
+
+    // as_bool, as_i64, as_f64, as_string, as_datetime extract typed values from id.
+    func as_bool(view self, id: ValueId) -> Option[bool] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            Bool(b) => return Some(b)
+            _ => return None
+        }
+    }
+
+    func as_i64(view self, id: ValueId) -> Option[i64] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            Int(n) => return Some(n)
+            _ => return None
+        }
+    }
+
+    func as_f64(view self, id: ValueId) -> Option[f64] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            Float(f) => return Some(f)
+            _ => return None
+        }
+    }
+
+    func as_string(view self, id: ValueId) -> Option[str.String] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            String(s) => return Some(s.clone())
+            _ => return None
+        }
+    }
+
+    // as_str borrows the bytes of a String node without copying; traps if id
+    // is invalid or not a String. Check is_string(id) first when unsure.
+    func as_str(view self, id: ValueId) -> view[]u8 {
+        match self.nodes.get(id.index) {
+            String(s) => return s.as_view()
+            _ => trap()
+        }
+    }
+
+    func as_datetime(view self, id: ValueId) -> Option[DateTime] {
+        if id.index >= self.nodes.len() { return None }
+        match self.nodes.get(id.index) {
+            DateTime(dt) => return Some(dt)
+            _ => return None
+        }
+    }
+
+    // get looks up a literal single key on the root table (not split on '.').
+    func get(view self, key: view[]u8) -> Option[ValueId] {
+        return self.get_from(self.root(), key)
+    }
+
+    // get_from looks up a literal single key on table_id (not split on '.').
+    func get_from(view self, table_id: ValueId, key: view[]u8) -> Option[ValueId] {
+        if table_id.index >= self.nodes.len() { return None }
+        match self.nodes.get(table_id.index) {
+            Table(entries) => {
+                for e in entries.as_view() {
+                    if e.key.equals(key) { return Some(e.value) }
+                }
+                return None
+            }
+            _ => return None
+        }
+    }
+
+    // contains_key reports whether table_id is a table containing literal key.
+    func contains_key(view self, table_id: ValueId, key: view[]u8) -> bool {
+        match self.get_from(table_id, key) {
+            Some(id) => return true
+            None => return false
+        }
+    }
+
+    // path resolves a TOML dotted/quoted key path from the root table
+    // (e.g. "server.port", "sites.\"example.com\".tls", "'a.b'.c").
+    func path(view self, key_path: view[]u8) -> Option[ValueId] {
+        return self.path_from(self.root(), key_path)
+    }
+
+    // path_from resolves a TOML dotted/quoted key path starting at table_id.
+    func path_from(view self, table_id: ValueId, key_path: view[]u8) -> Option[ValueId] {
+        if table_id.index >= self.nodes.len() { return None }
+        var cur: ValueId = table_id
+        var at: usize = 0usize
+        n := len(key_path)
+        at = skip_ws_only(key_path, at)
+        if at >= n { return None }
+        while true {
+            match parse_simple_key_at(key_path, at) {
+                Ok(key_str) => {
+                    match self.get_from(cur, key_str.as_view()) {
+                        Some(next_id) => cur = next_id
+                        None => return None
+                    }
+                }
+                Err(e) => return None
+            }
+            at = skip_ws_only(key_path, at)
+            if at >= n { return Some(cur) }
+            if key_path[at] != 46u8 { return None }
+            at = at + 1usize
+            at = skip_ws_only(key_path, at)
+            if at >= n { return None }
+        }
+        return None
+    }
+
+    // Path-based typed lookups from the root table.
+    func get_bool(view self, key_path: view[]u8) -> Option[bool] {
+        match self.path(key_path) {
+            Some(id) => return self.as_bool(id)
+            None => return None
+        }
+    }
+    func get_i64(view self, key_path: view[]u8) -> Option[i64] {
+        match self.path(key_path) {
+            Some(id) => return self.as_i64(id)
+            None => return None
+        }
+    }
+    func get_f64(view self, key_path: view[]u8) -> Option[f64] {
+        match self.path(key_path) {
+            Some(id) => return self.as_f64(id)
+            None => return None
+        }
+    }
+    func get_string(view self, key_path: view[]u8) -> Option[str.String] {
+        match self.path(key_path) {
+            Some(id) => return self.as_string(id)
+            None => return None
+        }
+    }
+    func get_datetime(view self, key_path: view[]u8) -> Option[DateTime] {
+        match self.path(key_path) {
+            Some(id) => return self.as_datetime(id)
+            None => return None
+        }
+    }
+    func get_array(view self, key_path: view[]u8) -> Option[ValueId] {
+        match self.path(key_path) {
+            Some(id) => {
+                if self.is_array(id) { return Some(id) }
+                return None
+            }
+            None => return None
+        }
+    }
+    func get_table(view self, key_path: view[]u8) -> Option[ValueId] {
+        match self.path(key_path) {
+            Some(id) => {
+                if self.is_table(id) { return Some(id) }
+                return None
+            }
+            None => return None
+        }
+    }
+
+    // Table-relative typed lookups using a literal key (not split on '.').
+    func table_bool(view self, table_id: ValueId, key: view[]u8) -> Option[bool] {
+        match self.get_from(table_id, key) {
+            Some(id) => return self.as_bool(id)
+            None => return None
+        }
+    }
+    func table_i64(view self, table_id: ValueId, key: view[]u8) -> Option[i64] {
+        match self.get_from(table_id, key) {
+            Some(id) => return self.as_i64(id)
+            None => return None
+        }
+    }
+    func table_f64(view self, table_id: ValueId, key: view[]u8) -> Option[f64] {
+        match self.get_from(table_id, key) {
+            Some(id) => return self.as_f64(id)
+            None => return None
+        }
+    }
+    func table_string(view self, table_id: ValueId, key: view[]u8) -> Option[str.String] {
+        match self.get_from(table_id, key) {
+            Some(id) => return self.as_string(id)
+            None => return None
+        }
+    }
+    func table_datetime(view self, table_id: ValueId, key: view[]u8) -> Option[DateTime] {
+        match self.get_from(table_id, key) {
+            Some(id) => return self.as_datetime(id)
+            None => return None
+        }
+    }
+    func table_array(view self, table_id: ValueId, key: view[]u8) -> Option[ValueId] {
+        match self.get_from(table_id, key) {
+            Some(id) => {
+                if self.is_array(id) { return Some(id) }
+                return None
+            }
+            None => return None
+        }
+    }
+    func table_table(view self, table_id: ValueId, key: view[]u8) -> Option[ValueId] {
+        match self.get_from(table_id, key) {
+            Some(id) => {
+                if self.is_table(id) { return Some(id) }
+                return None
+            }
+            None => return None
+        }
+    }
+
+    // Array & table inspection helpers.
+    func array_len(view self, arr_id: ValueId) -> usize {
+        if arr_id.index >= self.nodes.len() { return 0usize }
+        match self.nodes.get(arr_id.index) {
+            Array(items) => return items.len()
+            _ => return 0usize
+        }
+    }
+
+    func array_get(view self, arr_id: ValueId, idx: usize) -> Option[ValueId] {
+        if arr_id.index >= self.nodes.len() { return None }
+        match self.nodes.get(arr_id.index) {
+            Array(items) => {
+                if idx >= items.len() { return None }
+                return Some(items.get(idx))
+            }
+            _ => return None
+        }
+    }
+
+    func table_len(view self, tbl_id: ValueId) -> usize {
+        if tbl_id.index >= self.nodes.len() { return 0usize }
+        match self.nodes.get(tbl_id.index) {
+            Table(entries) => return entries.len()
+            _ => return 0usize
+        }
+    }
+
+    // table_key borrows the idx-th key of tbl_id; traps if tbl_id is not a
+    // valid table or idx >= table_len(tbl_id).
+    func table_key(view self, tbl_id: ValueId, idx: usize) -> view[]u8 {
+        match self.nodes.get(tbl_id.index) {
+            Table(entries) => return entries.get(idx).key.as_view()
+            _ => trap()
+        }
+    }
+
+    // table_value returns the idx-th value handle of tbl_id; traps if tbl_id
+    // is not a valid table or idx >= table_len(tbl_id).
+    func table_value(view self, tbl_id: ValueId, idx: usize) -> ValueId {
+        match self.nodes.get(tbl_id.index) {
+            Table(entries) => return entries.get(idx).value
+            _ => trap()
+        }
+    }
+
+    // Programmatic node constructors.
+    func push_node(edit self, v: own Value) -> ValueId {
+        id := ValueId { index: self.nodes.len() }
+        self.nodes.push(v)
+        return id
+    }
+
+    func new_bool(edit self, b: bool) -> ValueId { return self.push_node(Value.Bool(b)) }
+    func new_i64(edit self, n: i64) -> ValueId { return self.push_node(Value.Int(n)) }
+    func new_f64(edit self, f: f64) -> ValueId { return self.push_node(Value.Float(f)) }
+    func new_string(edit self, s: view[]u8) -> ValueId { return self.push_node(Value.String(str.String.from(s))) }
+    func new_datetime(edit self, dt: DateTime) -> ValueId { return self.push_node(Value.DateTime(dt)) }
+    func new_array(edit self) -> ValueId { return self.push_node(Value.Array(Vec[ValueId].new())) }
+    func new_table(edit self) -> ValueId { return self.push_node(Value.Table(Vec[Entry].new())) }
+
+    // reaches reports whether target is reachable from start (used to keep
+    // programmatically built documents strictly acyclic).
+    func reaches(view self, start: ValueId, target: ValueId) -> bool {
+        if start.index == target.index { return true }
+        if start.index >= self.nodes.len() { return false }
+        var stack: Vec[ValueId] = Vec[ValueId].new()
+        stack.push(start)
+        while stack.len() > 0usize {
+            var cur: ValueId = ValueId { index: 0usize }
+            match stack.pop() {
+                Some(x) => cur = x
+                None => break
+            }
+            if cur.index == target.index { return true }
+            if cur.index >= self.nodes.len() { continue }
+            match self.nodes.get(cur.index) {
+                Array(items) => {
+                    for x in items.as_view() {
+                        if x.index == target.index { return true }
+                        stack.push(x)
+                    }
+                }
+                Table(entries) => {
+                    for e in entries.as_view() {
+                        if e.value.index == target.index { return true }
+                        stack.push(e.value)
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false
+    }
+
+    // table_set inserts or replaces key in tbl_id. Returns false if tbl_id is
+    // not a valid Table, val is invalid, or attaching val would form a cycle.
+    func table_set(edit self, tbl_id: ValueId, key: view[]u8, val: ValueId) -> bool {
+        if tbl_id.index >= self.nodes.len() || val.index >= self.nodes.len() { return false }
+        if !self.is_table(tbl_id) { return false }
+        if self.reaches(val, tbl_id) { return false }
+        match self.nodes.at(tbl_id.index) {
+            Table(entries) => {
+                var i: usize = 0usize
+                n := entries.len()
+                while i < n {
+                    if entries.get(i).key.equals(key) {
+                        entries.at(i).value = val
+                        return true
+                    }
+                    i = i + 1usize
+                }
+                entries.push(Entry { key: str.String.from(key), value: val })
+                return true
+            }
+            _ => return false
+        }
+    }
+
+    // table_remove removes literal key from tbl_id, reporting whether it existed.
+    func table_remove(edit self, tbl_id: ValueId, key: view[]u8) -> bool {
+        if tbl_id.index >= self.nodes.len() { return false }
+        match self.nodes.at(tbl_id.index) {
+            Table(entries) => {
+                var found: bool = false
+                for e in entries.as_view() {
+                    if e.key.equals(key) {
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+                old := take(entries)
+                kept := Vec[Entry].new()
+                for e in old.as_view() {
+                    if !e.key.equals(key) {
+                        kept.push(Entry { key: e.key.clone(), value: e.value })
+                    }
+                }
+                entries = kept
+                return true
+            }
+            _ => return false
+        }
+    }
+
+    // array_push appends val to arr_id. Returns false if arr_id is not a valid
+    // Array, val is invalid, or attaching val would form a cycle.
+    func array_push(edit self, arr_id: ValueId, val: ValueId) -> bool {
+        if arr_id.index >= self.nodes.len() || val.index >= self.nodes.len() { return false }
+        if !self.is_array(arr_id) { return false }
+        if self.reaches(val, arr_id) { return false }
+        match self.nodes.at(arr_id.index) {
+            Array(items) => {
+                items.push(val)
+                return true
+            }
+            _ => return false
+        }
+    }
+
+    // Convenience setters on a table.
+    func set_bool(edit self, tbl_id: ValueId, key: view[]u8, b: bool) -> bool {
+        if !self.is_table(tbl_id) { return false }
+        v := self.new_bool(b)
+        return self.table_set(tbl_id, key, v)
+    }
+    func set_i64(edit self, tbl_id: ValueId, key: view[]u8, n: i64) -> bool {
+        if !self.is_table(tbl_id) { return false }
+        v := self.new_i64(n)
+        return self.table_set(tbl_id, key, v)
+    }
+    func set_f64(edit self, tbl_id: ValueId, key: view[]u8, f: f64) -> bool {
+        if !self.is_table(tbl_id) { return false }
+        v := self.new_f64(f)
+        return self.table_set(tbl_id, key, v)
+    }
+    func set_string(edit self, tbl_id: ValueId, key: view[]u8, s: view[]u8) -> bool {
+        if !self.is_table(tbl_id) { return false }
+        v := self.new_string(s)
+        return self.table_set(tbl_id, key, v)
+    }
+    func set_datetime(edit self, tbl_id: ValueId, key: view[]u8, dt: DateTime) -> bool {
+        if !self.is_table(tbl_id) { return false }
+        v := self.new_datetime(dt)
+        return self.table_set(tbl_id, key, v)
+    }
+
+    // ensure_table returns the existing child table under key, or creates and
+    // inserts a new empty table if key is absent. Returns None if tbl_id is
+    // not a table or key already holds a non-table value.
+    func ensure_table(edit self, tbl_id: ValueId, key: view[]u8) -> Option[ValueId] {
+        if !self.is_table(tbl_id) { return None }
+        match self.get_from(tbl_id, key) {
+            Some(existing) => {
+                if self.is_table(existing) { return Some(existing) }
+                return None
+            }
+            None => {
+                child := self.new_table()
+                ok := self.table_set(tbl_id, key, child)
+                if ok { return Some(child) }
+                return None
+            }
+        }
+    }
+
+    // write appends the deterministic canonical TOML 1.0 text of self to dst.
+    func write(view self, dst: edit[str.String]) {
+        write(self, dst)
+    }
+
+    // to_string returns the deterministic canonical TOML 1.0 text of self.
+    func to_string(view self) -> str.String {
+        return to_string(self)
+    }
+}
+
+// ============================================================================
+// Parser
+// ============================================================================
+
+// Per-node namespace metadata kept only during parsing to enforce TOML 1.0
+// redefinition and immutability rules.
+const meta_scalar: u8 = 0u8
+const meta_array_static: u8 = 1u8
+const meta_array_aot: u8 = 2u8
+const meta_table_implicit: u8 = 3u8
+const meta_table_dotted: u8 = 4u8
+const meta_table_explicit: u8 = 5u8
+const meta_table_inline: u8 = 6u8
+
+// depth is how many arrays and tables below the root enclose p: between
+// statements, the depth of current_table.
+struct Parser nocopy {
+    at: usize
+    depth: usize
+    doc: Document
+    meta: Vec[u8]
+    current_table: ValueId
+}
+
+// parse reads a full TOML 1.0 document from UTF-8 bytes.
+func parse(text: view[]u8) -> Result[Document, Error] {
+    var doc: Document = Document.new()
+    var meta: Vec[u8] = Vec[u8].new()
+    meta.push(meta_table_explicit) // root table
+    var p: Parser = Parser {
+        at: 0usize,
+        depth: 0usize,
+        doc: doc,
+        meta: meta,
+        current_table: ValueId { index: 0usize }
+    }
+    n := len(text)
+    while p.at < n {
+        skip_ws(p, text)
+        if p.at >= n { break }
+        b := text[p.at]
+        if b == 10u8 || b == 13u8 {
+            consume_newline(p, text)?
+            continue
+        }
+        if b == 35u8 {
+            skip_comment(p, text)?
+            if p.at < n { consume_newline(p, text)? }
+            continue
+        }
+        if b == 91u8 {
+            parse_table_header(p, text)?
+            expect_eol(p, text)?
+            continue
+        }
+        parse_keyval_into(p, text, p.current_table)?
+        expect_eol(p, text)?
+    }
+    return Ok(Document { nodes: take(p.doc.nodes) })
+}
+
+func make_err(kind: ErrorKind, s: view[]u8, offset: usize) -> Error {
+    var off: usize = offset
+    if off > len(s) { off = len(s) }
+    var line: usize = 1usize
+    var col: usize = 1usize
+    var i: usize = 0usize
+    while i < off {
+        b := s[i]
+        if b == 10u8 {
+            line = line + 1usize
+            col = 1usize
+            i = i + 1usize
+        } else if b < 128u8 {
+            col = col + 1usize
+            i = i + 1usize
+        } else {
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    col = col + 1usize
+                    if i + r.len <= off {
+                        i = i + r.len
+                    } else {
+                        break
+                    }
+                }
+                None => {
+                    col = col + 1usize
+                    i = i + 1usize
+                }
+            }
+        }
+    }
+    return Error { kind: kind, offset: off, line: line, column: col }
+}
+
+func skip_ws_only(s: view[]u8, start: usize) -> usize {
+    n := len(s)
+    var at: usize = start
+    while at < n && (s[at] == 32u8 || s[at] == 9u8) {
+        at = wrapping_add(at, 1usize)
+    }
+    return at
+}
+
+func skip_ws(p: edit[Parser], s: view[]u8) {
+    p.at = skip_ws_only(s, p.at)
+}
+
+func consume_newline(p: edit[Parser], s: view[]u8) -> Result[(), Error] {
+    if p.at >= len(s) { return Err(make_err(ErrorKind.ExpectedNewline, s, p.at)) }
+    if s[p.at] == 10u8 {
+        p.at = p.at + 1usize
+        return Ok(())
+    }
+    if s[p.at] == 13u8 {
+        if p.at + 1usize < len(s) && s[p.at + 1usize] == 10u8 {
+            p.at = p.at + 2usize
+            return Ok(())
+        }
+        return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+    }
+    return Err(make_err(ErrorKind.ExpectedNewline, s, p.at))
+}
+
+func skip_comment(p: edit[Parser], s: view[]u8) -> Result[(), Error] {
+    // Caller guarantees s[p.at] == '#'
+    p.at = p.at + 1usize
+    n := len(s)
+    while p.at < n {
+        b := s[p.at]
+        if b == 10u8 { return Ok(()) }
+        if b == 13u8 {
+            if p.at + 1usize < n && s[p.at + 1usize] == 10u8 { return Ok(()) }
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        if b == 9u8 || (b >= 32u8 && b <= 126u8) {
+            p.at = p.at + 1usize
+            continue
+        }
+        if b < 128u8 {
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        match str.utf8_decode(s, p.at) {
+            Some(r) => p.at = p.at + r.len
+            None => return Err(make_err(ErrorKind.InvalidUtf8, s, p.at))
+        }
+    }
+    return Ok(())
+}
+
+func expect_eol(p: edit[Parser], s: view[]u8) -> Result[(), Error] {
+    skip_ws(p, s)
+    if p.at >= len(s) { return Ok(()) }
+    b := s[p.at]
+    if b == 35u8 {
+        skip_comment(p, s)?
+        if p.at >= len(s) { return Ok(()) }
+        return consume_newline(p, s)
+    }
+    if b == 10u8 || b == 13u8 {
+        return consume_newline(p, s)
+    }
+    return Err(make_err(ErrorKind.ExpectedNewline, s, p.at))
+}
+
+func skip_ws_and_comments(p: edit[Parser], s: view[]u8) -> Result[(), Error] {
+    n := len(s)
+    while p.at < n {
+        b := s[p.at]
+        if b == 32u8 || b == 9u8 {
+            p.at = p.at + 1usize
+        } else if b == 10u8 || b == 13u8 {
+            consume_newline(p, s)?
+        } else if b == 35u8 {
+            skip_comment(p, s)?
+        } else {
+            break
+        }
+    }
+    return Ok(())
+}
+
+func alloc_node(p: edit[Parser], v: own Value, m: u8) -> ValueId {
+    id := p.doc.push_node(v)
+    p.meta.push(m)
+    return id
+}
+
+func is_bare_key_byte(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) ||
+        (b >= 97u8 && b <= 122u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        b == 45u8 ||
+        b == 95u8
+}
+
+func is_digit(b: u8) -> bool { return b >= 48u8 && b <= 57u8 }
+
+func is_hex_digit(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) ||
+        (b >= 65u8 && b <= 70u8) ||
+        (b >= 97u8 && b <= 102u8)
+}
+
+func hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return u32(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return u32(b - 87u8) }
+    return u32(b - 55u8)
+}
+
+func is_value_delim(s: view[]u8, at: usize) -> bool {
+    if at >= len(s) { return true }
+    b := s[at]
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+        b == 35u8 || b == 44u8 || b == 93u8 || b == 125u8
+}
+
+// parse_simple_key_at parses one bare, basic-quoted, or literal-quoted
+// key starting at pos, advancing pos past the key.
+func parse_simple_key_at(s: view[]u8, pos: edit[usize]) -> Result[str.String, Error] {
+    n := len(s)
+    start := pos
+    if start >= n { return Err(make_err(ErrorKind.InvalidKey, s, start)) }
+    b := s[start]
+    if b == 34u8 {
+        // Reject multi-line basic strings as keys.
+        if start + 2usize < n && s[start + 1usize] == 34u8 && s[start + 2usize] == 34u8 {
+            return Err(make_err(ErrorKind.InvalidKey, s, start))
+        }
+        return parse_basic_string_at(s, pos)
+    }
+    if b == 39u8 {
+        // Reject multi-line literal strings as keys.
+        if start + 2usize < n && s[start + 1usize] == 39u8 && s[start + 2usize] == 39u8 {
+            return Err(make_err(ErrorKind.InvalidKey, s, start))
+        }
+        return parse_literal_string_at(s, pos)
+    }
+    if is_bare_key_byte(b) {
+        var at: usize = start
+        while at < n && is_bare_key_byte(s[at]) {
+            at = wrapping_add(at, 1usize)
+        }
+        pos = at
+        return Ok(str.String.from(s[start:at]))
+    }
+    return Err(make_err(ErrorKind.InvalidKey, s, start))
+}
+
+// parse_key_list parses one or more dot-separated simple keys.
+func parse_key_list(p: edit[Parser], s: view[]u8) -> Result[Vec[str.String], Error] {
+    keys := Vec[str.String].new()
+    while true {
+        if keys.len() >= max_depth {
+            return Err(make_err(ErrorKind.TooDeep, s, p.at))
+        }
+        k := parse_simple_key_at(s, p.at)?
+        keys.push(k)
+        skip_ws(p, s)
+        if p.at < len(s) && s[p.at] == 46u8 {
+            p.at = p.at + 1usize
+            skip_ws(p, s)
+            continue
+        }
+        break
+    }
+    return Ok(keys)
+}
+
+// parse_table_header parses `[key]` or `[[key]]`.
+func parse_table_header(p: edit[Parser], s: view[]u8) -> Result[(), Error] {
+    header_start := p.at
+    n := len(s)
+    is_aot := p.at + 1usize < n && s[p.at + 1usize] == 91u8
+    if is_aot {
+        p.at = p.at + 2usize
+    } else {
+        p.at = p.at + 1usize
+    }
+    skip_ws(p, s)
+    keys := parse_key_list(p, s)?
+    skip_ws(p, s)
+    if is_aot {
+        if p.at + 1usize >= n || s[p.at] != 93u8 || s[p.at + 1usize] != 93u8 {
+            return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+        }
+        p.at = p.at + 2usize
+    } else {
+        if p.at >= n || s[p.at] != 93u8 {
+            return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+        }
+        p.at = p.at + 1usize
+    }
+
+    // Navigate intermediate segments from root.
+    var cur: ValueId = ValueId { index: 0usize }
+    var depth: usize = 0usize
+    last := keys.len() - 1usize
+    var i: usize = 0usize
+    while i < last {
+        with k := keys.get(i).as_view() {
+            match p.doc.get_from(cur, k) {
+                Some(existing) => {
+                    m := p.meta.get(existing.index)
+                    if m == meta_table_implicit || m == meta_table_dotted || m == meta_table_explicit {
+                        cur = existing
+                    } else if m == meta_array_aot {
+                        alen := p.doc.array_len(existing)
+                        if alen == 0usize {
+                            return Err(make_err(ErrorKind.TableRedefined, s, header_start))
+                        }
+                        depth = depth + 1usize
+                        match p.doc.array_get(existing, alen - 1usize) {
+                            Some(elem) => cur = elem
+                            None => return Err(make_err(ErrorKind.TableRedefined, s, header_start))
+                        }
+                    } else if m == meta_table_inline || m == meta_array_static {
+                        return Err(make_err(ErrorKind.ImmutableTable, s, header_start))
+                    } else {
+                        return Err(make_err(ErrorKind.TableRedefined, s, header_start))
+                    }
+                }
+                None => {
+                    child := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_implicit)
+                    insert_table_entry(p.doc, cur, k, child)
+                    cur = child
+                }
+            }
+        }
+        depth = depth + 1usize
+        i = i + 1usize
+    }
+    depth = depth + 1usize
+    if is_aot { depth = depth + 1usize }
+    if depth > max_depth { return Err(make_err(ErrorKind.TooDeep, s, header_start)) }
+    p.depth = depth
+
+    // Final segment.
+    with final_key := keys.get(last).as_view() {
+        if !is_aot {
+            match p.doc.get_from(cur, final_key) {
+                Some(existing) => {
+                    m := p.meta.get(existing.index)
+                    if m == meta_table_implicit {
+                        p.meta.at(existing.index) = meta_table_explicit
+                        p.current_table = existing
+                    } else if m == meta_table_inline || m == meta_array_static {
+                        return Err(make_err(ErrorKind.ImmutableTable, s, header_start))
+                    } else {
+                        return Err(make_err(ErrorKind.TableRedefined, s, header_start))
+                    }
+                }
+                None => {
+                    tbl := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_explicit)
+                    insert_table_entry(p.doc, cur, final_key, tbl)
+                    p.current_table = tbl
+                }
+            }
+        } else {
+            match p.doc.get_from(cur, final_key) {
+                Some(existing) => {
+                    m := p.meta.get(existing.index)
+                    if m == meta_array_aot {
+                        elem := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_explicit)
+                        append_array_item(p.doc, existing, elem)
+                        p.current_table = elem
+                    } else if m == meta_array_static || m == meta_table_inline {
+                        return Err(make_err(ErrorKind.ImmutableTable, s, header_start))
+                    } else {
+                        return Err(make_err(ErrorKind.TableRedefined, s, header_start))
+                    }
+                }
+                None => {
+                    arr := alloc_node(p, Value.Array(Vec[ValueId].new()), meta_array_aot)
+                    elem := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_explicit)
+                    append_array_item(p.doc, arr, elem)
+                    insert_table_entry(p.doc, cur, final_key, arr)
+                    p.current_table = elem
+                }
+            }
+        }
+    }
+    return Ok(())
+}
+
+// parse_keyval_into parses `key = value` and inserts into target_table.
+func parse_keyval_into(p: edit[Parser], s: view[]u8, target_table: ValueId) -> Result[(), Error] {
+    key_start := p.at
+    keys := parse_key_list(p, s)?
+    skip_ws(p, s)
+    if p.at >= len(s) || s[p.at] != 61u8 {
+        return Err(make_err(ErrorKind.ExpectedEquals, s, p.at))
+    }
+    p.at = p.at + 1usize
+    skip_ws(p, s)
+
+    // Resolve dotted-key prefix before parsing the value, or parse value first?
+    // Checking the target path first fails fast on conflicts and matches TOML
+    // table state semantics cleanly.
+    var cur: ValueId = target_table
+    last := keys.len() - 1usize
+    if last > max_depth - p.depth { return Err(make_err(ErrorKind.TooDeep, s, key_start)) }
+    var i: usize = 0usize
+    while i < last {
+        with k := keys.get(i).as_view() {
+            match p.doc.get_from(cur, k) {
+                Some(existing) => {
+                    m := p.meta.get(existing.index)
+                    if m == meta_table_dotted {
+                        cur = existing
+                    } else if m == meta_table_implicit {
+                        p.meta.at(existing.index) = meta_table_dotted
+                        cur = existing
+                    } else if m == meta_table_inline || m == meta_array_static {
+                        return Err(make_err(ErrorKind.ImmutableTable, s, key_start))
+                    } else {
+                        return Err(make_err(ErrorKind.TableRedefined, s, key_start))
+                    }
+                }
+                None => {
+                    child := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_dotted)
+                    insert_table_entry(p.doc, cur, k, child)
+                    cur = child
+                }
+            }
+        }
+        i = i + 1usize
+    }
+
+    with final_key := keys.get(last).as_view() {
+        if p.doc.contains_key(cur, final_key) {
+            return Err(make_err(ErrorKind.DuplicateKey, s, key_start))
+        }
+
+        // the value is inside the tables the dotted key opened
+        p.depth = p.depth + last
+        val_id := parse_value(p, s)?
+        p.depth = p.depth - last
+        insert_table_entry(p.doc, cur, final_key, val_id)
+    }
+    return Ok(())
+}
+
+func insert_table_entry(doc: edit[Document], tbl_id: ValueId, key: view[]u8, val: ValueId) {
+    match doc.nodes.at(tbl_id.index) {
+        Table(entries) => entries.push(Entry { key: str.String.from(key), value: val })
+        _ => trap()
+    }
+}
+
+func append_array_item(doc: edit[Document], arr_id: ValueId, val: ValueId) {
+    match doc.nodes.at(arr_id.index) {
+        Array(items) => items.push(val)
+        _ => trap()
+    }
+}
+
+// parse_value reads one TOML 1.0 value at p.at.
+func parse_value(p: edit[Parser], s: view[]u8) -> Result[ValueId, Error] {
+    n := len(s)
+    if p.at >= n { return Err(make_err(ErrorKind.ExpectedValue, s, p.at)) }
+    b := s[p.at]
+    if b == 34u8 {
+        if p.at + 2usize < n && s[p.at + 1usize] == 34u8 && s[p.at + 2usize] == 34u8 {
+            t := parse_multiline_basic_string(p, s)?
+            return Ok(alloc_node(p, Value.String(t), meta_scalar))
+        }
+        t := parse_basic_string_at(s, p.at)?
+        return Ok(alloc_node(p, Value.String(t), meta_scalar))
+    }
+    if b == 39u8 {
+        if p.at + 2usize < n && s[p.at + 1usize] == 39u8 && s[p.at + 2usize] == 39u8 {
+            t := parse_multiline_literal_string(p, s)?
+            return Ok(alloc_node(p, Value.String(t), meta_scalar))
+        }
+        t := parse_literal_string_at(s, p.at)?
+        return Ok(alloc_node(p, Value.String(t), meta_scalar))
+    }
+    if b == 91u8 {
+        return parse_array(p, s)
+    }
+    if b == 123u8 {
+        return parse_inline_table(p, s)
+    }
+    if b == 116u8 {
+        if match_keyword(s, p.at, "true") {
+            p.at = p.at + 4usize
+            return Ok(alloc_node(p, Value.Bool(true), meta_scalar))
+        }
+        return Err(make_err(ErrorKind.ExpectedValue, s, p.at))
+    }
+    if b == 102u8 {
+        if match_keyword(s, p.at, "false") {
+            p.at = p.at + 5usize
+            return Ok(alloc_node(p, Value.Bool(false), meta_scalar))
+        }
+        return Err(make_err(ErrorKind.ExpectedValue, s, p.at))
+    }
+    if b == 105u8 || b == 110u8 || b == 43u8 || b == 45u8 {
+        return parse_number(p, s)
+    }
+    if is_digit(b) {
+        if looks_like_date(s, p.at) || looks_like_time(s, p.at) {
+            dt := parse_datetime(p, s)?
+            return Ok(alloc_node(p, Value.DateTime(dt), meta_scalar))
+        }
+        return parse_number(p, s)
+    }
+    return Err(make_err(ErrorKind.ExpectedValue, s, p.at))
+}
+
+func match_keyword(s: view[]u8, at: usize, word: view[]u8) -> bool {
+    m := len(word)
+    if len(s) - at < m { return false }
+    if !str.equal(s[at:at + m], word) { return false }
+    return is_value_delim(s, at + m)
+}
+
+// ============================================================================
+// Strings
+// ============================================================================
+
+func parse_hex_scalar(s: view[]u8, start: usize, count: usize) -> Result[u32, Error] {
+    if len(s) - start < count {
+        return Err(make_err(ErrorKind.InvalidEscape, s, start))
+    }
+    var code: u32 = 0u32
+    var i: usize = 0usize
+    while i < count {
+        b := s[start + i]
+        if !is_hex_digit(b) {
+            return Err(make_err(ErrorKind.InvalidEscape, s, start + i))
+        }
+        code = code * 16u32 + hex_val(b)
+        i = i + 1usize
+    }
+    if (code >= 55296u32 && code <= 57343u32) || code > 1114111u32 {
+        return Err(make_err(ErrorKind.InvalidUnicodeScalar, s, start))
+    }
+    return Ok(code)
+}
+
+func decode_basic_escape(s: view[]u8, slash_at: usize, dst: edit[str.String]) -> Result[usize, Error] {
+    n := len(s)
+    if slash_at + 1usize >= n {
+        return Err(make_err(ErrorKind.UnterminatedString, s, slash_at))
+    }
+    e := s[slash_at + 1usize]
+    if e == 34u8 || e == 92u8 {
+        dst.push(e)
+        return Ok(slash_at + 2usize)
+    }
+    if e == 98u8 { dst.push(8u8); return Ok(slash_at + 2usize) }   // \b
+    if e == 116u8 { dst.push(9u8); return Ok(slash_at + 2usize) }  // \t
+    if e == 110u8 { dst.push(10u8); return Ok(slash_at + 2usize) } // \n
+    if e == 102u8 { dst.push(12u8); return Ok(slash_at + 2usize) } // \f
+    if e == 114u8 { dst.push(13u8); return Ok(slash_at + 2usize) } // \r
+    if e == 117u8 {
+        code := parse_hex_scalar(s, slash_at + 2usize, 4usize)?
+        ok := dst.push_rune(code)
+        if !ok { return Err(make_err(ErrorKind.InvalidUnicodeScalar, s, slash_at)) }
+        return Ok(slash_at + 6usize)
+    }
+    if e == 85u8 {
+        code := parse_hex_scalar(s, slash_at + 2usize, 8usize)?
+        ok := dst.push_rune(code)
+        if !ok { return Err(make_err(ErrorKind.InvalidUnicodeScalar, s, slash_at)) }
+        return Ok(slash_at + 10usize)
+    }
+    // Reject TOML 1.1 escapes (\e, \x) and unknown escapes explicitly.
+    if e == 101u8 || e == 120u8 {
+        return Err(make_err(ErrorKind.Unsupported, s, slash_at))
+    }
+    return Err(make_err(ErrorKind.InvalidEscape, s, slash_at))
+}
+
+func parse_basic_string_at(s: view[]u8, pos: edit[usize]) -> Result[str.String, Error] {
+    open := pos
+    n := len(s)
+    var at: usize = open + 1usize
+    // Fast path for plain ASCII strings without escapes.
+    start := at
+    while at < n {
+        b := s[at]
+        if b == 34u8 {
+            pos = at + 1usize
+            return Ok(str.String.from(s[start:at]))
+        }
+        if b == 92u8 || b >= 128u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            break
+        }
+        at = wrapping_add(at, 1usize)
+    }
+    dst := str.String.new()
+    if at > start { dst.push_str(s[start:at]) }
+    while at < n {
+        b := s[at]
+        if b == 34u8 {
+            pos = at + 1usize
+            return Ok(dst)
+        }
+        if b == 92u8 {
+            at = decode_basic_escape(s, at, dst)?
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            return Err(make_err(ErrorKind.UnterminatedString, s, at))
+        }
+        if b == 127u8 || (b < 32u8 && b != 9u8) {
+            return Err(make_err(ErrorKind.InvalidControlChar, s, at))
+        }
+        if b < 128u8 {
+            from := at
+            at = at + 1usize
+            while at < n {
+                c := s[at]
+                if c == 34u8 || c == 92u8 || c >= 128u8 || c == 127u8 || (c < 32u8 && c != 9u8) {
+                    break
+                }
+                at = wrapping_add(at, 1usize)
+            }
+            dst.push_str(s[from:at])
+        } else {
+            match str.utf8_decode(s, at) {
+                Some(r) => {
+                    dst.push_str(s[at:at + r.len])
+                    at = at + r.len
+                }
+                None => return Err(make_err(ErrorKind.InvalidUtf8, s, at))
+            }
+        }
+    }
+    return Err(make_err(ErrorKind.UnterminatedString, s, open))
+}
+
+func parse_literal_string_at(s: view[]u8, pos: edit[usize]) -> Result[str.String, Error] {
+    open := pos
+    n := len(s)
+    var at: usize = open + 1usize
+    start := at
+    while at < n {
+        b := s[at]
+        if b == 39u8 {
+            pos = at + 1usize
+            return Ok(str.String.from(s[start:at]))
+        }
+        if b == 10u8 || b == 13u8 {
+            return Err(make_err(ErrorKind.UnterminatedString, s, at))
+        }
+        if b == 127u8 || (b < 32u8 && b != 9u8) {
+            return Err(make_err(ErrorKind.InvalidControlChar, s, at))
+        }
+        if b < 128u8 {
+            at = wrapping_add(at, 1usize)
+        } else {
+            match str.utf8_decode(s, at) {
+                Some(r) => at = at + r.len
+                None => return Err(make_err(ErrorKind.InvalidUtf8, s, at))
+            }
+        }
+    }
+    return Err(make_err(ErrorKind.UnterminatedString, s, open))
+}
+
+func parse_multiline_basic_string(p: edit[Parser], s: view[]u8) -> Result[str.String, Error] {
+    open := p.at
+    n := len(s)
+    p.at = p.at + 3usize
+    // Trim a single immediately following newline.
+    if p.at < n && s[p.at] == 10u8 {
+        p.at = p.at + 1usize
+    } else if p.at + 1usize < n && s[p.at] == 13u8 && s[p.at + 1usize] == 10u8 {
+        p.at = p.at + 2usize
+    }
+    dst := str.String.new()
+    while p.at < n {
+        b := s[p.at]
+        if b == 34u8 {
+            var q: usize = 0usize
+            while p.at + q < n && s[p.at + q] == 34u8 {
+                q = q + 1usize
+            }
+            if q == 1usize || q == 2usize {
+                var j: usize = 0usize
+                while j < q { dst.push(34u8); j = j + 1usize }
+                p.at = p.at + q
+                continue
+            }
+            if q == 3usize {
+                p.at = p.at + 3usize
+                return Ok(dst)
+            }
+            if q == 4usize {
+                dst.push(34u8)
+                p.at = p.at + 4usize
+                return Ok(dst)
+            }
+            if q == 5usize {
+                dst.push(34u8)
+                dst.push(34u8)
+                p.at = p.at + 5usize
+                return Ok(dst)
+            }
+            return Err(make_err(ErrorKind.UnexpectedToken, s, p.at))
+        }
+        if b == 92u8 {
+            // Check for line-ending backslash: `\` + ws* + newline.
+            var k: usize = p.at + 1usize
+            while k < n && (s[k] == 32u8 || s[k] == 9u8) {
+                k = k + 1usize
+            }
+            if k < n && (s[k] == 10u8 || s[k] == 13u8) {
+                p.at = k
+                consume_newline(p, s)?
+                // Trim all subsequent whitespace and newlines.
+                while p.at < n {
+                    c := s[p.at]
+                    if c == 32u8 || c == 9u8 || c == 10u8 {
+                        p.at = p.at + 1usize
+                    } else if c == 13u8 {
+                        if p.at + 1usize < n && s[p.at + 1usize] == 10u8 {
+                            p.at = p.at + 2usize
+                        } else {
+                            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+                        }
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+            p.at = decode_basic_escape(s, p.at, dst)?
+            continue
+        }
+        if b == 10u8 {
+            dst.push(10u8)
+            p.at = p.at + 1usize
+            continue
+        }
+        if b == 13u8 {
+            if p.at + 1usize < n && s[p.at + 1usize] == 10u8 {
+                dst.push(10u8) // normalize CRLF to LF
+                p.at = p.at + 2usize
+                continue
+            }
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        if b == 127u8 || (b < 32u8 && b != 9u8) {
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        if b < 128u8 {
+            from := p.at
+            p.at = p.at + 1usize
+            while p.at < n {
+                c := s[p.at]
+                if c == 34u8 || c == 92u8 || c == 10u8 || c == 13u8 || c >= 128u8 || c == 127u8 || (c < 32u8 && c != 9u8) {
+                    break
+                }
+                p.at = wrapping_add(p.at, 1usize)
+            }
+            dst.push_str(s[from:p.at])
+        } else {
+            match str.utf8_decode(s, p.at) {
+                Some(r) => {
+                    dst.push_str(s[p.at:p.at + r.len])
+                    p.at = p.at + r.len
+                }
+                None => return Err(make_err(ErrorKind.InvalidUtf8, s, p.at))
+            }
+        }
+    }
+    return Err(make_err(ErrorKind.UnterminatedString, s, open))
+}
+
+func parse_multiline_literal_string(p: edit[Parser], s: view[]u8) -> Result[str.String, Error] {
+    open := p.at
+    n := len(s)
+    p.at = p.at + 3usize
+    if p.at < n && s[p.at] == 10u8 {
+        p.at = p.at + 1usize
+    } else if p.at + 1usize < n && s[p.at] == 13u8 && s[p.at + 1usize] == 10u8 {
+        p.at = p.at + 2usize
+    }
+    dst := str.String.new()
+    while p.at < n {
+        b := s[p.at]
+        if b == 39u8 {
+            var q: usize = 0usize
+            while p.at + q < n && s[p.at + q] == 39u8 {
+                q = q + 1usize
+            }
+            if q == 1usize || q == 2usize {
+                var j: usize = 0usize
+                while j < q { dst.push(39u8); j = j + 1usize }
+                p.at = p.at + q
+                continue
+            }
+            if q == 3usize {
+                p.at = p.at + 3usize
+                return Ok(dst)
+            }
+            if q == 4usize {
+                dst.push(39u8)
+                p.at = p.at + 4usize
+                return Ok(dst)
+            }
+            if q == 5usize {
+                dst.push(39u8)
+                dst.push(39u8)
+                p.at = p.at + 5usize
+                return Ok(dst)
+            }
+            return Err(make_err(ErrorKind.UnexpectedToken, s, p.at))
+        }
+        if b == 10u8 {
+            dst.push(10u8)
+            p.at = p.at + 1usize
+            continue
+        }
+        if b == 13u8 {
+            if p.at + 1usize < n && s[p.at + 1usize] == 10u8 {
+                dst.push(10u8) // normalize CRLF to LF
+                p.at = p.at + 2usize
+                continue
+            }
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        if b == 127u8 || (b < 32u8 && b != 9u8) {
+            return Err(make_err(ErrorKind.InvalidControlChar, s, p.at))
+        }
+        if b < 128u8 {
+            from := p.at
+            p.at = p.at + 1usize
+            while p.at < n {
+                c := s[p.at]
+                if c == 39u8 || c == 10u8 || c == 13u8 || c >= 128u8 || c == 127u8 || (c < 32u8 && c != 9u8) {
+                    break
+                }
+                p.at = wrapping_add(p.at, 1usize)
+            }
+            dst.push_str(s[from:p.at])
+        } else {
+            match str.utf8_decode(s, p.at) {
+                Some(r) => {
+                    dst.push_str(s[p.at:p.at + r.len])
+                    p.at = p.at + r.len
+                }
+                None => return Err(make_err(ErrorKind.InvalidUtf8, s, p.at))
+            }
+        }
+    }
+    return Err(make_err(ErrorKind.UnterminatedString, s, open))
+}
+
+// ============================================================================
+// Arrays and Inline Tables
+// ============================================================================
+
+func parse_array(p: edit[Parser], s: view[]u8) -> Result[ValueId, Error] {
+    if p.depth >= max_depth { return Err(make_err(ErrorKind.TooDeep, s, p.at)) }
+    p.depth = p.depth + 1usize
+    p.at = p.at + 1usize // consume '['
+    arr_id := alloc_node(p, Value.Array(Vec[ValueId].new()), meta_array_static)
+    skip_ws_and_comments(p, s)?
+    if p.at >= len(s) {
+        p.depth = p.depth - 1usize
+        return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+    }
+    if s[p.at] == 93u8 {
+        p.at = p.at + 1usize
+        p.depth = p.depth - 1usize
+        return Ok(arr_id)
+    }
+    while true {
+        skip_ws_and_comments(p, s)?
+        if p.at >= len(s) {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+        }
+        val := parse_value(p, s)?
+        append_array_item(p.doc, arr_id, val)
+        skip_ws_and_comments(p, s)?
+        if p.at >= len(s) {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+        }
+        if s[p.at] == 93u8 {
+            p.at = p.at + 1usize
+            p.depth = p.depth - 1usize
+            return Ok(arr_id)
+        }
+        if s[p.at] != 44u8 {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedComma, s, p.at))
+        }
+        p.at = p.at + 1usize
+        skip_ws_and_comments(p, s)?
+        if p.at < len(s) && s[p.at] == 93u8 {
+            // Trailing comma is allowed in TOML 1.0 arrays.
+            p.at = p.at + 1usize
+            p.depth = p.depth - 1usize
+            return Ok(arr_id)
+        }
+    }
+    return Err(make_err(ErrorKind.ExpectedCloseBracket, s, p.at))
+}
+
+func freeze_inline_subtree(p: edit[Parser], root: ValueId) {
+    var stack: Vec[ValueId] = Vec[ValueId].new()
+    stack.push(root)
+    while stack.len() > 0usize {
+        var cur: ValueId = ValueId { index: 0usize }
+        match stack.pop() {
+            Some(x) => cur = x
+            None => break
+        }
+        if p.doc.is_table(cur) {
+            p.meta.at(cur.index) = meta_table_inline
+            tlen := p.doc.table_len(cur)
+            var i: usize = 0usize
+            while i < tlen {
+                child := p.doc.table_value(cur, i)
+                if p.doc.is_table(child) {
+                    stack.push(child)
+                }
+                i = i + 1usize
+            }
+        }
+    }
+}
+
+func parse_inline_table(p: edit[Parser], s: view[]u8) -> Result[ValueId, Error] {
+    if p.depth >= max_depth { return Err(make_err(ErrorKind.TooDeep, s, p.at)) }
+    p.depth = p.depth + 1usize
+    p.at = p.at + 1usize // consume '{'
+    tbl_id := alloc_node(p, Value.Table(Vec[Entry].new()), meta_table_dotted)
+    skip_ws(p, s)
+    if p.at >= len(s) {
+        p.depth = p.depth - 1usize
+        return Err(make_err(ErrorKind.ExpectedCloseBrace, s, p.at))
+    }
+    if s[p.at] == 10u8 || s[p.at] == 13u8 || s[p.at] == 35u8 {
+        // TOML 1.0 forbids newlines and comments inside inline tables.
+        p.depth = p.depth - 1usize
+        return Err(make_err(ErrorKind.Unsupported, s, p.at))
+    }
+    if s[p.at] == 125u8 {
+        p.at = p.at + 1usize
+        p.depth = p.depth - 1usize
+        p.meta.at(tbl_id.index) = meta_table_inline
+        return Ok(tbl_id)
+    }
+    while true {
+        skip_ws(p, s)
+        if p.at >= len(s) {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedCloseBrace, s, p.at))
+        }
+        if s[p.at] == 10u8 || s[p.at] == 13u8 || s[p.at] == 35u8 {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.Unsupported, s, p.at))
+        }
+        parse_keyval_into(p, s, tbl_id)?
+        skip_ws(p, s)
+        if p.at >= len(s) {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedCloseBrace, s, p.at))
+        }
+        if s[p.at] == 125u8 {
+            p.at = p.at + 1usize
+            p.depth = p.depth - 1usize
+            freeze_inline_subtree(p, tbl_id)
+            return Ok(tbl_id)
+        }
+        if s[p.at] == 10u8 || s[p.at] == 13u8 || s[p.at] == 35u8 {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.Unsupported, s, p.at))
+        }
+        if s[p.at] != 44u8 {
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.ExpectedComma, s, p.at))
+        }
+        p.at = p.at + 1usize
+        skip_ws(p, s)
+        if p.at < len(s) && s[p.at] == 125u8 {
+            // TOML 1.0 forbids trailing commas in inline tables.
+            p.depth = p.depth - 1usize
+            return Err(make_err(ErrorKind.Unsupported, s, p.at))
+        }
+    }
+    return Err(make_err(ErrorKind.ExpectedCloseBrace, s, p.at))
+}
+
+// ============================================================================
+// Numbers (Integers & Floats)
+// ============================================================================
+
+func parse_prefixed_int(p: edit[Parser], s: view[]u8, base: u64, start: usize) -> Result[ValueId, Error] {
+    n := len(s)
+    // Skip `0x`, `0o`, or `0b`.
+    p.at = p.at + 2usize
+    if p.at >= n || s[p.at] == 95u8 {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+    }
+    var val: u64 = 0u64
+    var digits: usize = 0usize
+    var prev_underscore: bool = false
+    while p.at < n {
+        b := s[p.at]
+        if b == 95u8 {
+            if prev_underscore || digits == 0usize {
+                return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+            }
+            prev_underscore = true
+            p.at = p.at + 1usize
+            continue
+        }
+        var ok_digit: bool = false
+        var d: u64 = 0u64
+        if base == 16u64 {
+            if is_hex_digit(b) { ok_digit = true; d = u64(hex_val(b)) }
+        } else if base == 8u64 {
+            if b >= 48u8 && b <= 55u8 { ok_digit = true; d = u64(b - 48u8) }
+        } else {
+            if b == 48u8 || b == 49u8 { ok_digit = true; d = u64(b - 48u8) }
+        }
+        if !ok_digit { break }
+        prev_underscore = false
+        digits = digits + 1usize
+        match checked_mul(val, base) {
+            Some(m) => {
+                match checked_add(m, d) {
+                    Some(a) => val = a
+                    None => return Err(make_err(ErrorKind.IntOverflow, s, start))
+                }
+            }
+            None => return Err(make_err(ErrorKind.IntOverflow, s, start))
+        }
+        p.at = p.at + 1usize
+    }
+    if digits == 0usize || prev_underscore || !is_value_delim(s, p.at) {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+    }
+    if val > 9223372036854775807u64 {
+        return Err(make_err(ErrorKind.IntOverflow, s, start))
+    }
+    return Ok(alloc_node(p, Value.Int(i64(val)), meta_scalar))
+}
+
+func scan_dec_digits_into(p: edit[Parser], s: view[]u8, dst: edit[str.String]) -> Result[usize, Error] {
+    n := len(s)
+    if p.at >= n || !is_digit(s[p.at]) {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+    }
+    var count: usize = 0usize
+    var prev_underscore: bool = false
+    while p.at < n {
+        b := s[p.at]
+        if is_digit(b) {
+            dst.push(b)
+            count = count + 1usize
+            prev_underscore = false
+            p.at = p.at + 1usize
+        } else if b == 95u8 {
+            if prev_underscore {
+                return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+            }
+            prev_underscore = true
+            p.at = p.at + 1usize
+        } else {
+            break
+        }
+    }
+    if prev_underscore {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at - 1usize))
+    }
+    return Ok(count)
+}
+
+func parse_number(p: edit[Parser], s: view[]u8) -> Result[ValueId, Error] {
+    start := p.at
+    n := len(s)
+    var neg: bool = false
+    var has_sign: bool = false
+    if s[p.at] == 43u8 {
+        has_sign = true
+        p.at = p.at + 1usize
+    } else if s[p.at] == 45u8 {
+        has_sign = true
+        neg = true
+        p.at = p.at + 1usize
+    }
+    if p.at >= n {
+        return Err(make_err(ErrorKind.InvalidNumber, s, start))
+    }
+
+    // Special float literals: inf, +inf, -inf, nan, +nan, -nan.
+    if s[p.at] == 105u8 && match_keyword(s, p.at, "inf") {
+        p.at = p.at + 3usize
+        z := 0.0f64
+        var v: f64 = 1.0f64 / z
+        if neg { v = -1.0f64 / z }
+        return Ok(alloc_node(p, Value.Float(v), meta_scalar))
+    }
+    if s[p.at] == 110u8 && match_keyword(s, p.at, "nan") {
+        p.at = p.at + 3usize
+        z := 0.0f64
+        return Ok(alloc_node(p, Value.Float(z / z), meta_scalar))
+    }
+
+    // Prefixed integers: 0x, 0o, 0b (no sign allowed).
+    if !has_sign && s[p.at] == 48u8 && p.at + 1usize < n {
+        next := s[p.at + 1usize]
+        if next == 120u8 { return parse_prefixed_int(p, s, 16u64, start) }
+        if next == 111u8 { return parse_prefixed_int(p, s, 8u64, start) }
+        if next == 98u8 { return parse_prefixed_int(p, s, 2u64, start) }
+    }
+
+    clean := str.String.new()
+    if neg { clean.push(45u8) }
+
+    // Integer part: 0 (no trailing digits/underscore) or [1-9]([0-9]|_[0-9])*
+    if !is_digit(s[p.at]) {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+    }
+    if s[p.at] == 48u8 {
+        clean.push(48u8)
+        p.at = p.at + 1usize
+        if p.at < n && (is_digit(s[p.at]) || s[p.at] == 95u8) {
+            return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+        }
+    } else {
+        cnt := scan_dec_digits_into(p, s, clean)?
+        if cnt == 0usize {
+            return Err(make_err(ErrorKind.InvalidNumber, s, start))
+        }
+    }
+
+    var is_float: bool = false
+    if p.at < n && s[p.at] == 46u8 {
+        is_float = true
+        clean.push(46u8)
+        p.at = p.at + 1usize
+        cnt := scan_dec_digits_into(p, s, clean)?
+        if cnt == 0usize {
+            return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+        }
+    }
+    if p.at < n && (s[p.at] == 101u8 || s[p.at] == 69u8) {
+        is_float = true
+        clean.push(101u8)
+        p.at = p.at + 1usize
+        if p.at < n && (s[p.at] == 43u8 || s[p.at] == 45u8) {
+            clean.push(s[p.at])
+            p.at = p.at + 1usize
+        }
+        cnt := scan_dec_digits_into(p, s, clean)?
+        if cnt == 0usize {
+            return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+        }
+    }
+
+    if !is_value_delim(s, p.at) {
+        return Err(make_err(ErrorKind.InvalidNumber, s, p.at))
+    }
+
+    if is_float {
+        match str.parse_f64(clean.as_view()) {
+            Some(v) => return Ok(alloc_node(p, Value.Float(v), meta_scalar))
+            None => {
+                // clean is already a syntactically valid JSON number, so None
+                // means magnitude overflow to +-Inf.
+                z := 0.0f64
+                var v: f64 = 1.0f64 / z
+                if neg { v = -1.0f64 / z }
+                return Ok(alloc_node(p, Value.Float(v), meta_scalar))
+            }
+        }
+    }
+
+    match str.parse_i64(clean.as_view()) {
+        Some(v) => return Ok(alloc_node(p, Value.Int(v), meta_scalar))
+        None => return Err(make_err(ErrorKind.IntOverflow, s, start))
+    }
+}
+
+// ============================================================================
+// Date-Times (RFC 3339 / TOML 1.0)
+// ============================================================================
+
+func looks_like_date(s: view[]u8, at: usize) -> bool {
+    if len(s) - at < 5usize { return false }
+    return is_digit(s[at]) && is_digit(s[at + 1usize]) &&
+        is_digit(s[at + 2usize]) && is_digit(s[at + 3usize]) &&
+        s[at + 4usize] == 45u8
+}
+
+func looks_like_time(s: view[]u8, at: usize) -> bool {
+    if len(s) - at < 3usize { return false }
+    return is_digit(s[at]) && is_digit(s[at + 1usize]) && s[at + 2usize] == 58u8
+}
+
+func parse_2digits(s: view[]u8, at: usize) -> Option[u32] {
+    if len(s) - at < 2usize { return None }
+    a := s[at]
+    b := s[at + 1usize]
+    if !is_digit(a) || !is_digit(b) { return None }
+    return Some(u32(a - 48u8) * 10u32 + u32(b - 48u8))
+}
+
+func is_leap_year(year: u32) -> bool {
+    return year % 4u32 == 0u32 && (year % 100u32 != 0u32 || year % 400u32 == 0u32)
+}
+
+func days_in_month(year: u32, month: u32) -> u32 {
+    if month < 1u32 || month > 12u32 { return 0u32 }
+    if month == 2u32 {
+        if is_leap_year(year) { return 29u32 }
+        return 28u32
+    }
+    if month == 4u32 || month == 6u32 || month == 9u32 || month == 11u32 { return 30u32 }
+    return 31u32
+}
+
+struct TimeParts {
+    hour: u8
+    minute: u8
+    second: u8
+    nanos: u32
+}
+
+func parse_time_parts(p: edit[Parser], s: view[]u8, start: usize) -> Result[TimeParts, Error] {
+    n := len(s)
+    // Require HH:MM:SS (TOML 1.0 requires seconds).
+    if n - p.at < 8usize || s[p.at + 2usize] != 58u8 || s[p.at + 5usize] != 58u8 {
+        return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    var hh: u32 = 0u32
+    var mm: u32 = 0u32
+    var ss: u32 = 0u32
+    match parse_2digits(s, p.at) {
+        Some(v) => hh = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    match parse_2digits(s, p.at + 3usize) {
+        Some(v) => mm = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    match parse_2digits(s, p.at + 6usize) {
+        Some(v) => ss = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    if hh > 23u32 || mm > 59u32 || ss > 59u32 {
+        return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    p.at = p.at + 8usize
+    var nanos: u32 = 0u32
+    if p.at < n && s[p.at] == 46u8 {
+        p.at = p.at + 1usize
+        if p.at >= n || !is_digit(s[p.at]) {
+            return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+        }
+        var scale: u32 = 100000000u32
+        while p.at < n && is_digit(s[p.at]) {
+            if scale > 0u32 {
+                nanos = nanos + u32(s[p.at] - 48u8) * scale
+                scale = scale / 10u32
+            }
+            p.at = p.at + 1usize
+        }
+    }
+    return Ok(TimeParts {
+        hour: truncate[u8](hh),
+        minute: truncate[u8](mm),
+        second: truncate[u8](ss),
+        nanos: nanos
+    })
+}
+
+func parse_datetime(p: edit[Parser], s: view[]u8) -> Result[DateTime, Error] {
+    start := p.at
+    n := len(s)
+    if looks_like_time(s, p.at) {
+        tp := parse_time_parts(p, s, start)?
+        if !is_value_delim(s, p.at) {
+            return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+        }
+        return Ok(DateTime.local_time(tp.hour, tp.minute, tp.second, tp.nanos))
+    }
+
+    // Parse YYYY-MM-DD.
+    if n - p.at < 10usize || s[p.at + 4usize] != 45u8 || s[p.at + 7usize] != 45u8 {
+        return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    var y_hi: u32 = 0u32
+    var y_lo: u32 = 0u32
+    var mo: u32 = 0u32
+    var dy: u32 = 0u32
+    match parse_2digits(s, p.at) {
+        Some(v) => y_hi = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    match parse_2digits(s, p.at + 2usize) {
+        Some(v) => y_lo = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    match parse_2digits(s, p.at + 5usize) {
+        Some(v) => mo = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    match parse_2digits(s, p.at + 8usize) {
+        Some(v) => dy = v
+        None => return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    year := y_hi * 100u32 + y_lo
+    if dy < 1u32 || dy > days_in_month(year, mo) {
+        return Err(make_err(ErrorKind.InvalidDateTime, s, start))
+    }
+    p.at = p.at + 10usize
+
+    // Check for time delimiter: 'T', 't', or single space followed by HH:
+    var has_time: bool = false
+    if p.at < n {
+        sep := s[p.at]
+        if sep == 84u8 || sep == 116u8 {
+            has_time = true
+            p.at = p.at + 1usize
+        } else if sep == 32u8 && looks_like_time(s, p.at + 1usize) {
+            has_time = true
+            p.at = p.at + 1usize
+        }
+    }
+
+    if !has_time {
+        if !is_value_delim(s, p.at) {
+            return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+        }
+        return Ok(DateTime.local_date(truncate[u16](year), truncate[u8](mo), truncate[u8](dy)))
+    }
+
+    tp := parse_time_parts(p, s, start)?
+
+    // Check for optional offset: Z, z, +HH:MM, -HH:MM.
+    if p.at < n {
+        c := s[p.at]
+        if c == 90u8 || c == 122u8 {
+            p.at = p.at + 1usize
+            if !is_value_delim(s, p.at) {
+                return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            return Ok(DateTime.offset_date_time(
+                truncate[u16](year), truncate[u8](mo), truncate[u8](dy),
+                tp.hour, tp.minute, tp.second, tp.nanos, 0i16
+            ))
+        }
+        if c == 43u8 || c == 45u8 {
+            neg := c == 45u8
+            p.at = p.at + 1usize
+            if n - p.at < 5usize || s[p.at + 2usize] != 58u8 {
+                return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            var oh: u32 = 0u32
+            var om: u32 = 0u32
+            match parse_2digits(s, p.at) {
+                Some(v) => oh = v
+                None => return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            match parse_2digits(s, p.at + 3usize) {
+                Some(v) => om = v
+                None => return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            if oh > 23u32 || om > 59u32 {
+                return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            p.at = p.at + 5usize
+            if !is_value_delim(s, p.at) {
+                return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+            }
+            var off_min: i16 = truncate[i16](oh * 60u32 + om)
+            if neg { off_min = 0i16 - off_min }
+            return Ok(DateTime.offset_date_time(
+                truncate[u16](year), truncate[u8](mo), truncate[u8](dy),
+                tp.hour, tp.minute, tp.second, tp.nanos, off_min
+            ))
+        }
+    }
+
+    if !is_value_delim(s, p.at) {
+        return Err(make_err(ErrorKind.InvalidDateTime, s, p.at))
+    }
+    return Ok(DateTime.local_date_time(
+        truncate[u16](year), truncate[u8](mo), truncate[u8](dy),
+        tp.hour, tp.minute, tp.second, tp.nanos
+    ))
+}
+
+// ============================================================================
+// Deterministic Serialization
+// ============================================================================
+
+// to_string returns the deterministic canonical TOML 1.0 text of doc.
+func to_string(doc: view[Document]) -> str.String {
+    dst := str.String.new()
+    write(doc, dst)
+    return dst
+}
+
+// write appends the deterministic canonical TOML 1.0 text of doc to dst.
+// Keys in every table are sorted lexicographically by UTF-8 bytes, direct
+// key-value pairs precede child table and array-of-tables sections, and
+// floats always emit a decimal point, exponent, inf, -inf, or nan so they
+// round-trip with exact type preservation. Traps if arrays and tables of a
+// document built by hand nest past max_depth; parse returns none that do.
+func write(doc: view[Document], dst: edit[str.String]) {
+    var path: Vec[str.String] = Vec[str.String].new()
+    var emitted: bool = false
+    write_table_section(doc, doc.root(), path, false, emitted, dst, 0usize)
+}
+
+// write_value appends a single TOML value in inline form (useful for inline
+// tables, arrays, and diagnostics). Traps if id is not valid or its arrays
+// and tables nest past max_depth.
+func write_value(doc: view[Document], id: ValueId, dst: edit[str.String]) {
+    write_inline_value(doc, id, dst, 1usize)
+}
+
+func bytes_less(a: view[]u8, b: view[]u8) -> bool {
+    na := len(a)
+    nb := len(b)
+    var m: usize = na
+    if nb < m { m = nb }
+    var i: usize = 0usize
+    while i < m {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i = i + 1usize
+    }
+    return na < nb
+}
+
+func sift_entry_order(entries: view[]Entry, order: edit[]usize, from: usize, n: usize) {
+    v := order[from]
+    var root: usize = from
+    half := n / 2usize
+    while root < half {
+        var child: usize = 2usize * root + 1usize
+        if child + 1usize < n && bytes_less(entries[order[child]].key.as_view(), entries[order[child + 1usize]].key.as_view()) {
+            child = child + 1usize
+        }
+        if !bytes_less(entries[v].key.as_view(), entries[order[child]].key.as_view()) {
+            break
+        }
+        order[root] = order[child]
+        root = child
+    }
+    order[root] = v
+}
+
+// sorted_entry_indices returns indices 0..len(entries) sorted lexicographically
+// by entry key using O(n log n) heapsort.
+func sorted_entry_indices(entries: view[]Entry) -> Vec[usize] {
+    n := len(entries)
+    order := Vec[usize].new()
+    var i: usize = 0usize
+    while i < n {
+        order.push(i)
+        i = i + 1usize
+    }
+    if n < 2usize { return order }
+    with slice := order.as_edit() {
+        var start: usize = n / 2usize
+        while start > 0usize {
+            start = start - 1usize
+            sift_entry_order(entries, slice, start, n)
+        }
+        var end: usize = n
+        while end > 1usize {
+            end = end - 1usize
+            tmp := slice[0usize]
+            slice[0usize] = slice[end]
+            slice[end] = tmp
+            sift_entry_order(entries, slice, 0usize, end)
+        }
+    }
+    return order
+}
+
+func is_bare_key(s: view[]u8) -> bool {
+    n := len(s)
+    if n == 0usize { return false }
+    var i: usize = 0usize
+    while i < n {
+        if !is_bare_key_byte(s[i]) { return false }
+        i = i + 1usize
+    }
+    return true
+}
+
+func write_key(k: view[]u8, dst: edit[str.String]) {
+    if is_bare_key(k) {
+        dst.push_str(k)
+    } else {
+        write_basic_string(k, dst)
+    }
+}
+
+func write_key_path(path: view[]str.String, dst: edit[str.String]) {
+    var i: usize = 0usize
+    n := len(path)
+    while i < n {
+        if i > 0usize { dst.push(46u8) } // '.'
+        write_key(path[i].as_view(), dst)
+        i = i + 1usize
+    }
+}
+
+func write_hex_nibble(n: u8, dst: edit[str.String]) {
+    if n < 10u8 {
+        dst.push(n + 48u8)
+    } else {
+        dst.push(n - 10u8 + 65u8)
+    }
+}
+
+func write_basic_string(s: view[]u8, dst: edit[str.String]) {
+    dst.push(34u8)
+    n := len(s)
+    var i: usize = 0usize
+    while i < n {
+        b := s[i]
+        if b >= 32u8 && b < 127u8 && b != 34u8 && b != 92u8 {
+            from := i
+            i = i + 1usize
+            while i < n {
+                c := s[i]
+                if c < 32u8 || c >= 127u8 || c == 34u8 || c == 92u8 { break }
+                i = i + 1usize
+            }
+            dst.push_str(s[from:i])
+            continue
+        }
+        if b >= 128u8 {
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    dst.push_str(s[i:i + r.len])
+                    i = i + r.len
+                }
+                None => {
+                    // Replace invalid UTF-8 byte with U+FFFD so output stays valid UTF-8.
+                    dst.push(239u8)
+                    dst.push(191u8)
+                    dst.push(189u8)
+                    i = i + 1usize
+                }
+            }
+            continue
+        }
+        i = i + 1usize
+        if b == 34u8 {
+            dst.push_str("\\\"")
+        } else if b == 92u8 {
+            dst.push_str("\\\\")
+        } else if b == 8u8 {
+            dst.push_str("\\b")
+        } else if b == 9u8 {
+            dst.push_str("\\t")
+        } else if b == 10u8 {
+            dst.push_str("\\n")
+        } else if b == 12u8 {
+            dst.push_str("\\f")
+        } else if b == 13u8 {
+            dst.push_str("\\r")
+        } else {
+            dst.push_str("\\u00")
+            write_hex_nibble(b >> 4u32, dst)
+            write_hex_nibble(b & 15u8, dst)
+        }
+    }
+    dst.push(34u8)
+}
+
+func write_float(f: f64, dst: edit[str.String]) {
+    if f != f {
+        dst.push_str("nan")
+        return
+    }
+    d := f - f
+    if d != d {
+        if f > 0.0f64 { dst.push_str("inf") } else { dst.push_str("-inf") }
+        return
+    }
+    tmp := str.String.new()
+    tmp.push_f64(f)
+    with v := tmp.as_view() {
+        dst.push_str(v)
+        // Ensure a TOML float always has '.' or 'e'/'E' so it does not parse back as Int.
+        var has_float_mark: bool = false
+        for b in v {
+            if b == 46u8 || b == 101u8 || b == 69u8 {
+                has_float_mark = true
+                break
+            }
+        }
+        if !has_float_mark {
+            dst.push_str(".0")
+        }
+    }
+}
+
+// sorted_table_indices returns indices 0..table_len(tbl_id) sorted
+// lexicographically by entry key using O(n log n) heapsort.
+func sorted_table_indices(doc: view[Document], tbl_id: ValueId) -> Vec[usize] {
+    if tbl_id.index >= doc.nodes.len() { return Vec[usize].new() }
+    match doc.nodes.get(tbl_id.index) {
+        Table(entries) => return sorted_entry_indices(entries.as_view())
+        _ => return Vec[usize].new()
+    }
+}
+
+func is_array_of_tables(doc: view[Document], id: ValueId) -> bool {
+    if !doc.is_array(id) { return false }
+    n := doc.array_len(id)
+    if n == 0usize { return false }
+    var i: usize = 0usize
+    while i < n {
+        match doc.array_get(id, i) {
+            Some(item) => {
+                if !doc.is_table(item) { return false }
+            }
+            None => return false
+        }
+        i = i + 1usize
+    }
+    return true
+}
+
+// write_inline_value writes the value id, which would be depth deep if it is
+// an array or a table.
+func write_inline_value(doc: view[Document], id: ValueId, dst: edit[str.String], depth: usize) {
+    if doc.is_array(id) {
+        if depth > max_depth { trap() }
+        dst.push(91u8)
+        n := doc.array_len(id)
+        var i: usize = 0usize
+        while i < n {
+            if i > 0usize { dst.push_str(", ") }
+            match doc.array_get(id, i) {
+                Some(item) => write_inline_value(doc, item, dst, depth + 1usize)
+                None => {}
+            }
+            i = i + 1usize
+        }
+        dst.push(93u8)
+        return
+    }
+    if doc.is_table(id) {
+        if depth > max_depth { trap() }
+        order := sorted_table_indices(doc, id)
+        dst.push(123u8)
+        if order.len() > 0usize { dst.push(32u8) }
+        var first: bool = true
+        for idx in order.as_view() {
+            if !first { dst.push_str(", ") }
+            first = false
+            with k := doc.table_key(id, idx) {
+                write_key(k, dst)
+            }
+            dst.push_str(" = ")
+            val := doc.table_value(id, idx)
+            write_inline_value(doc, val, dst, depth + 1usize)
+        }
+        if order.len() > 0usize { dst.push(32u8) }
+        dst.push(125u8)
+        return
+    }
+    match doc.nodes.get(id.index) {
+        Bool(b) => {
+            if b { dst.push_str("true") } else { dst.push_str("false") }
+        }
+        Int(n) => dst.push_i64(n)
+        Float(f) => write_float(f, dst)
+        String(s) => write_basic_string(s.as_view(), dst)
+        DateTime(dt) => dt.format(dst)
+        _ => {}
+    }
+}
+
+func write_table_section(
+    doc: view[Document],
+    tbl_id: ValueId,
+    path: edit[Vec[str.String]],
+    force_header: bool,
+    emitted: edit[bool],
+    dst: edit[str.String],
+    depth: usize
+) {
+    if depth > max_depth { trap() }
+    order := sorted_table_indices(doc, tbl_id)
+    var has_direct: bool = false
+    var has_section: bool = false
+    for idx in order.as_view() {
+        val := doc.table_value(tbl_id, idx)
+        if doc.is_table(val) || is_array_of_tables(doc, val) {
+            has_section = true
+        } else {
+            has_direct = true
+        }
+    }
+
+    is_root := path.len() == 0usize
+    need_header := !is_root && (force_header || has_direct || !has_section)
+    if need_header {
+        if emitted { dst.push(10u8) }
+        if force_header {
+            dst.push_str("[[")
+            write_key_path(path.as_view(), dst)
+            dst.push_str("]]\n")
+        } else {
+            dst.push(91u8)
+            write_key_path(path.as_view(), dst)
+            dst.push_str("]\n")
+        }
+        emitted = true
+    }
+
+    // 1. Emit direct key-value pairs in sorted key order.
+    for idx in order.as_view() {
+        val := doc.table_value(tbl_id, idx)
+        if !doc.is_table(val) && !is_array_of_tables(doc, val) {
+            with k := doc.table_key(tbl_id, idx) {
+                write_key(k, dst)
+            }
+            dst.push_str(" = ")
+            write_inline_value(doc, val, dst, depth + 1usize)
+            dst.push(10u8)
+            emitted = true
+        }
+    }
+
+    // 2. Emit child tables and arrays of tables in sorted key order.
+    for idx in order.as_view() {
+        val := doc.table_value(tbl_id, idx)
+        if doc.is_table(val) {
+            var seg: str.String = str.String.new()
+            with k := doc.table_key(tbl_id, idx) {
+                seg.push_str(k)
+            }
+            path.push(seg)
+            write_table_section(doc, val, path, false, emitted, dst, depth + 1usize)
+            dropped := path.pop()
+        } else if is_array_of_tables(doc, val) {
+            var seg: str.String = str.String.new()
+            with k := doc.table_key(tbl_id, idx) {
+                seg.push_str(k)
+            }
+            path.push(seg)
+            alen := doc.array_len(val)
+            var i: usize = 0usize
+            while i < alen {
+                match doc.array_get(val, i) {
+                    Some(item) => write_table_section(doc, item, path, true, emitted, dst, depth + 2usize)
+                    None => {}
+                }
+                i = i + 1usize
+            }
+            dropped := path.pop()
+        }
+    }
+}

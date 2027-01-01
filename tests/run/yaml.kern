@@ -1,0 +1,170 @@
+//! phase: 6
+//! expect: output
+// std/yaml: each form of the subset read and written back, the writer's
+// choice of style for strings built by hand, the numbers' values, and
+// every reason a text or a value is refused.
+module t
+import "std/str"
+import "std/yaml"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func written(v: view[yaml.Value]) {
+    d := str.String.new()
+    match yaml.write(v, d) {
+        Ok(u) => print_str(d.as_view())
+        Err(e) => {
+            match e {
+                InvalidUtf8 => say("cannot write: invalid UTF-8")
+                InvalidNumber => say("cannot write: invalid number")
+                DuplicateKey => say("cannot write: duplicate key")
+                KeyTooLong => say("cannot write: key too long")
+                TooDeep => say("cannot write: too deep")
+            }
+            expect(d.len() == 0usize)
+        }
+    }
+}
+
+func give(v: own yaml.Value) { written(v) }
+
+// report prints a text as std/yaml writes it back, which must then read
+// and be written as the same text, or why it is refused.
+func report(src: view[]u8) {
+    match yaml.parse(src) {
+        Ok(v) => {
+            a := str.String.new()
+            match yaml.write(v, a) {
+                Ok(u) => { }
+                Err(e) => trap()
+            }
+            match yaml.parse(a.as_view()) {
+                Ok(w) => {
+                    b := str.String.new()
+                    match yaml.write(w, b) {
+                        Ok(u) => { }
+                        Err(e) => trap()
+                    }
+                    expect(a.equals(b.as_view()))
+                }
+                Err(e) => trap()
+            }
+            say("---")
+            print_str(a.as_view())
+        }
+        Err(e) => {
+            d := str.String.new()
+            yaml.describe(e, d)
+            say(d.as_view())
+        }
+    }
+}
+
+func numbers(src: view[]u8) {
+    match yaml.parse(src) {
+        Ok(v) => {
+            match v {
+                Sequence(items) => {
+                    for x in items.as_view() {
+                        match yaml.as_u64(x) {
+                            Some(n) => print_u64(n)
+                            None => print_str("none")
+                        }
+                        print_str(" ")
+                        match yaml.as_i64(x) {
+                            Some(n) => print_i64(n)
+                            None => print_str("none")
+                        }
+                        print_str(" ")
+                        d := str.String.new()
+                        match yaml.as_f64(x) {
+                            Some(f) => d.push_f64(f)
+                            None => d.push_str("none")
+                        }
+                        say(d.as_view())
+                    }
+                }
+                _ => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    report("")
+    report("# service\nname: demo # trailing\nempty:\nlist:\n- a\n- - b\n  - c\n-\n  k: v\n  w: [1, {x: y, \"z\":2}, 'it''s', ]\nnone: {}\nnil: []\n")
+    report("lit: |\n  one\n    two\n\n  three\nkeep: |+\n  a\n\nstrip: |-\n  a\nindent: |1\n   a\nfold: >\n  a\n  b\n\n  c\n    d\n  e\n")
+    report("[null, ~, true, False, no, 010, 0x1F, 0o17, 1e3, .inf, 1:30, 'true', \"12\"]")
+    report("\"\\x41\\u00e9\\U0001F600\\n\\t\\\\\\\"\\e\\0\\N\": \"\\L\"\n")
+    report("crlf: |\r\n  a\r\n  b\r\nnext: 1\r\n")
+    numbers("[0, -0, +7, 007, 0xff, 0o17, 18446744073709551615, -9223372036854775808, 1.50, .5, -1., +1e3, -.inf, .NaN, 1e999, 0x10000000000000000, text]")
+
+    items := Vec[yaml.Value].new()
+    items.push(yaml.Value.Null)
+    items.push(yaml.Value.Bool(true))
+    items.push(yaml.number_u64(18446744073709551615u64))
+    items.push(yaml.number_i64(-5i64))
+    items.push(yaml.number_f64(0.1f64))
+    items.push(yaml.number_f64(-1.0f64 / 0.0f64))
+    items.push(yaml.number_f64(0.0f64 / 0.0f64))
+    items.push(yaml.text(""))
+    items.push(yaml.text("plain text"))
+    items.push(yaml.text("Yes"))
+    items.push(yaml.text("12"))
+    items.push(yaml.text("a: b"))
+    items.push(yaml.text("a #b"))
+    items.push(yaml.text("a:b#c"))
+    items.push(yaml.text("two\nlines"))
+    items.push(yaml.text("two\n\nlines\n\n"))
+    items.push(yaml.text(" two\nlines"))
+    items.push(yaml.text("two \nlines"))
+    items.push(yaml.text("été\x07﻿"))
+    list := yaml.Value.Sequence(items)
+    written(list)
+    give(yaml.text("top\nlevel\n"))
+
+    give(yaml.text("\xff"))
+    give(yaml.Value.Number(str.String.from("1_000")))
+    twice := Vec[yaml.Entry].new()
+    twice.push(yaml.Entry { key: str.String.from("a"), value: yaml.Value.Null })
+    twice.push(yaml.Entry { key: str.String.from("a"), value: yaml.Value.Null })
+    give(yaml.Value.Mapping(twice))
+    long := str.String.new()
+    for i in 0usize..1025usize { long.push(97u8) }
+    one := Vec[yaml.Entry].new()
+    one.push(yaml.Entry { key: long, value: yaml.Value.Null })
+    give(yaml.Value.Mapping(one))
+    var deep: yaml.Value = yaml.Value.Null
+    for i in 0usize..129usize {
+        outer := Vec[yaml.Value].new()
+        outer.push(replace(deep, yaml.Value.Null))
+        deep = yaml.Value.Sequence(outer)
+    }
+    written(deep)
+
+    report("a: \xff")
+    report("a: \x01")
+    report("a: b: c")
+    report("a:\n    b: 1\n  c: 2")
+    report("a:\n\tb: 1")
+    report("a: [1, 2")
+    report("a: \"\\q\"")
+    report("a: 1\nb: 2\n'a': 3")
+    report("a: &x 1")
+    report("a: *x")
+    report("a: !!str 1")
+    report("%YAML 1.2\n---\na: 1")
+    report("a: 1\n---\nb: 2")
+    report("? a\n: b")
+    report("80: http")
+    report("a: one\n  two")
+    wide := str.String.new()
+    for i in 0usize..129usize { wide.push(91u8) }
+    report(wide.as_view())
+    wide.clear()
+    for i in 0usize..1025usize { wide.push(97u8) }
+    wide.push_str(": 1")
+    report(wide.as_view())
+    return 0i32
+}

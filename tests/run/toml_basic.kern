@@ -1,0 +1,176 @@
+//! phase: 6
+//! expect: output
+// std/toml: parse a rich TOML 1.0 configuration file and verify typed
+// lookups, dotted/quoted keys, all string/number/datetime kinds, tables,
+// inline tables and arrays of tables.
+module t
+
+import "std/str"
+import "std/toml"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func show_bool(o: Option[bool]) {
+    match o {
+        Some(b) => { if b { say("true") } else { say("false") } }
+        None => say("none")
+    }
+}
+
+func show_i64(o: Option[i64]) {
+    match o {
+        Some(n) => { print_i64(n); println() }
+        None => say("none")
+    }
+}
+
+func show_f64(o: Option[f64]) {
+    match o {
+        Some(f) => {
+            s := str.String.new()
+            if f != f {
+                s.push_str("nan")
+            } else if f - f != 0.0f64 {
+                if f > 0.0f64 { s.push_str("inf") } else { s.push_str("-inf") }
+            } else {
+                s.push_f64(f)
+            }
+            say(s.as_view())
+        }
+        None => say("none")
+    }
+}
+
+func show_string(o: own Option[str.String]) {
+    match o {
+        Some(s) => say(s.as_view())
+        None => say("none")
+    }
+}
+
+func show_dt(o: Option[toml.DateTime]) {
+    match o {
+        Some(dt) => {
+            s := dt.to_string()
+            say(s.as_view())
+        }
+        None => say("none")
+    }
+}
+
+func main() -> i32 {
+    buf := str.String.new()
+    buf.push_str("# Top-level config comment\n")
+    buf.push_str("title = \"Kern\\tTOML\"\n")
+    buf.push_str("raw = 'C:\\Users\\kern'\n")
+    buf.push_str("multi_basic = \"\"\"\nline1\\\n   joined\n\"quoted\" \"\"two\"\"\"\"\"\n")
+    buf.push_str("multi_lit = '''\nno \\escapes 'here' ''ok'''''\n")
+    buf.push_str("enabled = true\n")
+    buf.push_str("disabled = false\n")
+    buf.push_str("dec_min = -9223372036854775808\n")
+    buf.push_str("dec_max = 9_223_372_036_854_775_807\n")
+    buf.push_str("hex = 0xdead_beef\n")
+    buf.push_str("oct = 0o755\n")
+    buf.push_str("bin = 0b1101_0110\n")
+    buf.push_str("flt = -1_000.25\n")
+    buf.push_str("exp = 1e+03\n")
+    buf.push_str("pinf = +inf\n")
+    buf.push_str("ninf = -inf\n")
+    buf.push_str("not_a_num = nan\n")
+    buf.push_str("odt = 1979-05-27T07:32:00.123456789-07:00\n")
+    buf.push_str("ldt = 1979-05-27 07:32:00.5\n")
+    buf.push_str("ld = 2000-02-29\n")
+    buf.push_str("lt = 07:32:00.000500\n")
+    buf.push_str("\"literal.dot\" = \"kept\"\n")
+    buf.push_str("\"\" = \"empty-key\"\n")
+    buf.push_str("nested.a.b = 42\n")
+    buf.push_str("nested.a.c = 99\n")
+    buf.push_str("inline_tbl = { x = 1, y.z = \"hi\" }\n")
+    buf.push_str("arr = [\n  1,\n  # inline comment\n  \"two\",\n  { k = true },\n]\n")
+    buf.push_str("\n[server.tls]\ncert = \"/etc/cert.pem\"\n")
+    buf.push_str("\n[server]\nhost = \"127.0.0.1\"\nport = 8080\n")
+    buf.push_str("\n[[workers]]\nname = \"alpha\"\nthreads = 4\n")
+    buf.push_str("\n[[workers]]\nname = \"beta\"\nthreads = 8\n")
+    buf.push_str("[workers.env]\nmode = \"prod\"\n")
+
+    with r := toml.parse(buf.as_view()) {
+        match r {
+            Ok(doc) => {
+                show_string(doc.get_string("title"))
+                show_string(doc.get_string("raw"))
+                show_string(doc.get_string("multi_basic"))
+                show_string(doc.get_string("multi_lit"))
+                show_bool(doc.get_bool("enabled"))
+                show_bool(doc.get_bool("disabled"))
+                show_i64(doc.get_i64("dec_min"))
+                show_i64(doc.get_i64("dec_max"))
+                show_i64(doc.get_i64("hex"))
+                show_i64(doc.get_i64("oct"))
+                show_i64(doc.get_i64("bin"))
+                show_f64(doc.get_f64("flt"))
+                show_f64(doc.get_f64("exp"))
+                show_f64(doc.get_f64("pinf"))
+                show_f64(doc.get_f64("ninf"))
+                show_f64(doc.get_f64("not_a_num"))
+                show_dt(doc.get_datetime("odt"))
+                show_dt(doc.get_datetime("ldt"))
+                show_dt(doc.get_datetime("ld"))
+                show_dt(doc.get_datetime("lt"))
+                // Literal single key containing a dot vs quoted path
+                match doc.get("literal.dot") {
+                    Some(id) => say(doc.as_str(id))
+                    None => say("missing")
+                }
+                show_string(doc.get_string("\"literal.dot\""))
+                show_string(doc.get_string("\"\""))
+                show_i64(doc.get_i64("nested.a.b"))
+                show_i64(doc.get_i64("nested.a.c"))
+                show_string(doc.get_string("inline_tbl.y.z"))
+                show_string(doc.get_string("server.host"))
+                show_i64(doc.get_i64("server.port"))
+                show_string(doc.get_string("server.tls.cert"))
+                // Type mismatch returns None
+                show_i64(doc.get_i64("server.host"))
+                show_string(doc.get_string("server.port"))
+                // Array + array of tables iteration
+                match doc.get_array("arr") {
+                    Some(a) => {
+                        print_u64(u64(doc.array_len(a))); println()
+                        match doc.array_get(a, 2usize) {
+                            Some(elem) => show_bool(doc.table_bool(elem, "k"))
+                            None => say("missing")
+                        }
+                    }
+                    None => say("missing")
+                }
+                match doc.get_array("workers") {
+                    Some(ws) => {
+                        print_u64(u64(doc.array_len(ws))); println()
+                        var i: usize = 0usize
+                        while i < doc.array_len(ws) {
+                            match doc.array_get(ws, i) {
+                                Some(w) => {
+                                    show_string(doc.table_string(w, "name"))
+                                    show_i64(doc.table_i64(w, "threads"))
+                                    match doc.path_from(w, "env.mode") {
+                                        Some(m) => say(doc.as_str(m))
+                                        None => say("no-env")
+                                    }
+                                }
+                                None => {}
+                            }
+                            i = i + 1usize
+                        }
+                    }
+                    None => say("missing")
+                }
+            }
+            Err(e) => {
+                msg := e.to_string()
+                say(msg.as_view())
+                return 1i32
+            }
+        }
+    }
+    return 0i32
+}

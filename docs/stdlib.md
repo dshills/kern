@@ -783,6 +783,8 @@ write into a caller-owned buffer instead.
 | `std/lines` | Hosted & freestanding | Forward and reverse zero-copy line offsets and terminator widths for complete byte views. |
 | `std/map` | Hosted & freestanding | Hash map over `Hashable` keys (`Map` and `MapIn` over a caller's allocator), borrowed-key lookup and removal (`find`, `remove_ref`), slot access (`value_at`, `value_at_mut`, `remove_at`), `String`-key lookup and removal by `view[]u8` (`find_text`, `find_text_in`, `remove_text`, `remove_text_in`), closure visits (`each`/`each_mut`), `for k, v in m` cursor iteration in unspecified order, and `reserve`/`try_reserve` |
 | `std/json` | Hosted & freestanding | JSON values, a parser that keeps numbers' text and rejects invalid UTF-8, numbers read and written as integers or floats, and a writer |
+| `std/toml` | Hosted & freestanding | [TOML 1.0](toml.md) parsing, queries and deterministic serialization. Requires a heap. |
+| `std/yaml` | Hosted & freestanding | [YAML configuration](yaml.md) reader and writer for a subset of YAML 1.2.2. Requires a heap. |
 | `std/backoff` | Hosted & freestanding | Capped exponential retry delays with optional full jitter. |
 | `std/ratelimit` | Hosted & freestanding | Token bucket with exact fractional credit and caller-supplied timestamps. |
 | `std/ring` | Hosted & freestanding | Fixed-capacity byte queue in caller-owned storage. Reads and writes can be partial. A full queue never overwrites unread bytes. |

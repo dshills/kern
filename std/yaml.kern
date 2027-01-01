@@ -1,0 +1,1307 @@
+// std/yaml: configuration files in a documented subset of YAML 1.2, a
+// parser and a deterministic writer (docs/yaml.md). Imported with
+// `import "std/yaml"`.
+//
+// The subset is one document of block mappings and sequences, flow
+// collections, single-line plain and quoted scalars, literal and folded
+// block strings and comments. Plain scalars take the core schema's types:
+// `no` and `1:30` are strings, `010` is ten. Anything else YAML has
+// (anchors, aliases, tags, directives, a second document, complex keys,
+// scalars continued on another line) is refused with an error that names
+// it, and so is a repeated key.
+//
+// A number keeps its text exactly as written, and a mapping its order.
+// The module has no unsafe code and uses no hosted runtime entry.
+module yaml
+import "std/set"
+import "std/str"
+
+union Value { Null; Bool(b: bool); Number(text: str.String); Text(s: str.String); Sequence(items: Vec[Value]); Mapping(entries: Vec[Entry]) }
+struct Entry { key: str.String; value: Value }
+
+// max_depth bounds the nested collections both the parser and the writer
+// accept, so that a hostile input cannot exhaust the stack.
+const max_depth: usize = 128usize
+
+// max_key is the longest block mapping key, in characters as written
+// (YAML 1.2.2 §7.4.2).
+const max_key: usize = 1024usize
+
+// Reason is why a text was refused. The variants from Anchor on are
+// features of YAML that this subset leaves out.
+union Reason {
+    InvalidUtf8  // the text is not well-formed UTF-8
+    InvalidCharacter  // a control character, a lone CR, or a byte order mark inside the text
+    Syntax  // not YAML at this point
+    BadIndentation  // a line whose indentation matches no open collection
+    TabIndentation  // a tab where a block collection needs spaces
+    Unterminated  // a quoted string or flow collection with no end
+    BadEscape  // an unknown escape, or one that is not a Unicode scalar value
+    DuplicateKey  // a key its mapping already has
+    KeyTooLong  // a block mapping key over max_key characters
+    TooDeep  // more than max_depth nested collections
+    Anchor  // &name
+    Alias  // *name
+    Tag  // !tag
+    Directive  // %YAML, %TAG
+    MultipleDocuments
+    ComplexKey  // `? key`, a collection as a key, or a pair inside [ ]
+    NonStringKey  // an unquoted key that is null, a boolean or a number
+    MultilineScalar  // a plain or quoted scalar continued on another line
+}
+
+// Error is a Reason and where: the byte offset, and the line and column
+// (in characters), both counted from 1.
+struct Error { reason: Reason; at: usize; line: usize; column: usize }
+
+// WriteError is why a value built by hand cannot be written.
+union WriteError { InvalidUtf8; InvalidNumber; DuplicateKey; KeyTooLong; TooDeep }
+
+struct Fault { reason: Reason; at: usize }
+
+// describe appends e as one line of text, such as
+// `line 3, column 5: duplicate mapping key`.
+func describe(e: Error, dst: edit[str.String]) {
+    dst.push_str("line ")
+    dst.push_u64(u64(e.line))
+    dst.push_str(", column ")
+    dst.push_u64(u64(e.column))
+    dst.push_str(": ")
+    push_reason(e.reason, dst)
+}
+
+func push_reason(r: Reason, dst: edit[str.String]) {
+    match r {
+        InvalidUtf8 => dst.push_str("invalid UTF-8")
+        InvalidCharacter => dst.push_str("character not allowed in YAML")
+        Syntax => dst.push_str("syntax error")
+        BadIndentation => dst.push_str("inconsistent indentation")
+        TabIndentation => dst.push_str("tab used as indentation")
+        Unterminated => dst.push_str("unterminated string or flow collection")
+        BadEscape => dst.push_str("invalid escape sequence")
+        DuplicateKey => dst.push_str("duplicate mapping key")
+        KeyTooLong => dst.push_str("mapping key too long")
+        TooDeep => dst.push_str("collections nested too deeply")
+        Anchor => dst.push_str("anchors are not supported")
+        Alias => dst.push_str("aliases are not supported")
+        Tag => dst.push_str("tags are not supported")
+        Directive => dst.push_str("directives are not supported")
+        MultipleDocuments => dst.push_str("multiple documents are not supported")
+        ComplexKey => dst.push_str("complex mapping keys are not supported")
+        NonStringKey => dst.push_str("a null, boolean or number key must be quoted")
+        MultilineScalar => dst.push_str("a plain or quoted scalar cannot continue on another line; use a block string")
+    }
+}
+
+// ---- reading ----
+
+// Parser is a position in the text. line_start is where its line begins,
+// indent how many spaces that line begins with, and first the offset of
+// the first byte after the line's leading spaces and tabs: a token at
+// first is the first of its line.
+struct Parser { at: usize; line_start: usize; indent: usize; first: usize; depth: usize }
+
+// Scalar is a token: the bounds of a plain scalar, or a quoted one's text.
+union Scalar { Plain(b: str.Bounds); Quoted(s: str.String) }
+
+// parse reads the one document of text. An empty document is Null.
+func parse(text: view[]u8) -> Result[Value, Error] {
+    match document(text) {
+        Ok(v) => return Ok(v)
+        Err(f) => return Err(locate(text, f))
+    }
+}
+
+func has_bom(s: view[]u8) -> bool { return str.starts_with(s, "﻿") }
+
+func locate(s: view[]u8, f: Fault) -> Error {
+    line := 1usize
+    column := 1usize
+    i := 0usize
+    if has_bom(s) { i = 3usize }
+    while i < f.at && i < len(s) {
+        b := s[i]
+        if b == 10u8 {
+            line = line + 1usize
+            column = 1usize
+        } else if b < 128u8 || b > 191u8 {
+            column = column + 1usize
+        }
+        i = i + 1usize
+    }
+    return Error { reason: f.reason, at: f.at, line: line, column: column }
+}
+
+// check_text refuses what may appear nowhere in a YAML text, so that the
+// rest of the parser can copy bytes without looking at them again.
+func check_text(s: view[]u8, from: usize) -> Result[(), Fault] {
+    n := len(s)
+    i := from
+    while i < n {
+        b := s[i]
+        if b >= 32u8 && b < 127u8 {
+            i = i + 1usize
+            continue
+        }
+        if b < 128u8 {
+            crlf := b == 13u8 && i + 1usize < n && s[i + 1usize] == 10u8
+            if b != 9u8 && b != 10u8 && !crlf { return Err(Fault { reason: InvalidCharacter, at: i }) }
+            i = i + 1usize
+            continue
+        }
+        match str.utf8_decode(s, i) {
+            Some(r) => {
+                if !printable(r.code) { return Err(Fault { reason: InvalidCharacter, at: i }) }
+                i = i + r.len
+            }
+            None => return Err(Fault { reason: InvalidUtf8, at: i })
+        }
+    }
+    return Ok(())
+}
+
+// printable: a character from U+0080 up that may appear unescaped.
+func printable(code: u32) -> bool {
+    return (code >= 160u32 || code == 133u32) && code != 65279u32 && code != 65534u32 && code != 65535u32
+}
+
+func document(s: view[]u8) -> Result[Value, Fault] {
+    start := 0usize
+    if has_bom(s) { start = 3usize }
+    check_text(s, start)?
+    var p: Parser = Parser { at: start, line_start: start, indent: 0usize, first: start, depth: 0usize }
+    skip(p, s, false)?
+    if p.at < len(s) && p.at == p.line_start && s[p.at] == 37u8 { return Err(Fault { reason: Directive, at: p.at }) }
+    opened := marker(p, s, 45u8)
+    if opened {
+        p.at = p.at + 3usize
+        skip(p, s, false)?
+    }
+    var v: Value = Null
+    if !ended(p, s) {
+        // a block collection cannot begin on the line of the `---`
+        v = block_node(p, s, 0usize, p.at == p.first)?
+        skip(p, s, false)?
+    }
+    if marker(p, s, 46u8) {
+        p.at = p.at + 3usize
+        end_line(p, s)?
+        skip(p, s, false)?
+        // `...` may be repeated; anything else begins another document
+        while marker(p, s, 46u8) {
+            p.at = p.at + 3usize
+            end_line(p, s)?
+            skip(p, s, false)?
+        }
+        if p.at < len(s) { return Err(Fault { reason: MultipleDocuments, at: p.at }) }
+    }
+    if marker(p, s, 45u8) { return Err(Fault { reason: MultipleDocuments, at: p.at }) }
+    if p.at < len(s) {
+        if p.at > p.line_start { return Err(Fault { reason: BadIndentation, at: p.at }) }
+        return Err(Fault { reason: Syntax, at: p.at })
+    }
+    return Ok(v)
+}
+
+func is_blank(b: u8) -> bool { return b == 32u8 || b == 9u8 }
+func is_break(b: u8) -> bool { return b == 10u8 || b == 13u8 }
+// is_flow: one of , [ ] { }
+func is_flow(b: u8) -> bool { return b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 }
+
+// space_at: s has white space, a line break or its end at i.
+func space_at(s: view[]u8, i: usize) -> bool { return i >= len(s) || is_blank(s[i]) || is_break(s[i]) }
+
+// marker reports whether a document marker, three bytes c, is at p.
+func marker(p: view[Parser], s: view[]u8, c: u8) -> bool {
+    i := p.at
+    return i == p.line_start && len(s) - i >= 3usize && s[i] == c && s[i + 1usize] == c && s[i + 2usize] == c && space_at(s, i + 3usize)
+}
+
+// ended: the document has no more content.
+func ended(p: view[Parser], s: view[]u8) -> bool {
+    return p.at >= len(s) || marker(p, s, 45u8) || marker(p, s, 46u8)
+}
+
+func column(p: view[Parser]) -> usize { return p.at - p.line_start }
+
+// dash: the `-` of a block sequence entry is at p.
+func dash(p: view[Parser], s: view[]u8) -> bool {
+    return p.at < len(s) && s[p.at] == 45u8 && space_at(s, p.at + 1usize)
+}
+
+// colon: the `:` between a key and its value is at i.
+func colon(s: view[]u8, i: usize, flow: bool) -> bool {
+    if i >= len(s) || s[i] != 58u8 { return false }
+    return space_at(s, i + 1usize) || (flow && is_flow(s[i + 1usize]))
+}
+
+func skip_blanks(p: edit[Parser], s: view[]u8) {
+    while p.at < len(s) && is_blank(s[p.at]) { p.at = p.at + 1usize }
+}
+
+func next_line(p: edit[Parser], s: view[]u8) {
+    while p.at < len(s) && s[p.at] != 10u8 { p.at = p.at + 1usize }
+    if p.at < len(s) { p.at = p.at + 1usize }
+    p.line_start = p.at
+}
+
+// skip moves p to the next token, past white space, comments and line
+// breaks. It does nothing when p is already at one. Outside flow
+// collections a token's line must not be indented with a tab.
+func skip(p: edit[Parser], s: view[]u8, flow: bool) -> Result[(), Fault] {
+    while true {
+        if p.at == p.line_start {
+            while p.at < len(s) && s[p.at] == 32u8 { p.at = p.at + 1usize }
+            p.indent = p.at - p.line_start
+            tab := p.at
+            skip_blanks(p, s)
+            p.first = p.at
+            content := p.at < len(s) && !is_break(s[p.at]) && s[p.at] != 35u8
+            if content && p.at > tab && !flow { return Err(Fault { reason: TabIndentation, at: tab }) }
+        } else {
+            skip_blanks(p, s)
+        }
+        if p.at >= len(s) { return Ok(()) }
+        b := s[p.at]
+        if b == 35u8 {
+            if p.at != p.line_start && !is_blank(s[p.at - 1usize]) { return Err(Fault { reason: Syntax, at: p.at }) }
+        } else if !is_break(b) {
+            return Ok(())
+        }
+        next_line(p, s)
+    }
+    return Ok(())
+}
+
+// end_line: only white space and a comment may be left on p's line.
+func end_line(p: edit[Parser], s: view[]u8) -> Result[(), Fault] {
+    skip_blanks(p, s)
+    if p.at >= len(s) || is_break(s[p.at]) { return Ok(()) }
+    if s[p.at] == 35u8 && is_blank(s[p.at - 1usize]) { return Ok(()) }
+    return Err(Fault { reason: Syntax, at: p.at })
+}
+
+func enter(p: edit[Parser]) -> Result[(), Fault] {
+    if p.depth >= max_depth { return Err(Fault { reason: TooDeep, at: p.at }) }
+    p.depth = p.depth + 1usize
+    return Ok(())
+}
+
+// block_node reads the node at p and the rest of its last line. min is the
+// least indentation its further lines may have: one more than the
+// enclosing collection's, 0 for the document. compact is false where a
+// block collection may not begin: after `key: ` or `--- `.
+func block_node(p: edit[Parser], s: view[]u8, min: usize, compact: bool) -> Result[Value, Fault] {
+    start := p.at
+    if dash(p, s) {
+        if !compact { return Err(Fault { reason: Syntax, at: start }) }
+        return block_sequence(p, s)
+    }
+    c := s[start]
+    if c == 124u8 || c == 62u8 { return block_string(p, s, min) }
+    if c == 91u8 || c == 123u8 {
+        v := flow_node(p, s, min)?
+        skip_blanks(p, s)
+        if colon(s, p.at, false) { return Err(Fault { reason: ComplexKey, at: start }) }
+        end_line(p, s)?
+        return Ok(v)
+    }
+    token := scalar(p, s, false)?
+    skip_blanks(p, s)
+    if colon(s, p.at, false) {
+        if !compact { return Err(Fault { reason: Syntax, at: p.at }) }
+        p.at = start
+        return block_mapping(p, s)
+    }
+    end_line(p, s)?
+    match move token {
+        Quoted(t) => return Ok(Text(t))
+        Plain(b) => {
+            // a deeper line would continue a plain scalar
+            skip(p, s, false)?
+            if !ended(p, s) && column(p) >= min { return Err(Fault { reason: MultilineScalar, at: p.at }) }
+            return Ok(resolve(s[b.lo:b.hi]))
+        }
+    }
+}
+
+func block_sequence(p: edit[Parser], s: view[]u8) -> Result[Value, Fault] {
+    enter(p)?
+    col := column(p)
+    items := Vec[Value].new()
+    while true {
+        p.at = p.at + 1usize
+        from := p.at
+        skip(p, s, false)?
+        if p.at == p.first && (ended(p, s) || column(p) <= col) {
+            items.push(Null)
+        } else if p.at >= len(s) {
+            items.push(Null)
+        } else {
+            inline := p.at != p.first
+            v := block_node(p, s, col + 1usize, true)?
+            if inline {
+                // spaces alone may indent a collection that begins here
+                match v {
+                    Sequence(x) => { spaces_only(s, from)? }
+                    Mapping(x) => { spaces_only(s, from)? }
+                    _ => { }
+                }
+            }
+            items.push(v)
+        }
+        skip(p, s, false)?
+        if ended(p, s) || column(p) < col { break }
+        if column(p) > col { return Err(Fault { reason: BadIndentation, at: p.at }) }
+        // the next key of a mapping whose value this sequence is
+        if !dash(p, s) { break }
+    }
+    p.depth = p.depth - 1usize
+    return Ok(Sequence(items))
+}
+
+// spaces_only refuses a tab between from and a block collection's start.
+func spaces_only(s: view[]u8, from: usize) -> Result[(), Fault] {
+    i := from
+    while i < len(s) && is_blank(s[i]) {
+        if s[i] == 9u8 {
+            j := i
+            while j < len(s) && is_blank(s[j]) { j = j + 1usize }
+            // a flow collection is not indentation's business
+            if j < len(s) && (s[j] == 91u8 || s[j] == 123u8) { return Ok(()) }
+            return Err(Fault { reason: TabIndentation, at: i })
+        }
+        i = i + 1usize
+    }
+    return Ok(())
+}
+
+func block_mapping(p: edit[Parser], s: view[]u8) -> Result[Value, Fault] {
+    enter(p)?
+    col := column(p)
+    entries := Vec[Entry].new()
+    seen := Vec[set.HashSet[u64]].new()
+    while true {
+        start := p.at
+        token := scalar(p, s, false)?
+        skip_blanks(p, s)
+        if !colon(s, p.at, false) { return Err(Fault { reason: Syntax, at: p.at }) }
+        if p.at - start > max_key && characters(s[start:p.at]) > max_key { return Err(Fault { reason: KeyTooLong, at: start }) }
+        key := key_text(token, s, start)?
+        if repeated(entries.as_view(), key.as_view(), seen) { return Err(Fault { reason: DuplicateKey, at: start }) }
+        p.at = p.at + 1usize
+        v := mapping_value(p, s, col)?
+        entries.push(Entry { key: key, value: v })
+        skip(p, s, false)?
+        if ended(p, s) || column(p) < col { break }
+        if column(p) > col { return Err(Fault { reason: BadIndentation, at: p.at }) }
+        if dash(p, s) { return Err(Fault { reason: Syntax, at: p.at }) }
+    }
+    p.depth = p.depth - 1usize
+    return Ok(Mapping(entries))
+}
+
+// mapping_value reads what follows the `:` of a key at column col.
+func mapping_value(p: edit[Parser], s: view[]u8, col: usize) -> Result[Value, Fault] {
+    skip(p, s, false)?
+    if ended(p, s) { return Ok(Null) }
+    if p.at != p.first { return block_node(p, s, col + 1usize, false) }
+    if column(p) > col { return block_node(p, s, col + 1usize, true) }
+    // a sequence may be indented as little as the key it belongs to
+    if column(p) == col && dash(p, s) { return block_sequence(p, s) }
+    return Ok(Null)
+}
+
+// repeated reports whether entries has key. Up to 16 entries are searched
+// in order; past that, seen holds one set of the hashes of their keys, and
+// the entries are searched only when the hash is there. It records key's
+// hash, so each key must be asked about once.
+func repeated(entries: view[]Entry, key: view[]u8, seen: edit[Vec[set.HashSet[u64]]]) -> bool {
+    n := len(entries)
+    if n >= 16usize {
+        if seen.len() == 0usize {
+            hashes := set.HashSet[u64].new()
+            for e in entries { hashes.insert(str.hash(e.key.as_view())) }
+            seen.push(hashes)
+        }
+        if seen.at(0usize).insert(str.hash(key)) { return false }
+    }
+    for e in entries {
+        if e.key.equals(key) { return true }
+    }
+    return false
+}
+
+func characters(s: view[]u8) -> usize {
+    n := 0usize
+    for b in s {
+        if b < 128u8 || b > 191u8 { n = n + 1usize }
+    }
+    return n
+}
+
+func key_text(token: own Scalar, s: view[]u8, at: usize) -> Result[str.String, Fault] {
+    match move token {
+        Quoted(t) => return Ok(t)
+        Plain(b) => {
+            match resolve(s[b.lo:b.hi]) {
+                Text(t) => return Ok(t)
+                _ => return Err(Fault { reason: NonStringKey, at: at })
+            }
+        }
+    }
+}
+
+// scalar reads a plain or quoted scalar, and refuses whatever else can
+// begin a node with the error for it. A plain scalar ends at `: `, ` #` or
+// the end of its line, in a flow collection at , [ ] { } too.
+func scalar(p: edit[Parser], s: view[]u8, flow: bool) -> Result[Scalar, Fault] {
+    start := p.at
+    if start >= len(s) { return Err(Fault { reason: Syntax, at: start }) }
+    c := s[start]
+    if c == 34u8 {
+        t := double_quoted(p, s)?
+        return Ok(Quoted(t))
+    }
+    if c == 39u8 {
+        t := single_quoted(p, s)?
+        return Ok(Quoted(t))
+    }
+    if c == 38u8 { return Err(Fault { reason: Anchor, at: start }) }
+    if c == 42u8 { return Err(Fault { reason: Alias, at: start }) }
+    if c == 33u8 { return Err(Fault { reason: Tag, at: start }) }
+    if c == 45u8 || c == 63u8 || c == 58u8 {
+        next := start + 1usize
+        if space_at(s, next) || (flow && is_flow(s[next])) {
+            if c == 63u8 { return Err(Fault { reason: ComplexKey, at: start }) }
+            if c == 58u8 { return Err(Fault { reason: NonStringKey, at: start }) }
+            return Err(Fault { reason: Syntax, at: start })
+        }
+    } else if is_flow(c) || c == 35u8 || c == 124u8 || c == 62u8 || c == 37u8 || c == 64u8 || c == 96u8 {
+        return Err(Fault { reason: Syntax, at: start })
+    }
+    i := start
+    hi := start
+    while i < len(s) {
+        b := s[i]
+        if is_break(b) { break }
+        if b == 58u8 && colon(s, i, flow) { break }
+        if b == 35u8 && i > start && is_blank(s[i - 1usize]) { break }
+        if flow && is_flow(b) { break }
+        i = i + 1usize
+        if !is_blank(b) { hi = i }
+    }
+    p.at = hi
+    return Ok(Plain(str.Bounds { lo: start, hi: hi }))
+}
+
+// broken is the error for a quoted string whose line ends at i.
+func broken(s: view[]u8, start: usize, i: usize, quote: u8) -> Fault {
+    match str.find_byte(s[i:len(s)], quote) {
+        Some(k) => return Fault { reason: MultilineScalar, at: i }
+        None => return Fault { reason: Unterminated, at: start }
+    }
+}
+
+func single_quoted(p: edit[Parser], s: view[]u8) -> Result[str.String, Fault] {
+    start := p.at
+    t := str.String.new()
+    i := start + 1usize
+    from := i
+    while i < len(s) {
+        b := s[i]
+        if is_break(b) { return Err(broken(s, start, i, 39u8)) }
+        i = i + 1usize
+        if b == 39u8 {
+            if i < len(s) && s[i] == 39u8 {
+                // '' is one quote: copy through the first, skip the second
+                t.push_str(s[from:i])
+                i = i + 1usize
+                from = i
+            } else {
+                t.push_str(s[from:i - 1usize])
+                p.at = i
+                return Ok(t)
+            }
+        }
+    }
+    return Err(Fault { reason: Unterminated, at: start })
+}
+
+func double_quoted(p: edit[Parser], s: view[]u8) -> Result[str.String, Fault] {
+    start := p.at
+    t := str.String.new()
+    i := start + 1usize
+    from := i
+    while i < len(s) {
+        b := s[i]
+        if is_break(b) { return Err(broken(s, start, i, 34u8)) }
+        if b == 34u8 {
+            t.push_str(s[from:i])
+            p.at = i + 1usize
+            return Ok(t)
+        }
+        if b != 92u8 {
+            i = i + 1usize
+            continue
+        }
+        t.push_str(s[from:i])
+        if i + 1usize >= len(s) { return Err(Fault { reason: Unterminated, at: start }) }
+        e := s[i + 1usize]
+        if is_break(e) { return Err(broken(s, start, i, 34u8)) }
+        digits := 0usize
+        if e == 120u8 { digits = 2usize }
+        if e == 117u8 { digits = 4usize }
+        if e == 85u8 { digits = 8usize }
+        code := 0u32
+        if digits > 0usize {
+            match hex(s, i + 2usize, digits) {
+                Some(v) => { code = v }
+                None => return Err(Fault { reason: BadEscape, at: i })
+            }
+        } else {
+            match escape(e) {
+                Some(v) => { code = v }
+                None => return Err(Fault { reason: BadEscape, at: i })
+            }
+        }
+        if !t.push_rune(code) { return Err(Fault { reason: BadEscape, at: i }) }
+        i = i + 2usize + digits
+        from = i
+    }
+    return Err(Fault { reason: Unterminated, at: start })
+}
+
+// escape is the character a one-letter escape stands for.
+func escape(e: u8) -> Option[u32] {
+    if e == 32u8 || e == 34u8 || e == 47u8 || e == 92u8 || e == 9u8 { return Some(u32(e)) }
+    if e == 110u8 { return Some(10u32) }
+    if e == 116u8 { return Some(9u32) }
+    if e == 114u8 { return Some(13u32) }
+    if e == 48u8 { return Some(0u32) }
+    if e == 97u8 { return Some(7u32) }
+    if e == 98u8 { return Some(8u32) }
+    if e == 118u8 { return Some(11u32) }
+    if e == 102u8 { return Some(12u32) }
+    if e == 101u8 { return Some(27u32) }
+    if e == 78u8 { return Some(133u32) }
+    if e == 95u8 { return Some(160u32) }
+    if e == 76u8 { return Some(8232u32) }
+    if e == 80u8 { return Some(8233u32) }
+    return None
+}
+
+// hex_value is the value of a hexadecimal digit, 16 for any other byte.
+func hex_value(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { return u32(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return u32(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return u32(c - 55u8) }
+    return 16u32
+}
+
+func hex(s: view[]u8, at: usize, digits: usize) -> Option[u32] {
+    if at > len(s) || len(s) - at < digits { return None }
+    v := 0u32
+    for i in 0usize..digits {
+        d := hex_value(s[at + i])
+        if d > 15u32 { return None }
+        v = (v << 4u32) | d
+    }
+    return Some(v)
+}
+
+// block_string reads a literal (|) or folded (>) string and the lines it
+// has. min is block_node's.
+func block_string(p: edit[Parser], s: view[]u8, min: usize) -> Result[Value, Fault] {
+    literal := s[p.at] == 124u8
+    p.at = p.at + 1usize
+    width := 0usize
+    chomp := 0u8
+    while p.at < len(s) && !is_blank(s[p.at]) && !is_break(s[p.at]) {
+        b := s[p.at]
+        if b >= 49u8 && b <= 57u8 && width == 0usize {
+            width = usize(b - 48u8)
+        } else if (b == 43u8 || b == 45u8) && chomp == 0u8 {
+            chomp = b
+        } else {
+            return Err(Fault { reason: Syntax, at: p.at })
+        }
+        p.at = p.at + 1usize
+    }
+    end_line(p, s)?
+    next_line(p, s)
+    if width > 0usize {
+        // counted from the enclosing collection's indentation
+        if min > 0usize { width = width + min - 1usize }
+    } else {
+        width = detect(p, s, min)?
+    }
+    t := str.String.new()
+    // breaks held back: that of the last line of text, then those of the
+    // empty lines since
+    pending := false
+    empty := 0usize
+    spaced := false
+    while p.at < len(s) {
+        i := p.at
+        while i < len(s) && i - p.at < width && s[i] == 32u8 { i = i + 1usize }
+        if i >= len(s) { break }
+        if is_break(s[i]) {
+            empty = empty + 1usize
+            next_line(p, s)
+            continue
+        }
+        if i - p.at < width {
+            // the line after a block string may not be indented with a tab,
+            // be it empty or a comment
+            if s[i] == 9u8 { return Err(Fault { reason: TabIndentation, at: i }) }
+            break
+        }
+        if width == 0usize && (marker(p, s, 45u8) || marker(p, s, 46u8)) { break }
+        blank := is_blank(s[i])
+        if pending {
+            // folding joins two lines of text that begin with no space
+            if literal || spaced || blank {
+                t.push(10u8)
+            } else if empty == 0usize {
+                t.push(32u8)
+            }
+        }
+        push_breaks(t, empty)
+        empty = 0usize
+        spaced = blank
+        end := i
+        while end < len(s) && !is_break(s[end]) { end = end + 1usize }
+        t.push_str(s[i:end])
+        pending = end < len(s)
+        next_line(p, s)
+    }
+    if chomp != 45u8 && pending { t.push(10u8) }
+    if chomp == 43u8 { push_breaks(t, empty) }
+    return Ok(Text(t))
+}
+
+func push_breaks(t: edit[str.String], n: usize) {
+    for i in 0usize..n { t.push(10u8) }
+}
+
+// detect is the indentation of a block string: its first line of text's,
+// or its longest line's when it has none. An empty line before the text
+// may not be longer.
+func detect(p: view[Parser], s: view[]u8, min: usize) -> Result[usize, Fault] {
+    from := p.at
+    widest := min
+    widest_at := from
+    while from < len(s) {
+        i := from
+        while i < len(s) && s[i] == 32u8 { i = i + 1usize }
+        if i < len(s) && !is_break(s[i]) {
+            n := i - from
+            if n < min { return Ok(widest) }
+            if widest > n { return Err(Fault { reason: BadIndentation, at: widest_at }) }
+            return Ok(n)
+        }
+        if i - from > widest {
+            widest = i - from
+            widest_at = from
+        }
+        if i < len(s) && s[i] == 13u8 { i = i + 1usize }
+        from = i + 1usize
+    }
+    return Ok(widest)
+}
+
+// flow_skip moves to the next token of the flow collection opened at open.
+// A further line must be indented by min, a closing bracket by one less,
+// which YAML itself does not allow but every configuration file has.
+func flow_skip(p: edit[Parser], s: view[]u8, min: usize, open: usize) -> Result[(), Fault] {
+    skip(p, s, true)?
+    if p.at >= len(s) { return Err(Fault { reason: Unterminated, at: open }) }
+    if p.at == p.first {
+        if ended(p, s) { return Err(Fault { reason: Unterminated, at: open }) }
+        closer := s[p.at] == 93u8 || s[p.at] == 125u8
+        if p.indent < min && !(closer && p.indent + 1usize == min) { return Err(Fault { reason: BadIndentation, at: p.at }) }
+    }
+    return Ok(())
+}
+
+func flow_node(p: edit[Parser], s: view[]u8, min: usize) -> Result[Value, Fault] {
+    c := s[p.at]
+    if c == 91u8 { return flow_sequence(p, s, min) }
+    if c == 123u8 { return flow_mapping(p, s, min) }
+    token := scalar(p, s, true)?
+    match move token {
+        Quoted(t) => return Ok(Text(t))
+        Plain(b) => return Ok(resolve(s[b.lo:b.hi]))
+    }
+}
+
+// flow_next takes the comma after an entry whose last node began with
+// byte c, and leaves a closing bracket alone.
+func flow_next(p: edit[Parser], s: view[]u8, min: usize, open: usize, close: u8, c: u8) -> Result[(), Fault] {
+    flow_skip(p, s, min, open)?
+    if s[p.at] == close { return Ok(()) }
+    if s[p.at] == 44u8 {
+        p.at = p.at + 1usize
+        return Ok(())
+    }
+    plain := c != 34u8 && c != 39u8 && c != 91u8 && c != 123u8
+    if plain && p.at == p.first && !is_flow(s[p.at]) { return Err(Fault { reason: MultilineScalar, at: p.at }) }
+    if s[p.at] == 58u8 && close == 93u8 { return Err(Fault { reason: ComplexKey, at: p.at }) }
+    return Err(Fault { reason: Syntax, at: p.at })
+}
+
+func flow_sequence(p: edit[Parser], s: view[]u8, min: usize) -> Result[Value, Fault] {
+    enter(p)?
+    open := p.at
+    items := Vec[Value].new()
+    p.at = p.at + 1usize
+    while true {
+        flow_skip(p, s, min, open)?
+        if s[p.at] == 93u8 { break }
+        c := s[p.at]
+        v := flow_node(p, s, min)?
+        items.push(v)
+        flow_next(p, s, min, open, 93u8, c)?
+    }
+    p.at = p.at + 1usize
+    p.depth = p.depth - 1usize
+    return Ok(Sequence(items))
+}
+
+func flow_mapping(p: edit[Parser], s: view[]u8, min: usize) -> Result[Value, Fault] {
+    enter(p)?
+    open := p.at
+    entries := Vec[Entry].new()
+    seen := Vec[set.HashSet[u64]].new()
+    p.at = p.at + 1usize
+    while true {
+        flow_skip(p, s, min, open)?
+        if s[p.at] == 125u8 { break }
+        start := p.at
+        c := s[start]
+        if c == 91u8 || c == 123u8 { return Err(Fault { reason: ComplexKey, at: start }) }
+        token := scalar(p, s, true)?
+        key := key_text(token, s, start)?
+        if repeated(entries.as_view(), key.as_view(), seen) { return Err(Fault { reason: DuplicateKey, at: start }) }
+        flow_skip(p, s, min, open)?
+        // after a quoted key the value may follow the colon directly
+        quoted := c == 34u8 || c == 39u8
+        if colon(s, p.at, true) || (quoted && s[p.at] == 58u8) {
+            p.at = p.at + 1usize
+            flow_skip(p, s, min, open)?
+            first := s[p.at]
+            if first == 44u8 || first == 125u8 {
+                entries.push(Entry { key: key, value: Null })
+                flow_next(p, s, min, open, 125u8, 34u8)?
+            } else {
+                v := flow_node(p, s, min)?
+                entries.push(Entry { key: key, value: v })
+                flow_next(p, s, min, open, 125u8, first)?
+            }
+        } else {
+            entries.push(Entry { key: key, value: Null })
+            flow_next(p, s, min, open, 125u8, c)?
+        }
+    }
+    p.at = p.at + 1usize
+    p.depth = p.depth - 1usize
+    return Ok(Mapping(entries))
+}
+
+// resolve gives a plain scalar its type by the core schema (YAML 1.2.2
+// §10.3.2).
+func resolve(s: view[]u8) -> Value {
+    if len(s) == 0usize || str.equal(s, "~") || word(s, "null", "Null", "NULL") { return Null }
+    if word(s, "true", "True", "TRUE") { return Bool(true) }
+    if word(s, "false", "False", "FALSE") { return Bool(false) }
+    if is_number(s) { return Number(str.String.from(s)) }
+    return Text(str.String.from(s))
+}
+
+func word(s: view[]u8, a: view[]u8, b: view[]u8, c: view[]u8) -> bool {
+    return str.equal(s, a) || str.equal(s, b) || str.equal(s, c)
+}
+
+// sign_len is 1 when s begins with a sign, else 0.
+func sign_len(s: view[]u8) -> usize {
+    if len(s) > 0usize && (s[0usize] == 43u8 || s[0usize] == 45u8) { return 1usize }
+    return 0usize
+}
+
+func is_inf(s: view[]u8) -> bool { return word(s[sign_len(s):len(s)], ".inf", ".Inf", ".INF") }
+func is_nan(s: view[]u8) -> bool { return word(s, ".nan", ".NaN", ".NAN") }
+
+func is_digit(b: u8) -> bool { return b >= 48u8 && b <= 57u8 }
+
+// digits_end is the offset after the decimal digits of s from i.
+func digits_end(s: view[]u8, i: usize) -> usize {
+    j := i
+    while j < len(s) && is_digit(s[j]) { j = j + 1usize }
+    return j
+}
+
+// is_number reports whether s is exactly one number of the core schema: a
+// decimal integer or float, 0o17, 0xFF, .inf or .nan.
+func is_number(s: view[]u8) -> bool {
+    if is_inf(s) || is_nan(s) { return true }
+    if based(s) > 0u32 { return true }
+    n := len(s)
+    start := sign_len(s)
+    i := digits_end(s, start)
+    count := i - start
+    if i < n && s[i] == 46u8 {
+        j := digits_end(s, i + 1usize)
+        count = count + j - i - 1usize
+        i = j
+    }
+    if count == 0usize { return false }
+    if i < n && (s[i] == 101u8 || s[i] == 69u8) {
+        i = i + 1usize
+        if i < n && (s[i] == 43u8 || s[i] == 45u8) { i = i + 1usize }
+        j := digits_end(s, i)
+        if j == i { return false }
+        i = j
+    }
+    return i == n
+}
+
+// based is 16 for 0x and hexadecimal digits, 8 for 0o and octal digits,
+// else 0.
+func based(s: view[]u8) -> u32 {
+    if len(s) < 3usize || s[0usize] != 48u8 { return 0u32 }
+    base := 0u32
+    if s[1usize] == 120u8 { base = 16u32 }
+    if s[1usize] == 111u8 { base = 8u32 }
+    for c in s[2usize:len(s)] {
+        if hex_value(c) >= base { return 0u32 }
+    }
+    return base
+}
+
+// ---- values ----
+
+// find is the index of the entry of a mapping whose key is key; None for
+// another value or a missing key.
+func find(v: view[Value], key: view[]u8) -> Option[usize] {
+    match v {
+        Mapping(entries) => {
+            i := 0usize
+            for e in entries.as_view() {
+                if e.key.equals(key) { return Some(i) }
+                i = i + 1usize
+            }
+            return None
+        }
+        _ => return None
+    }
+}
+
+// as_bool is a boolean's value.
+func as_bool(v: view[Value]) -> Option[bool] {
+    match v {
+        Bool(b) => return Some(b)
+        _ => return None
+    }
+}
+
+// as_u64 is a number written as a non-negative integer, in any base, that
+// fits u64. A number written as a float, 1.0 included, is None.
+func as_u64(v: view[Value]) -> Option[u64] {
+    match v {
+        Number(t) => return integer(t.as_view())
+        _ => return None
+    }
+}
+
+func integer(s: view[]u8) -> Option[u64] {
+    n := len(s)
+    base := based(s)
+    if base > 0u32 {
+        x := 0u64
+        for c in s[2usize:n] {
+            match checked_mul(x, u64(base)) {
+                Some(m) => { x = m | u64(hex_value(c)) }
+                None => return None
+            }
+        }
+        return Some(x)
+    }
+    if n > 0usize && s[0usize] == 43u8 { return str.parse_u64(s[1usize:n]) }
+    if n > 0usize && s[0usize] == 45u8 {
+        match str.parse_u64(s[1usize:n]) {
+            Some(x) => { if x == 0u64 { return Some(0u64) } }
+            None => { }
+        }
+        return None
+    }
+    return str.parse_u64(s)
+}
+
+// as_i64 is a number written as an integer that fits i64.
+func as_i64(v: view[Value]) -> Option[i64] {
+    match v {
+        Number(t) => {
+            with s := t.as_view() {
+                if based(s) == 0u32 { return str.parse_i64(s) }
+                match integer(s) {
+                    Some(x) => {
+                        if x <= 9223372036854775807u64 { return Some(i64(x)) }
+                        return None
+                    }
+                    None => return None
+                }
+            }
+        }
+        _ => return None
+    }
+}
+
+// as_f64 is a number's correctly rounded f64 value, the infinities and NaN
+// included; None for other values, for a finite number past the f64 range
+// and for an octal or hexadecimal one past u64.
+func as_f64(v: view[Value]) -> Option[f64] {
+    match v {
+        Number(t) => {
+            with s := t.as_view() {
+                if is_nan(s) { return Some(0.0f64 / 0.0f64) }
+                if is_inf(s) {
+                    if s[0usize] == 45u8 { return Some(-1.0f64 / 0.0f64) }
+                    return Some(1.0f64 / 0.0f64)
+                }
+                if based(s) > 0u32 {
+                    match integer(s) {
+                        Some(x) => return Some(f64(x))
+                        None => return None
+                    }
+                }
+                if !is_number(s) { return None }
+                return decimal(s)
+            }
+        }
+        _ => return None
+    }
+}
+
+// decimal rewrites a core schema decimal (+1, 007, .5, 1.) as the JSON
+// number of the same value and reads that.
+func decimal(s: view[]u8) -> Option[f64] {
+    t := str.String.new()
+    if s[0usize] == 45u8 { t.push(45u8) }
+    lo := sign_len(s)
+    hi := digits_end(s, lo)
+    while lo < hi && s[lo] == 48u8 { lo = lo + 1usize }
+    if lo == hi { t.push(48u8) }
+    t.push_str(s[lo:hi])
+    i := hi
+    if i < len(s) && s[i] == 46u8 {
+        i = digits_end(s, hi + 1usize)
+        if i > hi + 1usize { t.push_str(s[hi:i]) }
+    }
+    t.push_str(s[i:len(s)])
+    return str.parse_f64(t.as_view())
+}
+
+// text, number_u64, number_i64 and number_f64 build values whose text they
+// copy or format; the other variants are built by name
+// (yaml.Value.Sequence(items), yaml.Entry { key: k, value: v }).
+func text(s: view[]u8) -> Value { return Text(str.String.from(s)) }
+func number_u64(n: u64) -> Value {
+    t := str.String.new()
+    t.push_u64(n)
+    return Number(t)
+}
+func number_i64(n: i64) -> Value {
+    t := str.String.new()
+    t.push_i64(n)
+    return Number(t)
+}
+func number_f64(x: f64) -> Value {
+    if x != x { return Number(str.String.from(".nan")) }
+    d := x - x
+    if d != d {
+        if x < 0.0f64 { return Number(str.String.from("-.inf")) }
+        return Number(str.String.from(".inf"))
+    }
+    t := str.String.new()
+    t.push_f64(x)
+    return Number(t)
+}
+
+// ---- writing ----
+
+// write appends v as a YAML document ending in a line break. The same
+// value always gives the same text, and parse reads that text back as the
+// same value. Collections are written in block style, two spaces a level,
+// empty ones as [] and {}; a string is plain when no YAML reader could
+// take it for another type, a literal block when it has several lines that
+// one can hold, else double-quoted. On Err, dst is unchanged.
+func write(v: view[Value], dst: edit[str.String]) -> Result[(), WriteError] {
+    check(v, 0usize)?
+    write_node(v, 0usize, dst)
+    return Ok(())
+}
+
+// check finds whatever write could not write.
+func check(v: view[Value], depth: usize) -> Result[(), WriteError] {
+    match v {
+        Number(t) => { if !is_number(t.as_view()) { return Err(InvalidNumber) } }
+        Text(t) => { if !str.utf8_valid(t.as_view()) { return Err(InvalidUtf8) } }
+        Sequence(items) => {
+            if depth >= max_depth { return Err(TooDeep) }
+            for x in items.as_view() { check(x, depth + 1usize)? }
+        }
+        Mapping(entries) => {
+            if depth >= max_depth { return Err(TooDeep) }
+            seen := Vec[set.HashSet[u64]].new()
+            with all := entries.as_view() {
+                for i in 0usize..len(all) {
+                    check_key(all[i].key.as_view())?
+                    if repeated(all[0usize:i], all[i].key.as_view(), seen) { return Err(DuplicateKey) }
+                    check(all[i].value, depth + 1usize)?
+                }
+            }
+        }
+        _ => { }
+    }
+    return Ok(())
+}
+
+func check_key(key: view[]u8) -> Result[(), WriteError] {
+    if !str.utf8_valid(key) { return Err(InvalidUtf8) }
+    // no byte is written as more than four characters
+    if len(key) > (max_key - 2usize) / 4usize {
+        t := str.String.new()
+        write_key(key, t)
+        if characters(t.as_view()) > max_key { return Err(KeyTooLong) }
+    }
+    return Ok(())
+}
+
+func push_indent(n: usize, dst: edit[str.String]) {
+    for i in 0usize..n { dst.push(32u8) }
+}
+
+// nested: v is a collection that takes lines of its own.
+func nested(v: view[Value]) -> bool {
+    match v {
+        Sequence(items) => return items.len() > 0usize
+        Mapping(entries) => return entries.len() > 0usize
+        _ => return false
+    }
+}
+
+// write_node writes v, its first line already indented to column indent.
+func write_node(v: view[Value], indent: usize, dst: edit[str.String]) {
+    match v {
+        Null => dst.push_str("null\n")
+        Bool(b) => { if b { dst.push_str("true\n") } else { dst.push_str("false\n") } }
+        Number(t) => {
+            dst.push_str(t.as_view())
+            dst.push(10u8)
+        }
+        Text(t) => write_text(t.as_view(), indent, dst)
+        Sequence(items) => {
+            if items.len() == 0usize { dst.push_str("[]\n") }
+            first := true
+            for x in items.as_view() {
+                if !first { push_indent(indent, dst) }
+                first = false
+                dst.push_str("- ")
+                write_node(x, indent + 2usize, dst)
+            }
+        }
+        Mapping(entries) => {
+            if entries.len() == 0usize { dst.push_str("{}\n") }
+            first := true
+            for e in entries.as_view() {
+                if !first { push_indent(indent, dst) }
+                first = false
+                write_key(e.key.as_view(), dst)
+                dst.push(58u8)
+                if nested(e.value) {
+                    dst.push(10u8)
+                    push_indent(indent + 2usize, dst)
+                } else {
+                    dst.push(32u8)
+                }
+                write_node(e.value, indent + 2usize, dst)
+            }
+        }
+    }
+}
+
+func write_key(s: view[]u8, dst: edit[str.String]) {
+    if plain_safe(s) { dst.push_str(s) } else { write_quoted(s, dst) }
+}
+
+// write_text writes a string that is not a key. The lines of a block
+// string go at column indent, or 2 for the document itself.
+func write_text(s: view[]u8, indent: usize, dst: edit[str.String]) {
+    if !literal_safe(s) {
+        write_key(s, dst)
+        dst.push(10u8)
+        return
+    }
+    n := len(s)
+    dst.push(124u8)
+    if s[n - 1usize] != 10u8 {
+        dst.push(45u8)
+    } else if s[n - 2usize] == 10u8 {
+        dst.push(43u8)
+    }
+    dst.push(10u8)
+    width := indent
+    if width == 0usize { width = 2usize }
+    from := 0usize
+    while from < n {
+        end := from
+        while end < n && s[end] != 10u8 { end = end + 1usize }
+        if end > from {
+            push_indent(width, dst)
+            dst.push_str(s[from:end])
+        }
+        dst.push(10u8)
+        from = end + 1usize
+    }
+}
+
+// literal_safe: s has a line break and reads the same as a literal block:
+// it begins with text, no line ends in white space, and nothing in it
+// needs an escape.
+func literal_safe(s: view[]u8) -> bool {
+    n := len(s)
+    if n == 0usize || is_blank(s[0usize]) || s[0usize] == 10u8 { return false }
+    lines := false
+    i := 0usize
+    while i < n {
+        b := s[i]
+        if b >= 128u8 {
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    if needs_escape(r.code) { return false }
+                    i = i + r.len
+                }
+                None => return false
+            }
+            continue
+        }
+        if b == 10u8 {
+            lines = true
+        } else if b == 127u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+        if is_blank(b) && (i + 1usize == n || s[i + 1usize] == 10u8) { return false }
+        i = i + 1usize
+    }
+    return lines
+}
+
+// needs_escape: a character from U+0080 up that is not printable or that
+// YAML 1.1 takes for a line break.
+func needs_escape(code: u32) -> bool {
+    return !printable(code) || code == 133u32 || code == 8232u32 || code == 8233u32
+}
+
+// plain_safe: s can be written without quotes and is a string to YAML 1.1
+// readers too. It begins with a letter, _, / or a character past ASCII, so
+// it is no number or date, and is none of the words either version has for
+// null and booleans.
+func plain_safe(s: view[]u8) -> bool {
+    n := len(s)
+    if n == 0usize { return false }
+    c := s[0usize]
+    letter := (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    if !letter && c != 95u8 && c != 47u8 && c < 128u8 { return false }
+    i := 0usize
+    while i < n {
+        b := s[i]
+        if b >= 128u8 {
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    if needs_escape(r.code) { return false }
+                    i = i + r.len
+                }
+                None => return false
+            }
+            continue
+        }
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 35u8 && s[i - 1usize] == 32u8 { return false }
+        if b == 58u8 && (i + 1usize == n || s[i + 1usize] == 32u8) { return false }
+        i = i + 1usize
+    }
+    if s[n - 1usize] == 32u8 { return false }
+    return !reserved(s)
+}
+
+func reserved(s: view[]u8) -> bool {
+    return same_word(s, "null") || same_word(s, "true") || same_word(s, "false") || same_word(s, "yes") || same_word(s, "no") || same_word(s, "on") || same_word(s, "off") || same_word(s, "y") || same_word(s, "n")
+}
+
+// same_word compares s with a lowercase word, ignoring case.
+func same_word(s: view[]u8, w: view[]u8) -> bool {
+    if len(s) != len(w) { return false }
+    for i in 0usize..len(s) {
+        if (s[i] | 32u8) != w[i] { return false }
+    }
+    return true
+}
+
+// write_quoted writes s, valid UTF-8, in double quotes.
+func write_quoted(s: view[]u8, dst: edit[str.String]) {
+    dst.push(34u8)
+    n := len(s)
+    i := 0usize
+    from := 0usize
+    while i < n {
+        b := s[i]
+        size := 1usize
+        code := u32(b)
+        escaped := b < 32u8 || b == 127u8 || b == 34u8 || b == 92u8
+        if b >= 128u8 {
+            match str.utf8_decode(s, i) {
+                Some(r) => {
+                    size = r.len
+                    code = r.code
+                    escaped = needs_escape(code)
+                }
+                None => { }
+            }
+        }
+        if escaped {
+            dst.push_str(s[from:i])
+            write_escape(code, dst)
+            from = i + size
+        }
+        i = i + size
+    }
+    dst.push_str(s[from:n])
+    dst.push(34u8)
+}
+
+func write_escape(code: u32, dst: edit[str.String]) {
+    dst.push(92u8)
+    letter := 0u8
+    if code == 34u32 || code == 92u32 { letter = u8(code) }
+    if code == 10u32 { letter = 110u8 }
+    if code == 9u32 { letter = 116u8 }
+    if code == 13u32 { letter = 114u8 }
+    if letter != 0u8 {
+        dst.push(letter)
+        return
+    }
+    shift := 12u32
+    if code < 256u32 {
+        dst.push(120u8)
+        shift = 4u32
+    } else {
+        dst.push(117u8)
+    }
+    while true {
+        d := u8((code >> shift) & 15u32)
+        if d < 10u8 { dst.push(48u8 + d) } else { dst.push(55u8 + d) }
+        if shift == 0u32 { return }
+        shift = shift - 4u32
+    }
+}

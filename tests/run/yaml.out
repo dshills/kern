@@ -1,0 +1,122 @@
+---
+null
+---
+name: demo
+empty: null
+list:
+  - a
+  - - b
+    - c
+  - k: v
+    w:
+      - 1
+      - x: "y"
+        z: 2
+      - it's
+none: {}
+nil: []
+---
+lit: |
+  one
+    two
+
+  three
+keep: |+
+  a
+
+strip: a
+indent: "  a\n"
+fold: |
+  a b
+  c
+    d
+  e
+---
+- null
+- null
+- true
+- false
+- "no"
+- 010
+- 0x1F
+- 0o17
+- 1e3
+- .inf
+- "1:30"
+- "true"
+- "12"
+---
+"Aé😀\n\t\\\"\x1B\x00\x85": "\u2028"
+---
+crlf: |
+  a
+  b
+next: 1
+0 0 0
+0 0 -0
+7 7 7
+7 7 7
+255 255 255
+15 15 15
+18446744073709551615 none 18446744073709552000
+none -9223372036854775808 -9223372036854776000
+none none 1.5
+none none 0.5
+none none -1
+none none 1000
+none none -Infinity
+none none NaN
+none none none
+none none none
+none none none
+- null
+- true
+- 18446744073709551615
+- -5
+- 0.1
+- -.inf
+- .nan
+- ""
+- plain text
+- "Yes"
+- "12"
+- "a: b"
+- "a #b"
+- a:b#c
+- |-
+  two
+  lines
+- |+
+  two
+
+  lines
+
+- " two\nlines"
+- "two \nlines"
+- "été\x07\uFEFF"
+|
+  top
+  level
+cannot write: invalid UTF-8
+cannot write: invalid number
+cannot write: duplicate key
+cannot write: key too long
+cannot write: too deep
+line 1, column 4: invalid UTF-8
+line 1, column 4: character not allowed in YAML
+line 1, column 5: syntax error
+line 3, column 3: inconsistent indentation
+line 2, column 1: tab used as indentation
+line 1, column 4: unterminated string or flow collection
+line 1, column 5: invalid escape sequence
+line 3, column 1: duplicate mapping key
+line 1, column 4: anchors are not supported
+line 1, column 4: aliases are not supported
+line 1, column 4: tags are not supported
+line 1, column 1: directives are not supported
+line 2, column 1: multiple documents are not supported
+line 1, column 1: complex mapping keys are not supported
+line 1, column 1: a null, boolean or number key must be quoted
+line 2, column 3: a plain or quoted scalar cannot continue on another line; use a block string
+line 1, column 129: collections nested too deeply
+line 1, column 1: mapping key too long

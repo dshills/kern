@@ -1,0 +1,94 @@
+//! phase: 6
+//! expect: output
+// std/toml: verify helpful location errors (line, column, offset, kind) and
+// strict rejection of invalid TOML 1.0 and TOML 1.1-only syntax.
+module t
+
+import "std/str"
+import "std/toml"
+
+func check_err(label: view[]u8, src: view[]u8) {
+    with r := toml.parse(src) {
+        match r {
+            Ok(doc) => {
+                print_str(label)
+                print_str(": UNEXPECTED OK")
+                println()
+            }
+            Err(e) => {
+                print_str(label)
+                print_str(": offset=")
+                print_u64(u64(e.offset))
+                print_str(" ")
+                msg := e.to_string()
+                print_str(msg.as_view())
+                println()
+            }
+        }
+    }
+}
+
+func main() -> i32 {
+    check_err("dup_key", "a = 1\na = 2\n")
+    check_err("reopen_table", "[a]\nx = 1\n[a]\ny = 2\n")
+    check_err("dotted_then_header", "a.b = 1\n[a]\nc = 2\n")
+    check_err("explicit_then_dotted", "[a.b]\nc = 1\n[a]\nb.d = 2\n")
+    check_err("inline_immutable", "a = { b = 1 }\na.c = 2\n")
+    check_err("static_arr_aot", "a = [1]\n[[a]]\n")
+    check_err("toml11_inline_trailing_comma", "a = { b = 1, }\n")
+    check_err("toml11_inline_newline", "a = { b = 1\n}\n")
+    check_err("toml11_esc_e", "a = \"\\e\"\n")
+    check_err("toml11_esc_x", "a = \"\\x41\"\n")
+    check_err("bad_esc_slash", "a = \"\\/\"\n")
+    check_err("surrogate", "a = \"\\uD800\"\n")
+    check_err("leading_zero", "a = 01\n")
+    check_err("signed_hex", "a = -0x1\n")
+    check_err("bad_underscore", "a = 1__2\n")
+    check_err("int_overflow", "a = 9223372036854775808\n")
+    check_err("hex_overflow", "a = 0x8000000000000000\n")
+    check_err("trailing_dot", "a = 1.\n")
+    check_err("leading_dot", "a = .5\n")
+    check_err("bad_date_leap", "a = 2023-02-29\n")
+    check_err("leap_second", "a = 1979-05-27T07:32:60Z\n")
+    check_err("toml11_no_seconds", "a = 07:32\n")
+    check_err("ml_key", "\"\"\"a\"\"\" = 1\n")
+    check_err("unterminated_str", "a = \"hello\n")
+    check_err("two_stmts", "a = 1 b = 2\n")
+
+    // Bare CR in comment and invalid UTF-8
+    bare_cr := str.String.new()
+    bare_cr.push_str("# hi")
+    bare_cr.push(13u8)
+    bare_cr.push_str("x")
+    check_err("bare_cr_comment", bare_cr.as_view())
+
+    bad_utf8 := str.String.new()
+    bad_utf8.push_str("a = \"")
+    bad_utf8.push(255u8)
+    bad_utf8.push_str("\"")
+    check_err("bad_utf8", bad_utf8.as_view())
+
+    // Nesting depth limit (130 nested arrays > max_depth 128)
+    deep := str.String.new()
+    deep.push_str("a = ")
+    var i: usize = 0usize
+    while i < 130usize { deep.push(91u8); i = i + 1usize }
+    i = 0usize
+    while i < 130usize { deep.push(93u8); i = i + 1usize }
+    check_err("too_deep", deep.as_view())
+
+    // The limit counts tables and arrays together
+    deep.clear()
+    deep.push_str("[a.b]\nx = ")
+    for j in 0usize..127usize { deep.push(91u8) }
+    for j in 0usize..127usize { deep.push(93u8) }
+    check_err("too_deep_in_table", deep.as_view())
+    bom := str.String.new()
+    bom.push(239u8)
+    bom.push(187u8)
+    bom.push(191u8)
+    bom.push_str("a = 1\n")
+    check_err("byte_order_mark", bom.as_view())
+
+    return 0i32
+}
