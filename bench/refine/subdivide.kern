@@ -1,0 +1,1546 @@
+// Benchmarks std/refine uniform indexed subdivision on representative open and
+// closed meshes, with and without UVs where supported. Checks shared edge
+// midpoint reuse, topology, capacity bounds, geometry and UVs independently
+// before timing. README.md explains the measurement.
+//
+//     subdivide                the full run (1,280 / 5,120 / 20,480 tris, 21 rounds)
+//     subdivide smoke          a small one (320 tris): checks and storage, no times
+//     subdivide ROUNDS         full sizes with ROUNDS timed rounds (0 gives no times)
+//
+// Everything but the times is deterministic and identical across runs. Any
+// failed check prints an error and exits 1.
+module subdivide
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/mass"
+import "std/math"
+import "std/mesh"
+import "std/refine"
+import "std/revolve"
+import "std/scene"
+import "std/sort"
+import "std/str"
+
+const bytes_vertex: u64 = 24u64
+const bytes_uv: u64 = 8u64
+const bytes_index: u64 = 4u64
+const bytes_side: u64 = 12u64
+const no_midpoint: u32 = 4294967295u32
+
+// ---- mesh definitions ----
+
+union Family {
+    Icosphere  // closed, seamless, no UVs
+    RevolveSolid  // closed, band creases + UV seam, UVs
+    WavePatch  // open, smooth manifold grid, UVs
+    RevolveBowl  // open, band creases + UV seam, UVs
+}
+
+struct Mesh nocopy {
+    family: Family
+    vertices: Vec[scene.Vertex]
+    uvs: Vec[scene.Vec2]
+    indices: Vec[u32]
+    has_uvs: bool
+    is_closed: bool
+    revolve_bands: usize
+    revolve_segments: usize
+    expected_tris: usize
+    expected_edges: usize
+    expected_shared: usize
+    expected_boundary: usize
+}
+
+struct Buffers nocopy {
+    work: Vec[refine.Side]
+    results: Vec[scene.Vertex]
+    refined: Vec[u32]
+    result_uvs: Vec[scene.Vec2]
+}
+
+func print_family_name(f: Family) {
+    match f {
+        Icosphere => print_str("icosphere")
+        RevolveSolid => print_str("revolve solid")
+        WavePatch => print_str("wave patch")
+        RevolveBowl => print_str("revolve bowl")
+    }
+}
+
+func blank_vertex() -> scene.Vertex {
+    return scene.vertex(scene.uniform(0.0f32), scene.xyz(0.0f32, 0.0f32, 1.0f32))
+}
+
+func blank_side() -> refine.Side {
+    return refine.Side { a: 0u32, b: 0u32, corner: 0u32 }
+}
+
+func blank_uv() -> scene.Vec2 {
+    return scene.vec2(0.0f32, 0.0f32)
+}
+
+func make_icosphere(level: u32) -> Option[Mesh] {
+    match icosphere.measure(level) {
+        Ok(size) => {
+            var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var indices: Vec[u32] = Vec[u32].new()
+            var coarse: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var coarse_indices: Vec[u32] = Vec[u32].new()
+            var work: Vec[refine.Side] = Vec[refine.Side].new()
+            for i in 0usize..size.vertices { vertices.push(blank_vertex()) }
+            for i in 0usize..size.indices { indices.push(0u32) }
+            for i in 0usize..size.coarse_vertices { coarse.push(blank_vertex()) }
+            for i in 0usize..size.coarse_indices {
+                coarse_indices.push(0u32)
+                work.push(blank_side())
+            }
+            match icosphere.build(level, 1.0f32, vertices.as_edit(), indices.as_edit(), coarse.as_edit(), coarse_indices.as_edit(), work.as_edit()) {
+                Ok(made) => {
+                    if made != size { return None }
+                    tris := size.indices / 3usize
+                    edges := size.indices / 2usize
+                    return Some(Mesh {
+                        family: Family.Icosphere,
+                        vertices: vertices,
+                        uvs: Vec[scene.Vec2].new(),
+                        indices: indices,
+                        has_uvs: false,
+                        is_closed: true,
+                        revolve_bands: 0usize,
+                        revolve_segments: 0usize,
+                        expected_tris: tris,
+                        expected_edges: edges,
+                        expected_shared: edges,
+                        expected_boundary: 0usize,
+                    })
+                }
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+func make_revolve_mesh(family: Family, profile: view[]linalg.Vec2, segments: usize, ring: bool, crease: f64, is_closed: bool) -> Option[Mesh] {
+    surface := revolve.Surface { segments: segments, ring: ring, crease: crease, tile: linalg.vec2(1.0f64, 1.0f64) }
+    match revolve.size(profile, surface) {
+        Ok(size) => {
+            var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+            var indices: Vec[u32] = Vec[u32].new()
+            for i in 0usize..size.vertices {
+                vertices.push(blank_vertex())
+                uvs.push(blank_uv())
+            }
+            for i in 0usize..size.indices { indices.push(0u32) }
+            match revolve.revolve_into(profile, surface, vertices.as_edit(), uvs.as_edit(), indices.as_edit()) {
+                Ok(made) => {
+                    if made.vertices != size.vertices || made.indices != size.indices { return None }
+                    var bands: usize = len(profile) - 1usize
+                    if ring { bands = len(profile) }
+                    tris := 2usize * bands * segments
+                    edges := bands * (4usize * segments + 1usize)
+                    shared := bands * (2usize * segments - 1usize)
+                    boundary := bands * (2usize * segments + 2usize)
+                    return Some(Mesh {
+                        family: family,
+                        vertices: vertices,
+                        uvs: uvs,
+                        indices: indices,
+                        has_uvs: true,
+                        is_closed: is_closed,
+                        revolve_bands: bands,
+                        revolve_segments: segments,
+                        expected_tris: tris,
+                        expected_edges: edges,
+                        expected_shared: shared,
+                        expected_boundary: boundary,
+                    })
+                }
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// 10-corner closed flanged spool with bore and shoulders; no corner on the axis.
+func make_revolve_solid(segments: usize) -> Option[Mesh] {
+    profile := [
+        linalg.vec2(0.50f64, 0.00f64),
+        linalg.vec2(1.20f64, 0.00f64),
+        linalg.vec2(1.20f64, 0.25f64),
+        linalg.vec2(0.90f64, 0.35f64),
+        linalg.vec2(0.90f64, 0.85f64),
+        linalg.vec2(1.10f64, 1.00f64),
+        linalg.vec2(1.10f64, 1.25f64),
+        linalg.vec2(0.50f64, 1.25f64),
+        linalg.vec2(0.45f64, 0.90f64),
+        linalg.vec2(0.45f64, 0.30f64)
+    ]
+    return make_revolve_mesh(Family.RevolveSolid, profile, segments, true, 0.6f64, true)
+}
+
+// 9-corner open curved vessel (8 bands) with open top and bottom rims.
+func make_revolve_bowl(segments: usize) -> Option[Mesh] {
+    profile := [
+        linalg.vec2(0.55f64, 0.00f64),
+        linalg.vec2(0.72f64, 0.14f64),
+        linalg.vec2(0.92f64, 0.34f64),
+        linalg.vec2(1.06f64, 0.58f64),
+        linalg.vec2(1.12f64, 0.84f64),
+        linalg.vec2(1.08f64, 1.10f64),
+        linalg.vec2(0.96f64, 1.32f64),
+        linalg.vec2(0.86f64, 1.50f64),
+        linalg.vec2(0.98f64, 1.66f64)
+    ]
+    return make_revolve_mesh(Family.RevolveBowl, profile, segments, false, 0.4f64, false)
+}
+
+// Smooth open curved heightfield on [-1, 1]^2 with analytic unit normals and UVs.
+func make_wave_patch(rows: usize, cols: usize) -> Mesh {
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+    var indices: Vec[u32] = Vec[u32].new()
+    stride := cols + 1usize
+    for r in 0usize..rows + 1usize {
+        v := f64(r) / f64(rows)
+        z := 2.0f64 * v - 1.0f64
+        pz := linalg.sin_cos(math.pi * z)
+        for c in 0usize..cols + 1usize {
+            u := f64(c) / f64(cols)
+            x := 2.0f64 * u - 1.0f64
+            px := linalg.sin_cos(math.pi * x)
+            p2x := linalg.sin_cos(2.0f64 * math.pi * x)
+            y := 0.25f64 * px.sin * pz.cos + 0.08f64 * p2x.cos
+            dydx := 0.25f64 * math.pi * px.cos * pz.cos - 0.16f64 * math.pi * p2x.sin
+            dydz := 0.0f64 - 0.25f64 * math.pi * px.sin * pz.sin
+            nx := 0.0f64 - dydx
+            ny := 1.0f64
+            nz := 0.0f64 - dydz
+            inv := 1.0f64 / sqrt(nx * nx + ny * ny + nz * nz)
+            pos := scene.xyz(f32(x), f32(y), f32(z))
+            nrm := scene.xyz(f32(nx * inv), f32(ny * inv), f32(nz * inv))
+            vertices.push(scene.vertex(pos, nrm))
+            uvs.push(scene.vec2(f32(u), f32(v)))
+        }
+    }
+    for r in 0usize..rows {
+        for c in 0usize..cols {
+            p00 := u32(r * stride + c)
+            p10 := p00 + 1u32
+            p01 := u32((r + 1usize) * stride + c)
+            p11 := p01 + 1u32
+            // Counter-clockwise seen from +Y, sharing diagonal (p00, p11) in opposite directions.
+            indices.push(p00)
+            indices.push(p01)
+            indices.push(p11)
+            indices.push(p00)
+            indices.push(p11)
+            indices.push(p10)
+        }
+    }
+    quads := rows * cols
+    tris := 2usize * quads
+    boundary := 2usize * (rows + cols)
+    edges := 3usize * quads + rows + cols
+    shared := 3usize * quads - rows - cols
+    return Mesh {
+        family: Family.WavePatch,
+        vertices: vertices,
+        uvs: uvs,
+        indices: indices,
+        has_uvs: true,
+        is_closed: false,
+        revolve_bands: 0usize,
+        revolve_segments: 0usize,
+        expected_tris: tris,
+        expected_edges: edges,
+        expected_shared: shared,
+        expected_boundary: boundary,
+    }
+}
+
+// tier: 0 = 80 tris (test), 1 = 320 tris (smoke), 2 = 1,280, 3 = 5,120, 4 = 20,480.
+func make_mesh(family: Family, tier: usize) -> Option[Mesh] {
+    match family {
+        Icosphere => return make_icosphere(u32(tier + 1usize))
+        RevolveSolid => {
+            segs := [4usize, 16usize, 64usize, 256usize, 1024usize]
+            return make_revolve_solid(segs[tier])
+        }
+        WavePatch => {
+            rows := [5usize, 10usize, 20usize, 40usize, 80usize]
+            cols := [8usize, 16usize, 32usize, 64usize, 128usize]
+            return Some(make_wave_patch(rows[tier], cols[tier]))
+        }
+        RevolveBowl => {
+            segs := [5usize, 20usize, 80usize, 320usize, 1280usize]
+            return make_revolve_bowl(segs[tier])
+        }
+    }
+}
+
+func make_buffers(m: view[Mesh], size: refine.Size) -> Buffers {
+    var work: Vec[refine.Side] = Vec[refine.Side].new()
+    var results: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    var refined: Vec[u32] = Vec[u32].new()
+    var result_uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+    for i in 0usize..m.indices.len() { work.push(blank_side()) }
+    for i in 0usize..size.vertices { results.push(blank_vertex()) }
+    for i in 0usize..size.indices { refined.push(0u32) }
+    if m.has_uvs {
+        for i in 0usize..size.vertices { result_uvs.push(blank_uv()) }
+    }
+    return Buffers { work: work, results: results, refined: refined, result_uvs: result_uvs }
+}
+
+// ---- independent edge hash table (shares no code with std/refine) ----
+
+struct EdgeSlot {
+    key: u64  // (lo << 32) | hi; 0 is empty because lo < hi implies hi >= 1
+    uses: u32
+    midpoint: u32
+    checked_uses: u32
+}
+
+struct EdgeTable nocopy {
+    slots: Vec[EdgeSlot]
+    mask: usize
+    distinct: usize
+    shared: usize
+    boundary: usize
+    non_manifold: usize
+}
+
+func edge_key(a: u32, b: u32) -> u64 {
+    if a < b { return (u64(a) << 32u32) | u64(b) }
+    return (u64(b) << 32u32) | u64(a)
+}
+
+func hash_key(k: u64) -> usize {
+    x := k ^ (k >> 30u32)
+    x = wrapping_mul(x, 13787848793156543929u64)
+    x = x ^ (x >> 27u32)
+    x = wrapping_mul(x, 10723151780598845931u64)
+    x = x ^ (x >> 31u32)
+    return usize(x)
+}
+
+func next_pow2(n: usize) -> usize {
+    p := 16usize
+    while p < n { p = p * 2usize }
+    return p
+}
+
+func new_edge_table(min_entries: usize) -> EdgeTable {
+    cap := next_pow2(min_entries * 2usize + 8usize)
+    var slots: Vec[EdgeSlot] = Vec[EdgeSlot].new()
+    empty := EdgeSlot { key: 0u64, uses: 0u32, midpoint: no_midpoint, checked_uses: 0u32 }
+    for i in 0usize..cap { slots.push(empty) }
+    return EdgeTable { slots: slots, mask: cap - 1usize, distinct: 0usize, shared: 0usize, boundary: 0usize, non_manifold: 0usize }
+}
+
+func edge_insert(t: edit[EdgeTable], a: u32, b: u32) -> bool {
+    if a == b { return false }
+    k := edge_key(a, b)
+    idx := hash_key(k) & t.mask
+    while true {
+        slot := t.slots.as_view()[idx]
+        if slot.key == 0u64 {
+            t.slots.as_edit()[idx] = EdgeSlot { key: k, uses: 1u32, midpoint: no_midpoint, checked_uses: 0u32 }
+            t.distinct = t.distinct + 1usize
+            return true
+        }
+        if slot.key == k {
+            t.slots.as_edit()[idx].uses = slot.uses + 1u32
+            return true
+        }
+        idx = (idx + 1usize) & t.mask
+    }
+    return false
+}
+
+func edge_find(t: view[EdgeTable], a: u32, b: u32) -> Option[usize] {
+    if a == b { return None }
+    k := edge_key(a, b)
+    idx := hash_key(k) & t.mask
+    while true {
+        slot := t.slots.as_view()[idx]
+        if slot.key == 0u64 { return None }
+        if slot.key == k { return Some(idx) }
+        idx = (idx + 1usize) & t.mask
+    }
+    return None
+}
+
+func build_edge_table(indices: view[]u32) -> Option[EdgeTable] {
+    if len(indices) % 3usize != 0usize { return None }
+    tris := len(indices) / 3usize
+    table := new_edge_table(len(indices))
+    for t in 0usize..tris {
+        a := indices[3usize * t]
+        b := indices[3usize * t + 1usize]
+        c := indices[3usize * t + 2usize]
+        if !edge_insert(table, a, b) { return None }
+        if !edge_insert(table, b, c) { return None }
+        if !edge_insert(table, c, a) { return None }
+    }
+    for i in 0usize..table.slots.len() {
+        slot := table.slots.as_view()[i]
+        if slot.key == 0u64 { continue }
+        if slot.uses == 1u32 {
+            table.boundary = table.boundary + 1usize
+        } else if slot.uses == 2u32 {
+            table.shared = table.shared + 1usize
+        } else {
+            table.non_manifold = table.non_manifold + 1usize
+        }
+    }
+    return Some(table)
+}
+
+// ---- deterministic digests (used to verify timed runs outside the clock) ----
+
+func fold_u32(hash: edit[u64], x: u32) {
+    hash = wrapping_mul(hash ^ u64(x), 1099511628211u64)
+}
+
+func fold_f32(hash: edit[u64], x: f32) {
+    // Quantize finite values cleanly into deterministic integer buckets.
+    // All coordinates, unit normals, and UVs are well inside [-100, 100].
+    biased := u64(math.round((f64(x) + 1024.0f64) * 16777216.0f64))
+    fold_u32(hash, u32(biased & 4294967295u64))
+    fold_u32(hash, u32((biased >> 32u32) & 4294967295u64))
+}
+
+func geom_digest(vertices: view[]scene.Vertex, indices: view[]u32) -> u64 {
+    hash := 14695981039346656037u64
+    for i in indices { fold_u32(hash, i) }
+    for v in vertices {
+        fold_f32(hash, v.position.x)
+        fold_f32(hash, v.position.y)
+        fold_f32(hash, v.position.z)
+        fold_f32(hash, v.normal.x)
+        fold_f32(hash, v.normal.y)
+        fold_f32(hash, v.normal.z)
+    }
+    return hash
+}
+
+func uv_digest(geom: u64, uvs: view[]scene.Vec2) -> u64 {
+    hash := geom
+    for uv in uvs {
+        fold_f32(hash, uv.x)
+        fold_f32(hash, uv.y)
+    }
+    return hash
+}
+
+// ---- independent verification before timing ----
+
+struct Checked {
+    in_vertices: usize
+    in_tris: usize
+    in_edges: usize
+    in_shared: usize
+    in_boundary: usize
+    out_vertices: usize
+    out_tris: usize
+    out_edges: usize
+    out_shared: usize
+    out_boundary: usize
+    midpoints: usize
+    reused_edges: usize
+    seam_pairs: usize
+    fallbacks: usize
+    in_area: f64
+    out_area: f64
+    in_volume: f64
+    out_volume: f64
+    digest_geom: u64
+    digest_uv: u64
+}
+
+func fail(msg: view[]u8) -> bool {
+    print_str("error: ")
+    print_str(msg)
+    println()
+    return false
+}
+
+func expected_mid_f32(a: f32, b: f32) -> f32 {
+    return f32((f64(a) + f64(b)) * 0.5f64)
+}
+
+func same_vec3(a: scene.Vec3, b: scene.Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+func same_vertex(a: scene.Vertex, b: scene.Vertex) -> bool {
+    return same_vec3(a.position, b.position) && same_vec3(a.normal, b.normal)
+}
+
+func same_vec2(a: scene.Vec2, b: scene.Vec2) -> bool {
+    return a.x == b.x && a.y == b.y
+}
+
+func tri_area_vec(a: scene.Vec3, b: scene.Vec3, c: scene.Vec3) -> geometry.Vec3 {
+    pa := geometry.vec3(f64(a.x), f64(a.y), f64(a.z))
+    pb := geometry.vec3(f64(b.x), f64(b.y), f64(b.z))
+    pc := geometry.vec3(f64(c.x), f64(c.y), f64(c.z))
+    return pb.subtract(pa).cross(pc.subtract(pa)).scale(0.5f64)
+}
+
+func uv_signed_area(a: scene.Vec2, b: scene.Vec2, c: scene.Vec2) -> f64 {
+    abx := f64(b.x) - f64(a.x)
+    aby := f64(b.y) - f64(a.y)
+    acx := f64(c.x) - f64(a.x)
+    acy := f64(c.y) - f64(a.y)
+    return 0.5f64 * (abx * acy - aby * acx)
+}
+
+func check_normal_midpoint(a: scene.Vec3, b: scene.Vec3, got: scene.Vec3) -> bool {
+    if !scene.unit(got) { return false }
+    na := geometry.vec3(f64(a.x), f64(a.y), f64(a.z))
+    nb := geometry.vec3(f64(b.x), f64(b.y), f64(b.z))
+    ng := geometry.vec3(f64(got.x), f64(got.y), f64(got.z))
+    if math.abs(ng.length() - 1.0f64) > 0.0001f64 { return false }
+    sum := na.add(nb)
+    len_sum := sum.length()
+    if len_sum > mesh.flat {
+        want := sum.over(len_sum)
+        if ng.subtract(want).length() > 0.00001f64 { return false }
+    } else {
+        if ng.subtract(na).length() > 0.00001f64 { return false }
+    }
+    return true
+}
+
+func check_edge_midpoint_reuse(table: edit[EdgeTable], a: u32, b: u32, mid: u32, vertices: view[]scene.Vertex, results: view[]scene.Vertex, in_count: usize, out_count: usize) -> bool {
+    if usize(mid) < in_count || usize(mid) >= out_count { return false }
+    // Verify the midpoint vertex position directly from its endpoint positions.
+    pa := vertices[usize(a)].position
+    pb := vertices[usize(b)].position
+    want_pos := scene.xyz(expected_mid_f32(pa.x, pb.x), expected_mid_f32(pa.y, pb.y), expected_mid_f32(pa.z, pb.z))
+    if !same_vec3(results[usize(mid)].position, want_pos) { return false }
+    match edge_find(table, a, b) {
+        Some(slot_idx) => {
+            slot := table.slots.as_view()[slot_idx]
+            if slot.midpoint == no_midpoint {
+                table.slots.as_edit()[slot_idx].midpoint = mid
+            } else if slot.midpoint != mid {
+                // Shared edge was NOT reused!
+                return false
+            }
+            table.slots.as_edit()[slot_idx].checked_uses = slot.checked_uses + 1u32
+            return true
+        }
+        None => return false
+    }
+}
+
+func check_revolve_seams(m: view[Mesh], table: view[EdgeTable], results: view[]scene.Vertex) -> Option[usize] {
+    if m.revolve_bands == 0usize { return Some(0usize) }
+    pairs := 0usize
+    stride := 2usize * (m.revolve_segments + 1usize)
+    // 1. Wrap seam on every band: segment 0 edge (first, first+1) vs segment S edge (first+2S, first+2S+1).
+    for band in 0usize..m.revolve_bands {
+        first := band * stride
+        a0 := u32(first)
+        b0 := u32(first + 1usize)
+        a1 := u32(first + 2usize * m.revolve_segments)
+        b1 := u32(first + 2usize * m.revolve_segments + 1usize)
+        match edge_find(table, a0, b0) {
+            Some(i0) => {
+                match edge_find(table, a1, b1) {
+                    Some(i1) => {
+                        m0 := table.slots.as_view()[i0].midpoint
+                        m1 := table.slots.as_view()[i1].midpoint
+                        // Distinct vertex indices, identical 3D positions -> seam preserved without crack.
+                        if m0 == m1 || m0 == no_midpoint || m1 == no_midpoint { return None }
+                        if !same_vec3(results[usize(m0)].position, results[usize(m1)].position) { return None }
+                        pairs = pairs + 1usize
+                    }
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    // 2. Band-to-band crease edges: top of band k meets bottom of band k+1 (and wraps for closed ring).
+    joins := m.revolve_bands - 1usize
+    if m.is_closed { joins = m.revolve_bands }
+    for band in 0usize..joins {
+        next_band := (band + 1usize) % m.revolve_bands
+        first := band * stride
+        next_first := next_band * stride
+        for s in 0usize..m.revolve_segments {
+            top0 := u32(first + 2usize * s + 1usize)
+            top1 := u32(first + 2usize * (s + 1usize) + 1usize)
+            bot0 := u32(next_first + 2usize * s)
+            bot1 := u32(next_first + 2usize * (s + 1usize))
+            match edge_find(table, top0, top1) {
+                Some(i0) => {
+                    match edge_find(table, bot0, bot1) {
+                        Some(i1) => {
+                            m0 := table.slots.as_view()[i0].midpoint
+                            m1 := table.slots.as_view()[i1].midpoint
+                            if m0 == m1 || m0 == no_midpoint || m1 == no_midpoint { return None }
+                            if !same_vec3(results[usize(m0)].position, results[usize(m1)].position) { return None }
+                            pairs = pairs + 1usize
+                        }
+                        None => return None
+                    }
+                }
+                None => return None
+            }
+        }
+    }
+    return Some(pairs)
+}
+
+// verify_output checks an already-computed subdivision output independently.
+// Exposed separately so unit tests can inject faults and verify rejection.
+func verify_output(m: view[Mesh], size: refine.Size, report: refine.Report, results: view[]scene.Vertex, refined: view[]u32, work: view[]refine.Side, result_uvs: view[]scene.Vec2, check_expected_counts: bool) -> Option[Checked] {
+    in_v := m.vertices.len()
+    in_n := m.indices.len()
+    if in_n % 3usize != 0usize {
+        fail("input index count is not a multiple of 3")
+        return None
+    }
+    in_tris := in_n / 3usize
+    if check_expected_counts && in_tris != m.expected_tris {
+        fail("input triangle count differs from expected formula")
+        return None
+    }
+
+    // 1. Independently hash input edges without std/refine.
+    var in_edges: EdgeTable = new_edge_table(1usize)
+    match build_edge_table(m.indices.as_view()) {
+        Some(t) => in_edges = t
+        None => {
+            fail("failed to build independent input edge table")
+            return None
+        }
+    }
+    if in_edges.non_manifold != 0usize {
+        fail("input mesh has non-manifold edges")
+        return None
+    }
+    if check_expected_counts {
+        if in_edges.distinct != m.expected_edges || in_edges.shared != m.expected_shared || in_edges.boundary != m.expected_boundary {
+            fail("input edge counts differ from independent topology formula")
+            return None
+        }
+    }
+
+    // 2. Check reported counts against independent edge table.
+    if size.midpoints != in_edges.distinct || size.vertices != in_v + in_edges.distinct || size.indices != 4usize * in_n {
+        fail("refine size disagrees with independent edge and triangle counts")
+        return None
+    }
+    if report.size != size {
+        fail("subdivide report size disagrees with measure")
+        return None
+    }
+    if len(results) < size.vertices || len(refined) < size.indices || len(work) < size.midpoints {
+        fail("output buffers shorter than reported size")
+        return None
+    }
+    if m.has_uvs && len(result_uvs) < size.vertices {
+        fail("UV output buffer shorter than reported vertex count")
+        return None
+    }
+
+    // 3. Verify original vertices (and UVs) are copied intact.
+    for i in 0usize..in_v {
+        if !same_vertex(results[i], m.vertices.as_view()[i]) {
+            fail("original vertex modified by subdivide")
+            return None
+        }
+    }
+    if m.has_uvs {
+        for i in 0usize..in_v {
+            if !same_vec2(result_uvs[i], m.uvs.as_view()[i]) {
+                fail("original UV modified by subdivide_uvs")
+                return None
+            }
+        }
+    }
+
+    // 4. Verify work[0..midpoints] lists strictly increasing input edges, and
+    //    check every midpoint's position, unit normal and UV.
+    for k in 0usize..size.midpoints {
+        s := work[k]
+        if !(s.a < s.b) || usize(s.b) >= in_v {
+            fail("invalid midpoint edge endpoints in work")
+            return None
+        }
+        if k > 0usize {
+            prev := work[k - 1usize]
+            if prev.a > s.a || (prev.a == s.a && prev.b >= s.b) {
+                fail("midpoint edge list in work is not strictly ordered")
+                return None
+            }
+        }
+        match edge_find(in_edges, s.a, s.b) {
+            Some(idx) => {}
+            None => {
+                fail("work lists an edge not present in input mesh")
+                return None
+            }
+        }
+        va := m.vertices.as_view()[usize(s.a)]
+        vb := m.vertices.as_view()[usize(s.b)]
+        got := results[in_v + k]
+        want_pos := scene.xyz(expected_mid_f32(va.position.x, vb.position.x), expected_mid_f32(va.position.y, vb.position.y), expected_mid_f32(va.position.z, vb.position.z))
+        if !same_vec3(got.position, want_pos) {
+            fail("midpoint position disagrees with f64 average")
+            return None
+        }
+        if !check_normal_midpoint(va.normal, vb.normal, got.normal) {
+            fail("midpoint normal disagrees with unit sum of endpoint normals")
+            return None
+        }
+        if m.has_uvs {
+            ua := m.uvs.as_view()[usize(s.a)]
+            ub := m.uvs.as_view()[usize(s.b)]
+            want_uv := scene.vec2(expected_mid_f32(ua.x, ub.x), expected_mid_f32(ua.y, ub.y))
+            if !same_vec2(result_uvs[in_v + k], want_uv) {
+                fail("midpoint UV disagrees with f64 average")
+                return None
+            }
+        }
+    }
+
+    // 5. Independently verify triangle splitting, shared edge midpoint reuse,
+    //    winding, and per-triangle 1/4 area invariance directly from refined[].
+    for t in 0usize..in_tris {
+        a := m.indices.as_view()[3usize * t]
+        b := m.indices.as_view()[3usize * t + 1usize]
+        c := m.indices.as_view()[3usize * t + 2usize]
+        base := 12usize * t
+        // Expected 4 child triangles: (a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca).
+        if refined[base] != a || refined[base + 4usize] != b || refined[base + 8usize] != c {
+            fail("corner vertex misplaced in refined triangles")
+            return None
+        }
+        ab := refined[base + 9usize]
+        bc := refined[base + 10usize]
+        ca := refined[base + 11usize]
+        if refined[base + 1usize] != ab || refined[base + 2usize] != ca || refined[base + 3usize] != ab || refined[base + 5usize] != bc || refined[base + 6usize] != ca || refined[base + 7usize] != bc {
+            fail("child triangle midpoint indices inconsistent within parent triangle")
+            return None
+        }
+        if !check_edge_midpoint_reuse(in_edges, a, b, ab, m.vertices.as_view(), results, in_v, size.vertices) {
+            fail("shared edge midpoint reuse failed on edge ab")
+            return None
+        }
+        if !check_edge_midpoint_reuse(in_edges, b, c, bc, m.vertices.as_view(), results, in_v, size.vertices) {
+            fail("shared edge midpoint reuse failed on edge bc")
+            return None
+        }
+        if !check_edge_midpoint_reuse(in_edges, c, a, ca, m.vertices.as_view(), results, in_v, size.vertices) {
+            fail("shared edge midpoint reuse failed on edge ca")
+            return None
+        }
+
+        // Per-triangle area vector and winding check.
+        pa := m.vertices.as_view()[usize(a)].position
+        pb := m.vertices.as_view()[usize(b)].position
+        pc := m.vertices.as_view()[usize(c)].position
+        parent_vec := tri_area_vec(pa, pb, pc)
+        parent_area := parent_vec.length()
+        if !(parent_area > 0.0f64) {
+            fail("unexpected degenerate input triangle")
+            return None
+        }
+        sum_vec := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+        for sub in 0usize..4usize {
+            i0 := usize(refined[base + 3usize * sub])
+            i1 := usize(refined[base + 3usize * sub + 1usize])
+            i2 := usize(refined[base + 3usize * sub + 2usize])
+            child_vec := tri_area_vec(results[i0].position, results[i1].position, results[i2].position)
+            child_area := child_vec.length()
+            // Must preserve winding and have 1/4 the parent's area within f32 rounding.
+            if !(child_vec.dot(parent_vec) > 0.0f64) {
+                fail("child triangle reversed winding")
+                return None
+            }
+            if math.abs(child_area - 0.25f64 * parent_area) > 0.0005f64 * parent_area + 0.000001f64 {
+                fail("child triangle area differs from 1/4 of parent")
+                return None
+            }
+            sum_vec = sum_vec.add(child_vec)
+        }
+        if sum_vec.subtract(parent_vec).length() > 0.001f64 * parent_area + 0.000002f64 {
+            fail("sum of child triangle area vectors disagrees with parent")
+            return None
+        }
+
+        if m.has_uvs {
+            ua := m.uvs.as_view()[usize(a)]
+            ub := m.uvs.as_view()[usize(b)]
+            uc := m.uvs.as_view()[usize(c)]
+            parent_uv := uv_signed_area(ua, ub, uc)
+            for sub in 0usize..4usize {
+                i0 := usize(refined[base + 3usize * sub])
+                i1 := usize(refined[base + 3usize * sub + 1usize])
+                i2 := usize(refined[base + 3usize * sub + 2usize])
+                child_uv := uv_signed_area(result_uvs[i0], result_uvs[i1], result_uvs[i2])
+                if math.abs(child_uv - 0.25f64 * parent_uv) > 0.0005f64 * math.abs(parent_uv) + 0.000001f64 {
+                    fail("child UV triangle signed area differs from 1/4 of parent")
+                    return None
+                }
+            }
+        }
+    }
+
+    // 6. Verify every input edge was matched the exact number of times and
+    //    every midpoint vertex index in [in_v, in_v + midpoints) was used once per edge.
+    var mid_seen: Vec[u32] = Vec[u32].new()
+    for k in 0usize..size.midpoints { mid_seen.push(0u32) }
+    reused_edges := 0usize
+    for i in 0usize..in_edges.slots.len() {
+        slot := in_edges.slots.as_view()[i]
+        if slot.key == 0u64 { continue }
+        if slot.midpoint == no_midpoint || slot.checked_uses != slot.uses {
+            fail("edge midpoint usage count disagrees with input incidence")
+            return None
+        }
+        mid_k := usize(slot.midpoint) - in_v
+        if mid_seen.as_view()[mid_k] != 0u32 {
+            fail("two distinct input edges mapped to the same midpoint vertex")
+            return None
+        }
+        mid_seen.as_edit()[mid_k] = slot.checked_uses
+        if slot.uses == 2u32 { reused_edges = reused_edges + 1usize }
+    }
+    for k in 0usize..size.midpoints {
+        if mid_seen.as_view()[k] == 0u32 {
+            fail("orphan midpoint vertex never referenced by refined triangles")
+            return None
+        }
+    }
+    if reused_edges != in_edges.shared {
+        fail("reused shared edge count disagrees with input shared edges")
+        return None
+    }
+
+    // 7. Independently verify the output mesh's own edge topology.
+    var out_edges: EdgeTable = new_edge_table(1usize)
+    match build_edge_table(refined[0usize:size.indices]) {
+        Some(t) => out_edges = t
+        None => {
+            fail("failed to build independent output edge table")
+            return None
+        }
+    }
+    if out_edges.non_manifold != 0usize {
+        fail("refined mesh has non-manifold edges")
+        return None
+    }
+    want_out_edges := 2usize * in_edges.distinct + 3usize * in_tris
+    want_out_shared := 2usize * in_edges.shared + 3usize * in_tris
+    want_out_boundary := 2usize * in_edges.boundary
+    if out_edges.distinct != want_out_edges || out_edges.shared != want_out_shared || out_edges.boundary != want_out_boundary {
+        fail("refined mesh edge topology disagrees with subdivision invariants")
+        return None
+    }
+
+    // 8. Check seam/crease midpoint coincidence on revolved meshes.
+    seam_pairs := 0usize
+    match check_revolve_seams(m, in_edges, results) {
+        Some(p) => seam_pairs = p
+        None => {
+            fail("seam midpoint coincidence check failed")
+            return None
+        }
+    }
+
+    // 9. Global area and (for closed meshes) volume preservation via std/mass.
+    in_area := 0.0f64
+    out_area := 0.0f64
+    in_vol := 0.0f64
+    out_vol := 0.0f64
+    match mass.measure(m.vertices.as_view(), m.indices.as_view()) {
+        Ok(im) => {
+            in_area = im.area
+            in_vol = im.volume
+        }
+        Err(e) => {
+            fail("mass.measure failed on input mesh")
+            return None
+        }
+    }
+    match mass.measure(results[0usize:size.vertices], refined[0usize:size.indices]) {
+        Ok(om) => {
+            out_area = om.area
+            out_vol = om.volume
+        }
+        Err(e) => {
+            fail("mass.measure failed on refined mesh")
+            return None
+        }
+    }
+    if !(in_area > 0.0f64) || math.abs(out_area - in_area) > 0.00001f64 * in_area {
+        fail("refined surface area differs from input surface area")
+        return None
+    }
+    if m.is_closed {
+        if !(in_vol > 0.0f64) || !(out_vol > 0.0f64) || math.abs(out_vol - in_vol) > 0.00001f64 * in_vol {
+            fail("refined closed volume differs from input volume")
+            return None
+        }
+    }
+
+    d_geom := geom_digest(results[0usize:size.vertices], refined[0usize:size.indices])
+    d_uv := 0u64
+    if m.has_uvs { d_uv = uv_digest(d_geom, result_uvs[0usize:size.vertices]) }
+
+    return Some(Checked {
+        in_vertices: in_v,
+        in_tris: in_tris,
+        in_edges: in_edges.distinct,
+        in_shared: in_edges.shared,
+        in_boundary: in_edges.boundary,
+        out_vertices: size.vertices,
+        out_tris: 4usize * in_tris,
+        out_edges: out_edges.distinct,
+        out_shared: out_edges.shared,
+        out_boundary: out_edges.boundary,
+        midpoints: size.midpoints,
+        reused_edges: reused_edges,
+        seam_pairs: seam_pairs,
+        fallbacks: report.fallbacks,
+        in_area: in_area,
+        out_area: out_area,
+        in_volume: in_vol,
+        out_volume: out_vol,
+        digest_geom: d_geom,
+        digest_uv: d_uv,
+    })
+}
+
+func is_capacity_err(e: mesh.Error) -> bool {
+    match e {
+        Capacity => return true
+        _ => return false
+    }
+}
+
+// check_tight_capacity verifies every slice reported as exact is minimal:
+// shortening any one by 1 element must be rejected with mesh.Error.Capacity.
+func check_tight_capacity(m: view[Mesh], size: refine.Size, buf: edit[Buffers]) -> bool {
+    // 1. Short work
+    if m.indices.len() > 0usize {
+        match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit(), buf.work.as_edit()[0usize:m.indices.len() - 1usize]) {
+            Ok(r) => return fail("short work slice was accepted")
+            Err(e) => if !is_capacity_err(e) { return fail("short work slice gave wrong error") }
+        }
+    }
+    // 2. Short results
+    if size.vertices > 0usize {
+        match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit()[0usize:size.vertices - 1usize], buf.refined.as_edit(), buf.work.as_edit()) {
+            Ok(r) => return fail("short results slice was accepted")
+            Err(e) => if !is_capacity_err(e) { return fail("short results slice gave wrong error") }
+        }
+    }
+    // 3. Short refined
+    if size.indices > 0usize {
+        match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit()[0usize:size.indices - 1usize], buf.work.as_edit()) {
+            Ok(r) => return fail("short refined slice was accepted")
+            Err(e) => if !is_capacity_err(e) { return fail("short refined slice gave wrong error") }
+        }
+    }
+    // 4. Short result_uvs (after a valid subdivide so work holds valid midpoints)
+    if m.has_uvs && size.vertices > 0usize {
+        match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit(), buf.work.as_edit()) {
+            Ok(r) => {
+                match refine.subdivide_uvs(m.uvs.as_view(), buf.work.as_view()[0usize:r.size.midpoints], buf.result_uvs.as_edit()[0usize:size.vertices - 1usize]) {
+                    Ok(ok) => return fail("short result_uvs slice was accepted")
+                    Err(e) => if !is_capacity_err(e) { return fail("short result_uvs slice gave wrong error") }
+                }
+            }
+            Err(e) => return fail("subdivide failed before UV capacity check")
+        }
+    }
+    return true
+}
+
+func verify_case(m: view[Mesh]) -> Option[Checked] {
+    var measure_work: Vec[refine.Side] = Vec[refine.Side].new()
+    for i in 0usize..m.indices.len() { measure_work.push(blank_side()) }
+    var size: refine.Size = zero()
+    match refine.measure(m.vertices.len(), m.indices.as_view(), measure_work.as_edit()) {
+        Ok(s) => size = s
+        Err(e) => {
+            fail("refine.measure returned error")
+            return None
+        }
+    }
+    buf := make_buffers(m, size)
+    if !check_tight_capacity(m, size, buf) { return None }
+    var report: refine.Report = zero()
+    match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit(), buf.work.as_edit()) {
+        Ok(r) => report = r
+        Err(e) => {
+            fail("refine.subdivide returned error")
+            return None
+        }
+    }
+    if report.fallbacks != 0usize {
+        fail("unexpected normal fallback on benchmark mesh")
+        return None
+    }
+    if m.has_uvs {
+        match refine.subdivide_uvs(m.uvs.as_view(), buf.work.as_view()[0usize:report.size.midpoints], buf.result_uvs.as_edit()) {
+            Ok(ok) => {}
+            Err(e) => {
+                fail("refine.subdivide_uvs returned error")
+                return None
+            }
+        }
+    }
+    return verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true)
+}
+
+// ---- timing ----
+
+struct Case nocopy {
+    mesh: Mesh
+    checked: Checked
+    buf: Buffers
+    reps: usize
+    uv_reps: usize
+    measure_ns: Vec[u64]
+    subdivide_ns: Vec[u64]
+    subdivide_uv_ns: Vec[u64]
+    uv_only_ns: Vec[u64]
+}
+
+func reps_for(tris: usize) -> usize {
+    if tris <= 1280usize { return 32usize }
+    if tris <= 5120usize { return 8usize }
+    return 2usize
+}
+
+func poison_buffers(c: edit[Case]) {
+    sentinel_v := scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32))
+    n_res := c.buf.results.len()
+    if n_res > 0usize {
+        c.buf.results.as_edit()[0usize] = sentinel_v
+        c.buf.results.as_edit()[n_res - 1usize] = sentinel_v
+    }
+    n_ref := c.buf.refined.len()
+    if n_ref > 0usize {
+        c.buf.refined.as_edit()[0usize] = no_midpoint
+        c.buf.refined.as_edit()[n_ref - 1usize] = no_midpoint
+    }
+    n_uv := c.buf.result_uvs.len()
+    if n_uv > 0usize {
+        c.buf.result_uvs.as_edit()[0usize] = scene.vec2(-999.0f32, -999.0f32)
+        c.buf.result_uvs.as_edit()[n_uv - 1usize] = scene.vec2(-999.0f32, -999.0f32)
+    }
+}
+
+func time_measure(c: edit[Case], reps: usize) -> Option[u64] {
+    begun := now_ns()
+    var last: refine.Size = zero()
+    for r in 0usize..reps {
+        match refine.measure(c.mesh.vertices.len(), c.mesh.indices.as_view(), c.buf.work.as_edit()) {
+            Ok(s) => last = s
+            Err(e) => {
+                fail("timed refine.measure failed")
+                return None
+            }
+        }
+    }
+    spent := now_ns() - begun
+    if last.midpoints != c.checked.midpoints || last.vertices != c.checked.out_vertices || last.indices != c.checked.out_tris * 3usize {
+        fail("timed refine.measure size mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func time_subdivide(c: edit[Case], reps: usize) -> Option[u64] {
+    poison_buffers(c)
+    begun := now_ns()
+    var last: refine.Report = zero()
+    for r in 0usize..reps {
+        match refine.subdivide(c.mesh.vertices.as_view(), c.mesh.indices.as_view(), c.buf.results.as_edit(), c.buf.refined.as_edit(), c.buf.work.as_edit()) {
+            Ok(rep) => last = rep
+            Err(e) => {
+                fail("timed refine.subdivide failed")
+                return None
+            }
+        }
+    }
+    spent := now_ns() - begun
+    if last.size.vertices != c.checked.out_vertices || last.size.indices != c.checked.out_tris * 3usize || last.fallbacks != c.checked.fallbacks {
+        fail("timed refine.subdivide report mismatch")
+        return None
+    }
+    if geom_digest(c.buf.results.as_view()[0usize:last.size.vertices], c.buf.refined.as_view()[0usize:last.size.indices]) != c.checked.digest_geom {
+        fail("timed refine.subdivide digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func time_subdivide_uv(c: edit[Case], reps: usize) -> Option[u64] {
+    poison_buffers(c)
+    begun := now_ns()
+    var last: refine.Report = zero()
+    for r in 0usize..reps {
+        match refine.subdivide(c.mesh.vertices.as_view(), c.mesh.indices.as_view(), c.buf.results.as_edit(), c.buf.refined.as_edit(), c.buf.work.as_edit()) {
+            Ok(rep) => {
+                last = rep
+                match refine.subdivide_uvs(c.mesh.uvs.as_view(), c.buf.work.as_view()[0usize:rep.size.midpoints], c.buf.result_uvs.as_edit()) {
+                    Ok(ok) => {}
+                    Err(e) => {
+                        fail("timed refine.subdivide_uvs failed")
+                        return None
+                    }
+                }
+            }
+            Err(e) => {
+                fail("timed refine.subdivide (UV path) failed")
+                return None
+            }
+        }
+    }
+    spent := now_ns() - begun
+    if last.size.vertices != c.checked.out_vertices || last.size.indices != c.checked.out_tris * 3usize || last.fallbacks != c.checked.fallbacks {
+        fail("timed refine.subdivide + uvs report mismatch")
+        return None
+    }
+    d := geom_digest(c.buf.results.as_view()[0usize:last.size.vertices], c.buf.refined.as_view()[0usize:last.size.indices])
+    if uv_digest(d, c.buf.result_uvs.as_view()[0usize:last.size.vertices]) != c.checked.digest_uv {
+        fail("timed refine.subdivide + uvs digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func time_uv_only(c: edit[Case], reps: usize) -> Option[u64] {
+    // Prepare work[0..midpoints] and results outside the clock.
+    var midpoints: usize = 0usize
+    match refine.subdivide(c.mesh.vertices.as_view(), c.mesh.indices.as_view(), c.buf.results.as_edit(), c.buf.refined.as_edit(), c.buf.work.as_edit()) {
+        Ok(rep) => midpoints = rep.size.midpoints
+        Err(e) => {
+            fail("setup subdivide before timed subdivide_uvs failed")
+            return None
+        }
+    }
+    n_uv := c.buf.result_uvs.len()
+    if n_uv > 0usize {
+        c.buf.result_uvs.as_edit()[0usize] = scene.vec2(-999.0f32, -999.0f32)
+        c.buf.result_uvs.as_edit()[n_uv - 1usize] = scene.vec2(-999.0f32, -999.0f32)
+    }
+    begun := now_ns()
+    for r in 0usize..reps {
+        match refine.subdivide_uvs(c.mesh.uvs.as_view(), c.buf.work.as_view()[0usize:midpoints], c.buf.result_uvs.as_edit()) {
+            Ok(ok) => {}
+            Err(e) => {
+                fail("timed standalone subdivide_uvs failed")
+                return None
+            }
+        }
+    }
+    spent := now_ns() - begun
+    if uv_digest(c.checked.digest_geom, c.buf.result_uvs.as_view()[0usize:c.checked.out_vertices]) != c.checked.digest_uv {
+        fail("timed standalone subdivide_uvs digest mismatch")
+        return None
+    }
+    return Some(spent)
+}
+
+func run_op(c: edit[Case], op: usize, reps: usize, uv_reps: usize, record: bool) -> bool {
+    if op == 0usize {
+        match time_measure(c, reps) {
+            Some(ns) => if record { c.measure_ns.push(ns) }
+            None => return false
+        }
+        return true
+    }
+    if op == 1usize {
+        match time_subdivide(c, reps) {
+            Some(ns) => if record { c.subdivide_ns.push(ns) }
+            None => return false
+        }
+        return true
+    }
+    if op == 2usize {
+        if c.mesh.has_uvs {
+            match time_subdivide_uv(c, reps) {
+                Some(ns) => if record { c.subdivide_uv_ns.push(ns) }
+                None => return false
+            }
+        }
+        return true
+    }
+    if c.mesh.has_uvs {
+        match time_uv_only(c, uv_reps) {
+            Some(ns) => if record { c.uv_only_ns.push(ns) }
+            None => return false
+        }
+    }
+    return true
+}
+
+func measure_all(cases: edit[Vec[Case]], rounds: usize) -> bool {
+    n := cases.len()
+    // Warmup (and single verification pass when rounds == 0).
+    for i in 0usize..n {
+        for op in 0usize..4usize {
+            if !run_op(cases.as_edit()[i], op, 1usize, 1usize, false) { return false }
+        }
+    }
+    if rounds == 0usize { return true }
+    for round in 0usize..rounds {
+        for turn in 0usize..n {
+            idx := (round + turn) % n
+            reps := cases.as_view()[idx].reps
+            uv_reps := cases.as_view()[idx].uv_reps
+            for step in 0usize..4usize {
+                op := (round + turn + step) % 4usize
+                if !run_op(cases.as_edit()[idx], op, reps, uv_reps, true) { return false }
+            }
+        }
+    }
+    return true
+}
+
+// ---- statistics and formatting ----
+
+func less_u64(a: u64, b: u64) -> bool { return a < b }
+
+func median_per_call(xs: view[]u64, reps: usize) -> f64 {
+    var sorted: Vec[u64] = Vec[u64].new()
+    for x in xs { sorted.push(x) }
+    sort.by(sorted.as_edit(), less_u64)
+    n := sorted.len()
+    med := (f64(sorted.as_view()[(n - 1usize) / 2usize]) + f64(sorted.as_view()[n / 2usize])) / 2.0f64
+    return med / f64(reps)
+}
+
+func min_per_call(xs: view[]u64, reps: usize) -> f64 {
+    best := xs[0usize]
+    for x in xs { if x < best { best = x } }
+    return f64(best) / f64(reps)
+}
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    if x < 0.0f64 {
+        print_str("-")
+        fixed(0.0f64 - x, decimals)
+        return
+    }
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+func print_bytes(b: u64) {
+    if b < 1024u64 {
+        commas(b)
+        print_str(" B")
+    } else if b < 1048576u64 {
+        fixed(f64(b) / 1024.0f64, 1u32)
+        print_str(" KiB")
+    } else {
+        fixed(f64(b) / 1048576.0f64, 2u32)
+        print_str(" MiB")
+    }
+}
+
+func print_duration(ns: f64) {
+    if ns < 1000.0f64 {
+        fixed(ns, 1u32)
+        print_str(" ns")
+    } else if ns < 1000000.0f64 {
+        fixed(ns / 1000.0f64, 1u32)
+        print_str(" µs")
+    } else {
+        fixed(ns / 1000000.0f64, 2u32)
+        print_str(" ms")
+    }
+}
+
+func cell() { print_str(" | ") }
+
+func row_end() {
+    print_str(" |")
+    println()
+}
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+// ---- memory accounting ----
+
+struct Storage {
+    input_geom: u64
+    input_uv: u64
+    scratch: u64
+    exact_geom: u64
+    exact_uv: u64
+    upper_geom: u64
+    upper_uv: u64
+}
+
+func storage_of(m: view[Mesh], c: view[Checked]) -> Storage {
+    in_v := u64(c.in_vertices)
+    in_n := u64(c.in_tris * 3usize)
+    out_v := u64(c.out_vertices)
+    out_n := u64(c.out_tris * 3usize)
+    uv_in := 0u64
+    uv_out := 0u64
+    uv_upper := 0u64
+    if m.has_uvs {
+        uv_in = in_v * bytes_uv
+        uv_out = out_v * bytes_uv
+        uv_upper = (in_v + in_n) * bytes_uv
+    }
+    return Storage {
+        input_geom: in_v * bytes_vertex + in_n * bytes_index,
+        input_uv: in_v * bytes_vertex + in_n * bytes_index + uv_in,
+        scratch: in_n * bytes_side,
+        exact_geom: out_v * bytes_vertex + out_n * bytes_index,
+        exact_uv: out_v * bytes_vertex + out_n * bytes_index + uv_out,
+        upper_geom: (in_v + in_n) * bytes_vertex + out_n * bytes_index,
+        upper_uv: (in_v + in_n) * bytes_vertex + out_n * bytes_index + uv_upper,
+    }
+}
+
+// ---- tables ----
+
+func print_topology_table(cases: view[]Case) {
+    line("### Topology and shared edge reuse")
+    println()
+    line("| Mesh | Kind | UVs | In tris | Out tris | In verts | Out verts | Distinct edges | Shared (2-tri) | Open/seam (1-tri) | Edges / in tri |")
+    line("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        c := cases[i].checked
+        print_str("| ")
+        print_family_name(cases[i].mesh.family)
+        cell()
+        if cases[i].mesh.is_closed { print_str("closed") } else { print_str("open") }
+        cell()
+        if cases[i].mesh.has_uvs { print_str("yes") } else { print_str("no") }
+        cell()
+        commas(u64(c.in_tris))
+        cell()
+        commas(u64(c.out_tris))
+        cell()
+        commas(u64(c.in_vertices))
+        cell()
+        commas(u64(c.out_vertices))
+        cell()
+        commas(u64(c.in_edges))
+        cell()
+        commas(u64(c.reused_edges))
+        cell()
+        commas(u64(c.in_boundary))
+        cell()
+        fixed(f64(c.in_edges) / f64(c.in_tris), 3u32)
+        row_end()
+    }
+    println()
+}
+
+func print_storage_table(cases: view[]Case) {
+    line("### Scratch and output memory")
+    println()
+    line("| Mesh | In tris | Input | Scratch (`work`) | Exact output (no UV) | Exact output (+ UV) | Upper bound (no `measure`) | `measure` saves |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        st := storage_of(cases[i].mesh, cases[i].checked)
+        print_str("| ")
+        print_family_name(cases[i].mesh.family)
+        cell()
+        commas(u64(cases[i].checked.in_tris))
+        cell()
+        if cases[i].mesh.has_uvs { print_bytes(st.input_uv) } else { print_bytes(st.input_geom) }
+        cell()
+        print_bytes(st.scratch)
+        cell()
+        print_bytes(st.exact_geom)
+        cell()
+        if cases[i].mesh.has_uvs { print_bytes(st.exact_uv) } else { print_str("–") }
+        cell()
+        if cases[i].mesh.has_uvs { print_bytes(st.upper_uv) } else { print_bytes(st.upper_geom) }
+        cell()
+        var saved: u64 = st.upper_geom - st.exact_geom
+        if cases[i].mesh.has_uvs { saved = st.upper_uv - st.exact_uv }
+        print_bytes(saved)
+        row_end()
+    }
+    println()
+}
+
+func print_timing_table(cases: view[]Case) {
+    line("### Time (median and fastest per call)")
+    println()
+    line("| Mesh | In tris | `measure` (med) | `subdivide` (med) | `subdivide` (min) | `subdivide + uvs` (med) | `subdivide_uvs` (med) | `uvs` / midpoint | `subdivide` / in tri | `measure` / `subdivide` |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..len(cases) {
+        reps := cases[i].reps
+        uv_reps := cases[i].uv_reps
+        m_med := median_per_call(cases[i].measure_ns.as_view(), reps)
+        s_med := median_per_call(cases[i].subdivide_ns.as_view(), reps)
+        s_min := min_per_call(cases[i].subdivide_ns.as_view(), reps)
+        print_str("| ")
+        print_family_name(cases[i].mesh.family)
+        cell()
+        commas(u64(cases[i].checked.in_tris))
+        cell()
+        print_duration(m_med)
+        cell()
+        print_duration(s_med)
+        cell()
+        print_duration(s_min)
+        cell()
+        if cases[i].mesh.has_uvs {
+            u_med := median_per_call(cases[i].subdivide_uv_ns.as_view(), reps)
+            uv_only := median_per_call(cases[i].uv_only_ns.as_view(), uv_reps)
+            print_duration(u_med)
+            cell()
+            print_duration(uv_only)
+            cell()
+            fixed(uv_only / f64(cases[i].checked.midpoints), 2u32)
+            print_str(" ns")
+        } else {
+            print_str("– | – | –")
+        }
+        cell()
+        fixed(s_med / f64(cases[i].checked.in_tris), 1u32)
+        print_str(" ns")
+        cell()
+        fixed(m_med / s_med, 2u32)
+        print_str("x")
+        row_end()
+    }
+    println()
+}
+
+// ---- main ----
+
+func build_cases(tiers: view[]usize) -> Option[Vec[Case]] {
+    families := [Family.Icosphere, Family.RevolveSolid, Family.WavePatch, Family.RevolveBowl]
+    var cases: Vec[Case] = Vec[Case].new()
+    for f in families {
+        for tier in tiers {
+            match make_mesh(f, tier) {
+                Some(m) => {
+                    match verify_case(m) {
+                        Some(chk) => {
+                            sz := refine.Size { midpoints: chk.midpoints, vertices: chk.out_vertices, indices: chk.out_tris * 3usize }
+                            buf := make_buffers(m, sz)
+                            reps := reps_for(chk.in_tris)
+                            cases.push(Case {
+                                mesh: m,
+                                checked: chk,
+                                buf: buf,
+                                reps: reps,
+                                uv_reps: reps * 8usize,
+                                measure_ns: Vec[u64].new(),
+                                subdivide_ns: Vec[u64].new(),
+                                subdivide_uv_ns: Vec[u64].new(),
+                                uv_only_ns: Vec[u64].new(),
+                            })
+                        }
+                        None => return None
+                    }
+                }
+                None => {
+                    fail("mesh builder failed")
+                    return None
+                }
+            }
+        }
+    }
+    return Some(cases)
+}
+
+func run(tiers: view[]usize, rounds: usize) -> bool {
+    match build_cases(tiers) {
+        Some(cases) => {
+            print_u64(u64(cases.len()))
+            print_str(" meshes checked independently, ")
+            print_u64(u64(rounds))
+            line(" timed rounds.")
+            println()
+            if !measure_all(cases, rounds) { return false }
+            print_topology_table(cases.as_view())
+            print_storage_table(cases.as_view())
+            if rounds > 0usize { print_timing_table(cases.as_view()) }
+            line("Every answer passed.")
+            return true
+        }
+        None => return false
+    }
+}
+
+func usage() -> i32 {
+    line("usage: subdivide [smoke | ROUNDS]")
+    return 2i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    rounds := 21usize
+    smoke := false
+    if args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "smoke") {
+        smoke = true
+        rounds = 0usize
+    } else if args.len() == 2usize {
+        match str.parse_u64(args.as_view()[1usize].as_view()) {
+            Some(n) => if n <= 1000u64 { rounds = usize(n) } else { return usage() }
+            None => return usage()
+        }
+    } else if args.len() != 1usize {
+        return usage()
+    }
+    if smoke {
+        tiers := [1usize]
+        if !run(tiers, 0usize) { return 1i32 }
+        return 0i32
+    }
+    tiers := [2usize, 3usize, 4usize]
+    if !run(tiers, rounds) { return 1i32 }
+    return 0i32
+}

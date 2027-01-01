@@ -1,0 +1,303 @@
+// Tests of subdivide.kern: run with `kern test --human` in bench/refine.
+module subdivide
+import "std/math"
+import "std/mesh"
+import "std/refine"
+import "std/scene"
+
+// small_square makes a 2-triangle unit square with one shared diagonal edge,
+// four boundary edges, unit normals and UVs.
+func small_square() -> Mesh {
+    up := scene.xyz(0.0f32, 0.0f32, 1.0f32)
+    var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    vertices.push(scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), up))
+    vertices.push(scene.vertex(scene.xyz(2.0f32, 0.0f32, 0.0f32), up))
+    vertices.push(scene.vertex(scene.xyz(2.0f32, 2.0f32, 0.0f32), up))
+    vertices.push(scene.vertex(scene.xyz(0.0f32, 2.0f32, 0.0f32), up))
+    var uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+    uvs.push(scene.vec2(0.0f32, 0.0f32))
+    uvs.push(scene.vec2(1.0f32, 0.0f32))
+    uvs.push(scene.vec2(1.0f32, 1.0f32))
+    uvs.push(scene.vec2(0.0f32, 1.0f32))
+    var indices: Vec[u32] = Vec[u32].new()
+    indices.push(0u32)
+    indices.push(1u32)
+    indices.push(2u32)
+    indices.push(0u32)
+    indices.push(2u32)
+    indices.push(3u32)
+    return Mesh {
+        family: Family.WavePatch,
+        vertices: vertices,
+        uvs: uvs,
+        indices: indices,
+        has_uvs: true,
+        is_closed: false,
+        revolve_bands: 0usize,
+        revolve_segments: 0usize,
+        expected_tris: 2usize,
+        expected_edges: 5usize,
+        expected_shared: 1usize,
+        expected_boundary: 4usize,
+    }
+}
+
+func test_all_four_families_verify() {
+    families := [Family.Icosphere, Family.RevolveSolid, Family.WavePatch, Family.RevolveBowl]
+    for f in families {
+        match make_mesh(f, 0usize) {
+            Some(m) => {
+                match verify_case(m) {
+                    Some(chk) => {
+                        expect(chk.in_tris == 80usize)
+                        expect(chk.out_tris == 320usize)
+                        expect(chk.midpoints == m.expected_edges)
+                        expect(chk.out_vertices == m.vertices.len() + m.expected_edges)
+                        expect(chk.reused_edges == m.expected_shared)
+                        expect(chk.fallbacks == 0usize)
+                        expect(chk.in_area > 0.0f64)
+                        expect(math.abs(chk.out_area - chk.in_area) <= 0.00001f64 * chk.in_area)
+                        if m.is_closed {
+                            expect(chk.in_volume > 0.0f64)
+                            expect(math.abs(chk.out_volume - chk.in_volume) <= 0.00001f64 * chk.in_volume)
+                        }
+                    }
+                    None => expect(false)
+                }
+            }
+            None => expect(false)
+        }
+    }
+}
+
+func test_revolve_seam_pair_counts() {
+    match make_mesh(Family.RevolveSolid, 0usize) {
+        Some(m) => {
+            match verify_case(m) {
+                Some(chk) => {
+                    // 10 wrap-seam pairs + 10 bands * 4 segments crease pairs = 50.
+                    expect(chk.seam_pairs == 50usize)
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+    match make_mesh(Family.RevolveBowl, 0usize) {
+        Some(m) => {
+            match verify_case(m) {
+                Some(chk) => {
+                    // 8 wrap-seam pairs + 7 internal band joins * 5 segments = 43.
+                    expect(chk.seam_pairs == 43usize)
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+}
+
+func test_verifier_catches_broken_shared_midpoint_reuse() {
+    m := small_square()
+    size := refine.Size { midpoints: 5usize, vertices: 9usize, indices: 24usize }
+    buf := make_buffers(m, size)
+    var report: refine.Report = zero()
+    match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit(), buf.work.as_edit()) {
+        Ok(r) => report = r
+        Err(e) => expect(false)
+    }
+    match refine.subdivide_uvs(m.uvs.as_view(), buf.work.as_view()[0usize:report.size.midpoints], buf.result_uvs.as_edit()) {
+        Ok(ok) => {}
+        Err(e) => expect(false)
+    }
+    // Baseline passes.
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(chk.reused_edges == 1usize)
+        None => expect(false)
+    }
+
+    // Case A: duplicate the shared diagonal midpoint (vertex 5, midpoint of edge 0-2)
+    // and bump reported counts as a non-reusing subdivider would.
+    var dup_results: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+    for v in buf.results.as_view() { dup_results.push(v) }
+    dup_results.push(buf.results.as_view()[5usize])
+    var dup_uvs: Vec[scene.Vec2] = Vec[scene.Vec2].new()
+    for uv in buf.result_uvs.as_view() { dup_uvs.push(uv) }
+    dup_uvs.push(buf.result_uvs.as_view()[5usize])
+    var dup_refined: Vec[u32] = Vec[u32].new()
+    for idx in buf.refined.as_view() { dup_refined.push(idx) }
+    // Triangle 1 has corners (0, 2, 3), so edge ab is (0, 2) at offsets +1, +3, +9 from base 12.
+    dup_refined.as_edit()[13usize] = 9u32
+    dup_refined.as_edit()[15usize] = 9u32
+    dup_refined.as_edit()[21usize] = 9u32
+    dup_size := refine.Size { midpoints: 6usize, vertices: 10usize, indices: 24usize }
+    dup_rep := refine.Report { size: dup_size, fallbacks: 0usize }
+    match verify_output(m, dup_size, dup_rep, dup_results.as_view(), dup_refined.as_view(), buf.work.as_view(), dup_uvs.as_view(), false) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+
+    // Case B: direct check_edge_midpoint_reuse call where a second triangle uses a
+    // different in-range vertex index at the exact same 3D position -> must fail!
+    match build_edge_table(m.indices.as_view()) {
+        Some(tbl) => {
+            expect(check_edge_midpoint_reuse(tbl, 0u32, 2u32, 5u32, m.vertices.as_view(), dup_results.as_view(), 4usize, 10usize))
+            expect(!check_edge_midpoint_reuse(tbl, 2u32, 0u32, 9u32, m.vertices.as_view(), dup_results.as_view(), 4usize, 10usize))
+        }
+        None => expect(false)
+    }
+}
+
+func test_verifier_catches_geometry_winding_uv_and_count_faults() {
+    m := small_square()
+    size := refine.Size { midpoints: 5usize, vertices: 9usize, indices: 24usize }
+    buf := make_buffers(m, size)
+    var report: refine.Report = zero()
+    match refine.subdivide(m.vertices.as_view(), m.indices.as_view(), buf.results.as_edit(), buf.refined.as_edit(), buf.work.as_edit()) {
+        Ok(r) => report = r
+        Err(e) => expect(false)
+    }
+    match refine.subdivide_uvs(m.uvs.as_view(), buf.work.as_view()[0usize:report.size.midpoints], buf.result_uvs.as_edit()) {
+        Ok(ok) => {}
+        Err(e) => expect(false)
+    }
+
+    // 1. Wrong triangle count in size.
+    bad_size := refine.Size { midpoints: 5usize, vertices: 9usize, indices: 21usize }
+    match verify_output(m, bad_size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+
+    // 2. Flipped winding on one child triangle (swap refined[1] and refined[2]).
+    old1 := buf.refined.as_view()[1usize]
+    old2 := buf.refined.as_view()[2usize]
+    buf.refined.as_edit()[1usize] = old2
+    buf.refined.as_edit()[2usize] = old1
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+    buf.refined.as_edit()[1usize] = old1
+    buf.refined.as_edit()[2usize] = old2
+
+    // 3. Perturbed midpoint position.
+    old_pos := buf.results.as_view()[5usize].position
+    buf.results.as_edit()[5usize].position.x = old_pos.x + 0.01f32
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+    buf.results.as_edit()[5usize].position = old_pos
+
+    // 4. Perturbed midpoint normal.
+    old_nrm := buf.results.as_view()[5usize].normal
+    buf.results.as_edit()[5usize].normal = scene.xyz(1.0f32, 0.0f32, 0.0f32)
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+    buf.results.as_edit()[5usize].normal = old_nrm
+
+    // 5. Perturbed midpoint UV.
+    old_uv := buf.result_uvs.as_view()[5usize]
+    buf.result_uvs.as_edit()[5usize].x = old_uv.x + 0.05f32
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(false)
+        None => expect(true)
+    }
+    buf.result_uvs.as_edit()[5usize] = old_uv
+
+    // Restored output passes again.
+    match verify_output(m, size, report, buf.results.as_view(), buf.refined.as_view(), buf.work.as_view(), buf.result_uvs.as_view(), true) {
+        Some(chk) => expect(chk.out_tris == 8usize)
+        None => expect(false)
+    }
+}
+
+func test_opposite_normal_fallback() {
+    var vertices: [3]scene.Vertex = [
+        scene.vertex(scene.xyz(0.0f32, 0.0f32, 0.0f32), scene.xyz(0.0f32, 0.0f32, 1.0f32)),
+        scene.vertex(scene.xyz(2.0f32, 0.0f32, 0.0f32), scene.xyz(0.0f32, 0.0f32, -1.0f32)),
+        scene.vertex(scene.xyz(0.0f32, 2.0f32, 0.0f32), scene.xyz(0.0f32, 1.0f32, 0.0f32))
+    ]
+    indices := [0u32, 1u32, 2u32]
+    var results: [6]scene.Vertex = zero()
+    var refined: [12]u32 = zero()
+    var work: [3]refine.Side = zero()
+    match refine.subdivide(vertices, indices, results, refined, work) {
+        Ok(rep) => {
+            expect(rep.size.midpoints == 3usize)
+            expect(rep.fallbacks == 1usize)
+            // Edge 0-1 is first in sorted order -> vertex 3 gets end 0's normal (0, 0, 1).
+            expect(same_vec3(results[3usize].normal, scene.xyz(0.0f32, 0.0f32, 1.0f32)))
+        }
+        Err(e) => expect(false)
+    }
+}
+
+func test_storage_accounting() {
+    match make_mesh(Family.Icosphere, 0usize) {
+        Some(m) => {
+            match verify_case(m) {
+                Some(chk) => {
+                    st := storage_of(m, chk)
+                    expect(st.scratch == u64(chk.in_tris * 3usize) * bytes_side)
+                    expect(st.exact_geom == u64(chk.out_vertices) * bytes_vertex + u64(chk.out_tris * 3usize) * bytes_index)
+                    expect(st.exact_uv == st.exact_geom)
+                    expect(st.upper_geom > st.exact_geom)
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+    match make_mesh(Family.WavePatch, 0usize) {
+        Some(m) => {
+            match verify_case(m) {
+                Some(chk) => {
+                    st := storage_of(m, chk)
+                    expect(st.exact_uv - st.exact_geom == u64(chk.out_vertices) * bytes_uv)
+                    expect(st.upper_uv > st.exact_uv)
+                }
+                None => expect(false)
+            }
+        }
+        None => expect(false)
+    }
+}
+
+func test_statistics() {
+    odd := [300u64, 100u64, 500u64]
+    even := [400u64, 100u64, 900u64, 200u64]
+    expect(median_per_call(odd, 10usize) == 30.0f64)
+    expect(median_per_call(even, 10usize) == 30.0f64)
+    expect(min_per_call(even, 10usize) == 10.0f64)
+}
+
+func test_timed_passes_agree() {
+    tiers := [0usize]
+    match build_cases(tiers) {
+        Some(cases) => {
+            expect(cases.len() == 4usize)
+            // Keep per-sample repetition at 1 so the interpreter stays fast.
+            for i in 0usize..cases.len() {
+                cases.as_edit()[i].reps = 1usize
+                cases.as_edit()[i].uv_reps = 1usize
+            }
+            expect(measure_all(cases, 2usize))
+            for i in 0usize..cases.len() {
+                expect(cases.as_view()[i].measure_ns.len() == 2usize)
+                expect(cases.as_view()[i].subdivide_ns.len() == 2usize)
+                if cases.as_view()[i].mesh.has_uvs {
+                    expect(cases.as_view()[i].subdivide_uv_ns.len() == 2usize)
+                    expect(cases.as_view()[i].uv_only_ns.len() == 2usize)
+                } else {
+                    expect(cases.as_view()[i].subdivide_uv_ns.len() == 0usize)
+                    expect(cases.as_view()[i].uv_only_ns.len() == 0usize)
+                }
+            }
+        }
+        None => expect(false)
+    }
+}

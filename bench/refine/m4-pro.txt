@@ -1,0 +1,56 @@
+ 6:30  up 7 days, 16:05, 2 users, load averages: 28.52 31.07 49.89
+12 meshes checked independently, 21 timed rounds.
+
+### Topology and shared edge reuse
+
+| Mesh | Kind | UVs | In tris | Out tris | In verts | Out verts | Distinct edges | Shared (2-tri) | Open/seam (1-tri) | Edges / in tri |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| icosphere | closed | no | 1,280 | 5,120 | 642 | 2,562 | 1,920 | 1,920 | 0 | 1.500 |
+| icosphere | closed | no | 5,120 | 20,480 | 2,562 | 10,242 | 7,680 | 7,680 | 0 | 1.500 |
+| icosphere | closed | no | 20,480 | 81,920 | 10,242 | 40,962 | 30,720 | 30,720 | 0 | 1.500 |
+| revolve solid | closed | yes | 1,280 | 5,120 | 1,300 | 3,870 | 2,570 | 1,270 | 1,300 | 2.008 |
+| revolve solid | closed | yes | 5,120 | 20,480 | 5,140 | 15,390 | 10,250 | 5,110 | 5,140 | 2.002 |
+| revolve solid | closed | yes | 20,480 | 81,920 | 20,500 | 61,470 | 40,970 | 20,470 | 20,500 | 2.000 |
+| wave patch | open | yes | 1,280 | 5,120 | 693 | 2,665 | 1,972 | 1,868 | 104 | 1.541 |
+| wave patch | open | yes | 5,120 | 20,480 | 2,665 | 10,449 | 7,784 | 7,576 | 208 | 1.520 |
+| wave patch | open | yes | 20,480 | 81,920 | 10,449 | 41,377 | 30,928 | 30,512 | 416 | 1.510 |
+| revolve bowl | open | yes | 1,280 | 5,120 | 1,296 | 3,864 | 2,568 | 1,272 | 1,296 | 2.006 |
+| revolve bowl | open | yes | 5,120 | 20,480 | 5,136 | 15,384 | 10,248 | 5,112 | 5,136 | 2.002 |
+| revolve bowl | open | yes | 20,480 | 81,920 | 20,496 | 61,464 | 40,968 | 20,472 | 20,496 | 2.000 |
+
+### Scratch and output memory
+
+| Mesh | In tris | Input | Scratch (`work`) | Exact output (no UV) | Exact output (+ UV) | Upper bound (no `measure`) | `measure` saves |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| icosphere | 1,280 | 30.0 KiB | 45.0 KiB | 120.0 KiB | – | 165.0 KiB | 45.0 KiB |
+| icosphere | 5,120 | 120.0 KiB | 180.0 KiB | 480.0 KiB | – | 660.0 KiB | 180.0 KiB |
+| icosphere | 20,480 | 480.0 KiB | 720.0 KiB | 1.88 MiB | – | 2.58 MiB | 720.0 KiB |
+| revolve solid | 1,280 | 55.6 KiB | 45.0 KiB | 150.7 KiB | 180.9 KiB | 220.6 KiB | 39.7 KiB |
+| revolve solid | 5,120 | 220.6 KiB | 180.0 KiB | 600.7 KiB | 720.9 KiB | 880.6 KiB | 159.7 KiB |
+| revolve solid | 20,480 | 880.6 KiB | 720.0 KiB | 2.34 MiB | 2.81 MiB | 3.44 MiB | 639.7 KiB |
+| wave patch | 1,280 | 36.7 KiB | 45.0 KiB | 122.5 KiB | 143.3 KiB | 201.7 KiB | 58.4 KiB |
+| wave patch | 5,120 | 143.3 KiB | 180.0 KiB | 484.9 KiB | 566.5 KiB | 803.3 KiB | 236.8 KiB |
+| wave patch | 20,480 | 566.5 KiB | 720.0 KiB | 1.88 MiB | 2.20 MiB | 3.13 MiB | 953.5 KiB |
+| revolve bowl | 1,280 | 55.5 KiB | 45.0 KiB | 150.6 KiB | 180.8 KiB | 220.5 KiB | 39.8 KiB |
+| revolve bowl | 5,120 | 220.5 KiB | 180.0 KiB | 600.6 KiB | 720.8 KiB | 880.5 KiB | 159.8 KiB |
+| revolve bowl | 20,480 | 880.5 KiB | 720.0 KiB | 2.34 MiB | 2.81 MiB | 3.44 MiB | 639.8 KiB |
+
+### Time (median and fastest per call)
+
+| Mesh | In tris | `measure` (med) | `subdivide` (med) | `subdivide` (min) | `subdivide + uvs` (med) | `subdivide_uvs` (med) | `uvs` / midpoint | `subdivide` / in tri | `measure` / `subdivide` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| icosphere | 1,280 | 46.9 µs | 63.8 µs | 61.0 µs | – | – | – | 49.8 ns | 0.74x |
+| icosphere | 5,120 | 254.7 µs | 392.7 µs | 360.1 µs | – | – | – | 76.7 ns | 0.65x |
+| icosphere | 20,480 | 1.73 ms | 2.01 ms | 1.90 ms | – | – | – | 98.0 ns | 0.86x |
+| revolve solid | 1,280 | 30.0 µs | 52.7 µs | 50.0 µs | 55.7 µs | 2.6 µs | 1.01 ns | 41.2 ns | 0.57x |
+| revolve solid | 5,120 | 135.4 µs | 225.6 µs | 220.2 µs | 236.6 µs | 10.6 µs | 1.03 ns | 44.1 ns | 0.60x |
+| revolve solid | 20,480 | 600.9 µs | 966.8 µs | 929.4 µs | 1.01 ms | 42.9 µs | 1.05 ns | 47.2 ns | 0.62x |
+| wave patch | 1,280 | 41.1 µs | 60.4 µs | 58.4 µs | 63.0 µs | 1.8 µs | 0.94 ns | 47.2 ns | 0.68x |
+| wave patch | 5,120 | 200.7 µs | 261.2 µs | 245.5 µs | 265.1 µs | 7.5 µs | 0.96 ns | 51.0 ns | 0.77x |
+| wave patch | 20,480 | 1.21 ms | 1.40 ms | 1.31 ms | 1.48 ms | 29.5 µs | 0.96 ns | 68.3 ns | 0.87x |
+| revolve bowl | 1,280 | 29.8 µs | 53.5 µs | 50.9 µs | 55.8 µs | 2.6 µs | 1.00 ns | 41.8 ns | 0.56x |
+| revolve bowl | 5,120 | 135.7 µs | 222.4 µs | 214.3 µs | 233.0 µs | 10.5 µs | 1.02 ns | 43.4 ns | 0.61x |
+| revolve bowl | 20,480 | 597.9 µs | 966.4 µs | 916.6 µs | 1.01 ms | 41.1 µs | 1.00 ns | 47.2 ns | 0.62x |
+
+Every answer passed.
+ 6:30  up 7 days, 16:05, 2 users, load averages: 28.52 31.07 49.89
