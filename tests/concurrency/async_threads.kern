@@ -1,0 +1,228 @@
+//! phase: 6
+//! expect: output async_threads
+//! tsan: clean
+// std/async beside other threads: a loop moved to a thread of its own
+// serves four client threads and is told to stop through a socket; and a
+// loop hands a call that blocks to a thread and goes on with its other
+// task until the answer is there.
+module cc
+import "std/async"
+import "std/io"
+import "std/net"
+import "std/sync"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+// ---- a server on its own thread ----
+
+struct Conn { s: net.TcpStream; buf: [64]u8; have: usize; off: usize }
+union Task { Listen(net.TcpListener); Stop(net.UnixStream); Serve(Conn) }
+
+func serve(ev: own async.Loop[Task]) -> u64 {
+    var echoed: u64 = 0u64
+    match ev.run(|t, cx| step(t, cx, echoed)) {
+        Ok(o) => { if o != async.Outcome.Finished { return 0u64 } }
+        Err(e) => { return 0u64 }
+    }
+    return echoed
+}
+func step(t: edit[Task], cx: edit[async.Context[Task]], echoed: edit[u64]) -> async.Step {
+    if cx.cancelled() { return async.Step.Done }
+    match try_step(t, cx, echoed) {
+        Ok(s) => { return s }
+        Err(e) => { return async.Step.Done }
+    }
+}
+func try_step(t: edit[Task], cx: edit[async.Context[Task]], echoed: edit[u64]) -> Result[async.Step, io.IoErr] {
+    match t {
+        Listen(l) => {
+            match cx.accept(l)? {
+                Some(s) => {
+                    id := cx.spawn(Serve(Conn { s: s, buf: zero(), have: 0usize, off: 0usize }))
+                    return Ok(async.Step.Yield)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+        Stop(s) => {
+            var b: [1]u8 = zero()
+            match cx.read(s, b)? {
+                Some(n) => {
+                    cx.cancel_others()
+                    return Ok(async.Step.Done)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+        Serve(c) => {
+            if c.off < c.have {
+                match cx.write(c.s, c.buf[c.off:c.have])? {
+                    Some(n) => {
+                        c.off = c.off + n
+                        echoed = echoed + u64(n)
+                        return Ok(async.Step.Yield)
+                    }
+                    None => { return Ok(async.Step.Wait) }
+                }
+            }
+            match cx.read(c.s, c.buf)? {
+                Some(n) => {
+                    if n == 0usize { return Ok(async.Step.Done) }
+                    c.have = n
+                    c.off = 0usize
+                    return Ok(async.Step.Yield)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+    }
+}
+
+// client sends fifty messages of sixteen bytes and reads each back.
+func client(at: net.SocketAddr, id: u8, good: view[Atomic[u64]]) -> u64 {
+    match talk(at, id) {
+        Ok(n) => {
+            old := good.fetch_add(n, Ordering.seq_cst)
+            return n
+        }
+        Err(e) => { return 0u64 }
+    }
+}
+func talk(at: net.SocketAddr, id: u8) -> Result[u64, io.IoErr] {
+    c := net.TcpStream.connect(at)?
+    var good: u64 = 0u64
+    for round in 0u32..50u32 {
+        var msg: [16]u8 = zero()
+        for k in 0usize..16usize { msg[k] = id + truncate[u8](round % 7u32) + truncate[u8](k) }
+        c.write_all(msg)?
+        var back: [16]u8 = zero()
+        var have: usize = 0usize
+        while have < 16usize {
+            r := c.read(back[have:16usize])?
+            if r == 0usize { return Ok(good) }
+            have = have + r
+        }
+        var same: bool = true
+        for k in 0usize..16usize {
+            if back[k] != msg[k] { same = false }
+        }
+        if same { good = good + 1u64 }
+    }
+    return Ok(good)
+}
+
+func server() -> Result[(), io.IoErr] {
+    ev := async.Loop[Task].new()?
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    a := ev.spawn(Listen(l))
+    match net.UnixStream.pair()? {
+        Ends(stop, wake) => {
+            b := ev.spawn(Stop(stop))
+            match thread.spawn(serve, ev) {
+                Ok(srv) => {
+                    good := Atomic[u64].new(0u64)
+                    with s := thread.scope() {
+                        c1 := s.spawn(client, at, 10u8, good)
+                        c2 := s.spawn(client, at, 20u8, good)
+                        c3 := s.spawn(client, at, 30u8, good)
+                        c4 := s.spawn(client, at, 40u8, good)
+                    }
+                    print_str("messages that came back as sent: ")
+                    print_u64(good.load(Ordering.seq_cst))
+                    println()
+                    wake.write_all("!")?
+                    echoed := srv.join()
+                    print_str("the server echoed ")
+                    print_u64(echoed)
+                    say(" bytes, and ended when told to")
+                }
+                Err(e) => say("no thread")
+            }
+        }
+    }
+    return Ok(())
+}
+
+// ---- a call that blocks ----
+
+// slow_square stands for any call that blocks: it sends its answer through
+// the channel and then a byte to the loop.
+func slow_square(n: u64, answers: own Shared[sync.Channel[u64]], bell: own net.UnixStream) -> u64 {
+    time.sleep(time.millis(30u64))
+    match answers.get().send(n * n) {
+        Ok(u) => { }
+        Err(v) => { return 0u64 }
+    }
+    match bell.write_all("!") {
+        Ok(u) => { return 1u64 }
+        Err(e) => { return 0u64 }
+    }
+}
+
+union Job { Await(net.UnixStream); Tick(u64) }
+
+func offload() -> Result[(), io.IoErr] {
+    answers := Shared[sync.Channel[u64]].new(sync.Channel[u64].new(1usize))
+    ev := async.Loop[Job].new()?
+    var ticker: async.TaskId = ev.spawn(Tick(0u64))
+    match net.UnixStream.pair()? {
+        Ends(bell, ring) => {
+            a := ev.spawn(Await(bell))
+            match thread.spawn(slow_square, 12u64, answers.clone(), ring) {
+                Ok(w) => { drop(w) }
+                Err(e) => say("no thread")
+            }
+        }
+    }
+    var ticks: u64 = 0u64
+    o := ev.run(|t, cx| {
+        match t {
+            Await(bell) => {
+                var b: [1]u8 = zero()
+                match cx.read(bell, b) {
+                    Ok(r) => {
+                        match r {
+                            Some(n) => { }
+                            None => { return async.Step.Wait }
+                        }
+                    }
+                    Err(e) => say("error")
+                }
+                match answers.get().try_recv() {
+                    Some(v) => { print_str("the blocking call answered "); print_u64(v); println() }
+                    None => say("no answer")
+                }
+                gone := cx.cancel(ticker)
+                return async.Step.Done
+            }
+            Tick(n) => {
+                if cx.cancelled() {
+                    ticks = n
+                    return async.Step.Done
+                }
+                n = n + 1u64
+                cx.wake_after(time.millis(1u64))
+                return async.Step.Wait
+            }
+        }
+    })?
+    print_str("the other task went on meanwhile: ")
+    print_bool(ticks >= 3u64)
+    println()
+    return Ok(())
+}
+
+func all() -> Result[(), io.IoErr] {
+    server()?
+    offload()?
+    return Ok(())
+}
+func main() -> i32 {
+    match all() {
+        Ok(u) => say("done")
+        Err(e) => say("failed")
+    }
+    return 0i32
+}

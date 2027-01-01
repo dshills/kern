@@ -1,0 +1,189 @@
+//! phase: 6
+//! expect: output async_timers
+// std/async's timers: fired by time and then by which was set first, the
+// earliest of several counting, forgotten when a task is stepped for
+// another reason or ends; the last instant there is; random timers and
+// wakes checked against a plain list; and, on the real clock, that none
+// fires early.
+module t
+import "std/async"
+import "std/io"
+import "std/rand"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+func at_zero() -> time.Instant { return time.Instant { ns: 0u64 } }
+
+// Nap sleeps for ms and prints its name when it wakes.
+struct Nap { name: u64; ms: u64; asleep: bool }
+
+func order() -> Result[(), io.IoErr] {
+    say("-- by time, then by which was set first")
+    l := async.Loop[Nap].simulated(at_zero())?
+    waits := [30u64, 10u64, 20u64, 10u64, 0u64, 30u64, 10u64]
+    for k, ms in waits { id := l.spawn(Nap { name: u64(k), ms: ms, asleep: false }) }
+    o := l.run(|t, cx| {
+        if t.asleep {
+            print_str(" ")
+            print_u64(t.name)
+            print_str("@")
+            print_u64(cx.now().ns / 1000000u64)
+            if !cx.woke_by().timer { print_str("?") }
+            return async.Step.Done
+        }
+        t.asleep = true
+        cx.wake_after(time.millis(t.ms))
+        return async.Step.Wait
+    })?
+    println()
+
+    say("-- the earliest of a step's timers counts, and a step forgets it")
+    m := async.Loop[u64].simulated(at_zero())?
+    a := m.spawn(0u64)
+    p := m.run(|t, cx| {
+        print_str(" ")
+        print_u64(cx.now().ns)
+        t = t + 1u64
+        if t == 1u64 {
+            cx.wake_after(time.nanos(50u64))
+            cx.wake_after(time.nanos(20u64))
+            cx.wake_after(time.nanos(70u64))
+            return async.Step.Wait
+        }
+        if t == 2u64 {
+            // the timer set here is dropped by the yield
+            cx.wake_after(time.nanos(5u64))
+            return async.Step.Yield
+        }
+        if t == 3u64 {
+            cx.wake_after(time.nanos(100u64))
+            return async.Step.Wait
+        }
+        return async.Step.Done
+    })?
+    println()
+
+    say("-- a deadline may span steps, and the last instant is as far as one goes")
+    n := async.Loop[u64].simulated(time.Instant { ns: 1000u64 })?
+    b := n.spawn(0u64)
+    var limit: time.Deadline = time.Deadline { at: 0u64 }
+    q := n.run(|t, cx| {
+        if t == 0u64 {
+            limit = cx.after(time.nanos(25u64))
+            far := cx.after(time.Duration { ns: 18446744073709551615u64 })
+            if far.at == 18446744073709551615u64 && !cx.expired(far) { print_str(" far") }
+        }
+        t = t + 1u64
+        if cx.expired(limit) {
+            print_str(" expired at ")
+            print_u64(cx.now().ns)
+            return async.Step.Done
+        }
+        cx.wake_after(time.nanos(10u64))
+        cx.wake_at(limit)
+        return async.Step.Wait
+    })?
+    print_str(" after ")
+    print_u64(n.now().ns - 1000u64)
+    println()
+
+    say("-- turn gives the clock no more than it was told")
+    c := async.Loop[u64].simulated(at_zero())?
+    d := c.spawn(0u64)
+    for k in 0u64..4u64 {
+        ran := c.turn(time.nanos(40u64), |t, cx| {
+            cx.wake_after(time.nanos(100u64))
+            return async.Step.Wait
+        })?
+        print_str(" ")
+        print_u64(u64(ran))
+        print_str("@")
+        print_u64(c.now().ns)
+    }
+    println()
+    return Ok(())
+}
+
+// Set is the plain list: when task i's timer fires, and when it was set.
+struct Set { on: bool; at: u64; order: u64 }
+
+func random() -> Result[(), io.IoErr] {
+    say("-- random timers and wakes, against a plain list")
+    l := async.Loop[u64].simulated(at_zero())?
+    r := rand.Rng.seeded(20261231u64)
+    ids := Vec[async.TaskId].new()
+    sets := Vec[Set].new()
+    for k in 0u64..40u64 {
+        ids.push(l.spawn(k))
+        sets.push(Set { on: false, at: 0u64, order: 0u64 })
+    }
+    var steps: u64 = 0u64
+    var fired: u64 = 0u64
+    var bad: u64 = 0u64
+    o := l.run(|t, cx| {
+        i := usize(t)
+        now := cx.now().ns
+        steps = steps + 1u64
+        mine := copy(sets.get(i))
+        if cx.woke_by().timer && !cx.woke_by().notified {
+            fired = fired + 1u64
+            if !mine.on || mine.at != now { bad = bad + 1u64 }
+            for k in 0usize..sets.len() {
+                s := copy(sets.get(k))
+                if s.on && (s.at < mine.at || (s.at == mine.at && s.order < mine.order)) { bad = bad + 1u64 }
+            }
+        } else if mine.on && mine.at < now { bad = bad + 1u64 }
+        sets.at(i) = Set { on: false, at: 0u64, order: 0u64 }
+        if steps > 1200u64 { return async.Step.Done }
+        if r.below(4u64) == 0u64 { woke := cx.wake(copy(ids.get(usize(r.below(40u64))))) }
+        at := now + 1u64 + r.below(30u64)
+        cx.wake_at(time.Deadline { at: at })
+        sets.at(i) = Set { on: true, at: at, order: steps }
+        return async.Step.Wait
+    })?
+    if steps > 1200u64 && fired > 600u64 && l.len() == 0usize { say(" ran") }
+    print_str(" wrong: ")
+    print_u64(bad)
+    println()
+    return Ok(())
+}
+
+func real() -> Result[(), io.IoErr] {
+    say("-- the real clock: never early, and together rather than in turn")
+    l := async.Loop[Nap].new()?
+    for k in 0u64..50u64 { id := l.spawn(Nap { name: 50u64 - k, ms: 60u64, asleep: false }) }
+    start := time.now()
+    var early: u64 = 0u64
+    o := l.run(|t, cx| {
+        if t.asleep {
+            if start.elapsed().less(time.millis(t.ms)) { early = early + 1u64 }
+            return async.Step.Done
+        }
+        t.asleep = true
+        cx.wake_after(time.millis(t.ms))
+        return async.Step.Wait
+    })?
+    took := start.elapsed().as_millis()
+    // fifty sleeps one after another would take three seconds
+    print_str(" early: ")
+    print_u64(early)
+    print_str(", together: ")
+    print_bool(took < 2500u64)
+    println()
+    return Ok(())
+}
+
+func all() -> Result[(), io.IoErr] {
+    order()?
+    random()?
+    real()?
+    return Ok(())
+}
+
+func main() -> i32 {
+    match all() {
+        Ok(u) => say("done")
+        Err(e) => say("failed")
+    }
+    return 0i32
+}

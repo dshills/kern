@@ -1,0 +1,668 @@
+//! phase: 6
+//! expect: output async_io
+// std/async with sockets, all on one thread: an echo over TCP where the
+// server, its connections and the clients are tasks; more sockets ready at
+// once than one look reports; a writer that is faster than its reader; an
+// idle limit; what cancelling and aborting do to a socket; two tasks that
+// want one socket; and descriptors used again.
+module t
+import "std/async"
+import "std/io"
+import "std/net"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+func none() -> time.Duration { return time.nanos(0u64) }
+
+// is_end is whether the peer of s has closed it.
+func is_end(s: edit[net.UnixStream]) -> bool {
+    var b: [1]u8 = zero()
+    match s.read_timeout(b, time.seconds(5u64)) {
+        Ok(r) => {
+            match r {
+                Some(n) => { return n == 0usize }
+                None => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---- echo ----
+
+struct Client { s: net.TcpStream; seed: u8; sent: bool; have: usize }
+struct Conn { s: net.TcpStream; buf: [64]u8; have: usize; off: usize }
+union Task { Server(l: net.TcpListener, left: u32); Serve(Conn); Call(Client) }
+struct Tally { echoed: u64; good: u64; most: usize }
+
+func echo_step(t: edit[Task], cx: edit[async.Context[Task]], n: edit[Tally]) -> async.Step {
+    if cx.len() > n.most { n.most = cx.len() }
+    match echo_try(t, cx, n) {
+        Ok(s) => { return s }
+        Err(e) => {
+            say("error")
+            return async.Step.Done
+        }
+    }
+}
+func echo_try(t: edit[Task], cx: edit[async.Context[Task]], n: edit[Tally]) -> Result[async.Step, io.IoErr] {
+    match t {
+        Server(l, left) => {
+            match cx.accept(l)? {
+                Some(s) => {
+                    left = left - 1u32
+                    id := cx.spawn(Serve(Conn { s: s, buf: zero(), have: 0usize, off: 0usize }))
+                    if left == 0u32 { return Ok(async.Step.Done) }
+                    return Ok(async.Step.Yield)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+        Serve(c) => {
+            if c.off < c.have {
+                match cx.write(c.s, c.buf[c.off:c.have])? {
+                    Some(k) => {
+                        c.off = c.off + k
+                        n.echoed = n.echoed + u64(k)
+                        return Ok(async.Step.Yield)
+                    }
+                    None => { return Ok(async.Step.Wait) }
+                }
+            }
+            match cx.read(c.s, c.buf)? {
+                Some(k) => {
+                    if k == 0usize { return Ok(async.Step.Done) }
+                    c.have = k
+                    c.off = 0usize
+                    return Ok(async.Step.Yield)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+        Call(c) => {
+            if !c.sent {
+                c.sent = true
+                var msg: [8]u8 = zero()
+                for k in 0usize..8usize { msg[k] = c.seed + truncate[u8](k) }
+                c.s.write_all(msg)?
+            }
+            var b: [8]u8 = zero()
+            match cx.read(c.s, b)? {
+                Some(k) => {
+                    for j in 0usize..k {
+                        if b[j] != c.seed + truncate[u8](c.have + j) { say("wrong byte") }
+                    }
+                    c.have = c.have + k
+                    if c.have < 8usize && k > 0usize { return Ok(async.Step.Yield) }
+                    if c.have == 8usize { n.good = n.good + 1u64 }
+                    return Ok(async.Step.Done)
+                }
+                None => { return Ok(async.Step.Wait) }
+            }
+        }
+    }
+}
+
+func echo() -> Result[(), io.IoErr] {
+    say("-- twenty clients, a listener and its connections")
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    ev := async.Loop[Task].new()?
+    server := ev.spawn(Server(l, 20u32))
+    for k in 0u8..20u8 {
+        id := ev.spawn(Call(Client { s: net.TcpStream.connect(at)?, seed: k * 10u8, sent: false, have: 0usize }))
+    }
+    n := Tally { echoed: 0u64, good: 0u64, most: 0usize }
+    o := ev.run(|t, cx| echo_step(t, cx, n))?
+    match o {
+        Finished => print_str(" finished:")
+        Stopped => print_str(" stopped:")
+        Stalled => print_str(" stalled:")
+    }
+    print_str(" right answers ")
+    print_u64(n.good)
+    print_str(", bytes ")
+    print_u64(n.echoed)
+    print_str(", more than 21 tasks at once: ")
+    print_bool(n.most > 21usize)
+    println()
+    return Ok(())
+}
+
+// ---- many ready at once ----
+
+// Reader takes its one byte and ends.
+struct Reader { s: net.UnixStream; got: u64 }
+
+func pairs(n: usize, near: edit[Vec[net.UnixStream]], far: edit[Vec[net.UnixStream]]) -> Result[(), io.IoErr] {
+    for k in 0usize..n {
+        match net.UnixStream.pair()? {
+            Ends(a, b) => {
+                near.push(a)
+                far.push(b)
+            }
+        }
+    }
+    return Ok(())
+}
+
+// read_one reads a byte: how many bytes came, or None for none yet.
+func read_one[T](cx: edit[async.Context[T]], s: edit[net.UnixStream]) -> Option[usize] {
+    var b: [1]u8 = zero()
+    match cx.read(s, b) {
+        Ok(r) => { return r }
+        Err(e) => {
+            say("error")
+            return Some(0usize)
+        }
+    }
+}
+
+func many() -> Result[(), io.IoErr] {
+    say("-- a hundred sockets ready together: each is read once for each byte")
+    near := Vec[net.UnixStream].new()
+    far := Vec[net.UnixStream].new()
+    pairs(100usize, near, far)?
+    ev := async.Loop[Reader].new()?
+    while true {
+        match near.pop() {
+            Some(s) => { id := ev.spawn(Reader { s: s, got: 0u64 }) }
+            None => { break }
+        }
+    }
+    var total: u64 = 0u64
+    var wrong: u64 = 0u64
+    for round in 0u64..3u64 {
+        // no byte has come in round 0, and one has in each of the others
+        if round > 0u64 { feed(far, "x")? }
+        var n: usize = 1usize
+        while n > 0usize {
+            n = ev.turn(none(), |t, cx| {
+                match read_one(cx, t.s) {
+                    Some(k) => {
+                        t.got = t.got + 1u64
+                        total = total + 1u64
+                        if t.got != round { wrong = wrong + 1u64 }
+                        if t.got == 2u64 { return async.Step.Done }
+                        return async.Step.Yield
+                    }
+                    None => { return async.Step.Wait }
+                }
+            })?
+        }
+        print_str(" read ")
+        print_u64(total)
+    }
+    print_str(" out of step ")
+    print_u64(wrong)
+    print_str(" left ")
+    print_u64(u64(ev.len()))
+    println()
+    return Ok(())
+}
+func feed(far: edit[Vec[net.UnixStream]], data: view[]u8) -> Result[(), io.IoErr] {
+    for i in 0usize..far.len() {
+        with f := far.at(i) { f.write_all(data)? }
+    }
+    return Ok(())
+}
+
+func busy() -> Result[(), io.IoErr] {
+    say("-- a hundred and fifty that are always ready: none is left out")
+    near := Vec[net.UnixStream].new()
+    far := Vec[net.UnixStream].new()
+    pairs(150usize, near, far)?
+    feed(far, "twenty bytes to read")?
+    ev := async.Loop[Reader].new()?
+    while true {
+        match near.pop() {
+            Some(s) => { id := ev.spawn(Reader { s: s, got: 0u64 }) }
+            None => { break }
+        }
+    }
+    // thirty turns are room for twelve looks at each, 64 sockets a look
+    var least: u64 = 1000u64
+    for k in 0u64..30u64 {
+        n := ev.turn(none(), |t, cx| {
+            if cx.woke_by().io {
+                match read_one(cx, t.s) {
+                    Some(k) => { t.got = t.got + 1u64 }
+                    None => { }
+                }
+            }
+            match cx.wait_for(t.s, true, false) {
+                Ok(u) => { return async.Step.Wait }
+                Err(e) => { return async.Step.Done }
+            }
+        })?
+    }
+    ev.cancel_all()
+    n := ev.turn(none(), |t, cx| {
+        if t.got < least { least = t.got }
+        return async.Step.Done
+    })?
+    print_str(" each read several: ")
+    print_bool(least >= 5u64 && n == 150usize)
+    println()
+    return Ok(())
+}
+
+// ---- a fast writer and a slow reader ----
+
+union Flow { Fast(s: net.UnixStream, left: usize); Slow(s: net.UnixStream, got: usize) }
+
+func flow() -> Result[(), io.IoErr] {
+    say("-- a megabyte through a socket that holds far less")
+    ev := async.Loop[Flow].new()?
+    match net.UnixStream.pair()? {
+        Ends(a, b) => {
+            x := ev.spawn(Fast(a, 1048576usize))
+            y := ev.spawn(Slow(b, 0usize))
+        }
+    }
+    block := Vec[u8].new()
+    block.resize(65536usize, 7u8)
+    sink := Vec[u8].new()
+    sink.resize(65536usize, 0u8)
+    var blocked: u64 = 0u64
+    var received: usize = 0usize
+    var failed: bool = false
+    o := ev.run(|t, cx| {
+        match t {
+            Fast(s, left) => {
+                var n: usize = left
+                if n > block.len() { n = block.len() }
+                with b := block.as_view() {
+                    match cx.write(s, b[0usize:n]) {
+                        Ok(r) => {
+                            match r {
+                                Some(k) => {
+                                    left = left - k
+                                    if left == 0usize { return async.Step.Done }
+                                    return async.Step.Yield
+                                }
+                                None => {
+                                    blocked = blocked + 1u64
+                                    return async.Step.Wait
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            failed = true
+                            return async.Step.Done
+                        }
+                    }
+                }
+                return async.Step.Done
+            }
+            Slow(s, got) => {
+                match cx.read(s, sink.as_edit()) {
+                    Ok(r) => {
+                        match r {
+                            Some(k) => {
+                                if k == 0usize {
+                                    received = got
+                                    return async.Step.Done
+                                }
+                                got = got + k
+                                // let the writer meet a full socket
+                                cx.wake_after(time.micros(50u64))
+                                return async.Step.Wait
+                            }
+                            None => { return async.Step.Wait }
+                        }
+                    }
+                    Err(e) => {
+                        failed = true
+                        return async.Step.Done
+                    }
+                }
+            }
+        }
+    })?
+    print_str(" received ")
+    print_u64(u64(received))
+    print_str(", the writer had to wait: ")
+    print_bool(blocked > 0u64)
+    print_str(", failed: ")
+    print_bool(failed)
+    println()
+    return Ok(())
+}
+
+// ---- ending a task that waits ----
+
+func quiet(t: edit[Reader], cx: edit[async.Context[Reader]]) -> async.Step {
+    if cx.cancelled() {
+        print_str(" cancelled")
+        return async.Step.Done
+    }
+    if cx.woke_by().timer {
+        print_str(" idle")
+        return async.Step.Done
+    }
+    match read_one(cx, t.s) {
+        Some(k) => { print_str(" ?") }
+        None => { }
+    }
+    // the first has a limit
+    if t.got == 0u64 { cx.wake_after(time.millis(5u64)) }
+    return async.Step.Wait
+}
+func ends() -> Result[(), io.IoErr] {
+    say("-- an idle limit, a cancel, an abort and the loop's end each close the socket")
+    near := Vec[net.UnixStream].new()
+    far := Vec[net.UnixStream].new()
+    pairs(4usize, near, far)?
+    ev := async.Loop[Reader].new()?
+    ids := Vec[async.TaskId].new()
+    while true {
+        match near.pop() {
+            Some(s) => { ids.push(ev.spawn(Reader { s: s, got: u64(ids.len()) })) }
+            None => { break }
+        }
+    }
+    a := ev.turn(none(), |t, cx| quiet(t, cx))?
+    b := ev.turn(time.seconds(5u64), |t, cx| quiet(t, cx))?
+    if !ev.cancel(copy(ids.get(1usize))) { print_str(" ?") }
+    c := ev.turn(time.seconds(5u64), |t, cx| quiet(t, cx))?
+    if !ev.abort(copy(ids.get(2usize))) { print_str(" ?") }
+    // the sockets were taken from the end: task k's other end is at 3 - k
+    for k in 0usize..3usize {
+        print_str(" ")
+        with f := far.at(3usize - k) { print_bool(is_end(f)) }
+    }
+    print_str(" left ")
+    print_u64(u64(ev.len()))
+    drop(ev)
+    with f := far.at(0usize) {
+        print_str(" ")
+        print_bool(is_end(f))
+    }
+    println()
+    return Ok(())
+}
+
+// ---- one socket, two tasks ----
+
+union Got { Byte; NotYet; Taken; Bad }
+func get_byte[T](cx: edit[async.Context[T]], s: edit[net.UnixStream]) -> Got {
+    var b: [1]u8 = zero()
+    match cx.read(s, b) {
+        Ok(r) => {
+            match r {
+                Some(n) => { return Byte }
+                None => { return NotYet }
+            }
+        }
+        Err(e) => {
+            match io.kind(e) {
+                AlreadyExists => { return Taken }
+                _ => { return Bad }
+            }
+        }
+    }
+}
+func shared() -> Result[(), io.IoErr] {
+    say("-- two tasks that want one socket: the second is told, and has it after the first")
+    match net.UnixStream.pair()? {
+        Ends(a, b) => {
+            ev := async.Loop[u64].new()?
+            first := ev.spawn(1u64)
+            second := ev.spawn(2u64)
+            o := ev.run(|t, cx| {
+                print_str(" ")
+                print_u64(t)
+                g := get_byte(cx, a)
+                match g {
+                    Byte => {
+                        print_str(" reads,")
+                        return async.Step.Done
+                    }
+                    NotYet => {
+                        print_str(" waits,")
+                        if t == 1u64 { return async.Step.Wait }
+                    }
+                    Taken => {
+                        print_str(" is refused,")
+                        if !cx.wait_done(first) { print_str(" ?") }
+                    }
+                    Bad => { print_str(" ?") }
+                }
+                match b.write_all("x") {
+                    Ok(u) => { }
+                    Err(e) => { print_str(" ?") }
+                }
+                return async.Step.Wait
+            })?
+            println()
+
+            say("-- what one task waits for adds up; waiting for nothing is refused")
+            third := ev.spawn(3u64)
+            p := ev.run(|t, cx| {
+                if cx.woke_by().io {
+                    say(" ready to write")
+                    return async.Step.Done
+                }
+                match cx.wait_for(a, false, false) {
+                    Ok(u) => { print_str(" ?") }
+                    Err(e) => { if io.kind(e) == io.ErrKind.InvalidInput { print_str(" refused,") } }
+                }
+                // reading alone would wait for good
+                match cx.wait_for(a, false, true) {
+                    Ok(u) => { }
+                    Err(e) => { print_str(" ?") }
+                }
+                match cx.wait_for(a, true, false) {
+                    Ok(u) => { }
+                    Err(e) => { print_str(" ?") }
+                }
+                return async.Step.Wait
+            })?
+        }
+    }
+    return Ok(())
+}
+
+// ---- order, and both directions ----
+
+func order() -> Result[(), io.IoErr] {
+    say("-- tasks whose sockets are ready together are stepped in the order they began to wait")
+    near := Vec[net.UnixStream].new()
+    far := Vec[net.UnixStream].new()
+    pairs(5usize, near, far)?
+    ev := async.Loop[Reader].new()?
+    while true {
+        match near.pop() {
+            Some(s) => { id := ev.spawn(Reader { s: s, got: u64(near.len()) }) }
+            None => { break }
+        }
+    }
+    first := ev.turn(none(), |t, cx| {
+        r := read_one(cx, t.s)
+        return async.Step.Wait
+    })?
+    // the bytes come in yet another order
+    for i in [2usize, 0usize, 4usize, 1usize, 3usize] {
+        with f := far.at(i) { f.write_all("x")? }
+    }
+    second := ev.turn(time.seconds(5u64), |t, cx| {
+        print_str(" ")
+        print_u64(t.got)
+        return async.Step.Done
+    })?
+    println()
+    return Ok(())
+}
+
+func directions() -> Result[(), io.IoErr] {
+    say("-- to read or to write, when only reading is possible")
+    match net.UnixStream.pair()? {
+        Ends(a, b) => {
+            ev := async.Loop[u64].new()?
+            id := ev.spawn(0u64)
+            block := Vec[u8].new()
+            block.resize(65536usize, 7u8)
+            o := ev.run(|t, cx| {
+                if t == 1u64 {
+                    print_bool(cx.woke_by().io)
+                    return async.Step.Done
+                }
+                // None: the socket is full, and the task waits for room
+                match cx.write(a, block.as_view()) {
+                    Ok(r) => {
+                        match r {
+                            Some(n) => { return async.Step.Yield }
+                            None => { }
+                        }
+                    }
+                    Err(e) => { return async.Step.Done }
+                }
+                // for writing again, after reading was asked for
+                match cx.wait_for(a, true, false) {
+                    Ok(u) => { }
+                    Err(e) => { return async.Step.Done }
+                }
+                match cx.wait_for(a, false, true) {
+                    Ok(u) => { }
+                    Err(e) => { return async.Step.Done }
+                }
+                match b.write_all("x") {
+                    Ok(u) => { }
+                    Err(e) => { return async.Step.Done }
+                }
+                t = 1u64
+                return async.Step.Wait
+            })?
+            println()
+
+            say("-- an aborted task leaves a shared socket to others, and nothing to wait for")
+            // the byte is still there: take it, then ask for more
+            var c: [8]u8 = zero()
+            got := a.read(c)?
+            first := ev.spawn(2u64)
+            second := ev.spawn(3u64)
+            n := ev.turn(none(), |t, cx| {
+                if t == 2u64 {
+                    match cx.wait_for(a, true, false) {
+                        Ok(u) => { }
+                        Err(e) => { print_str(" ?") }
+                    }
+                }
+                return async.Step.Wait
+            })?
+            gone := ev.abort(first)
+            woken := ev.wake(second)
+            m := ev.turn(none(), |t, cx| {
+                match cx.wait_for(a, true, false) {
+                    Ok(u) => { print_str(" taken over,") }
+                    Err(e) => { print_str(" ?") }
+                }
+                return async.Step.Wait
+            })?
+            again := ev.wake(second)
+            p := ev.run(|t, cx| async.Step.Wait)?
+            match p {
+                Finished => say(" finished")
+                Stopped => say(" stopped")
+                Stalled => say(" stalled")
+            }
+        }
+    }
+    return Ok(())
+}
+
+// ---- descriptors used again ----
+
+// Chain closes its pair while it waits for it and opens another, which the
+// system gives the same numbers.
+struct Chain { a: net.UnixStream; b: net.UnixStream; left: u32 }
+
+func chain() -> Result[Option[Chain], io.IoErr] {
+    match net.UnixStream.pair()? {
+        Ends(a, b) => { return Ok(Some(Chain { a: a, b: b, left: 50u32 })) }
+    }
+}
+func reuse() -> Result[(), io.IoErr] {
+    say("-- sockets closed and opened under the same numbers")
+    ev := async.Loop[Chain].new()?
+    for k in 0u32..4u32 {
+        match chain()? {
+            Some(c) => { id := ev.spawn(c) }
+            None => { }
+        }
+    }
+    var woken: u64 = 0u64
+    var failed: u64 = 0u64
+    o := ev.run(|t, cx| {
+        if cx.woke_by().io { woken = woken + 1u64 }
+        if t.left == 0u32 { return async.Step.Done }
+        left := t.left - 1u32
+        // wait for the old pair, then put a new one in its place
+        match cx.wait_for(t.a, true, false) {
+            Ok(u) => { }
+            Err(e) => { failed = failed + 1u64 }
+        }
+        match chain() {
+            Ok(c) => {
+                match move c {
+                    Some(fresh) => { t = fresh }
+                    None => { }
+                }
+            }
+            Err(e) => { failed = failed + 1u64 }
+        }
+        t.left = left
+        // every other time by a successor in the same slot
+        if left % 2u32 == 1u32 {
+            match chain() {
+                Ok(c) => {
+                    match move c {
+                        Some(fresh) => {
+                            id := cx.spawn(fresh)
+                            gone := cx.abort(id)
+                        }
+                        None => { }
+                    }
+                }
+                Err(e) => { failed = failed + 1u64 }
+            }
+        }
+        match cx.wait_for(t.a, true, false) {
+            Ok(u) => { }
+            Err(e) => { failed = failed + 1u64 }
+        }
+        match t.b.write_all("x") {
+            Ok(u) => { }
+            Err(e) => { failed = failed + 1u64 }
+        }
+        return async.Step.Wait
+    })?
+    print_str(" woken ")
+    print_u64(woken)
+    print_str(", failed ")
+    print_u64(failed)
+    println()
+    return Ok(())
+}
+
+func all() -> Result[(), io.IoErr] {
+    echo()?
+    many()?
+    busy()?
+    flow()?
+    ends()?
+    shared()?
+    order()?
+    directions()?
+    reuse()?
+    return Ok(())
+}
+
+func main() -> i32 {
+    match all() {
+        Ok(u) => say("done")
+        Err(e) => say("failed")
+    }
+    return 0i32
+}

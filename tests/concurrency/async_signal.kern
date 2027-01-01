@@ -1,0 +1,66 @@
+//! phase: 6
+//! expect: output async_signal
+//! tsan: clean
+// A signal as one more thing a std/async task can wait for: a task raises
+// User1 when its timer fires, and the one that waits for signals ends the
+// loop. try_next is tried first and until it is None, as std/net says.
+module cc
+import "std/async"
+import "std/io"
+import "std/signal"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+func run() -> Result[(), io.IoErr] {
+    ev := async.Loop[u64].new()?
+    with sigs := signal.catch(signal.Signal.User1) {
+        watcher := ev.spawn(0u64)
+        raiser := ev.spawn(1u64)
+        ticker := ev.spawn(2u64)
+        var early: bool = false
+        var raised: bool = false
+        o := ev.run(|t, cx| {
+            if t == 1u64 {
+                if cx.woke_by().timer {
+                    raised = true
+                    signal.raise(signal.Signal.User1)
+                    return async.Step.Done
+                }
+                cx.wake_after(time.millis(10u64))
+                return async.Step.Wait
+            }
+            if t == 2u64 {
+                if cx.cancelled() { return async.Step.Done }
+                cx.wake_after(time.millis(1u64))
+                return async.Step.Wait
+            }
+            match sigs.try_next() {
+                Some(s) => {
+                    if !raised { early = true }
+                    cx.cancel_others()
+                    return async.Step.Done
+                }
+                None => { }
+            }
+            match cx.wait_for(sigs, true, false) {
+                Ok(u) => { return async.Step.Wait }
+                Err(e) => { return async.Step.Done }
+            }
+        })?
+        print_str("signal after it was raised: ")
+        print_bool(raised && !early)
+        println()
+        print_str("tasks left: ")
+        print_u64(u64(ev.len()))
+        println()
+    }
+    return Ok(())
+}
+func main() -> i32 {
+    match run() {
+        Ok(u) => say("done")
+        Err(e) => say("failed")
+    }
+    return 0i32
+}

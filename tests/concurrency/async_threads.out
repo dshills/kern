@@ -1,0 +1,5 @@
+messages that came back as sent: 200
+the server echoed 3200 bytes, and ended when told to
+the blocking call answered 144
+the other task went on meanwhile: true
+done

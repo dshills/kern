@@ -1,0 +1,14 @@
+-- by time, then by which was set first
+ 4@0 1@10 3@10 6@10 2@20 0@30 5@30
+-- the earliest of a step's timers counts, and a step forgets it
+ 0 20 20 120
+-- a deadline may span steps, and the last instant is as far as one goes
+ far expired at 1025 after 25
+-- turn gives the clock no more than it was told
+ 1@0 0@40 0@80 1@100
+-- random timers and wakes, against a plain list
+ ran
+ wrong: 0
+-- the real clock: never early, and together rather than in turn
+ early: 0, together: true
+done

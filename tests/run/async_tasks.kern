@@ -1,0 +1,367 @@
+//! phase: 6
+//! expect: output async_tasks
+// std/async's scheduler, on a simulated clock so that every line is fixed:
+// the order of steps and turns, yielding, spawning, waking, waiting for
+// another task, cancelling and aborting in each state a task can be in,
+// stopping and going on, a stalled loop, and that each task is destroyed
+// exactly once.
+module t
+import "std/async"
+import "std/io"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+// Tag says when a task is destroyed.
+struct Tag nocopy { name: u64 }
+impl Tag {
+    destructor(edit self) { print_str(" ~"); print_u64(self.name) }
+}
+
+func at_zero() -> time.Instant { return time.Instant { ns: 0u64 } }
+func show(o: async.Outcome) {
+    match o {
+        Finished => say(" | finished")
+        Stopped => say(" | stopped")
+        Stalled => say(" | stalled")
+    }
+}
+func mark(name: u64, c: u8) {
+    print_str(" ")
+    print_u64(name)
+    if c == 99u8 { print_str("c") }
+}
+
+// Worker yields a number of times and then ends.
+struct Worker { tag: Tag; left: u64 }
+func worker(name: u64, left: u64) -> Worker { return Worker { tag: Tag { name: name }, left: left } }
+
+func fairness() -> Result[(), io.IoErr] {
+    say("-- three that yield take turns, and end when they are done")
+    l := async.Loop[Worker].simulated(at_zero())?
+    for k in 1u64..4u64 { id := l.spawn(worker(k, 4u64 - k)) }
+    o := l.run(|t, cx| {
+        mark(t.tag.name, 0u8)
+        if t.left == 0u64 { return async.Step.Done }
+        t.left = t.left - 1u64
+        return async.Step.Yield
+    })?
+    show(o)
+
+    say("-- one that always yields holds up neither a timer nor a later task")
+    m := async.Loop[u64].simulated(at_zero())?
+    hog := m.spawn(0u64)
+    other := m.spawn(100u64)
+    var hogged: u64 = 0u64
+    p := m.run(|t, cx| {
+        if t < 100u64 {
+            hogged = hogged + 1u64
+            if !cx.alive(other) { return async.Step.Done }
+            return async.Step.Yield
+        }
+        t = t + 1u64
+        if t == 103u64 { return async.Step.Done }
+        cx.wake_after(time.nanos(0u64))
+        return async.Step.Wait
+    })?
+    print_str(" hog steps: ")
+    print_u64(hogged)
+    show(p)
+    return Ok(())
+}
+
+func spawning() -> Result[(), io.IoErr] {
+    say("-- what a step spawns runs in the next turn, in order; a slot is used again, an id is not")
+    l := async.Loop[u64].simulated(at_zero())?
+    first := l.spawn(1u64)
+    second := l.spawn(2u64)
+    var turns: u64 = 0u64
+    while l.len() > 0usize {
+        print_str(" [")
+        n := l.turn(time.nanos(0u64), |t, cx| {
+            mark(t, 0u8)
+            if t < 10u64 {
+                a := cx.spawn(t * 10u64)
+                b := cx.spawn(t * 10u64 + 1u64)
+            }
+            return async.Step.Done
+        })?
+        print_str(" ]")
+        turns = turns + 1u64
+    }
+    println()
+    print_u64(turns)
+    say(" turns")
+    third := l.spawn(3u64)
+    if !l.alive(first) && !l.alive(second) && l.alive(third) { say("old ids are dead") }
+    if !l.wake(first) && !l.cancel(first) && !l.abort(first) { say("and do nothing") }
+    return Ok(())
+}
+
+func waking() -> Result[(), io.IoErr] {
+    say("-- wakes: one step for many, none lost to a task that runs or is ready")
+    l := async.Loop[Worker].simulated(at_zero())?
+    sleeper := l.spawn(worker(1u64, 0u64))
+    waker := l.spawn(worker(2u64, 0u64))
+    o := l.run(|t, cx| {
+        mark(t.tag.name, 0u8)
+        if cx.woke_by().notified { print_str("!") }
+        t.left = t.left + 1u64
+        if t.tag.name == 1u64 {
+            if t.left == 1u64 { return async.Step.Wait }
+            if t.left == 2u64 {
+                // a wake of itself before it waits is kept
+                woke := cx.wake(cx.id())
+                return async.Step.Wait
+            }
+            return async.Step.Done
+        }
+        for k in 0u64..3u64 { woke := cx.wake(sleeper) }
+        return async.Step.Done
+    })?
+    show(o)
+    return Ok(())
+}
+
+func joining() -> Result[(), io.IoErr] {
+    say("-- those that wait for a task are woken in order when it ends, and not if they have moved on")
+    l := async.Loop[Worker].simulated(at_zero())?
+    job := l.spawn(worker(9u64, 3u64))
+    for k in 1u64..4u64 { id := l.spawn(worker(k, 0u64)) }
+    o := l.run(|t, cx| {
+        mark(t.tag.name, 0u8)
+        if t.tag.name == 9u64 {
+            if t.left == 0u64 { return async.Step.Done }
+            t.left = t.left - 1u64
+            cx.wake_after(time.seconds(1u64))
+            return async.Step.Wait
+        }
+        if t.left == 0u64 {
+            t.left = 1u64
+            if !cx.wait_done(job) { print_str("?") }
+            // 2 gives up after a second and a half, then sleeps past the end
+            if t.tag.name == 2u64 { cx.wake_after(time.millis(1500u64)) }
+            return async.Step.Wait
+        }
+        if t.tag.name == 2u64 && t.left == 1u64 {
+            t.left = 2u64
+            print_str("t")
+            cx.wake_after(time.seconds(10u64))
+            return async.Step.Wait
+        }
+        if cx.woke_by().notified { print_str("!") }
+        if !cx.wait_done(job) { print_str("gone") }
+        return async.Step.Done
+    })?
+    print_str(" at ")
+    print_u64(l.now().ns / 1000000u64)
+    show(o)
+    return Ok(())
+}
+
+// ending has a task of each state cancelled or aborted by the last one.
+func ending(abort: bool) -> Result[(), io.IoErr] {
+    if abort { say("-- abort: destroyed after the step, without another") } else { say("-- cancel: one more step, whatever the task waited for") }
+    l := async.Loop[Worker].simulated(at_zero())?
+    asleep := l.spawn(worker(1u64, 0u64))
+    parked := l.spawn(worker(2u64, 0u64))
+    yielding := l.spawn(worker(3u64, 0u64))
+    killer := l.spawn(worker(4u64, 0u64))
+    later := l.spawn(worker(5u64, 0u64))  // ready in the turn that ends it
+    o := l.run(|t, cx| {
+        n := t.tag.name
+        if cx.cancelled() {
+            mark(n, 99u8)
+            return async.Step.Done
+        }
+        mark(n, 0u8)
+        if n == 1u64 { cx.wake_after(time.seconds(60u64)) }
+        if n == 3u64 { return async.Step.Yield }
+        if n != 4u64 { return async.Step.Wait }
+        unborn := cx.spawn(worker(6u64, 0u64))
+        ids := [asleep, parked, yielding, later, unborn, cx.id()]
+        for id in ids {
+            if abort {
+                if !cx.abort(id) || cx.abort(id) || cx.alive(id) || cx.wake(id) { print_str("?") }
+            } else {
+                if !cx.cancel(id) || !cx.cancel(id) { print_str("?") }
+            }
+        }
+        print_str(" left ")
+        print_u64(u64(cx.len()))
+        return async.Step.Wait
+    })?
+    print_str(" at ")
+    print_u64(l.now().ns)
+    show(o)
+    return Ok(())
+}
+
+func draining() -> Result[(), io.IoErr] {
+    say("-- a cancelled task may take its time")
+    l := async.Loop[Worker].simulated(at_zero())?
+    slow := l.spawn(worker(1u64, 2u64))
+    l.cancel_all()
+    o := l.run(|t, cx| {
+        if !cx.cancelled() { print_str("?") }
+        mark(t.tag.name, 99u8)
+        if t.left == 0u64 { return async.Step.Done }
+        t.left = t.left - 1u64
+        cx.wake_after(time.seconds(1u64))
+        return async.Step.Wait
+    })?
+    print_str(" at ")
+    print_u64(l.now().ns)
+    show(o)
+    return Ok(())
+}
+
+func lifecycle() -> Result[(), io.IoErr] {
+    say("-- stop keeps the rest, and the next run goes on where it was")
+    l := async.Loop[Worker].simulated(at_zero())?
+    empty := l.run(|t, cx| async.Step.Done)?
+    show(empty)
+    for k in 1u64..5u64 { id := l.spawn(worker(k, 0u64)) }
+    for round in 0u64..3u64 {
+        o := l.run(|t, cx| {
+            mark(t.tag.name, 0u8)
+            if t.tag.name == 2u64 && t.left == 0u64 {
+                t.left = 1u64
+                cx.stop()
+                return async.Step.Yield
+            }
+            if t.tag.name == 3u64 { return async.Step.Wait }
+            return async.Step.Done
+        })?
+        print_str(" left ")
+        print_u64(u64(l.len()))
+        show(o)
+    }
+    say("-- a turn that has nothing to wait for returns at once; an aborted task is no work")
+    left := l.spawn(worker(7u64, 0u64))
+    gone := l.abort(left)
+    n := l.turn(time.seconds(5u64), |t, cx| async.Step.Done)?
+    print_str(" steps ")
+    print_u64(u64(n))
+    println()
+    say("-- and the loop destroys what is left")
+    return Ok(())
+}
+
+// Each task of crowd waits for task 0, gives up after a second and waits again,
+// which leaves the loop entries to forget.
+func crowd() -> Result[(), io.IoErr] {
+    say("-- thirty wait for one, each asking four times over: all are woken, once")
+    l := async.Loop[u64].simulated(at_zero())?
+    job := l.spawn(0u64)
+    for k in 0u64..30u64 { id := l.spawn(1u64) }
+    var notified: u64 = 0u64
+    var steps: u64 = 0u64
+    o := l.run(|t, cx| {
+        steps = steps + 1u64
+        if t == 0u64 {
+            if cx.woke_by().timer { return async.Step.Done }
+            cx.wake_after(time.seconds(9u64))
+            return async.Step.Wait
+        }
+        if cx.woke_by().notified {
+            notified = notified + 1u64
+            return async.Step.Done
+        }
+        t = t + 1u64
+        waits := cx.wait_done(job)
+        if t < 5u64 { cx.wake_after(time.seconds(1u64)) }
+        return async.Step.Wait
+    })?
+    print_str(" notified ")
+    print_u64(notified)
+    print_str(" steps ")
+    print_u64(steps)
+    show(o)
+    return Ok(())
+}
+
+func forgetting() -> Result[(), io.IoErr] {
+    say("-- a yield forgets what the step asked for")
+    l := async.Loop[u64].simulated(at_zero())?
+    other := l.spawn(10u64)
+    a := l.spawn(0u64)
+    o := l.run(|t, cx| {
+        if t == 10u64 { return async.Step.Done }
+        t = t + 1u64
+        if t == 1u64 { return async.Step.Yield }
+        if t == 2u64 {
+            cx.wake_after(time.nanos(0u64))
+            return async.Step.Yield
+        }
+        c := cx.woke_by()
+        print_str(" timer ")
+        print_bool(c.timer)
+        return async.Step.Done
+    })?
+    show(o)
+
+    say("-- an aborted task's timer is gone with it, also when its slot is used again")
+    m := async.Loop[u64].simulated(at_zero())?
+    sleeper := m.spawn(10u64)
+    n := m.turn(time.nanos(0u64), |t, cx| {
+        cx.wake_after(time.nanos(t))
+        return async.Step.Wait
+    })?
+    gone := m.abort(sleeper)
+    next := m.spawn(50u64)
+    ready := m.spawn(0u64)
+    gone2 := m.abort(ready)
+    for k in 0u64..2u64 {
+        ran := m.turn(time.seconds(1u64), |t, cx| {
+            if cx.woke_by().timer {
+                print_str(" woken at ")
+                print_u64(cx.now().ns)
+                return async.Step.Done
+            }
+            cx.wake_after(time.nanos(t))
+            return async.Step.Wait
+        })?
+    }
+    println()
+
+    say("-- an aborted task is not work that is ready: turn waits for the one that sleeps")
+    q := async.Loop[u64].simulated(at_zero())?
+    b := q.spawn(7u64)
+    first := q.turn(time.nanos(0u64), |t, cx| {
+        cx.wake_after(time.nanos(t))
+        return async.Step.Wait
+    })?
+    c := q.spawn(1u64)
+    gone3 := q.abort(c)
+    second := q.turn(time.seconds(1u64), |t, cx| async.Step.Done)?
+    print_str(" steps ")
+    print_u64(u64(second))
+    print_str(" at ")
+    print_u64(q.now().ns)
+    println()
+    return Ok(())
+}
+
+func all() -> Result[(), io.IoErr] {
+    fairness()?
+    spawning()?
+    waking()?
+    joining()?
+    crowd()?
+    forgetting()?
+    ending(false)?
+    ending(true)?
+    draining()?
+    lifecycle()?
+    println()
+    return Ok(())
+}
+
+func main() -> i32 {
+    match all() {
+        Ok(u) => say("done")
+        Err(e) => say("failed")
+    }
+    return 0i32
+}

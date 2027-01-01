@@ -1,0 +1,23 @@
+-- twenty clients, a listener and its connections
+ finished: right answers 20, bytes 160, more than 21 tasks at once: true
+-- a hundred sockets ready together: each is read once for each byte
+ read 0 read 100 read 200 out of step 0 left 0
+-- a hundred and fifty that are always ready: none is left out
+ each read several: true
+-- a megabyte through a socket that holds far less
+ received 1048576, the writer had to wait: true, failed: false
+-- an idle limit, a cancel, an abort and the loop's end each close the socket
+ idle cancelled true true true left 1 true
+-- two tasks that want one socket: the second is told, and has it after the first
+ 1 waits, 2 is refused, 1 reads, 2 waits, 2 reads,
+-- what one task waits for adds up; waiting for nothing is refused
+ refused, ready to write
+-- tasks whose sockets are ready together are stepped in the order they began to wait
+ 4 3 2 1 0
+-- to read or to write, when only reading is possible
+true
+-- an aborted task leaves a shared socket to others, and nothing to wait for
+ taken over, stalled
+-- sockets closed and opened under the same numbers
+ woken 200, failed 0
+done

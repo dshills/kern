@@ -1,0 +1,860 @@
+// std/async: a cooperative event loop. One thread runs many tasks, and a
+// task that has nothing to do waits for a socket, a time, another task or a
+// wake without holding the others up. Imported with `import "std/async"`,
+// for hosted programs; docs/async.md is the guide.
+//
+// A task is a value of a type T the program chooses, usually a union with a
+// variant for each kind of task, and a step is a call that moves one task
+// on a little and says what it wants next. The loop owns the tasks:
+//
+//     l := async.Loop[Task].new()?
+//     id := l.spawn(Greeter(0u64))
+//     l.run(|t, cx| step(t, cx, shared))?
+//
+//     func step(t: edit[Task], cx: edit[async.Context[Task]], shared: edit[State]) -> async.Step
+//
+// There is no hidden stack: what a task must remember between two steps is
+// in its T, and what tasks share is what the closure captures.
+//
+// The order of everything here is fixed by the order things happened in,
+// except for which sockets the system reports together. The module has no
+// unsafe code.
+module async
+import "std/deque"
+import "std/io"
+import "std/map"
+import "std/net"
+import "std/time"
+
+// Step is what a step asks for when it returns. Done: destroy the task.
+// Yield: step again in the next turn, whatever was asked for during this
+// step being forgotten. Wait: step again when something this step asked for
+// (wait_for, read, write, accept, wake_after, wake_at, wait_done) has
+// happened, or when the task is woken or cancelled.
+union Step { Done; Yield; Wait }
+
+// Outcome is why Loop.run returned. Finished: no task is left. Stopped: a
+// step called stop; the tasks that are left are kept, and another run goes
+// on with them. Stalled: tasks are left and every one of them waits for
+// something only another task could do; they are kept too.
+union Outcome { Finished; Stopped; Stalled }
+
+// Cause is what has happened to a task since its last step: a socket it
+// waited for is ready (io), its time has come (timer), another task woke it
+// or finished while it waited for that (notified). Several may be set, and
+// none is in a first step, after Yield, or when it was only cancelled.
+struct Cause { io: bool; timer: bool; notified: bool }
+
+// TaskId names a task of one loop. It is never used again for another task
+// of that loop, so an id may be kept after the task is gone. An id of one
+// loop means nothing to another.
+struct TaskId { slot: usize; gen: u64 }
+
+impl TaskId {
+    func equals(view self, other: TaskId) -> bool { return self.slot == other.slot && self.gen == other.gen }
+}
+
+// Stream is a socket that Context.read and Context.write can use: None is
+// "not without waiting". Each call must return at once.
+interface Stream {
+    func try_read(edit self, buf: edit[]u8) -> Result[Option[usize], io.IoErr]
+    func try_write(edit self, data: view[]u8) -> Result[Option[usize], io.IoErr]
+}
+impl Stream for net.TcpStream {
+    func try_read(edit self, buf: edit[]u8) -> Result[Option[usize], io.IoErr] { return self.read_timeout(buf, time.nanos(0u64)) }
+    func try_write(edit self, data: view[]u8) -> Result[Option[usize], io.IoErr] { return self.write_timeout(data, time.nanos(0u64)) }
+}
+impl Stream for net.UnixStream {
+    func try_read(edit self, buf: edit[]u8) -> Result[Option[usize], io.IoErr] { return self.read_timeout(buf, time.nanos(0u64)) }
+    func try_write(edit self, data: view[]u8) -> Result[Option[usize], io.IoErr] { return self.write_timeout(data, time.nanos(0u64)) }
+}
+
+// FdSource lets the loop end a watch when the socket itself is out of its
+// reach, inside a task.
+struct FdSource { fd: i32 }
+impl net.Source for FdSource { func descriptor(view self) -> i32 { return self.fd } }
+
+// Waiter is a task that waits for another to finish, for as long as its
+// slot's epoch is the one it had then.
+struct Waiter { slot: usize; gen: u64; epoch: u64 }
+
+// Slot is the loop's side of one task. gen counts the tasks the slot has
+// held, from 1, so that a zeroed TaskId names none. epoch is new each time
+// the task's waits are ended: it dates the current wait.
+struct Slot nocopy {
+    gen: u64
+    epoch: u64
+    queued: bool  // in the ready queue
+    cancelled: bool
+    doomed: bool  // aborted, to be destroyed after the running step
+    cause: Cause  // what has happened since the last step
+    fds: Vec[i32]  // watched for this task
+    armed: bool  // in the timer heap, at heap_at, for the instant at
+    at: u64
+    order: u64  // when the timer was set, among all timers
+    heap_at: usize
+    waiters: Vec[Waiter]
+    prune_at: usize  // the number of waiters to look for stale ones at
+}
+
+// Watch is which task a descriptor is watched for, and for what.
+struct Watch { slot: usize; readable: bool; writable: bool }
+
+// Born is a task spawned by the step that is running, and its slot. It is a
+// union so that a match takes the task out.
+union Born[T] { Task(usize, T) }
+
+func no_cause() -> Cause { return Cause { io: false, timer: false, notified: false } }
+
+// Context is what a step can ask of its loop. It is only ever lent to a
+// step; the waits it sets belong to the task being stepped, and last until
+// that task's next step.
+struct Context[T] nocopy {
+    poller: net.Poller
+    events: Vec[net.Ready]
+    hits: Vec[usize]  // slots with an event, in order of epoch
+    slots: Vec[Slot]
+    free: Vec[usize]
+    live: usize
+    ready: deque.Deque[TaskId]
+    timers: Vec[usize]  // a heap of slots, the next to fire first
+    watches: map.Map[usize, Watch]  // by descriptor
+    born: deque.Deque[Born[T]]
+    doomed: Vec[TaskId]
+    ticks: u64  // dates epochs and timers
+    current: TaskId
+    cause: Cause
+    stopping: bool
+    simulated: bool
+    clock: u64  // the time, when simulated
+}
+
+impl Context[T] {
+    // ---- the running task ----
+
+    // id is the task being stepped.
+    func id(view self) -> TaskId { return self.current }
+
+    // woke_by is what has happened since this task's last step. It is a
+    // hint: a task should still try its socket or look at its state.
+    func woke_by(view self) -> Cause { return self.cause }
+
+    // cancelled is whether this task has been asked to end. It stays true.
+    func cancelled(view self) -> bool { return self.slots.get(self.current.slot).cancelled }
+
+    // ---- time ----
+
+    // now is the loop's clock: the monotonic clock, or the simulated one.
+    func now(view self) -> time.Instant { return time.Instant { ns: self.clock_ns() } }
+
+    // after is the deadline d from now, for a time limit that spans several
+    // steps. Past the last instant there is, it is that instant.
+    func after(view self, d: time.Duration) -> time.Deadline { return time.Deadline { at: saturating_add(self.clock_ns(), d.ns) } }
+
+    // expired is whether a deadline has come by the loop's clock.
+    func expired(view self, d: time.Deadline) -> bool { return self.clock_ns() >= d.at }
+
+    // wake_after asks for a step no sooner than d from now. A task has one
+    // timer: of several calls in one step the earliest time counts.
+    func wake_after(edit self, d: time.Duration) {
+        at := self.after(d)
+        self.wake_at(at)
+    }
+
+    // wake_at is wake_after for a deadline, at once if it has come.
+    func wake_at(edit self, d: time.Deadline) {
+        i := self.current.slot
+        var n: usize = self.timers.len()
+        with s := self.slots.at(i) {
+            if s.armed {
+                if s.at <= d.at { return }
+                n = s.heap_at
+            }
+        }
+        self.ticks = self.ticks + 1u64
+        fresh := n == self.timers.len()
+        if fresh { self.timers.push(i) }
+        with s := self.slots.at(i) {
+            s.armed = true
+            s.at = d.at
+            s.order = self.ticks
+            s.heap_at = n
+        }
+        self.sift_up(n)
+    }
+
+    // ---- sockets ----
+
+    // wait_for asks for a step when s can be read, written or either
+    // (neither is an error of kind InvalidInput). Calls for several sockets
+    // add up, and so do two calls for one. A socket that another task is
+    // waiting for is an error of kind AlreadyExists.
+    //
+    // Closing a socket ends the waits for it without a wake, for the system
+    // stops reporting it and tells nobody. So a task that closes one that
+    // another waits for should wake that task too.
+    func wait_for[S: net.Source](edit self, s: view[S], readable: bool, writable: bool) -> Result[(), io.IoErr] {
+        fd := s.descriptor()
+        if fd < 0i32 || (!readable && !writable) { return Err(io.error_of(io.ErrKind.InvalidInput)) }
+        k := usize(fd)
+        i := self.current.slot
+        src := FdSource { fd: fd }
+        var w: Watch = Watch { slot: i, readable: readable, writable: writable }
+        var mine: bool = false
+        if self.watches.contains(k) {
+            old := copy(self.watches.get(k))
+            if old.slot == i {
+                mine = true
+                w.readable = readable || old.readable
+                w.writable = writable || old.writable
+            } else if self.still_watched(src, old)? {
+                return Err(io.error_of(io.ErrKind.AlreadyExists))
+            }
+            // else the socket that was watched is closed, and this is a new
+            // one under its number: the watch changes hands
+        }
+        self.poller.watch(src, u64(k), w.readable, w.writable)?
+        replaced := self.watches.insert(k, w)
+        if !mine {
+            with e := self.slots.at(i) { e.fds.push(fd) }
+        }
+        return Ok(())
+    }
+
+    // still_watched is whether the system still has the watch w of src,
+    // which it drops when the socket is closed. The only way to ask is to
+    // end the watch; one that was there is put back.
+    func still_watched(edit self, src: view[FdSource], w: Watch) -> Result[bool, io.IoErr] {
+        match self.poller.unwatch(src) {
+            Ok(u) => { }
+            Err(e) => { return Ok(false) }
+        }
+        self.poller.watch(src, u64(src.fd), w.readable, w.writable)?
+        return Ok(true)
+    }
+
+    // read reads what has arrived: Some(n) for n bytes (0 at the end of the
+    // stream, or for an empty buf). None when nothing has, and the task is
+    // then set to wait for it: return Wait.
+    func read[S: Stream + net.Source](edit self, s: edit[S], buf: edit[]u8) -> Result[Option[usize], io.IoErr] {
+        r := s.try_read(buf)?
+        match r {
+            Some(n) => { return Ok(Some(n)) }
+            None => { self.wait_for(s, true, false)? }
+        }
+        return Ok(None)
+    }
+
+    // write offers data to the system: Some(n) when it took the first n
+    // bytes, which may be fewer than all. None when it took none, and the
+    // task is then set to wait for room: return Wait.
+    func write[S: Stream + net.Source](edit self, s: edit[S], data: view[]u8) -> Result[Option[usize], io.IoErr] {
+        r := s.try_write(data)?
+        match r {
+            Some(n) => { return Ok(Some(n)) }
+            None => { self.wait_for(s, false, true)? }
+        }
+        return Ok(None)
+    }
+
+    // accept takes a connection that has arrived. None when none has, and
+    // the task is then set to wait for one: return Wait.
+    func accept(edit self, l: edit[net.TcpListener]) -> Result[Option[net.TcpStream], io.IoErr] {
+        r := l.accept_timeout(time.nanos(0u64))?
+        match move r {
+            Some(c) => { return Ok(Some(c)) }
+            None => { self.wait_for(l, true, false)? }
+        }
+        return Ok(None)
+    }
+
+    // accept_unix is accept for a Unix-domain listener.
+    func accept_unix(edit self, l: edit[net.UnixListener]) -> Result[Option[net.UnixStream], io.IoErr] {
+        r := l.accept_timeout(time.nanos(0u64))?
+        match move r {
+            Some(c) => { return Ok(Some(c)) }
+            None => { self.wait_for(l, true, false)? }
+        }
+        return Ok(None)
+    }
+
+    // ---- other tasks ----
+
+    // spawn adds a task, whose first step is in the next turn, after those
+    // of the tasks that are ready already. It traps oom when there is no
+    // memory for it, as every call here that must grow the loop's tables.
+    func spawn(edit self, t: own T) -> TaskId {
+        id := self.reserve()
+        self.born.push_back(Task(id.slot, t))
+        return id
+    }
+
+    // alive is whether a task has neither finished nor been aborted.
+    func alive(view self, id: TaskId) -> bool {
+        if id.slot >= self.slots.len() { return false }
+        with s := self.slots.get(id.slot) { return s.gen == id.gen && !s.doomed }
+        return false
+    }
+
+    // len is how many tasks there are, this one included.
+    func len(view self) -> usize { return self.live }
+
+    // wake has a task stepped, whatever it waits for: in this turn if it is
+    // ready and its step is still to come, else in the next. It is never
+    // lost: a step follows every wake, one for all the wakes before it,
+    // and a running task that is woken is stepped again. False when the
+    // task is gone.
+    func wake(edit self, id: TaskId) -> bool {
+        if !self.alive(id) { return false }
+        with s := self.slots.at(id.slot) { s.cause.notified = true }
+        self.enqueue(id.slot)
+        return true
+    }
+
+    // wait_done asks for a step when a task finishes or is aborted. False
+    // when it is gone already, and there is nothing to wait for. A task may
+    // wait for several others; one that waits for itself stays waiting.
+    func wait_done(edit self, id: TaskId) -> bool {
+        if !self.alive(id) { return false }
+        me := self.current
+        var w: Waiter = Waiter { slot: me.slot, gen: me.gen, epoch: 0u64 }
+        with s := self.slots.get(me.slot) { w.epoch = s.epoch }
+        var count: usize = 0usize
+        var limit: usize = 0usize
+        with s := self.slots.get(id.slot) {
+            count = s.waiters.len()
+            limit = s.prune_at
+        }
+        if count >= limit { self.prune(id.slot) }
+        with s := self.slots.at(id.slot) { s.waiters.push(w) }
+        return true
+    }
+
+    // cancel asks a task to end: cancelled() is true in its next step,
+    // which comes when that of a wake would. What it does then
+    // is its own affair: return Done, or first send a last message, with
+    // Wait as usual. False when the task is gone. A second cancel does
+    // nothing more.
+    func cancel(edit self, id: TaskId) -> bool {
+        if !self.alive(id) { return false }
+        var again: bool = false
+        with s := self.slots.at(id.slot) {
+            again = s.cancelled
+            s.cancelled = true
+        }
+        if !again { self.enqueue(id.slot) }
+        return true
+    }
+
+    // cancel_others cancels every task but this one.
+    func cancel_others(edit self) { self.cancel_except(self.current) }
+
+    // abort ends a task without another step: it is destroyed, and its
+    // sockets closed, as soon as the running step returns. alive is false
+    // at once. A task may abort itself, and what its step returns then does
+    // not matter. False when the task is gone.
+    func abort(edit self, id: TaskId) -> bool {
+        if !self.alive(id) { return false }
+        with s := self.slots.at(id.slot) { s.doomed = true }
+        self.doomed.push(id)
+        return true
+    }
+
+    // stop has run (or turn) return as soon as this step does, with every
+    // task kept: those that were to be stepped are, by the next run.
+    func stop(edit self) { self.stopping = true }
+
+    // ---- the loop's side ----
+
+    func clock_ns(view self) -> u64 {
+        if self.simulated { return self.clock }
+        return time.now().ns
+    }
+
+    func cancel_except(edit self, me: TaskId) {
+        for i in 0usize..self.slots.len() {
+            var id: TaskId = TaskId { slot: i, gen: 0u64 }
+            with s := self.slots.get(i) { id.gen = s.gen }
+            // a free slot has the number of a task that is yet to be
+            if !id.equals(me) && self.occupied(i) { done := self.cancel(id) }
+        }
+    }
+
+    // occupied is whether a slot holds a task: epoch is 0 when it is free.
+    func occupied(view self, i: usize) -> bool { return self.slots.get(i).epoch != 0u64 }
+
+    // reserve takes a slot for a new task and has it stepped.
+    func reserve(edit self) -> TaskId {
+        var i: usize = self.slots.len()
+        match self.free.pop() {
+            Some(k) => { i = k }
+            None => {
+                self.slots.push(Slot {
+                    gen: 1u64,
+                    epoch: 0u64,
+                    queued: false,
+                    cancelled: false,
+                    doomed: false,
+                    cause: no_cause(),
+                    fds: Vec[i32].new(),
+                    armed: false,
+                    at: 0u64,
+                    order: 0u64,
+                    heap_at: 0usize,
+                    waiters: Vec[Waiter].new(),
+                    prune_at: 4usize,
+                })
+            }
+        }
+        self.ticks = self.ticks + 1u64
+        var id: TaskId = TaskId { slot: i, gen: 0u64 }
+        with s := self.slots.at(i) {
+            s.epoch = self.ticks
+            id.gen = s.gen
+        }
+        self.live = self.live + 1usize
+        self.enqueue(i)
+        return id
+    }
+
+    // enqueue puts a task at the end of the ready queue, unless it is there.
+    func enqueue(edit self, i: usize) {
+        var id: TaskId = TaskId { slot: i, gen: 0u64 }
+        with s := self.slots.at(i) {
+            if s.queued { return }
+            s.queued = true
+            id.gen = s.gen
+        }
+        self.ready.push_back(id)
+    }
+
+    // disarm ends every wait of a task. It is done before a step and before
+    // a task is destroyed, so that no watch outlives the socket's owner and
+    // meets the next socket with the same number.
+    func disarm(edit self, i: usize) {
+        while true {
+            var next: Option[i32] = None
+            with s := self.slots.at(i) { next = s.fds.pop() }
+            match next {
+                Some(fd) => {
+                    // the watch may have changed hands (wait_for)
+                    k := usize(fd)
+                    if self.watches.contains(k) && self.watches.get(k).slot == i {
+                        // an error means that the socket is closed already
+                        src := FdSource { fd: fd }
+                        gone := self.poller.unwatch(src)
+                        was := self.watches.remove(k)
+                    }
+                }
+                None => { break }
+            }
+        }
+        if self.slots.get(i).armed { self.remove_timer(i) }
+        self.ticks = self.ticks + 1u64
+        with s := self.slots.at(i) { s.epoch = self.ticks }
+    }
+
+    // begin makes a task the running one.
+    func begin(edit self, id: TaskId) {
+        self.disarm(id.slot)
+        with s := self.slots.at(id.slot) {
+            s.queued = false
+            self.cause = s.cause
+            s.cause = no_cause()
+        }
+        self.current = id
+    }
+
+    // retire ends a task's place in the loop and wakes those that waited
+    // for it, in the order they began to. The task itself is the caller's.
+    func retire(edit self, i: usize) {
+        self.disarm(i)
+        waiters := Vec[Waiter].new()
+        with s := self.slots.at(i) {
+            waiters = replace(s.waiters, Vec[Waiter].new())
+            s.prune_at = 4usize
+            s.gen = s.gen + 1u64
+            s.epoch = 0u64
+            s.queued = false
+            s.cancelled = false
+            s.doomed = false
+            s.cause = no_cause()
+        }
+        self.live = self.live - 1usize
+        for k in 0usize..waiters.len() {
+            w := copy(waiters.get(k))
+            if self.waiting(w) { woken := self.wake(TaskId { slot: w.slot, gen: w.gen }) }
+        }
+        self.free.push(i)
+    }
+
+    // waiting is whether a task is still in the wait it asked for.
+    func waiting(view self, w: Waiter) -> bool {
+        with s := self.slots.get(w.slot) { return s.gen == w.gen && s.epoch == w.epoch }
+        return false
+    }
+
+    // prune drops the waiters of a task that have moved on, and puts off
+    // the next look until the list has doubled.
+    func prune(edit self, i: usize) {
+        var old: Vec[Waiter] = Vec[Waiter].new()
+        with s := self.slots.at(i) { old = replace(s.waiters, Vec[Waiter].new()) }
+        kept := Vec[Waiter].new()
+        for k in 0usize..old.len() {
+            w := copy(old.get(k))
+            if self.waiting(w) { kept.push(w) }
+        }
+        with s := self.slots.at(i) {
+            s.prune_at = kept.len() * 2usize + 4usize
+            s.waiters = kept
+        }
+    }
+
+    // ---- timers: a binary heap that knows where each task is in it ----
+
+    // sooner is whether the timer of slot a fires before that of slot b:
+    // by time, then by which was set first.
+    func sooner(view self, a: usize, b: usize) -> bool {
+        x := self.slots.get(a).at
+        y := self.slots.get(b).at
+        if x != y { return x < y }
+        return self.slots.get(a).order < self.slots.get(b).order
+    }
+    func timer(view self, k: usize) -> usize { return copy(self.timers.get(k)) }
+    func place(edit self, k: usize, slot: usize) {
+        with t := self.timers.at(k) { t = slot }
+        with s := self.slots.at(slot) { s.heap_at = k }
+    }
+    func sift_up(edit self, from: usize) {
+        var k: usize = from
+        while k > 0usize {
+            up := (k - 1usize) / 2usize
+            a := self.timer(k)
+            b := self.timer(up)
+            if !self.sooner(a, b) { return }
+            self.place(k, b)
+            self.place(up, a)
+            k = up
+        }
+    }
+    func sift_down(edit self, from: usize) {
+        var k: usize = from
+        n := self.timers.len()
+        while true {
+            var best: usize = k
+            left := k * 2usize + 1usize
+            if left < n && self.sooner(self.timer(left), self.timer(best)) { best = left }
+            if left + 1usize < n && self.sooner(self.timer(left + 1usize), self.timer(best)) { best = left + 1usize }
+            if best == k { return }
+            a := self.timer(k)
+            b := self.timer(best)
+            self.place(k, b)
+            self.place(best, a)
+            k = best
+        }
+    }
+    func remove_timer(edit self, i: usize) {
+        var k: usize = 0usize
+        with s := self.slots.at(i) {
+            k = s.heap_at
+            s.armed = false
+        }
+        match self.timers.pop() {
+            Some(last) => {
+                if last != i {
+                    self.place(k, last)
+                    self.sift_up(k)
+                    self.sift_down(k)
+                }
+            }
+            None => { }
+        }
+    }
+    // next_at is when the next timer fires.
+    func next_at(view self) -> Option[u64] {
+        if self.timers.len() == 0usize { return None }
+        return Some(self.slots.get(self.timer(0usize)).at)
+    }
+
+    // ---- collecting what has happened ----
+
+    // fire makes ready every task whose time has come, earliest first.
+    func fire(edit self) {
+        now := self.clock_ns()
+        while self.timers.len() > 0usize {
+            i := self.timer(0usize)
+            with s := self.slots.at(i) {
+                if s.at > now { return }
+                s.cause.timer = true
+            }
+            self.remove_timer(i)
+            self.enqueue(i)
+        }
+    }
+
+    // deliver makes ready the tasks whose sockets the last poll named, the
+    // one that has waited longest first. A socket reported twice, or a
+    // task with two sockets, is one wake.
+    func deliver(edit self) {
+        self.hits.clear()
+        for k in 0usize..self.events.len() {
+            // the token is the descriptor, whose watch says which task
+            fd := usize(self.events.get(k).token)
+            if !self.watches.contains(fd) { continue }
+            i := self.watches.get(fd).slot
+            self.hits.push(i)
+            var at: usize = self.hits.len() - 1usize
+            while at > 0usize {
+                before := copy(self.hits.get(at - 1usize))
+                if self.slots.get(before).epoch <= self.slots.get(i).epoch { break }
+                with h := self.hits.at(at) { h = before }
+                at = at - 1usize
+            }
+            with h := self.hits.at(at) { h = i }
+        }
+        for k in 0usize..self.hits.len() {
+            i := copy(self.hits.get(k))
+            with s := self.slots.at(i) { s.cause.io = true }
+            self.enqueue(i)
+        }
+    }
+
+    // pause looks at the sockets once, waiting at most ns for one to be
+    // ready (without end when timed is false).
+    func pause(edit self, ns: u64, timed: bool) -> Result[(), io.IoErr] {
+        self.events.clear()
+        // an hour at a time: the caller looks at the clock and comes back
+        var part: u64 = ns
+        if part > 3600000000000u64 { part = 3600000000000u64 }
+        if self.watches.len() > 0usize {
+            if timed {
+                n := self.poller.wait_timeout(self.events, time.nanos(part))?
+            } else {
+                n := self.poller.wait(self.events)?
+            }
+        } else if timed {
+            time.sleep(time.nanos(part))
+        }
+        return Ok(())
+    }
+
+    // trim drops the entries of aborted tasks from the front of the ready
+    // queue, so that one that is not empty holds a task that is ready.
+    func trim(edit self) {
+        while true {
+            match self.ready.peek_front() {
+                Some(id) => {
+                    if self.alive(id) { return }
+                    gone := self.ready.pop_front()
+                }
+                None => { return }
+            }
+        }
+    }
+
+    // collect waits until a task is ready, or the clock is at limit. False
+    // when neither will ever be: nothing is ready, set or watched.
+    func collect(edit self, limit: u64) -> Result[bool, io.IoErr] {
+        self.trim()
+        while true {
+            now := self.clock_ns()
+            var target: u64 = limit
+            var timed: bool = limit != 18446744073709551615u64
+            match self.next_at() {
+                Some(at) => {
+                    if at < target { target = at }
+                    timed = true
+                }
+                None => {
+                    if self.ready.len() == 0usize && self.watches.len() == 0usize { return Ok(false) }
+                }
+            }
+            idle := self.ready.len() == 0usize
+            if !idle || (self.simulated && timed) {
+                self.pause(0u64, true)?
+            } else if target > now || !timed {
+                self.pause(saturating_sub(target, now), timed)?
+            } else {
+                self.pause(0u64, true)?
+            }
+            if self.simulated && timed && idle && self.events.len() == 0usize && target > self.clock { self.clock = target }
+            self.fire()
+            self.deliver()
+            if self.ready.len() > 0usize || self.clock_ns() >= limit { return Ok(true) }
+        }
+        return Ok(true)
+    }
+}
+
+// Loop owns tasks of type T and runs them on the thread that calls run.
+// Destroying it destroys its tasks, without another step, and so closes
+// their sockets.
+//
+// It works in turns. A turn looks once for what has happened and makes
+// those tasks ready, timers first (by time, then by which was set first),
+// then sockets (the task that has waited longest first); then it steps each
+// task that was ready, once, in the order they became so. A task that
+// yields, or that a step spawns, wakes or cancels, is stepped in the next
+// turn, unless it was ready in this one and its step is still to come. So no task is stepped twice before another that was ready,
+// and one that always yields holds up neither timers nor sockets.
+struct Loop[T] nocopy { tasks: Vec[Option[T]]; cx: Context[T] }
+
+impl Loop[T] {
+    // new is a loop without tasks, on the monotonic clock. The error is the
+    // system's, when it gives no readiness queue.
+    func new() -> Result[Loop[T], io.IoErr] { return Loop[T].make(false, 0u64) }
+
+    // simulated is a loop whose clock begins at start and stands still
+    // while tasks run. When no task is ready and no socket is either, it
+    // goes straight to the next timer instead of waiting: for tests of
+    // timing that take no time and always go the same way. The clock takes
+    // no notice of data on its way from another thread or process.
+    func simulated(start: time.Instant) -> Result[Loop[T], io.IoErr] { return Loop[T].make(true, start.ns) }
+
+    func make(simulated: bool, clock: u64) -> Result[Loop[T], io.IoErr] {
+        poller := net.Poller.new()?
+        return Ok(Loop[T] {
+            tasks: Vec[Option[T]].new(),
+            cx: Context[T] {
+                poller: poller,
+                events: Vec[net.Ready].new(),
+                hits: Vec[usize].new(),
+                slots: Vec[Slot].new(),
+                free: Vec[usize].new(),
+                live: 0usize,
+                ready: deque.Deque[TaskId].new(),
+                timers: Vec[usize].new(),
+                watches: map.Map[usize, Watch].new(),
+                born: deque.Deque[Born[T]].new(),
+                doomed: Vec[TaskId].new(),
+                ticks: 0u64,
+                current: TaskId { slot: 0usize, gen: 0u64 },
+                cause: no_cause(),
+                stopping: false,
+                simulated: simulated,
+                clock: clock,
+            },
+        })
+    }
+
+    // spawn adds a task, which is first stepped by the next run or turn.
+    func spawn(edit self, t: own T) -> TaskId {
+        id := self.cx.spawn(t)
+        self.settle()
+        return id
+    }
+
+    // len is how many tasks there are, and alive whether one of them is id.
+    func len(view self) -> usize { return self.cx.live }
+    func alive(view self, id: TaskId) -> bool { return self.cx.alive(id) }
+    func now(view self) -> time.Instant { return self.cx.now() }
+
+    // wake, cancel and abort are Context's, from outside a run. abort
+    // destroys the task before it returns.
+    func wake(edit self, id: TaskId) -> bool { return self.cx.wake(id) }
+    func cancel(edit self, id: TaskId) -> bool { return self.cx.cancel(id) }
+    func cancel_all(edit self) { self.cx.cancel_except(TaskId { slot: 0usize, gen: 0u64 }) }
+    func abort(edit self, id: TaskId) -> bool {
+        r := self.cx.abort(id)
+        self.settle()
+        return r
+    }
+
+    // run steps tasks until none is left, a step calls stop, or nothing can
+    // happen any more, and waits in between. The error is the system's, for
+    // the wait itself; the tasks are kept, and run may be called again.
+    func run(edit self, step: closure(edit[T], edit[Context[T]]) -> Step) -> Result[Outcome, io.IoErr] {
+        while self.cx.live > 0usize {
+            found := self.cx.collect(18446744073709551615u64)?
+            if !found { return Ok(Stalled) }
+            n := self.round(step)
+            if self.cx.stopping {
+                self.cx.stopping = false
+                return Ok(Stopped)
+            }
+        }
+        return Ok(Finished)
+    }
+
+    // turn is one turn, for a program with a loop of its own: it waits at
+    // most d for a task to be ready, steps those that are and returns how
+    // many steps that was. It is 0 when none was ready in that time, and
+    // then at once when nothing could have been: no timer set, no socket
+    // watched. A duration of zero does not wait.
+    func turn(edit self, d: time.Duration, step: closure(edit[T], edit[Context[T]]) -> Step) -> Result[usize, io.IoErr] {
+        limit := saturating_add(self.cx.clock_ns(), d.ns)
+        found := self.cx.collect(limit)?
+        n := self.round(step)
+        self.cx.stopping = false
+        return Ok(n)
+    }
+
+    // round steps the tasks that are ready now, and not those that become
+    // so meanwhile.
+    func round(edit self, step: closure(edit[T], edit[Context[T]]) -> Step) -> usize {
+        var ran: usize = 0usize
+        for k in 0usize..self.cx.ready.len() {
+            match self.cx.ready.pop_front() {
+                Some(id) => {
+                    // the entry of a task that was aborted stays behind
+                    if self.cx.alive(id) {
+                        self.step_one(id, step)
+                        ran = ran + 1usize
+                    }
+                }
+                None => { }
+            }
+            if self.cx.stopping { break }
+        }
+        return ran
+    }
+
+    func step_one(edit self, id: TaskId, step: closure(edit[T], edit[Context[T]]) -> Step) {
+        self.cx.begin(id)
+        var next: Step = Done
+        match self.tasks.at(id.slot) {
+            Some(t) => { next = step(t, self.cx) }
+            None => { }
+        }
+        match next {
+            Done => { self.finish(id) }
+            Yield => {
+                self.cx.disarm(id.slot)
+                self.cx.enqueue(id.slot)
+            }
+            Wait => { }
+        }
+        self.settle()
+    }
+
+    // finish destroys a task, unless that was done.
+    func finish(edit self, id: TaskId) {
+        if self.cx.slots.get(id.slot).gen != id.gen { return }
+        self.cx.retire(id.slot)
+        gone := replace(self.tasks.at(id.slot), None)
+        drop(gone)
+    }
+
+    // settle takes in the tasks a step spawned and destroys those it
+    // aborted, in that order: it may have done both to one.
+    func settle(edit self) {
+        while true {
+            match self.cx.born.pop_front() {
+                Some(b) => { self.admit(b) }
+                None => { break }
+            }
+        }
+        if self.cx.doomed.len() == 0usize { return }
+        doomed := replace(self.cx.doomed, Vec[TaskId].new())
+        for k in 0usize..doomed.len() { self.finish(copy(doomed.get(k))) }
+    }
+    func admit(edit self, b: own Born[T]) {
+        match move b {
+            Task(slot, t) => {
+                while self.tasks.len() <= slot { self.tasks.push(None) }
+                gone := replace(self.tasks.at(slot), Some(t))
+                drop(gone)
+            }
+        }
+    }
+}

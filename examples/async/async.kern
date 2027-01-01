@@ -1,0 +1,237 @@
+//! phase: 6
+//! expect: output async
+// async: an echo server and its clients on one thread, with std/async.
+//
+//     kern run examples/async/async.kern
+//
+// Many waits go on at once here and none holds up another: a
+// listener waits for connections, a connection for its client's lines, a
+// client for its answers or for the next time it has something to say, a
+// ticker for its next tick, and a supervisor for the clients to end.
+//
+//   - The eager client sends its lines one after another.
+//   - The patient client waits 40 ms before each line.
+//   - The silent client connects and says nothing. The server gives a
+//     connection half a second to say something and then closes it.
+//
+// The eager client is done first although it starts last, and the ticker
+// counts on through all of it. When the clients are done the supervisor
+// cancels the server and the ticker, and the loop ends with no task left.
+//
+// How it is built: a task is a value of the union Task, and step moves one
+// task on a little. What a task must remember while it waits is in its
+// variant; what they all share is in World. Nothing here blocks: cx.read,
+// cx.write and cx.accept return None when they would have to wait, having
+// told the loop what for, and the step then returns Wait.
+//
+// docs/async.md describes the module.
+module async_echo
+import "std/async"
+import "std/io"
+import "std/net"
+import "std/time"
+
+func say(s: view[]u8) { print_str(s); println() }
+
+// Echo is the server's side of a connection: what it has read and how much
+// of that it has sent back.
+struct Echo { s: net.TcpStream; buf: [256]u8; have: usize; sent: usize; limit: time.Deadline }
+
+// Client sends its line a number of times and reads each back.
+struct Client {
+    name: u8
+    s: net.TcpStream
+    lines: u32  // still to send
+    pause: time.Duration  // before each line
+    paused: bool
+    sent: usize  // how much of the line is sent
+    back: usize  // and how much has come back
+}
+
+union Task {
+    Listen(net.TcpListener)
+    Serve(Echo)
+    Talk(Client)
+    Tick
+    Supervise(clients: Vec[async.TaskId])
+}
+
+// World is what the tasks share.
+struct World { ticks: u64; echoed: u64; idle: u32; done: Vec[u8]; failed: u32 }
+
+const LINE: view[]u8 = "a line that comes back\n"
+func idle_limit() -> time.Duration { return time.millis(500u64) }
+
+// step gives a task a turn. A task whose socket fails ends, alone.
+func step(t: edit[Task], cx: edit[async.Context[Task]], w: edit[World]) -> async.Step {
+    match try_step(t, cx, w) {
+        Ok(next) => { return next }
+        Err(e) => {
+            w.failed = w.failed + 1u32
+            return async.Step.Done
+        }
+    }
+}
+func try_step(t: edit[Task], cx: edit[async.Context[Task]], w: edit[World]) -> Result[async.Step, io.IoErr] {
+    match t {
+        Listen(l) => { return listen(l, cx) }
+        Serve(c) => { return serve(c, cx, w) }
+        Talk(c) => { return talk(c, cx, w) }
+        Tick => {
+            if cx.cancelled() { return Ok(async.Step.Done) }
+            w.ticks = w.ticks + 1u64
+            cx.wake_after(time.millis(5u64))
+            return Ok(async.Step.Wait)
+        }
+        Supervise(clients) => {
+            while clients.len() > 0usize {
+                // false when that client is gone already
+                if cx.wait_done(copy(clients.get(clients.len() - 1usize))) { return Ok(async.Step.Wait) }
+                gone := clients.pop()
+            }
+            cx.cancel_others()
+            return Ok(async.Step.Done)
+        }
+    }
+}
+
+// listen takes one connection a step and starts a task for it.
+func listen(l: edit[net.TcpListener], cx: edit[async.Context[Task]]) -> Result[async.Step, io.IoErr] {
+    if cx.cancelled() { return Ok(async.Step.Done) }
+    match cx.accept(l)? {
+        Some(s) => {
+            limit := cx.after(idle_limit())
+            id := cx.spawn(Serve(Echo { s: s, buf: zero(), have: 0usize, sent: 0usize, limit: limit }))
+            return Ok(async.Step.Yield)
+        }
+        None => { return Ok(async.Step.Wait) }
+    }
+}
+
+// serve sends back what it has before it reads more, so a client that does
+// not read its answers is not read from either.
+func serve(c: edit[Echo], cx: edit[async.Context[Task]], w: edit[World]) -> Result[async.Step, io.IoErr] {
+    if c.sent < c.have {
+        match cx.write(c.s, c.buf[c.sent:c.have])? {
+            Some(n) => {
+                c.sent = c.sent + n
+                w.echoed = w.echoed + u64(n)
+                return Ok(async.Step.Yield)
+            }
+            None => { return Ok(wait_or_close(c, cx, w)) }
+        }
+    }
+    match cx.read(c.s, c.buf)? {
+        Some(n) => {
+            if n == 0usize { return Ok(async.Step.Done) }  // the client has left
+            c.have = n
+            c.sent = 0usize
+            c.limit = cx.after(idle_limit())
+            return Ok(async.Step.Yield)
+        }
+        None => { return Ok(wait_or_close(c, cx, w)) }
+    }
+}
+
+// wait_or_close waits for what the read or the write before it asked for,
+// or for the limit: whichever is first. When the limit has come the
+// connection is closed, whether its client says nothing or never reads.
+func wait_or_close(c: view[Echo], cx: edit[async.Context[Task]], w: edit[World]) -> async.Step {
+    if cx.expired(c.limit) {
+        w.idle = w.idle + 1u32
+        return async.Step.Done
+    }
+    cx.wake_at(c.limit)
+    return async.Step.Wait
+}
+
+func talk(c: edit[Client], cx: edit[async.Context[Task]], w: edit[World]) -> Result[async.Step, io.IoErr] {
+    if c.lines > 0u32 && c.sent == 0usize && !c.paused && c.pause.ns > 0u64 {
+        c.paused = true
+        cx.wake_after(c.pause)
+        return Ok(async.Step.Wait)
+    }
+    if c.lines > 0u32 && c.sent < len(LINE) {
+        match cx.write(c.s, LINE[c.sent:len(LINE)])? {
+            Some(n) => {
+                c.sent = c.sent + n
+                return Ok(async.Step.Yield)
+            }
+            None => { return Ok(async.Step.Wait) }
+        }
+    }
+    // the answer; or, for the silent client, the end of the connection
+    var buf: [64]u8 = zero()
+    match cx.read(c.s, buf)? {
+        Some(n) => {
+            if n == 0usize && c.lines > 0u32 {
+                w.failed = w.failed + 1u32  // closed before the answer came
+                return Ok(async.Step.Done)
+            }
+            c.back = c.back + n
+            if c.lines > 0u32 && c.back == len(LINE) {
+                c.lines = c.lines - 1u32
+                c.sent = 0usize
+                c.back = 0usize
+                c.paused = false
+                if c.lines > 0u32 { return Ok(async.Step.Yield) }
+            } else if n > 0usize { return Ok(async.Step.Yield) }
+            w.done.push(c.name)
+            return Ok(async.Step.Done)
+        }
+        None => { return Ok(async.Step.Wait) }
+    }
+}
+
+func client(name: u8, at: net.SocketAddr, lines: u32, pause_ms: u64) -> Result[Task, io.IoErr] {
+    // the one call that blocks: there is no connect that a loop can wait
+    // for, and on this machine it takes no time
+    s := net.TcpStream.connect(at)?
+    return Ok(Talk(Client { name: name, s: s, lines: lines, pause: time.millis(pause_ms), paused: false, sent: 0usize, back: 0usize }))
+}
+
+func run() -> Result[(), io.IoErr] {
+    ev := async.Loop[Task].new()?
+    l := net.TcpListener.bind(net.loopback_v4(0u16))?
+    at := l.local_addr()?
+    server := ev.spawn(Listen(l))
+    ticker := ev.spawn(Tick)
+    clients := Vec[async.TaskId].new()
+    clients.push(ev.spawn(client(83u8, at, 0u32, 0u64)?))  // S, silent
+    clients.push(ev.spawn(client(80u8, at, 5u32, 40u64)?))  // P, patient
+    clients.push(ev.spawn(client(69u8, at, 20u32, 0u64)?))  // E, eager
+    boss := ev.spawn(Supervise(clients))
+
+    w := World { ticks: 0u64, echoed: 0u64, idle: 0u32, done: Vec[u8].new(), failed: 0u32 }
+    outcome := ev.run(|t, cx| step(t, cx, w))?
+
+    match outcome {
+        Finished => say("every task ended")
+        Stopped => say("stopped")
+        Stalled => say("stalled")
+    }
+    with d := w.done.as_view() { print_str("clients done: "); print_u64(u64(len(d))); print_str(", the eager one first: "); print_bool(len(d) > 0usize && d[0usize] == 69u8); println() }
+    print_str("lines echoed: ")
+    print_u64(w.echoed / u64(len(LINE)))
+    println()
+    print_str("closed for saying nothing: ")
+    print_u64(u64(w.idle))
+    println()
+    print_str("the ticker went on meanwhile: ")
+    print_bool(w.ticks >= 5u64)
+    println()
+    print_str("tasks that failed: ")
+    print_u64(u64(w.failed))
+    println()
+    return Ok(())
+}
+
+func main() -> i32 {
+    match run() {
+        Ok(u) => { return 0i32 }
+        Err(e) => {
+            say("no loopback")
+            return 1i32
+        }
+    }
+}
