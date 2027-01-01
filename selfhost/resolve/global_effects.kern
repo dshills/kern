@@ -574,13 +574,17 @@ impl Typing {
         self.record_drops(g, count)
     }
 
-    // Generic code can store or call a pointer whose type still contains
-    // parameters. Match those with every value of the same arity.
+    // Substitution preserves every tag and key except at a parameter.
+    // Match parameters independently on either side. A zero child ends
+    // a list and cannot be filled in by a substitution.
     func value_matches(view self, want: usize, got: usize) -> bool {
         if want == got { return true }
+        if want == 0usize || got == 0usize { return false }
         a := self.shape(want)
         b := self.shape(got)
-        return a.key == b.key && self.count(a.a) == self.count(b.a) && (self.uses_parameter(want) || self.uses_parameter(got))
+        if a.tag == PARAM || b.tag == PARAM { return true }
+        return a.tag == b.tag && a.key == b.key &&
+            self.value_matches(a.a, b.a) && self.value_matches(a.b, b.b)
     }
 
     func link_effects(edit self) {

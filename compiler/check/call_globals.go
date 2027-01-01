@@ -198,7 +198,7 @@ func programEffects(prog *resolve.Program) callEffects {
 func (g *callGraph) solve() callEffects {
 	for _, s := range g.sets {
 		for _, v := range g.members {
-			if sameFunc(s.t, v.t) {
+			if resolve.MayMatch(s.t, v.t) {
 				s.node.calls(v.node)
 			}
 		}
@@ -351,15 +351,6 @@ func (g *callGraph) set(t *resolve.Func) *callNode {
 	s := &typeSet{t, g.node()}
 	g.sets = append(g.sets, s)
 	return s.node
-}
-
-// sameFunc also matches a type that mentions type parameters with every
-// type of its shape, since it can be instantiated to one of them.
-func sameFunc(a, b *resolve.Func) bool {
-	if resolve.Identical(a, b) {
-		return true
-	}
-	return a.Closure == b.Closure && len(a.Params) == len(b.Params) && len(a.Ret) == len(b.Ret) && (open(a) || open(b))
 }
 
 func open(t resolve.Type) bool {

@@ -169,6 +169,26 @@ func IsBool(t Type) bool {
 
 // Identical reports structural type identity.
 func Identical(a, b Type) bool {
+	return identical(a, b, false)
+}
+
+// MayMatch reports whether a and b could be identical after substitution.
+// Each type parameter on either side is an independent wildcard. Bounds
+// and repeated occurrences can make this answer conservative.
+func MayMatch(a, b Type) bool {
+	return identical(a, b, true)
+}
+
+func identical(a, b Type, wildcard bool) bool {
+	if wildcard {
+		if _, ok := a.(*TypeParamType); ok {
+			return true
+		}
+		if _, ok := b.(*TypeParamType); ok {
+			return true
+		}
+	}
+
 	if _, ok := a.(*Bad); ok {
 		return true
 	}
@@ -184,28 +204,39 @@ func Identical(a, b Type) bool {
 		return ok
 	case *Array:
 		y, ok := b.(*Array)
-		return ok && x.Len == y.Len && Identical(x.Elem, y.Elem)
+		return ok && x.Len == y.Len && identical(x.Elem, y.Elem, wildcard)
 	case *Slice:
 		y, ok := b.(*Slice)
-		return ok && Identical(x.Elem, y.Elem)
+		return ok && identical(x.Elem, y.Elem, wildcard)
 	case *Access:
 		y, ok := b.(*Access)
-		return ok && x.Edit == y.Edit && x.Seq == y.Seq && Identical(x.Elem, y.Elem)
+		// view[]T and view[[]T] lower to the same sequence access.
+		// An inferred parameter can also stand for the slice in view[T].
+		if wildcard && ok && x.Seq != y.Seq {
+			return x.Edit == y.Edit && identical(accessElem(x), accessElem(y), true)
+		}
+		return ok && x.Edit == y.Edit && x.Seq == y.Seq && identical(x.Elem, y.Elem, wildcard)
 	case *RawPtr:
 		y, ok := b.(*RawPtr)
-		return ok && Identical(x.Elem, y.Elem)
+		return ok && identical(x.Elem, y.Elem, wildcard)
 	case *Func:
 		y, ok := b.(*Func)
-		if !ok || len(x.Params) != len(y.Params) || len(x.Ret) != len(y.Ret) || x.Closure != y.Closure {
+		if !ok || len(x.Params) != len(y.Params) || x.Closure != y.Closure {
 			return false
 		}
 		for i := range x.Params {
-			if x.Params[i].Conv != y.Params[i].Conv || !Identical(x.Params[i].Type, y.Params[i].Type) {
+			if x.Params[i].Conv != y.Params[i].Conv || !identical(x.Params[i].Type, y.Params[i].Type, wildcard) {
 				return false
 			}
 		}
+		if len(x.Ret) != len(y.Ret) {
+			// An omitted result is unit. The explicit result can also
+			// be an open parameter that instantiates to unit.
+			return wildcard && ((len(x.Ret) == 0 && len(y.Ret) == 1 && identical(&Unit{}, y.Ret[0], true)) ||
+				(len(y.Ret) == 0 && len(x.Ret) == 1 && identical(x.Ret[0], &Unit{}, true)))
+		}
 		for i := range x.Ret {
-			if !Identical(x.Ret[i], y.Ret[i]) {
+			if !identical(x.Ret[i], y.Ret[i], wildcard) {
 				return false
 			}
 		}
@@ -216,7 +247,7 @@ func Identical(a, b Type) bool {
 			return false
 		}
 		for i := range x.Args {
-			if !Identical(x.Args[i], y.Args[i]) {
+			if !identical(x.Args[i], y.Args[i], wildcard) {
 				return false
 			}
 		}
@@ -230,7 +261,7 @@ func Identical(a, b Type) bool {
 			return false
 		}
 		for i := range x.Elems {
-			if !Identical(x.Elems[i], y.Elems[i]) {
+			if !identical(x.Elems[i], y.Elems[i], wildcard) {
 				return false
 			}
 		}
