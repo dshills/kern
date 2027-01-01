@@ -34,6 +34,28 @@ Des Moines enables tree culling by default. Metropolis keeps it opt-in with
 `?cull=1` because smaller planting batches added draws and showed no consistent
 timing benefit. Use `--rounds 3 --frames 36` to repeat these settings.
 
+## Adaptive detail and indirect draws
+
+On the same M4 Pro and Chromium 159, the default 120-frame replay ran
+three paired rounds per backend at 1280 × 720 with 12 warmup frames.
+Des Moines kept culling enabled on both sides. Metropolis compared the
+original batches with GPU compaction. The paired ratio uses each round's
+median before averaging geometrically, so it can differ from the ratio
+of the two reported medians.
+
+| Feature | Backend | CPU p50 off → on (ms) | Serialized p50 off → on (ms) | Paired ratio |
+| --- | --- | ---: | ---: | ---: |
+| Des Moines forest LOD | WebGPU | 2.88 → 3.12 | 16.60 → 14.36 | 1.183× |
+| Des Moines forest LOD | WebGL 2 | 2.57 → 2.94 | 15.15 → 13.67 | 1.026× |
+| Metropolis planting compaction | WebGPU | 2.10 → 2.29 | 12.60 → 11.40 | 1.079× |
+
+Forest LOD reduced mean submitted triangles from 6.36M to 4.80M at 366
+draws on both backends. Metropolis issued nine compute dispatches per
+pass at the median. Both features added CPU work. Earlier 36-frame runs
+overlapping other tests showed WebGPU ratios below 1 for both features.
+The camera samples and machine load differed, so keep both opt-in until
+longer runs on more devices establish a consistent benefit.
+
 ## Prerequisites
 
 Build both scenes locally from the repository root:
@@ -84,7 +106,15 @@ built local pages):
 ```sh
 CITY_BENCH_BROWSER=1 node --test examples/web-graphics/test/city-bench.test.mjs
 node tests/web-graphics/city-cull.browser.mjs auto webgpu webgl2
+node tests/web-graphics/forest-lod.browser.mjs auto webgpu webgl2
+node tests/web-graphics/city-cull.browser.mjs --gpu auto webgpu webgl2
+node examples/web-graphics/metropolis/compaction.browser.mjs
 ```
+
+The forest test checks image differences, triangle counts, seeks and cuts.
+The GPU tests inspect indirect draws and verify the original plant order in
+the main view and reflection. Run these checks separately from the timed
+replays because readback stalls the GPU.
 
 ### CLI options
 
