@@ -4505,3 +4505,61 @@ tests passed before and after. For a closure in a generic field, both
 drivers report two storage errors. The self-hosted JSON orders them by
 source position and Go reports the inner error first. This predates the
 change. The Go parity helper stops at the first failing engine.
+
+## 2027-01-01 · Check single-file helper extraction with cached signatures
+
+The old declaration fallback rebuilt the index and type environment
+even when adding a helper with a new name. For eligible `dev --stdio`
+checks, place the new declaration in the temporary suffix and expose
+it in its module during resolution. Remove the name before leaving
+resolution. Check the new signature before any edited body, including
+callers that precede the declaration. Roll back temporary symbols, loans
+and types. Keep the indexed baseline intact and retain one additional
+tree for exact repeats and to reuse the proof that the name was
+absent. Any transition through the project loader invalidates it.
+
+Require one changed source, matching headers and initializers, and no
+occurrence of the name in any previous source. Decline test files,
+entry points, generics on the helper, contracts, budgets, capabilities,
+externs and releases. New specialization requirements, resolution and
+signature errors retry through the graph path. A regression test found
+that inserting a helper between a property directive and a test detached
+the directive. The prototype missed both errors. Test files now always
+go through test discovery for this change.
+
+Compared with `b6bee79c` using `bench/dev/selfhost_check_edits.py`,
+24 alternating pairs per workload. Median elapsed ms to add a function
+and call it, then total ms for six requests measured separately with
+`--helper-sequence` (extract, repeat, change body, type error, repair,
+undo). Each request compares success and diagnostics across sessions.
+
+| Project | Linux helper | M4 helper | Linux sequence | M4 sequence |
+| --- | ---: | ---: | ---: | ---: |
+| krg | 1.221 → 0.259 | 1.313 → 0.426 | 3.053 → 0.796 | 3.950 → 1.925 |
+| Forge | 1.039 → 0.208 | 1.166 → 0.375 | 2.570 → 0.634 | 3.474 → 1.727 |
+| kcache | 1.521 → 0.329 | 1.568 → 0.482 | 3.793 → 0.951 | 4.467 → 2.059 |
+| Compiler | 5.601 → 1.026 | 7.104 → 2.010 | 14.548 → 2.787 | 17.958 → 8.109 |
+
+The sequence improved in 96/96 Linux and 94/96 M4 pairs. Standalone
+compiler additions moved 5.737 → 0.835 and 6.426 → 1.893 respectively.
+A preliminary run showed slower M4 comment checks (1.886 → 2.226 ms)
+during other test activity. The final run measured 1.239 → 1.244 ms.
+
+Initially every error forced a rebuild. The compiler sequence exposed
+a type error regression from 0.425 to 6.464 ms Linux and 1.477 to
+7.443 ms M4. Keep body diagnostics on the incremental path and retain
+the last successful tree for repair. Final error medians were 0.413 →
+0.447 and 1.264 → 1.288 ms. M4 follow-up modifications still cost
+1.356 vs 1.278 ms as the checker reconstructs the helper signature.
+
+On each host a separate differential run compared 145 successive
+session requests with fresh checks, including 88 rejected programs.
+All matched. It varied declaration order, recursion, argument and
+return types, unresolved names, removal and repair. Committed tests
+also exercise stale names, repeated invalid bodies, exact repair,
+test discovery and running the changed program's tests. Both hosts
+reproduced the release compiler byte for byte and passed 206 compiler
+tests in debug and release with no live debug allocations.
+Focused dev, type corpus, LSP, resolver, generic, capability, access,
+checked loop, sum and resize groups passed. Optional LLD cases skipped
+on both hosts, link-plan recovery on Mac and Mac launch tests on Linux.

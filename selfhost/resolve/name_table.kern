@@ -24,6 +24,17 @@ impl NameTable {
         return 0usize
     }
 
+    // Only undo a fresh insertion. Even if insert grew the buckets, the
+    // newest entry always heads its chain in the current table.
+    func undo_insert(edit self) {
+        match self.entries.pop() {
+            Some(entry) => {
+                with head := self.heads.at(entry.hash % self.heads.len()) { head = entry.next }
+            }
+            None => {}
+        }
+    }
+
     func insert(edit self, name: view[]u8, id: usize) {
         hash := usize(str.hash(name))
         i := self.find(name, hash)

@@ -262,6 +262,11 @@ impl DevSession {
         first := str.String.new()
         if cfg.files.len() != 0usize { first.push_str(cfg.files.get(0usize).as_view()) }
         g := new_graph()
+        // A graph cycle can replace the baseline behind a check-only edit.
+        match self.check_cache {
+            Some(cache) => cache.overlay.clear()
+            None => {}
+        }
         g.prior = take(self.last)
         g.scanned_changes = scanned_changes
         g.snapshot = watch

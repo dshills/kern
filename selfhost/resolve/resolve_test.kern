@@ -200,6 +200,19 @@ func test_name_table_growth() {
     expect(lookup(table, "entry0") == 0usize)
     expect(!map_has(table, "entry257"))
     expect(table.entries.len() == 257usize)
+    // The last insertion grew the table. Removing it must restore its
+    // bucket chain even after the other entries have been rehashed.
+    table.undo_insert()
+    expect(!map_has(table, "entry256"))
+    for i in 1usize..256usize {
+        name := str.String.from("entry")
+        name.push_u64(u64(i))
+        expect(lookup(table, name.as_view()) == i + 1usize)
+    }
+    table.insert("entry256", 10usize)
+    expect(lookup(table, "entry256") == 10usize)
+    table.undo_insert()
+    expect(map_has(table, "entry0"))
 }
 
 func test_directive_kinds() {

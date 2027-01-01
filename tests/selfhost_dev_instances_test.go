@@ -199,3 +199,76 @@ func probe() { var a: [%d]u8 = zero(); var b: [%d]u8 = a }
 	}
 	check(4, 4, 0)
 }
+
+// A helper and its callers can be checked on top of the last indexed tree.
+// Compare every transition with a fresh check, including stale-name failures.
+func TestSelfhostDevScratchHelper(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	write("kern.mod", `{"entry":"app.kern"}`)
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("lib/lib.kern", "module lib\nfunc Seed() -> u64 { return 4u64 }\n")
+	write("app_test.kern", "module app\nfunc test_answer() { expect(answer() == 5u64) }\n")
+	const header = "module app\nimport \"lib\"\n"
+	const original = "func answer() -> u64 { return lib.Seed() }\n"
+	const caller = "func answer() -> u64 { return incremented(lib.Seed()) }\n"
+	const helper = "func incremented(x: u64) -> u64 { return x + 1u64 }\n"
+	dev := nativeDev(t, dir, "--stdio")
+	check := func(src string, status int) devReply {
+		t.Helper()
+		write("app.kern", header+src)
+		r := dev("check")
+		want := clean(status, &diag.CheckResult{}, "check")
+		if r.OK != (status == 0) || !reflect.DeepEqual(r.Diagnostics, want) {
+			t.Fatalf("source %q: session %+v, clean %+v", src, r.Diagnostics, want)
+		}
+		return r
+	}
+	check(original, 0)
+	if x := check(caller+helper, 0).Result; x.Hits != 1 || !reflect.DeepEqual(x.Rechecked, []string{"app"}) {
+		t.Fatalf("expected only app to be checked: %+v", x)
+	}
+	if x := check(caller+helper, 0).Result; x.Hits != x.Modules {
+		t.Fatalf("unchanged helper rechecked: %+v", x)
+	}
+	// Never treat an invalid body as an exact-repeat hit. Repairing back to
+	// the last successful source, however, needs no recheck.
+	const bad = "func incremented(x: u64) -> u64 { return false }\n"
+	check(caller+bad, 2)
+	check(caller+bad, 2)
+	if x := check(caller+helper, 0).Result; x.Hits != x.Modules {
+		t.Fatalf("failed edit discarded valid helper: %+v", x)
+	}
+	check(caller, 2)
+	check(helper+caller, 0)
+	check("func incremented(x: bool) -> u64 { return 1u64 }\n"+caller, 2)
+	check(caller+"func incremented(x: u64) -> u64 { return unknown(x) }\n", 2)
+	check(original, 0)
+	check(helper+helper+caller, 2)
+	check(helper+caller, 0)
+	// A successful check must not certify a previous test binary.
+	if r := dev("test"); !r.OK || r.Result.Tests == nil || r.Result.Tests.Pass != 1 {
+		t.Fatalf("test after helper extraction: %+v", r)
+	}
+	check(original, 0)
+	check(caller, 2)
+}
+
+// Inserting an ordinary function can detach a directive from a test.
+func TestSelfhostDevHelperDirective(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	const file = "p_test.kern"
+	const prefix = "module app\n//! prop: cases=4\n"
+	const test = "func test_small(x: u16) { expect(true) }\n"
+	write(file, prefix+test)
+	dev := nativeDev(t, dir, "--stdio", file)
+	if r := dev("check"); !r.OK {
+		t.Fatal(r)
+	}
+	write(file, prefix+"func separate() {}\n"+test)
+	want := clean(2, &diag.CheckResult{}, "check", file)
+	if r := dev("check"); r.OK || !reflect.DeepEqual(r.Diagnostics, want) {
+		t.Fatalf("session %+v, clean %+v", r.Diagnostics, want)
+	}
+}

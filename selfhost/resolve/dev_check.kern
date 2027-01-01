@@ -120,6 +120,11 @@ struct DevCheckCache nocopy {
     modules: usize
     requires_instances: bool
     scratch: Vec[u8]
+    // A single successful helper addition can reuse the original headers.
+    // Keep its tree for exact repeats only, separate from the indexed trees.
+    overlay: Vec[Unit]
+    overlay_file: usize
+    overlay_node: usize
 }
 
 func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own Typing) -> DevCheckCache {
@@ -186,7 +191,7 @@ func new_check_cache(root: view[]u8, g: edit[Graph], idx: own Index, typing: own
         core_raw: take(g.core_raw),
         modules: modules,
         requires_instances: requires_instances,
-        scratch: Vec[u8].new()
+        overlay: Vec[Unit].new(), overlay_file: 0usize, overlay_node: 0usize, scratch: Vec[u8].new()
     }
 }
 
@@ -278,7 +283,7 @@ impl DevCheckCache {
         with d := self.idx.decls.at(id - 1usize) { d.at.node = new_node }
     }
 
-    func resolve_dirty_list(edit self, f: view[Unit], file: usize, list: usize, new_off: usize, items: view[]CachedItem,
+    func resolve_dirty_list(edit self, f: view[Unit], file: usize, list: usize, new_off: usize, extra: usize, items: view[]CachedItem,
                             pos: edit[usize], saved_nodes: edit[Vec[SavedNode]], work: edit[Vec[DirtyWork]], errors: edit[Diagnostics]) {
         for i in 0usize..f.ast.child_count(list) {
             n := f.ast.child(list, i)
@@ -308,7 +313,7 @@ impl DevCheckCache {
                         }
                     }
                 }
-                self.resolve_dirty_list(f, file, f.ast.child(n, 3usize), new_off, items, pos, saved_nodes, work, errors)
+                self.resolve_dirty_list(f, file, f.ast.child(n, 3usize), new_off, 0usize, items, pos, saved_nodes, work, errors)
                 dtor := f.ast.child(n, 4usize)
                 if dtor != 0usize {
                     item := items[pos]
@@ -326,6 +331,11 @@ impl DevCheckCache {
                 }
                 self.idx.locals.resize(mark, 0usize)
             } else if k == syntax.N_FUNC {
+                if n == extra {
+                    self.idx.walk(f, n, 0usize, errors)
+                    work.push(DirtyWork { file: file, offset: new_off, node: n, kind: k, scope: new_off + n })
+                    continue
+                }
                 fn_item := items[pos]
                 pos = pos + 1usize
                 tps := f.ast.child(n, 1usize)
@@ -446,7 +456,7 @@ impl DevCheckCache {
     }
 
     func finish_dirty_work(edit self, changed: view[Vec[Unit]], file_map: view[Vec[usize]], file_offs: view[Vec[usize]],
-                           work: view[Vec[DirtyWork]], same_instances: bool, saved_nodes: view[Vec[SavedNode]],
+                           work: view[Vec[DirtyWork]], extra: usize, same_instances: bool, saved_nodes: view[Vec[SavedNode]],
                            saved_loans: edit[Vec[SavedLoan]], errors: edit[Diagnostics]) -> bool {
         // Materialize newly resolved local declarations and bindings into Typing.
         for d_idx in self.base_decls..self.idx.decls.len() {
@@ -485,6 +495,17 @@ impl DevCheckCache {
             } else {
                 with x := self.typing.ids.at(slot) { x = b.id }
             }
+        }
+
+        // The new declaration is first in the scratch tail. Its signature
+        // must exist before checking any caller, regardless of source order.
+        if extra != 0usize {
+            self.typing.offset = self.base_nodes
+            self.typing.context = self.base_nodes + extra
+            self.typing.signature(changed.get(0usize), extra, errors)
+            self.typing.context = 0usize
+            self.typing.signatures = self.typing.signatures - 1usize
+            if errors.len() != 0usize { self.rollback(saved_nodes, saved_loans); return false }
         }
 
         // Phase 2: Type-check dirty bodies and initializers in file order.
@@ -549,7 +570,7 @@ impl DevCheckCache {
     }
 
     func check_partial_units(edit self, prior: view[Vec[Option[Unit]]], changed_files: view[Vec[usize]], changed: view[Vec[Unit]],
-                             same_instances: bool, errors: edit[Diagnostics]) -> bool {
+                             extra: usize, same_instances: bool, errors: edit[Diagnostics]) -> bool {
         if self.file_headers_ready.len() != prior.len() { return false }
         saved_nodes := Vec[SavedNode].new()
         saved_loans := Vec[SavedLoan].new()
@@ -579,15 +600,24 @@ impl DevCheckCache {
                 self.idx.file = file
                 pos := 0usize
                 headers := take(self.file_headers.at(file))
-                self.resolve_dirty_list(f, file, f.ast.declarations(), new_off, headers.as_view(), pos, saved_nodes, work, errors)
+                if extra != 0usize {
+                    id := self.idx.add(Ref { file: file, node: extra }, syntax.N_FUNC, false)
+                    with m := self.idx.modules.at(f.mid) { m.globals.insert(f.ast.spelling(extra), id) }
+                }
+                self.resolve_dirty_list(f, file, f.ast.declarations(), new_off, extra, headers.as_view(), pos, saved_nodes, work, errors)
+                if extra != 0usize {
+                    with m := self.idx.modules.at(f.mid) { m.globals.undo_insert() }
+                }
                 with slot := self.file_headers.at(file) { slot = headers }
             }
         }
         if errors.len() != 0usize {
             self.rollback(saved_nodes, saved_loans)
-            return true
+            // A new declaration can affect spelling suggestions. Rebuild
+            // the index on resolution failures to keep their ordering.
+            return extra == 0usize
         }
-        return self.finish_dirty_work(changed, file_map, file_offs, work, same_instances, saved_nodes, saved_loans, errors)
+        return self.finish_dirty_work(changed, file_map, file_offs, work, extra, same_instances, saved_nodes, saved_loans, errors)
     }
 
     func check_partial(edit self, g: view[Graph], errors: edit[Diagnostics]) -> bool {
@@ -618,7 +648,7 @@ impl DevCheckCache {
                 self.idx.file = i
                 pos := 0usize
                 headers := take(self.file_headers.at(i))
-                self.resolve_dirty_list(f, i, f.ast.declarations(), new_off, headers.as_view(), pos, saved_nodes, work, errors)
+                self.resolve_dirty_list(f, i, f.ast.declarations(), new_off, 0usize, headers.as_view(), pos, saved_nodes, work, errors)
                 with slot := self.file_headers.at(i) { slot = headers }
             }
         }
@@ -631,7 +661,7 @@ impl DevCheckCache {
         // same typing, ownership and rollback logic with the compact path.
         file_map := Vec[usize].new()
         for i in 0usize..g.files.len() { file_map.push(i) }
-        return self.finish_dirty_work(g.files, file_map, file_offs, work, g.same_instances, saved_nodes, saved_loans, errors)
+        return self.finish_dirty_work(g.files, file_map, file_offs, work, 0usize, g.same_instances, saved_nodes, saved_loans, errors)
     }
 }
 
@@ -698,7 +728,11 @@ impl DevSession {
                 if !scan_ok {
                     return Ok(None)
                 }
-                if changed_src.len() == 0usize {
+                repeat := cache.overlay.len() != 0usize && changed_src.len() == 1usize &&
+                    changed_src.get(0usize).file == cache.overlay_file &&
+                    str.equal(changed_src.get(0usize).data.as_view(), cache.overlay.get(0usize).ast.source())
+                if changed_src.len() == 0usize { cache.overlay.clear() }
+                if changed_src.len() == 0usize || repeat {
                     self.seq = self.seq + 1u64
                     rechecked := Vec[str.String].new()
                     names := Vec[str.String].new()
@@ -721,6 +755,7 @@ impl DevSession {
                 }
                 // Header comparison normally also looks for potentially
                 // generic operations. The cache has stronger type evidence.
+                extra := 0usize
                 skip_instance_scan := true
                 for ci in 0usize..changed_src.len() {
                     file := changed_src.get(ci).file
@@ -766,9 +801,20 @@ impl DevSession {
                         None => { return Ok(None) }
                         Some(old) => {
                             if !unit.changes(old, names, initializers, skip_instance_scan) {
-                                return Ok(None)
+                                if changed_src.len() != 1usize || cache.requires_instances { return Ok(None) }
+                                dirty := Vec[usize].new()
+                                extra = scratch_function(unit, old, dirty)
+                                if extra == 0usize || cache.idx.global(mid, unit.ast.spelling(extra)) != 0usize { return Ok(None) }
+                                unit.dirty = dirty
                             }
                         }
+                    }
+                    if extra != 0usize {
+                        // The indexed baseline cannot change while the overlay
+                        // survives. Its previous absence check still holds.
+                        known := cache.overlay.len() != 0usize && file == cache.overlay_file &&
+                            str.equal(unit.ast.spelling(extra), cache.overlay.get(0usize).ast.spelling(cache.overlay_node))
+                        if !known && !unused_name(self.last, unit.ast.spelling(extra)) { return Ok(None) }
                     }
                     changed_files.push(file)
                     changed_units.push(unit)
@@ -795,7 +841,7 @@ impl DevSession {
                     same_instances = true
                 }
                 errors := new_diagnostics()
-                if !cache.check_partial_units(self.last, changed_files, changed_units, same_instances, errors) {
+                if !cache.check_partial_units(self.last, changed_files, changed_units, extra, same_instances, errors) {
                     return Ok(None)
                 }
                 rechecked := Vec[str.String].new()
@@ -818,7 +864,13 @@ impl DevSession {
                 reused := self.last.len() - changed_units.len()
                 self.seq = self.seq + 1u64
                 self.current = false
-                if errors.len() == 0usize {
+                // Keep the original tree paired with the cached headers.
+                if extra != 0usize && errors.len() == 0usize {
+                    cache.overlay_node = extra
+                    cache.overlay_file = changed_files.as_view()[0usize]
+                    cache.overlay = take(changed_units)
+                } else if errors.len() == 0usize {
+                    cache.overlay.clear()
                     while changed_units.len() > 0usize {
                         f_idx := changed_files.as_view()[changed_units.len() - 1usize]
                         match changed_units.pop() {
