@@ -26,7 +26,7 @@ node examples/web-graphics/porcelain/test.mjs
 ```
 
 Open `dist/web-graphics/porcelain/porcelain.html` directly from disk. The
-offline viewer uses the direct renderer with PBR shading, directional shadows
+offline viewer uses the direct renderer with PBR shading, neutral tone mapping, directional shadows
 and orbit controls. Drag to orbit, scroll or pinch to zoom, or choose Reset
 view. The header reports the active backend. Append `?renderer=webgl2` or
 `?renderer=webgpu` to force one. The viewer test checks both and auto in

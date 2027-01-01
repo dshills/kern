@@ -59,7 +59,7 @@ async function start() {
       const camera = shown.camera;
       camera.fov = 2*Math.atan(Math.tan(camera.fov/2)*Math.max(1,1.5*height/width));
       const frame = directFrame(shown,width,height,renderer.backend,{
-        shading:'pbr', shadow:$('shadow').checked && {bounds:{center:[0,1,0],radius:13}},
+        shading:'pbr', toneMapping:'neutral', shadow:$('shadow').checked && {bounds:{center:[0,1,0],radius:13}},
       });
       // Match the distant floor under the PBR lights.
       renderer.draw({...frame, background:[39/255,49/255,66/255]});
