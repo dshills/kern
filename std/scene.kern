@@ -7,11 +7,13 @@ struct Node { id: u32 }
 struct Geometry { id: u32 }
 struct Material { id: u32 }
 struct Asset { id: u32 }
+struct Texture { id: u32 }
 func node(id: u32) -> Node { return Node { id: id } }
 func root() -> Node { return node(0u32) }
 func geometry(id: u32) -> Geometry { return Geometry { id: id } }
 func material(id: u32) -> Material { return Material { id: id } }
 func asset(id: u32) -> Asset { return Asset { id: id } }
+func texture(id: u32) -> Texture { return Texture { id: id } }
 
 struct Vec2 { x: f32; y: f32 }
 func vec2(x: f32, y: f32) -> Vec2 { return Vec2 { x: x, y: y } }
@@ -277,6 +279,32 @@ impl Writer {
         self.number(metalness)
         return Ok(())
     }
+    // A standard material whose normals come from a texture written earlier.
+    // Meshes that use it need UVs. Needs a host that accepts opcode 16.
+    func standard_normal(edit self, id: Material, tint: Vec3, roughness: f32, metalness: f32, map_id: Texture) -> Result[(), Error] {
+        if map_id.id == 0u32 || !color(tint) || !fraction(roughness) || !fraction(metalness) { return Err(Invalid) }
+        self.record(16u32, id.id, 40u32)?
+        self.vector(tint)
+        self.number(roughness)
+        self.number(metalness)
+        self.word(map_id.id)
+        return Ok(())
+    }
+    // chain holds every RGBA8 level from width by height down to 1 by 1, as
+    // texture.generate_chain writes it in NormalMap mode, with nothing after
+    // it. Needs a host that accepts opcode 15.
+    func normal_texture(edit self, id: Texture, width: u32, height: u32, chain: view[]u8) -> Result[(), Error] {
+        if width == 0u32 || height == 0u32 { return Err(Invalid) }
+        bytes := mip_bytes(width, height)
+        if bytes > 16777216u64 { return Err(Capacity) }
+        if u64(len(chain)) != bytes { return Err(Invalid) }
+        self.record(15u32, id.id, 28u32 + u32(bytes))?
+        self.word(width)
+        self.word(height)
+        self.word(1u32)
+        for i in 0usize..len(chain) / 4usize { self.word(load_le[u32](chain, i*4usize)) }
+        return Ok(())
+    }
     func mesh(edit self, id: Node, parent: Node, shape: Geometry, finish: Material) -> Result[(), Error] {
         if shape.id == 0u32 || finish.id == 0u32 { return Err(Invalid) }
         self.record(4u32, id.id, 28u32)?
@@ -343,6 +371,7 @@ impl Writer {
     func remove(edit self, id: Node) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
     func remove_geometry(edit self, id: Geometry) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
     func remove_material(edit self, id: Material) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
+    func remove_texture(edit self, id: Texture) -> Result[(), Error] { return self.record(11u32, id.id, 16u32) }
     func instance_transforms(edit self, id: Node, matrices: view[]Matrix) -> Result[(), Error] {
         if !valid_batch(matrices) { return Err(Invalid) }
         self.record(12u32, id.id, 20u32 + 64u32*u32(len(matrices)))?
@@ -353,6 +382,21 @@ impl Writer {
         self.word(u32(len(matrices)))
         for m in matrices { for x in m.values { self.number(x) } }
     }
+}
+// Bytes in a complete RGBA8 mip chain, with the level sizes of std/texture.
+// Level 0 alone stays below 2^64 for dimensions within the frame limit, so
+// larger ones return early with a size that no frame can hold.
+func mip_bytes(width: u32, height: u32) -> u64 {
+    if width > 4194304u32 || height > 4194304u32 { return 18446744073709551615u64 }
+    var w: u64 = u64(width)
+    var h: u64 = u64(height)
+    var total: u64 = 4u64*w*h
+    while w > 1u64 || h > 1u64 {
+        if w > 1u64 { w = w / 2u64 }
+        if h > 1u64 { h = h / 2u64 }
+        total = total + 4u64*w*h
+    }
+    return total
 }
 func valid_batch(matrices: view[]Matrix) -> bool {
     if len(matrices) == 0usize || len(matrices) > 65535usize { return false }

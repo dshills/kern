@@ -98,12 +98,15 @@ Payloads are inline. No offsets into a later frame or target-sized fields.
 | 12 | Instance transforms | count N, N replacement local matrices |
 | 13 | Geometry with UVs | vertex count V, index count I, V triples of position vec3, normal vec3 and UV vec2, then I u32 indices |
 | 14 | Geometry with UVs and tangents | vertex count V, index count I, V groups of position vec3, normal vec3, UV vec2 and tangent vec4, then I u32 indices |
+| 15 | Normal texture | width, height, format 1, then a complete RGBA8 mip chain |
+| 16 | Standard material with a normal map | RGB vec3, roughness and metalness f32, all components in [0,1], then normal texture ID |
 
 Use one namespace of nonzero u32 IDs for subjects. Zero denotes the implicit
 root only in parent fields. Asset IDs have a separate namespace. Definitions
 create fresh IDs. IDs cannot be reused after removal until a new session.
 Ops 2, 13 and 14 define the same geometry kind and can replace each other.
-Only ops 2, 3, 7, 8, 9, 13 and 14 can also replace an existing definition of the
+Ops 3 and 16 likewise define the same material kind. Op 3 clears the map.
+Only ops 2, 3, 7, 8, 9, 13, 14 and 16 can also replace an existing definition of the
 same kind. Replacing shared resources updates all users. Op 6 sets local
 TRS on a group, mesh, instanced mesh or model, initially identity. Compose
 as parent × translation × rotation × scale. Require positive scales,
@@ -137,6 +140,39 @@ needs UVs, so there is no op for tangents alone. Older hosts reject the
 optional ops 13 and 14 as unknown. Use op 2 for hosts without op 13, and
 op 2 or 13 for hosts without op 14.
 
+## Normal textures
+
+An op 15 record is exactly 28 bytes plus its mip chain. Width and height are
+positive texel counts. Format 1 is the only format: linear RGBA8, four bytes
+per texel in R, G, B, A order, never decoded as sRGB. The chain holds every
+level, from level 0 at the full size through 1 × 1, without gaps. Each
+next dimension is max(1, floor(d / 2)), as in [`std/texture`](../../std/texture.kern).
+Rows are tightly packed. The record must fit in the 16 MiB frame, so a
+square map with power-of-two sides is at most 1024 × 1024. Validate the
+chain length with nonwrapping arithmetic before reading it.
+
+Row 0 is the top row, at the v = 1 edge. Columns run along increasing u.
+Each of R, G and B decodes as 2c/255 − 1. Red points along increasing u,
+green along increasing v, toward row 0, and blue along the vertex normal.
+This is what `height_to_normal` writes. Ignore alpha. The normal scale is 1.
+Repeat in both directions, and filter trilinearly through the supplied
+levels. Hosts must preserve the supplied levels and channel values. If a
+backend places the first uploaded row at v = 0, reverse the rows of each
+level on upload so row 0 samples at v = 1. Keep the green channel unchanged.
+
+A texture ID is immutable. Op 15 cannot redefine a live ID. To change a
+map, define another texture, replace each material that uses the old one,
+then remove it with op 11. As for other subjects, op 11 fails while a
+material still refers to the texture, and a removed ID cannot be reused.
+
+Op 16 is 40 bytes. Its texture ID is nonzero and names a texture that is
+live at that record. At the end of each step, every mesh and instanced mesh
+whose material has a map needs geometry with UVs, from op 13 or 14. Only
+the final state counts, so records may replace geometry and material in
+either order. Tangents are optional. Use those of op 14 when present, and
+otherwise derive the frame from the UVs. Older hosts reject ops 15 and 16
+as unknown.
+
 ## Validation and ownership
 
 Before mutation, validate the complete header, exact sizes, alignment,
@@ -145,8 +181,8 @@ returned range and configured capacity using nonwrapping arithmetic.
 Reject unknown commands, trailing data and invalid references. Simulate
 records in order against a shadow of the live registry. Validate the final
 camera invariant before committing. Limit depth to 64 edges, IDs issued per
-session to 65,535, records per step to 65,535 and retained geometry and
-instance payloads to 64 MiB in aggregate. Bound packaged assets separately
+session to 65,535, records per step to 65,535 and retained geometry,
+instance and texture payloads to 64 MiB in aggregate. Bound packaged assets separately
 at build time and report counts and decoded sizes. Never use input counts
 to allocate before validation.
 

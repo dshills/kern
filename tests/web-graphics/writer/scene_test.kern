@@ -1,5 +1,6 @@
 module demo
 import "std/scene"
+import "std/texture"
 
 func test_transforms() {
     pose := scene.trs(scene.xyz(1.0f32, 2.0f32, 3.0f32), scene.quat(0.0f32, 1.0f32, 0.0f32, 0.0f32), scene.xyz(3.0f32, 2.0f32, 1.0f32))
@@ -95,4 +96,131 @@ func test_rotation_tolerance() {
     skew.values[4usize] = 0.001f32
     skew.values[5usize] = 0.9999995f32
     expect(!scene.valid_matrix(skew))
+}
+
+func refused(r: Result[(), scene.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                Invalid => return true
+                Capacity => return false
+                Application => return false
+            }
+        }
+    }
+}
+func too_large(r: Result[(), scene.Error]) -> bool {
+    match r {
+        Ok(v) => return false
+        Err(e) => {
+            match e {
+                Capacity => return true
+                Invalid => return false
+                Application => return false
+            }
+        }
+    }
+}
+
+// std/texture computes the chain length independently.
+func test_mip_bytes() {
+    for w in 1u32..18u32 {
+        for h in 1u32..18u32 {
+            match texture.chain_byte_len(usize(w), usize(h)) {
+                Ok(n) => { expect(scene.mip_bytes(w, h) == u64(n)) }
+                Err(e) => { expect(false) }
+            }
+        }
+    }
+    expect(scene.mip_bytes(1024u32, 1024u32) == 5592404u64)
+    expect(scene.mip_bytes(4194304u32, 1u32) == 33554428u64)
+    // Products that wrap to small values in u32 or u64 stay too large.
+    expect(scene.mip_bytes(65536u32, 65536u32) > 16777216u64)
+    expect(scene.mip_bytes(4194304u32, 4194304u32) > 16777216u64)
+    expect(scene.mip_bytes(2147483648u32, 2147483648u32) > 16777216u64)
+    expect(scene.mip_bytes(4294967295u32, 4294967295u32) > 16777216u64)
+}
+
+// A 5 by 2 height map gives levels of 5x2, 2x1 and 1x1, 52 bytes in all.
+func normal_chain(out_chain: edit[]u8) -> bool {
+    var heights: [40]u8 = zero()
+    for i in 0usize..40usize { heights[i] = u8(i*6usize) }
+    var base: [40]u8 = zero()
+    match texture.height_to_normal(5usize, 2usize, heights, 2.0f64, texture.Edge.Repeat, base) {
+        Ok(n) => { }
+        Err(e) => return false
+    }
+    match texture.generate_chain(5usize, 2usize, base, texture.Mode.NormalMap, out_chain) {
+        Ok(n) => return n == 52usize
+        Err(e) => return false
+    }
+}
+
+func draw_mapped(s: edit[scene.Writer], f: view[scene.Frame], count: edit[u32]) -> Result[(), scene.Error] {
+    var good: [52]u8 = zero()
+    var long: [56]u8 = zero()
+    if !normal_chain(good) { return Err(scene.Error.Application) }
+    id := scene.texture(7u32)
+    finish := scene.material(8u32)
+    tint := scene.rgb(1.0f32, 0.5f32, 0.0f32)
+    // Nothing refused here may reach the output.
+    expect(refused(s.normal_texture(scene.texture(0u32), 5u32, 2u32, good)))
+    expect(refused(s.normal_texture(id, 0u32, 2u32, good)))
+    expect(refused(s.normal_texture(id, 5u32, 0u32, good)))
+    expect(refused(s.normal_texture(id, 2u32, 2u32, good)))
+    expect(refused(s.normal_texture(id, 5u32, 2u32, good[0usize:40usize])))
+    expect(refused(s.normal_texture(id, 5u32, 2u32, good[0usize:51usize])))
+    expect(refused(s.normal_texture(id, 5u32, 2u32, long)))
+    expect(refused(s.normal_texture(id, 5u32, 2u32, good[0usize:0usize])))
+    expect(too_large(s.normal_texture(id, 2048u32, 2048u32, good)))
+    expect(too_large(s.normal_texture(id, 65536u32, 65536u32, good)))
+    expect(too_large(s.normal_texture(id, 2147483648u32, 2147483648u32, good)))
+    expect(refused(s.standard_normal(scene.material(0u32), tint, 0.25f32, 0.75f32, id)))
+    expect(refused(s.standard_normal(finish, tint, 0.25f32, 0.75f32, scene.texture(0u32))))
+    expect(refused(s.standard_normal(finish, scene.rgb(1.0f32, 1.5f32, 0.0f32), 0.25f32, 0.75f32, id)))
+    expect(refused(s.standard_normal(finish, tint, sqrt(-1.0f32), 0.75f32, id)))
+    expect(refused(s.standard_normal(finish, tint, 0.25f32, -0.5f32, id)))
+    expect(refused(s.remove_texture(scene.texture(0u32))))
+    s.normal_texture(id, 5u32, 2u32, good)?
+    s.standard_normal(finish, tint, 0.25f32, 0.75f32, id)?
+    s.standard(finish, tint, 0.25f32, 0.75f32)?
+    return s.remove_texture(id)
+}
+
+// Header 16, texture 80, mapped material 40, plain material 36, removal 16.
+contract { requires "the host allocator provides aligned storage" }
+func test_normal_texture_records() {
+    storage := heap_alloc_zeroed(1024usize, 16usize)
+    var chain: [52]u8 = zero()
+    expect(normal_chain(chain))
+    unsafe {
+        input := ptr_offset(storage, 16isize)
+        output := ptr_offset(storage, 96isize)
+        frame := ptr_cast[u32, u8](input)
+        words := ptr_cast[u32, u8](output)
+        ptr_store(frame, 1u32)
+        ptr_store(ptr_offset(frame, 1isize), 1u32)
+        ptr_store(ptr_offset(frame, 4isize), 320u32)
+        ptr_store(ptr_offset(frame, 5isize), 240u32)
+        ptr_store(ptr_offset(frame, 9isize), 4294967295u32)
+        ptr_store(ptr_offset(words, 47isize), 42u32)
+        // One byte short of the texture record writes none of it.
+        expect(scene.step(storage, input, output, 95u32, draw_mapped) == -1i32)
+        for i in 0usize..47usize { expect(ptr_load(ptr_offset(words, isize(i))) == 0u32) }
+        expect(scene.step(storage, input, output, 188u32, draw_mapped) == 188i32)
+        expect(ptr_load(ptr_offset(words, 2isize)) == 188u32 && ptr_load(ptr_offset(words, 3isize)) == 4u32)
+        texture_record := [15u32, 80u32, 7u32, 0u32, 5u32, 2u32, 1u32]
+        for i in 0usize..7usize { expect(ptr_load(ptr_offset(words, isize(4usize + i))) == texture_record[i]) }
+        for i in 0usize..52usize { expect(ptr_load(ptr_offset(output, isize(44usize + i))) == chain[i]) }
+        // 1.0, 0.5, 0.0, 0.25 and 0.75 as IEEE-754 words.
+        materials := [
+            16u32, 40u32, 8u32, 0u32, 1065353216u32, 1056964608u32, 0u32, 1048576000u32, 1061158912u32, 7u32,
+            3u32, 36u32, 8u32, 0u32, 1065353216u32, 1056964608u32, 0u32, 1048576000u32, 1061158912u32,
+            11u32, 16u32, 7u32, 0u32
+        ]
+        for i in 0usize..23usize { expect(ptr_load(ptr_offset(words, isize(24usize + i))) == materials[i]) }
+        expect(ptr_load(ptr_offset(words, 47isize)) == 42u32)
+        heap_free(storage, 1024usize, 16usize)
+    }
 }
