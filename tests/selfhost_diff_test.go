@@ -443,3 +443,17 @@ func checkOutputTrace(t *testing.T, src string, want []byte) {
 		})
 	}
 }
+
+// Iteration must keep the projection through the guard, and break must
+// release it before the next loop acquires the same mutex.
+func TestSelfhostGuardArrayIteration(t *testing.T) {
+	checkOutputTrace(t, `module t
+struct Pair { n: u64; items: [2][2]u64 }
+func bump(v: edit[u64]) { v = v + 1u64 }
+func main() {
+    m := Mutex[Pair].new(Pair { n: 99u64, items: [[2u64, 3u64], [5u64, 7u64]] })
+    for x in m.lock().items[1usize] { bump(x); break }
+    for v in m.lock().items[1usize] { print_u64(v) }
+}
+`, []byte("67"))
+}

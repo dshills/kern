@@ -72,6 +72,7 @@ func TestGuardWhileWorkerSharesLock(t *testing.T) {
 			{"field target", "add, h.m", "h.m.ACQUIRE().n = 5u64; with g := h.m.ACQUIRE() { g.n = 7u64 }", ""},
 			{"loop", "add, h.m", "with g := h.m.ACQUIRE() { for x in g.items { bump(x) }; bump(g.n) }", "20"},
 			{"exchange", "add, h.m", "old := replace(h.m.ACQUIRE().n, 5u64)", ""},
+			{"array in guard", "add, h.m", "for x in h.m.ACQUIRE().items { bump(x) }", "10"},
 			{"loop over the guard", "add, h.m", "for x in h.m.ACQUIRE().items[0usize:2usize] { bump(x) }", "10"},
 			{"closure", "add, h.m", "with g := h.m.ACQUIRE() { apply(|| { bump(g.n) }) }", "20"},
 			{"containing struct", "addHeld, h", "with g := h.m.ACQUIRE() { bumpPair(g) }", "20"},

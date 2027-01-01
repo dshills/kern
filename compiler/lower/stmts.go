@@ -450,6 +450,11 @@ func (fl *fnLower) forStmt(s *ast.For) {
 	case r.access != nil:
 		seqAccess = r.access
 		seq = ir.Place{Access: r.access}
+		// A field or index can select an array inside the access.
+		// Keep the guard for cleanup, but measure and index the array.
+		if r.isPlace() {
+			seq = r.pl
+		}
 		if a, ok := r.access.Type.(*resolve.Access); ok {
 			edit = a.Edit
 		}
@@ -492,7 +497,7 @@ func (fl *fnLower) forStmt(s *ast.For) {
 	fl.emit(&ir.Load{Dst: idx, Place: ir.Place{Local: counter}})
 	// the loop bound proves the index in range
 	fl.emit(&ir.CheckBounds{Index: idx, Len: ln, Prov: ir.Provenance{Label: "proven", ProvenBy: "loop_bound"}, Pos: s.Pos})
-	elemPlace := ir.Place{Access: seqAccess, Path: []ir.PathElem{{Kind: ir.PathIndex, Index: idx}}}
+	elemPlace := fl.extend(operand{pl: seq}, ir.PathElem{Kind: ir.PathIndex, Index: idx}).pl
 	var elemAcc *ir.Value
 	lf := fl.pushFrame()
 	lf.isLoop = true
