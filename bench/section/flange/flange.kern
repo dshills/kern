@@ -25,11 +25,23 @@ const VOLUME_ERROR: f64 = 0.0000005f64
 const ROUNDS: usize = 101usize
 const STEPS: usize = 5usize
 
+// Initialize the 5 MB mesh in place, without a by-value stack temporary.
+func empty_solids(m: out Solids) -> Result[(), ()] {
+    m = zero()
+    return Ok(())
+}
+
+func storage() -> Box[Solids] {
+    match Box[Solids].new_with(empty_solids) {
+        Ok(b) => return b
+        Err(e) => trap_kind(explicit)
+    }
+}
+
 // fixture makes one part with the example's own code.
-func fixture(part: usize) -> Vec[Solids] {
-    made := Vec[Solids].new()
-    made.push(zero[Solids]())
-    with m := made.at(0usize) {
+func fixture(part: usize) -> Box[Solids] {
+    made := storage()
+    with m := made.at() {
         for i in 0usize..MAX_VERTICES { m.index[i] = u32(i) }
         begin(m)
         if part == GASKET { gasket(m) } else { flange(m) }
@@ -190,7 +202,7 @@ func name(part: usize) {
 }
 
 func run(angles: usize, offsets: usize, timing: bool) -> bool {
-    parts := Vec[Vec[Solids]].new()
+    parts := Vec[Box[Solids]].new()
     parts.push(fixture(FLANGE))
     parts.push(fixture(GASKET))
     h := half.Half.New()
@@ -198,7 +210,7 @@ func run(angles: usize, offsets: usize, timing: bool) -> bool {
     print_str("| Part | Triangles | Tolerance | Cuts | Merged | Grazing | Refused | Open edges | Crowded edges | Most loops | Worst volume error |\n")
     print_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
     for part in 0usize..2usize {
-        with m := parts.as_view()[part].get(0usize) {
+        with m := parts.as_view()[part].get() {
             whole := drawing(part).volume
             for tolerance in [0.0f64, TOLERANCE] {
                 s := sweep(m, h, whole, tolerance, angles, offsets)
@@ -223,7 +235,7 @@ func run(angles: usize, offsets: usize, timing: bool) -> bool {
         print_str(" rounds\n\n")
         print_str("| Part, plane through | cut | keep | join | fill | all |\n| --- | ---: | ---: | ---: | ---: | ---: |\n")
         for part in 0usize..2usize {
-            with m := parts.as_view()[part].get(0usize) {
+            with m := parts.as_view()[part].get() {
                 for bolts in [true, false] {
                     print_str("| ")
                     name(part)

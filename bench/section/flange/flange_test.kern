@@ -40,7 +40,7 @@ func expect_halves(part: usize) {
     made := fixture(part)
     h := half.Half.New()
     d := drawing(part)
-    with m := made.get(0usize) {
+    with m := made.get() {
         // Through two bolt holes, each of which parts the plate.
         expect_half(m, h, part, 0.0f64, 4usize, 2.0f64 * (d.profile - 2.0f64 * 0.17f64 * d.thickness))
         // Between bolts, through corners of the 96-sided rings.
@@ -56,7 +56,7 @@ func test_gasket_halves() { expect_halves(GASKET) }
 func test_parts_match_their_drawings() {
     for part in [FLANGE, GASKET] {
         made := fixture(part)
-        with m := made.get(0usize) {
+        with m := made.get() {
             found := audit(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices])
             expect(found.open == 0usize && found.crowded == 0usize)
             expect(near(volume_of(m.vertex[0usize:m.vertices], m.index[0usize:m.vertices]), drawing(part).volume, VOLUME_ERROR))
@@ -68,7 +68,7 @@ func test_parts_match_their_drawings() {
 func test_two_sides_make_the_whole() {
     made := fixture(GASKET)
     h := half.Half.New()
-    with m := made.get(0usize) {
+    with m := made.get() {
         s := sweep(m, h, drawing(GASKET).volume, TOLERANCE, 3usize, 3usize)
         expect(s.cuts == 18usize)
         expect(s.merged + s.refused + s.open == 0usize)
@@ -79,7 +79,7 @@ func test_two_sides_make_the_whole() {
 func test_a_plane_beside_the_part() {
     made := fixture(GASKET)
     h := half.Half.New()
-    with m := made.get(0usize) {
+    with m := made.get() {
         match slice(m, h, along(0.1f64, 3.0f64), TOLERANCE) {
             Ok(r) => {
                 expect(r.Loops == 0usize && r.Body == m.vertices && h.Index.len() == m.vertices)
@@ -99,7 +99,7 @@ func test_a_plane_beside_the_part() {
 func test_merged_points_are_refused() {
     made := fixture(FLANGE)
     h := half.Half.New()
-    with m := made.get(0usize) {
+    with m := made.get() {
         match slice(m, h, along(0.0f64, 0.0f64), 0.0f64) {
             Ok(r) => expect(false)
             Err(e) => match e {
@@ -117,7 +117,7 @@ func test_merged_points_are_refused() {
 func test_refusals() {
     made := fixture(GASKET)
     h := half.Half.New()
-    with m := made.get(0usize) {
+    with m := made.get() {
         // Across the axis the face is a ring with bolt holes.
         match slice(m, h, section.Plane { point: v3(0.0f64, 0.0f64, -0.03f64), normal: v3(0.0f64, 0.0f64, 1.0f64) }, TOLERANCE) {
             Ok(r) => expect(false)
@@ -148,7 +148,7 @@ func test_refusals() {
 // face given twice.
 func test_audit_sees_faults() {
     made := fixture(GASKET)
-    with m := made.at(0usize) {
+    with m := made.at() {
         n := m.vertices
         expect(audit(m.vertex[0usize:n], m.index[3usize:n]).open == 3usize)
         m.index[0usize] = 1u32
