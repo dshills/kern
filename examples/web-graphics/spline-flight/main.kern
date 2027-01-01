@@ -2,7 +2,8 @@
 // architectural arches along a closed 3D centripetal Catmull-Rom loop.
 // std/spline gives constant-speed camera motion. std/sweep frames the closed
 // loop without twist and sweeps the deck and guide rails along those frames,
-// which also place the arches and the camera.
+// which also place the arches and the camera. The arches are swept too, along
+// upright frames of their own and with a taper for each axis.
 // Tap any arch or rail to cycle architectural lighting palettes.
 module splineflight
 
@@ -20,6 +21,7 @@ const ARC_TABLE_LEN: usize = 193usize // 12 * 16 + 1
 const NUM_FRAMES: usize = 144usize
 const NUM_ARCHES: usize = 36usize
 const ARCH_SEGS: usize = 36usize
+const ARCH_STATIONS: usize = 37usize // ARCH_SEGS + 1
 
 // Flight cadence (exact periodic loop)
 const LOOP_SECONDS: f64 = 24.0f64
@@ -193,7 +195,7 @@ func frame_at_distance(st: view[State], distance: f64) -> Result[geometry.Transf
     }
 }
 
-// ---- Procedural mesh builder (flat-faceted architectural normals) ----
+// ---- Boxes (flat-faceted architectural normals) ----
 
 struct MeshCursor {
     v_count: usize
@@ -277,18 +279,13 @@ func arch_point(u: f64) -> geometry.Vec3 {
     return geometry.vec3(x, y, z)
 }
 
-struct ArchFrame {
-    pos: geometry.Vec3
-    outward: geometry.Vec3
-    depth: geometry.Vec3
-    taper: f64
-}
-
-func arch_frame_at(u: f64) -> ArchFrame {
+// The arch frame stands upright: its right is the depth of the arch, as near
+// to +z as it can be, and its up points out of the arch. It is not carried
+// along the curve as the track's frames are.
+func arch_frame_at(u: f64) -> sweep.Frame {
     eps := 0.002f64
     u0 := math.clamp(u - eps, 0.0f64, 1.0f64)
     u1 := math.clamp(u + eps, 0.0f64, 1.0f64)
-    pos := arch_point(u)
     var ta: geometry.Vec3 = geometry.vec3(1.0f64, 0.0f64, 0.0f64)
     match arch_point(u1).subtract(arch_point(u0)).normalized() {
         Some(v) => ta = v
@@ -305,89 +302,76 @@ func arch_frame_at(u: f64) -> ArchFrame {
         Some(v) => outward = v
         None => {}
     }
-    s := linalg.sin_cos((1.0f64 - u) * math.pi).sin
-    // Broad haunches near the plinths tapering to a sleek vaulted crown blade.
-    taper := 1.0f64 - 0.34f64 * s
-    return ArchFrame { pos: pos, outward: outward, depth: depth, taper: taper }
+    return sweep.Frame { position: arch_point(u), tangent: ta, right: depth, up: outward, distance: 0.0f64 }
+}
+
+// Broad haunches near the plinths tapering to a sleek vaulted crown blade: the
+// crown keeps 0.66 of the rib's thickness (y) and 0.949 of its depth (x).
+func rib_scale_at(u: f64) -> linalg.Vec2 {
+    taper := 1.0f64 - 0.34f64 * linalg.sin_cos((1.0f64 - u) * math.pi).sin
+    return linalg.vec2(0.85f64 + 0.15f64 * taper, taper)
+}
+
+// Sweep a ring of up to 8 corners, as (depth, outward), along the arch from u0
+// to u1 and close both ends. Corners of the section stay crisp. Along the arch
+// the shading is smooth.
+func sweep_arch(
+    section: view[]linalg.Vec2,
+    u0: f64,
+    u1: f64,
+    segs: usize,
+    tapered: bool,
+    verts: edit[]scene.Vertex,
+    inds: edit[]u32
+) -> Result[sweep.Size, scene.Error] {
+    if segs >= ARCH_STATIONS { return Err(scene.Error.Application) }
+    var frames: [37]sweep.Frame = zero()
+    var scales: [37]linalg.Vec2 = zero()
+    var length: f64 = 0.0f64
+    for k in 0usize..(segs + 1usize) {
+        u := math.lerp(u0, u1, f64(k) / f64(segs))
+        frames[k] = arch_frame_at(u)
+        if k > 0usize { length = length + frames[k].position.subtract(frames[k - 1usize].position).length() }
+        frames[k].distance = length
+        scales[k] = linalg.vec2(1.0f64, 1.0f64)
+        if tapered { scales[k] = rib_scale_at(u) }
+    }
+    // sweep.size for 37 open stations and 8 corners with caps, and
+    // sweep.scratch_len for 8 corners. This scene has no textures.
+    var uvs: [608]scene.Vec2 = zero()
+    var scratch: [24]u32 = zero()
+    path := sweep.Path { closed: false, length: length, twist: 0.0f64 }
+    surface := sweep.Surface { ring: true, caps: true, crease: 0.0f64, tile: linalg.vec2(1.0f64, 1.0f64) }
+    match sweep.sweep_scaled_xy_into(frames[:segs + 1usize], path, scales[:segs + 1usize], section, surface, scratch, verts, uvs, inds) {
+        Ok(made) => return Ok(made)
+        Err(e) => return Err(scene.Error.Application)
+    }
 }
 
 // Geometry 1: Chamfered 8-sided outer structural arch rib.
 func emit_arch_outer(s: edit[scene.Writer]) -> Result[(), scene.Error] {
-    var verts: [1200]scene.Vertex = zero()
-    var inds: [1800]u32 = zero()
-    var cur: MeshCursor = zero()
-
-    // CCW octagon in (outward, depth) plane
-    px := [-0.14f64, 0.14f64, 0.42f64, 0.62f64, 0.62f64, 0.42f64, 0.14f64, -0.14f64]
-    pz := [-0.34f64, -0.44f64, -0.38f64, -0.16f64, 0.16f64, 0.38f64, 0.44f64, 0.34f64]
-
-    var prev_ring: [8]geometry.Vec3 = zero()
-    var next_ring: [8]geometry.Vec3 = zero()
-    f0 := arch_frame_at(0.0f64)
-    for j in 0usize..8usize {
-        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j] * f0.taper)).add(f0.depth.scale(pz[j] * (0.85f64 + 0.15f64 * f0.taper)))
-    }
-    // Cap start plinth (facing -ta, so reverse CCW order)
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[4usize], prev_ring[3usize], prev_ring[7usize])
-    push_quad(verts, inds, cur, prev_ring[4usize], prev_ring[6usize], prev_ring[5usize], prev_ring[7usize])
-
-    for k in 1usize..(ARCH_SEGS + 1usize) {
-        u := f64(k) / f64(ARCH_SEGS)
-        fk := arch_frame_at(u)
-        for j in 0usize..8usize {
-            next_ring[j] = fk.pos.add(fk.outward.scale(px[j] * fk.taper)).add(fk.depth.scale(pz[j] * (0.85f64 + 0.15f64 * fk.taper)))
-        }
-        for j in 0usize..8usize {
-            jn := (j + 1usize) % 8usize
-            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
-        }
-        for j in 0usize..8usize { prev_ring[j] = next_ring[j] }
-    }
-    // Cap end plinth
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[7usize], prev_ring[3usize], prev_ring[4usize])
-    push_quad(verts, inds, cur, prev_ring[4usize], prev_ring[7usize], prev_ring[5usize], prev_ring[6usize])
-
-    return s.indexed(scene.geometry(GEO_ARCH_OUTER), verts[:cur.v_count], inds[:cur.i_count])
+    var verts: [608]scene.Vertex = zero()
+    var inds: [1764]u32 = zero()
+    section := [
+        linalg.vec2(-0.34f64, -0.14f64), linalg.vec2(-0.44f64, 0.14f64), linalg.vec2(-0.38f64, 0.42f64), linalg.vec2(-0.16f64, 0.62f64),
+        linalg.vec2(0.16f64, 0.62f64), linalg.vec2(0.38f64, 0.42f64), linalg.vec2(0.44f64, 0.14f64), linalg.vec2(0.34f64, -0.14f64)
+    ]
+    made := sweep_arch(section, 0.0f64, 1.0f64, ARCH_SEGS, true, verts, inds)?
+    return s.indexed(scene.geometry(GEO_ARCH_OUTER), verts[:made.vertices], inds[:made.indices])
 }
 
 // Geometry 2: Illuminated recessed inner soffit cove arch.
 func emit_arch_cove(s: edit[scene.Writer]) -> Result[(), scene.Error] {
-    var verts: [600]scene.Vertex = zero()
-    var inds: [900]u32 = zero()
-    var cur: MeshCursor = zero()
-
+    var verts: [304]scene.Vertex = zero()
+    var inds: [876]u32 = zero()
     // Faceted 4-sided glowing intrados band tucked inside the structural rib
-    px := [-0.30f64, -0.06f64, -0.06f64, -0.30f64]
-    pz := [-0.18f64, -0.26f64, 0.26f64, 0.18f64]
-
-    var prev_ring: [4]geometry.Vec3 = zero()
-    var next_ring: [4]geometry.Vec3 = zero()
+    section := [
+        linalg.vec2(-0.18f64, -0.30f64), linalg.vec2(-0.26f64, -0.06f64),
+        linalg.vec2(0.26f64, -0.06f64), linalg.vec2(0.18f64, -0.30f64)
+    ]
     // Stop slightly above plinths so the cove terminates cleanly on the piers
-    u_start := 0.04f64
-    u_end := 0.96f64
-    f0 := arch_frame_at(u_start)
-    for j in 0usize..4usize {
-        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j])).add(f0.depth.scale(pz[j]))
-    }
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
-
-    for k in 1usize..(ARCH_SEGS + 1usize) {
-        u := math.lerp(u_start, u_end, f64(k) / f64(ARCH_SEGS))
-        fk := arch_frame_at(u)
-        for j in 0usize..4usize {
-            next_ring[j] = fk.pos.add(fk.outward.scale(px[j])).add(fk.depth.scale(pz[j]))
-        }
-        for j in 0usize..4usize {
-            jn := (j + 1usize) % 4usize
-            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
-        }
-        for j in 0usize..4usize { prev_ring[j] = next_ring[j] }
-    }
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
-
-    return s.indexed(scene.geometry(GEO_ARCH_COVE), verts[:cur.v_count], inds[:cur.i_count])
+    made := sweep_arch(section, 0.04f64, 0.96f64, ARCH_SEGS, false, verts, inds)?
+    return s.indexed(scene.geometry(GEO_ARCH_COVE), verts[:made.vertices], inds[:made.indices])
 }
 
 // Append a curve-hugging sculpted luminaire fin along arch parameter [u0, u1].
@@ -397,42 +381,31 @@ func push_arch_sconce(
     cur: edit[MeshCursor],
     u0: f64,
     u1: f64
-) {
-    segs := 6usize
-    px := [-0.42f64, -0.22f64, -0.22f64, -0.42f64]
-    pz := [-0.11f64, -0.15f64, 0.15f64, 0.11f64]
-    var prev_ring: [4]geometry.Vec3 = zero()
-    var next_ring: [4]geometry.Vec3 = zero()
-    f0 := arch_frame_at(u0)
-    for j in 0usize..4usize {
-        prev_ring[j] = f0.pos.add(f0.outward.scale(px[j])).add(f0.depth.scale(pz[j]))
-    }
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[3usize], prev_ring[2usize], prev_ring[1usize])
-    for k in 1usize..(segs + 1usize) {
-        u := math.lerp(u0, u1, f64(k) / f64(segs))
-        fk := arch_frame_at(u)
-        for j in 0usize..4usize {
-            next_ring[j] = fk.pos.add(fk.outward.scale(px[j])).add(fk.depth.scale(pz[j]))
-        }
-        for j in 0usize..4usize {
-            jn := (j + 1usize) % 4usize
-            push_quad(verts, inds, cur, prev_ring[j], prev_ring[jn], next_ring[jn], next_ring[j])
-        }
-        for j in 0usize..4usize { prev_ring[j] = next_ring[j] }
-    }
-    push_quad(verts, inds, cur, prev_ring[0usize], prev_ring[1usize], prev_ring[2usize], prev_ring[3usize])
+) -> Result[(), scene.Error] {
+    section := [
+        linalg.vec2(-0.11f64, -0.42f64), linalg.vec2(-0.15f64, -0.22f64),
+        linalg.vec2(0.15f64, -0.22f64), linalg.vec2(0.11f64, -0.42f64)
+    ]
+    base := cur.v_count
+    first := cur.i_count
+    made := sweep_arch(section, u0, u1, 6usize, false, verts[base:], inds[first:])?
+    // The sweep counts its vertices from 0.
+    for i in first..(first + made.indices) { inds[i] = inds[i] + u32(base) }
+    cur.v_count = base + made.vertices
+    cur.i_count = first + made.indices
+    return Ok(())
 }
 
 // Geometry 3: Curve-hugging pier lantern fins, structural plinth anchors,
 // and a crisp geometric crown keystone luminaire aligned with the crown spine.
 func emit_arch_accent(s: edit[scene.Writer]) -> Result[(), scene.Error] {
-    var verts: [320]scene.Vertex = zero()
-    var inds: [480]u32 = zero()
+    var verts: [200]scene.Vertex = zero()
+    var inds: [420]u32 = zero()
     var cur: MeshCursor = zero()
 
     // Left & right curve-hugging glowing pier sconce fins (zero clipping)
-    push_arch_sconce(verts, inds, cur, 0.04f64, 0.19f64)
-    push_arch_sconce(verts, inds, cur, 0.81f64, 0.96f64)
+    push_arch_sconce(verts, inds, cur, 0.04f64, 0.19f64)?
+    push_arch_sconce(verts, inds, cur, 0.81f64, 0.96f64)?
     // Lower illuminated plinth anchor bars connecting arches to the deck kerbs
     push_box(verts, inds, cur, -3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)
     push_box(verts, inds, cur, 3.02f64, -2.18f64, 0.0f64, 1.02f64, 0.32f64, 0.86f64)

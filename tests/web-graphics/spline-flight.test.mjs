@@ -95,6 +95,98 @@ function checkTrack(mesh, corners, stations, arches, id) {
   assert.ok(Math.abs(first[2]) < 1e-4, `track ${id} stands across the path`);
 }
 
+// The arch as the scene defines it, apart from std/sweep: a pointed curve with
+// axes that stand upright, and a rib that narrows more in thickness than in
+// depth. Sections are corners of (outward, depth).
+const ribSection = [[-0.14, -0.34], [0.14, -0.44], [0.42, -0.38], [0.62, -0.16],
+  [0.62, 0.16], [0.42, 0.38], [0.14, 0.44], [-0.14, 0.34]];
+const coveSection = [[-0.30, -0.18], [-0.06, -0.26], [-0.06, 0.26], [-0.30, 0.18]];
+const sconceSection = [[-0.42, -0.11], [-0.22, -0.15], [-0.22, 0.15], [-0.42, 0.11]];
+
+function archPoint(u) {
+  const s = Math.sin((1 - u) * Math.PI);
+  return [3.3 * Math.cos((1 - u) * Math.PI), -2.28 + 6 * s + 0.55 * s ** 3, -0.24 * s * s];
+}
+
+function archAxes(u) {
+  const from = archPoint(Math.max(u - 0.002, 0)), to = archPoint(Math.min(u + 0.002, 1));
+  const tangent = norm3(to.map((x, k) => x - from[k]));
+  const depth = norm3([0, 0, 1].map((x, k) => x - tangent[2] * tangent[k]));
+  return {tangent, depth, outward: cross3(depth, tangent)};
+}
+
+function archCorner(u, [outward, depth], tapered) {
+  const taper = tapered ? 1 - 0.34 * Math.sin((1 - u) * Math.PI) : 1;
+  const axes = archAxes(u);
+  return archPoint(u).map((x, k) => x + outward * taper * axes.outward[k] + depth * (0.85 + 0.15 * taper) * axes.depth[k]);
+}
+
+// One swept solid of an arch, whose vertices start at `base`: a ring of two
+// vertices for each side at each station, then the two caps.
+function checkArchSweep(mesh, base, section, u0, u1, spans, tapered, name) {
+  const at = i => Array.from(mesh.vertices.slice(6 * (base + i), 6 * (base + i) + 3));
+  const normal = i => Array.from(mesh.vertices.slice(6 * (base + i) + 3, 6 * (base + i) + 6));
+  const n = section.length, row = 2 * n, caps = row * (spans + 1);
+  const where = k => u0 + (u1 - u0) * k / spans;
+  for (let k = 0; k <= spans; k++) {
+    const u = where(k);
+    for (let e = 0; e < n; e++) {
+      // Sides run counter-clockwise from corner 0, against the lists above.
+      const ends = [section[(n - e) % n], section[n - 1 - e]];
+      const corners = ends.map(c => archCorner(u, c, tapered));
+      const side = corners[1].map((x, j) => x - corners[0][j]);
+      ends.forEach((corner, s) => {
+        const i = row * k + 2 * e + s;
+        assert.ok(dist3(at(i), corners[s]) < 1e-6, `${name} station ${k} corner moved: ${at(i)}, not ${corners[s]}`);
+        // Across the side and along the curve that this corner draws: the
+        // same for both spans, so smooth along the arch and crisp around it.
+        const before = archCorner(Math.max(u - 1e-5, 0), corner, tapered);
+        const after = archCorner(Math.min(u + 1e-5, 1), corner, tapered);
+        const want = norm3(cross3(after.map((x, j) => x - before[j]), side));
+        assert.ok(dist3(normal(i), want) < 0.005, `${name} station ${k} side ${e} normal ${normal(i)}, not ${want}`);
+      });
+    }
+  }
+  for (const [k, first, sign] of [[0, caps, -1], [spans, caps + n, 1]]) {
+    const out = archAxes(where(k)).tangent.map(x => sign * x);
+    section.forEach((corner, j) => {
+      assert.ok(dist3(at(first + j), archCorner(where(k), corner, tapered)) < 1e-6, `${name} cap ${k} corner ${j}`);
+      assert.ok(dist3(normal(first + j), out) < 1e-6, `${name} cap ${k} normal ${j}`);
+    });
+  }
+  return caps + 2 * n;
+}
+
+// Every edge between positions is used once in each direction, and every
+// triangle faces as its normals do. So there are no cracks, no overlaps and
+// nothing is inside out.
+function checkSolid(mesh, vertices, indices, name) {
+  assert.ok(mesh, `Expected arch geometry ${name}`);
+  assert.equal(mesh.vertices.length / 6, vertices, `${name} vertices`);
+  assert.equal(mesh.indices.length, indices, `${name} indices`);
+  const at = i => Array.from(mesh.vertices.slice(6 * i, 6 * i + 3));
+  const edges = new Map();
+  let volume = 0;
+  for (let t = 0; t < indices; t += 3) {
+    const tri = Array.from(mesh.indices.slice(t, t + 3));
+    const [a, b, c] = tri.map(at);
+    for (const [p, q] of [[a, b], [b, c], [c, a]]) {
+      const key = p + '|' + q;
+      assert.ok(!edges.has(key), `${name} repeated edge`);
+      edges.set(key, q + '|' + p);
+    }
+    const face = norm3(cross3(b.map((x, k) => x - a[k]), c.map((x, k) => x - a[k])));
+    for (const v of tri) {
+      const normal = Array.from(mesh.vertices.slice(6 * v + 3, 6 * v + 6));
+      assert.ok(Math.abs(Math.hypot(...normal) - 1) < 1e-5, `${name} unit normal`);
+      assert.ok(dot3(face, normal) > 0.99, `${name} normal leaves its face: ${dot3(face, normal)}`);
+    }
+    volume += dot3(a, cross3(b, c)) / 6;
+  }
+  for (const back of edges.values()) assert.ok(edges.has(back), `${name} open edge`);
+  assert.ok(volume > 0, `${name} faces outward: ${volume}`);
+}
+
 test('spline-flight loop continuity, arc-length speed, parallel transport framing, and palette picks', t => {
   const dir = mkdtempSync(join(tmpdir(), 'kern-spline-flight-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
@@ -109,7 +201,8 @@ test('spline-flight loop continuity, arc-length speed, parallel transport framin
     stdio: 'inherit',
   });
 
-  const session = openScene(readFileSync(wasmPath), {target: 'wasm32'});
+  const wasm = readFileSync(wasmPath);
+  const session = openScene(wasm, {target: 'wasm32'});
   const view = createSceneView();
   t.after(() => {
     view.dispose();
@@ -168,6 +261,21 @@ test('spline-flight loop continuity, arc-length speed, parallel transport framin
   for (const id of [13, 14, 15, 16, 17, 18, 19]) {
     checkTrack(setup.records.find(r => r.id === id && r.indices), id === 13 ? 6 : 4, 144, centers, id);
   }
+
+  // The arches: the rib, the cove, and two lantern fins with three boxes.
+  const geometry = id => setup.records.find(r => r.id === id && r.indices);
+  checkSolid(geometry(10), 608, 1764, 'rib');
+  checkArchSweep(geometry(10), 0, ribSection, 0, 1, 36, true, 'rib');
+  checkSolid(geometry(11), 304, 876, 'cove');
+  checkArchSweep(geometry(11), 0, coveSection, 0.04, 0.96, 36, false, 'cove');
+  checkSolid(geometry(12), 200, 420, 'accent');
+  const right = checkArchSweep(geometry(12), 0, sconceSection, 0.04, 0.19, 6, false, 'left fin');
+  checkArchSweep(geometry(12), right, sconceSection, 0.81, 0.96, 6, false, 'right fin');
+
+  // The setup frame is the largest, and has room to spare in the output.
+  const {exports} = new WebAssembly.Instance(new WebAssembly.Module(wasm), {env: {kern_trap() {}}});
+  const capacity = exports.scene_output_bytes();
+  assert.ok(setup.bytes * 2 < capacity, `Setup frame of ${setup.bytes} bytes in ${capacity}`);
 
   // 2. Paused frame (delta = 0, no pick) emits zero records so OrbitControls work uninterrupted.
   const paused = session.step({width: 1280, height: 720, delta: 0});

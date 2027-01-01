@@ -19,6 +19,9 @@ fallback).
   track, orient the 36 instanced arches and aim the look-ahead camera.
 - **Swept track**: `sweep.sweep_into` draws the chamfered deck and six ribbons
   from 2D profiles. Each is a closed mesh without a crack at the seam.
+- **Swept arches**: `sweep.sweep_scaled_xy_into` draws the rib, the soffit cove
+  and the lantern fins along upright frames. The rib has a scale for each axis:
+  at the crown it keeps 66% of its thickness and 95% of its depth.
 - **Pure-Kern geometry & lighting**: All procedural arch ribs, recessed soffit
   coves, luminaire fins, swept deck/rails, camera motion, and interactive
   palette cycling (tap any arch or rail) live in [main.kern](main.kern). After
@@ -48,9 +51,25 @@ correction and extruders. The change was compared with that version:
   takes either winding, so the deck is now solid and covers them.
 - The Wasm grows by 9 KB. `sweep_into` checks every frame and vertex, and
   writes texture coordinates, which this scene drops.
-- The arches keep their own builder. Their ribs taper, and `std/sweep` moves a
-  profile of constant size. Their coves and fins share that builder's frames
-  and flat facets.
+
+The arches came later, with `sweep_scaled_xy_into`. Against their own builder:
+
+| | Own rings | `std/sweep` |
+| --- | --- | --- |
+| Setup records | 381,592 bytes | 359,320 bytes |
+| Vertices of the rib, cove and accents | 1,176, 584 and 280 | 608, 304 and 200 |
+| Triangles | 588, 292 and 140 | the same |
+| `scene.wasm` | 71,433 bytes | 85,281 bytes |
+
+- Every corner has the same `f32` position as before. Nothing else in the setup
+  frame changed.
+- Arches are shaded smoothly along the curve, where each span had flat facets.
+  Corners of the section are still crisp.
+- The sides of a span are slightly bent, and `std/sweep` splits them along the
+  other diagonal. So between corners the surface moves, by at most 0.023 units.
+- The old rib's end caps overlapped, left gaps and partly faced inward. Now the
+  rib is closed.
+- The plinth bars and the crown keystone are plain boxes, with flat faces.
 
 ## Offline build recipe
 
@@ -92,7 +111,9 @@ node tests/web-graphics/spline-flight.browser.mjs
   closed-loop seam continuity, parallel-transport arch framing closure, and
   zero-upload palette switching. It also checks that the deck and ribbons have no
   cracks, face outward, meet exactly at the seam and pass every arch at the
-  same place.
+  same place. The arches' corners and normals are compared with the formula of
+  the arch, their meshes must be closed, and the setup frame must fit in the
+  output with room to spare.
 - `spline-flight.browser.mjs` opens the built offline `scene-test.html` directly
   from disk (`file://`, `offline: true`, no server) in desktop Chrome across
   `auto`, `webgpu`, and `webgl2`, verifies the reported backend in the page
