@@ -136,6 +136,15 @@ For the desktop matrix, install Firefox with
 smoke pages and defers physical iOS. See the [release checklist](../../docs/releasing.md#web-graphics-qualification)
 for the stricter device gate.
 
+### Check normal map lighting
+
+Run `node tests/web-graphics/normal-pixels.browser.mjs` from the repository
+root with desktop Chrome installed. It renders a Kern wasm32 scene offline
+on WebGPU and WebGL 2. The reference tilts small surfaces according to the
+height field, independently of the normal texture. The test checks lighting
+at each mip level and after swapping, clearing and restoring maps.
+Pass `webgl2` or `webgpu` to check just one backend.
+
 ## Embed Kern geometry in an existing Three.js app
 
 Run from the repository root with Go, Clang, LLD, Node and Chrome installed.
