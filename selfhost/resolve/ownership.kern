@@ -255,7 +255,7 @@ impl Typing {
         inner := st.fork()
         inner.active.resize(mark, zero[Holding]())
         for capture in live.as_view() {
-            overlap := self.overlaps_active(f, st, capture.id, self.symbols.as_view()[capture.id].source, capture.mutable, mark)
+            overlap := self.overlaps_active(f, st, capture.id, self.capture_path(capture), capture.mutable, mark)
             if overlap.found {
                 self.conflict(f, n, overlap, "closure captures a borrowed place", errors)
                 // The call is invalid. Check the callback in isolation so

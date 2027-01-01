@@ -6743,3 +6743,29 @@ and M4 1869 → 1938 (4). Concurrent work makes the Mac timings noisy.
 Hold both variants in scratch. A Linux runtime gain looks real, but
 the general rule treats any bypassable call as cold. It needs stronger
 evidence about the frequency of the slow path.
+
+## 2027-01-01 · Order-independent constant loans after body replay
+
+Independent review reproduced warm/cold disagreement at 47c097db.
+Restoring all constant links made a later declaration visible earlier
+than in a clean check. Both dev check and dev test changed the wording
+of ACC_ESCAPE_RETURN. Closures borrowing disjoint global slices could
+be rejected, while genuine overlaps could escape checking in a clean
+build. Establish access constants during header checking, keep their
+fresh links and preserve individual global projections through closure
+and ownership checking. A second capture of the same global can touch
+a different interval. Preserve whole-variable capture for locals.
+
+Both hosts passed the repeated edit, disjoint and overlapping capture,
+direct global and invalid return checks. On Linux the final candidate
+reproduced its release stage byte for byte, passed 233 internal tests
+in each mode and 28 focused Go cases, with identical output on 595
+LLVM and 19 diagnostic comparisons. M4 checked 27 extra global cases
+and ran the focused tests. The earlier order fix alone ran the broader
+dev suite on both hosts. The original warm/cold diagnostic mismatch
+was reproduced on both hosts before the fix. No M1 run.
+
+Twelve paired Linux edits against 47c097db, with fresh verdicts on the
+first pair, preserved the earlier speedup within a small cost. Compiler
+test apply 62.88 → 63.33 ms, body 62.98 → 63.28, krg 10.22 → 10.16,
+kload 8.24 → 8.38. Retain the correction for semantic consistency.

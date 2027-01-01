@@ -55,12 +55,9 @@ impl BodySnapshot {
             if self.c.arena.as_view()[i] != next.arena.as_view()[i] { return false }
         }
         if next.members.len() != self.c.members.len() { return false }
-        // Loan paths reference global declarations and member ordinals.
-        // Rechecked initializers replace their own links before flow analysis.
-        next.constant_loans = take(self.c.constant_loans)
-        for i in 1usize..(self.starts.as_view()[0usize] + 1usize) {
-            next.symbols.as_edit()[i].constant_loan = self.c.symbols.as_view()[i].constant_loan
-        }
+        // Access constants were checked against the current graph. Keep
+        // their fresh links and never import stale initializer metadata.
+        if next.cap_uses.len() != 0usize { return false }
         next.arena = take(self.c.arena)
         next.type_slots = take(self.c.type_slots)
         next.call_modes.rows = take(self.c.call_modes.rows)

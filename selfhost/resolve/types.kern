@@ -370,6 +370,16 @@ func check_headers(g: view[Graph], idx: view[Index], c: edit[Typing], errors: ed
         c.resolve_releases(f, idx, f.ast.declarations(), 0usize, errors)
         i = i + 1usize
     }
+    if errors.len() != 0usize { return }
+    // A function can refer to an access constant in a later file. Resolve
+    // every such initializer before computing any function's borrow roots.
+    for d in idx.decls.as_view() {
+        if d.kind != syntax.N_CONST { continue }
+        c.offset = c.offsets.as_view()[d.at.file]
+        if !c.access_result(c.symbol(d.at.node).ty) { continue }
+        c.pending.clear()
+        c.check_value_init(g.files.get(d.at.file), d.at.node, d.kind, errors)
+    }
 }
 
 func check_bodies(g: view[Graph], idx: view[Index], c: edit[Typing], show: bool, emit: usize, report: edit[str.String], errors: edit[Diagnostics], replay: bool) {

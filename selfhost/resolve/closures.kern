@@ -95,6 +95,15 @@ impl Typing {
 struct Borrow { id: usize; site: usize; expr: usize; mutable: bool; captured: bool }
 
 impl Typing {
+    // A local capture borrows the variable as a whole. A global is
+    // accessed by name and has no local source node. Preserve the path
+    // through the closure's alias for both sibling and enclosing borrows.
+    func capture_path(view self, capture: Borrow) -> usize {
+        sym := self.symbols.as_view()[capture.id]
+        if sym.kind == syntax.N_GLOBAL { return capture.expr }
+        return sym.source
+    }
+
     func call_borrows(edit self, f: view[Unit], site: usize, args: usize, params: usize, receiver_mode: usize, first_cap: usize, errors: edit[Diagnostics]) {
         live := Vec[Borrow].new()
         if receiver_mode == 1usize || receiver_mode == 2usize {
@@ -123,15 +132,20 @@ impl Typing {
             j := before
             while j < live.len() {
                 current := live.as_view()[j]
+                conflict := false
                 k := 0usize
                 while k < before {
                     prior := live.as_view()[k]
-                    if prior.id == current.id && (prior.mutable || current.mutable) && (prior.captured || current.captured) {
+                    if prior.id == current.id && (prior.mutable || current.mutable) && (prior.captured || current.captured) &&
+                        (self.symbols.as_view()[current.id].kind != syntax.N_GLOBAL || self.paths_overlap(f, prior.expr, current.expr)) {
                         f.error(current.site, "ACC_CONFLICT", "overlapping closure capture and argument", errors)
+                        conflict = true
                         break
                     }
                     k = k + 1usize
                 }
+                // Multiple paths in one closure share its diagnostic site.
+                if conflict { break }
                 j = j + 1usize
             }
             p = param.b
@@ -167,7 +181,9 @@ impl Typing {
             k != syntax.N_NAME && k != syntax.N_FOR && k != syntax.N_DESTRUCTOR { return }
         // An alias introduced inside the closure can still edit a captured
         // place. Copy bindings that are snapshots end the chain.
-        while f.ast.name_start(sym.node) >= f.ast.start(literal) {
+        // Global roots can belong to a different file. Their node IDs
+        // must never be interpreted in the closure's tree.
+        while sym.kind != syntax.N_GLOBAL && sym.kind != syntax.N_CONST && f.ast.name_start(sym.node) >= f.ast.start(literal) {
             if sym.origin != 0usize { id = sym.origin } else if self.borrowed_element(id) { id = sym.derived } else { return }
             if id == 0usize { return }
             sym = self.symbols.as_view()[id]
@@ -180,8 +196,10 @@ impl Typing {
         if mutable && sym.kind == syntax.N_PARAM && sym.convention < 2usize {
             f.error(n, "ACC_PERMISSION_ESCALATION", "closure edits a view", errors)
         }
+        // Two local aliases of a global can refer to different intervals.
+        // Retain both paths so a later capture cannot hide an overlap.
         i := live.len()
-        while i > 0usize {
+        while i > 0usize && sym.kind != syntax.N_GLOBAL {
             i = i - 1usize
             with prev := live.at(i) {
                 if prev.site != literal { break }
@@ -197,10 +215,25 @@ impl Typing {
     // Walk the typed body. Propagate an edit through the base of a place,
     // never through an index expression or a value computed to store in it.
     func captures(edit self, f: view[Unit], literal: usize, n: usize, mode: usize, live: edit[Vec[Borrow]], errors: edit[Diagnostics]) {
+        self.capture_place(f, literal, n, mode, n, live, errors)
+    }
+
+    // A direct global access is evaluated by name, but still borrows
+    // storage during the call. Carry the entire projection to its base
+    // so other fields and disjoint literal intervals remain independent.
+    func capture_place(edit self, f: view[Unit], literal: usize, n: usize, mode: usize, place: usize, live: edit[Vec[Borrow]], errors: edit[Diagnostics]) {
         if n == 0usize { return }
         k := f.ast.kind(n)
-        if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.symbol(n).capability != 0usize) {
+        if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP || (k == syntax.N_FIELDX && self.qualified_place(f, n)) {
             id := self.id(n)
+            if self.symbols.as_view()[id].kind == syntax.N_GLOBAL || self.symbols.as_view()[id].kind == syntax.N_CONST {
+                root := self.constant_root(id)
+                if self.symbols.as_view()[root].kind == syntax.N_GLOBAL {
+                    write := mode == 2usize || mode == 4usize || k == syntax.N_MOVE || k == syntax.N_DROP
+                    live.push(Borrow { id: root, site: literal, expr: place, mutable: write, captured: true })
+                }
+                return
+            }
             self.capture_name(f, literal, n, id, mode, live, errors)
             return
         }
@@ -234,7 +267,10 @@ impl Typing {
                 if k == syntax.N_ASSIGN || k == syntax.N_TAKE || k == syntax.N_REPLACE { child_mode = 2usize }
                 if k == syntax.N_PAREN || (mode != 3usize && (k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX)) { child_mode = mode }
             }
-            self.captures(f, literal, f.ast.child(n, i), child_mode, live, errors)
+            child := f.ast.child(n, i)
+            path := child
+            if i == 0usize && (k == syntax.N_PAREN || k == syntax.N_FIELDX || k == syntax.N_INDEX || k == syntax.N_SLICEX) { path = place }
+            self.capture_place(f, literal, child, child_mode, path, live, errors)
             i = i + 1usize
         }
     }

@@ -224,7 +224,7 @@ impl Typing {
             sym := self.symbols.as_view()[capture.id]
             root := capture.id
             if sym.origin != 0usize { root = sym.origin }
-            if self.worker_conflict(f, st, root, sym.source, capture.mutable) {
+            if self.worker_conflict(f, st, root, self.capture_path(capture), capture.mutable) {
                 f.error(literal, "ACC_CONFLICT", "closure capture conflicts with a scoped worker", errors)
                 return
             }

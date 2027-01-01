@@ -73,7 +73,7 @@ impl Typing {
                 self.check_func_body(f, n, self.offset + n, errors)
             } else if k == syntax.N_CONST || k == syntax.N_GLOBAL {
                 expected := self.symbol(n).ty
-                if !f.check_body(n) && (k == syntax.N_GLOBAL || !self.access_result(expected)) {
+                if !f.check_body(n) || (k == syntax.N_CONST && self.access_result(expected)) {
                     i = i + 1usize
                     continue
                 }

@@ -43,3 +43,111 @@ func TestSelfhostDevBodyReuse(t *testing.T) {
 		t.Fatalf("repair: %+v diagnostics %+v", r.Result, r.Diagnostics)
 	}
 }
+
+// The body references a constant in another file. Its backing storage must
+// be known at the same point during incremental and full checking.
+func TestSelfhostDevBodyAccessReturn(t *testing.T) {
+	for _, action := range []string{"check", "test"} {
+		t.Run(action, func(t *testing.T) {
+			dir, write, clean := selfhostJSONProject(t)
+			write("later.kern", "module app\nconst Text: view[]u8 = \"abc\"\n")
+			write("use_test.kern", "module app\nfunc test_current() { expect(true) }\n")
+			args := []string{"first.kern", "later.kern", "use_test.kern"}
+			edit := func(src string) {
+				write("first.kern", "module app\nfunc pick(x: view[]u8) -> view[]u8 { with w := "+src+" { return w } }\n")
+			}
+			edit("x[0usize:1usize]")
+			session := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+			if r := session(action); !r.OK {
+				t.Fatalf("initial: %+v", r.Diagnostics)
+			}
+			edit("Text")
+			r := session(action)
+			var result any
+			if action == "check" {
+				result = new(struct{ Files []string })
+			}
+			want := clean(2, result, append([]string{action}, args...)...)
+			if r.OK || len(want) != 1 || want[0].Code != "ACC_ESCAPE_RETURN" || !reflect.DeepEqual(r.Diagnostics, want) {
+				t.Fatalf("warm %+v, clean %+v", r.Diagnostics, want)
+			}
+		})
+	}
+}
+
+// Distinct captures can reach the same global through different ranges.
+// Checking only the first path would miss a conflict with the second.
+func TestSelfhostDevBodyCapturePaths(t *testing.T) {
+	dir, write, clean := selfhostJSONProject(t)
+	write("store.kern", `module app
+thread_local data: [12]u8 = zero()
+const Head: edit[]u8 = data[0usize:4usize]
+const Middle: edit[]u8 = data[4usize:8usize]
+const Tail: edit[]u8 = data[8usize:12usize]
+`)
+	write("use_test.kern", "module app\nfunc test_current() { run() }\n")
+	args := []string{"first.kern", "store.kern", "use_test.kern"}
+	edit := func(name string) {
+		write("first.kern", fmt.Sprintf(`module app
+func use(x: edit[]u8, f: closure()) { x[0usize] = 1u8; f() }
+func run() {
+    use(Head, || {
+        with a := Tail { a[0usize] = 2u8 }
+        with b := %s { b[0usize] = 3u8 }
+    })
+}
+`, name))
+	}
+	for _, action := range []string{"check", "test"} {
+		t.Run(action, func(t *testing.T) {
+			edit("Middle")
+			session := nativeDev(t, dir, append([]string{"--stdio"}, args...)...)
+			if r := session(action); !r.OK {
+				t.Fatalf("disjoint: %+v", r.Diagnostics)
+			}
+			edit("Head")
+			r := session(action)
+			var result any
+			if action == "check" {
+				result = new(struct{ Files []string })
+			}
+			want := clean(2, result, append([]string{action}, args...)...)
+			if r.OK || len(want) != 1 || want[0].Code != "ACC_CONFLICT" || !reflect.DeepEqual(r.Diagnostics, want) {
+				t.Fatalf("warm %+v, clean %+v", r.Diagnostics, want)
+			}
+		})
+	}
+}
+
+func TestSelfhostClosureGlobalPaths(t *testing.T) {
+	_, write, clean := selfhostJSONProject(t)
+	const prelude = `module app
+thread_local data: [8]u8 = zero()
+const Head: edit[]u8 = data[0usize:4usize]
+func use(x: edit[]u8, f: closure()) { f() }
+func run(f: closure()) { f() }
+func main() { use(Head, || { %s }) }
+`
+	for _, tc := range []struct {
+		body     string
+		conflict bool
+	}{
+		{"data[1usize] = 2u8", true},
+		{"data[5usize] = 2u8", false},
+		{"x := data[1usize]", true},
+		{"x := data[5usize]", false},
+		{"run(|| { data[1usize] = 2u8 })", true},
+		{"run(|| { data[5usize] = 2u8 })", false},
+	} {
+		write("main.kern", fmt.Sprintf(prelude, tc.body))
+		status := 0
+		if tc.conflict {
+			status = 2
+		}
+		var result struct{ Files []string }
+		ds := clean(status, &result, "check", "main.kern")
+		if tc.conflict && (len(ds) != 1 || ds[0].Code != "ACC_CONFLICT") {
+			t.Fatalf("%s: %+v", tc.body, ds)
+		}
+	}
+}
