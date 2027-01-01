@@ -2487,3 +2487,55 @@ cases at 192.435 → 187.227 ms (13/16) and 64-test reruns at 19.241 →
 Mac and Linux passed focused property, series, matrix, guided and
 schedule tests. The Mac also passed repeated protocol checks and a
 JIT harness smoke test. No M1 Pro measurements for this change.
+
+### Overlap native property startup on Apple silicon
+
+A scratch build timestamped the supervisor before and after spawn, a C
+constructor in the child, the native test entry, and the end of capture.
+Across 300 empty cases the median intervals were 101, 1,311, 73 and
+174 µs on M4 Pro. Optimizing initialization after the constructor would
+leave most of the delay intact.
+
+With `KERN_DEV_NATIVE_PREWARM=1`, the self-hosted native debug stdio
+session uses the ordered property queue already used by JIT. It starts
+up to four fresh processes, bounded by the job count. Each receives its
+own tape at startup. The supervisor sends a complete frame only to the
+oldest child. The native frame carries the ordinal and zero bundle bytes.
+Closing an unused pipe cancels the child. Every case still runs alone,
+with its own process group and EOF on stdin. Only startup overlaps.
+The switch is opt-in because it increases simultaneous process use.
+
+The first prototype reused the JIT helper's 50 ms greeting cutoff.
+Newly linked executables silently took the fallback path on the first
+request in five of five isolation tests. Giving native greetings the
+remaining case deadline fixed all five. Keep the short probe for
+external JIT helpers. Failure to receive a valid greeting permits
+fallback. No submitted case is retried after a transport failure.
+
+M4 Pro, same compiler, same source tree, LLVM worker enabled, no gap,
+two warmups per session. Four alternating blocks of five pairs.
+Run `python3 bench/dev/jit_standby.py --engine native --native-prewarm
+--rounds 5 --workloads props-4x25 properties property_lab` with
+`KERN_LLVM_WORKER` pointing to the local worker. Medians in ms follow.
+
+| Workload | Request | Off | On | Wins |
+| --- | --- | ---: | ---: | ---: |
+| Four properties, 25 cases each | Edit | 281.909 | 149.135 | 20/20 |
+| Four properties, 25 cases each | Rerun | 176.720 | 52.285 | 20/20 |
+| properties, 100 cases | Rerun | 169.862 | 47.831 | 20/20 |
+| property_lab, 400 cases | Rerun | 726.130 | 199.981 | 20/20 |
+
+Normalized replies and expected test and case totals matched. The local
+bootstrap started during the last workload, so its absolute timing may
+include contention. A separate prototype run had 697.969 → 194.006 ms
+for property_lab, winning 12/12. This improves property execution only.
+Ordinary test startup and the cost of linking a fresh debug executable
+remain open. No M1 Pro measurements for this change.
+
+Mac and Linux passed 191 compiler tests per mode, zero live debug
+allocations and identical successive release builds. Both exercised
+the C frame protocol and series tests. Only the M4 ran speculative
+native sessions, including cancellation, partial output at timeout,
+descendant cleanup, stale runner fallback, shrinking and retries.
+The Mac JIT and matrix tests passed. The rebuilt local compiler ran
+both requests in the documented example with 100 cases each.

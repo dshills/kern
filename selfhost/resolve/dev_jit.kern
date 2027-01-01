@@ -141,7 +141,7 @@ func jit_result(cfg: view[Driver], binary: view[]u8, started: time.Instant, resu
     }
 }
 
-// Idle helpers have no bundle and no project state. Each accepts one
+// Idle JIT helpers and prestarted native tests each accept one
 // request. Dropping a spare closes stdin and reaps it via CompilerChild.
 func standby(path: view[]u8, tape: view[]u8) -> Result[CompilerChild, io.IoErr] {
     cmd := process.Command.new(path)
@@ -235,21 +235,24 @@ func fill_spares(children: edit[Vec[CompilerChild]], path: view[]u8, count: usiz
 
 // Older helpers, dead children and exhausted pipes can be discarded
 // until we submit a complete frame. An incomplete frame cannot run.
-func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: view[]u8, ordinal: usize, end: time.Deadline) -> Result[bool, io.IoErr] {
+func offer_trial(worker: edit[CompilerChild], so: edit[process.Pipe], binary: view[]u8, ordinal: usize, end: time.Deadline, jit: bool) -> Result[bool, io.IoErr] {
     var hello: [1]u8 = zero()
     // A helper unaware of the protocol may itself be waiting on stdin.
     wait := end.remaining()
-    if wait.as_millis() > 50u64 { wait = time.millis(50u64) }
+    if jit && wait.as_millis() > 50u64 { wait = time.millis(50u64) }
     match so.read_timeout(hello, wait)? {
         Some(n) => { if n != 1usize || hello[0usize] != 49u8 { return Ok(false) } }
         None => return Ok(false)
     }
-    if len(binary) > 4080usize { return Ok(false) }
+    if jit && len(binary) > 4080usize { return Ok(false) }
     frame := Vec[u8].new()
     frame.resize(16usize, 0u8)
     store_le(frame.as_edit(), 0usize, u64(ordinal))
-    store_le(frame.as_edit(), 8usize, u64(len(binary)))
-    frame.extend(binary)
+    // Only the JIT loads a bundle. A native test requires a zero path length.
+    if jit {
+        store_le(frame.as_edit(), 8usize, u64(len(binary)))
+        frame.extend(binary)
+    }
     worker.pipes.at(0usize).write_all(frame.as_view())?
     worker.pipes.clear()
     return Ok(true)
@@ -259,13 +262,25 @@ func dispatch_trial(cfg: view[Driver], worker: edit[CompilerChild], binary: view
     started := time.now()
     end := time.after(time.seconds(cfg.timeout))
     so := worker.child.take_stdout()?
-    match offer_trial(worker, so, binary, ordinal, end) {
+    match offer_trial(worker, so, binary, ordinal, end, cfg.jit_tests) {
         Err(e) => return Ok(None)
         Ok(sent) => { if !sent { return Ok(None) } }
     }
     // No retry after dispatch, even if the child exits before its marker.
     log := TrialLog { data: Vec[u8].new(), errors: Vec[u8].new(), spill: io.file_of(-1i32), opened: false, writing: false }
     log.data.resize(5usize, 0u8)
+    if !cfg.jit_tests {
+        log.capture(worker.child, so, end, "")?
+        // Match the native supervisor's stderr tail, excluding the marker.
+        offset := trial_ready().len()
+        if !log.entered() {
+            if log.data.as_view()[2usize] == 0u8 { return Err(io.err_of(5i32)) }
+            offset = 0usize
+        }
+        if log.errors.len() > offset + trial_limit { offset = log.errors.len() - trial_limit }
+        run := observe(cfg, log.data.as_view(), log.errors.as_view()[offset:], false, started.elapsed().as_millis(), 0usize, false)
+        return Ok(Some(run))
+    }
     match log.capture(worker.child, so, end, "") {
         Err(e) => { record_failure(binary, "could not watch the helper\n"); return Err(e) }
         Ok(done) => {}

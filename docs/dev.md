@@ -362,12 +362,41 @@ To compare two builds with prewarming enabled on both, supply
 `--baseline-compiler PATH`, `--baseline-runner PATH`, or both. The
 other build uses `--compiler` and `--runner` (defaulting to the local
 bootstrap binaries). An unspecified baseline component uses the same
-binary as the other build. Both use the current checkout's library and
-runtime sources. The benchmark alternates session order and rejects
+binary as the other build. Both use this checkout's library and runtime
+sources unless you set `--root` or override the reference tree with
+`--baseline-root`. The benchmark alternates session order and rejects
 differences in normalized test replies.
 
 `--fuzz`, `--clock-ns`, `--once`, `--opt=release` and `det_sched` tests are
 rejected with `--engine=jit`. `kern test` does not accept it.
+
+### Native property startup on Apple silicon
+
+For a native debug session, try prestarting fresh processes for upcoming
+property cases. From the repository root, run
+
+```sh
+cd examples/properties
+KERN_DEV_NATIVE_PREWARM=1 ../../dist/bootstrap/kern dev --stdio --engine=native
+```
+
+Send `test` on its own line. Kern prepares up to four cases at a time,
+including the current case, bounded by `--jobs`. Each child has its own
+input tape. Only the next one receives permission to execute the test.
+On failure, Kern discards the unused children before shrinking. The
+timeout starts when the case reaches the front of the queue. Startup
+can overlap the previous case, so the reported case time can decrease.
+
+This is opt-in. Use `--jobs=1` or unset the variable to keep the serial
+launcher. Release, companion C, guided, replay and mixed-engine requests
+keep their existing paths. Saved inputs, retries and shrink attempts
+also run without speculative launches. If a runner lacks the protocol,
+Kern can fall back before submitting a case. It never retries a submitted
+case due to a transport failure.
+
+Compare both modes from the repository root with
+`python3 bench/dev/jit_standby.py --engine native --native-prewarm --workloads properties property_lab props-4x25`.
+Use `--compiler PATH` to select a compiler built with this feature.
 
 ## Property tests
 

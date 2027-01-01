@@ -7,10 +7,12 @@ builds. Use --engine native with --baseline-compiler for a paired native
 comparison without standby runners. Use --rerun-only to isolate a continuous
 stream of unchanged tests. When comparing test_runner.c changes, supply
 --baseline-root for the old compiler support tree. Both sides always run
-the benchmark sources from this checkout.
+the benchmark sources from this checkout. Use --engine native --native-prewarm
+to compare native property startup with and without speculative launches.
 """
 import argparse
 import os
+import platform
 from pathlib import Path
 import shutil
 import statistics
@@ -36,6 +38,8 @@ def session(args, name, compiler, runner, enabled, root):
     env = dict(os.environ, KERN_ROOT=str(root))
     if args.engine == "jit":
         env.update(KERN_DEV_JIT=str(runner), KERN_DEV_JIT_PREWARM=str(enabled))
+    elif args.native_prewarm:
+        env["KERN_DEV_NATIVE_PREWARM"] = str(enabled)
     samples = {"rerun": []} if args.rerun_only else {phase: [] for phase in phases + ["rerun"]}
     replies = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -99,6 +103,7 @@ def compare(args, name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-prewarm", action="store_true", help="compare native property prewarming off and on")
     parser.add_argument("--engine", choices=("jit", "native"), default="jit")
     parser.add_argument("--compiler", type=Path, default=ROOT / "dist/bootstrap/kern-self")
     parser.add_argument("--runner", type=Path, default=ROOT / "dist/bootstrap/kern-jit-runner")
@@ -111,7 +116,12 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6, help="measured rounds per block")
     parser.add_argument("--gap-ms", type=int, default=0)
     args = parser.parse_args()
-    if args.engine == "native" and (not (args.baseline_compiler or args.baseline_root) or args.baseline_runner):
+    if args.native_prewarm:
+        if args.engine != "native" or args.baseline_compiler or args.baseline_root or args.baseline_runner:
+            parser.error("--native-prewarm requires --engine native and no baseline overrides")
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            parser.error("native property prewarming requires Apple silicon")
+    elif args.engine == "native" and (not (args.baseline_compiler or args.baseline_root) or args.baseline_runner):
         parser.error("native comparisons require --baseline-compiler or --baseline-root and omit --baseline-runner")
     args.root = args.root.resolve()
     if args.baseline_root:

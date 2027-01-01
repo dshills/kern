@@ -400,6 +400,34 @@ int32_t kern_test_main(int32_t argc, char **argv, int32_t (*driver)(void),
         if (strcmp(argv[3], "n") || !*argv[5] || argv[5][strspn(argv[5], "0123456789")]) return 2;
         return observe_series(argv);
     }
+    // Native standby children receive an ordinal and an empty bundle
+    // path. EOF without a complete frame cancels the speculative launch.
+    char index[32];
+    char *observed_args[] = {argv[0], "--kern-observed", index, NULL};
+    if (argc == 2 && !strcmp(argv[1], "--kern-standby") && getenv("KERN_PROP_TAPE")) {
+        if (setpgid(0, 0) || write(1, "1", 1) != 1) return 1;
+        unsigned char frame[17];
+        size_t used = 0;
+        while (used < sizeof frame) {
+            ssize_t n = read(0, frame + used, sizeof frame - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return 1;
+            if (!n) break;
+            used += (size_t)n;
+        }
+        if (!used) return 0;
+        if (used != 16) return 2;
+        uint64_t ordinal = 0;
+        for (int j = 0; j < 8; j++) {
+            if (frame[8 + j]) return 2;
+            ordinal |= (uint64_t)frame[j] << (8 * j);
+        }
+        snprintf(index, sizeof index, "%" PRIu64, ordinal);
+        argc = 3;
+        argv = observed_args;
+        static const char ready[] = "kern-test-ready\n";
+        if (write(2, ready, sizeof ready - 1) != (ssize_t)(sizeof ready - 1)) return 1;
+    }
     kern_set_args(1, argv);
     if (argc == 1) return kern_run_main(driver);
     // A decimal argument selects a single test in discovery order.

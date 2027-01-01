@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,20 @@ import (
 )
 
 func TestSelfhostDevPropertyIsolation(t *testing.T) {
+	t.Setenv("KERN_DEV_NATIVE_PREWARM", "0")
+	propertyIsolation(t, false)
+}
+
+func TestSelfhostNativePrewarm(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("native property prewarming requires Apple silicon")
+	}
+	t.Setenv("KERN_DEV_NATIVE_PREWARM", "1")
+	propertyIsolation(t, true)
+}
+
+func propertyIsolation(t *testing.T, warm bool) {
+	t.Helper()
 	dir, write, _ := selfhostJSONProject(t)
 	const src = `module app
 import "std/io"
@@ -39,16 +54,27 @@ func test_input(x: u16) {
         fputc('S', log);
         fclose(log);
         return observe_series(argv);`, 1)
+	if warm {
+		runner = strings.Replace(runner, "argv = observed_args;", `argv = observed_args;
+        FILE *log = fopen("series.log", "a");
+        if (!log) return 1;
+        fputc('W', log);
+        fclose(log);`, 1)
+	}
 	write("private/selfhost/test_runner.c", runner)
-	dev := nativeDev(t, dir, "--stdio", "--root", root, "--std", std, "prop_test.kern")
+	dev := nativeDev(t, dir, "--stdio", "--jobs=3", "--root", root, "--std", std, "prop_test.kern")
 	for i := 0; i < 2; i++ {
 		r := dev("test")
 		if !r.OK || r.Result == nil || r.Result.Cases != 12 || r.Result.Tests.Pass != 1 || r.Result.Reused != (i != 0) {
 			t.Fatalf("round %d: %+v %v", i, r.Result, r.Diagnostics)
 		}
 	}
-	if log, err := os.ReadFile(filepath.Join(dir, "series.log")); err != nil || string(log) != "SS" {
-		t.Fatalf("want one supervisor per property, got %q (%v)", log, err)
+	want := "SS"
+	if warm {
+		want = strings.Repeat("W", 24)
+	}
+	if log, err := os.ReadFile(filepath.Join(dir, "series.log")); err != nil || string(log) != want {
+		t.Fatalf("expected %q, got %q (%v)", want, log, err)
 	}
 	write("prop_test.kern", strings.Replace(src, "x <= 65535u16", "x < 19u16", 1))
 	if r := dev("test"); r.OK || r.Result == nil || len(r.Result.Failures) != 1 || r.Result.Failures[0].Prop == nil {
@@ -106,6 +132,27 @@ int main(int argc, char **argv) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	// No guest entry until a complete frame followed by EOF. The child
+	// sees ordinary EOF on stdin, even after reading its launch message.
+	for _, n := range []int{0, 1, 15, 16, 17} {
+		child := exec.CommandContext(ctx, exe, "--kern-standby")
+		child.Env = append(os.Environ(), "KERN_PROP_TAPE=3")
+		child.Stdin = bytes.NewReader(make([]byte, n))
+		var stdout, stderr bytes.Buffer
+		child.Stdout, child.Stderr = &stdout, &stderr
+		err := child.Run()
+		status, marker := 2, ""
+		if n == 0 {
+			status = 0
+		}
+		if n == 16 {
+			status = 42
+			marker = "kern-test-ready\n"
+		}
+		if child.ProcessState == nil || child.ProcessState.ExitCode() != status || stdout.String() != "1" || stderr.String() != marker {
+			t.Fatalf("standby frame %d: %v, stdout=%q stderr=%q", n, err, stdout.String(), stderr.String())
+		}
+	}
 	tapes := []string{"1", "4", "3", "5", "2", "", "ff,12"}
 	cmd := exec.CommandContext(ctx, exe, "--kern-property-series", "1", "n", "", "0")
 	cmd.Stdin = strings.NewReader(strings.Join(tapes, "\n") + "\n")
@@ -211,5 +258,65 @@ func test_third() { isolated() }
 				t.Fatalf("supervisor calls %q, want %q: %v", log, want, err)
 			}
 		})
+	}
+}
+
+func TestSelfhostNativePrewarmDeadline(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("native property prewarming requires Apple silicon")
+	}
+	t.Setenv("KERN_DEV_NATIVE_PREWARM", "1")
+	dir, write, _ := selfhostJSONProject(t)
+	write("prop_test.kern", `module app
+import "std/process"
+//! prop: cases=8
+func test_slow(x: u16) {
+    print_str("waiting")
+    cmd := process.Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("sleep 3; : > survived")
+    match cmd.output("") { Ok(o) => {}; Err(e) => {} }
+}
+`)
+	root, std, runner := privateRuntime(t, dir, write)
+	// A cancelled sibling must never receive a start frame.
+	runner = strings.Replace(runner, "argv = observed_args;", `argv = observed_args;
+        FILE *log = fopen("started", "a");
+        if (!log) return 1;
+        fputc('W', log);
+        fclose(log);`, 1)
+	write("private/selfhost/test_runner.c", runner)
+	dev := nativeDev(t, dir, "--stdio", "--jobs=3", "--timeout=1", "--root", root, "--std", std, "prop_test.kern")
+	r := dev("test")
+	if r.OK || r.Result == nil || len(r.Result.Failures) != 1 || r.Result.Failures[0].Status != "timeout" || len(r.Result.Failures[0].Runs) != 1 || r.Result.Failures[0].Runs[0].Stdout != "waiting" {
+		t.Fatalf("expected one timed out case with partial output: %+v %v", r.Result, r.Diagnostics)
+	}
+	if started, err := os.ReadFile(filepath.Join(dir, "started")); err != nil || string(started) != "W" {
+		t.Fatalf("expected only first child to run, got %q (%v)", started, err)
+	}
+	time.Sleep(2300 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "survived")); !os.IsNotExist(err) {
+		t.Fatalf("test descendant survived: %v", err)
+	}
+}
+
+func TestSelfhostNativePrewarmFallback(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("native property prewarming requires Apple silicon")
+	}
+	t.Setenv("KERN_DEV_NATIVE_PREWARM", "1")
+	dir, write, _ := selfhostJSONProject(t)
+	write("prop_test.kern", `module app
+//! prop: cases=8
+func test_input(x: u16) { expect(x <= 65535u16) }
+`)
+	root, std, runner := privateRuntime(t, dir, write)
+	// A runner from before the protocol exits without acknowledging it.
+	runner = strings.ReplaceAll(runner, "--kern-standby", "--unknown")
+	write("private/selfhost/test_runner.c", runner)
+	dev := nativeDev(t, dir, "--stdio", "--jobs=2", "--root", root, "--std", std, "prop_test.kern")
+	r := dev("test")
+	if !r.OK || r.Result == nil || r.Result.Cases != 8 || r.Result.Tests.Pass != 1 {
+		t.Fatalf("fallback lost cases: %+v %v", r.Result, r.Diagnostics)
 	}
 }

@@ -2,6 +2,7 @@
 // tests. Probes consume a finite budget and never count as generated cases.
 module resolve
 import "std/io"
+import "std/process"
 import "std/str"
 
 struct Trials nocopy {
@@ -185,8 +186,8 @@ func magnitude(v: u64, mask: u64, negative: bool) -> u64 {
     return v
 }
 
-// Starting a runner may overlap an earlier case. Linking and running
-// stay strictly serial: only the front of this queue gets a bundle.
+// Starting a process may overlap an earlier case. Only the front
+// of the queue receives permission to run its test.
 struct PendingCase nocopy { tape: Vec[u64]; worker: CompilerChild }
 
 func next_case(p: view[Property], k: usize, runner: view[]u8, depth: usize,
@@ -207,6 +208,21 @@ func next_case(p: view[Property], k: usize, runner: view[]u8, depth: usize,
     return queue.pop()
 }
 
+// Native standbys already contain the program. Restrict speculative
+// starts to single-mode debug sessions without companion initializers.
+func native_property_depth(cfg: view[Driver]) -> usize {
+    if !cfg.stdio || cfg.opt != DEBUG_BUILD || cfg.replay || !cfg.target.equals("aarch64-apple-macosx") { return 0usize }
+    match process.env("KERN_DEV_NATIVE_PREWARM") {
+        Some(v) => { if !str.equal(v.as_view(), "1") { return 0usize } }
+        None => return 0usize
+    }
+    jobs := cfg.jobs
+    if jobs == 0usize { jobs = thread.available_parallelism() }
+    if jobs < 2usize { return 0usize }
+    if jobs > 4usize { return 4usize }
+    return jobs
+}
+
 func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, release: view[]u8, path: view[]u8, spares: edit[TrialSpares]) -> Result[Vec[Observation], io.IoErr] {
     kinds := trap_kinds()
     timeout := str.String.new()
@@ -225,11 +241,15 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     // Older runner sources and other configurations keep the one-shot
     // path. The handshake occurs before a test can start.
     // A session with --engine=jit has no native supervisor to reuse.
+    native_depth := 0usize
     if cfg.dev && !cfg.jit_tests && cfg.companions.len() == 0usize && !cfg.guided && !cfg.interp_tests && !cfg.dual_tests && cfg.opt != 0usize &&
        trials.modes.len() == 1usize && test.property.cases > 1usize {
-        match start_series(debug, trials.timeout.as_view(), test.ordinal) {
-            Ok(worker) => trials.series.push(worker)
-            Err(e) => {}
+        native_depth = native_property_depth(cfg)
+        if native_depth == 0usize {
+            match start_series(debug, trials.timeout.as_view(), test.ordinal) {
+                Ok(worker) => trials.series.push(worker)
+                Err(e) => {}
+            }
         }
     }
     guide := new_guide(test.property.seed)
@@ -258,6 +278,7 @@ func run_property(cfg: view[Driver], test: edit[TestSpec], debug: view[]u8, rele
     runner := str.String.new()
     // Count ordinary standbys against the session limit. Neither retries
     // nor saved, guided, replayed or shrink inputs use speculative starts.
+    if native_depth != 0usize { depth = native_depth; runner = str.String.from(debug) }
     if cfg.jit_tests && !cfg.guided && !cfg.replay && trials.modes.len() == 1usize &&
        test.property.cases > 1usize && spares.limit > spares.waiting.len() + 1usize {
         depth = spares.limit - spares.waiting.len()
