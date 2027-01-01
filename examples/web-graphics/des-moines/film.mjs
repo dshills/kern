@@ -1573,16 +1573,18 @@ function river(view, grain) {
   const fresnel = cos.oneMinus().pow(3).mul(0.64).add(0.18);
   const body = vec3(0.027, 0.061, 0.064).mul(waves.x.mul(0.48).add(0.94));
   // Whitewater immediately downstream from the Center Street spillway.
-  const crest = p.y
-    .add(451)
-    .add(p.x.sub(120).mul(0.137))
-    .sub(p.x.sub(120).mul(p.x.sub(120)).mul(0.00235))
+  // Same aerial control points as damZ in main.kern.
+  const crest = p.y.add(443)
+    .add(p.x.sub(82).clamp(0, 16).mul(11 / 16))
+    .add(p.x.sub(98).clamp(0, 17).mul(7 / 17))
+    .add(p.x.sub(115).clamp(0, 30).mul(4 / 30))
+    .add(p.x.sub(145).clamp(0, 36).div(9))
     .add(wind.x.mul(2.2));
   const foam = smoothstep(-2.2, 0.5, crest)
     .mul(smoothstep(1, 21, crest).oneMinus())
     .mul(waves.y.add(0.62).clamp())
-    .mul(smoothstep(48, 69, p.x))
-    .mul(smoothstep(167, 188, p.x).oneMinus());
+    .mul(smoothstep(82, 90, p.x))
+    .mul(smoothstep(173, 181, p.x).oneMinus());
   const viewDir = cameraPosition.sub(world).normalize();
   const half = viewDir.add(vec3(...view.get(7).position.toArray())).normalize();
   const slope = vec3(waves.x.mul(0.146), 1, waves.y.mul(0.131)).normalize();

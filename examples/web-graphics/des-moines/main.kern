@@ -1034,37 +1034,69 @@ func bankLine(side: f32) -> [27]f32 {
     return west
 }
 
+// Extra survey points resolve the inlet at the west abutment. Outside
+// this bend the promenade follows the regular 50 metre samples.
+func bankPoint(edge: view[]f32, side: f32, index: usize) -> scene.Vec3 {
+    j := index
+    if side < 0.0f32 && j >= 6usize {
+        if j < 17usize {
+            xs := [59.0f32,54.0f32,49.0f32,48.0f32,48.0f32,49.0f32,55.0f32,56.0f32,64.0f32,69.0f32,71.0f32]
+            zs := [-450.0f32,-445.0f32,-440.0f32,-438.0f32,-430.0f32,-428.0f32,-426.0f32,-420.0f32,-418.0f32,-416.0f32,-400.0f32]
+            return scene.xyz(xs[j - 6usize], 0.0f32, zs[j - 6usize])
+        }
+        j = j - 9usize
+    }
+    return scene.xyz(edge[j], 0.0f32, -750.0f32 + f32(j) * 50.0f32)
+}
+
+// Approximate the active crest from the aerial image. Keep the foam
+// distance in film.mjs on these same four spans.
+func damZ(x: f32) -> f32 {
+    if x < 98.0f32 { return -443.0f32 - (x - 82.0f32) * 11.0f32 / 16.0f32 }
+    if x < 115.0f32 { return -454.0f32 - (x - 98.0f32) * 7.0f32 / 17.0f32 }
+    if x < 145.0f32 { return -461.0f32 - (x - 115.0f32) * 4.0f32 / 30.0f32 }
+    return -465.0f32 - (x - 145.0f32) / 9.0f32
+}
+
 func embankment(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
     for side in [-1.0f32, 1.0f32] {
         edge := bankLine(side)
-        for j in 1usize..len(edge) {
-            x := edge[j - 1usize]
-            xx := edge[j]
-            z := -800.0f32 + f32(j) * 50.0f32
+        count := len(edge)
+        if side < 0.0f32 { count = count + 9usize }
+        for j in 1usize..count {
+            start := bankPoint(edge, side, j - 1usize)
+            finish := bankPoint(edge, side, j)
+            x := start.x
+            xx := finish.x
+            z := start.z
+            dz := finish.z - z
             off := side * 0.7f32
             a := scene.xyz(x - off, 0.45f32, z)
-            c := scene.xyz(xx - off, 0.45f32, z + 50.0f32)
+            c := scene.xyz(xx - off, 0.45f32, finish.z)
             beam(b, soffit, a, c, 4.3f32, 5.7f32)
-            beam(b, cream, scene.xyz(x - off, 2.69f32, z), scene.xyz(xx - off, 2.69f32, z + 50.0f32), 0.24f32, 6.0f32)
-            beam(b, zinc, scene.xyz(x - 3.0f32 * off, 3.78f32, z), scene.xyz(xx - 3.0f32 * off, 3.78f32, z + 50.0f32), 0.145f32, 0.16f32)
-            for k in 0usize..12usize {
-                f := f32(k) / 12.0f32
+            beam(b, cream, scene.xyz(x - off, 2.69f32, z), scene.xyz(xx - off, 2.69f32, finish.z), 0.24f32, 6.0f32)
+            beam(b, zinc, scene.xyz(x - 3.0f32 * off, 3.78f32, z), scene.xyz(xx - 3.0f32 * off, 3.78f32, finish.z), 0.145f32, 0.16f32)
+            posts := 1usize + usize(sqrt((xx - x) * (xx - x) + dz * dz) * 0.225f32)
+            for k in 0usize..posts {
+                f := f32(k) / f32(posts)
                 p := x + (xx - x) * f
-                b.box(zinc, p - 3.0f32 * off, 3.21f32, z + 50.0f32 * f, 0.13f32, 1.1f32, 0.13f32)
-                if k == 6usize {
-                    b.box(black, p, 4.94f32, z + 25.0f32, 0.155f32, 4.6f32, 0.155f32)
-                    b.box(cream, p, 7.28f32, z + 25.0f32, 0.47f32, 0.34f32, 0.47f32)
+                b.box(zinc, p - 3.0f32 * off, 3.21f32, z + dz * f, 0.13f32, 1.1f32, 0.13f32)
+                if dz >= 25.0f32 && k == posts / 2usize {
+                    b.box(black, p, 4.94f32, z + dz * f, 0.155f32, 4.6f32, 0.155f32)
+                    b.box(cream, p, 7.28f32, z + dz * f, 0.47f32, 0.34f32, 0.47f32)
                 }
             }
         }
         b.send(s, 0u32)?
     }
-    // The Center Street Dam turns upstream across the river.
+    // Dry concrete return between the promenade and the first spill bay.
+    beam(b, soffit, scene.xyz(54.0f32, 0.9f32, -445.0f32), scene.xyz(64.0f32, 0.9f32, -443.5f32), 3.2f32, 5.0f32)
+    beam(b, cream, scene.xyz(64.0f32, 0.9f32, -443.5f32), scene.xyz(82.0f32, 0.9f32, -443.0f32), 3.2f32, 8.0f32)
     for j in 0usize..24usize {
-        x := 58.0f32 + 5.4f32 * f32(j)
-        xx := x + 5.4f32
-        z := -451.0f32 - (x - 120.0f32) * 0.137f32 + (x - 120.0f32) * (x - 120.0f32) * 0.00235f32
-        zz := -451.0f32 - (xx - 120.0f32) * 0.137f32 + (xx - 120.0f32) * (xx - 120.0f32) * 0.00235f32
+        x := 82.0f32 + 4.125f32 * f32(j)
+        xx := x + 4.125f32
+        z := damZ(x)
+        zz := damZ(xx)
         beam(b, soffit, scene.xyz(x, 0.35f32, z), scene.xyz(xx, 0.35f32, zz), 1.27f32, 2.68f32)
         beam(b, chalk, scene.xyz(x, 0.94f32, z), scene.xyz(xx, 0.94f32, zz), 0.15f32, 2.96f32)
     }
@@ -1445,8 +1477,8 @@ func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error]
     var faces: [49152]u32 = zero()
     var n: usize = 0usize
     for i in 0usize..257usize {
-        x := 59.0f32 + f32(i) * 0.49f32
-        z := -451.0f32 - (x - 120.0f32) * 0.137f32 + (x - 120.0f32) * (x - 120.0f32) * 0.00235f32
+        x := 82.0f32 + f32(i) * (99.0f32 / 256.0f32)
+        z := damZ(x)
         for j in 0usize..33usize {
             v := f32(j) / 32.0f32
             d := 15.0f32 * v - 2.4f32
@@ -1478,9 +1510,11 @@ func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error]
             // Leave a gap at the two ends of the pedestrian bridge.
             landing := -493.0f32 - 8.6f32 * side
             if z < landing { z = z - 7.5f32 } else { z = z + 7.5f32 }
-            q := (z + 750.0f32) / 50.0f32
-            j := usize(q)
-            center := edge[j] + (edge[j + 1usize] - edge[j]) * (q - f32(j))
+            j := 1usize
+            while bankPoint(edge, side, j).z < z { j = j + 1usize }
+            a := bankPoint(edge, side, j - 1usize)
+            c := bankPoint(edge, side, j)
+            center := a.x + (c.x - a.x) * (z - a.z) / (c.z - a.z)
             x := center + side * (9.16f32 + 2.15f32 * wave(t) + 1.32f32 * wave(t * 0.472f32))
             y := surfaceGrade(banks, (x + 3070.0f32) / 8.0f32 - 383.0f32, (z + 2046.0f32) / 8.0f32 - 178.0f32, 40usize)
             h := 2.36f32 + 0.96f32 * wave(t * 0.273f32) + 0.74f32 * wave(t * 1.331f32)

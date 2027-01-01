@@ -106,9 +106,11 @@ assert.equal(damCrest.length, 24);
 for (let i = 0; i < 24; i++) {
   const body = damBody[i],
     crest = damCrest[i];
-  const x = 58 + 5.4 * (i + 0.5);
-  const zAt = (u) => -451 - (u - 120) * 0.137 + (u - 120) ** 2 * 0.00235;
-  const z = (zAt(x - 2.7) + zAt(x + 2.7)) / 2;
+  const x = 82 + 4.125 * (i + 0.5);
+  const zAt = (u) => -443 - Math.min(u - 82, 16) * 11/16
+    - Math.max(0, Math.min(u - 98, 17)) * 7/17
+    - Math.max(0, Math.min(u - 115, 30)) * 4/30 - Math.max(0, u - 145)/9;
+  const z = (zAt(x - 2.0625) + zAt(x + 2.0625)) / 2;
   assert.ok(Math.abs(body[12] - x) < 0.01 && Math.abs(body[14] - z) < 0.01, 'Dam body position');
   assert.ok(Math.abs(crest[12] - x) < 0.01 && Math.abs(crest[14] - z) < 0.01, 'Dam crest position');
   assert.ok(Math.abs(crest[13] - 0.94) < 0.01 && Math.abs(crest[5] - 0.15) < 0.01, 'Dam crest height');
@@ -388,6 +390,7 @@ for (let j = 0; j < shrubs.length; j += 16) {
     Math.abs(grade(x, z) - shrubs[j + 13] - (shrubs[j + 5] * 0.37) / 0.126) < 0.002,
     'Riverbank grade',
   );
+  if (x < 120 && z >= -445 && z <= -420) assert.ok(grade(x,z) > 0, `submerged shrub at ${x},${z}`);
   assert.ok(Math.abs(z + 493 + (x < 120 ? -8.6 : 8.6)) >= 7.49, 'Blocked bridge approach');
 }
 const planted = [];
