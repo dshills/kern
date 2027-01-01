@@ -4815,3 +4815,54 @@ tests each in debug and release, and passed focused dev, location,
 worker and LLD checks. Regressions cover callbacks becoming reachable,
 invalid unused helpers and missing C symbols. Local Go seed check,
 test lint and 17 benchmark harness tests passed.
+
+## 2027-01-01 · Appending isolated tests
+
+Baseline `c2369eea`. Forge's process scheduling tests deliberately wait
+for children. A new test invalidated the declaration comparison, running
+all 19 existing tests even when the addition was independent. Keep
+testing those process semantics. Narrow the work on eligible additions.
+
+The self-hosted selector records the byte length of each file with the
+last completed suite. When exactly one test file grows, compare the
+original prefixes again, including the bodies, after checking for new
+imports, hooks, foreign declarations and possible name collisions.
+Require the usual IR dependency proof for every appended function.
+Bound the extra source scans to 16 added declarations. A first prototype
+looked for helper names in standard library comments too. The word
+`spare` there forced a full run for the record edit. Standard modules
+cannot resolve test module names, so only user sources need that scan.
+
+Six alternating pairs per edit after warmup, wall medians in ms. Linux
+x86-64 native LLD and M4 Pro JIT used persistent LLVM workers. Used the
+Forge edits and Session from bench/dev/structural_edits.py with a separate
+comparison because the usual harness requires identical selection.
+Required 19 initial passes, 20 baseline passes after insertion, exactly
+forge.test_spare selected and passing with 19 omissions on the candidate,
+and 19 passes on both after removal. A fresh candidate session passed all
+20 on the first measured insertion per edit and all 19 on removal.
+
+| Forge request | Linux | M4 |
+| --- | ---: | ---: |
+| Append helper and test | 544.03 → 22.47 | 745.27 → 19.91 |
+| Remove helper and test | 544.63 → 543.67 | 735.89 → 749.72 |
+| Append struct, helper and test | 543.90 → 22.71 | 732.21 → 16.78 |
+| Remove struct, helper and test | 545.33 → 545.01 | 731.00 → 723.19 |
+
+The improvement is from avoiding unrelated tests. Full-suite runtime
+is essentially unchanged. Removal still falls back, with a small M4
+regression on the helper removal in this sample.
+
+A 24-pair krg control with --clean kept the same selection and object
+counts. Linux applied body edits slowed from 15.06 to 15.45 ms,
+helper 18.12 to 18.42 and Page field 15.60 to 16.12. Linux reverts
+also slowed by 0.10–0.21 ms. M4 body edits went from 14.06 to 14.34,
+helper 15.75 to 15.68 and field 14.76 to 14.75. Keep the selection
+improvement and track the small common-path regression.
+
+Both hosts reproduced the compiler byte for byte, passed 213 internal
+tests each in debug and release and passed focused dev, affected,
+location, checked loop, guidance and regression tests. New cases cover
+an intervening check, an unchanged run, previous failures, hidden
+same-length changes, hooks and unknown callers. Seed check and lint
+of the Go test package passed.

@@ -134,6 +134,14 @@ reads of thread-local globals and constants, including constants folded
 into another value. The explanation path can end at the changed
 initializer, for example `app.test_first → app.first → lib.Base`.
 
+In self-hosted sessions, appending tests to one existing `_test.kern`
+file can run just the new tests plus previous failures and tests that
+reach foreign code. You can append helpers and structs with the tests.
+Kern checks that the previous sources still match exactly, that the new
+names were absent from user code, and that the selected tests reach
+every added function. A new hook, a possible name conflict, removing
+tests or adding more than 16 declarations triggers a full filtered run.
+
 Kern keeps tests that reach foreign code and reruns previous failures
 until they pass. An unchanged request, a broader edit or an edit with no
 known test callers runs the whole filtered suite. This also applies when

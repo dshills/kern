@@ -8,11 +8,12 @@ import "std/str"
 struct TestBaseline nocopy {
     // Set only after a complete report for the current test image.
     attached: bool
+    lengths: Vec[usize]
     context: str.String; bodies: Vec[str.String]; corpus: str.String; failed: Vec[str.String]
 }
 
 func new_baseline() -> TestBaseline {
-    return TestBaseline { attached: false, context: str.String.new(), bodies: Vec[str.String].new(),
+    return TestBaseline { attached: false, lengths: Vec[usize].new(), context: str.String.new(), bodies: Vec[str.String].new(),
         corpus: str.String.new(), failed: Vec[str.String].new() }
 }
 
@@ -30,26 +31,30 @@ impl Unit {
 }
 
 impl TestBaseline {
-    // Frame every gap, including trailing bytes and file boundaries. A
-    // declaration change invalidates the whole comparison, even if all
-    // body bytes match. Keep current AST references only for this cycle.
-    func compare(view self, c: edit[DevCycle], runtime: view[]u8) {
+    // Frame every gap including trailing bytes and file boundaries.
+    // For isolated additions replay the same comparison on the old prefix.
+    func frame(view self, c: edit[DevCycle], runtime: view[]u8, prefix: bool) {
         dev_part(c.next.context, c.root.as_view())
         dev_part(c.next.context, c.manifest_data.as_view())
         dev_part(c.next.context, runtime)
         for file in 0usize..c.graph.files.len() {
             with f := c.graph.files.get(file) {
+                end := len(f.ast.source())
+                if prefix { end = self.lengths.as_view()[file] }
+                c.next.lengths.push(end)
                 dev_part(c.next.context, f.path.as_view())
                 spans := Vec[DevBody].new()
                 if !f.standard && !f.spans(f.ast.declarations(), 0usize, true, spans) {
                     c.next.context.clear()
                     break
                 }
-                c.next.context.push_u64(u64(spans.len()))
+                count := spans.len()
+                while count > 0usize && spans.get(count - 1usize).start >= end { count = count - 1usize }
+                c.next.context.push_u64(u64(count))
                 c.next.context.push(59u8)
                 pos := 0usize
-                for body in spans.as_view() {
-                    if body.start < pos || body.end < body.start || body.end > len(f.ast.source()) {
+                for body in spans.as_view()[:count] {
+                    if body.start < pos || body.end < body.start || body.end > end {
                         c.next.context.clear()
                         break
                     }
@@ -67,16 +72,90 @@ impl TestBaseline {
                     pos = body.end
                 }
                 if c.next.context.len() == 0usize { break }
-                dev_part(c.next.context, f.ast.source()[pos:])
+                dev_part(c.next.context, f.ast.source()[pos:end])
             }
         }
-        if self.context.len() == 0usize || !self.context.equals(c.next.context.as_view()) || self.bodies.len() != c.next.bodies.len() {
+    }
+
+    func matches(view self, next: view[TestBaseline]) -> bool {
+        return self.context.len() != 0usize && self.context.equals(next.context.as_view()) && self.bodies.len() == next.bodies.len()
+    }
+
+    func compare(view self, c: edit[DevCycle], runtime: view[]u8) {
+        self.frame(c, runtime, false)
+        if !self.matches(c.next) {
             c.graph.edits.clear()
             c.names.clear()
             c.initializers.clear()
+            if self.appended_tests(c, runtime) { c.mode = str.String.from("unknown_callers") }
         } else if c.graph.edits.len() == 0usize {
             c.mode = str.String.from("unchanged")
         } else { c.mode = str.String.from("unknown_callers") }
+    }
+
+    // A new test and its private helpers cannot change earlier bindings
+    // when their names never appeared in old user code. Still require
+    // a validated caller path for every added function, including tests.
+    func appended_tests(view self, c: edit[DevCycle], runtime: view[]u8) -> bool {
+        if self.context.len() == 0usize || c.next.context.len() == 0usize ||
+            self.lengths.len() != c.graph.files.len() || c.next.bodies.len() <= self.bodies.len() { return false }
+        file := c.graph.files.len()
+        for i in 0usize..self.lengths.len() {
+            old := self.lengths.as_view()[i]
+            now := c.next.lengths.as_view()[i]
+            if old == now { continue }
+            if now < old || file != c.graph.files.len() { return false }
+            file = i
+        }
+        if file == c.graph.files.len() { return false }
+        added := Vec[usize].new()
+        if !self.collect_added(c.graph.files.get(file), c.graph, added, self.lengths.as_view()[file]) { return false }
+        full := replace(c.next, new_baseline())
+        self.frame(c, runtime, true)
+        same := self.matches(c.next) && c.graph.edits.len() == 0usize
+        c.next = full
+        if !same {
+            c.graph.edits.clear()
+            c.names.clear()
+            c.initializers.clear()
+            return false
+        }
+        for n in added.as_view() {
+            c.graph.edits.push(Ref { file: file, node: n })
+            c.names.push(c.graph.files.get(file).dev_name(DevBody { node: n, owner: 0usize, start: 0usize, end: 0usize }))
+        }
+        return true
+    }
+
+    func collect_added(view self, f: view[Unit], g: view[Graph], added: edit[Vec[usize]], end: usize) -> bool {
+        if f.standard || !str.ends_with(f.path.as_view(), "_test.kern") { return false }
+        if end == 0usize || f.ast.source()[end - 1usize] != 10u8 { return false }
+        imports := f.ast.imports()
+        for i in 0usize..f.ast.child_count(imports) {
+            if f.ast.end(f.ast.child(imports, i)) > end { return false }
+        }
+        list := f.ast.declarations()
+        found := false
+        for j in 0usize..f.ast.child_count(list) {
+            n := f.ast.child(list, j)
+            if f.ast.end(n) <= end { continue }
+            // Bound the repeated name scans even for generated test files.
+            if f.ast.start(n) < end || f.ast.child_count(list) - j > 16usize { return false }
+            if f.ast.kind(n) == syntax.N_FUNC {
+                if f.ast.child(n, 6usize) != 0usize || f.ast.child(n, 5usize) == 0usize { return false }
+                if str.starts_with(f.ast.spelling(n), "test_") { found = true } else if test_entry(f.ast.spelling(n)) { return false }
+                added.push(n)
+            } else if f.ast.kind(n) != syntax.N_STRUCT { return false }
+            for i in 0usize..self.lengths.len() {
+                // Standard modules cannot see declarations in the test module.
+                if g.files.get(i).standard { continue }
+                match str.find(g.files.get(i).ast.source()[:self.lengths.as_view()[i]], f.ast.spelling(n)) {
+                    Some(at) => return false
+                    None => {}
+                }
+            }
+        }
+        return found
     }
 
     func select_tests(view self, c: edit[DevCycle], cfg: view[Driver], tests: edit[Vec[TestSpec]]) {

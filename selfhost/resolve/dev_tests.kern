@@ -289,6 +289,7 @@ impl DevSession {
             if self.baseline.attached {
                 c.next.context = replace(self.baseline.context, str.String.new())
                 c.next.bodies = take(self.baseline.bodies)
+                c.next.lengths = take(self.baseline.lengths)
             }
             c.next.attached = c.next.context.len() != 0usize
             self.baseline = replace(c.next, new_baseline())

@@ -331,3 +331,59 @@ func test_unrelated() {}
 	write("a_test.kern", src)
 	expectSelection(t, dev("test"), "affected", 1, 0, 2, "edit")
 }
+
+func TestSelfhostDevAffectedAppend(t *testing.T) {
+	for _, engine := range []string{"native", "interp"} {
+		t.Run(engine, func(t *testing.T) {
+			dir, write, _ := selfhostJSONProject(t)
+			const base = "module app\nfunc test_first() { expect(true) }\nfunc test_second() {}\n"
+			const extra = `struct Sample { v: u64 }
+func make_sample() -> Sample { return Sample { v: 17u64 } }
+func test_added() { s := make_sample(); expect(s.v == 18u64) }
+`
+			write("app_test.kern", base)
+			dev := nativeDev(t, dir, "--stdio", "--affected", "--explain", "--engine="+engine, "app_test.kern")
+			expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+			expectSelection(t, dev("test"), "unchanged", 2, 0, 0)
+			write("app_test.kern", base+extra)
+			if !dev("check").OK {
+				t.Fatal("intervening check")
+			}
+			expectSelection(t, dev("test"), "affected", 0, 1, 2, "added")
+			src := base + extra + "func test_last() {}\n"
+			write("app_test.kern", src)
+			expectSelection(t, dev("test"), "affected", 1, 1, 2, "added", "last")
+			write("app_test.kern", strings.Replace(src, "17u64", "18u64", 1))
+			expectSelection(t, dev("test"), "affected", 1, 0, 3, "added")
+			write("app_test.kern", base)
+			expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+			// A simultaneous body change, a new hook and an uncalled
+			// helper must each retain the full-suite fallback.
+			write("app_test.kern", strings.Replace(base, "true", "true && true", 1)+"func test_more() {}\n")
+			expectSelection(t, dev("test"), "full_compile", 3, 0, 0)
+			write("app_test.kern", base)
+			expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+			src = base + "func setup() {}\nfunc test_more() {}\n"
+			write("app_test.kern", src)
+			expectSelection(t, dev("test"), "full_compile", 3, 0, 0)
+			write("app_test.kern", src+"func nowhere() {}\nfunc test_next() {}\n")
+			expectSelection(t, dev("test"), "unknown_callers", 4, 0, 0)
+		})
+	}
+}
+
+func TestSelfhostDevAffectedAppendIsolation(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("app.kern", "module app\nfunc value() -> u64 { return 1u64 }\n")
+	const base = "module app\nfunc test_old() { expect(value() == 1u64) }\nfunc test_other() {}\n"
+	write("app_test.kern", base)
+	dev := nativeDev(t, dir, "--stdio", "--affected", "--explain", "app.kern")
+	expectSelection(t, dev("test"), "full_compile", 2, 0, 0)
+	// A length check alone misses the edit in the production file.
+	write("app.kern", "module app\nfunc value() -> u64 { return 2u64 }\n")
+	src := base + "func test_more() {}\n"
+	write("app_test.kern", src)
+	expectSelection(t, dev("test"), "full_compile", 2, 1, 0)
+	write("app_test.kern", src+"func test_extra() {}\n")
+	expectSelection(t, dev("test"), "affected", 1, 1, 2, "old", "extra")
+}
