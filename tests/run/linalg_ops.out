@@ -1,0 +1,4 @@
+vectors_and_trig true
+matrices true
+quaternions true
+transforms_and_cameras true

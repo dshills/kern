@@ -807,6 +807,7 @@ write into a caller-owned buffer instead.
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
+| `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/glob` | Hosted & freestanding | Wildcard matching of whole slash-separated paths, including `**`, without allocation or file access |
 | `std/graph` | Hosted & freestanding | `closure_into` computes dependency closures and `distances_into` computes unweighted shortest paths in caller-owned storage. Both work in Wasm. `Sorter` (dependency order and cycle reporting), `Distances`, `transpose` (edge reversal) and `DisjointSets` (incremental connectivity) require the system allocator. |
 | `std/hex` | Hosted & freestanding | Hexadecimal encoding and decoding into caller buffers, without allocation |

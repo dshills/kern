@@ -1,0 +1,2223 @@
+// std/linalg: pure-Kern, allocation-free f64 matrices, quaternions,
+// transforms, and pivoted linear solvers.
+// Imported with `import "std/linalg"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic with no `unsafe` blocks, no heap
+// allocations, no traps, and no hosted runtime entries. It runs identically
+// in the interpreter, native builds, freestanding environments, and Wasm
+// (`wasm32` and `wasm64`).
+//
+// Conventions (shared with `std/geometry` and `std/scene`):
+//   - 3D vectors and affine transforms reuse `geometry.Vec3` and
+//     `geometry.Transform` directly; `Vec2` and `Vec4` cover 2D and
+//     homogeneous 4D vectors.
+//   - Right-handed 3D coordinates: `x cross y == z`. Positive rotation angles
+//     are counter-clockwise when looking from the positive axis toward the
+//     origin (right-hand rule). All angles are in radians.
+//   - Column vectors: matrices act on the left (`v' = M * v`).
+//   - Right-to-left composition: `A.mul(B).mul_vec(v) == A.mul_vec(B.mul_vec(v))`
+//     and `q_outer.mul(q_inner).rotate(v) == q_outer.rotate(q_inner.rotate(v))`.
+//   - Column-major storage everywhere: `Mat2` (`[4]f64`), `Mat3` (`[9]f64`),
+//     `Mat4` (`[16]f64`), and flat dense `n x n` slices store entry `(row, col)`
+//     at index `col * n + row`. For `Mat4`:
+//
+//         | m[0]  m[4]  m[8]   m[12] |
+//         | m[1]  m[5]  m[9]   m[13] |
+//         | m[2]  m[6]  m[10]  m[14] |
+//         | m[3]  m[7]  m[11]  m[15] |
+//
+//   - Quaternions use `(x, y, z, w)` field order where `(x, y, z)` is the
+//     vector part and `w` is the scalar part. Unit quaternions encode
+//     rotations as `(u * sin(theta/2), cos(theta/2))`; `q` and `-q` represent
+//     the same rotation.
+//   - Euler angles (`Quat.from_euler_zyx(yaw_z, pitch_y, roll_x)`) compose
+//     `Rz(yaw_z) * Ry(pitch_y) * Rx(roll_x)` (extrinsic XYZ, intrinsic ZYX).
+//   - TRS transforms (`Mat4.from_trs`, `transform_from_trs`) compose
+//     `T * R * S`: scale first, then rotate, then translate.
+//   - Right-handed camera views (`Mat4.look_at`) place the camera at the
+//     origin looking down `-Z` with `+Y` up. Projection matrices name their
+//     NDC depth range explicitly: `_zo` maps `[-near, -far]` to `[0, 1]`
+//     (WebGPU/Vulkan/Metal) and `_no` maps `[-near, -far]` to `[-1, 1]`
+//     (OpenGL/WebGL).
+//
+// Checked singular and degenerate cases:
+//   Operations with singular, degenerate, non-finite, or mismatched inputs
+//   return `Err(Error)` (or `None` for `.normalized()` and index getters)
+//   rather than dividing by zero, silently returning garbage, or trapping.
+module linalg
+
+import "std/geometry"
+import "std/math"
+
+// Error reports why a fallible linear-algebra operation failed.
+union Error {
+    Singular           // singular or numerically rank-deficient matrix
+    Degenerate         // zero axis/vector/quaternion, collinear look_at, invalid frustum/fov, non-orthonormal or reflected rotation matrix, non-affine Mat4, or zero projective w
+    NonFinite          // NaN or +/-Infinity in an input or computed result
+    DimensionMismatch  // slice length does not match matrix/vector dimensions, n == 0, or invalid pivot index
+    UnsupportedSize    // dimension outside the fixed stack solver bound (1..=max_small_dim)
+}
+
+// max_small_dim is the maximum system dimension accepted by `solve_small`.
+// Larger allocation-free systems can use `lu_factor_in_place` + `lu_solve_into`
+// or `solve_linear_into` with caller-owned slices.
+const max_small_dim: usize = 8usize
+
+// singular_rel_tol is the relative pivot threshold (`max_entry * 1e-14`) below
+// which partial-pivoted LU rejects a matrix as numerically singular.
+const singular_rel_tol: f64 = 0.00000000000001f64
+
+// ortho_tol is the tolerance used when validating orthonormal rotation
+// matrices (`Quat.from_mat3`, `transform_decompose`) and affine bottom rows
+// (`Mat4.to_transform`).
+const ortho_tol: f64 = 0.000001f64
+
+// direct_minimum matches std/geometry's threshold below which squared norms
+// are rescaled by the largest component to avoid underflow.
+const direct_minimum: f64 = 0.000000000000000000000000000001f64
+
+// High-precision constants for pure-Kern f64 trigonometry.
+const half_pi: f64 = 1.5707963267948966f64
+const two_over_pi: f64 = 0.63661977236758138f64
+const pio2_1: f64 = 1.570796325802803f64
+const pio2_2: f64 = 0.00000000099209357742879867f64
+const pio2_3: f64 = 0.0000000000000000022517417741562176f64
+const pio6: f64 = 0.5235987755982988f64
+const sqrt3: f64 = 1.7320508075688772f64
+const tan_pi_12: f64 = 0.2679491924311227f64
+const deg_to_rad: f64 = 0.017453292519943295f64
+const rad_to_deg: f64 = 57.29577951308232f64
+
+// radians converts degrees to radians.
+func radians(deg: f64) -> f64 { return deg * deg_to_rad }
+
+// degrees converts radians to degrees.
+func degrees(rad: f64) -> f64 { return rad * rad_to_deg }
+
+// ---- Pure-Kern f64 trigonometric helpers ----
+
+// SinCos holds `(sin(theta), cos(theta))` computed together from one range
+// reduction.
+struct SinCos { sin: f64; cos: f64 }
+
+// two_over_pi_words holds 1216 fractional bits of `2/pi` in 32-bit big-endian
+// words starting at index 1 (`two_over_pi_words[0] == 0` pads negative bit
+// offsets when `|x| < 2^54`). Used for Payne-Hanek range reduction of
+// large finite angles (`|x| > 1e7`).
+const two_over_pi_words: [39]u32 = [
+    0u32,
+    2734261102u32, 1313084713u32, 4230436817u32, 4113882560u32,
+    3680671129u32, 1011060801u32, 4266746795u32, 3736847713u32,
+    3072618042u32, 1112396512u32, 105459434u32,  164729372u32,
+    4263373596u32, 2972297022u32, 3900847605u32, 784024708u32,
+    3919343654u32, 3026157121u32, 965858873u32,  2203269620u32,
+    2625920907u32, 3187222587u32, 536385535u32,  3724908559u32,
+    4012839307u32, 1510632735u32, 1832287951u32, 667617719u32,
+    1330003814u32, 2657085997u32, 1965537991u32, 3957715323u32,
+    1023883767u32, 2320667370u32, 1811636145u32, 529358088u32,
+    1443049542u32, 4235946923u32
+]
+
+// sin_cos_kernel evaluates `(sin(r), cos(r))` on `[-pi/4, pi/4]` via degree
+// 17/16 Horner series and rotates by quadrant `q` in `0..4`.
+func sin_cos_kernel(r: f64, q: u32) -> SinCos {
+    r2 := r * r
+
+    // sin(r) = r + r^3 * (-1/3! + r^2/5! - ... + r^14/17!)
+    s := 1.0f64 / 355687428096000.0f64
+    s = (-1.0f64 / 1307674368000.0f64) + r2 * s
+    s = (1.0f64 / 6227020800.0f64) + r2 * s
+    s = (-1.0f64 / 39916800.0f64) + r2 * s
+    s = (1.0f64 / 362880.0f64) + r2 * s
+    s = (-1.0f64 / 5040.0f64) + r2 * s
+    s = (1.0f64 / 120.0f64) + r2 * s
+    s = (-1.0f64 / 6.0f64) + r2 * s
+    sin_r := r + r * r2 * s
+
+    // cos(r) = 1 + r^2 * (-1/2! + r^2/4! - ... + r^14/16!)
+    c := 1.0f64 / 20922789888000.0f64
+    c = (-1.0f64 / 87178291200.0f64) + r2 * c
+    c = (1.0f64 / 479001600.0f64) + r2 * c
+    c = (-1.0f64 / 3628800.0f64) + r2 * c
+    c = (1.0f64 / 40320.0f64) + r2 * c
+    c = (-1.0f64 / 720.0f64) + r2 * c
+    c = (1.0f64 / 24.0f64) + r2 * c
+    c = (-0.5f64) + r2 * c
+    cos_r := 1.0f64 + r2 * c
+
+    if q == 0u32 { return SinCos { sin: sin_r, cos: cos_r } }
+    if q == 1u32 { return SinCos { sin: cos_r, cos: -sin_r } }
+    if q == 2u32 { return SinCos { sin: -sin_r, cos: -cos_r } }
+    return SinCos { sin: -cos_r, cos: sin_r }
+}
+
+// sin_cos_payne_hanek computes `(sin(x), cos(x))` for any finite `x` with
+// `|x| > 1e7` using Payne-Hanek range reduction modulo `pi/2` over 192
+// aligned bits of `2/pi`.
+func sin_cos_payne_hanek(x: f64) -> SinCos {
+    neg := x < 0.0f64
+    var v: f64 = math.abs(x)
+
+    // Decompose |x| = m * 2^e with 2^52 <= m < 2^53 and -29 <= e <= 971 using
+    // exact power-of-two scalings (zero rounding error).
+    p1 := 2.0f64
+    p2 := 4.0f64
+    p4 := 16.0f64
+    p8 := 256.0f64
+    p16 := 65536.0f64
+    p32 := 4294967296.0f64
+    p64 := p32 * p32
+    p128 := p64 * p64
+    p256 := p128 * p128
+    p512 := p256 * p256
+
+    var exp: i32 = 0i32
+    if v >= p512 { v = v / p512; exp = exp + 512i32 }
+    if v >= p256 { v = v / p256; exp = exp + 256i32 }
+    if v >= p128 { v = v / p128; exp = exp + 128i32 }
+    if v >= p64  { v = v / p64;  exp = exp + 64i32  }
+    if v >= p32  { v = v / p32;  exp = exp + 32i32  }
+    if v >= p16  { v = v / p16;  exp = exp + 16i32  }
+    if v >= p8   { v = v / p8;   exp = exp + 8i32   }
+    if v >= p4   { v = v / p4;   exp = exp + 4i32   }
+    if v >= p2   { v = v / p2;   exp = exp + 2i32   }
+    if v >= p1   { v = v / p1;   exp = exp + 1i32   }
+
+    // v is in [1.0, 2.0), so v * 2^52 is an exact 53-bit integer.
+    m := u64(i64(v * 4503599627370496.0f64))
+    p_bit := usize(exp - 22i32) // (exp - 52) + 30, always in 1..=1001
+    w0 := p_bit >> 5u32
+    bit := u32(p_bit & 31usize)
+
+    // Extract 6 aligned 32-bit words (192 bits) of 2^e * (2/pi) mod 4.
+    var c: [6]u32 = zero()
+    if bit == 0u32 {
+        for i in 0usize..6usize {
+            c[i] = two_over_pi_words[w0 + i]
+        }
+    } else {
+        rshift := 32u32 - bit
+        for i in 0usize..6usize {
+            hi_w := (u64(two_over_pi_words[w0 + i]) << bit) & 4294967295u64
+            lo_w := u64(two_over_pi_words[w0 + i + 1usize]) >> rshift
+            c[i] = u32(hi_w | lo_w)
+        }
+    }
+
+    // Multiply 53-bit m = m_hi * 2^32 + m_lo by c[0..6], keeping the low 192
+    // bits (all higher bits are multiples of 4 and vanish mod 4).
+    m_lo := m & 4294967295u64
+    m_hi := m >> 32u32
+    var prod: [6]u32 = zero()
+    var carry: u64 = 0u64
+    var idx: usize = 6usize
+    while idx > 0usize {
+        idx = idx - 1usize
+        t1 := m_lo * u64(c[idx])
+        var lo: u64 = (carry & 4294967295u64) + (t1 & 4294967295u64)
+        var hi: u64 = (carry >> 32u32) + (t1 >> 32u32)
+        if idx + 1usize < 6usize {
+            t2 := m_hi * u64(c[idx + 1usize])
+            lo = lo + (t2 & 4294967295u64)
+            hi = hi + (t2 >> 32u32)
+        }
+        prod[idx] = u32(lo & 4294967295u64)
+        carry = hi + (lo >> 32u32)
+    }
+
+    // Top 2 bits of prod[0] are the quadrant mod 4; remaining 190 bits are the
+    // fractional quadrant in [0, 1).
+    var q: u32 = (prod[0usize] >> 30u32) & 3u32
+    prod[0usize] = prod[0usize] & 1073741823u32
+    var frac_neg: bool = false
+    if prod[0usize] >= 536870912u32 {
+        q = (q + 1u32) & 3u32
+        frac_neg = true
+        var borrow: u64 = 0u64
+        var j: usize = 5usize
+        while j > 0usize {
+            sub := u64(prod[j]) + borrow
+            if sub == 0u64 {
+                prod[j] = 0u32
+                borrow = 0u64
+            } else {
+                prod[j] = u32((4294967296u64 - sub) & 4294967295u64)
+                borrow = 1u64
+            }
+            j = j - 1usize
+        }
+        prod[0usize] = u32((1073741824u64 - u64(prod[0usize]) - borrow) & 1073741823u64)
+    }
+
+    var nz: usize = 0usize
+    while nz < 6usize && prod[nz] == 0u32 {
+        nz = nz + 1usize
+    }
+    var r: f64 = 0.0f64
+    if nz < 6usize {
+        inv_2_30 := 1.0f64 / 1073741824.0f64
+        inv_2_32 := 1.0f64 / 4294967296.0f64
+        var scale_nz: f64 = inv_2_30
+        for step in 0usize..nz {
+            scale_nz = scale_nz * inv_2_32
+        }
+        w_a := f64(prod[nz]) * scale_nz
+        var w_b: f64 = 0.0f64
+        if nz + 1usize < 6usize {
+            w_b = f64(prod[nz + 1usize]) * (scale_nz * inv_2_32)
+        }
+        var w_c: f64 = 0.0f64
+        if nz + 2usize < 6usize {
+            w_c = f64(prod[nz + 2usize]) * (scale_nz * inv_2_32 * inv_2_32)
+        }
+        // w_a > w_b because prod[nz] >= 1, so FastTwoSum is exact.
+        f_hi := w_a + w_b
+        f_lo := (w_a - f_hi) + w_b + w_c
+        r = f_hi * pio2_1 + (f_hi * pio2_2 + f_lo * pio2_1) + (f_hi * pio2_3 + f_lo * pio2_2)
+        if frac_neg { r = -r }
+    }
+
+    res := sin_cos_kernel(r, q)
+    if neg { return SinCos { sin: -res.sin, cos: res.cos } }
+    return res
+}
+
+// sin_cos computes `(sin(x), cos(x))` for every finite `f64` using
+// three-part Cody-Waite range reduction for
+// `|x| <= 1e7`, Payne-Hanek range reduction for larger finite angles,
+// and degree-17/16 Horner series on `[-pi/4, pi/4]`. Non-finite inputs return
+// `(NaN, NaN)`.
+func sin_cos(x: f64) -> SinCos {
+    if !math.is_finite(x) {
+        nan := x - x
+        return SinCos { sin: nan, cos: nan }
+    }
+    if x == 0.0f64 {
+        return SinCos { sin: x, cos: 1.0f64 }
+    }
+    if math.abs(x) > 10000000.0f64 {
+        return sin_cos_payne_hanek(x)
+    }
+    kf := math.round(x * two_over_pi)
+    r := ((x - kf * pio2_1) - kf * pio2_2) - kf * pio2_3
+    // Quadrant modulo 4 without risking integer-conversion traps.
+    qf := kf - 4.0f64 * math.floor(kf * 0.25f64)
+    var q: u32 = 3u32
+    if qf == 0.0f64 {
+        q = 0u32
+    } else if qf == 1.0f64 {
+        q = 1u32
+    } else if qf == 2.0f64 {
+        q = 2u32
+    }
+    return sin_cos_kernel(r, q)
+}
+
+// atan_f64 computes arctan(z) in radians.
+func atan_f64(z: f64) -> f64 {
+    if math.is_nan(z) || z == 0.0f64 { return z }
+    neg := z < 0.0f64
+    var a: f64 = math.abs(z)
+    if math.is_inf(a) {
+        if neg { return -half_pi }
+        return half_pi
+    }
+    var inv: bool = false
+    if a > 1.0f64 {
+        a = 1.0f64 / a
+        inv = true
+    }
+    var hi: bool = false
+    if a > tan_pi_12 {
+        a = (a * sqrt3 - 1.0f64) / (a + sqrt3)
+        hi = true
+    }
+    u2 := a * a
+    p := 1.0f64 / 25.0f64
+    p = (-1.0f64 / 23.0f64) + u2 * p
+    p = (1.0f64 / 21.0f64) + u2 * p
+    p = (-1.0f64 / 19.0f64) + u2 * p
+    p = (1.0f64 / 17.0f64) + u2 * p
+    p = (-1.0f64 / 15.0f64) + u2 * p
+    p = (1.0f64 / 13.0f64) + u2 * p
+    p = (-1.0f64 / 11.0f64) + u2 * p
+    p = (1.0f64 / 9.0f64) + u2 * p
+    p = (-1.0f64 / 7.0f64) + u2 * p
+    p = (1.0f64 / 5.0f64) + u2 * p
+    p = (-1.0f64 / 3.0f64) + u2 * p
+    var res: f64 = a + a * u2 * p
+    if hi { res = pio6 + res }
+    if inv { res = half_pi - res }
+    if neg { return -res }
+    return res
+}
+
+// atan2_f64 computes the two-argument arctangent in `[-pi, pi]`, preserving
+// IEEE-754 special values for infinities and signed zeros.
+func atan2_f64(y: f64, x: f64) -> f64 {
+    if math.is_nan(y) || math.is_nan(x) { return y + x }
+    if math.is_inf(y) && math.is_inf(x) {
+        var q: f64 = 0.25f64 * math.pi
+        if x < 0.0f64 { q = 0.75f64 * math.pi }
+        if y < 0.0f64 { return -q }
+        return q
+    }
+    if x > 0.0f64 { return atan_f64(y / x) }
+    if x < 0.0f64 {
+        if y > 0.0f64 || (y == 0.0f64 && !math.negative_zero(y)) {
+            return atan_f64(y / x) + math.pi
+        }
+        return atan_f64(y / x) - math.pi
+    }
+    if y > 0.0f64 { return half_pi }
+    if y < 0.0f64 { return -half_pi }
+    if math.negative_zero(x) {
+        if math.negative_zero(y) { return -math.pi }
+        return math.pi
+    }
+    return y
+}
+
+// acos_clamped computes arccos(clamp(x, -1, 1)) in `[0, pi]` without
+// cancellation near `x == +/-1`.
+func acos_clamped(x: f64) -> f64 {
+    if math.is_nan(x) { return x }
+    if x >= 1.0f64 { return 0.0f64 }
+    if x <= -1.0f64 { return math.pi }
+    return 2.0f64 * atan2_f64(sqrt(1.0f64 - x), sqrt(1.0f64 + x))
+}
+
+// rescale_factor returns 2^513 for overflow-safe norm computation.
+func norm_rescale_factor() -> f64 {
+    p32 := 4294967296.0f64
+    p64 := p32 * p32
+    p128 := p64 * p64
+    p256 := p128 * p128
+    return 2.0f64 * p256 * p256
+}
+
+// ---- geometry.Vec3 helpers ----
+
+// vec3_is_finite reports whether all three components of `v` are finite.
+func vec3_is_finite(v: geometry.Vec3) -> bool {
+    return math.is_finite(v.x) && math.is_finite(v.y) && math.is_finite(v.z)
+}
+
+// vec3_negate returns `(-v.x, -v.y, -v.z)`.
+func vec3_negate(v: geometry.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(-v.x, -v.y, -v.z)
+}
+
+// vec3_lerp interpolates component-wise between `a` and `b` at parameter `t`.
+func vec3_lerp(a: geometry.Vec3, b: geometry.Vec3, t: f64) -> geometry.Vec3 {
+    return geometry.vec3(math.lerp(a.x, b.x, t), math.lerp(a.y, b.y, t), math.lerp(a.z, b.z, t))
+}
+
+// ---- Vec2 ----
+
+// Vec2 is a two-dimensional f64 column vector.
+struct Vec2 { x: f64; y: f64 }
+
+// vec2 constructs `Vec2 { x, y }`.
+func vec2(x: f64, y: f64) -> Vec2 { return Vec2 { x: x, y: y } }
+
+impl Vec2 {
+    func is_finite(view self) -> bool { return math.is_finite(self.x) && math.is_finite(self.y) }
+    func add(view self, b: Vec2) -> Vec2 { return vec2(self.x + b.x, self.y + b.y) }
+    func subtract(view self, b: Vec2) -> Vec2 { return vec2(self.x - b.x, self.y - b.y) }
+    func scale(view self, k: f64) -> Vec2 { return vec2(self.x * k, self.y * k) }
+    func negate(view self) -> Vec2 { return vec2(-self.x, -self.y) }
+    func dot(view self, b: Vec2) -> f64 { return self.x * b.x + self.y * b.y }
+    // perp_dot is the 2D scalar cross product (determinant) `x * b.y - y * b.x`.
+    func perp_dot(view self, b: Vec2) -> f64 { return self.x * b.y - self.y * b.x }
+    func length_sq(view self) -> f64 { return self.dot(self) }
+    func lerp(view self, b: Vec2, t: f64) -> Vec2 {
+        return vec2(math.lerp(self.x, b.x, t), math.lerp(self.y, b.y, t))
+    }
+
+    func largest(view self) -> f64 {
+        var m: f64 = 0.0f64
+        for c in [self.x, self.y] {
+            if c > m { m = c }
+            if -c > m { m = -c }
+        }
+        return m
+    }
+
+    func over(view self, d: f64) -> Vec2 { return vec2(self.x / d, self.y / d) }
+
+    // length is the overflow- and underflow-safe Euclidean norm of `self`.
+    func length(view self) -> f64 {
+        sq := self.dot(self)
+        if sq != sq { return sq }
+        if !math.is_finite(sq) {
+            f := norm_rescale_factor()
+            s := self.over(f)
+            return f * sqrt(s.dot(s))
+        }
+        if sq >= direct_minimum { return sqrt(sq) }
+        m := self.largest()
+        if m == 0.0f64 { return m }
+        u := self.over(m)
+        return m * sqrt(u.dot(u))
+    }
+
+    // normalized returns the unit vector in the direction of `self`, or `None`
+    // for zero or non-finite vectors (matching `geometry.Vec3.normalized`).
+    func normalized(view self) -> Option[Vec2] {
+        sq := self.dot(self)
+        if sq != sq { return None }
+        if sq >= direct_minimum && math.is_finite(sq) { return Some(self.over(sqrt(sq))) }
+        m := self.largest()
+        if m == 0.0f64 || !math.is_finite(m) { return None }
+        u := self.over(m)
+        return Some(u.over(sqrt(u.dot(u))))
+    }
+}
+
+// ---- Vec4 ----
+
+// Vec4 is a four-dimensional f64 column vector (often homogeneous `(x, y, z, w)`).
+struct Vec4 { x: f64; y: f64; z: f64; w: f64 }
+
+// vec4 constructs `Vec4 { x, y, z, w }`.
+func vec4(x: f64, y: f64, z: f64, w: f64) -> Vec4 { return Vec4 { x: x, y: y, z: z, w: w } }
+
+// point4 embeds a 3D point as homogeneous `(p.x, p.y, p.z, 1.0)`.
+func point4(p: geometry.Vec3) -> Vec4 { return vec4(p.x, p.y, p.z, 1.0f64) }
+
+// direction4 embeds a 3D direction as homogeneous `(d.x, d.y, d.z, 0.0)`.
+func direction4(d: geometry.Vec3) -> Vec4 { return vec4(d.x, d.y, d.z, 0.0f64) }
+
+impl Vec4 {
+    func is_finite(view self) -> bool {
+        return math.is_finite(self.x) && math.is_finite(self.y) && math.is_finite(self.z) && math.is_finite(self.w)
+    }
+    func add(view self, b: Vec4) -> Vec4 { return vec4(self.x + b.x, self.y + b.y, self.z + b.z, self.w + b.w) }
+    func subtract(view self, b: Vec4) -> Vec4 { return vec4(self.x - b.x, self.y - b.y, self.z - b.z, self.w - b.w) }
+    func scale(view self, k: f64) -> Vec4 { return vec4(self.x * k, self.y * k, self.z * k, self.w * k) }
+    func negate(view self) -> Vec4 { return vec4(-self.x, -self.y, -self.z, -self.w) }
+    func dot(view self, b: Vec4) -> f64 { return self.x * b.x + self.y * b.y + self.z * b.z + self.w * b.w }
+    func length_sq(view self) -> f64 { return self.dot(self) }
+    func xyz(view self) -> geometry.Vec3 { return geometry.vec3(self.x, self.y, self.z) }
+    func lerp(view self, b: Vec4, t: f64) -> Vec4 {
+        return vec4(math.lerp(self.x, b.x, t), math.lerp(self.y, b.y, t), math.lerp(self.z, b.z, t), math.lerp(self.w, b.w, t))
+    }
+
+    func largest(view self) -> f64 {
+        var m: f64 = 0.0f64
+        for c in [self.x, self.y, self.z, self.w] {
+            if c > m { m = c }
+            if -c > m { m = -c }
+        }
+        return m
+    }
+
+    func over(view self, d: f64) -> Vec4 { return vec4(self.x / d, self.y / d, self.z / d, self.w / d) }
+
+    func length(view self) -> f64 {
+        sq := self.dot(self)
+        if sq != sq { return sq }
+        if !math.is_finite(sq) {
+            f := norm_rescale_factor()
+            s := self.over(f)
+            return f * sqrt(s.dot(s))
+        }
+        if sq >= direct_minimum { return sqrt(sq) }
+        m := self.largest()
+        if m == 0.0f64 { return m }
+        u := self.over(m)
+        return m * sqrt(u.dot(u))
+    }
+
+    func normalized(view self) -> Option[Vec4] {
+        sq := self.dot(self)
+        if sq != sq { return None }
+        if sq >= direct_minimum && math.is_finite(sq) { return Some(self.over(sqrt(sq))) }
+        m := self.largest()
+        if m == 0.0f64 || !math.is_finite(m) { return None }
+        u := self.over(m)
+        return Some(u.over(sqrt(u.dot(u))))
+    }
+
+    // perspective_divide returns `(x/w, y/w, z/w)`, failing with `NonFinite`
+    // for non-finite inputs or overflowed quotients, and `Degenerate` when
+    // `w == 0.0`.
+    func perspective_divide(view self) -> Result[geometry.Vec3, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        if self.w == 0.0f64 { return Err(Error.Degenerate) }
+        res := geometry.vec3(self.x / self.w, self.y / self.w, self.z / self.w)
+        if !vec3_is_finite(res) { return Err(Error.NonFinite) }
+        return Ok(res)
+    }
+}
+
+// ---- Allocation-free dense pivoted LU solver (column-major) ----
+
+// dense_index returns `Some(col * n + row)` when `row < n`, `col < n`, and
+// `n * n` fits in `usize`; otherwise `None`.
+func dense_index(n: usize, row: usize, col: usize) -> Option[usize] {
+    if n == 0usize || row >= n || col >= n { return None }
+    match checked_mul(col, n) {
+        Some(base) => return checked_add(base, row)
+        None => return None
+    }
+}
+
+// dense_matvec_into computes `dst = A * x` where `A` is column-major
+// `rows x cols` (`len(a) == rows * cols`), `len(x) == cols`, and
+// `len(dst) == rows`. Rejects zero dimensions, mismatched slice lengths, and
+// non-finite inputs or outputs without trapping.
+func dense_matvec_into(a: view[]f64, x: view[]f64, dst: edit[]f64, rows: usize, cols: usize) -> Result[(), Error] {
+    if rows == 0usize || cols == 0usize { return Err(Error.DimensionMismatch) }
+    var expected: usize = 0usize
+    match checked_mul(rows, cols) {
+        Some(v) => expected = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(a) != expected || len(x) != cols || len(dst) != rows {
+        return Err(Error.DimensionMismatch)
+    }
+    for v in a { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+    for v in x { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+    for r in 0usize..rows { dst[r] = 0.0f64 }
+    for c in 0usize..cols {
+        xc := x[c]
+        base := c * rows
+        for r in 0usize..rows {
+            dst[r] = dst[r] + a[base + r] * xc
+        }
+    }
+    for r in 0usize..rows {
+        if !math.is_finite(dst[r]) { return Err(Error.NonFinite) }
+    }
+    return Ok(())
+}
+
+// dense_residual_inf computes the infinity norm `max_i |(A * x - b)_i|` for a
+// column-major `n x n` matrix `A` without allocating.
+func dense_residual_inf(a: view[]f64, x: view[]f64, b: view[]f64, n: usize) -> Result[f64, Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(a) != nn || len(x) != n || len(b) != n { return Err(Error.DimensionMismatch) }
+    for v in a { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+    for v in x { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+    for v in b { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+    var worst: f64 = 0.0f64
+    for r in 0usize..n {
+        var acc: f64 = 0.0f64
+        for c in 0usize..n {
+            acc = acc + a[c * n + r] * x[c]
+        }
+        diff := math.abs(acc - b[r])
+        if !math.is_finite(diff) { return Err(Error.NonFinite) }
+        if diff > worst { worst = diff }
+    }
+    return Ok(worst)
+}
+
+// lu_factor_in_place computes the partial-pivoted LU factorization `P * A = L * U`
+// of a column-major `n x n` matrix `a` in place.
+//
+// On success:
+//   - Upper triangle (including diagonal) of `a` holds `U`.
+//   - Strictly lower triangle of `a` holds the multipliers of unit-lower `L`.
+//   - `pivots[k]` records the row swapped with row `k` at step `k`.
+//   - Returns `Ok(+1i32)` for an even number of row swaps or `Ok(-1i32)` for
+//     an odd number (so `det(A) = f64(parity) * prod U[i, i]`).
+//
+// Returns `Err(DimensionMismatch)` when `n == 0`, `len(a) != n * n`, or
+// `len(pivots) != n`; `Err(NonFinite)` on non-finite input or overflow during
+// elimination; and `Err(Singular)` when any pivot falls at or below
+// `max_entry * singular_rel_tol` (or equals zero).
+func lu_factor_in_place(a: edit[]f64, pivots: edit[]usize, n: usize) -> Result[i32, Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(a) != nn || len(pivots) != n { return Err(Error.DimensionMismatch) }
+
+    var max_a: f64 = 0.0f64
+    for i in 0usize..nn {
+        v := a[i]
+        if !math.is_finite(v) { return Err(Error.NonFinite) }
+        av := math.abs(v)
+        if av > max_a { max_a = av }
+    }
+    if max_a == 0.0f64 { return Err(Error.Singular) }
+    tol := max_a * singular_rel_tol
+
+    var parity: i32 = 1i32
+    for k in 0usize..n {
+        col_k := k * n
+        var pivot_row: usize = k
+        var pivot_abs: f64 = math.abs(a[col_k + k])
+        var r: usize = k + 1usize
+        while r < n {
+            cand := math.abs(a[col_k + r])
+            if cand > pivot_abs {
+                pivot_abs = cand
+                pivot_row = r
+            }
+            r = r + 1usize
+        }
+        if !math.is_finite(pivot_abs) { return Err(Error.NonFinite) }
+        if pivot_abs == 0.0f64 || pivot_abs <= tol { return Err(Error.Singular) }
+        pivots[k] = pivot_row
+
+        if pivot_row != k {
+            for c in 0usize..n {
+                base := c * n
+                tmp := a[base + k]
+                a[base + k] = a[base + pivot_row]
+                a[base + pivot_row] = tmp
+            }
+            parity = -parity
+        }
+
+        pivot := a[col_k + k]
+        var i: usize = k + 1usize
+        while i < n {
+            mult := a[col_k + i] / pivot
+            if !math.is_finite(mult) { return Err(Error.NonFinite) }
+            a[col_k + i] = mult
+            var j: usize = k + 1usize
+            while j < n {
+                col_j := j * n
+                updated := a[col_j + i] - mult * a[col_j + k]
+                if !math.is_finite(updated) { return Err(Error.NonFinite) }
+                a[col_j + i] = updated
+                j = j + 1usize
+            }
+            i = i + 1usize
+        }
+    }
+    return Ok(parity)
+}
+
+// lu_solve_into solves `A * x = b` from a column-major LU factorization
+// `(lu, pivots)` produced by `lu_factor_in_place`, writing the solution into
+// `x`. Can be called repeatedly for multiple right-hand sides without
+// re-factoring or allocating.
+func lu_solve_into(lu: view[]f64, pivots: view[]usize, b: view[]f64, x: edit[]f64, n: usize) -> Result[(), Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(lu) != nn || len(pivots) != n || len(b) != n || len(x) != n {
+        return Err(Error.DimensionMismatch)
+    }
+    for i in 0usize..n {
+        if pivots[i] >= n { return Err(Error.DimensionMismatch) }
+        if !math.is_finite(b[i]) { return Err(Error.NonFinite) }
+    }
+    for v in lu { if !math.is_finite(v) { return Err(Error.NonFinite) } }
+
+    for i in 0usize..n { x[i] = b[i] }
+    for k in 0usize..n {
+        p := pivots[k]
+        if p != k {
+            tmp := x[k]
+            x[k] = x[p]
+            x[p] = tmp
+        }
+    }
+
+    // Forward substitution: L * y = P * b (column-oriented for stride-1 reads).
+    for k in 0usize..n {
+        col_k := k * n
+        xk := x[k]
+        var i: usize = k + 1usize
+        while i < n {
+            v := x[i] - lu[col_k + i] * xk
+            if !math.is_finite(v) { return Err(Error.NonFinite) }
+            x[i] = v
+            i = i + 1usize
+        }
+    }
+
+    // Backward substitution: U * x = y.
+    var k: usize = n
+    while k > 0usize {
+        k = k - 1usize
+        col_k := k * n
+        diag := lu[col_k + k]
+        if diag == 0.0f64 { return Err(Error.Singular) }
+        xk := x[k] / diag
+        if !math.is_finite(xk) { return Err(Error.NonFinite) }
+        x[k] = xk
+        for i in 0usize..k {
+            v := x[i] - lu[col_k + i] * xk
+            if !math.is_finite(v) { return Err(Error.NonFinite) }
+            x[i] = v
+        }
+    }
+    return Ok(())
+}
+
+// lu_det computes the determinant of a matrix already factored by
+// `lu_factor_in_place`. Validates `parity` (`+1` or `-1`) and returns
+// `Err(NonFinite)` if any diagonal entry is non-finite or the product
+// overflows `f64`.
+func lu_det(lu: view[]f64, parity: i32, n: usize) -> Result[f64, Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(lu) != nn { return Err(Error.DimensionMismatch) }
+    if parity != 1i32 && parity != -1i32 { return Err(Error.Degenerate) }
+    var det: f64 = 1.0f64
+    if parity < 0i32 { det = -1.0f64 }
+    for i in 0usize..n {
+        d := lu[i * n + i]
+        if !math.is_finite(d) { return Err(Error.NonFinite) }
+        det = det * d
+        if !math.is_finite(det) { return Err(Error.NonFinite) }
+    }
+    return Ok(det)
+}
+
+// solve_linear_into solves `A * x = b` for a column-major `n x n` matrix `a`
+// without modifying `a` or `b`, using caller-provided scratch buffers
+// `work_lu` (len `n * n`) and `work_pivots` (len `n`). Zero heap allocation.
+func solve_linear_into(
+    a: view[]f64,
+    b: view[]f64,
+    x: edit[]f64,
+    work_lu: edit[]f64,
+    work_pivots: edit[]usize,
+    n: usize
+) -> Result[(), Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(a) != nn || len(b) != n || len(x) != n || len(work_lu) != nn || len(work_pivots) != n {
+        return Err(Error.DimensionMismatch)
+    }
+    for i in 0usize..nn { work_lu[i] = a[i] }
+    lu_factor_in_place(work_lu, work_pivots, n)?
+    return lu_solve_into(work_lu, work_pivots, b, x, n)
+}
+
+// invert_dense_into computes `inv = A^-1` for a column-major `n x n` matrix
+// `a` using caller-provided scratch buffers `work_lu` (len `n * n`),
+// `work_pivots` (len `n`), and `work_rhs` (len `n`). Zero heap allocation.
+func invert_dense_into(
+    a: view[]f64,
+    inv: edit[]f64,
+    work_lu: edit[]f64,
+    work_pivots: edit[]usize,
+    work_rhs: edit[]f64,
+    n: usize
+) -> Result[(), Error] {
+    if n == 0usize { return Err(Error.DimensionMismatch) }
+    var nn: usize = 0usize
+    match checked_mul(n, n) {
+        Some(v) => nn = v
+        None => return Err(Error.DimensionMismatch)
+    }
+    if len(a) != nn || len(inv) != nn || len(work_lu) != nn || len(work_pivots) != n || len(work_rhs) != n {
+        return Err(Error.DimensionMismatch)
+    }
+    for i in 0usize..nn { work_lu[i] = a[i] }
+    lu_factor_in_place(work_lu, work_pivots, n)?
+    for col in 0usize..n {
+        for r in 0usize..n { work_rhs[r] = 0.0f64 }
+        work_rhs[col] = 1.0f64
+        base := col * n
+        lu_solve_into(work_lu, work_pivots, work_rhs, inv[base:base + n], n)?
+    }
+    return Ok(())
+}
+
+// solve_small solves `A * x = b` for a column-major `n x n` system with
+// `1 <= n <= max_small_dim` (8) using a fixed stack workspace (zero heap
+// allocation, no scratch buffers required). Returns `Err(UnsupportedSize)`
+// when `n == 0` or `n > max_small_dim`.
+func solve_small(a: view[]f64, b: view[]f64, x: edit[]f64, n: usize) -> Result[(), Error] {
+    if n == 0usize || n > max_small_dim { return Err(Error.UnsupportedSize) }
+    nn := n * n
+    if len(a) != nn || len(b) != n || len(x) != n { return Err(Error.DimensionMismatch) }
+    var work_lu: [64]f64 = zero()
+    var work_pivots: [8]usize = zero()
+    return solve_linear_into(a, b, x, work_lu[0usize:nn], work_pivots[0usize:n], n)
+}
+
+// ---- Mat2 ----
+
+// Mat2 is a 2x2 f64 matrix stored in column-major order:
+//
+//     | m[0]  m[2] |
+//     | m[1]  m[3] |
+struct Mat2 { m: [4]f64 }
+
+impl Mat2 {
+    func zero() -> Mat2 { return Mat2 { m: [0.0f64, 0.0f64, 0.0f64, 0.0f64] } }
+    func identity() -> Mat2 { return Mat2 { m: [1.0f64, 0.0f64, 0.0f64, 1.0f64] } }
+    func diagonal(d0: f64, d1: f64) -> Mat2 { return Mat2 { m: [d0, 0.0f64, 0.0f64, d1] } }
+
+    func from_cols(c0: Vec2, c1: Vec2) -> Mat2 {
+        return Mat2 { m: [c0.x, c0.y, c1.x, c1.y] }
+    }
+
+    func from_rows(r0: Vec2, r1: Vec2) -> Mat2 {
+        return Mat2 { m: [r0.x, r1.x, r0.y, r1.y] }
+    }
+
+    // rotation returns the counter-clockwise 2D rotation matrix by `angle` radians.
+    func rotation(angle: f64) -> Mat2 {
+        sc := sin_cos(angle)
+        return Mat2 { m: [sc.cos, sc.sin, -sc.sin, sc.cos] }
+    }
+
+    func get(view self, row: usize, col: usize) -> Option[f64] {
+        if row >= 2usize || col >= 2usize { return None }
+        return Some(self.m[col * 2usize + row])
+    }
+
+    func col(view self, c: usize) -> Option[Vec2] {
+        if c >= 2usize { return None }
+        base := c * 2usize
+        return Some(vec2(self.m[base], self.m[base + 1usize]))
+    }
+
+    func row(view self, r: usize) -> Option[Vec2] {
+        if r >= 2usize { return None }
+        return Some(vec2(self.m[r], self.m[2usize + r]))
+    }
+
+    func is_finite(view self) -> bool {
+        for v in self.m { if !math.is_finite(v) { return false } }
+        return true
+    }
+
+    func add(view self, b: Mat2) -> Mat2 {
+        var res: [4]f64 = zero()
+        for i in 0usize..4usize { res[i] = self.m[i] + b.m[i] }
+        return Mat2 { m: res }
+    }
+
+    func subtract(view self, b: Mat2) -> Mat2 {
+        var res: [4]f64 = zero()
+        for i in 0usize..4usize { res[i] = self.m[i] - b.m[i] }
+        return Mat2 { m: res }
+    }
+
+    func scale(view self, k: f64) -> Mat2 {
+        var res: [4]f64 = zero()
+        for i in 0usize..4usize { res[i] = self.m[i] * k }
+        return Mat2 { m: res }
+    }
+
+    func transpose(view self) -> Mat2 {
+        return Mat2 { m: [self.m[0usize], self.m[2usize], self.m[1usize], self.m[3usize]] }
+    }
+
+    func mul(view self, b: Mat2) -> Mat2 {
+        return Mat2 { m: [
+            self.m[0usize] * b.m[0usize] + self.m[2usize] * b.m[1usize],
+            self.m[1usize] * b.m[0usize] + self.m[3usize] * b.m[1usize],
+            self.m[0usize] * b.m[2usize] + self.m[2usize] * b.m[3usize],
+            self.m[1usize] * b.m[2usize] + self.m[3usize] * b.m[3usize]
+        ] }
+    }
+
+    func mul_vec(view self, v: Vec2) -> Vec2 {
+        return vec2(
+            self.m[0usize] * v.x + self.m[2usize] * v.y,
+            self.m[1usize] * v.x + self.m[3usize] * v.y
+        )
+    }
+
+    func trace(view self) -> f64 { return self.m[0usize] + self.m[3usize] }
+    func det(view self) -> f64 { return self.m[0usize] * self.m[3usize] - self.m[2usize] * self.m[1usize] }
+
+    func frobenius_norm(view self) -> f64 {
+        return slice_frobenius(self.m)
+    }
+
+    // solve solves `self * x = b` via partial-pivoted LU.
+    func solve(view self, b: Vec2) -> Result[Vec2, Error] {
+        rhs := [b.x, b.y]
+        var x: [2]f64 = zero()
+        var work_lu: [4]f64 = zero()
+        var work_pivots: [2]usize = zero()
+        solve_linear_into(self.m, rhs, x, work_lu, work_pivots, 2usize)?
+        return Ok(vec2(x[0usize], x[1usize]))
+    }
+
+    // inverse computes `self^-1` via partial-pivoted LU.
+    func inverse(view self) -> Result[Mat2, Error] {
+        var inv: [4]f64 = zero()
+        var work_lu: [4]f64 = zero()
+        var work_pivots: [2]usize = zero()
+        var work_rhs: [2]f64 = zero()
+        invert_dense_into(self.m, inv, work_lu, work_pivots, work_rhs, 2usize)?
+        return Ok(Mat2 { m: inv })
+    }
+}
+
+// slice_frobenius computes the overflow-/underflow-safe Frobenius norm of a
+// matrix's entries.
+func slice_frobenius(xs: view[]f64) -> f64 {
+    var sum: f64 = 0.0f64
+    for v in xs { sum = sum + v * v }
+    if sum != sum { return sum }
+    if !math.is_finite(sum) {
+        f := norm_rescale_factor()
+        var scaled: f64 = 0.0f64
+        for v in xs {
+            s := v / f
+            scaled = scaled + s * s
+        }
+        return f * sqrt(scaled)
+    }
+    if sum >= direct_minimum { return sqrt(sum) }
+    var peak: f64 = 0.0f64
+    for v in xs {
+        a := math.abs(v)
+        if a > peak { peak = a }
+    }
+    if peak == 0.0f64 { return peak }
+    var scaled: f64 = 0.0f64
+    for v in xs {
+        u := v / peak
+        scaled = scaled + u * u
+    }
+    return peak * sqrt(scaled)
+}
+
+// ---- Mat3 ----
+
+// Mat3 is a 3x3 f64 matrix stored in column-major order:
+//
+//     | m[0]  m[3]  m[6] |
+//     | m[1]  m[4]  m[7] |
+//     | m[2]  m[5]  m[8] |
+struct Mat3 { m: [9]f64 }
+
+impl Mat3 {
+    func zero() -> Mat3 { return Mat3 { m: zero() } }
+
+    func identity() -> Mat3 {
+        return Mat3 { m: [
+            1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 1.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64
+        ] }
+    }
+
+    func diagonal(x: f64, y: f64, z: f64) -> Mat3 {
+        return Mat3 { m: [
+            x, 0.0f64, 0.0f64,
+            0.0f64, y, 0.0f64,
+            0.0f64, 0.0f64, z
+        ] }
+    }
+
+    func from_cols(c0: geometry.Vec3, c1: geometry.Vec3, c2: geometry.Vec3) -> Mat3 {
+        return Mat3 { m: [
+            c0.x, c0.y, c0.z,
+            c1.x, c1.y, c1.z,
+            c2.x, c2.y, c2.z
+        ] }
+    }
+
+    func from_rows(r0: geometry.Vec3, r1: geometry.Vec3, r2: geometry.Vec3) -> Mat3 {
+        return Mat3 { m: [
+            r0.x, r1.x, r2.x,
+            r0.y, r1.y, r2.y,
+            r0.z, r1.z, r2.z
+        ] }
+    }
+
+    // from_transform extracts the 3x3 linear basis `[x_axis, y_axis, z_axis]`
+    // of a `geometry.Transform`.
+    func from_transform(t: geometry.Transform) -> Mat3 {
+        return Mat3.from_cols(t.x_axis, t.y_axis, t.z_axis)
+    }
+
+    // from_quat converts a non-zero finite quaternion into its 3x3 rotation matrix.
+    func from_quat(q: Quat) -> Result[Mat3, Error] {
+        return q.to_mat3()
+    }
+
+    // rotation_x returns a right-handed rotation of `angle` radians about +X.
+    func rotation_x(angle: f64) -> Mat3 {
+        sc := sin_cos(angle)
+        return Mat3 { m: [
+            1.0f64, 0.0f64, 0.0f64,
+            0.0f64, sc.cos, sc.sin,
+            0.0f64, -sc.sin, sc.cos
+        ] }
+    }
+
+    // rotation_y returns a right-handed rotation of `angle` radians about +Y.
+    func rotation_y(angle: f64) -> Mat3 {
+        sc := sin_cos(angle)
+        return Mat3 { m: [
+            sc.cos, 0.0f64, -sc.sin,
+            0.0f64, 1.0f64, 0.0f64,
+            sc.sin, 0.0f64, sc.cos
+        ] }
+    }
+
+    // rotation_z returns a right-handed rotation of `angle` radians about +Z.
+    func rotation_z(angle: f64) -> Mat3 {
+        sc := sin_cos(angle)
+        return Mat3 { m: [
+            sc.cos, sc.sin, 0.0f64,
+            -sc.sin, sc.cos, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64
+        ] }
+    }
+
+    // from_axis_angle builds the right-handed rotation matrix about `axis` by
+    // `angle` radians. Fails on zero or non-finite axis or non-finite angle.
+    func from_axis_angle(axis: geometry.Vec3, angle: f64) -> Result[Mat3, Error] {
+        q := Quat.from_axis_angle(axis, angle)?
+        return q.to_mat3()
+    }
+
+    func get(view self, row: usize, col: usize) -> Option[f64] {
+        if row >= 3usize || col >= 3usize { return None }
+        return Some(self.m[col * 3usize + row])
+    }
+
+    func col(view self, c: usize) -> Option[geometry.Vec3] {
+        if c >= 3usize { return None }
+        base := c * 3usize
+        return Some(geometry.vec3(self.m[base], self.m[base + 1usize], self.m[base + 2usize]))
+    }
+
+    func row(view self, r: usize) -> Option[geometry.Vec3] {
+        if r >= 3usize { return None }
+        return Some(geometry.vec3(self.m[r], self.m[3usize + r], self.m[6usize + r]))
+    }
+
+    func is_finite(view self) -> bool {
+        for v in self.m { if !math.is_finite(v) { return false } }
+        return true
+    }
+
+    func add(view self, b: Mat3) -> Mat3 {
+        var res: [9]f64 = zero()
+        for i in 0usize..9usize { res[i] = self.m[i] + b.m[i] }
+        return Mat3 { m: res }
+    }
+
+    func subtract(view self, b: Mat3) -> Mat3 {
+        var res: [9]f64 = zero()
+        for i in 0usize..9usize { res[i] = self.m[i] - b.m[i] }
+        return Mat3 { m: res }
+    }
+
+    func scale(view self, k: f64) -> Mat3 {
+        var res: [9]f64 = zero()
+        for i in 0usize..9usize { res[i] = self.m[i] * k }
+        return Mat3 { m: res }
+    }
+
+    func transpose(view self) -> Mat3 {
+        return Mat3 { m: [
+            self.m[0usize], self.m[3usize], self.m[6usize],
+            self.m[1usize], self.m[4usize], self.m[7usize],
+            self.m[2usize], self.m[5usize], self.m[8usize]
+        ] }
+    }
+
+    func mul(view self, b: Mat3) -> Mat3 {
+        var res: [9]f64 = zero()
+        for c in 0usize..3usize {
+            cb := c * 3usize
+            b0 := b.m[cb]
+            b1 := b.m[cb + 1usize]
+            b2 := b.m[cb + 2usize]
+            for r in 0usize..3usize {
+                res[cb + r] = self.m[r] * b0 + self.m[3usize + r] * b1 + self.m[6usize + r] * b2
+            }
+        }
+        return Mat3 { m: res }
+    }
+
+    func mul_vec(view self, v: geometry.Vec3) -> geometry.Vec3 {
+        return geometry.vec3(
+            self.m[0usize] * v.x + self.m[3usize] * v.y + self.m[6usize] * v.z,
+            self.m[1usize] * v.x + self.m[4usize] * v.y + self.m[7usize] * v.z,
+            self.m[2usize] * v.x + self.m[5usize] * v.y + self.m[8usize] * v.z
+        )
+    }
+
+    func trace(view self) -> f64 { return self.m[0usize] + self.m[4usize] + self.m[8usize] }
+
+    func det(view self) -> f64 {
+        c0 := geometry.vec3(self.m[0usize], self.m[1usize], self.m[2usize])
+        c1 := geometry.vec3(self.m[3usize], self.m[4usize], self.m[5usize])
+        c2 := geometry.vec3(self.m[6usize], self.m[7usize], self.m[8usize])
+        return c0.cross(c1).dot(c2)
+    }
+
+    func frobenius_norm(view self) -> f64 {
+        return slice_frobenius(self.m)
+    }
+
+    // solve solves `self * x = b` via partial-pivoted LU.
+    func solve(view self, b: geometry.Vec3) -> Result[geometry.Vec3, Error] {
+        rhs := [b.x, b.y, b.z]
+        var x: [3]f64 = zero()
+        var work_lu: [9]f64 = zero()
+        var work_pivots: [3]usize = zero()
+        solve_linear_into(self.m, rhs, x, work_lu, work_pivots, 3usize)?
+        return Ok(geometry.vec3(x[0usize], x[1usize], x[2usize]))
+    }
+
+    // inverse computes `self^-1` via partial-pivoted LU.
+    func inverse(view self) -> Result[Mat3, Error] {
+        var inv: [9]f64 = zero()
+        var work_lu: [9]f64 = zero()
+        var work_pivots: [3]usize = zero()
+        var work_rhs: [3]f64 = zero()
+        invert_dense_into(self.m, inv, work_lu, work_pivots, work_rhs, 3usize)?
+        return Ok(Mat3 { m: inv })
+    }
+
+    // normal_matrix computes `(self^-1)^T`, the matrix that transforms surface
+    // normals correctly under non-uniform scales and shears.
+    func normal_matrix(view self) -> Result[Mat3, Error] {
+        inv := self.inverse()?
+        return Ok(inv.transpose())
+    }
+}
+
+// ---- Quat ----
+
+// AxisAngle is a unit rotation axis and angle in radians (`angle in [0, pi]`).
+struct AxisAngle { axis: geometry.Vec3; angle: f64 }
+
+// Quat is an f64 quaternion `(x, y, z, w)` with vector part `(x, y, z)` and
+// scalar part `w` (matching `std/scene.Quaternion`).
+struct Quat { x: f64; y: f64; z: f64; w: f64 }
+
+// quat constructs `Quat { x, y, z, w }`.
+func quat(x: f64, y: f64, z: f64, w: f64) -> Quat { return Quat { x: x, y: y, z: z, w: w } }
+
+// canonical_quat ensures deterministic double-cover sign (`w > 0`, or first
+// non-zero vector component positive when `w == 0`).
+func canonical_quat(q: Quat) -> Quat {
+    if q.w < 0.0f64 { return q.negate() }
+    if q.w == 0.0f64 {
+        if q.x < 0.0f64 { return q.negate() }
+        if q.x == 0.0f64 && q.y < 0.0f64 { return q.negate() }
+        if q.x == 0.0f64 && q.y == 0.0f64 && q.z < 0.0f64 { return q.negate() }
+    }
+    return q
+}
+
+impl Quat {
+    func identity() -> Quat { return quat(0.0f64, 0.0f64, 0.0f64, 1.0f64) }
+
+    // from_axis_angle builds a unit quaternion rotating by `angle` radians
+    // about `axis` (right-hand rule). Fails on non-finite inputs or a zero axis.
+    func from_axis_angle(axis: geometry.Vec3, angle: f64) -> Result[Quat, Error] {
+        if !vec3_is_finite(axis) || !math.is_finite(angle) { return Err(Error.NonFinite) }
+        var u: geometry.Vec3 = zero()
+        match axis.normalized() {
+            Some(v) => u = v
+            None => return Err(Error.Degenerate)
+        }
+        sc := sin_cos(0.5f64 * angle)
+        return Ok(quat(u.x * sc.sin, u.y * sc.sin, u.z * sc.sin, sc.cos))
+    }
+
+    // from_euler_zyx builds `Rz(yaw_z) * Ry(pitch_y) * Rx(roll_x)` (extrinsic
+    // XYZ = intrinsic ZYX).
+    func from_euler_zyx(yaw_z: f64, pitch_y: f64, roll_x: f64) -> Result[Quat, Error] {
+        if !math.is_finite(yaw_z) || !math.is_finite(pitch_y) || !math.is_finite(roll_x) {
+            return Err(Error.NonFinite)
+        }
+        sz := sin_cos(0.5f64 * yaw_z)
+        sy := sin_cos(0.5f64 * pitch_y)
+        sx := sin_cos(0.5f64 * roll_x)
+        qx := quat(sx.sin, 0.0f64, 0.0f64, sx.cos)
+        qy := quat(0.0f64, sy.sin, 0.0f64, sy.cos)
+        qz := quat(0.0f64, 0.0f64, sz.sin, sz.cos)
+        return Ok(qz.mul(qy).mul(qx))
+    }
+
+    // from_mat3 converts a proper right-handed orthonormal 3x3 rotation matrix
+    // into its canonical unit quaternion via Shepperd's method.
+    // Fails with `NonFinite` if any entry is non-finite, or `Degenerate` if
+    // the columns are not orthonormal within `ortho_tol` or if `det < 0`
+    // (reflection).
+    func from_mat3(m: Mat3) -> Result[Quat, Error] {
+        if !m.is_finite() { return Err(Error.NonFinite) }
+        c0 := geometry.vec3(m.m[0usize], m.m[1usize], m.m[2usize])
+        c1 := geometry.vec3(m.m[3usize], m.m[4usize], m.m[5usize])
+        c2 := geometry.vec3(m.m[6usize], m.m[7usize], m.m[8usize])
+        if math.abs(c0.dot(c0) - 1.0f64) > ortho_tol ||
+           math.abs(c1.dot(c1) - 1.0f64) > ortho_tol ||
+           math.abs(c2.dot(c2) - 1.0f64) > ortho_tol ||
+           math.abs(c0.dot(c1)) > ortho_tol ||
+           math.abs(c0.dot(c2)) > ortho_tol ||
+           math.abs(c1.dot(c2)) > ortho_tol {
+            return Err(Error.Degenerate)
+        }
+        d := c0.cross(c1).dot(c2)
+        if !math.is_finite(d) { return Err(Error.NonFinite) }
+        if math.abs(d - 1.0f64) > ortho_tol { return Err(Error.Degenerate) }
+
+        m00 := m.m[0usize]
+        m10 := m.m[1usize]
+        m20 := m.m[2usize]
+        m01 := m.m[3usize]
+        m11 := m.m[4usize]
+        m21 := m.m[5usize]
+        m02 := m.m[6usize]
+        m12 := m.m[7usize]
+        m22 := m.m[8usize]
+
+        tr := m00 + m11 + m22
+        var q: Quat = Quat.identity()
+        if tr >= m00 && tr >= m11 && tr >= m22 {
+            s := 2.0f64 * sqrt(1.0f64 + tr)
+            q = quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f64 * s)
+        } else if m00 >= m11 && m00 >= m22 {
+            s := 2.0f64 * sqrt(1.0f64 + m00 - m11 - m22)
+            q = quat(0.25f64 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+        } else if m11 >= m22 {
+            s := 2.0f64 * sqrt(1.0f64 + m11 - m00 - m22)
+            q = quat((m01 + m10) / s, 0.25f64 * s, (m12 + m21) / s, (m02 - m20) / s)
+        } else {
+            s := 2.0f64 * sqrt(1.0f64 + m22 - m00 - m11)
+            q = quat((m02 + m20) / s, (m12 + m21) / s, 0.25f64 * s, (m10 - m01) / s)
+        }
+        match q.normalized() {
+            Some(u) => return Ok(canonical_quat(u))
+            None => return Err(Error.Degenerate)
+        }
+    }
+
+    // from_rotation_arc builds a shortest-arc unit quaternion rotating
+    // direction `from` onto direction `to`. Handles antiparallel vectors by
+    // choosing a deterministic orthogonal axis for the 180-degree rotation.
+    func from_rotation_arc(from: geometry.Vec3, to: geometry.Vec3) -> Result[Quat, Error] {
+        if !vec3_is_finite(from) || !vec3_is_finite(to) { return Err(Error.NonFinite) }
+        var a: geometry.Vec3 = zero()
+        var b: geometry.Vec3 = zero()
+        match from.normalized() {
+            Some(u) => a = u
+            None => return Err(Error.Degenerate)
+        }
+        match to.normalized() {
+            Some(u) => b = u
+            None => return Err(Error.Degenerate)
+        }
+        d := a.dot(b)
+        c := a.cross(b)
+        var w_part: f64 = 1.0f64 + d
+        if d < 0.0f64 {
+            // Avoid 1 + d cancellation near 180 degrees via 1 + a.b = 0.5 * |a + b|^2.
+            sum_ab := a.add(b)
+            w_part = 0.5f64 * sum_ab.dot(sum_ab)
+            if w_part == 0.0f64 || (c.dot(c) == 0.0f64 && w_part < 0.000000000000000000000000000001f64) {
+                // Antiparallel (180 degrees): pick the basis axis least aligned with `a`.
+                var ref_axis: geometry.Vec3 = geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+                if math.abs(a.x) > 0.9f64 { ref_axis = geometry.vec3(0.0f64, 1.0f64, 0.0f64) }
+                match a.cross(ref_axis).normalized() {
+                    Some(orth) => return Ok(canonical_quat(quat(orth.x, orth.y, orth.z, 0.0f64)))
+                    None => return Err(Error.Degenerate)
+                }
+            }
+        }
+        // `quat(a x b, 1 + a.b)` stays accurate for tiny angles (where `a x b`
+        // keeps full precision) and near 180 degrees (via `0.5 * |a + b|^2`).
+        q := quat(c.x, c.y, c.z, w_part)
+        match q.normalized() {
+            Some(u) => return Ok(canonical_quat(u))
+            None => return Err(Error.Degenerate)
+        }
+    }
+
+    func is_finite(view self) -> bool {
+        return math.is_finite(self.x) && math.is_finite(self.y) && math.is_finite(self.z) && math.is_finite(self.w)
+    }
+
+    func dot(view self, b: Quat) -> f64 {
+        return self.x * b.x + self.y * b.y + self.z * b.z + self.w * b.w
+    }
+
+    func length_sq(view self) -> f64 { return self.dot(self) }
+    func conjugate(view self) -> Quat { return quat(-self.x, -self.y, -self.z, self.w) }
+    func negate(view self) -> Quat { return quat(-self.x, -self.y, -self.z, -self.w) }
+
+    func largest(view self) -> f64 {
+        var m: f64 = 0.0f64
+        for c in [self.x, self.y, self.z, self.w] {
+            if c > m { m = c }
+            if -c > m { m = -c }
+        }
+        return m
+    }
+
+    func over(view self, d: f64) -> Quat { return quat(self.x / d, self.y / d, self.z / d, self.w / d) }
+
+    func length(view self) -> f64 {
+        sq := self.dot(self)
+        if sq != sq { return sq }
+        if !math.is_finite(sq) {
+            f := norm_rescale_factor()
+            s := self.over(f)
+            return f * sqrt(s.dot(s))
+        }
+        if sq >= direct_minimum { return sqrt(sq) }
+        m := self.largest()
+        if m == 0.0f64 { return m }
+        u := self.over(m)
+        return m * sqrt(u.dot(u))
+    }
+
+    func normalized(view self) -> Option[Quat] {
+        sq := self.dot(self)
+        if sq != sq { return None }
+        if sq >= direct_minimum && math.is_finite(sq) { return Some(self.over(sqrt(sq))) }
+        m := self.largest()
+        if m == 0.0f64 || !math.is_finite(m) { return None }
+        u := self.over(m)
+        return Some(u.over(sqrt(u.dot(u))))
+    }
+
+    // inverse returns `conjugate(self) / |self|^2`, handling extreme scales
+    // without spurious overflow or underflow. Fails on non-finite or zero
+    // quaternions (or when `1 / |self|` itself overflows).
+    func inverse(view self) -> Result[Quat, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        sq := self.dot(self)
+        if sq >= direct_minimum && math.is_finite(sq) {
+            res := self.conjugate().over(sq)
+            if !res.is_finite() { return Err(Error.NonFinite) }
+            return Ok(res)
+        }
+        m := self.largest()
+        if m == 0.0f64 { return Err(Error.Degenerate) }
+        u := self.over(m)
+        denom := u.dot(u)
+        res := u.conjugate().over(denom).over(m)
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        return Ok(res)
+    }
+
+    // mul is the Hamilton product `self * rhs`: for unit quaternions,
+    // `self.mul(rhs).rotate(v) == self.rotate(rhs.rotate(v))`.
+    func mul(view self, rhs: Quat) -> Quat {
+        return quat(
+            self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+            self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z
+        )
+    }
+
+    // rotate rotates `v` by unit quaternion `self`: `v + w * t + u x t` where
+    // `t = 2 * (u x v)`. Assumes `self` has unit length; use `rotate_checked`
+    // when `self` may be unnormalized, zero, or non-finite.
+    func rotate(view self, v: geometry.Vec3) -> geometry.Vec3 {
+        u := geometry.vec3(self.x, self.y, self.z)
+        t := u.cross(v).scale(2.0f64)
+        return v.add(t.scale(self.w)).add(u.cross(t))
+    }
+
+    // rotate_checked normalizes `self` and checks finite inputs before rotating.
+    func rotate_checked(view self, v: geometry.Vec3) -> Result[geometry.Vec3, Error] {
+        if !self.is_finite() || !vec3_is_finite(v) { return Err(Error.NonFinite) }
+        match self.normalized() {
+            Some(u) => {
+                res := u.rotate(v)
+                if !vec3_is_finite(res) { return Err(Error.NonFinite) }
+                return Ok(res)
+            }
+            None => return Err(Error.Degenerate)
+        }
+    }
+
+    // to_mat3 converts `self` (normalizing safely) to a 3x3 column-major
+    // rotation matrix. Fails on non-finite or zero quaternions.
+    func to_mat3(view self) -> Result[Mat3, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        var u: Quat = Quat.identity()
+        match self.normalized() {
+            Some(v) => u = v
+            None => return Err(Error.Degenerate)
+        }
+        x := u.x
+        y := u.y
+        z := u.z
+        w := u.w
+        xx := x * x
+        yy := y * y
+        zz := z * z
+        xy := x * y
+        xz := x * z
+        yz := y * z
+        wx := w * x
+        wy := w * y
+        wz := w * z
+        return Ok(Mat3 { m: [
+            1.0f64 - 2.0f64 * (yy + zz), 2.0f64 * (xy + wz), 2.0f64 * (xz - wy),
+            2.0f64 * (xy - wz), 1.0f64 - 2.0f64 * (xx + zz), 2.0f64 * (yz + wx),
+            2.0f64 * (xz + wy), 2.0f64 * (yz - wx), 1.0f64 - 2.0f64 * (xx + yy)
+        ] })
+    }
+
+    // to_mat4 embeds `self.to_mat3()` as a 4x4 rotation matrix.
+    func to_mat4(view self) -> Result[Mat4, Error] {
+        r := self.to_mat3()?
+        return Ok(Mat4.from_mat3(r))
+    }
+
+    // to_axis_angle extracts a canonical unit axis and angle in `[0, pi]`.
+    // For an identity rotation (`angle == 0`), returns axis `(1, 0, 0)` and
+    // `angle = 0.0`.
+    func to_axis_angle(view self) -> Result[AxisAngle, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        var u: Quat = Quat.identity()
+        match self.normalized() {
+            Some(v) => u = canonical_quat(v)
+            None => return Err(Error.Degenerate)
+        }
+        vec := geometry.vec3(u.x, u.y, u.z)
+        sin_half := vec.length()
+        if sin_half == 0.0f64 {
+            return Ok(AxisAngle { axis: geometry.vec3(1.0f64, 0.0f64, 0.0f64), angle: 0.0f64 })
+        }
+        angle := 2.0f64 * atan2_f64(sin_half, u.w)
+        match vec.normalized() {
+            Some(axis) => return Ok(AxisAngle { axis: axis, angle: angle })
+            None => return Ok(AxisAngle { axis: geometry.vec3(1.0f64, 0.0f64, 0.0f64), angle: 0.0f64 })
+        }
+    }
+
+    // angle_between returns the shortest geodesic rotation angle in `[0, pi]`
+    // between `self` and `other`, accounting for `q == -q` double cover.
+    func angle_between(view self, other: Quat) -> Result[f64, Error] {
+        if !self.is_finite() || !other.is_finite() { return Err(Error.NonFinite) }
+        var a: Quat = Quat.identity()
+        var b: Quat = Quat.identity()
+        match self.normalized() {
+            Some(u) => a = u
+            None => return Err(Error.Degenerate)
+        }
+        match other.normalized() {
+            Some(u) => b = u
+            None => return Err(Error.Degenerate)
+        }
+        rel := a.conjugate().mul(b)
+        sin_half := geometry.vec3(rel.x, rel.y, rel.z).length()
+        cos_half := math.abs(rel.w)
+        return Ok(2.0f64 * atan2_f64(sin_half, cos_half))
+    }
+
+    // nlerp performs shortest-arc normalized linear interpolation from `self`
+    // (`t = 0`) to `other` (`t = 1`).
+    func nlerp(view self, other: Quat, t: f64) -> Result[Quat, Error] {
+        if !self.is_finite() || !other.is_finite() || !math.is_finite(t) {
+            return Err(Error.NonFinite)
+        }
+        var a: Quat = Quat.identity()
+        var b: Quat = Quat.identity()
+        match self.normalized() {
+            Some(u) => a = u
+            None => return Err(Error.Degenerate)
+        }
+        match other.normalized() {
+            Some(u) => b = u
+            None => return Err(Error.Degenerate)
+        }
+        if a.dot(b) < 0.0f64 { b = b.negate() }
+        blended := quat(
+            math.lerp(a.x, b.x, t),
+            math.lerp(a.y, b.y, t),
+            math.lerp(a.z, b.z, t),
+            math.lerp(a.w, b.w, t)
+        )
+        if !blended.is_finite() { return Err(Error.NonFinite) }
+        match blended.normalized() {
+            Some(u) => return Ok(u)
+            None => return Err(Error.Degenerate)
+        }
+    }
+
+    // slerp performs shortest-arc spherical linear interpolation from `self`
+    // (`t = 0`) to `other` (`t = 1`), falling back to `nlerp` when the
+    // quaternions are nearly parallel (`|dot| > 0.99999995`).
+    func slerp(view self, other: Quat, t: f64) -> Result[Quat, Error] {
+        if !self.is_finite() || !other.is_finite() || !math.is_finite(t) {
+            return Err(Error.NonFinite)
+        }
+        var a: Quat = Quat.identity()
+        var b: Quat = Quat.identity()
+        match self.normalized() {
+            Some(u) => a = u
+            None => return Err(Error.Degenerate)
+        }
+        match other.normalized() {
+            Some(u) => b = u
+            None => return Err(Error.Degenerate)
+        }
+        if a.dot(b) < 0.0f64 {
+            b = b.negate()
+        }
+        // Cancellation-free half-angle theta in [0, pi/2]: 2 * atan2(|a - b|, |a + b|).
+        diff := quat(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
+        sum := quat(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
+        theta := 2.0f64 * atan2_f64(diff.length(), sum.length())
+        if theta == 0.0f64 { return Ok(a) }
+        a_ang := (1.0f64 - t) * theta
+        b_ang := t * theta
+        if !math.is_finite(a_ang) || !math.is_finite(b_ang) { return Err(Error.NonFinite) }
+        if theta < 0.0000001f64 && math.abs(b_ang) < 0.000001f64 {
+            blended := quat(
+                math.lerp(a.x, b.x, t),
+                math.lerp(a.y, b.y, t),
+                math.lerp(a.z, b.z, t),
+                math.lerp(a.w, b.w, t)
+            )
+            if !blended.is_finite() { return Err(Error.NonFinite) }
+            match blended.normalized() {
+                Some(u) => return Ok(u)
+                None => return Err(Error.Degenerate)
+            }
+        }
+        sin_theta := sin_cos(theta).sin
+        if sin_theta == 0.0f64 { return Err(Error.Degenerate) }
+        w0 := sin_cos(a_ang).sin / sin_theta
+        w1 := sin_cos(b_ang).sin / sin_theta
+        res := quat(
+            w0 * a.x + w1 * b.x,
+            w0 * a.y + w1 * b.y,
+            w0 * a.z + w1 * b.z,
+            w0 * a.w + w1 * b.w
+        )
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        match res.normalized() {
+            Some(u) => return Ok(u)
+            None => return Err(Error.Degenerate)
+        }
+    }
+}
+
+// ---- Mat4 ----
+
+// Mat4 is a 4x4 f64 matrix stored in column-major order:
+//
+//     | m[0]  m[4]  m[8]   m[12] |
+//     | m[1]  m[5]  m[9]   m[13] |
+//     | m[2]  m[6]  m[10]  m[14] |
+//     | m[3]  m[7]  m[11]  m[15] |
+struct Mat4 { m: [16]f64 }
+
+impl Mat4 {
+    func zero() -> Mat4 { return Mat4 { m: zero() } }
+
+    func identity() -> Mat4 {
+        return Mat4 { m: [
+            1.0f64, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64, 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64
+        ] }
+    }
+
+    func diagonal(x: f64, y: f64, z: f64, w: f64) -> Mat4 {
+        return Mat4 { m: [
+            x, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, y, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, z, 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, w
+        ] }
+    }
+
+    func from_cols(c0: Vec4, c1: Vec4, c2: Vec4, c3: Vec4) -> Mat4 {
+        return Mat4 { m: [
+            c0.x, c0.y, c0.z, c0.w,
+            c1.x, c1.y, c1.z, c1.w,
+            c2.x, c2.y, c2.z, c2.w,
+            c3.x, c3.y, c3.z, c3.w
+        ] }
+    }
+
+    func from_rows(r0: Vec4, r1: Vec4, r2: Vec4, r3: Vec4) -> Mat4 {
+        return Mat4 { m: [
+            r0.x, r1.x, r2.x, r3.x,
+            r0.y, r1.y, r2.y, r3.y,
+            r0.z, r1.z, r2.z, r3.z,
+            r0.w, r1.w, r2.w, r3.w
+        ] }
+    }
+
+    func from_mat3(r: Mat3) -> Mat4 {
+        return Mat4 { m: [
+            r.m[0usize], r.m[1usize], r.m[2usize], 0.0f64,
+            r.m[3usize], r.m[4usize], r.m[5usize], 0.0f64,
+            r.m[6usize], r.m[7usize], r.m[8usize], 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64
+        ] }
+    }
+
+    // from_transform embeds an affine `geometry.Transform` into a 4x4 matrix.
+    func from_transform(t: geometry.Transform) -> Mat4 {
+        return Mat4 { m: [
+            t.x_axis.x, t.x_axis.y, t.x_axis.z, 0.0f64,
+            t.y_axis.x, t.y_axis.y, t.y_axis.z, 0.0f64,
+            t.z_axis.x, t.z_axis.y, t.z_axis.z, 0.0f64,
+            t.origin.x, t.origin.y, t.origin.z, 1.0f64
+        ] }
+    }
+
+    func from_quat(q: Quat) -> Result[Mat4, Error] {
+        return q.to_mat4()
+    }
+
+    func translation(offset: geometry.Vec3) -> Mat4 {
+        return Mat4 { m: [
+            1.0f64, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64, 0.0f64,
+            offset.x, offset.y, offset.z, 1.0f64
+        ] }
+    }
+
+    // scaling builds a 4x4 affine non-uniform scale transform.
+    func scaling(factors: geometry.Vec3) -> Mat4 {
+        return Mat4.diagonal(factors.x, factors.y, factors.z, 1.0f64)
+    }
+
+    func rotation_x(angle: f64) -> Mat4 { return Mat4.from_mat3(Mat3.rotation_x(angle)) }
+    func rotation_y(angle: f64) -> Mat4 { return Mat4.from_mat3(Mat3.rotation_y(angle)) }
+    func rotation_z(angle: f64) -> Mat4 { return Mat4.from_mat3(Mat3.rotation_z(angle)) }
+
+    func from_axis_angle(axis: geometry.Vec3, angle: f64) -> Result[Mat4, Error] {
+        r := Mat3.from_axis_angle(axis, angle)?
+        return Ok(Mat4.from_mat3(r))
+    }
+
+    // from_trs builds column-major `T * R * S` (matching `std/scene.matrix`).
+    func from_trs(t: geometry.Vec3, r: Quat, s: geometry.Vec3) -> Result[Mat4, Error] {
+        if !vec3_is_finite(t) || !vec3_is_finite(s) { return Err(Error.NonFinite) }
+        rot := r.to_mat3()?
+        res := Mat4 { m: [
+            rot.m[0usize] * s.x, rot.m[1usize] * s.x, rot.m[2usize] * s.x, 0.0f64,
+            rot.m[3usize] * s.y, rot.m[4usize] * s.y, rot.m[5usize] * s.y, 0.0f64,
+            rot.m[6usize] * s.z, rot.m[7usize] * s.z, rot.m[8usize] * s.z, 0.0f64,
+            t.x, t.y, t.z, 1.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        return Ok(res)
+    }
+
+    // look_at constructs a right-handed view matrix placing the camera at
+    // `eye`, looking toward `target` (along camera `-Z`), with `+Y` oriented
+    // toward `up`. Fails with `NonFinite` on non-finite inputs or overflow, or
+    // `Degenerate` when `eye == target`, `up` is zero, or `up` is parallel to
+    // `target - eye`.
+    func look_at(eye: geometry.Vec3, target: geometry.Vec3, up: geometry.Vec3) -> Result[Mat4, Error] {
+        if !vec3_is_finite(eye) || !vec3_is_finite(target) || !vec3_is_finite(up) {
+            return Err(Error.NonFinite)
+        }
+        diff := target.subtract(eye)
+        if !vec3_is_finite(diff) { return Err(Error.NonFinite) }
+        var f: geometry.Vec3 = zero()
+        match diff.normalized() {
+            Some(v) => f = v
+            None => return Err(Error.Degenerate)
+        }
+        var up_u: geometry.Vec3 = zero()
+        match up.normalized() {
+            Some(v) => up_u = v
+            None => return Err(Error.Degenerate)
+        }
+        var s: geometry.Vec3 = zero()
+        match f.cross(up_u).normalized() {
+            Some(v) => s = v
+            None => return Err(Error.Degenerate)
+        }
+        u := s.cross(f)
+        res := Mat4 { m: [
+            s.x, u.x, -f.x, 0.0f64,
+            s.y, u.y, -f.y, 0.0f64,
+            s.z, u.z, -f.z, 0.0f64,
+            -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        return Ok(res)
+    }
+
+    // perspective_zo constructs a right-handed perspective projection matrix
+    // mapping view-space depth `[-near, -far]` to NDC `[0, 1]` (WebGPU/Vulkan).
+    // Requires `0 < fov_y < pi`, `aspect > 0`, and `0 < near < far`.
+    func perspective_zo(fov_y: f64, aspect: f64, near: f64, far: f64) -> Result[Mat4, Error] {
+        if !math.is_finite(fov_y) || !math.is_finite(aspect) || !math.is_finite(near) || !math.is_finite(far) {
+            return Err(Error.NonFinite)
+        }
+        if fov_y <= 0.0f64 || fov_y >= math.pi || aspect <= 0.0f64 || near <= 0.0f64 || far <= near {
+            return Err(Error.Degenerate)
+        }
+        sc := sin_cos(0.5f64 * fov_y)
+        if sc.sin <= 0.0f64 || sc.cos <= 0.0f64 { return Err(Error.Degenerate) }
+        f := sc.cos / sc.sin
+        inv_range := 1.0f64 / (near - far)
+        m22 := far * inv_range
+        res := Mat4 { m: [
+            f / aspect, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, f, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, m22, -1.0f64,
+            0.0f64, 0.0f64, m22 * near, 0.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        if res.m[0usize] == 0.0f64 || res.m[5usize] == 0.0f64 || res.m[10usize] == 0.0f64 || res.m[14usize] == 0.0f64 {
+            return Err(Error.Degenerate)
+        }
+        return Ok(res)
+    }
+
+    // perspective_no constructs a right-handed perspective projection matrix
+    // mapping view-space depth `[-near, -far]` to NDC `[-1, 1]` (OpenGL/WebGL).
+    // Requires `0 < fov_y < pi`, `aspect > 0`, and `0 < near < far`.
+    func perspective_no(fov_y: f64, aspect: f64, near: f64, far: f64) -> Result[Mat4, Error] {
+        if !math.is_finite(fov_y) || !math.is_finite(aspect) || !math.is_finite(near) || !math.is_finite(far) {
+            return Err(Error.NonFinite)
+        }
+        if fov_y <= 0.0f64 || fov_y >= math.pi || aspect <= 0.0f64 || near <= 0.0f64 || far <= near {
+            return Err(Error.Degenerate)
+        }
+        sc := sin_cos(0.5f64 * fov_y)
+        if sc.sin <= 0.0f64 || sc.cos <= 0.0f64 { return Err(Error.Degenerate) }
+        f := sc.cos / sc.sin
+        inv_range := 1.0f64 / (near - far)
+        m22 := (far + near) * inv_range
+        if !math.is_finite(far + near) {
+            // Avoid spurious overflow in far + near when both are near MaxFloat64.
+            m22 = far * inv_range + near * inv_range
+        }
+        res := Mat4 { m: [
+            f / aspect, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, f, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, m22, -1.0f64,
+            0.0f64, 0.0f64, 2.0f64 * (far * inv_range) * near, 0.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        if res.m[0usize] == 0.0f64 || res.m[5usize] == 0.0f64 || res.m[10usize] == 0.0f64 || res.m[14usize] == 0.0f64 {
+            return Err(Error.Degenerate)
+        }
+        return Ok(res)
+    }
+
+    // orthographic_zo constructs a right-handed orthographic projection matrix
+    // mapping `[left, right] x [bottom, top] x [-near, -far]` to
+    // `[-1, 1] x [-1, 1] x [0, 1]` (WebGPU/Vulkan).
+    func orthographic_zo(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Result[Mat4, Error] {
+        if !math.is_finite(left) || !math.is_finite(right) || !math.is_finite(bottom) ||
+           !math.is_finite(top) || !math.is_finite(near) || !math.is_finite(far) {
+            return Err(Error.NonFinite)
+        }
+        if left == right || bottom == top || near == far { return Err(Error.Degenerate) }
+        rl := right - left
+        tb := top - bottom
+        fn_diff := far - near
+        if !math.is_finite(rl) || !math.is_finite(tb) || !math.is_finite(fn_diff) {
+            return Err(Error.NonFinite)
+        }
+        res := Mat4 { m: [
+            2.0f64 / rl, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 2.0f64 / tb, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, -1.0f64 / fn_diff, 0.0f64,
+            -(right + left) / rl, -(top + bottom) / tb, -near / fn_diff, 1.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        if res.m[0usize] == 0.0f64 || res.m[5usize] == 0.0f64 || res.m[10usize] == 0.0f64 {
+            return Err(Error.Degenerate)
+        }
+        return Ok(res)
+    }
+
+    // orthographic_no constructs a right-handed orthographic projection matrix
+    // mapping `[left, right] x [bottom, top] x [-near, -far]` to
+    // `[-1, 1] x [-1, 1] x [-1, 1]` (OpenGL/WebGL).
+    func orthographic_no(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Result[Mat4, Error] {
+        if !math.is_finite(left) || !math.is_finite(right) || !math.is_finite(bottom) ||
+           !math.is_finite(top) || !math.is_finite(near) || !math.is_finite(far) {
+            return Err(Error.NonFinite)
+        }
+        if left == right || bottom == top || near == far { return Err(Error.Degenerate) }
+        rl := right - left
+        tb := top - bottom
+        fn_diff := far - near
+        if !math.is_finite(rl) || !math.is_finite(tb) || !math.is_finite(fn_diff) {
+            return Err(Error.NonFinite)
+        }
+        res := Mat4 { m: [
+            2.0f64 / rl, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 2.0f64 / tb, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, -2.0f64 / fn_diff, 0.0f64,
+            -(right + left) / rl, -(top + bottom) / tb, -(far + near) / fn_diff, 1.0f64
+        ] }
+        if !res.is_finite() { return Err(Error.NonFinite) }
+        if res.m[0usize] == 0.0f64 || res.m[5usize] == 0.0f64 || res.m[10usize] == 0.0f64 {
+            return Err(Error.Degenerate)
+        }
+        return Ok(res)
+    }
+
+    func get(view self, row: usize, col: usize) -> Option[f64] {
+        if row >= 4usize || col >= 4usize { return None }
+        return Some(self.m[col * 4usize + row])
+    }
+
+    func col(view self, c: usize) -> Option[Vec4] {
+        if c >= 4usize { return None }
+        base := c * 4usize
+        return Some(vec4(self.m[base], self.m[base + 1usize], self.m[base + 2usize], self.m[base + 3usize]))
+    }
+
+    func row(view self, r: usize) -> Option[Vec4] {
+        if r >= 4usize { return None }
+        return Some(vec4(self.m[r], self.m[4usize + r], self.m[8usize + r], self.m[12usize + r]))
+    }
+
+    func upper_left(view self) -> Mat3 {
+        return Mat3 { m: [
+            self.m[0usize], self.m[1usize], self.m[2usize],
+            self.m[4usize], self.m[5usize], self.m[6usize],
+            self.m[8usize], self.m[9usize], self.m[10usize]
+        ] }
+    }
+
+    func is_finite(view self) -> bool {
+        for v in self.m { if !math.is_finite(v) { return false } }
+        return true
+    }
+
+    func add(view self, b: Mat4) -> Mat4 {
+        var res: [16]f64 = zero()
+        for i in 0usize..16usize { res[i] = self.m[i] + b.m[i] }
+        return Mat4 { m: res }
+    }
+
+    func subtract(view self, b: Mat4) -> Mat4 {
+        var res: [16]f64 = zero()
+        for i in 0usize..16usize { res[i] = self.m[i] - b.m[i] }
+        return Mat4 { m: res }
+    }
+
+    func scale(view self, k: f64) -> Mat4 {
+        var res: [16]f64 = zero()
+        for i in 0usize..16usize { res[i] = self.m[i] * k }
+        return Mat4 { m: res }
+    }
+
+    func transpose(view self) -> Mat4 {
+        return Mat4 { m: [
+            self.m[0usize], self.m[4usize], self.m[8usize], self.m[12usize],
+            self.m[1usize], self.m[5usize], self.m[9usize], self.m[13usize],
+            self.m[2usize], self.m[6usize], self.m[10usize], self.m[14usize],
+            self.m[3usize], self.m[7usize], self.m[11usize], self.m[15usize]
+        ] }
+    }
+
+    func mul(view self, b: Mat4) -> Mat4 {
+        var res: [16]f64 = zero()
+        for c in 0usize..4usize {
+            cb := c * 4usize
+            b0 := b.m[cb]
+            b1 := b.m[cb + 1usize]
+            b2 := b.m[cb + 2usize]
+            b3 := b.m[cb + 3usize]
+            for r in 0usize..4usize {
+                res[cb + r] = self.m[r] * b0 + self.m[4usize + r] * b1 + self.m[8usize + r] * b2 + self.m[12usize + r] * b3
+            }
+        }
+        return Mat4 { m: res }
+    }
+
+    func mul_vec(view self, v: Vec4) -> Vec4 {
+        return vec4(
+            self.m[0usize] * v.x + self.m[4usize] * v.y + self.m[8usize] * v.z + self.m[12usize] * v.w,
+            self.m[1usize] * v.x + self.m[5usize] * v.y + self.m[9usize] * v.z + self.m[13usize] * v.w,
+            self.m[2usize] * v.x + self.m[6usize] * v.y + self.m[10usize] * v.z + self.m[14usize] * v.w,
+            self.m[3usize] * v.x + self.m[7usize] * v.y + self.m[11usize] * v.z + self.m[15usize] * v.w
+        )
+    }
+
+    // transform_point applies an affine `Mat4` to a 3D point `(p, 1)` without
+    // perspective division, matching `geometry.Transform.point`.
+    func transform_point(view self, p: geometry.Vec3) -> geometry.Vec3 {
+        return geometry.vec3(
+            self.m[0usize] * p.x + self.m[4usize] * p.y + self.m[8usize] * p.z + self.m[12usize],
+            self.m[1usize] * p.x + self.m[5usize] * p.y + self.m[9usize] * p.z + self.m[13usize],
+            self.m[2usize] * p.x + self.m[6usize] * p.y + self.m[10usize] * p.z + self.m[14usize]
+        )
+    }
+
+    // project_point applies a projective `Mat4` to `(p, 1)` and performs a
+    // checked perspective divide by `w`.
+    func project_point(view self, p: geometry.Vec3) -> Result[geometry.Vec3, Error] {
+        if !self.is_finite() || !vec3_is_finite(p) { return Err(Error.NonFinite) }
+        return self.mul_vec(point4(p)).perspective_divide()
+    }
+
+    // transform_direction applies the upper-left 3x3 of `self` to a 3D
+    // direction `(d, 0)`, skipping translation.
+    func transform_direction(view self, d: geometry.Vec3) -> geometry.Vec3 {
+        return geometry.vec3(
+            self.m[0usize] * d.x + self.m[4usize] * d.y + self.m[8usize] * d.z,
+            self.m[1usize] * d.x + self.m[5usize] * d.y + self.m[9usize] * d.z,
+            self.m[2usize] * d.x + self.m[6usize] * d.y + self.m[10usize] * d.z
+        )
+    }
+
+    // to_transform converts an affine `Mat4` (bottom row `[0, 0, 0, 1]` within
+    // `ortho_tol`) into a `geometry.Transform`. Rejects non-finite and
+    // projective matrices.
+    func to_transform(view self) -> Result[geometry.Transform, Error] {
+        if !self.is_finite() { return Err(Error.NonFinite) }
+        if math.abs(self.m[3usize]) > ortho_tol ||
+           math.abs(self.m[7usize]) > ortho_tol ||
+           math.abs(self.m[11usize]) > ortho_tol ||
+           math.abs(self.m[15usize] - 1.0f64) > ortho_tol {
+            return Err(Error.Degenerate)
+        }
+        return Ok(geometry.Transform {
+            x_axis: geometry.vec3(self.m[0usize], self.m[1usize], self.m[2usize]),
+            y_axis: geometry.vec3(self.m[4usize], self.m[5usize], self.m[6usize]),
+            z_axis: geometry.vec3(self.m[8usize], self.m[9usize], self.m[10usize]),
+            origin: geometry.vec3(self.m[12usize], self.m[13usize], self.m[14usize])
+        })
+    }
+
+    func trace(view self) -> f64 {
+        return self.m[0usize] + self.m[5usize] + self.m[10usize] + self.m[15usize]
+    }
+
+    // det computes the exact 4x4 determinant via 2x2 sub-determinant expansion.
+    func det(view self) -> f64 {
+        a00 := self.m[0usize]
+        a10 := self.m[1usize]
+        a20 := self.m[2usize]
+        a30 := self.m[3usize]
+        a01 := self.m[4usize]
+        a11 := self.m[5usize]
+        a21 := self.m[6usize]
+        a31 := self.m[7usize]
+        a02 := self.m[8usize]
+        a12 := self.m[9usize]
+        a22 := self.m[10usize]
+        a32 := self.m[11usize]
+        a03 := self.m[12usize]
+        a13 := self.m[13usize]
+        a23 := self.m[14usize]
+        a33 := self.m[15usize]
+
+        s0 := a00 * a11 - a10 * a01
+        s1 := a00 * a21 - a20 * a01
+        s2 := a00 * a31 - a30 * a01
+        s3 := a10 * a21 - a20 * a11
+        s4 := a10 * a31 - a30 * a11
+        s5 := a20 * a31 - a30 * a21
+
+        c5 := a22 * a33 - a32 * a23
+        c4 := a12 * a33 - a32 * a13
+        c3 := a12 * a23 - a22 * a13
+        c2 := a02 * a33 - a32 * a03
+        c1 := a02 * a23 - a22 * a03
+        c0 := a02 * a13 - a12 * a03
+
+        return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    }
+
+    func frobenius_norm(view self) -> f64 {
+        return slice_frobenius(self.m)
+    }
+
+    // solve solves `self * x = b` via partial-pivoted LU.
+    func solve(view self, b: Vec4) -> Result[Vec4, Error] {
+        rhs := [b.x, b.y, b.z, b.w]
+        var x: [4]f64 = zero()
+        var work_lu: [16]f64 = zero()
+        var work_pivots: [4]usize = zero()
+        solve_linear_into(self.m, rhs, x, work_lu, work_pivots, 4usize)?
+        return Ok(vec4(x[0usize], x[1usize], x[2usize], x[3usize]))
+    }
+
+    // inverse computes `self^-1` via partial-pivoted LU.
+    func inverse(view self) -> Result[Mat4, Error] {
+        var inv: [16]f64 = zero()
+        var work_lu: [16]f64 = zero()
+        var work_pivots: [4]usize = zero()
+        var work_rhs: [4]f64 = zero()
+        invert_dense_into(self.m, inv, work_lu, work_pivots, work_rhs, 4usize)?
+        return Ok(Mat4 { m: inv })
+    }
+}
+
+// ---- geometry.Transform interop ----
+
+// Trs represents a decomposed rigid/scaled transform: scale first, then
+// rotate, then translate (`T * R * S`).
+struct Trs {
+    translation: geometry.Vec3
+    rotation: Quat
+    scale: geometry.Vec3
+}
+
+// transform_from_mat3 builds a `geometry.Transform` from its 3x3 linear basis
+// and translation origin.
+func transform_from_mat3(linear: Mat3, origin: geometry.Vec3) -> geometry.Transform {
+    return geometry.Transform {
+        x_axis: geometry.vec3(linear.m[0usize], linear.m[1usize], linear.m[2usize]),
+        y_axis: geometry.vec3(linear.m[3usize], linear.m[4usize], linear.m[5usize]),
+        z_axis: geometry.vec3(linear.m[6usize], linear.m[7usize], linear.m[8usize]),
+        origin: origin
+    }
+}
+
+// transform_from_quat builds a rigid `geometry.Transform` from rotation `q`
+// and translation `origin`.
+func transform_from_quat(rotation: Quat, origin: geometry.Vec3) -> Result[geometry.Transform, Error] {
+    if !vec3_is_finite(origin) { return Err(Error.NonFinite) }
+    r := rotation.to_mat3()?
+    return Ok(transform_from_mat3(r, origin))
+}
+
+// transform_from_axis_angle builds a pure rotation `geometry.Transform` about
+// `axis` by `angle` radians.
+func transform_from_axis_angle(axis: geometry.Vec3, angle: f64) -> Result[geometry.Transform, Error] {
+    r := Mat3.from_axis_angle(axis, angle)?
+    return Ok(transform_from_mat3(r, geometry.vec3(0.0f64, 0.0f64, 0.0f64)))
+}
+
+// transform_from_trs builds a `geometry.Transform` representing `T * R * S`.
+func transform_from_trs(trs: Trs) -> Result[geometry.Transform, Error] {
+    if !vec3_is_finite(trs.translation) || !vec3_is_finite(trs.scale) {
+        return Err(Error.NonFinite)
+    }
+    r := trs.rotation.to_mat3()?
+    res := geometry.Transform {
+        x_axis: geometry.vec3(r.m[0usize], r.m[1usize], r.m[2usize]).scale(trs.scale.x),
+        y_axis: geometry.vec3(r.m[3usize], r.m[4usize], r.m[5usize]).scale(trs.scale.y),
+        z_axis: geometry.vec3(r.m[6usize], r.m[7usize], r.m[8usize]).scale(trs.scale.z),
+        origin: trs.translation
+    }
+    if !vec3_is_finite(res.x_axis) || !vec3_is_finite(res.y_axis) || !vec3_is_finite(res.z_axis) {
+        return Err(Error.NonFinite)
+    }
+    return Ok(res)
+}
+
+// transform_to_mat3 extracts the linear 3x3 basis of `t`.
+func transform_to_mat3(t: geometry.Transform) -> Mat3 { return Mat3.from_transform(t) }
+
+// transform_to_mat4 embeds `t` into a column-major 4x4 affine matrix.
+func transform_to_mat4(t: geometry.Transform) -> Mat4 { return Mat4.from_transform(t) }
+
+// transform_from_mat4 extracts a `geometry.Transform` from an affine `Mat4`.
+func transform_from_mat4(m: Mat4) -> Result[geometry.Transform, Error] { return m.to_transform() }
+
+// transform_det returns the determinant of `t`'s 3x3 linear part (negative for
+// mirror/left-handed transforms).
+func transform_det(t: geometry.Transform) -> f64 { return t.x_axis.cross(t.y_axis).dot(t.z_axis) }
+
+// transform_inverse inverts an affine `geometry.Transform` via pivoted 3x3
+// inversion: `L' = L^-1`, `origin' = -L^-1 * origin`.
+func transform_inverse(t: geometry.Transform) -> Result[geometry.Transform, Error] {
+    if !vec3_is_finite(t.origin) { return Err(Error.NonFinite) }
+    lin := Mat3.from_transform(t)
+    inv_lin := lin.inverse()?
+    inv_origin := vec3_negate(inv_lin.mul_vec(t.origin))
+    if !vec3_is_finite(inv_origin) { return Err(Error.NonFinite) }
+    return Ok(transform_from_mat3(inv_lin, inv_origin))
+}
+
+// transform_normal_matrix returns `(L^-1)^T`, the 3x3 matrix for transforming
+// surface normals under `t`.
+func transform_normal_matrix(t: geometry.Transform) -> Result[Mat3, Error] {
+    return Mat3.from_transform(t).normal_matrix()
+}
+
+// transform_normal transforms a surface normal by `(L^-1)^T` and normalizes
+// the result. Fails if `t` is singular or `normal` is zero/non-finite.
+func transform_normal(t: geometry.Transform, normal: geometry.Vec3) -> Result[geometry.Vec3, Error] {
+    if !vec3_is_finite(normal) { return Err(Error.NonFinite) }
+    nm := transform_normal_matrix(t)?
+    var un: geometry.Vec3 = zero()
+    match normal.normalized() {
+        Some(v) => un = v
+        None => return Err(Error.Degenerate)
+    }
+    res := nm.mul_vec(un)
+    if !vec3_is_finite(res) { return Err(Error.NonFinite) }
+    match res.normalized() {
+        Some(u) => return Ok(u)
+        None => return Err(Error.Degenerate)
+    }
+}
+
+// transform_decompose decomposes an orthogonal-axis `geometry.Transform`
+// (`T * R * S`) into translation, unit rotation quaternion, and per-axis scale.
+// Reflections (`det < 0`) are represented by negating `scale.x` while keeping
+// `rotation` a proper right-handed rotation. Fails with `NonFinite` on
+// non-finite entries, `Singular` if any axis has zero length, or `Degenerate`
+// if the transform contains shear (non-orthogonal axes).
+func transform_decompose(t: geometry.Transform) -> Result[Trs, Error] {
+    if !vec3_is_finite(t.x_axis) || !vec3_is_finite(t.y_axis) ||
+       !vec3_is_finite(t.z_axis) || !vec3_is_finite(t.origin) {
+        return Err(Error.NonFinite)
+    }
+    var sx: f64 = t.x_axis.length()
+    sy := t.y_axis.length()
+    sz := t.z_axis.length()
+    if !math.is_finite(sx) || !math.is_finite(sy) || !math.is_finite(sz) {
+        return Err(Error.NonFinite)
+    }
+    if sx == 0.0f64 || sy == 0.0f64 || sz == 0.0f64 { return Err(Error.Singular) }
+
+    var ux: geometry.Vec3 = zero()
+    var uy: geometry.Vec3 = zero()
+    var uz: geometry.Vec3 = zero()
+    match t.x_axis.normalized() {
+        Some(v) => ux = v
+        None => return Err(Error.Singular)
+    }
+    match t.y_axis.normalized() {
+        Some(v) => uy = v
+        None => return Err(Error.Singular)
+    }
+    match t.z_axis.normalized() {
+        Some(v) => uz = v
+        None => return Err(Error.Singular)
+    }
+    // Handedness check on the unit basis (avoids scale overflow in raw det).
+    if ux.cross(uy).dot(uz) < 0.0f64 {
+        sx = -sx
+        ux = vec3_negate(ux)
+    }
+    rot_m := Mat3.from_cols(ux, uy, uz)
+    q := Quat.from_mat3(rot_m)?
+    return Ok(Trs {
+        translation: t.origin,
+        rotation: q,
+        scale: geometry.vec3(sx, sy, sz)
+    })
+}

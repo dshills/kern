@@ -1,0 +1,4 @@
+fixed_solvers_and_pivoting true
+solve_small_sweep_and_hilbert true
+reusable_lu_and_dense_12 true
+solver_errors true

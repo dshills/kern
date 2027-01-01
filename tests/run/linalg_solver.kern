@@ -1,0 +1,340 @@
+//! phase: 6
+//! expect: output linalg_solver
+// std/linalg: deterministic tests for partial-pivoted linear solvers across
+// Mat2/Mat3/Mat4, solve_small (n = 1..8), reusable LU factorization with
+// multiple right-hand sides, dense n = 12 inversion and residual checks,
+// ill-conditioned Hilbert systems, tiny-pivot stability, and checked error
+// paths.
+module t
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+
+func near(a: f64, b: f64, tol: f64) -> bool {
+    d := a - b
+    return d <= tol && -d <= tol
+}
+
+func err_code(e: linalg.Error) -> u32 {
+    match e {
+        Singular => return 1u32
+        Degenerate => return 2u32
+        NonFinite => return 3u32
+        DimensionMismatch => return 4u32
+        UnsupportedSize => return 5u32
+    }
+}
+
+func report(label: view[]u8, ok: bool) {
+    print_str(label)
+    print_str(" ")
+    print_bool(ok)
+    println()
+}
+
+func test_fixed_solvers_and_pivoting() {
+    tol := 0.000000000001f64
+
+    // Classic tiny-pivot test: [[1e-16, 1], [1, 1]] * [1, 1] = [1 + 1e-16, 2]
+    // Unpivoted Gaussian elimination loses all precision; partial pivoting is exact.
+    eps := 0.0000000000000001f64
+    tiny_piv := linalg.Mat2.from_rows(linalg.vec2(eps, 1.0f64), linalg.vec2(1.0f64, 1.0f64))
+    rhs2 := linalg.vec2(1.0f64 + eps, 2.0f64)
+    match tiny_piv.solve(rhs2) {
+        Ok(x) => {
+            expect(near(x.x, 1.0f64, tol) && near(x.y, 1.0f64, tol))
+            res := tiny_piv.mul_vec(x).subtract(rhs2).length()
+            expect(res < 0.00000000000001f64)
+        }
+        Err(e) => expect(false)
+    }
+
+    // Zero-diagonal permutation system on Mat3
+    p3 := linalg.Mat3.from_rows(
+        geometry.vec3(0.0f64, 0.0f64, 2.0f64),
+        geometry.vec3(3.0f64, 0.0f64, 0.0f64),
+        geometry.vec3(0.0f64, 5.0f64, 0.0f64)
+    )
+    b3 := geometry.vec3(14.0f64, 9.0f64, 25.0f64)
+    match p3.solve(b3) {
+        Ok(x) => {
+            expect(near(x.x, 3.0f64, tol) && near(x.y, 5.0f64, tol) && near(x.z, 7.0f64, tol))
+            expect(p3.mul_vec(x).subtract(b3).length() < tol)
+        }
+        Err(e) => expect(false)
+    }
+
+    // 4x4 system with zero diagonal requiring multiple row swaps
+    m4 := linalg.Mat4.from_rows(
+        linalg.vec4(0.0f64, 2.0f64, 1.0f64, -1.0f64),
+        linalg.vec4(1.0f64, 0.0f64, -3.0f64, 2.0f64),
+        linalg.vec4(-2.0f64, 1.0f64, 0.0f64, 4.0f64),
+        linalg.vec4(3.0f64, -1.0f64, 2.0f64, 0.0f64)
+    )
+    x4_true := linalg.vec4(1.5f64, -2.0f64, 0.5f64, 3.0f64)
+    b4 := m4.mul_vec(x4_true)
+    match m4.solve(b4) {
+        Ok(x4) => {
+            expect(near(x4.x, x4_true.x, tol) && near(x4.y, x4_true.y, tol) &&
+                   near(x4.z, x4_true.z, tol) && near(x4.w, x4_true.w, tol))
+            expect(m4.mul_vec(x4).subtract(b4).length() < tol)
+        }
+        Err(e) => expect(false)
+    }
+    report("fixed_solvers_and_pivoting", true)
+}
+
+func test_solve_small_sweep_and_hilbert() {
+    // Sweep n = 1..8 with deterministic non-symmetric systems (zero on diagonal
+    // for n >= 2 so pivoting is always exercised).
+    for n in 1usize..9usize {
+        nn := n * n
+        var a: [64]f64 = zero()
+        var x_true: [8]f64 = zero()
+        var b: [8]f64 = zero()
+        var x_got: [8]f64 = zero()
+
+        for c in 0usize..n {
+            x_true[c] = f64(c + 1usize) * 0.5f64 - 1.25f64
+            for r in 0usize..n {
+                // Shifted diagonal (r == (c + 1) % n) dominates so pivoting must permute every row.
+                var v: f64 = 1.0f64 / f64(r + c + 2usize)
+                if r == (c + 1usize) % n {
+                    v = f64(n) + 2.0f64
+                } else if r == c && n >= 2usize {
+                    v = 0.0f64
+                }
+                a[c * n + r] = v
+            }
+        }
+        match linalg.dense_matvec_into(a[0usize:nn], x_true[0usize:n], b[0usize:n], n, n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        match linalg.solve_small(a[0usize:nn], b[0usize:n], x_got[0usize:n], n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        for i in 0usize..n {
+            expect(near(x_got[i], x_true[i], 0.000000000001f64))
+        }
+        match linalg.dense_residual_inf(a[0usize:nn], x_got[0usize:n], b[0usize:n], n) {
+            Ok(res) => expect(res < 0.000000000001f64)
+            Err(e) => expect(false)
+        }
+    }
+
+    // Ill-conditioned 6x6 and 8x8 Hilbert systems: verify small residual ||Ax - b||_inf
+    for n in [6usize, 8usize] {
+        nn := n * n
+        var h: [64]f64 = zero()
+        var x_true: [8]f64 = zero()
+        var b: [8]f64 = zero()
+        var x_got: [8]f64 = zero()
+        for c in 0usize..n {
+            x_true[c] = 1.0f64
+            for r in 0usize..n {
+                h[c * n + r] = 1.0f64 / f64(r + c + 1usize)
+            }
+        }
+        match linalg.dense_matvec_into(h[0usize:nn], x_true[0usize:n], b[0usize:n], n, n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        match linalg.solve_small(h[0usize:nn], b[0usize:n], x_got[0usize:n], n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        match linalg.dense_residual_inf(h[0usize:nn], x_got[0usize:n], b[0usize:n], n) {
+            Ok(res) => expect(res < 0.000000000001f64)
+            Err(e) => expect(false)
+        }
+        // Forward error of Hilbert 8x8 (cond ~ 1.5e10) stays well within 1e-5
+        for i in 0usize..n {
+            expect(near(x_got[i], 1.0f64, 0.00001f64))
+        }
+    }
+    report("solve_small_sweep_and_hilbert", true)
+}
+
+func test_reusable_lu_and_dense_12() {
+    // Factor once, solve 3 distinct RHS vectors, check LU determinant and dense inverse for n = 12.
+    n := 12usize
+    nn := 144usize
+    var a: [144]f64 = zero()
+    var lu: [144]f64 = zero()
+    var inv: [144]f64 = zero()
+    var pivots: [12]usize = zero()
+    var rhs: [12]f64 = zero()
+    var x_true: [12]f64 = zero()
+    var x_got: [12]f64 = zero()
+
+    // Upper triangular with known diagonal (2.0 on every diagonal, det = 2^12 = 4096)
+    // after cyclic row shift (11 swaps -> parity = -1, so det = -4096).
+    for c in 0usize..n {
+        for r in 0usize..n {
+            src_row := (r + 1usize) % n
+            var v: f64 = 0.0f64
+            if src_row == c {
+                v = 2.0f64
+            } else if src_row < c {
+                v = 0.25f64 / f64(c - src_row)
+            }
+            a[c * n + r] = v
+            lu[c * n + r] = v
+        }
+    }
+
+    var parity: i32 = 0i32
+    match linalg.lu_factor_in_place(lu, pivots, n) {
+        Ok(p) => parity = p
+        Err(e) => expect(false)
+    }
+    match linalg.lu_det(lu, parity, n) {
+        Ok(d) => expect(near(d, -4096.0f64, 0.000000001f64))
+        Err(e) => expect(false)
+    }
+
+    // Solve 3 distinct right-hand sides reusing the same LU factorization
+    for trial in 1usize..4usize {
+        for i in 0usize..n {
+            x_true[i] = f64(trial) * f64(i + 1usize) - 3.5f64
+        }
+        match linalg.dense_matvec_into(a, x_true, rhs, n, n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        match linalg.lu_solve_into(lu, pivots, rhs, x_got, n) {
+            Ok(u) => {}
+            Err(e) => expect(false)
+        }
+        match linalg.dense_residual_inf(a, x_got, rhs, n) {
+            Ok(res) => expect(res < 0.000000000001f64)
+            Err(e) => expect(false)
+        }
+        for i in 0usize..n {
+            expect(near(x_got[i], x_true[i], 0.000000000001f64))
+        }
+    }
+
+    // Dense 12x12 inversion: check ||A * A^-1 - I||_inf < 1e-12
+    match linalg.invert_dense_into(a, inv, lu, pivots, rhs, n) {
+        Ok(u) => {}
+        Err(e) => expect(false)
+    }
+    var worst: f64 = 0.0f64
+    for col in 0usize..n {
+        for row in 0usize..n {
+            var acc: f64 = 0.0f64
+            for k in 0usize..n {
+                acc = acc + a[k * n + row] * inv[col * n + k]
+            }
+            var target: f64 = 0.0f64
+            if row == col { target = 1.0f64 }
+            err := math.abs(acc - target)
+            if err > worst { worst = err }
+        }
+    }
+    expect(worst < 0.000000000001f64)
+    report("reusable_lu_and_dense_12", true)
+}
+
+func test_solver_errors() {
+    var x2: [2]f64 = zero()
+    var x3: [3]f64 = zero()
+    var x9: [9]f64 = zero()
+    var a9: [81]f64 = zero()
+    var b9: [9]f64 = zero()
+
+    // UnsupportedSize for n = 0 and n = 9
+    match linalg.solve_small(a9[0usize:0usize], b9[0usize:0usize], x9[0usize:0usize], 0usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.UnsupportedSize))
+    }
+    match linalg.solve_small(a9, b9, x9, 9usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.UnsupportedSize))
+    }
+
+    // DimensionMismatch on short buffers and bad pivots
+    var a2: [4]f64 = [1.0f64, 0.0f64, 0.0f64, 1.0f64]
+    var b2: [2]f64 = [1.0f64, 2.0f64]
+    match linalg.solve_small(a2[0usize:3usize], b2, x2, 2usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.DimensionMismatch))
+    }
+    bad_pivots := [0usize, 5usize]
+    match linalg.lu_solve_into(a2, bad_pivots, b2, x2, 2usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.DimensionMismatch))
+    }
+
+    // Numerically singular (row2 = 0.1 + 0.2 rounding noise)
+    num_sing := [
+        0.1f64, 0.4f64, 0.5f64,
+        0.2f64, 0.5f64, 0.7f64,
+        0.3f64, 0.6f64, 0.9f64
+    ]
+    b3 := [1.0f64, 2.0f64, 3.0f64]
+    match linalg.solve_small(num_sing, b3, x3, 3usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.Singular))
+    }
+
+    // Zero matrix is Singular
+    z2 := [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    match linalg.solve_small(z2, b2, x2, 2usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.Singular))
+    }
+
+    // NonFinite inputs in A or b
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+    bad_a := [1.0f64, nan, 0.0f64, 1.0f64]
+    match linalg.solve_small(bad_a, b2, x2, 2usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.NonFinite))
+    }
+    bad_b := [1.0f64, inf]
+    match linalg.solve_small(a2, bad_b, x2, 2usize) {
+        Ok(u) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.NonFinite))
+    }
+
+    // lu_det rejects invalid parity and overflowing determinant product
+    match linalg.lu_det(a2, 0i32, 2usize) {
+        Ok(d) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.Degenerate))
+    }
+    huge_diag := [100000000000000000000.0f64, 0.0f64, 0.0f64, 100000000000000000000.0f64]
+    var huge_lu: [4]f64 = [
+        huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize],
+        0.0f64,
+        0.0f64,
+        huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize] * huge_diag[0usize]
+    ]
+    match linalg.lu_det(huge_lu, 1i32, 2usize) {
+        Ok(d) => expect(false)
+        Err(e) => expect(err_code(e) == err_code(linalg.Error.NonFinite))
+    }
+
+    // dense_index bounds
+    match linalg.dense_index(4usize, 2usize, 3usize) {
+        Some(idx) => expect(idx == 14usize)
+        None => expect(false)
+    }
+    match linalg.dense_index(4usize, 4usize, 0usize) {
+        Some(idx) => expect(false)
+        None => {}
+    }
+    report("solver_errors", true)
+}
+
+func main() -> i32 {
+    test_fixed_solvers_and_pivoting()
+    test_solve_small_sweep_and_hilbert()
+    test_reusable_lu_and_dense_12()
+    test_solver_errors()
+    return 0i32
+}
