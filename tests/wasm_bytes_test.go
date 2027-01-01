@@ -7,19 +7,35 @@ import "testing"
 const wasmBytesLibrary = `module lib
 import "std/bytes"
 
+func position(o: Option[usize]) -> usize {
+    match o {
+        Some(i) => return i + 1usize
+        None => return 0usize
+    }
+}
+
 contract { requires "a addresses an readable bytes and b addresses bn readable bytes" }
-func common(op: u32, a: RawPtr[u8], an: usize, b: RawPtr[u8], bn: usize) -> usize {
+func scan(op: u32, a: RawPtr[u8], an: usize, b: RawPtr[u8], bn: usize) -> usize {
     unsafe {
         with x := ptr_view_seq(a, an) {
             with y := ptr_view_seq(b, bn) {
                 if op == 0u32 { return bytes.common_prefix_len(x, y) }
-                return bytes.common_suffix_len(x, y)
+                if op == 1u32 { return bytes.common_suffix_len(x, y) }
+                if op == 2u32 { return position(bytes.reverse_find(x, y)) }
+                if op == 3u32 { return bytes.count(x, y) }
+                if op == 4u32 { return usize(bytes.compare(x, y) + 1i32) }
+                if op == 5u32 {
+                    if bytes.equal_fold_ascii(x, y) { return 1usize }
+                    return 0usize
+                }
+                if len(y) == 0usize { return 0usize }
+                return position(bytes.reverse_find_byte(x, y[0usize]))
             }
         }
     }
 }
 
-extern "C" func query(op: u32, a: RawPtr[u8], an: usize, b: RawPtr[u8], bn: usize) -> usize { return common(op, a, an, b, bn) }
+extern "C" func query(op: u32, a: RawPtr[u8], an: usize, b: RawPtr[u8], bn: usize) -> usize { return scan(op, a, an, b, bn) }
 `
 
 const wasmBytesHost = `
@@ -32,7 +48,7 @@ const lib = openLibrary(new WebAssembly.Module(readFileSync(path)),
   {query: ["u32", "usize", "usize", "usize", "usize"]}, arch, {query: "usize"});
 // SIZE is one whole page, so the buffer ends exactly where linear memory does.
 const SIZE = 65536, base = lib.reserve(SIZE), mem = lib.view(base, SIZE);
-const PREFIX = 0, SUFFIX = 1;
+const PREFIX = 0, SUFFIX = 1, LAST = 2, COUNT = 3, COMPARE = 4, FOLD = 5, LAST_BYTE = 6;
 
 // The reference walks one byte at a time from either end.
 function refPrefix(a, b) {
@@ -48,14 +64,53 @@ function refSuffix(a, b) {
 
 const query = (op, a, an, b, bn) => Number(lib.call("query", op, base + word(a), word(an), base + word(b), word(bn)));
 
+const fold = c => c >= 65 && c <= 90 ? c + 32 : c;
+function search(a, an, b, bn) {
+  const x = Buffer.from(mem.subarray(a, a + an)), y = Buffer.from(mem.subarray(b, b + bn));
+  // Reverse search includes overlaps. Count consumes each match and skips empty needles.
+  let count = 0;
+  if (bn) for (let i = x.indexOf(y); i >= 0; i = x.indexOf(y, i + bn)) ++count;
+  const equal = an === bn && x.every((c, i) => fold(c) === fold(y[i]));
+  const want = [];
+  want[LAST] = x.lastIndexOf(y) + 1;
+  want[COUNT] = count;
+  want[COMPARE] = x.compare(y) + 1;
+  want[FOLD] = Number(equal);
+  want[LAST_BYTE] = bn ? x.lastIndexOf(y[0]) + 1 : 0;
+  for (let op = LAST; op <= LAST_BYTE; ++op) {
+    const got = query(op, a, an, b, bn);
+    if (got !== want[op]) assert.equal(got, want[op], "op " + op + " " + x.toString("hex") + "/" + y.toString("hex"));
+  }
+}
+
 // check compares mem[a, a+an) with mem[b, b+bn) in both argument orders.
 function check(a, an, b, bn, want) {
   const x = mem.subarray(a, a + an), y = mem.subarray(b, b + bn);
+  search(a, an, b, bn);
+  search(b, bn, a, an);
   const got = [query(PREFIX, a, an, b, bn), query(SUFFIX, a, an, b, bn), query(PREFIX, b, bn, a, an), query(SUFFIX, b, bn, a, an)];
   const p = refPrefix(x, y), s = refSuffix(x, y);
   const label = () => "a@" + a + " [" + x + "] b@" + b + " [" + y + "]";
   if (want) assert.deepEqual([p, s], want, "reference " + label());
   if (got[0] !== p || got[1] !== s || got[2] !== p || got[3] !== s) assert.deepEqual(got, [p, s, p, s], label());
+}
+
+// Exhaust all single-byte folds, including bytes outside ASCII.
+for (let i = 0; i < 256; ++i) for (let j = 0; j < 256; ++j) {
+  mem[0] = i;
+  mem[1] = j;
+  if (query(FOLD, 0, 1, 1, 1) !== Number(fold(i) === fold(j))) assert.fail("fold " + i + "/" + j);
+}
+
+// Enumerate short binary strings including all leading zeroes and empty views.
+function binary(start, bits) {
+  let n = 0;
+  for (; bits > 1; bits >>= 1) mem[start + n++] = (bits & 1) * 128;
+  return n;
+}
+for (let i = 1; i < 256; ++i) {
+  const an = binary(0, i);
+  for (let j = 1; j < 32; ++j) search(0, an, 16, binary(16, j));
 }
 
 // place writes a and b at separate starts amid equal guard bytes, so a read
@@ -148,8 +203,7 @@ for (let n = 0; n <= 17; ++n) for (let gap = 0; gap <= 17; ++gap) {
 }
 `
 
-// std/bytes common_prefix_len and common_suffix_len compare eight bytes at a
-// time. Both Wasm widths must match a byte loop in debug and release builds.
+// Check byte scans against host references on both Wasm widths in debug and release.
 func TestWasmBytes(t *testing.T) {
 	testWasmStdLibrary(t, wasmBytesLibrary, wasmBytesHost)
 }

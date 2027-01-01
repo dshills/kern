@@ -222,5 +222,13 @@ func main() {
     yes("efa high c1 vs e1", bytes.equal_fold_ascii("\xc1", "\xe1"))
     yes("efa high 80 vs a0", bytes.equal_fold_ascii("\x80", "\xa0"))
 
+    // Failed candidates must leave earlier, possibly adjacent starts eligible.
+    at("rf adjacent", bytes.reverse_find("\x80\x80\x00", "\x80\x80"))
+    at("rf across word", bytes.reverse_find("aa\x80aaaaaaaa", "a\x80"))
+    at("rf middle differs", bytes.reverse_find("\x00\x00\x00", "\x00\x80\x00"))
+    num("cnt past word", bytes.count("aaaaaaaa\x80\x80", "\x80"))
+    yes("efa lower first", bytes.equal_fold_ascii("a", "A"))
+    yes("efa high c2 vs e2", bytes.equal_fold_ascii("\xc2", "\xe2"))
+
     check_word_scans()
 }

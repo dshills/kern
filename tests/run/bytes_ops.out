@@ -75,5 +75,11 @@ efa nul diff false
 efa high eq true
 efa high c1 vs e1 false
 efa high 80 vs a0 false
+rf adjacent 0
+rf across word 1
+rf middle differs none
+cnt past word 2
+efa lower first true
+efa high c2 vs e2 false
 word scan compare bad 0
 word scan reverse_find_byte bad 0
