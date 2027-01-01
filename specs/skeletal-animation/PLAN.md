@@ -210,7 +210,7 @@ update leaves the committed scene untouched.
   where available, otherwise a dedicated readback pass. Compare against
   CPU positions and lighting vectors. Include shadows, conservative
   bounds, precise picking, device loss and restoration.
-- [ ] Repeat P5 measurements and compare identical frames. Record GPU
+- [x] Repeat P5 measurements and compare identical frames. Record GPU
   overhead and small-mesh regressions. Keep acceleration opt-in until
   visual parity and a repeatable workload benefit are demonstrated.
 
@@ -225,7 +225,9 @@ covers one and four actors on both backends. The [smaller Wildlife run](../../be
 records slower WebGL 2 pairs. Both measure through queue completion.
 The [offline viewer cadence trials](../../bench/skeletal-animation/wildlife-cadence/README.md)
 measure callbacks and frame submissions, with no observed rate gain for PAL1.
-Physical presentation and isolated GPU timing remain unverified.
+The [GPU pass timings](../../bench/skeletal-animation/gpu-timing/README.md)
+separate shadow and color draws from host work on both backends.
+Physical presentation remains unverified.
 
 **Gate.** R7 passes for both backends. No camera or shadow pass renders
 the bind pose during motion. Picking works without per-frame GPU readback.

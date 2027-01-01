@@ -294,6 +294,14 @@ With four actors the median of the five p95 measurements fell from 8.545
 to 3.150 ms on WebGPU and from 8.005 to 3.275 ms on WebGL 2. These detached
 canvases measure neither display cadence nor isolated shader execution.
 
+A separate [GPU timing run](../../bench/skeletal-animation/gpu-timing/README.md)
+measured 20,000 pairs using timestamp queries on WebGPU and elapsed-time
+queries on WebGL 2. With four actors, PAL1 reduced the median paired step
+by 3.950 ms and 3.910 ms respectively. The paired mean change in summed
+shadow and color time was +0.005 ms and +0.010 ms. The WebGPU estimate
+falls below the 0.065536 ms resolution of a single timestamp. Compare
+within each API because the two color passes resolve antialiasing differently.
+
 The opt-in [synthetic pixel parity test](../../tests/skeletal-animation/palette-pixels/README.md)
 reuses the same browser benchmark players and 1280 × 720 scene to compare
 actual rendered CPU and PAL1 pixels on Chrome 159 (Apple M4 Pro) across seven
