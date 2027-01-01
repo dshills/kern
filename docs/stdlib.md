@@ -803,6 +803,7 @@ write into a caller-owned buffer instead.
 | `std/compress` | Hosted & freestanding | [Raw DEFLATE and gzip](compress.md) compression and decompression with a caller-specified output limit and per-member gzip checksum verification. |
 | `std/csv` | Hosted & freestanding | `Reader` and `Writer` for delimiter-separated records over caller buffers, without allocation |
 | `std/duration` | Hosted & freestanding | Checked arithmetic, parsing and normalized formatting of `time.Duration` without a clock. |
+| `std/decimal` | Hosted & freestanding | [Fixed-point decimal arithmetic](decimal.md) with a 128-bit magnitude, scales from 0 to 38, checked conversions and seven rounding modes. |
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |

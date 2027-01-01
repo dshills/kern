@@ -1,0 +1,107 @@
+-- integers (scale 0 / bigint interop)
+[0] ok 0 s=0 sgn=0
+[-0] ok 0 s=0 sgn=0
+[+0] ok 0 s=0 sgn=0
+[0000] ok 0 s=0 sgn=0
+[-0000] ok 0 s=0 sgn=0
+[+0000] ok 0 s=0 sgn=0
+[1] ok 1 s=0 sgn=1
+[-1] ok -1 s=0 sgn=-1
+[+1] ok 1 s=0 sgn=1
+[42] ok 42 s=0 sgn=1
+[-42] ok -42 s=0 sgn=-1
+[+42] ok 42 s=0 sgn=1
+[00000000000000000000000000000000000000000000000000001] ok 1 s=0 sgn=1
+[-9223372036854775808] ok -9223372036854775808 s=0 sgn=-1
+[9223372036854775807] ok 9223372036854775807 s=0 sgn=1
+[18446744073709551615] ok 18446744073709551615 s=0 sgn=1
+[18446744073709551616] ok 18446744073709551616 s=0 sgn=1
+[340282366920938463463374607431768211455] ok 340282366920938463463374607431768211455 s=0 sgn=1
+[-340282366920938463463374607431768211455] ok -340282366920938463463374607431768211455 s=0 sgn=-1
+[340282366920938463463374607431768211456] err overflow
+[-340282366920938463463374607431768211456] err overflow
+-- fractions & scale boundaries
+[0.0] ok 0.0 s=1 sgn=0
+[-0.0] ok 0.0 s=1 sgn=0
+[+0.0] ok 0.0 s=1 sgn=0
+[0.00] ok 0.00 s=2 sgn=0
+[-0.00] ok 0.00 s=2 sgn=0
+[00.50] ok 0.50 s=2 sgn=1
+[-00.500] ok -0.500 s=3 sgn=-1
+[12.340] ok 12.340 s=3 sgn=1
+[-0.005] ok -0.005 s=3 sgn=-1
+[0.00000000000000000000000000000000000001] ok 0.00000000000000000000000000000000000001 s=38 sgn=1
+[-0.00000000000000000000000000000000000001] ok -0.00000000000000000000000000000000000001 s=38 sgn=-1
+[0.00000000000000000000000000000000000000] ok 0.00000000000000000000000000000000000000 s=38 sgn=0
+[3.40282366920938463463374607431768211455] ok 3.40282366920938463463374607431768211455 s=38 sgn=1
+[-3.40282366920938463463374607431768211455] ok -3.40282366920938463463374607431768211455 s=38 sgn=-1
+[3.40282366920938463463374607431768211456] err overflow
+[0.000000000000000000000000000000000000000] err overflow
+[0.000000000000000000000000000000000000001] err overflow
+-- syntax errors & precedence
+[] err syntax
+[+] err syntax
+[-] err syntax
+[.] err syntax
+[+.] err syntax
+[-.] err syntax
+[.5] err syntax
+[-.5] err syntax
+[+.5] err syntax
+[5.] err syntax
+[-5.] err syntax
+[1.2.3] err syntax
+[1_000] err syntax
+[1,000] err syntax
+[ 1] err syntax
+[1 ] err syntax
+[1e2] err syntax
+[1E-2] err syntax
+[NaN] err syntax
+[Inf] err syntax
+[--1] err syntax
+[+-1] err syntax
+[++1] err syntax
+[1a] err syntax
+[a1] err syntax
+[9999999999999999999999999999999999999999999x] err syntax
+[0.000000000000000000000000000000000000000x] err syntax
+nul err syntax
+-- constructors & metadata
+zero 0 is_zero=true is_pos=false is_neg=false
+one 1 is_pos=true
+max 340282366920938463463374607431768211455
+min -340282366920938463463374607431768211455
+from_i64_min -9223372036854775808
+from_i64_max 9223372036854775807
+from_u64_max 18446744073709551615
+from_i64_scaled -12.345
+from_i64_scaled_bad invalid_scale
+from_u64_scaled_bad invalid_scale
+from_parts_neg_zero 0.0000 neg=false
+from_parts_bad invalid_scale
+-- normalize, negate, abs
+norm 12.34000 -> 12.34 s=2
+norm -1200.000 -> -1200 s=0
+norm 0.0000 -> 0 s=0
+negate forged -0.00 -> 0.00 neg=false
+abs -42 -> 42
+-- scale 0..=38 roundtrip sweep
+max_scale_roundtrips 39
+-- fmt.Writer exact fit & atomic Full
+b7 full need=6 written=2 buf=v=.....
+b8 ok written=8 buf=v=-12.34
+-- to_i64 & to_u64
+to_i64 i64_min_exact ok -9223372036854775808
+to_i64 i64_min_half_even ok -9223372036854775808
+to_i64 i64_min_half_away err overflow
+to_i64 i64_max_exact ok 9223372036854775807
+to_i64 i64_max_over err overflow
+to_u64 u64_max_exact ok 18446744073709551615
+to_u64 u64_max_over err overflow
+to_u64 neg_to_zero_trunc ok 0
+to_u64 neg_to_floor err overflow
+-- defensive forged scale > max_scale
+forged fmt -0.0000000000000000000000000000000000000005
+forged add invalid_scale
+forged norm invalid_scale

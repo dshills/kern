@@ -1,0 +1,371 @@
+//! phase: 6
+//! expect: output decimal_text
+// std/decimal: exact parsing, canonical formatting, scale-0 integer interop,
+// fmt.Writer zero-allocation formatting, constructors, integer conversions,
+// normalization, and strict error precedence (Syntax before Overflow).
+module t
+import "std/decimal"
+import "std/bigint"
+import "std/fmt"
+import "std/str"
+
+func print_err(e: decimal.Error) {
+    match e {
+        Syntax => print_str("syntax")
+        Overflow => print_str("overflow")
+        InvalidScale => print_str("invalid_scale")
+        DivideByZero => print_str("div_zero")
+    }
+}
+
+func show_parse(s: view[]u8) {
+    print_str("[")
+    print_str(s)
+    print_str("] ")
+    match decimal.parse(s) {
+        Ok(d) => {
+            txt := decimal.format(d)
+            print_str("ok ")
+            print_str(txt.as_view())
+            print_str(" s=")
+            print_u64(u64(d.scale))
+            print_str(" sgn=")
+            print_i64(i64(d.signum()))
+            // Exact round-trip of magnitude, scale, and sign.
+            match decimal.parse(txt.as_view()) {
+                Ok(rt) => {
+                    if rt.hi != d.hi || rt.lo != d.lo || rt.scale != d.scale || rt.neg != d.neg {
+                        print_str(" RT_MISMATCH")
+                    }
+                }
+                Err(re) => {
+                    print_str(" RT_ERR:")
+                    print_err(re)
+                }
+            }
+            // try_format must match format.
+            match decimal.try_format(d) {
+                Ok(tf) => {
+                    if !str.equal(tf.as_view(), txt.as_view()) {
+                        print_str(" TRY_FMT_MISMATCH")
+                    }
+                }
+                Err(ae) => print_str(" TRY_FMT_OOM")
+            }
+            // fmt.Writer write must match format.
+            var buf: [41]u8 = zero()
+            w := fmt.Writer.new()
+            match decimal.write(w, buf, d) {
+                Ok(done) => {
+                    if !str.equal(buf[0usize:w.written()], txt.as_view()) {
+                        print_str(" WRITE_MISMATCH")
+                    }
+                }
+                Err(full) => print_str(" WRITE_FULL")
+            }
+        }
+        Err(e) => {
+            print_str("err ")
+            print_err(e)
+        }
+    }
+    println()
+}
+
+func show_i64_conv(label: view[]u8, s: view[]u8, mode: decimal.Rounding) {
+    print_str("to_i64 ")
+    print_str(label)
+    print_str(" ")
+    match decimal.parse(s) {
+        Ok(d) => {
+            match d.to_i64(mode) {
+                Ok(v) => {
+                    print_str("ok ")
+                    print_i64(v)
+                }
+                Err(e) => {
+                    print_str("err ")
+                    print_err(e)
+                }
+            }
+        }
+        Err(e) => print_str("PARSE_FAIL")
+    }
+    println()
+}
+
+func show_u64_conv(label: view[]u8, s: view[]u8, mode: decimal.Rounding) {
+    print_str("to_u64 ")
+    print_str(label)
+    print_str(" ")
+    match decimal.parse(s) {
+        Ok(d) => {
+            match d.to_u64(mode) {
+                Ok(v) => {
+                    print_str("ok ")
+                    print_u64(v)
+                }
+                Err(e) => {
+                    print_str("err ")
+                    print_err(e)
+                }
+            }
+        }
+        Err(e) => print_str("PARSE_FAIL")
+    }
+    println()
+}
+
+// Scale-zero values survive both text conversions beyond the i64 range.
+func roundtrip(text: view[]u8, canonical: view[]u8) {
+    match decimal.parse(text) {
+        Ok(d) => {
+            s := decimal.format(d)
+            match bigint.parse(s.as_view()) {
+                Ok(n) => {
+                    t := bigint.format(n)
+                    if !t.equals(canonical) { trap() }
+                    match decimal.parse(t.as_view()) {
+                        Ok(back) => { if back != d { trap() } }
+                        Err(e) => trap()
+                    }
+                }
+                Err(e) => trap()
+            }
+        }
+        Err(e) => trap()
+    }
+}
+
+func main() -> i32 {
+    roundtrip("-000", "0")
+    roundtrip("+0018446744073709551616", "18446744073709551616")
+    roundtrip("-340282366920938463463374607431768211455", "-340282366920938463463374607431768211455")
+    print_str("-- integers (scale 0 / bigint interop)\n")
+    show_parse("0")
+    show_parse("-0")
+    show_parse("+0")
+    show_parse("0000")
+    show_parse("-0000")
+    show_parse("+0000")
+    show_parse("1")
+    show_parse("-1")
+    show_parse("+1")
+    show_parse("42")
+    show_parse("-42")
+    show_parse("+42")
+    show_parse("00000000000000000000000000000000000000000000000000001")
+    show_parse("-9223372036854775808")
+    show_parse("9223372036854775807")
+    show_parse("18446744073709551615")
+    show_parse("18446744073709551616")
+    show_parse("340282366920938463463374607431768211455")
+    show_parse("-340282366920938463463374607431768211455")
+    show_parse("340282366920938463463374607431768211456")
+    show_parse("-340282366920938463463374607431768211456")
+
+    print_str("-- fractions & scale boundaries\n")
+    show_parse("0.0")
+    show_parse("-0.0")
+    show_parse("+0.0")
+    show_parse("0.00")
+    show_parse("-0.00")
+    show_parse("00.50")
+    show_parse("-00.500")
+    show_parse("12.340")
+    show_parse("-0.005")
+    show_parse("0.00000000000000000000000000000000000001")
+    show_parse("-0.00000000000000000000000000000000000001")
+    show_parse("0.00000000000000000000000000000000000000")
+    show_parse("3.40282366920938463463374607431768211455")
+    show_parse("-3.40282366920938463463374607431768211455")
+    show_parse("3.40282366920938463463374607431768211456")
+    show_parse("0.000000000000000000000000000000000000000")
+    show_parse("0.000000000000000000000000000000000000001")
+
+    print_str("-- syntax errors & precedence\n")
+    show_parse("")
+    show_parse("+")
+    show_parse("-")
+    show_parse(".")
+    show_parse("+.")
+    show_parse("-.")
+    show_parse(".5")
+    show_parse("-.5")
+    show_parse("+.5")
+    show_parse("5.")
+    show_parse("-5.")
+    show_parse("1.2.3")
+    show_parse("1_000")
+    show_parse("1,000")
+    show_parse(" 1")
+    show_parse("1 ")
+    show_parse("1e2")
+    show_parse("1E-2")
+    show_parse("NaN")
+    show_parse("Inf")
+    show_parse("--1")
+    show_parse("+-1")
+    show_parse("++1")
+    show_parse("1a")
+    show_parse("a1")
+    show_parse("9999999999999999999999999999999999999999999x")
+    show_parse("0.000000000000000000000000000000000000000x")
+
+    // NUL byte inside input must be Syntax.
+    var nul_buf: [2]u8 = [49u8, 0u8]
+    match decimal.parse(nul_buf[0usize:2usize]) {
+        Ok(d) => print_str("nul UNEXPECTED_OK\n")
+        Err(e) => { print_str("nul err "); print_err(e); println() }
+    }
+
+    print_str("-- constructors & metadata\n")
+    z := decimal.Decimal.zero()
+    o := decimal.Decimal.one()
+    print_str("zero "); print_str(decimal.format(z).as_view()); print_str(" is_zero="); print_bool(z.is_zero()); print_str(" is_pos="); print_bool(z.is_positive()); print_str(" is_neg="); print_bool(z.is_negative()); println()
+    print_str("one "); print_str(decimal.format(o).as_view()); print_str(" is_pos="); print_bool(o.is_positive()); println()
+    print_str("max "); print_str(decimal.format(decimal.max_value()).as_view()); println()
+    print_str("min "); print_str(decimal.format(decimal.min_value()).as_view()); println()
+
+    i64_min := -9223372036854775807i64 - 1i64
+    print_str("from_i64_min "); print_str(decimal.format(decimal.from_i64(i64_min)).as_view()); println()
+    print_str("from_i64_max "); print_str(decimal.format(decimal.from_i64(9223372036854775807i64)).as_view()); println()
+    print_str("from_u64_max "); print_str(decimal.format(decimal.from_u64(18446744073709551615u64)).as_view()); println()
+
+    match decimal.from_i64_scaled(-12345i64, 3u32) {
+        Ok(d) => { print_str("from_i64_scaled "); print_str(decimal.format(d).as_view()); println() }
+        Err(e) => { print_str("from_i64_scaled err "); print_err(e); println() }
+    }
+    match decimal.from_i64_scaled(1i64, 39u32) {
+        Ok(d) => print_str("from_i64_scaled_bad UNEXPECTED\n")
+        Err(e) => { print_str("from_i64_scaled_bad "); print_err(e); println() }
+    }
+    match decimal.from_u64_scaled(5u64, 39u32) {
+        Ok(d) => print_str("from_u64_scaled_bad UNEXPECTED\n")
+        Err(e) => { print_str("from_u64_scaled_bad "); print_err(e); println() }
+    }
+    match decimal.from_parts(true, 0u64, 0u64, 4u32) {
+        Ok(d) => {
+            print_str("from_parts_neg_zero "); print_str(decimal.format(d).as_view())
+            print_str(" neg="); print_bool(d.neg); println()
+        }
+        Err(e) => print_str("from_parts_neg_zero ERR\n")
+    }
+    match decimal.from_parts(false, 0u64, 1u64, 39u32) {
+        Ok(d) => print_str("from_parts_bad UNEXPECTED\n")
+        Err(e) => { print_str("from_parts_bad "); print_err(e); println() }
+    }
+
+    print_str("-- normalize, negate, abs\n")
+    match decimal.parse("12.34000") {
+        Ok(d) => {
+            match d.normalize() {
+                Ok(n) => { print_str("norm 12.34000 -> "); print_str(decimal.format(n).as_view()); print_str(" s="); print_u64(u64(n.scale)); println() }
+                Err(e) => print_str("norm ERR\n")
+            }
+        }
+        Err(e) => {}
+    }
+    match decimal.parse("-1200.000") {
+        Ok(d) => {
+            match d.normalize() {
+                Ok(n) => { print_str("norm -1200.000 -> "); print_str(decimal.format(n).as_view()); print_str(" s="); print_u64(u64(n.scale)); println() }
+                Err(e) => print_str("norm ERR\n")
+            }
+        }
+        Err(e) => {}
+    }
+    match decimal.parse("0.0000") {
+        Ok(d) => {
+            match d.normalize() {
+                Ok(n) => { print_str("norm 0.0000 -> "); print_str(decimal.format(n).as_view()); print_str(" s="); print_u64(u64(n.scale)); println() }
+                Err(e) => print_str("norm ERR\n")
+            }
+        }
+        Err(e) => {}
+    }
+    neg_z := decimal.negate(decimal.Decimal { hi: 0u64, lo: 0u64, scale: 2u32, neg: true })
+    print_str("negate forged -0.00 -> "); print_str(decimal.format(neg_z).as_view()); print_str(" neg="); print_bool(neg_z.neg); println()
+    print_str("abs -42 -> "); print_str(decimal.format(decimal.from_i64(-42i64).abs()).as_view()); println()
+
+    print_str("-- scale 0..=38 roundtrip sweep\n")
+    var rt_ok: u32 = 0u32
+    var sc: u32 = 0u32
+    while sc <= decimal.max_scale {
+        match decimal.from_parts(true, 18446744073709551615u64, 18446744073709551615u64, sc) {
+            Ok(d) => {
+                txt := decimal.format(d)
+                match decimal.parse(txt.as_view()) {
+                    Ok(back) => {
+                        if back.hi == d.hi && back.lo == d.lo && back.scale == d.scale && back.neg == d.neg {
+                            rt_ok = rt_ok + 1u32
+                        }
+                    }
+                    Err(e) => {}
+                }
+            }
+            Err(e) => {}
+        }
+        sc = sc + 1u32
+    }
+    print_str("max_scale_roundtrips "); print_u64(u64(rt_ok)); println()
+
+    print_str("-- fmt.Writer exact fit & atomic Full\n")
+    match decimal.parse("-12.34") {
+        Ok(d) => {
+            // "v=" (2) + "-12.34" (6) = 8 bytes
+            var b7: [7]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+            w7 := fmt.Writer.new()
+            match w7.text(b7, "v=") {
+                Ok(u) => {}
+                Err(f) => {}
+            }
+            match decimal.write(w7, b7, d) {
+                Ok(u) => print_str("b7 UNEXPECTED_OK\n")
+                Err(f) => {
+                    print_str("b7 full need="); print_u64(u64(f.need))
+                    print_str(" written="); print_u64(u64(w7.written()))
+                    print_str(" buf="); print_str(b7[0usize:7usize]); println()
+                }
+            }
+            var b8: [8]u8 = [46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8, 46u8]
+            w8 := fmt.Writer.new()
+            match w8.text(b8, "v=") {
+                Ok(u) => {}
+                Err(f) => {}
+            }
+            match decimal.write(w8, b8, d) {
+                Ok(u) => {
+                    print_str("b8 ok written="); print_u64(u64(w8.written()))
+                    print_str(" buf="); print_str(b8[0usize:8usize]); println()
+                }
+                Err(f) => print_str("b8 UNEXPECTED_FULL\n")
+            }
+        }
+        Err(e) => {}
+    }
+
+    print_str("-- to_i64 & to_u64\n")
+    show_i64_conv("i64_min_exact", "-9223372036854775808", decimal.Rounding.HalfEven)
+    show_i64_conv("i64_min_half_even", "-9223372036854775808.5", decimal.Rounding.HalfEven)
+    show_i64_conv("i64_min_half_away", "-9223372036854775808.5", decimal.Rounding.HalfAwayFromZero)
+    show_i64_conv("i64_max_exact", "9223372036854775807", decimal.Rounding.HalfEven)
+    show_i64_conv("i64_max_over", "9223372036854775807.5", decimal.Rounding.HalfEven)
+    show_u64_conv("u64_max_exact", "18446744073709551615", decimal.Rounding.HalfEven)
+    show_u64_conv("u64_max_over", "18446744073709551616", decimal.Rounding.HalfEven)
+    show_u64_conv("neg_to_zero_trunc", "-0.4", decimal.Rounding.TowardZero)
+    show_u64_conv("neg_to_floor", "-0.4", decimal.Rounding.Floor)
+
+    print_str("-- defensive forged scale > max_scale\n")
+    forged := decimal.Decimal { hi: 0u64, lo: 5u64, scale: 40u32, neg: true }
+    print_str("forged fmt "); print_str(decimal.format(forged).as_view()); println()
+    match forged.add(decimal.Decimal.one()) {
+        Ok(d) => print_str("forged add UNEXPECTED\n")
+        Err(e) => { print_str("forged add "); print_err(e); println() }
+    }
+    match forged.normalize() {
+        Ok(d) => print_str("forged norm UNEXPECTED\n")
+        Err(e) => { print_str("forged norm "); print_err(e); println() }
+    }
+    return 0i32
+}

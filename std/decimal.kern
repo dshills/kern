@@ -1,0 +1,1338 @@
+// std/decimal: exact base-10 fixed-point arithmetic with explicit scale,
+// checked operations, exact parsing and canonical formatting. Imported with
+// `import "std/decimal"`; every declaration is exported (spec/types.md §1).
+//
+//     match decimal.parse("12.34") {
+//         Ok(a) => {
+//             b := decimal.from_i64_scaled(50i64, 2u32)?
+//             sum := a.add(b)?                                    // 12.84
+//             quot := sum.div(decimal.from_i64(3i64), 4u32, decimal.Rounding.HalfEven)?
+//             s := decimal.format(quot)                           // "4.2800"
+//         }
+//         Err(e) => handle(e)
+//     }
+//
+// A `Decimal` stores a 128-bit unsigned magnitude (`hi`, `lo`), a base-10
+// fractional `scale` in `0..=38` (`max_scale`), and a sign bit `neg`. Its
+// mathematical value is `(-1)^neg * (hi * 2^64 + lo) * 10^(-scale)`.
+//
+//   - Coefficient range: `0` to `2^128 - 1` (`340282366920938463463374607431768211455`,
+//     38 full decimal digits, up to 39 digits), symmetric in sign.
+//   - Scale range: `0` to `38` (`max_scale`).
+//   - Zero is canonicalized to non-negative (`neg == false`) with its explicit
+//     scale preserved: `0` and `0.00` compare numerically equal while keeping
+//     distinct scales (`0` vs `2`).
+//   - No binary floating-point types or conversions are used anywhere.
+//   - No `unsafe` blocks are used. All arithmetic, comparison, parsing, and
+//     `write` operations allocate nothing and never trap.
+//
+// At scale `0`, `decimal.parse` accepts signed base-10 integer text without
+// separators (`"0"`, `"-42"`, `"+42"`) and `decimal.format` yields canonical
+// signed base-10 integer text (`"0"`, `"-42"`, `"42"`), enabling lossless text
+// interoperability with arbitrary-precision integer modules.
+module decimal
+
+import "std/fmt"
+import "std/str"
+
+// max_scale is the largest base-10 fractional scale supported by Decimal (38).
+// Every power 10^0..=10^38 fits exactly in the 128-bit unsigned coefficient.
+const max_scale: u32 = 38u32
+
+// max_digits is the maximum number of decimal digits in a 128-bit unsigned
+// coefficient (39 for 2^128 - 1).
+const max_digits: usize = 39usize
+
+// max_text is the maximum byte length formatted for any valid Decimal
+// (e.g. "-3.40282366920938463463374607431768211455" or
+// "-0.00000000000000000000000000000000000001").
+const max_text: usize = 41usize
+
+const low32_mask: u64 = 4294967295u64
+const max_u64: u64 = 18446744073709551615u64
+const i64_max_u64: u64 = 9223372036854775807u64
+const i64_min_mag_u64: u64 = 9223372036854775808u64
+
+// Exact 128-bit lookup tables for 10^0 through 10^38 (hi and lo 64-bit limbs).
+const pow10_hi: [39]u64 = [
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    5u64, 54u64, 542u64, 5421u64, 54210u64, 542101u64, 5421010u64,
+    54210108u64, 542101086u64, 5421010862u64, 54210108624u64,
+    542101086242u64, 5421010862427u64, 54210108624275u64,
+    542101086242752u64, 5421010862427522u64, 54210108624275221u64,
+    542101086242752217u64, 5421010862427522170u64
+]
+
+const pow10_lo: [39]u64 = [
+    1u64, 10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64,
+    10000000u64, 100000000u64, 1000000000u64, 10000000000u64,
+    100000000000u64, 1000000000000u64, 10000000000000u64,
+    100000000000000u64, 1000000000000000u64, 10000000000000000u64,
+    100000000000000000u64, 1000000000000000000u64, 10000000000000000000u64,
+    7766279631452241920u64, 3875820019684212736u64, 1864712049423024128u64,
+    200376420520689664u64, 2003764205206896640u64, 1590897978359414784u64,
+    15908979783594147840u64, 11515845246265065472u64, 4477988020393345024u64,
+    7886392056514347008u64, 5076944270305263616u64, 13875954555633532928u64,
+    9632337040368467968u64, 4089650035136921600u64, 4003012203950112768u64,
+    3136633892082024448u64, 12919594847110692864u64, 68739955140067328u64,
+    687399551400673280u64
+]
+
+// Error describes why a decimal operation failed.
+union Error {
+    Syntax        // text is not valid decimal syntax `[+-]?[0-9]+(\.[0-9]+)?`
+    Overflow      // coefficient exceeds 2^128 - 1, or scale exceeds max_scale
+    InvalidScale  // explicit or stored scale exceeds max_scale (38)
+    DivideByZero  // divisor is zero
+}
+
+// Rounding selects how discarded fractional digits are rounded in `div`,
+// `rescale`, `mul_rescaled`, `to_i64`, and `to_u64`.
+union Rounding {
+    HalfEven          // nearest; ties to even last digit (banker's rounding)
+    HalfAwayFromZero  // nearest; ties away from zero
+    HalfTowardZero    // nearest; ties toward zero
+    TowardZero        // truncate toward zero
+    AwayFromZero      // round away from zero whenever discarded part is nonzero
+    Floor             // round toward negative infinity
+    Ceiling           // round toward positive infinity
+}
+
+// Decimal is a signed base-10 fixed-point number with a 128-bit unsigned
+// coefficient and explicit scale `0..=38`. It is a Copy value type.
+//
+// Constructors enforce `scale <= max_scale` and `neg == false` when the
+// coefficient is zero. Note that `==` compares fields structurally (including
+// scale); use `compare` or `equal` / `eq` for numerical value comparison.
+struct Decimal {
+    hi: u64
+    lo: u64
+    scale: u32
+    neg: bool
+}
+
+// ---- Internal fixed-width unsigned integer helpers ----
+
+struct U128 { hi: u64; lo: u64 }
+struct U192 { w2: u64; w1: u64; w0: u64 }
+struct U256 { w3: u64; w2: u64; w1: u64; w0: u64 }
+struct AddCarry { sum: u64; carry: u64 }
+struct DivMod128 { q: U128; r: U128 }
+struct DivMod128U64 { q: U128; r: u64 }
+struct DivMod256U64 { q: U256; r: u64 }
+struct DigitStep { digit: u64; r: U128 }
+
+union RemCmp {
+    Exact
+    LessHalf
+    Half
+    GreaterHalf
+}
+
+func u128_zero() -> U128 { return U128 { hi: 0u64, lo: 0u64 } }
+
+func u128_is_zero(a: U128) -> bool { return a.hi == 0u64 && a.lo == 0u64 }
+
+func u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    return 0i32
+}
+
+func pow10_u128(exp: u32) -> U128 {
+    idx := usize(exp)
+    return U128 { hi: pow10_hi[idx], lo: pow10_lo[idx] }
+}
+
+func add_carry(a: u64, b: u64, cin: u64) -> AddCarry {
+    s1 := wrapping_add(a, b)
+    var c1: u64 = 0u64
+    if s1 < a { c1 = 1u64 }
+    s2 := wrapping_add(s1, cin)
+    var c2: u64 = 0u64
+    if s2 < s1 { c2 = 1u64 }
+    return AddCarry { sum: s2, carry: c1 + c2 }
+}
+
+// u64_mul_wide returns the exact 128-bit product of two u64 values.
+func u64_mul_wide(a: u64, b: u64) -> U128 {
+    a0 := a & low32_mask
+    a1 := a >> 32u32
+    b0 := b & low32_mask
+    b1 := b >> 32u32
+
+    p00 := a0 * b0
+    p01 := a0 * b1
+    p10 := a1 * b0
+    p11 := a1 * b1
+
+    mid := (p00 >> 32u32) + (p01 & low32_mask) + (p10 & low32_mask)
+    lo := (p00 & low32_mask) | ((mid & low32_mask) << 32u32)
+    hi := p11 + (p01 >> 32u32) + (p10 >> 32u32) + (mid >> 32u32)
+    return U128 { hi: hi, lo: lo }
+}
+
+func u128_add_checked(a: U128, b: U128) -> Option[U128] {
+    lo := wrapping_add(a.lo, b.lo)
+    var carry: u64 = 0u64
+    if lo < a.lo { carry = 1u64 }
+    match checked_add(a.hi, b.hi) {
+        Some(h1) => {
+            match checked_add(h1, carry) {
+                Some(hi) => return Some(U128 { hi: hi, lo: lo })
+                None => return None
+            }
+        }
+        None => return None
+    }
+}
+
+func u128_add_u64_checked(a: U128, b: u64) -> Option[U128] {
+    return u128_add_checked(a, U128 { hi: 0u64, lo: b })
+}
+
+// u128_sub requires a >= b.
+func u128_sub(a: U128, b: U128) -> U128 {
+    lo := wrapping_sub(a.lo, b.lo)
+    var borrow: u64 = 0u64
+    if a.lo < b.lo { borrow = 1u64 }
+    hi := a.hi - b.hi - borrow
+    return U128 { hi: hi, lo: lo }
+}
+
+func u128_mul_u64_checked(a: U128, b: u64) -> Option[U128] {
+    p_lo := u64_mul_wide(a.lo, b)
+    p_hi := u64_mul_wide(a.hi, b)
+    if p_hi.hi != 0u64 { return None }
+    match checked_add(p_hi.lo, p_lo.hi) {
+        Some(hi) => return Some(U128 { hi: hi, lo: p_lo.lo })
+        None => return None
+    }
+}
+
+// u128_mul_wide returns the exact 256-bit product of two U128 values.
+func u128_mul_wide(a: U128, b: U128) -> U256 {
+    p00 := u64_mul_wide(a.lo, b.lo)
+    p01 := u64_mul_wide(a.lo, b.hi)
+    p10 := u64_mul_wide(a.hi, b.lo)
+    p11 := u64_mul_wide(a.hi, b.hi)
+
+    t1 := add_carry(p00.hi, p01.lo, 0u64)
+    t2 := add_carry(t1.sum, p10.lo, 0u64)
+    c1 := t1.carry + t2.carry
+
+    t3 := add_carry(p01.hi, p10.hi, c1)
+    t4 := add_carry(t3.sum, p11.lo, 0u64)
+    c2 := t3.carry + t4.carry
+
+    return U256 {
+        w3: p11.hi + c2,
+        w2: t4.sum,
+        w1: t2.sum,
+        w0: p00.lo
+    }
+}
+
+func u128_mul_checked(a: U128, b: U128) -> Option[U128] {
+    p := u128_mul_wide(a, b)
+    if p.w3 != 0u64 || p.w2 != 0u64 { return None }
+    return Some(U128 { hi: p.w1, lo: p.w0 })
+}
+
+func u256_from_u128(a: U128) -> U256 {
+    return U256 { w3: 0u64, w2: 0u64, w1: a.hi, w0: a.lo }
+}
+
+func u256_cmp(a: U256, b: U256) -> i32 {
+    if a.w3 < b.w3 { return -1i32 }
+    if a.w3 > b.w3 { return 1i32 }
+    if a.w2 < b.w2 { return -1i32 }
+    if a.w2 > b.w2 { return 1i32 }
+    if a.w1 < b.w1 { return -1i32 }
+    if a.w1 > b.w1 { return 1i32 }
+    if a.w0 < b.w0 { return -1i32 }
+    if a.w0 > b.w0 { return 1i32 }
+    return 0i32
+}
+
+// u256_add_checked adds two U256 values and returns None on 256-bit overflow.
+func u256_add_checked(a: U256, b: U256) -> Option[U256] {
+    c0 := add_carry(a.w0, b.w0, 0u64)
+    c1 := add_carry(a.w1, b.w1, c0.carry)
+    c2 := add_carry(a.w2, b.w2, c1.carry)
+    c3 := add_carry(a.w3, b.w3, c2.carry)
+    if c3.carry != 0u64 { return None }
+    return Some(U256 { w3: c3.sum, w2: c2.sum, w1: c1.sum, w0: c0.sum })
+}
+
+// u256_sub requires a >= b.
+func u256_sub(a: U256, b: U256) -> U256 {
+    w0 := wrapping_sub(a.w0, b.w0)
+    var b0: u64 = 0u64
+    if a.w0 < b.w0 { b0 = 1u64 }
+
+    t1 := wrapping_sub(a.w1, b.w1)
+    var b1a: u64 = 0u64
+    if a.w1 < b.w1 { b1a = 1u64 }
+    w1 := wrapping_sub(t1, b0)
+    var b1b: u64 = 0u64
+    if t1 < b0 { b1b = 1u64 }
+    b1 := b1a + b1b
+
+    t2 := wrapping_sub(a.w2, b.w2)
+    var b2a: u64 = 0u64
+    if a.w2 < b.w2 { b2a = 1u64 }
+    w2 := wrapping_sub(t2, b1)
+    var b2b: u64 = 0u64
+    if t2 < b1 { b2b = 1u64 }
+    b2 := b2a + b2b
+
+    w3 := a.w3 - b.w3 - b2
+    return U256 { w3: w3, w2: w2, w1: w1, w0: w0 }
+}
+
+// u128_divmod_small divides a U128 by d where 1 <= d <= 10^9, splitting each
+// 64-bit limb into two 32-bit halves so intermediate dividends stay < 2^62.
+func u128_divmod_small(n: U128, d: u64) -> DivMod128U64 {
+    var rem: u64 = 0u64
+
+    h3 := n.hi >> 32u32
+    cur := (rem << 32u32) | h3
+    q3 := cur / d
+    rem = cur % d
+
+    h2 := n.hi & low32_mask
+    cur = (rem << 32u32) | h2
+    q2 := cur / d
+    rem = cur % d
+
+    h1 := n.lo >> 32u32
+    cur = (rem << 32u32) | h1
+    q1 := cur / d
+    rem = cur % d
+
+    h0 := n.lo & low32_mask
+    cur = (rem << 32u32) | h0
+    q0 := cur / d
+    rem = cur % d
+
+    return DivMod128U64 {
+        q: U128 { hi: (q3 << 32u32) | q2, lo: (q1 << 32u32) | q0 },
+        r: rem
+    }
+}
+
+// u256_divmod_small divides a U256 by d where 1 <= d <= 10^9.
+func u256_divmod_small(n: U256, d: u64) -> DivMod256U64 {
+    var rem: u64 = 0u64
+
+    cur := (rem << 32u32) | (n.w3 >> 32u32)
+    q7 := cur / d; rem = cur % d
+    cur = (rem << 32u32) | (n.w3 & low32_mask)
+    q6 := cur / d; rem = cur % d
+
+    cur = (rem << 32u32) | (n.w2 >> 32u32)
+    q5 := cur / d; rem = cur % d
+    cur = (rem << 32u32) | (n.w2 & low32_mask)
+    q4 := cur / d; rem = cur % d
+
+    cur = (rem << 32u32) | (n.w1 >> 32u32)
+    q3 := cur / d; rem = cur % d
+    cur = (rem << 32u32) | (n.w1 & low32_mask)
+    q2 := cur / d; rem = cur % d
+
+    cur = (rem << 32u32) | (n.w0 >> 32u32)
+    q1 := cur / d; rem = cur % d
+    cur = (rem << 32u32) | (n.w0 & low32_mask)
+    q0 := cur / d; rem = cur % d
+
+    return DivMod256U64 {
+        q: U256 {
+            w3: (q7 << 32u32) | q6,
+            w2: (q5 << 32u32) | q4,
+            w1: (q3 << 32u32) | q2,
+            w0: (q1 << 32u32) | q0
+        },
+        r: rem
+    }
+}
+
+// u128_divmod returns exact quotient and remainder for n / d (requires d != 0).
+func u128_divmod(n: U128, d: U128) -> DivMod128 {
+    if n.hi == 0u64 && d.hi == 0u64 {
+        return DivMod128 {
+            q: U128 { hi: 0u64, lo: n.lo / d.lo },
+            r: U128 { hi: 0u64, lo: n.lo % d.lo }
+        }
+    }
+    if u128_cmp(n, d) < 0i32 {
+        return DivMod128 { q: u128_zero(), r: n }
+    }
+    var top: u32 = 0u32
+    if n.hi != 0u64 {
+        top = 127u32 - count_leading_zeros(n.hi)
+    } else {
+        top = 63u32 - count_leading_zeros(n.lo)
+    }
+    var q: U128 = u128_zero()
+    var r: U128 = u128_zero()
+    var bit: u32 = top
+    while true {
+        carry := r.hi >> 63u32
+        r_hi := wrapping_shl(r.hi, 1u32) | (r.lo >> 63u32)
+        var nb: u64 = 0u64
+        if bit >= 64u32 {
+            nb = (n.hi >> (bit - 64u32)) & 1u64
+        } else {
+            nb = (n.lo >> bit) & 1u64
+        }
+        r_lo := wrapping_shl(r.lo, 1u32) | nb
+        r = U128 { hi: r_hi, lo: r_lo }
+        if carry != 0u64 || u128_cmp(r, d) >= 0i32 {
+            // When carry == 1, 2*r_old + nb - d < d < 2^128, so wrapping
+            // subtraction mod 2^128 produces the exact remainder.
+            lo_sub := wrapping_sub(r.lo, d.lo)
+            var borrow: u64 = 0u64
+            if r.lo < d.lo { borrow = 1u64 }
+            hi_sub := wrapping_sub(wrapping_sub(r.hi, d.hi), borrow)
+            r = U128 { hi: hi_sub, lo: lo_sub }
+            if bit >= 64u32 {
+                q.hi = q.hi | (1u64 << (bit - 64u32))
+            } else {
+                q.lo = q.lo | (1u64 << bit)
+            }
+        }
+        if bit == 0u32 { break }
+        bit = bit - 1u32
+    }
+    return DivMod128 { q: q, r: r }
+}
+
+func u192_cmp(a: U192, b: U192) -> i32 {
+    if a.w2 < b.w2 { return -1i32 }
+    if a.w2 > b.w2 { return 1i32 }
+    if a.w1 < b.w1 { return -1i32 }
+    if a.w1 > b.w1 { return 1i32 }
+    if a.w0 < b.w0 { return -1i32 }
+    if a.w0 > b.w0 { return 1i32 }
+    return 0i32
+}
+
+// u192_sub requires a >= b.
+func u192_sub(a: U192, b: U192) -> U192 {
+    w0 := wrapping_sub(a.w0, b.w0)
+    var b0: u64 = 0u64
+    if a.w0 < b.w0 { b0 = 1u64 }
+
+    t1 := wrapping_sub(a.w1, b.w1)
+    var b1a: u64 = 0u64
+    if a.w1 < b.w1 { b1a = 1u64 }
+    w1 := wrapping_sub(t1, b0)
+    var b1b: u64 = 0u64
+    if t1 < b0 { b1b = 1u64 }
+    b1 := b1a + b1b
+
+    w2 := a.w2 - b.w2 - b1
+    return U192 { w2: w2, w1: w1, w0: w0 }
+}
+
+// u192_shl_u128 shifts a U128 left by s where 0 <= s <= 3.
+func u192_shl_u128(a: U128, s: u32) -> U192 {
+    if s == 0u32 {
+        return U192 { w2: 0u64, w1: a.hi, w0: a.lo }
+    }
+    rs := 64u32 - s
+    return U192 {
+        w2: a.hi >> rs,
+        w1: wrapping_shl(a.hi, s) | (a.lo >> rs),
+        w0: wrapping_shl(a.lo, s)
+    }
+}
+
+// divmod_r10_by_d computes (digit, new_r) for (r * 10) / d where 0 <= r < d.
+// Because 0 <= r * 10 < 10 * d < 16 * d, digit is in 0..=9 and four binary
+// steps suffice without overflow.
+func divmod_r10_by_d(r: U128, d: U128) -> DigitStep {
+    p0 := u64_mul_wide(r.lo, 10u64)
+    p1 := u64_mul_wide(r.hi, 10u64)
+    c := add_carry(p0.hi, p1.lo, 0u64)
+    var rem: U192 = U192 { w2: p1.hi + c.carry, w1: c.sum, w0: p0.lo }
+    var digit: u64 = 0u64
+
+    var bit: u32 = 3u32
+    while true {
+        sh := u192_shl_u128(d, bit)
+        if u192_cmp(rem, sh) >= 0i32 {
+            rem = u192_sub(rem, sh)
+            digit = digit | (1u64 << bit)
+        }
+        if bit == 0u32 { break }
+        bit = bit - 1u32
+    }
+    return DigitStep { digit: digit, r: U128 { hi: rem.w1, lo: rem.w0 } }
+}
+
+// classify_rem compares r / d against 0 and 1/2 for 0 <= r < d.
+func classify_rem(r: U128, d: U128) -> RemCmp {
+    if u128_is_zero(r) { return RemCmp.Exact }
+    // Compare 2*r vs d without overflow via r vs (d - r).
+    diff := u128_sub(d, r)
+    c := u128_cmp(r, diff)
+    if c < 0i32 { return RemCmp.LessHalf }
+    if c == 0i32 { return RemCmp.Half }
+    return RemCmp.GreaterHalf
+}
+
+func should_round_up(q: U128, rem: RemCmp, neg: bool, mode: Rounding) -> bool {
+    match rem {
+        Exact => return false
+        LessHalf => {
+            match mode {
+                HalfEven => return false
+                HalfAwayFromZero => return false
+                HalfTowardZero => return false
+                TowardZero => return false
+                AwayFromZero => return true
+                Floor => return neg
+                Ceiling => return !neg
+            }
+        }
+        Half => {
+            match mode {
+                HalfEven => return (q.lo & 1u64) == 1u64
+                HalfAwayFromZero => return true
+                HalfTowardZero => return false
+                TowardZero => return false
+                AwayFromZero => return true
+                Floor => return neg
+                Ceiling => return !neg
+            }
+        }
+        GreaterHalf => {
+            match mode {
+                HalfEven => return true
+                HalfAwayFromZero => return true
+                HalfTowardZero => return true
+                TowardZero => return false
+                AwayFromZero => return true
+                Floor => return neg
+                Ceiling => return !neg
+            }
+        }
+    }
+}
+
+func apply_rounding(q: U128, rem: RemCmp, neg: bool, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+    var mag: U128 = q
+    if should_round_up(q, rem, neg, mode) {
+        match u128_add_u64_checked(q, 1u64) {
+            Some(next) => mag = next
+            None => return Err(Error.Overflow)
+        }
+    }
+    var out_neg: bool = neg
+    if u128_is_zero(mag) { out_neg = false }
+    return Ok(Decimal { hi: mag.hi, lo: mag.lo, scale: scale, neg: out_neg })
+}
+
+// ---- Constructors ----
+
+// from_i64 constructs a Decimal with scale 0 from any signed 64-bit integer.
+func from_i64(value: i64) -> Decimal {
+    if value < 0i64 {
+        // Adding 1 before negating keeps i64 minimum (-2^63) in range.
+        mag := u64(0i64 - (value + 1i64)) + 1u64
+        return Decimal { hi: 0u64, lo: mag, scale: 0u32, neg: true }
+    }
+    return Decimal { hi: 0u64, lo: u64(value), scale: 0u32, neg: false }
+}
+
+// from_u64 constructs a Decimal with scale 0 from any unsigned 64-bit integer.
+func from_u64(value: u64) -> Decimal {
+    return Decimal { hi: 0u64, lo: value, scale: 0u32, neg: false }
+}
+
+// from_i64_scaled constructs value * 10^(-scale), failing with InvalidScale
+// when scale > max_scale (38).
+func from_i64_scaled(value: i64, scale: u32) -> Result[Decimal, Error] {
+    if scale > max_scale { return Err(Error.InvalidScale) }
+    d := from_i64(value)
+    return Ok(Decimal { hi: d.hi, lo: d.lo, scale: scale, neg: d.neg })
+}
+
+// from_u64_scaled constructs value * 10^(-scale), failing with InvalidScale
+// when scale > max_scale (38).
+func from_u64_scaled(value: u64, scale: u32) -> Result[Decimal, Error] {
+    if scale > max_scale { return Err(Error.InvalidScale) }
+    return Ok(Decimal { hi: 0u64, lo: value, scale: scale, neg: false })
+}
+
+// from_parts constructs (-1)^neg * (hi * 2^64 + lo) * 10^(-scale).
+// Zero is canonicalized to neg == false. Fails with InvalidScale if scale > 38.
+func from_parts(neg: bool, hi: u64, lo: u64, scale: u32) -> Result[Decimal, Error] {
+    if scale > max_scale { return Err(Error.InvalidScale) }
+    var out_neg: bool = neg
+    if hi == 0u64 && lo == 0u64 { out_neg = false }
+    return Ok(Decimal { hi: hi, lo: lo, scale: scale, neg: out_neg })
+}
+
+// max_value returns the largest positive Decimal at scale 0 (2^128 - 1).
+func max_value() -> Decimal {
+    return Decimal { hi: max_u64, lo: max_u64, scale: 0u32, neg: false }
+}
+
+// min_value returns the most negative Decimal at scale 0 (-(2^128 - 1)).
+func min_value() -> Decimal {
+    return Decimal { hi: max_u64, lo: max_u64, scale: 0u32, neg: true }
+}
+
+// ---- Parsing and formatting ----
+
+func is_digit(b: u8) -> bool { return b >= 48u8 && b <= 57u8 }
+
+// parse reads exact base-10 decimal text in the form `[+-]?[0-9]+(\.[0-9]+)?`.
+//
+// No whitespace, group separators, exponents, or special names are accepted.
+// Leading zeros in the integer part are allowed and do not cause overflow.
+// Trailing zeros after the decimal point are preserved in the explicit scale.
+// Signed integer text without a decimal point yields scale 0. Zero (including
+// "-0", "+0", "-0.00") is canonicalized to non-negative.
+//
+// Syntax is validated across the entire input before scale or coefficient
+// range checks, so malformed text always returns Error.Syntax.
+func parse(s: view[]u8) -> Result[Decimal, Error] {
+    n := len(s)
+    if n == 0usize { return Err(Error.Syntax) }
+
+    var at: usize = 0usize
+    var neg: bool = false
+    if s[0usize] == 45u8 {
+        neg = true
+        at = 1usize
+    } else if s[0usize] == 43u8 {
+        at = 1usize
+    }
+
+    // Integer digits: at least one digit required.
+    int_start := at
+    while at < n && is_digit(s[at]) {
+        at = at + 1usize
+    }
+    if at == int_start { return Err(Error.Syntax) }
+    int_end := at
+
+    // Optional fractional part: '.' followed by at least one digit.
+    var frac_start: usize = at
+    var frac_end: usize = at
+    if at < n {
+        if s[at] != 46u8 { return Err(Error.Syntax) }
+        at = at + 1usize
+        frac_start = at
+        while at < n && is_digit(s[at]) {
+            at = at + 1usize
+        }
+        if at == frac_start || at != n { return Err(Error.Syntax) }
+        frac_end = at
+    }
+
+    frac_len := frac_end - frac_start
+    if frac_len > usize(max_scale) { return Err(Error.Overflow) }
+    scale := truncate[u32](frac_len)
+
+    var mag: U128 = u128_zero()
+    var i: usize = int_start
+    while i < int_end {
+        d := u64(s[i] - 48u8)
+        if !u128_is_zero(mag) {
+            match u128_mul_u64_checked(mag, 10u64) {
+                Some(m) => mag = m
+                None => return Err(Error.Overflow)
+            }
+        }
+        match u128_add_u64_checked(mag, d) {
+            Some(m) => mag = m
+            None => return Err(Error.Overflow)
+        }
+        i = i + 1usize
+    }
+
+    i = frac_start
+    while i < frac_end {
+        d := u64(s[i] - 48u8)
+        if !u128_is_zero(mag) {
+            match u128_mul_u64_checked(mag, 10u64) {
+                Some(m) => mag = m
+                None => return Err(Error.Overflow)
+            }
+        }
+        match u128_add_u64_checked(mag, d) {
+            Some(m) => mag = m
+            None => return Err(Error.Overflow)
+        }
+        i = i + 1usize
+    }
+
+    if u128_is_zero(mag) { neg = false }
+    return Ok(Decimal { hi: mag.hi, lo: mag.lo, scale: scale, neg: neg })
+}
+
+// u128_to_digits writes the canonical base-10 digits of mag into digits[start:39]
+// and returns start (always in 0..=38). Zero writes a single '0' at index 38.
+func u128_to_digits(mag: U128, digits: edit[]u8) -> usize {
+    if u128_is_zero(mag) {
+        digits[38usize] = 48u8
+        return 38usize
+    }
+    var cur: U128 = mag
+    var pos: usize = 39usize
+    while !u128_is_zero(cur) {
+        dm := u128_divmod_small(cur, 1000000000u64)
+        cur = dm.q
+        var chunk: u64 = dm.r
+        if !u128_is_zero(cur) {
+            var k: usize = 0usize
+            while k < 9usize {
+                pos = pos - 1usize
+                digits[pos] = 48u8 + truncate[u8](chunk % 10u64)
+                chunk = chunk / 10u64
+                k = k + 1usize
+            }
+        } else {
+            while chunk > 0u64 {
+                pos = pos - 1usize
+                digits[pos] = 48u8 + truncate[u8](chunk % 10u64)
+                chunk = chunk / 10u64
+            }
+        }
+    }
+    return pos
+}
+
+// format_fixed writes d into dst (length >= max_text) when d.scale <= max_scale
+// and returns the number of bytes written.
+func format_fixed(d: Decimal, dst: edit[]u8) -> usize {
+    var digits: [39]u8 = zero()
+    mag := U128 { hi: d.hi, lo: d.lo }
+    is_zero := u128_is_zero(mag)
+    start := u128_to_digits(mag, digits)
+    ndigits := 39usize - start
+    scale := usize(d.scale)
+
+    var at: usize = 0usize
+    if !is_zero && d.neg {
+        dst[at] = 45u8
+        at = at + 1usize
+    }
+
+    if scale == 0usize {
+        var i: usize = 0usize
+        while i < ndigits {
+            dst[at] = digits[start + i]
+            at = at + 1usize
+            i = i + 1usize
+        }
+        return at
+    }
+
+    if is_zero {
+        dst[at] = 48u8
+        dst[at + 1usize] = 46u8
+        at = at + 2usize
+        var z: usize = 0usize
+        while z < scale {
+            dst[at] = 48u8
+            at = at + 1usize
+            z = z + 1usize
+        }
+        return at
+    }
+
+    if ndigits > scale {
+        int_count := ndigits - scale
+        var i: usize = 0usize
+        while i < int_count {
+            dst[at] = digits[start + i]
+            at = at + 1usize
+            i = i + 1usize
+        }
+        dst[at] = 46u8
+        at = at + 1usize
+        while i < ndigits {
+            dst[at] = digits[start + i]
+            at = at + 1usize
+            i = i + 1usize
+        }
+        return at
+    }
+
+    dst[at] = 48u8
+    dst[at + 1usize] = 46u8
+    at = at + 2usize
+    lead_zeros := scale - ndigits
+    var z: usize = 0usize
+    while z < lead_zeros {
+        dst[at] = 48u8
+        at = at + 1usize
+        z = z + 1usize
+    }
+    var i: usize = 0usize
+    while i < ndigits {
+        dst[at] = digits[start + i]
+        at = at + 1usize
+        i = i + 1usize
+    }
+    return at
+}
+
+// format returns the canonical base-10 text of d.
+//
+// At scale 0 this produces canonical signed integer text without separators
+// ("0", "42", "-42"), matching the text contract for bigint interoperability.
+// At scale > 0 it emits exactly `d.scale` digits after '.'. Zero never carries
+// a leading '-'. Every valid Decimal round-trips exactly through `parse`.
+func format(d: Decimal) -> str.String {
+    if d.scale <= max_scale {
+        var buf: [41]u8 = zero()
+        n := format_fixed(d, buf)
+        return str.String.from(buf[0usize:n])
+    }
+    // Defensive fallback if a caller manually constructed scale > max_scale.
+    var digits: [39]u8 = zero()
+    mag := U128 { hi: d.hi, lo: d.lo }
+    is_zero := u128_is_zero(mag)
+    start := u128_to_digits(mag, digits)
+    ndigits := 39usize - start
+    scale := usize(d.scale)
+
+    s := str.String.new()
+    if !is_zero && d.neg { s.push(45u8) }
+    s.push(48u8)
+    s.push(46u8)
+    if is_zero {
+        var z: usize = 0usize
+        while z < scale {
+            s.push(48u8)
+            z = z + 1usize
+        }
+        return s
+    }
+    lead_zeros := scale - ndigits
+    var z: usize = 0usize
+    while z < lead_zeros {
+        s.push(48u8)
+        z = z + 1usize
+    }
+    s.push_str(digits[start:39usize])
+    return s
+}
+
+// try_format is the fallible counterpart of `format`, returning AllocErr if
+// heap allocation fails for formatted texts longer than 23 bytes.
+func try_format(d: Decimal) -> Result[str.String, AllocErr] {
+    if d.scale <= max_scale {
+        var buf: [41]u8 = zero()
+        n := format_fixed(d, buf)
+        return str.String.try_from(buf[0usize:n])
+    }
+    var digits: [39]u8 = zero()
+    mag := U128 { hi: d.hi, lo: d.lo }
+    is_zero := u128_is_zero(mag)
+    start := u128_to_digits(mag, digits)
+    ndigits := 39usize - start
+    scale := usize(d.scale)
+
+    s := str.String.new()
+    if !is_zero && d.neg { s.try_push(45u8)? }
+    s.try_push(48u8)?
+    s.try_push(46u8)?
+    if is_zero {
+        var z: usize = 0usize
+        while z < scale {
+            s.try_push(48u8)?
+            z = z + 1usize
+        }
+        return Ok(s)
+    }
+    lead_zeros := scale - ndigits
+    var z: usize = 0usize
+    while z < lead_zeros {
+        s.try_push(48u8)?
+        z = z + 1usize
+    }
+    s.try_push_str(digits[start:39usize])?
+    return Ok(s)
+}
+
+// write appends the canonical text of d to `w` over `buf` without allocating.
+// If the buffer lacks room, returns `fmt.Full` and leaves both `w` and `buf`
+// unchanged.
+func write(w: edit[fmt.Writer], buf: edit[]u8, d: Decimal) -> Result[(), fmt.Full] {
+    if d.scale <= max_scale {
+        var tmp: [41]u8 = zero()
+        n := format_fixed(d, tmp)
+        return w.text(buf, tmp[0usize:n])
+    }
+    // Defensive streaming path when a caller manually constructed scale > max_scale.
+    var digits: [39]u8 = zero()
+    mag := U128 { hi: d.hi, lo: d.lo }
+    is_zero := u128_is_zero(mag)
+    start := u128_to_digits(mag, digits)
+    ndigits := 39usize - start
+    scale := usize(d.scale)
+
+    var extra: usize = 2usize
+    if !is_zero && d.neg { extra = 3usize }
+    var need: usize = 0usize
+    match checked_add(scale, extra) {
+        Some(total) => need = total
+        None => return Err(fmt.Full { need: scale })
+    }
+    at := w.written()
+    if at > len(buf) || len(buf) - at < need {
+        return Err(fmt.Full { need: need })
+    }
+    if !is_zero && d.neg { w.text(buf, "-")? }
+    w.text(buf, "0.")?
+    if is_zero {
+        var z: usize = 0usize
+        while z < scale {
+            w.text(buf, "0")?
+            z = z + 1usize
+        }
+        return Ok(())
+    }
+    lead_zeros := scale - ndigits
+    var z: usize = 0usize
+    while z < lead_zeros {
+        w.text(buf, "0")?
+        z = z + 1usize
+    }
+    return w.text(buf, digits[start:39usize])
+}
+
+// ---- Comparison ----
+
+// compare compares a and b by exact mathematical value across mixed scales.
+// Returns -1 when a < b, 0 when a == b, and 1 when a > b. Never overflows.
+func compare(a: Decimal, b: Decimal) -> i32 {
+    ma := U128 { hi: a.hi, lo: a.lo }
+    mb := U128 { hi: b.hi, lo: b.lo }
+    az := u128_is_zero(ma)
+    bz := u128_is_zero(mb)
+    if az && bz { return 0i32 }
+    if az {
+        if b.neg { return 1i32 }
+        return -1i32
+    }
+    if bz {
+        if a.neg { return -1i32 }
+        return 1i32
+    }
+    if a.neg != b.neg {
+        if a.neg { return -1i32 }
+        return 1i32
+    }
+
+    var mag_cmp: i32 = 0i32
+    if a.scale == b.scale {
+        mag_cmp = u128_cmp(ma, mb)
+    } else if a.scale < b.scale {
+        diff := b.scale - a.scale
+        if diff > max_scale {
+            // ma >= 1 => ma * 10^diff >= 10^39 > 2^128 - 1 >= mb
+            mag_cmp = 1i32
+        } else {
+            match u128_mul_checked(ma, pow10_u128(diff)) {
+                Some(scaled) => mag_cmp = u128_cmp(scaled, mb)
+                None => mag_cmp = 1i32
+            }
+        }
+    } else {
+        diff := a.scale - b.scale
+        if diff > max_scale {
+            mag_cmp = -1i32
+        } else {
+            match u128_mul_checked(mb, pow10_u128(diff)) {
+                Some(scaled) => mag_cmp = u128_cmp(ma, scaled)
+                None => mag_cmp = -1i32
+            }
+        }
+    }
+
+    if a.neg { return 0i32 - mag_cmp }
+    return mag_cmp
+}
+
+// equal reports whether a and b have the same mathematical value.
+func equal(a: Decimal, b: Decimal) -> bool { return compare(a, b) == 0i32 }
+
+// less reports whether a < b mathematically. Suitable as a comparator for
+// `std/sort.by` and `std/search`.
+func less(a: Decimal, b: Decimal) -> bool { return compare(a, b) < 0i32 }
+
+// min returns the numerically lesser of a and b (returns a on equal value).
+func min(a: Decimal, b: Decimal) -> Decimal {
+    if compare(a, b) <= 0i32 { return a }
+    return b
+}
+
+// max returns the numerically greater of a and b (returns a on equal value).
+func max(a: Decimal, b: Decimal) -> Decimal {
+    if compare(a, b) >= 0i32 { return a }
+    return b
+}
+
+// negate returns -d, keeping zero non-negative.
+func negate(d: Decimal) -> Decimal {
+    if d.hi == 0u64 && d.lo == 0u64 {
+        return Decimal { hi: 0u64, lo: 0u64, scale: d.scale, neg: false }
+    }
+    return Decimal { hi: d.hi, lo: d.lo, scale: d.scale, neg: !d.neg }
+}
+
+// abs returns |d|.
+func abs(d: Decimal) -> Decimal {
+    return Decimal { hi: d.hi, lo: d.lo, scale: d.scale, neg: false }
+}
+
+// ---- Checked arithmetic ----
+
+// add returns the exact sum a + b at scale max(a.scale, b.scale).
+// Uses 256-bit intermediate alignment so opposite-sign cancellation never
+// causes false overflow when the final sum fits in Decimal.
+func add(a: Decimal, b: Decimal) -> Result[Decimal, Error] {
+    if a.scale > max_scale || b.scale > max_scale { return Err(Error.InvalidScale) }
+    ma := U128 { hi: a.hi, lo: a.lo }
+    mb := U128 { hi: b.hi, lo: b.lo }
+    a_neg := !u128_is_zero(ma) && a.neg
+    b_neg := !u128_is_zero(mb) && b.neg
+
+    var out_scale: u32 = a.scale
+    var va: U256 = u256_from_u128(ma)
+    var vb: U256 = u256_from_u128(mb)
+
+    if a.scale < b.scale {
+        out_scale = b.scale
+        va = u128_mul_wide(ma, pow10_u128(b.scale - a.scale))
+    } else if b.scale < a.scale {
+        out_scale = a.scale
+        vb = u128_mul_wide(mb, pow10_u128(a.scale - b.scale))
+    }
+
+    var res: U256 = U256 { w3: 0u64, w2: 0u64, w1: 0u64, w0: 0u64 }
+    var res_neg: bool = false
+
+    if a_neg == b_neg {
+        match u256_add_checked(va, vb) {
+            Some(s) => res = s
+            None => return Err(Error.Overflow)
+        }
+        res_neg = a_neg
+    } else {
+        c := u256_cmp(va, vb)
+        if c == 0i32 {
+            return Ok(Decimal { hi: 0u64, lo: 0u64, scale: out_scale, neg: false })
+        } else if c > 0i32 {
+            res = u256_sub(va, vb)
+            res_neg = a_neg
+        } else {
+            res = u256_sub(vb, va)
+            res_neg = b_neg
+        }
+    }
+
+    if res.w3 != 0u64 || res.w2 != 0u64 { return Err(Error.Overflow) }
+    if res.w1 == 0u64 && res.w0 == 0u64 { res_neg = false }
+    return Ok(Decimal { hi: res.w1, lo: res.w0, scale: out_scale, neg: res_neg })
+}
+
+// sub returns the exact difference a - b at scale max(a.scale, b.scale).
+func sub(a: Decimal, b: Decimal) -> Result[Decimal, Error] {
+    if a.scale > max_scale || b.scale > max_scale { return Err(Error.InvalidScale) }
+    return add(a, negate(b))
+}
+
+// mul returns the exact product a * b at scale a.scale + b.scale.
+// Fails with Error.Overflow if a.scale + b.scale > max_scale or the product
+// coefficient exceeds 2^128 - 1.
+func mul(a: Decimal, b: Decimal) -> Result[Decimal, Error] {
+    if a.scale > max_scale || b.scale > max_scale { return Err(Error.InvalidScale) }
+    out_scale := a.scale + b.scale
+    if out_scale > max_scale { return Err(Error.Overflow) }
+    ma := U128 { hi: a.hi, lo: a.lo }
+    mb := U128 { hi: b.hi, lo: b.lo }
+    if u128_is_zero(ma) || u128_is_zero(mb) {
+        return Ok(Decimal { hi: 0u64, lo: 0u64, scale: out_scale, neg: false })
+    }
+    match u128_mul_checked(ma, mb) {
+        Some(prod) => return Ok(Decimal { hi: prod.hi, lo: prod.lo, scale: out_scale, neg: a.neg != b.neg })
+        None => return Err(Error.Overflow)
+    }
+}
+
+// mul_rescaled computes the exact 256-bit product a * b and rescales it to
+// `scale` using `mode`. Succeeds even when a.scale + b.scale > max_scale or
+// the unscaled product exceeds 2^128 - 1, provided the rounded result fits.
+func mul_rescaled(a: Decimal, b: Decimal, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+    if a.scale > max_scale || b.scale > max_scale || scale > max_scale {
+        return Err(Error.InvalidScale)
+    }
+    ma := U128 { hi: a.hi, lo: a.lo }
+    mb := U128 { hi: b.hi, lo: b.lo }
+    if u128_is_zero(ma) || u128_is_zero(mb) {
+        return Ok(Decimal { hi: 0u64, lo: 0u64, scale: scale, neg: false })
+    }
+    neg := a.neg != b.neg
+    prod_scale := a.scale + b.scale
+    prod := u128_mul_wide(ma, mb)
+
+    if scale == prod_scale {
+        if prod.w3 != 0u64 || prod.w2 != 0u64 { return Err(Error.Overflow) }
+        return Ok(Decimal { hi: prod.w1, lo: prod.w0, scale: scale, neg: neg })
+    }
+
+    if scale > prod_scale {
+        if prod.w3 != 0u64 || prod.w2 != 0u64 { return Err(Error.Overflow) }
+        diff := scale - prod_scale
+        match u128_mul_checked(U128 { hi: prod.w1, lo: prod.w0 }, pow10_u128(diff)) {
+            Some(m) => return Ok(Decimal { hi: m.hi, lo: m.lo, scale: scale, neg: neg })
+            None => return Err(Error.Overflow)
+        }
+    }
+
+    // scale < prod_scale: divide exact 256-bit product by 10^drop_digits, tracking
+    // the last discarded digit and sticky flag over earlier discarded digits.
+    drop_digits := prod_scale - scale
+    var cur: U256 = prod
+    var sticky: bool = false
+    var i: u32 = 0u32
+    while i + 1u32 < drop_digits {
+        dm := u256_divmod_small(cur, 10u64)
+        cur = dm.q
+        if dm.r != 0u64 { sticky = true }
+        i = i + 1u32
+    }
+    last := u256_divmod_small(cur, 10u64)
+    cur = last.q
+    if cur.w3 != 0u64 || cur.w2 != 0u64 { return Err(Error.Overflow) }
+
+    var rem_cmp: RemCmp = RemCmp.Exact
+    if last.r == 0u64 && !sticky {
+        rem_cmp = RemCmp.Exact
+    } else if last.r < 5u64 {
+        rem_cmp = RemCmp.LessHalf
+    } else if last.r == 5u64 && !sticky {
+        rem_cmp = RemCmp.Half
+    } else {
+        rem_cmp = RemCmp.GreaterHalf
+    }
+    return apply_rounding(U128 { hi: cur.w1, lo: cur.w0 }, rem_cmp, neg, scale, mode)
+}
+
+// div returns a / b rounded to explicit target `scale` using `mode`.
+// Fails with Error.DivideByZero when b is zero, Error.InvalidScale when any
+// scale exceeds max_scale, or Error.Overflow when the rounded result exceeds
+// the 128-bit coefficient range.
+func div(a: Decimal, b: Decimal, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+    if a.scale > max_scale || b.scale > max_scale || scale > max_scale {
+        return Err(Error.InvalidScale)
+    }
+    ma := U128 { hi: a.hi, lo: a.lo }
+    mb := U128 { hi: b.hi, lo: b.lo }
+    if u128_is_zero(mb) { return Err(Error.DivideByZero) }
+    if u128_is_zero(ma) {
+        return Ok(Decimal { hi: 0u64, lo: 0u64, scale: scale, neg: false })
+    }
+    neg := a.neg != b.neg
+
+    // Exact unrounded scaled quotient is (ma / mb) * 10^shift.
+    // Because scales are in 0..=38, shift is in -38..=76.
+    shift := i64(scale) + i64(b.scale) - i64(a.scale)
+    dm := u128_divmod(ma, mb)
+
+    if shift == 0i64 {
+        rem_cmp := classify_rem(dm.r, mb)
+        return apply_rounding(dm.q, rem_cmp, neg, scale, mode)
+    }
+
+    if shift > 0i64 {
+        var q: U128 = dm.q
+        var r: U128 = dm.r
+        var step: i64 = 0i64
+        while step < shift {
+            match u128_mul_u64_checked(q, 10u64) {
+                Some(q10) => q = q10
+                None => return Err(Error.Overflow)
+            }
+            ds := divmod_r10_by_d(r, mb)
+            match u128_add_u64_checked(q, ds.digit) {
+                Some(qn) => q = qn
+                None => return Err(Error.Overflow)
+            }
+            r = ds.r
+            step = step + 1i64
+        }
+        rem_cmp := classify_rem(r, mb)
+        return apply_rounding(q, rem_cmp, neg, scale, mode)
+    }
+
+    // shift < 0: divide (dm.q + dm.r / mb) by p = 10^k where 1 <= k <= 38.
+    k := truncate[u32](0i64 - shift)
+    p := pow10_u128(k)
+    // p = 10^k is even for all k >= 1, so p / 2 is exact.
+    half_p := U128 { hi: p.hi >> 1u32, lo: (p.lo >> 1u32) | ((p.hi & 1u64) << 63u32) }
+    qdm := u128_divmod(dm.q, p)
+    rem_q := qdm.r
+    r0_zero := u128_is_zero(dm.r)
+
+    var rem_cmp: RemCmp = RemCmp.Exact
+    if u128_is_zero(rem_q) && r0_zero {
+        rem_cmp = RemCmp.Exact
+    } else {
+        c := u128_cmp(rem_q, half_p)
+        if c < 0i32 {
+            rem_cmp = RemCmp.LessHalf
+        } else if c > 0i32 {
+            rem_cmp = RemCmp.GreaterHalf
+        } else if r0_zero {
+            rem_cmp = RemCmp.Half
+        } else {
+            rem_cmp = RemCmp.GreaterHalf
+        }
+    }
+    return apply_rounding(qdm.q, rem_cmp, neg, scale, mode)
+}
+
+// rescale changes the base-10 scale of d to `scale`, multiplying by 10^diff
+// when increasing scale (checked for overflow) or rounding with `mode` when
+// decreasing scale.
+func rescale(d: Decimal, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+    if d.scale > max_scale || scale > max_scale { return Err(Error.InvalidScale) }
+    mag := U128 { hi: d.hi, lo: d.lo }
+    if u128_is_zero(mag) {
+        return Ok(Decimal { hi: 0u64, lo: 0u64, scale: scale, neg: false })
+    }
+    if scale == d.scale {
+        return Ok(Decimal { hi: d.hi, lo: d.lo, scale: scale, neg: d.neg })
+    }
+    if scale > d.scale {
+        diff := scale - d.scale
+        match u128_mul_checked(mag, pow10_u128(diff)) {
+            Some(scaled) => return Ok(Decimal { hi: scaled.hi, lo: scaled.lo, scale: scale, neg: d.neg })
+            None => return Err(Error.Overflow)
+        }
+    }
+    diff := d.scale - scale
+    p := pow10_u128(diff)
+    half_p := U128 { hi: p.hi >> 1u32, lo: (p.lo >> 1u32) | ((p.hi & 1u64) << 63u32) }
+    dm := u128_divmod(mag, p)
+    var rem_cmp: RemCmp = RemCmp.Exact
+    if u128_is_zero(dm.r) {
+        rem_cmp = RemCmp.Exact
+    } else {
+        c := u128_cmp(dm.r, half_p)
+        if c < 0i32 {
+            rem_cmp = RemCmp.LessHalf
+        } else if c == 0i32 {
+            rem_cmp = RemCmp.Half
+        } else {
+            rem_cmp = RemCmp.GreaterHalf
+        }
+    }
+    return apply_rounding(dm.q, rem_cmp, d.neg, scale, mode)
+}
+
+// normalize strips trailing fractional zeros down to scale 0 without changing
+// numerical value. Zero normalizes to 0 with scale 0.
+func normalize(d: Decimal) -> Result[Decimal, Error] {
+    if d.scale > max_scale { return Err(Error.InvalidScale) }
+    var mag: U128 = U128 { hi: d.hi, lo: d.lo }
+    if u128_is_zero(mag) {
+        return Ok(Decimal { hi: 0u64, lo: 0u64, scale: 0u32, neg: false })
+    }
+    var s: u32 = d.scale
+    while s > 0u32 {
+        dm := u128_divmod_small(mag, 10u64)
+        if dm.r != 0u64 { break }
+        mag = dm.q
+        s = s - 1u32
+    }
+    return Ok(Decimal { hi: mag.hi, lo: mag.lo, scale: s, neg: d.neg })
+}
+
+// ---- Methods on Decimal ----
+
+impl Decimal {
+    // zero returns 0 with scale 0.
+    func zero() -> Decimal {
+        return Decimal { hi: 0u64, lo: 0u64, scale: 0u32, neg: false }
+    }
+
+    // one returns 1 with scale 0.
+    func one() -> Decimal {
+        return Decimal { hi: 0u64, lo: 1u64, scale: 0u32, neg: false }
+    }
+
+    func is_zero(view self) -> bool { return self.hi == 0u64 && self.lo == 0u64 }
+    func is_negative(view self) -> bool { return !self.is_zero() && self.neg }
+    func is_positive(view self) -> bool { return !self.is_zero() && !self.neg }
+
+    func signum(view self) -> i32 {
+        if self.is_zero() { return 0i32 }
+        if self.neg { return -1i32 }
+        return 1i32
+    }
+
+    func negate(view self) -> Decimal { return negate(self) }
+    func abs(view self) -> Decimal { return abs(self) }
+
+    func compare(view self, other: Decimal) -> i32 { return compare(self, other) }
+    func eq(view self, other: Decimal) -> bool { return compare(self, other) == 0i32 }
+    func lt(view self, other: Decimal) -> bool { return compare(self, other) < 0i32 }
+    func le(view self, other: Decimal) -> bool { return compare(self, other) <= 0i32 }
+    func gt(view self, other: Decimal) -> bool { return compare(self, other) > 0i32 }
+    func ge(view self, other: Decimal) -> bool { return compare(self, other) >= 0i32 }
+
+    func add(view self, other: Decimal) -> Result[Decimal, Error] { return add(self, other) }
+    func sub(view self, other: Decimal) -> Result[Decimal, Error] { return sub(self, other) }
+    func mul(view self, other: Decimal) -> Result[Decimal, Error] { return mul(self, other) }
+
+    func mul_rescaled(view self, other: Decimal, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+        return mul_rescaled(self, other, scale, mode)
+    }
+
+    func div(view self, other: Decimal, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+        return div(self, other, scale, mode)
+    }
+
+    func rescale(view self, scale: u32, mode: Rounding) -> Result[Decimal, Error] {
+        return rescale(self, scale, mode)
+    }
+
+    func normalize(view self) -> Result[Decimal, Error] { return normalize(self) }
+
+    // to_i64 rescales self to scale 0 using `mode` and converts to i64,
+    // returning Error.Overflow if the rounded integer lies outside i64 range.
+    func to_i64(view self, mode: Rounding) -> Result[i64, Error] {
+        r := rescale(self, 0u32, mode)?
+        if r.hi != 0u64 { return Err(Error.Overflow) }
+        if r.neg {
+            if r.lo > i64_min_mag_u64 { return Err(Error.Overflow) }
+            if r.lo == i64_min_mag_u64 { return Ok(-9223372036854775807i64 - 1i64) }
+            return Ok(0i64 - i64(r.lo))
+        }
+        if r.lo > i64_max_u64 { return Err(Error.Overflow) }
+        return Ok(i64(r.lo))
+    }
+
+    // to_u64 rescales self to scale 0 using `mode` and converts to u64,
+    // returning Error.Overflow if the rounded integer is negative or exceeds u64.
+    func to_u64(view self, mode: Rounding) -> Result[u64, Error] {
+        r := rescale(self, 0u32, mode)?
+        if r.neg || r.hi != 0u64 { return Err(Error.Overflow) }
+        return Ok(r.lo)
+    }
+}

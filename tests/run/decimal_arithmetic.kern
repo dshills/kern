@@ -1,0 +1,264 @@
+//! phase: 6
+//! expect: output decimal_arithmetic
+// std/decimal: exact comparison across mixed scales, checked add/sub/mul,
+// mul_rescaled across 256-bit intermediates, div with explicit scale and all
+// rounding modes (positive/negative ties, shift in -38..=76, >=2^127 divisors,
+// divide-by-zero, overflow), and rescale across all rounding modes.
+module t
+import "std/decimal"
+import "std/sort"
+
+func print_err(e: decimal.Error) {
+    match e {
+        Syntax => print_str("syntax")
+        Overflow => print_str("overflow")
+        InvalidScale => print_str("invalid_scale")
+        DivideByZero => print_str("div_zero")
+    }
+}
+
+func print_mode(m: decimal.Rounding) {
+    match m {
+        HalfEven => print_str("HalfEven")
+        HalfAwayFromZero => print_str("HalfAway")
+        HalfTowardZero => print_str("HalfToward")
+        TowardZero => print_str("TowardZero")
+        AwayFromZero => print_str("AwayZero")
+        Floor => print_str("Floor")
+        Ceiling => print_str("Ceiling")
+    }
+}
+
+func must_parse(s: view[]u8) -> decimal.Decimal {
+    match decimal.parse(s) {
+        Ok(d) => return d
+        Err(e) => trap()
+    }
+}
+
+func show_res(label: view[]u8, r: Result[decimal.Decimal, decimal.Error]) {
+    print_str(label)
+    print_str(" = ")
+    match r {
+        Ok(d) => {
+            print_str(decimal.format(d).as_view())
+            print_str(" (s=")
+            print_u64(u64(d.scale))
+            print_str(")")
+        }
+        Err(e) => {
+            print_str("ERR:")
+            print_err(e)
+        }
+    }
+    println()
+}
+
+func show_cmp(a_s: view[]u8, b_s: view[]u8) {
+    a := must_parse(a_s)
+    b := must_parse(b_s)
+    print_str("cmp ")
+    print_str(a_s)
+    print_str(" vs ")
+    print_str(b_s)
+    print_str(" = ")
+    print_i64(i64(decimal.compare(a, b)))
+    print_str(" eq=")
+    print_bool(a.eq(b))
+    print_str(" lt=")
+    print_bool(a.lt(b))
+    println()
+}
+
+func show_all_modes_rescale(s: view[]u8, target: u32) {
+    d := must_parse(s)
+    modes := [
+        decimal.Rounding.HalfEven,
+        decimal.Rounding.HalfAwayFromZero,
+        decimal.Rounding.HalfTowardZero,
+        decimal.Rounding.TowardZero,
+        decimal.Rounding.AwayFromZero,
+        decimal.Rounding.Floor,
+        decimal.Rounding.Ceiling
+    ]
+    print_str("rescale ")
+    print_str(s)
+    print_str(" -> s=")
+    print_u64(u64(target))
+    print_str(":")
+    for m in modes {
+        print_str(" ")
+        print_mode(m)
+        print_str("=")
+        match d.rescale(target, m) {
+            Ok(v) => print_str(decimal.format(v).as_view())
+            Err(e) => { print_str("ERR:"); print_err(e) }
+        }
+    }
+    println()
+}
+
+func show_all_modes_div(a_s: view[]u8, b_s: view[]u8, target: u32) {
+    a := must_parse(a_s)
+    b := must_parse(b_s)
+    modes := [
+        decimal.Rounding.HalfEven,
+        decimal.Rounding.HalfAwayFromZero,
+        decimal.Rounding.HalfTowardZero,
+        decimal.Rounding.TowardZero,
+        decimal.Rounding.AwayFromZero,
+        decimal.Rounding.Floor,
+        decimal.Rounding.Ceiling
+    ]
+    print_str("div ")
+    print_str(a_s)
+    print_str(" / ")
+    print_str(b_s)
+    print_str(" s=")
+    print_u64(u64(target))
+    print_str(":")
+    for m in modes {
+        print_str(" ")
+        print_mode(m)
+        print_str("=")
+        match a.div(b, target, m) {
+            Ok(v) => print_str(decimal.format(v).as_view())
+            Err(e) => { print_str("ERR:"); print_err(e) }
+        }
+    }
+    println()
+}
+
+func main() -> i32 {
+    print_str("-- comparison & sorting\n")
+    show_cmp("0", "0.00")
+    show_cmp("-0.0", "0.000")
+    show_cmp("1.2", "1.200")
+    show_cmp("-1.2", "-1.200")
+    show_cmp("-1.2", "1.2")
+    show_cmp("-0.001", "0.00")
+    show_cmp("0.001", "0.00")
+    show_cmp("1.2001", "1.2")
+    show_cmp("-1.2001", "-1.2")
+    show_cmp("340282366920938463463374607431768211455", "0.00000000000000000000000000000000000001")
+    show_cmp("-340282366920938463463374607431768211455", "-0.00000000000000000000000000000000000001")
+    show_cmp("1", "0.99999999999999999999999999999999999999")
+    show_cmp("1", "1.00000000000000000000000000000000000000")
+
+    var items: [6]decimal.Decimal = [
+        must_parse("1.20"),
+        must_parse("-0.5"),
+        must_parse("0.00"),
+        must_parse("-2.000"),
+        must_parse("1.2"),
+        must_parse("0.00000000000000000000000000000000000001")
+    ]
+    sort.by[decimal.Decimal](items[0usize:6usize], decimal.less)
+    print_str("sorted:")
+    for x in items {
+        print_str(" ")
+        print_str(decimal.format(x).as_view())
+    }
+    println()
+
+    print_str("-- add & sub (mixed scales, zeros, cancellation, overflow)\n")
+    show_res("1.2 + 3.45", must_parse("1.2").add(must_parse("3.45")))
+    show_res("1.25 + -1.2500", must_parse("1.25").add(must_parse("-1.2500")))
+    show_res("0 + 0.000", must_parse("0").add(must_parse("0.000")))
+    show_res("0.00 - 0", must_parse("0.00").sub(must_parse("0")))
+    show_res("-10.5 + 3.25", must_parse("-10.5").add(must_parse("3.25")))
+    show_res("-10.5 - -3.25", must_parse("-10.5").sub(must_parse("-3.25")))
+    // Opposite-sign cancellation near 2^128: naive u128 scaling of `a * 10` would overflow,
+    // but exact 256-bit alignment succeeds with 0.5!
+    show_res("cancel_256", must_parse("34028236692093846346337460743176821146").add(must_parse("-34028236692093846346337460743176821145.5")))
+    show_res("cancel_256_neg", must_parse("-34028236692093846346337460743176821146").add(must_parse("34028236692093846346337460743176821145.5")))
+    show_res("max + 1", decimal.max_value().add(decimal.Decimal.one()))
+    show_res("min - 1", decimal.min_value().sub(decimal.Decimal.one()))
+    show_res("max + 0.0", decimal.max_value().add(must_parse("0.0")))
+    show_res("max - max", decimal.max_value().sub(decimal.max_value()))
+
+    print_str("-- mul & mul_rescaled\n")
+    show_res("1.20 * 3.40", must_parse("1.20").mul(must_parse("3.40")))
+    show_res("-0.05 * -0.02", must_parse("-0.05").mul(must_parse("-0.02")))
+    show_res("-5 * 0.00", must_parse("-5").mul(must_parse("0.00")))
+    show_res("u64max * u64max", decimal.from_u64(18446744073709551615u64).mul(decimal.from_u64(18446744073709551615u64)))
+    show_res("2^64 * 2^64", must_parse("18446744073709551616").mul(must_parse("18446744073709551616")))
+    show_res("scale20 * scale20 exact", must_parse("1.00000000000000000000").mul(must_parse("1.00000000000000000000")))
+    show_res("scale20 * scale20 rescaled", must_parse("1.00000000000000000000").mul_rescaled(must_parse("1.00000000000000000000"), 4u32, decimal.Rounding.HalfEven))
+    show_res("mul_rescaled neg tie even", must_parse("-1.25").mul_rescaled(must_parse("2.0"), 0u32, decimal.Rounding.HalfEven))
+    show_res("mul_rescaled neg tie odd", must_parse("-1.75").mul_rescaled(must_parse("2.0"), 0u32, decimal.Rounding.HalfEven))
+    show_res("mul_rescaled sticky", must_parse("-1.25000000000000000001").mul_rescaled(must_parse("2.0"), 0u32, decimal.Rounding.HalfEven))
+    show_res("mul_rescaled 256->128", must_parse("100000000000000000000.000000000000000000").mul_rescaled(must_parse("1000000000000000000.000000000000000000"), 0u32, decimal.Rounding.HalfEven))
+
+    print_str("-- rescale (ties, negative ties, sticky, zero, overflow)\n")
+    show_all_modes_rescale("0.5", 0u32)
+    show_all_modes_rescale("1.5", 0u32)
+    show_all_modes_rescale("2.5", 0u32)
+    show_all_modes_rescale("3.5", 0u32)
+    show_all_modes_rescale("-0.5", 0u32)
+    show_all_modes_rescale("-1.5", 0u32)
+    show_all_modes_rescale("-2.5", 0u32)
+    show_all_modes_rescale("-3.5", 0u32)
+    show_all_modes_rescale("2.50000000000000000001", 0u32)
+    show_all_modes_rescale("-2.50000000000000000001", 0u32)
+    show_all_modes_rescale("-0.004", 2u32)
+    show_all_modes_rescale("-0.05", 1u32)
+    show_all_modes_rescale("-0.15", 1u32)
+    show_all_modes_rescale("-0.25", 1u32)
+    show_all_modes_rescale("1.200", 1u32)
+    show_res("upscale 1.2 -> 5", must_parse("1.2").rescale(5u32, decimal.Rounding.HalfEven))
+    show_res("upscale max -> 1", decimal.max_value().rescale(1u32, decimal.Rounding.HalfEven))
+    show_res("rescale invalid scale", must_parse("1.2").rescale(39u32, decimal.Rounding.HalfEven))
+
+    print_str("-- div (shifts, ties, negative ties, >=2^127 divisors, div0, overflow)\n")
+    show_all_modes_div("5", "2", 0u32)
+    show_all_modes_div("-5", "2", 0u32)
+    show_all_modes_div("7", "2", 0u32)
+    show_all_modes_div("-7", "2", 0u32)
+    show_all_modes_div("-1", "2", 0u32)
+    show_all_modes_div("1", "-2", 0u32)
+    show_all_modes_div("-1", "-2", 0u32)
+    show_all_modes_div("1", "3", 6u32)
+    show_all_modes_div("-1", "3", 6u32)
+    // shift < 0 with rem_q == half_p and r0 == 0 vs r0 > 0:
+    // 25.0 / 1 -> shift = -1, exact 2.5
+    show_all_modes_div("25.0", "1", 0u32)
+    // 25.000001 / 1 -> shift = -6, 25 / 1 = 25? Wait: 2.500001 / 1 at scale 0 (shift = -6)
+    show_all_modes_div("2.500001", "1", 0u32)
+    show_all_modes_div("-2.500001", "1", 0u32)
+    // 500001 / 200000 with a.scale=1, b.scale=0, target=0 => (50000.1 / 200000) -> 0.2500005;
+    // Better: 500001.0 / 20000 -> (500001/20000) = 25.00005;
+    // Even better: 500001.0 / 200000 = 2.500005 (q0 = 25, r0 = 1, rem_q = 5 == half_p, r0 > 0 => GreaterHalf!)
+    show_all_modes_div("500001.0", "200000", 0u32)
+    show_all_modes_div("-500001.0", "200000", 0u32)
+    // Exact tie at shift < 0: 500000.0 / 200000 = 2.5 (q0 = 25, r0 = 0, rem_q = 5 == half_p, r0 == 0 => Half!)
+    show_all_modes_div("500000.0", "200000", 0u32)
+    show_all_modes_div("-500000.0", "200000", 0u32)
+    // Large divisor >= 2^127 (tests 128-bit division carry bit!):
+    // (2^128 - 1) / (2^127 + 1) = 1.999999...
+    show_all_modes_div("340282366920938463463374607431768211455", "170141183460469231731687303715884105729", 6u32)
+    // Exact ratio with >= 2^127 divisor: (2^128 - 2) / (2^127 - 1) = 2
+    show_res("2*(2^127-1)/(2^127-1)", must_parse("340282366920938463463374607431768211454").div(must_parse("170141183460469231731687303715884105727"), 2u32, decimal.Rounding.HalfEven))
+    // Large positive shift (shift = 76: a.scale=0, b.scale=38, target=38):
+    // 1 / 1.000...000 (scale 38) -> wait: 0.000...001 is scale 38!
+    // 1 / (1e-38) = 1e38 at scale 0 (shift = 38):
+    show_res("1 / 1e-38 (s=0)", must_parse("1").div(must_parse("0.00000000000000000000000000000000000001"), 0u32, decimal.Rounding.HalfEven))
+    // 1 / 3 at max scale 38:
+    show_res("1 / 3 (s=38)", must_parse("1").div(must_parse("3"), 38u32, decimal.Rounding.HalfEven))
+    show_res("2 / 3 (s=38)", must_parse("2").div(must_parse("3"), 38u32, decimal.Rounding.HalfEven))
+    // Max shift 76: 1 / (10^38 * 10^-38) = 1 / 1.000...000 (s=38) at target s=38 => 1.000...000 (s=38)!
+    show_res("shift76 1/1e0", must_parse("1").div(must_parse("1.00000000000000000000000000000000000000"), 38u32, decimal.Rounding.HalfEven))
+    // Zero dividend & divide by zero & overflow:
+    show_res("0 / 7 (s=3)", must_parse("0").div(must_parse("7"), 3u32, decimal.Rounding.HalfEven))
+    show_res("0 / -7 (s=3)", must_parse("0").div(must_parse("-7"), 3u32, decimal.Rounding.HalfEven))
+    show_res("1 / 0", must_parse("1").div(must_parse("0"), 2u32, decimal.Rounding.HalfEven))
+    show_res("0 / 0", must_parse("0").div(must_parse("0.00"), 2u32, decimal.Rounding.HalfEven))
+    show_res("max / 0.1 (s=0)", decimal.max_value().div(must_parse("0.1"), 0u32, decimal.Rounding.TowardZero))
+    // Rounding-induced overflow at 2^128 - 1:
+    // 238197656844656924424362225202237748019 / 0.7 = (2^128 - 1) + 5/7.
+    // TowardZero / Floor (positive) succeed with 2^128 - 1; rounding up overflows!
+    show_all_modes_div("238197656844656924424362225202237748019", "0.7", 0u32)
+    show_all_modes_div("-238197656844656924424362225202237748019", "0.7", 0u32)
+    show_res("div invalid scale", must_parse("1").div(must_parse("2"), 39u32, decimal.Rounding.HalfEven))
+    return 0i32
+}
