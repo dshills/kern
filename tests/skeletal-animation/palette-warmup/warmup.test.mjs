@@ -195,6 +195,22 @@ test('Wildlife compiles nothing more after warmup on hardware',{timeout:180000},
       return route.fulfill({contentType:'text/javascript',body:readFileSync(join(examples,path))});
     });
     await page.goto('https://warmup.test/');
+    const selected = await page.evaluate(async ({backend,wasm})=>{
+      const {selectWildlife} = await import('/web-graphics/direct/wildlife-selection.mjs');
+      const {palettePlayer} = await import('/web-graphics/direct/palette-player.mjs');
+      const choice = await selectWildlife({
+        target:'wasm32',rigLow:21319492,rigHigh:0,cpu:new Uint8Array(),palette:Uint8Array.from(wasm),
+      },{profile:'PAL1',mode:backend});
+      if (!choice.profile) throw choice.reason;
+      const player = palettePlayer(choice.bytes,choice.renderer,{shadow:true});
+      try {
+        const {width,height} = choice.canvas;
+        await player.step({width,height});
+        await player.step({width,height,delta:1/60});
+        return [choice.renderer.backend,player.phase];
+      } finally { player.dispose(); }
+    },{backend,wasm});
+    assert.deepEqual(selected,[backend,'ready']);
     const {cold,warm,warmup,...result} = await page.evaluate(compare,{backend,wasm});
     t.diagnostic(JSON.stringify({...result,warmup:{...warmup,resources:warmup.resources.length},
       coldCompiled:cold.map(r => r.compiled),warmCompiled:warm.map(r => r.compiled),colors:warm.map(r => r.colors)}));

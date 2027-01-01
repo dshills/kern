@@ -31,6 +31,12 @@ export async function createRenderer(mode = 'auto', makeCanvas = () => document.
   try {
     return await open(webgpu);
   } catch (fallback) {
-    return {...await open(webgl2),fallback};
+    try {
+      return {...await open(webgl2),fallback};
+    } catch (error) {
+      if (profile !== 'PAL1') throw error;
+      throw new AggregateError([fallback,error],
+        'PAL1 qualification failed on WebGPU ('+fallback.message+') and WebGL 2 ('+error.message+')');
+    }
   }
 }
