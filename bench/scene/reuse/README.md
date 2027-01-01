@@ -219,6 +219,30 @@ and a duplicate comparison. All 48 blocks favored on-demand boxes in
 20-frame bursts. Individual display-paced frames were too noisy to estimate
 the total savings. Querying a box after every edit brings back the scan.
 
+### Metropolis with the Kern wasm32 producer
+
+The [Metropolis run](metropolis-bounds-m4-pro.csv) compared both box policies
+with the same Wasm module at 1× speed. Six car batches updated 6,144 instances
+every running frame. On simulation ticks three signal batches brought that
+to 7,296. Both paths sustained 60 Hz on the M4 Pro in headless Chrome 159.
+
+| Backend | Apply savings in bursts | Host CPU savings at 60 Hz | Faster paced pairs |
+|---|---:|---:|---:|
+| WebGPU | 0.534 ms | 0.552 ms | 27/30 |
+| WebGL 2 | 0.532 ms | 0.530 ms | 30/30 |
+
+Each CSV row contains means for two blocks per policy in alternating
+order. Across three launches per backend, all 72 burst pairs per backend
+favored on-demand boxes for apply. Savings are medians of paired differences.
+Host CPU includes the Wasm step, updates and render submission. GPU time
+was outside the measurement.
+
+Of 20 camera and simulation views per backend, all WebGL 2 images and 19
+WebGPU images matched exactly. Two pixels differed by one level out of 255
+in the remaining WebGPU view, within the variation seen on repeat renders.
+Simulation digests, draw counts, spheres, final boxes and picks matched.
+The pick grid covered 360 points in each of 15 views per backend.
+
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.
