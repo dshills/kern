@@ -14,12 +14,12 @@ const fleet = [60,61,62,63,64,65];
 const signals = [70,71,72];
 const barriers = [91,92,93];
 
-function checkUpdates(tx, before, after, frame) {
+function checkUpdates(tx, before, after, frame, pinned) {
   assert.ok(tx.bytes <= 512*1024, 'ordinary frame exceeds 512 KiB');
   const moved = after.tick !== before.tick;
   const expected = new Set();
-  let current = moved || frame.delta > 0;
-  if (moved || frame.delta > 0) for (const id of fleet) expected.add(id);
+  let current = moved || (!pinned && frame.delta > 0);
+  if (current) for (const id of fleet) expected.add(id);
   if (moved) for (const id of signals) expected.add(id);
   if (before.overlay !== after.overlay || (moved && after.overlay)) expected.add(90);
   if (before.closed !== after.closed || before.selected !== after.selected) {
@@ -143,11 +143,11 @@ function replay(binary, target, name) {
     assert.equal(objects.get(id).matrices.length/16,id < 64 ? 512 : 2048);
   }
   let peak = 0;
-  function update(frame = {}) {
+  function update(frame = {}, pinned = false) {
     const before = session.summary;
     const tx = session.step({...viewport,...frame});
     tx.commit();
-    checkUpdates(tx,before,session.summary,frame);
+    checkUpdates(tx,before,session.summary,frame,pinned);
     assert.equal(session.registry.objects.size,size);
     assert.equal(session.registry.retainedBytes,retainedBytes);
     assert.equal(session.summary.cars,2048);
@@ -216,7 +216,9 @@ function replay(binary, target, name) {
         command(5,speed);
         // Exercise manual steps, fractional animation, and normal playback.
         command(7,0);
-        for (let i=0; i<2; i++) update({delta:0.05/speed});
+        const stepped = session.summary;
+        assert.deepEqual(update({delta:0.05/speed},true),stepped);
+        assert.equal(update({delta:0.05/speed}).tick,stepped.tick+1);
         while (session.summary.tick < row.tick) {
           const old = session.summary.tick;
           const ticks = quick ? Math.min(speed,row.tick-old) : 1;
@@ -244,6 +246,20 @@ for (const width of target ? [target] : ['wasm32','wasm64']) {
   }
   const file = width==='wasm64' ? 'metropolis64.wasm' : 'metropolis.wasm';
   const binary = new WebAssembly.Module(readFileSync(new URL(file,output)));
+  // Setup holds the first pose until the first tick. Check that normal
+  // interpolation resumes even on frames where the tick stays the same.
+  const startup = openScene(binary,{target:width,profile:'MET1',seed:42});
+  try {
+    startup.step(viewport).commit();
+    for (let i=1; i<=8; i++) {
+      const before = startup.summary;
+      const frame = {...viewport,delta:1/60};
+      const tx = startup.step(frame);
+      tx.commit();
+      assert.equal(startup.summary.tick,Math.floor(i/6));
+      checkUpdates(tx,before,startup.summary,frame,i<6);
+    }
+  } finally { startup.dispose(); }
   if (!quick) replay(binary,width,'control');
   replay(binary,width,'intervention');
 }

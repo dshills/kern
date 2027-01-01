@@ -73,6 +73,7 @@ func snapshot(city: view[traffic.City], info: edit[transport.Summary]) {
 
 func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[App]]) -> Result[(),scene.Error] {
     before := st.Summary
+    previousAlpha := st.App.alpha
     input(st,f)
     if f.setup {
         skyline.Setup(s,st.Summary.Seed,st.App.district)?
@@ -97,7 +98,8 @@ func draw(s: edit[scene.Writer], f: view[scene.Frame], st: edit[transport.State[
     }
     snapshot(st.App.city,st.Summary)
     if before.Tick/10u32 != st.Summary.Tick/10u32 { skyline.Lighting(s,st.Summary.Tick)? }
-    if f.setup || f.delta > 0.0f32 || step {
+    // A pinned pose can accumulate time without changing the displayed frame.
+    if f.setup || before.Tick != st.Summary.Tick || previousAlpha != st.App.alpha {
         skyline.Current(s,st.App.city.Tick,st.App.alpha)?
         vehicles(s,st.App.city,st.App.alpha,f.setup,st.App.poses)?
     }
