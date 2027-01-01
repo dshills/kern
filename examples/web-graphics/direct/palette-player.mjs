@@ -39,6 +39,9 @@ export function palettePlayer(bytes, renderer, {shadow = false} = {}) {
       if (phase === 'disposed') throw Error('Disposed PAL1 player');
       if (!ticket || typeof ticket.submit !== 'function' || typeof ticket.discard !== 'function')
         throw Error('Invalid PAL1 preparation');
+      // Awaiting prepare gives other tasks a chance to invalidate the ticket.
+      // Keep the final check and publication in one synchronous turn.
+      ticket.validate();
       stage?.commit();
       committed = true;
       phase = 'submitting';

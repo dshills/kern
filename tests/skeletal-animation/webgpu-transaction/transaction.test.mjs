@@ -63,6 +63,13 @@ async function exercise([setup,single,probe]) {
   const create = () => createRenderer(canvas,{profile:'PAL1'});
   const renderer = await create();
   check(!device.adapterInfo.isFallbackAdapter,'hardware WebGPU required');
+  const resized = await renderer.prepare(rest);
+  canvas.width++;
+  await rejects(()=>resized.validate(),/resized/);
+  await rejects(()=>resized.submit(),/resized/);
+  canvas.width--;
+  passes = 0;
+  depths.length = writes.length = 0;
   const first = await renderer.prepare(rest);
   check(!acquisitions && !submits && passes === 1,'prepare touched canvas or submitted');
   const presented = first.submit();

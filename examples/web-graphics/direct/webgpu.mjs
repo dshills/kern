@@ -561,14 +561,19 @@ export async function createRenderer(canvas, {profile} = {}) {
         discard();
         throw error;
       }
-      return {discard,async submit() {
+      function validate() {
         if (failure) throw failure;
         if (!pending) throw Error('WebGPU frame already consumed');
+        if (owners.get(context) !== device) throw Error('WebGPU canvas ownership changed');
+        if (state.output.width !== canvas.width || state.output.height !== canvas.height)
+          throw Error('WebGPU canvas resized after prepare');
+      }
+      return {discard,validate,async submit() {
+        try { validate(); } catch (error) { discard(); throw error; }
         pending = false;
         try {
           await checked(() => {
             const {width,height} = state.output;
-            if (width !== canvas.width || height !== canvas.height) throw Error('WebGPU canvas resized after prepare');
             const encoder = device.createCommandEncoder();
             encoder.copyTextureToTexture({texture:state.output},{texture:context.getCurrentTexture()},[width,height]);
             device.queue.submit([commands,encoder.finish()]);

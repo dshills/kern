@@ -607,11 +607,15 @@ export async function createRenderer(canvas) {
     }
     // Tickets retain only a token, even after a large frame is retired.
     const token = pending.token = Symbol();
+    function validate() {
+      ensureAlive();
+      if (pending?.token !== token) throw Error('Stale WebGL 2 frame');
+    }
     return {
+      validate,
       discard() { if (pending?.token === token) discard(); },
       async submit() {
-        if (failure) throw failure;
-        if (pending?.token !== token) throw Error('Stale WebGL 2 frame');
+        validate();
         attempt(publish);
       },
     };

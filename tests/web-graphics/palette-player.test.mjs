@@ -10,7 +10,7 @@ function device(backend) {
     async prepare(frame) {
       this.frames.push(frame);
       await this.alloc?.();
-      return {submit:async()=>this.send?.(), discard:()=>this.discarded++};
+      return {validate:()=>this.validate?.(), submit:async()=>this.send?.(), discard:()=>this.discarded++};
     }};
 }
 for (const backend of ['webgpu','webgl2']) {
@@ -49,6 +49,17 @@ for (const backend of ['webgpu','webgl2']) {
     assert.notEqual(gpu.frames[0].draws[0].palette,gpu.frames[1].draws[0].palette);
     assert.equal(other.frames[0].draws[0].palette,gpu.frames[1].draws[0].palette);
     assert.equal(player.phase,'ready');
+  });
+  test(backend+' invalidation before commit discards the ticket and stops playback',async t=>{
+    const gpu = device(backend), player = palettePlayer(paletteProbe,gpu);
+    t.after(()=>player.dispose());
+    await player.step(input);
+    gpu.validate = ()=>{ throw Error('stale'); };
+    await assert.rejects(player.step({...input,pick:{id:12}}),/stale/);
+    assert.equal(player.phase,'stopped');
+    assert.equal(gpu.discarded,1);
+    assert.equal(gpu.disposed,1);
+    assert.throws(()=>player.recover(device(backend)),/Cannot recover/);
   });
   test(backend+' disposal cancels a pending preparation',async()=>{
     const gpu = device(backend), player = palettePlayer(paletteProbe,gpu);
