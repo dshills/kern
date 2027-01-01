@@ -132,6 +132,7 @@ const ease = (a, b, d) => {
 };
 const reachOf = (d) => (swell.reduce((sum, [a, b, k]) => sum + k * ease(a, b, d), 0) * heave) / 2;
 
+const poolLevel = Number(film.match(/const poolLevel = ([\d.]+);/)[1]);
 const sheet = first.find((r) => r.op === 2 && r.id === 94);
 const sheetRows = 33,
   sheetColumns = 257;
@@ -146,14 +147,15 @@ const sheetPoint = (i, j) => {
 };
 for (let i = 0; i < sheetColumns; i++) {
   const column = Array.from({length: sheetRows}, (_, j) => sheetPoint(i, j));
-  // The horizontal footprint stays fixed and both edges stay submerged.
+  // The horizontal footprint stays fixed. The upstream edge stays under the
+  // pool and the other edge under the river.
   assert.ok(Math.abs(column[0].x - 82 - i * (99 / 256)) < 0.001, 'Spillway column');
-  for (const [end, d] of [
-    [column[0], -3.6],
-    [column.at(-1), 12.6],
+  for (const [end, d, level] of [
+    [column[0], -3.6, poolLevel],
+    [column.at(-1), 12.6, 0],
   ]) {
     assert.ok(Math.abs(end.d - d) < 0.001, 'Spillway footprint');
-    assert.ok(end.y + Math.abs(reachOf(end.d)) < -0.1, 'Spillway edge above the river');
+    assert.ok(end.y + Math.abs(reachOf(end.d)) < level - 0.1, 'Spillway edge above the water');
   }
   for (const [j, p] of column.entries()) {
     assert.ok(Math.abs(Math.hypot(...p.normal) - 1) < 0.001 && p.normal[1] > 0, 'Spillway normal');
@@ -161,9 +163,9 @@ for (let i = 0; i < sheetColumns; i++) {
     if (!j) continue;
     const q = column[j - 1];
     assert.ok(p.z > q.z, 'Folded spillway');
-    // A cliff inside the sheet was the old defect. Only the approach is steep.
+    // A cliff was the old defect, first inside the sheet and then upstream.
     const grade = (p.y - q.y) / (p.z - q.z);
-    assert.ok(grade < 3.2 && grade > -1.1, 'Spillway discontinuity at ' + p.d);
+    assert.ok(grade < 0.6 && grade > -1.1, 'Spillway discontinuity at ' + p.d);
     if (i === 0 || i === sheetColumns - 1) continue;
     // Integrating the slopes from the normals must reproduce the surface.
     const slope = (v) => -v.normal[2] / v.normal[1];
@@ -204,6 +206,86 @@ for (const m of damCrest)
       assert.ok(water - at(1) > 0.08, 'Dam crest through the spillway at ' + at(0) + ',' + at(2));
     }
 assert.ok(covered > 10000);
+// The pool above the dam. Every edge has to end inside something solid, or
+// the raised water shows as a floating sheet beside the lower river.
+const poolMesh = first.find((r) => r.op === 2 && r.id === 93);
+const poolRows = 27,
+  poolColumns = 129;
+assert.equal(first.find((r) => r.op === 4 && r.id === 92).material, 5);
+assert.equal(poolMesh.vertices.length, poolRows * poolColumns * 6);
+const poolPoint = (i, j) =>
+  new Vector3(...poolMesh.vertices.subarray((i * poolRows + j) * 6, (i * poolRows + j) * 6 + 3));
+const grow = (m, by) => {
+  const box = unitBox(new Matrix4().fromArray(m));
+  box.halfSize.addScalar(by);
+  return box;
+};
+const deck = first
+  .filter((r) => r.op === 5 && r.parent === 77 && r.geometry === 1 && r.material === 16)
+  .map((r) => r.matrices.subarray(0, 16))
+  .find((m) => m[0] > 300);
+const {translation: deckAt, rotation: deckTurn} = first.find((r) => r.op === 6 && r.id === 77);
+const toDeck = new Matrix4()
+  .compose(new Vector3(...deckAt), new Quaternion(...deckTurn), new Vector3(1, 1, 1))
+  .invert();
+for (let i = 0; i < poolColumns; i++) {
+  assert.ok(poolPoint(i, 0).y < -0.03, 'Upstream edge of the pool above the river');
+  for (let j = 0; j < poolRows; j++) {
+    const p = poolPoint(i, j);
+    assert.ok(j === 0 || p.y >= poolPoint(i, j - 1).y, 'Pool falls toward the dam');
+    if (Math.abs(p.y - poolLevel) < 1e-4) continue;
+    // Only the taper leaves the pool level, all of it beneath I-235.
+    const q = p.applyMatrix4(toDeck);
+    assert.ok(Math.abs(q.x) < deck[0] / 2 && Math.abs(q.z) < deck[10] / 2, 'Exposed end of the pool');
+  }
+}
+for (let k = 0; k < poolMesh.indices.length; k += 3) {
+  const [a, b, c] = Array.from(poolMesh.indices.subarray(k, k + 3), (v) =>
+    poolPoint(Math.floor(v / poolRows), v % poolRows),
+  );
+  assert.ok(b.sub(a).cross(c.sub(a)).y > 1e-3, 'Folded or inverted pool triangle');
+}
+const wallBoxes = boxes(0, 16).filter((m) => Math.abs(m[13] - 0.45) < 0.01 && Math.abs(m[5] - 4.3) < 0.01);
+assert.equal(wallBoxes.length, 26 + 35);
+const walls = wallBoxes.map((m) => grow(m, 0));
+const returns = [...boxes(0, 16), ...boxes(0, 15)]
+  .filter((m) => Math.abs(m[13] - 0.9) < 0.01 && Math.abs(m[5] - 3.2) < 0.01)
+  .map((m) => grow(m, 0));
+assert.equal(returns.length, 2);
+const inside = (solids, p) => solids.some((box) => box.containsPoint(p));
+// Check between the vertices as well, where a chord can cut a bend.
+const along = (a, b) => [0, 0.25, 0.5, 0.75, 1].map((f) => a.clone().lerp(b, f));
+for (let j = 1; j < poolRows; j++)
+  for (const i of [0, poolColumns - 1])
+    for (const p of along(poolPoint(i, j - 1), poolPoint(i, j)))
+      assert.ok(inside(walls, p), 'Pool outside the bank at ' + p.toArray());
+let joined = 0;
+for (let i = 1; i < poolColumns; i++)
+  for (const p of along(poolPoint(i - 1, poolRows - 1), poolPoint(i, poolRows - 1))) {
+    if (inside([...walls, ...returns], p)) continue;
+    assert.ok(sheetHeight(p.x, p.z) > p.y + 0.01, 'Pool edge above the spillway at ' + p.toArray());
+    joined++;
+  }
+assert.ok(joined > 400);
+const spansInFilm = Function('return ' + film.match(/const damSpans = (\[[^;]*\]);/)[1])();
+for (let x = 60; x < 181; x += 0.5) {
+  const z = spansInFilm.reduce((z, [a, w, k]) => z - Math.min(w, Math.max(0, x - a)) * k, -443);
+  assert.ok(Math.abs(z - (x < 82 ? -443 : damAt(x))) < 1e-9, 'Dam line in the shader');
+}
+// Every route has to stay above the raised water, as it does over the river.
+const shores = [0, poolColumns - 1].map((i) => Array.from({length: poolRows}, (_, j) => poolPoint(i, j)));
+let poolSamples = 0;
+function checkPool([x, y, z]) {
+  if (z < -748 || z > damAt(Math.max(82, x))) return;
+  const [west, east] = shores.map((line) => {
+    const j = Math.max(1, line.findIndex((p) => p.z >= z));
+    const [a, b] = [line[j - 1], line[j]];
+    return a.x + ((b.x - a.x) * (z - a.z)) / (b.z - a.z);
+  });
+  if (x < west || x > east) return;
+  poolSamples++;
+  assert.ok(y > poolLevel + 1.5, 'Camera too close to the pool: ' + [x, y, z]);
+}
 const arena = first.filter((r) => r.op === 5 && r.parent === 34);
 assert.deepEqual(
   arena.map((r) => [r.material, r.matrices.length / 16]),
@@ -654,6 +736,7 @@ for (let n = 1; n <= 2880; n++) {
   if (t >= 13.125 && t <= 20.625) checkWalkers(records, t);
   if (t < 60) checkTraffic(records, pose.eye, t);
   const [x, y, z] = pose.eye;
+  checkPool(pose.eye);
   const distance = Math.hypot(...pose.eye.map((v, i) => v - previous.eye[i]));
   const cut = t === 30 || t === 50.625 || t === 60;
   assert.ok(cut ? distance > 100 : distance < 2, 'Travel at ' + t + ' was ' + distance);
@@ -676,6 +759,7 @@ for (let n = 1; n <= 2880; n++) {
 }
 assert.ok(stepsTaken.every((n) => n >= 6));
 assert.equal(passages.size, 3);
+assert.ok(poolSamples > 200);
 assert.deepEqual(previous, camera(first));
 for (const continuous of [false, true]) {
   const start = camera(step({pointer: [-3, continuous ? 1 : 2]}));
@@ -684,6 +768,7 @@ for (const continuous of [false, true]) {
     const next = step({pointer: [n / 10, 0]});
     assert.ok(next.every((r) => [6, 9, 12].includes(r.op)));
     const pose = camera(next);
+    checkPool(pose.eye);
     const distance = Math.hypot(...pose.eye.map((x, i) => x - prev.eye[i]));
     assert.ok(
       pose.eye[1] > (continuous ? 30 : 12) && pose.eye[1] < (continuous ? 210 : 270),
@@ -822,6 +907,25 @@ await withBrowser(async (browser, modes) => {
       assert.equal(await page.locator('#chapter').textContent(), '801 Grand');
       await page.waitForTimeout(350);
       await page.screenshot({path: new URL('facade-' + mode + '.png', dir).pathname});
+      await page.locator('#seek').evaluate((el) => {
+        el.value = '35.8';
+        el.dispatchEvent(new Event('input'));
+      });
+      assert.equal(await page.locator('#chapter').textContent(), 'Des Moines River');
+      await page.waitForTimeout(350);
+      const pool = await page.screenshot({path: new URL('pool-' + mode + '.png', dir).pathname});
+      // The back of the dam used to stand out of the river here as a dark band.
+      const darkest = await page.evaluate(async (base64) => {
+        const image = new Image();
+        image.src = 'data:image/png;base64,' + base64;
+        await image.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(image, 560, 400, 200, 50, 0, 0, 1, 10);
+        const {data} = ctx.getImageData(0, 0, 1, 10);
+        return Math.min(...Array.from({length: 10}, (_, i) => data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2]));
+      }, pool.toString('base64'));
+      console.log('darkest row across the dam', darkest);
+      assert.ok(darkest > 240, 'Dark wall above the dam');
       await page.locator('#seek').evaluate((el) => {
         el.value = '55';
         el.dispatchEvent(new Event('input'));

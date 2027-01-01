@@ -1558,6 +1558,23 @@ function architecture(view, grain, sky) {
   }
 }
 
+// Spans of the Center Street Dam, west to east: start, width and northward
+// slope. Same aerial control points as damZ in main.kern.
+const damSpans = [
+  [82, 16, 11 / 16],
+  [98, 17, 7 / 17],
+  [115, 30, 4 / 30],
+  [145, 36, 1 / 9],
+];
+// Height of the pool above the dam, as in main.kern. The river below is at 0.
+const poolLevel = 1.18;
+// There is one mirror for both levels. Use the level under the camera and
+// change over just before the crest, where the spillway fills the view.
+function mirrorLevel({x, z}) {
+  const d = damSpans.reduce((d, [a, w, k]) => d + T.MathUtils.clamp(x - a, 0, w) * k, z + 443);
+  return poolLevel * (1 - T.MathUtils.smoothstep(d, -16, -2));
+}
+
 function river(view, grain) {
   const mirror = reflector({resolutionScale: 0.77, bounces: false});
   mirror.target.rotation.x = -Math.PI / 2;
@@ -1574,12 +1591,8 @@ function river(view, grain) {
   const fresnel = cos.oneMinus().pow(3).mul(0.64).add(0.18);
   const body = vec3(0.027, 0.061, 0.064).mul(waves.x.mul(0.48).add(0.94));
   // Whitewater immediately downstream from the Center Street spillway.
-  // Same aerial control points as damZ in main.kern.
-  const damDistance = (at) => at.y.add(443)
-    .add(at.x.sub(82).clamp(0, 16).mul(11 / 16))
-    .add(at.x.sub(98).clamp(0, 17).mul(7 / 17))
-    .add(at.x.sub(115).clamp(0, 30).mul(4 / 30))
-    .add(at.x.sub(145).clamp(0, 36).div(9));
+  const damDistance = (at) =>
+    damSpans.reduce((d, [a, w, k]) => d.add(at.x.sub(a).clamp(0, w).mul(k)), at.y.add(443));
   const crest = damDistance(p).add(wind.x.mul(2.2));
   const foam = smoothstep(-2.2, 0.5, crest)
     .mul(smoothstep(1, 21, crest).oneMinus())
@@ -1597,7 +1610,7 @@ function river(view, grain) {
     .add(mirror.rgb.mul(fresnel.mul(0.76)))
     .add(foam.mul(churn.add(0.52)).mul(vec3(1, 1.08, 1.11)))
     .add(vec3(1, 0.675, 0.371).mul(caustic));
-  view.get(6).material = water;
+  view.get(6).material = view.get(92).material = water;
   const surge = new T.MeshStandardNodeMaterial();
   const run = texture(grain, vec2(p.x.mul(0.006), crest.sub(time.mul(2.5)).mul(0.003))).r;
   const fizz = texture(grain, p.mul(0.017).add(vec2(0, time.mul(-0.026)))).g;
@@ -1631,6 +1644,7 @@ function river(view, grain) {
   const facing = varying(normalLocal.sub(tilt.mul(normalLocal.y)).normalize());
   surge.normalNode = transformNormalToView(facing).normalize();
   view.get(95).material = surge;
+  return mirror.target;
 }
 
 function lighting(view, renderer, sky) {
@@ -1681,7 +1695,7 @@ function lighting(view, renderer, sky) {
   sun.shadow.autoUpdate = false;
   sun.shadow.needsUpdate = true;
   scene.traverse((node) => {
-    if (node.isMesh && node !== view.get(6)) {
+    if (node.isMesh && node !== view.get(6) && node !== view.get(92)) {
       node.receiveShadow = true;
       node.castShadow = true;
     }
@@ -1776,7 +1790,7 @@ async function start() {
   streetFurniture(view, grain);
   architecture(view, grain, sky);
   pedestrians(view, grain);
-  river(view, grain);
+  const waterline = river(view, grain);
   lighting(view, renderer, sky);
   const pipeline = new T.RenderPipeline(renderer);
   const scenePass = pass(scene, camera);
@@ -1793,7 +1807,10 @@ async function start() {
   const exposed = color.rgb.mul(occlusion).add(glare.rgb).mul(vignette);
   const film = exposed.mul(vec3(1.04, 1, 0.935)).add(vec3(0.003, 0.004, 0.007));
   pipeline.outputNode = vec4(film, 1);
-  const draw = () => pipeline.render();
+  const draw = () => {
+    waterline.position.y = mirrorLevel(camera.position);
+    pipeline.render();
+  };
   const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
   $('end').textContent = clock(duration);
   function sync() {

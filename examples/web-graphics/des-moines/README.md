@@ -64,6 +64,9 @@ and checks street trees for clearance over vehicles and beside storefronts.
 Across the city it matches trunks to the original canopy returns and terrain,
 checks that discarded peaks overlap taller or equal crowns and verifies
 that the bank plantings follow the slope beside the pedestrian bridge.
+It checks that the pool above the Center Street Dam ends inside the bank
+walls, the concrete return or the spillway, that its taper stays under I-235
+and that every route clears the raised water.
 For the Capitol it checks the trunks against the rendered ground artwork,
 tests the spacing of neighboring crowns and verifies tree heights against
 the terrain. It samples both older routes ten times per second and verifies
@@ -74,7 +77,7 @@ clearance, open transfer aisles and tire contact against the original
 terrain triangles. Along Grand Avenue it verifies door setbacks and both
 sides of the skywalk. At 801 Grand it checks window counts by floor and
 sill projections on all four sides. It captures the skyline, street,
-tower close-up, Capitol and east lots
+tower close-up, dam, Capitol and east lots
 after seeking. It exercises the standalone page offline
 in Chrome, including score playback, muting, picking, scrubbing, resizing and both forced renderers.
 Pass `-- auto webgl2` to select modes on a machine without WebGPU.
@@ -101,8 +104,12 @@ a staging copy before compilation.
 Three.js scene view and shades the façades, grass, water, glass and sky.
 The fourth aerial band distinguishes vegetation from pavement. The river
 reflects the city through a moving ripple field. The spillway has a
-separate raised mesh that stays clear of the dam crest as it moves. Contact shadows, height-dependent haze and a
-subtle bloom pass tie the layers together.
+separate raised mesh that stays clear of the dam crest as it moves. Above
+the dam a second water surface sits 1.18 m over the datum, between the bank
+walls. It slopes back to the river beneath the I-235 deck, where the change
+in level is out of sight. Both levels share one material and one mirror,
+which follows the level of the water under the camera. Contact shadows,
+height-dependent haze and a subtle bloom pass tie the layers together.
 
 The camera interpolates position, heading, pitch, bank and field of view
 between timed keys in each shot. The page applies the bank after the

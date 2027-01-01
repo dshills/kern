@@ -748,6 +748,7 @@ func trees(s: edit[scene.Writer], data: view[]u8, heights: view[]u8) -> Result[(
     for stem in [[-6.8f32, 88.2f32, 25.9f32], [8.9f32, 96.6f32, 22.3f32], [-7.8f32, 100.0f32, 23.7f32], [9.8f32, 113.0f32, 20.8f32], [-6.2f32, 112.75f32, 19.7f32], [-19.8f32, 111.3f32, 16.3f32]] {
         park.add(stem[0], stem[1], stem[2])
     }
+    pool(s)?
     spillway(s, "")?
     var rail: Sightlines = zero()
     rail.sample()
@@ -1504,7 +1505,59 @@ func ramp(d: f32, a: f32, b: f32) -> [2]f32 {
     return [u * u * (3.0f32 - 2.0f32 * u), 6.0f32 * u * (1.0f32 - u) / (b - a)]
 }
 
-// Cross-sections follow the dam crest. The sheet rises out of the river,
+// East coordinate of a promenade wall at a given latitude.
+func bankAt(edge: view[]f32, side: f32, z: f32) -> f32 {
+    j := 1usize
+    while bankPoint(edge, side, j).z < z { j = j + 1usize }
+    a := bankPoint(edge, side, j - 1usize)
+    c := bankPoint(edge, side, j)
+    return a.x + (c.x - a.x) * (z - a.z) / (c.z - a.z)
+}
+
+// The dam holds the river above it 1.18 m over the datum. Both sides of the
+// pool end on the wall lines and the south edge ends under the spillway, or
+// inside the concrete return west of the first bay. Beneath the deck of
+// I-235 the surface eases down through the river, so the step stays hidden.
+func pool(s: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [3483]scene.Vertex = zero()
+    var faces: [19968]u32 = zero()
+    var n: usize = 0usize
+    west := bankLine(-1.0f32)
+    east := bankLine(1.0f32)
+    // Rows cross the bends in both walls. The last six run to the dam.
+    rows := [-748.0f32, -745.25f32, -742.5f32, -739.75f32, -737.0f32, -734.25f32, -731.5f32, -728.75f32, -726.0f32, -713.0f32, -700.0f32, -675.0f32, -650.0f32, -625.0f32, -600.0f32, -575.0f32, -550.0f32, -525.0f32, -500.0f32, -486.0f32, -473.0f32]
+    last := [0.2f32, 0.4f32, 0.6f32, 0.7f32, 0.8243728f32, 1.0f32]
+    for i in 0usize..129usize {
+        u := f32(i) / 128.0f32
+        // Find the end of this column where the dam meets the wall lines.
+        end := -445.1f32
+        for pass in 0usize..24usize {
+            a := bankAt(west, -1.0f32, end)
+            x := a + (bankAt(east, 1.0f32, end) - a) * u
+            if x > 82.0f32 { end = damZ(x) - 2.1f32 } else { end = -445.1f32 }
+        }
+        for j in 0usize..27usize {
+            z := end
+            if j < 21usize { z = rows[j] } else if j < 26usize { z = -473.0f32 + (end + 473.0f32) * last[j - 21usize] }
+            a := bankAt(west, -1.0f32, z)
+            x := a + (bankAt(east, 1.0f32, z) - a) * u
+            lift := ramp(z, -748.0f32, -726.0f32)
+            m := i * 27usize + j
+            normal := scene.normalized(scene.xyz(0.0f32, 1.0f32, -1.24f32 * lift[1]))
+            verts[m] = scene.vertex(scene.xyz(x, 1.24f32 * lift[0] - 0.06f32, z), normal)
+            if i < 128usize && j < 26usize {
+                for offset in [0u32, 1u32, 27u32, 1u32, 28u32, 27u32] {
+                    faces[n] = u32(m) + offset
+                    n = n + 1usize
+                }
+            }
+        }
+    }
+    s.indexed(scene.geometry(93u32), verts, faces)?
+    return s.mesh(scene.node(92u32), scene.root(), scene.geometry(93u32), scene.material(5u32))
+}
+
+// Cross-sections follow the dam crest. The sheet rises out of the pool,
 // covers the full width of the slab, falls to the toe and breaks into a
 // hydraulic jump before it merges with the reflective river. Every ramp is
 // level at both ends, so the profile and its slope are continuous.
@@ -1514,7 +1567,7 @@ func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error]
     var n: usize = 0usize
     // First and last distance, then the change in height and in ridge size.
     // The ridge column must match the swell table in film.mjs.
-    reaches := [[-3.6f32, -2.1f32, 1.37f32, 0.12f32], [-2.1f32, 2.1f32, -0.06f32, 0.0f32], [2.1f32, 3.7f32, -0.96f32, 0.33f32], [3.7f32, 5.3f32, 0.24f32, 0.55f32], [5.3f32, 12.6f32, -0.59f32, -1.0f32]]
+    reaches := [[-3.6f32, -2.1f32, 0.19f32, 0.12f32], [-2.1f32, 2.1f32, -0.06f32, 0.0f32], [2.1f32, 3.7f32, -0.96f32, 0.33f32], [3.7f32, 5.3f32, 0.24f32, 0.55f32], [5.3f32, 12.6f32, -0.59f32, -1.0f32]]
     // Rows of quads in each reach. The steep reaches need the finest rows.
     spans := [6usize, 4usize, 7usize, 6usize, 9usize]
     for i in 0usize..257usize {
@@ -1532,7 +1585,7 @@ func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error]
             from := reaches[reach][0]
             d := from + (reaches[reach][1] - from) * f32(row) / f32(spans[reach])
             row = row + 1usize
-            y := -0.13f32
+            y := 1.05f32
             fall := 0.0f32
             swell := 0.0f32
             grow := 0.0f32
@@ -1576,12 +1629,7 @@ func spillway(s: edit[scene.Writer], banks: view[]u8) -> Result[(), scene.Error]
             // Leave a gap at the two ends of the pedestrian bridge.
             landing := -493.0f32 - 8.6f32 * side
             if z < landing { z = z - 7.5f32 } else { z = z + 7.5f32 }
-            j := 1usize
-            while bankPoint(edge, side, j).z < z { j = j + 1usize }
-            a := bankPoint(edge, side, j - 1usize)
-            c := bankPoint(edge, side, j)
-            center := a.x + (c.x - a.x) * (z - a.z) / (c.z - a.z)
-            x := center + side * (9.16f32 + 2.15f32 * wave(t) + 1.32f32 * wave(t * 0.472f32))
+            x := bankAt(edge, side, z) + side * (9.16f32 + 2.15f32 * wave(t) + 1.32f32 * wave(t * 0.472f32))
             y := surfaceGrade(banks, (x + 3070.0f32) / 8.0f32 - 383.0f32, (z + 2046.0f32) / 8.0f32 - 178.0f32, 40usize)
             h := 2.36f32 + 0.96f32 * wave(t * 0.273f32) + 0.74f32 * wave(t * 1.331f32)
             width := 0.293f32 + 0.079f32 * wave(t * 0.89f32)
