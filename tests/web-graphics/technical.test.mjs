@@ -315,6 +315,22 @@ test('styles slide with time', () => {
   assert.ok(records.every(r => r.op === 12));
 });
 
+test('axis ribbons fit during travel and clear when the assembly closes', () => {
+  const host = open();
+  assert.equal(matrices(host, AXES).length, 112 * 16);
+  const active = () => ribbons(host, AXES).length;
+  assert.equal(active(), 38);
+  for (const opening of [true, false]) {
+    let peak = 0;
+    for (let frame = 0; frame < 210; frame++) {
+      host.step({delta: 1/60, pick: frame === 0 ? {id: BOLT, instance: 0} : undefined});
+      peak = Math.max(peak, active());
+    }
+    assert.equal(peak, 78, opening ? 'opening' : 'closing');
+  }
+  assert.equal(active(), 38, 'no stale bolt axes after closing');
+});
+
 test('motion is smooth, also when it is turned back halfway', t => {
   const host = open(), dt = 1/60;
   const places = () => [30, 31, 32, 33, 34, 35].flatMap(id => {
@@ -376,7 +392,6 @@ test('a still picture sends nothing, and a turned camera redraws while paused', 
 
 test('hidden lines fit from every side, and odd cameras do no harm', t => {
   const host = open();
-  assert.equal(matrices(host, AXES).length, 112 * 16);
   let seed = 20261231, most = [0, 0], bytes = 0;
   const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2**32;
   host.tap(FLANGE);
