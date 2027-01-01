@@ -3,7 +3,7 @@
 //
 //   npm --prefix examples/web-graphics ci
 //   npm --prefix examples/web-graphics run spline-flight
-//   node bench/scene/reuse/bench.mjs [--smoke] [--pages N] [-o FILE.json] [webgpu] [webgl2]
+//   node bench/scene/reuse/bench.mjs [--smoke] [--materials] [--pages N] [-o FILE.json] [webgpu] [webgl2]
 //   node bench/scene/reuse/bench.mjs --report FILE.json
 //
 // It fails if a picture, a count or the memory is wrong, never because a frame
@@ -22,13 +22,13 @@ import {installChecks, trackTextures} from './page.mjs';
 
 const root = new URL('../../../', import.meta.url), host = new URL('examples/web-graphics/', root);
 const {values: args, positionals} = parseArgs({allowPositionals: true, options: {
-  smoke: {type: 'boolean'}, pages: {type: 'string', default: '2'}, out: {type: 'string', short: 'o'}, report: {type: 'string'}}});
+  materials: {type: 'boolean'}, smoke: {type: 'boolean'}, pages: {type: 'string', default: '2'}, out: {type: 'string', short: 'o'}, report: {type: 'string'}}});
 const backends = positionals.length ? positionals : ['webgpu', 'webgl2'];
 for (const name of backends) assert.ok(['webgpu', 'webgl2'].includes(name), name);
 const pages = Number(args.pages);
 assert.ok(Number.isInteger(pages) && pages > 0, '--pages');
 
-const MODES = ['off', 'object', 'node'], CAPACITY = 3;
+const MODES = ['off', 'object', args.materials ? 'material' : 'node'], CAPACITY = 3;
 const KINDS = ['camera', 'finish', 'palette'];
 const ORDERS = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [2, 1, 0], [1, 0, 2]];
 let scratch;
@@ -44,6 +44,15 @@ async function buildPage() {
     define: {SCENE_TARGET: '"wasm32"', SCENE_BYTES: JSON.stringify(wasm.toString('base64')), SCENE_MODELS: '[]', TESTING: 'true'},
     plugins: [{name: 'reuse', setup(b) {
       b.onResolve({filter: /scene-view\.mjs$/}, r => r.importer === own ? undefined : {path: own});
+      // Only the benchmark bundle can select the material constructor.
+      if (args.materials) b.onLoad({filter: /scene-view\.mjs$/}, ({path}) => {
+        const source = readFileSync(path, 'utf8');
+        const signature = 'createSceneView(assets = new Map())';
+        const ctor = 'new T.MeshStandardMaterial()';
+        assert.ok(source.includes(signature) && source.includes(ctor), 'scene material construction changed');
+        return {contents: source.replace(signature, 'createSceneView(assets = new Map(), Standard = T.MeshStandardMaterial)')
+          .replace(ctor, 'new Standard()'), loader: 'js'};
+      });
     }}],
   });
   const text = {SCENE_TITLE: 'Spline Flight', SCENE_GUIDE: '', '/*BUNDLE*/': result.outputFiles[0].text};
@@ -211,16 +220,18 @@ function exchanges(samples) {
   });
 }
 function table(backend, runs) {
+  const material = runs.some(r => r.mode === 'material');
+  const modes = ['off', 'object', material ? 'material' : 'node'];
   const of = (mode, kind, key) => runs.filter(r => r.backend === backend && r.mode === mode)
     .flatMap(r => exchanges(r.samples)).filter(s => s.group >= 0).filter(s => s.kind === kind && s[key] !== undefined).map(s => s[key]);
   const lines = [`\n${backend}, ms: median (least to most)`,
-    '| | Ordinary | Another object | Behind one node | Map withheld |', '| --- | ---: | ---: | ---: | ---: |'];
+    `| | Ordinary | Another object | ${material ? 'Material envNode' : 'Behind one node'} | Map withheld |`, '| --- | ---: | ---: | ---: | ---: |'];
   for (const [key, name] of Object.entries(ROWS)) {
     if (!of('off', 'palette', key).length) continue;
-    lines.push(`| ${name} | ${[...MODES.map(m => of(m, 'palette', key)), of('off', 'finish', key)].map(cell).join(' | ')} |`);
+    lines.push(`| ${name} | ${[...modes.map(m => of(m, 'palette', key)), of('off', 'finish', key)].map(cell).join(' | ')} |`);
   }
-  lines.push(`Changes: ${MODES.map(m => `${m} ${of(m, 'palette', 'host').length}`).join(', ')}`);
-  for (const m of MODES) {
+  lines.push(`Changes: ${modes.map(m => `${m} ${of(m, 'palette', 'host').length}`).join(', ')}`);
+  for (const m of modes) {
     const firsts = runs.filter(r => r.backend === backend && r.mode === m).flatMap(r => r.samples.slice(0, CAPACITY - 1));
     lines.push(`First time of the other palettes, ${m}: main thread ${cell(firsts.map(s => s.host))}, GPU done ${cell(firsts.map(s => s.done))}`);
   }

@@ -8,8 +8,8 @@ filtered before. This tries a host that keeps the last three.
 **Keep the current renderer for Spline Flight.** On WebGPU, returning to a
 cached palette took 0.5 ms of GPU time compared with 20.1 ms for a fresh
 filtering pass. Each palette still needs that pass on first use. Keeping
-three maps adds about 8 MiB of texture storage, and the fastest version
-depends on Three.js noticing a tiny change in lighting intensity.
+three maps adds about 8 MiB of texture storage. The material-node variant
+avoids the intensity workaround but still pays that memory cost on every page.
 
 Look again if a scene switches between a few maps while it moves, or if taps
 visibly stutter on a phone.
@@ -99,6 +99,24 @@ signal a change and setting `envNode` directly on `MeshStandardMaterial`.
 Both refreshed the pictures, but neither is a documented way to refresh
 the host's standard materials. Copying the filtered texture succeeded on
 WebGPU and failed on WebGL 2. These trials are separate from the saved run.
+
+## Using standard node materials
+
+Run `node bench/scene/reuse/bench.mjs --materials` to replace the third
+column with a version that uses `MeshStandardNodeMaterial`. Add `--smoke`
+to check images and memory alone. The benchmark substitutes the material
+constructor in the temporary bundle and leaves the shipping host untouched.
+
+All standard materials share a single `envNode` made with
+`pmremTexture(map)`. To switch maps, change the node's `value` and leave
+`scene.environment` empty. This keeps the material bindings current even
+when lighting changes without a material edit. It requires no adjustment
+to intensity. In Three.js 0.188.0, the materials also refresh on camera-only
+frames, so check that cost before using this approach in a larger scene.
+
+The prototype covers the demo's procedural meshes. It does not convert
+materials imported from GLB assets. The saved default run above predates
+this option.
 
 ## What is checked
 

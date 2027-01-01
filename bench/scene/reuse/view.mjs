@@ -6,14 +6,16 @@
 //     object    each map has its own texture, and the scene points to one of them
 //     node      the same textures behind one node, so materials are never rebuilt
 //     unmarked  node, without telling Three.js that the texture was exchanged
-import {texture as textureNode} from 'three/tsl';
+//     material  share a PMREM node directly on the standard node materials
+import {MeshStandardNodeMaterial} from 'three/webgpu';
+import {pmremTexture, texture as textureNode} from 'three/tsl';
 import {createSceneView as createOwnView} from '../../../examples/web-graphics/scene-view.mjs';
 export {disposeAssets} from '../../../examples/web-graphics/scene-view.mjs';
 
 const CAPACITY = 3; // Spline Flight has three palettes
 const ENVIRONMENT = 17, REMOVE = 11;
 const mode = new URLSearchParams(location.search).get('reuse') ?? 'off';
-if (!['off', 'object', 'node', 'unmarked'].includes(mode)) throw Error('?reuse=' + mode);
+if (!['off', 'object', 'node', 'unmarked', 'material'].includes(mode)) throw Error('?reuse=' + mode);
 
 // Exact, so two maps are never taken for each other. Different maps usually
 // differ within the first few texels.
@@ -24,7 +26,9 @@ function same(a, b) {
 }
 
 export function createSceneView(assets) {
-  const view = createOwnView(assets);
+  const direct = mode === 'material';
+  const view = createOwnView(assets, direct ? MeshStandardNodeMaterial : undefined);
+  const materials = new Map();
   if (mode === 'off') return view;
   const {scene} = view, ownApply = view.apply, ownGet = view.get, ownDispose = view.dispose;
   let id = 0, node = null, pool = []; // most recently used first
@@ -48,6 +52,11 @@ export function createSceneView(assets) {
     }
     const [entry] = pool.splice(at, 1);
     pool.unshift(entry);
+    if (direct) {
+      if (node) node.value = entry.texture;
+      else node = pmremTexture(entry.texture);
+      return;
+    }
     scene.environment = entry.texture;
     if (mode === 'object') return;
     // A texture node is part of a material's identity, its texture is not.
@@ -75,10 +84,24 @@ export function createSceneView(assets) {
     for (const r of records) (r.op === ENVIRONMENT || r.op === REMOVE && r.id === id ? own : rest).push(r);
     const cameraChanged = ownApply(rest);
     for (const r of own) if (r.op === ENVIRONMENT) show(r); else clear();
+    if (direct) {
+      for (const r of rest) {
+        if (r.op === REMOVE) materials.delete(r.id);
+        if (r.op !== 3) continue;
+        const material = ownGet(r.id);
+        if (!(material instanceof MeshStandardNodeMaterial)) throw Error('Expected a standard node material');
+        materials.set(r.id, material);
+      }
+      // Only adding or removing a node changes the shader.
+      for (const material of materials.values()) if (material.envNode !== node) {
+        material.envNode = node;
+        material.needsUpdate = true;
+      }
+    }
     return cameraChanged;
   };
   view.get = other => id && other === id ? pool[0].texture : ownGet(other);
-  view.dispose = () => { clear(); ownDispose(); };
+  view.dispose = () => { clear(); materials.clear(); ownDispose(); };
   view.reuse = () => ({...counts, held: pool.length});
   return view;
 }
