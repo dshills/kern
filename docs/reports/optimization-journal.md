@@ -3840,3 +3840,27 @@ outputs for Base64 (55.31 → 55.46 ms), decimal arithmetic (46.21 →
 46.04), PNG (44.69 → 44.81) and compression (42.09 → 42.69). Keep
 the simpler generated control flow. These runs show no consistent
 debug build improvement either.
+
+### Full-suite throughput with paired rounds
+
+The harness now computes one equal-weight geometric mean of the 13
+primary release Kern/C ratios per round using raw times, then calculates
+the interval across rounds. Incomplete pairs and inconsistent results
+cannot silently improve the score. See [protocol](../../bench/PROTOCOL.md).
+
+Linux Ryzen 9800X3D, Clang 18.1.3 (lock 23.1.4), self-hosted stage 3
+from 7b69b095 plus the ab840fb4 compiler change. Seven rotating rounds
+of `go run ./bench/harness -kern-bin "$PWD/stage3" -lang c,kern -runs 7`,
+round-start one-minute load 1.09–1.31. Full-suite throughput was **1.492×
+C** (95% CI 1.473–1.510). All 13 primary release workloads cleared the
+0.90 throughput threshold. The lowest were buffer pool 0.92 (0.91–0.93)
+and hash table 0.95 (0.94–0.97). A separate seven-round C/Go/Kern run
+also cleared the throughput thresholds. Thread pool, lock-protected map
+and lock-free queue averaged 70.1, 95.4 and 1047.1 Mops/s against Go
+1.27.3 at 42.9, 42.5 and 593.6. Neither run included Blood or Rattle.
+
+B-tree peak RSS missed the 1.10 limit at 1.24 (1.23–1.24). Release
+layout probes on Linux and M4 Pro found a 312-byte C node and a 376-byte
+Kern node plus 8-byte slot metadata. Sixteen generation-checked handles
+add 64 bytes compared with C's plain indices. The resulting 384/312
+ratio predicts much of the gap. Retain stale-handle detection.

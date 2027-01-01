@@ -153,6 +153,7 @@ func writeReport(root string, tc toolchain, workloads []string, rows []*row, run
 		fmt.Fprintf(&b, "- warning: %s\n", w)
 	}
 	b.WriteString("\n")
+	b.WriteString(suiteThroughput(rows, runs))
 
 	for _, w := range workloads {
 		fmt.Fprintf(&b, "## %s\n\n", w)

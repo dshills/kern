@@ -55,6 +55,17 @@ time, unsafe source lines, allocation and copy counts from
 `explain-ownership`, and whether the reserved extension was used (always "no"
 in Phase 2), with 95% confidence intervals over the rounds.
 
+The full-suite Kern/C throughput summary gives each primary release
+workload equal weight. It takes the geometric mean of the unrounded
+Kern/C throughput ratios within each round, then reports the geometric
+mean and 95% interval across rounds using the log method below. This
+keeps workloads measured in the same round together. The interval
+describes variation across rounds on this host for this fixed suite.
+Every workload needs both primary rows, exactly one valid timing per
+round, equal positive operation counts and matching checksums throughout.
+Partial suites, alternate programs and debug builds cannot contribute
+to this figure. Per-workload verdicts remain independent.
+
 The targets compare kern's release row with its reference, the C or Rust
 release row with the higher mean throughput (or the lower mean peak RSS;
 C on a tie), round by round: each round in which both rows ran gives a
