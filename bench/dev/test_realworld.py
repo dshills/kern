@@ -17,11 +17,30 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import realworld  # noqa: E402
 import realworld_gen  # noqa: E402
+import structural_edits  # noqa: E402
 
 ROOT = SCRIPT_DIR.parents[1]
 
 
 class TestWorkerEmission(unittest.TestCase):
+    def test_structural_edit_workers(self):
+        check = structural_edits.verify_workers
+        reply = dict(diagnostics=[], result={})
+        with self.assertRaises(RuntimeError):
+            check(reply, True, True)
+        check(dict(diagnostics=["error"], result={}), True, True)
+        check(dict(diagnostics=[], result=dict(binary_reused=True)), True, True)
+        objects = dict(units=32, hits=30, worker_units=0, fast_link=True)
+        reply["result"]["objects"] = objects
+        with self.assertRaisesRegex(RuntimeError, "LLVM worker"):
+            check(reply, True, True)
+        objects.update(worker_units=2, fast_link=False)
+        with self.assertRaisesRegex(RuntimeError, "link worker"):
+            check(reply, True, True)
+        check(reply, True, False)
+        objects.update(fast_link=True)
+        check(reply, True, True)
+
     def test_changed_program_units_only(self):
         realworld.require_worker_emission(
             dict(units=32, hits=31, worker_units=1, support_units=2, support_hits=0), "repair"

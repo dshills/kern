@@ -4658,8 +4658,34 @@ closures, ownership and callbacks compared to fresh runs. JIT tests ran on
 the M4. Platform-specific tests and optional LLD cases skipped where
 unavailable. Go seed checking and lint of the tests package passed.
 
-With the optional LLVM and LLD workers configured on Linux (32 objects,
-six more pairs), compiler body edits improved 262.95 → 250.24 ms and
-helper additions 520.24 → 180.32. krg body edits were flat at 26.49 →
-26.70 ms. Helper, generic, record and field edits fell from 75–79 ms to
-39.03, 34.06, 28.18 and 44.45 respectively. The 25 ms goal remains open.
+### Correction and verified worker timings
+
+The original Linux 32-object comparison (compiler helper 520.24 → 180.32
+ms) used LLD but fell back to Clang for every object. The installed helper
+spoke KERNLLVM1 and the compiler sent KERNLLVM2. Rebuilt the helper from
+matching sources against LLVM 18.1.3. The structural edit benchmark now
+requires configured workers to actually emit every missing unit and the
+configured native link worker to report success. The old executable failed
+this check with zero of 32 emitted. All 17 benchmark unit tests passed on
+both hosts.
+
+Repeated the comparison with six alternating pairs per edit, fresh checks
+on the first measured pair and verified worker counts. Applied edit
+medians in ms, before and after 600d50f4, with 32 objects.
+
+| Edit | Linux LLVM + LLD | M4 LLVM + JIT |
+| --- | ---: | ---: |
+| krg body | 18.29 → 17.21 | 15.55 → 14.96 |
+| krg helper | 83.47 → 28.41 | 51.10 → 20.07 |
+| krg generic | 92.02 → 23.80 | 56.13 → 17.84 |
+| krg record | 92.17 → 17.99 | 58.02 → 15.71 |
+| krg field | 92.28 → 46.33 | 57.07 → 30.50 |
+| Compiler body | 330.63 → 256.59 | 226.67 → 186.35 |
+| Compiler helper | 901.08 → 167.00 | 521.93 → 143.34 |
+
+A separate instrumented Linux run of ten krg helper additions spent
+8.25 ms before object compilation, 15.71 ms through object generation
+including comparison and staging, and 2.42 ms in linking. A trace of
+the four concurrent LLVM jobs showed about 4, 5, 11 and 15 ms. The
+slowest rebuilt because a new function with a source location displaced
+the first function without one, changing two other units' references.

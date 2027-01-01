@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from jit_tests import KRG_ANCHOR, ROOT, normal
+from realworld import require_worker_emission
 
 LENGTH = "    m := len(needle)\n    if m == 0usize"
 LOWER = "func ascii_lower(b: u8) -> u8 {\n"
@@ -71,9 +72,26 @@ PROJECTS = {"krg": ROOT / "tools/krg", "forge": ROOT / "tools/forge", "selfhost"
 FILTERS = {"selfhost": ["--run=^front.test_bad_lexeme$"]}
 
 
+def verify_workers(reply, llvm, linker, project="project"):
+    """A configured worker can fail and silently fall back to Clang."""
+    result = reply["result"]
+    objects = result.get("objects")
+    if objects is None:
+        if (llvm or linker) and not (reply["diagnostics"] or result.get("binary_reused")):
+            raise RuntimeError("missing object counts for worker build")
+        return
+    if llvm:
+        require_worker_emission(objects, "structural edit", project)
+    if linker and not objects.get("fast_link"):
+        raise RuntimeError(f"link worker fell back: {objects}")
+
+
 class Session:
     def __init__(self, args, compiler, project):
         env = dict(os.environ, KERN_ROOT=str(ROOT))
+        self.llvm = bool(env.get("KERN_LLVM_WORKER"))
+        self.project = project.name
+        self.linker = args.engine == "native" and bool(env.get("KERN_DEV_LINKER"))
         if args.engine == "jit":
             env.update(KERN_DEV_JIT=str(args.runner), KERN_DEV_JIT_PREWARM="1")
         self.proc = subprocess.Popen([compiler, "dev", "--stdio", "--affected", "--explain", f"--engine={args.engine}", *FILTERS.get(project.name, [])],
@@ -84,7 +102,9 @@ class Session:
         self.proc.stdin.write(b"test\n")
         self.proc.stdin.flush()
         reply = json.loads(self.proc.stdout.readline())
-        return (time.perf_counter_ns() - start) / 1e6, reply
+        elapsed = (time.perf_counter_ns() - start) / 1e6
+        verify_workers(reply, self.llvm, self.linker, self.project)
+        return elapsed, reply
 
     def close(self):
         self.proc.stdin.close()

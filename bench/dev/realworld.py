@@ -667,14 +667,14 @@ def make_krg_repair_edit(original: str, round_index: int) -> str:
     return original.replace(KRG_LITERAL_ANCHOR, replacement, 1)
 
 
-def require_worker_emission(objects: Dict[str, Any], phase: str) -> None:
+def require_worker_emission(objects: Dict[str, Any], phase: str, project: str = "krg") -> None:
     # Runtime support is compiled separately and is excluded from units and hits.
     units, hits = objects.get("units"), objects.get("hits")
     emitted = objects.get("worker_units")
     if (type(units) is not int or type(hits) is not int or not 0 <= hits < units
             or type(emitted) is not int or emitted != units - hits):
         raise RuntimeError(
-            f"krg {phase} requires LLVM worker emission for every changed unit "
+            f"{project} {phase} requires LLVM worker emission for every changed unit "
             f"(units={units}, hits={hits}, worker_units={emitted}). "
             "Check KERN_LLVM_WORKER and rebuild the helper for this compiler."
         )
