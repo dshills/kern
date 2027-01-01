@@ -1,0 +1,99 @@
+// Environment lighting frames for environment-wire.test.mjs. The ordinary
+// session defines, turns, removes and resizes one sky. A probe makes one
+// environment call whose dimensions, length and one component the test picks.
+module demo
+import "std/linalg"
+import "std/math"
+import "std/scene"
+
+// One row count past the limit, 258 by 129, has to be refused for its size
+// and not for a missing texel, so the buffer holds that too.
+struct App {
+    probe: u32
+    width: u32
+    height: u32
+    count: u32
+    at: u32  // component to overwrite, if below 3 * count
+    value: f32
+    pixels: [33282]scene.Vec3
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[App]()) }
+// Exactly one 256 by 128 environment: 16 + 28 + 12 * 32768.
+extern "C" func scene_output_bytes() -> u32 { return 393260u32 }
+
+// A direction component as radiance in [0, 2], in steps that f32 holds exactly.
+func channel(d: f64, gain: f64) -> f32 {
+    return f32(math.floor((1.0f64 + d) * 32768.0f64 + 0.5f64) / 32768.0f64 * gain)
+}
+
+// Every texel names its own direction. Around (0, 0.6, 0.8) a sun is 16384
+// times brighter. Turned moves the sky a quarter turn, and the sun toward +X.
+func sky(x: f64, y: f64, z: f64) -> scene.Vec3 {
+    gain := 1.0f64
+    if y * 0.6f64 + z * 0.8f64 > 0.95f64 { gain = 16384.0f64 }
+    return scene.rgb(channel(x, gain), channel(y, gain), channel(z, gain))
+}
+
+func paint(pixels: edit[]scene.Vec3, width: u32, height: u32, turned: bool) {
+    w := usize(width)
+    for i in 0usize..len(pixels) {
+        u := (f64(i % w) + 0.5f64) / f64(width)
+        v := (f64(i / w) + 0.5f64) / f64(height)
+        a := linalg.sin_cos(2.0f64 * 3.141592653589793f64 * (u - 0.5f64))
+        b := linalg.sin_cos(3.141592653589793f64 * (0.5f64 - v))
+        x := b.cos * a.cos
+        z := b.cos * a.sin
+        if turned { pixels[i] = sky(-z, b.sin, x) } else { pixels[i] = sky(x, b.sin, z) }
+    }
+}
+
+func probe(s: edit[scene.Writer], app: edit[App]) -> Result[(), scene.Error] {
+    id := scene.node(40u32)
+    n := usize(app.count)
+    width := app.width
+    height := app.height
+    if width != 0u32 && height != 0u32 { paint(app.pixels[0usize:n], width, height, false) }
+    if app.at / 3u32 < app.count {
+        i := usize(app.at / 3u32)
+        c := app.at % 3u32
+        if c == 0u32 { app.pixels[i].x = app.value }
+        if c == 1u32 { app.pixels[i].y = app.value }
+        if c == 2u32 { app.pixels[i].z = app.value }
+    }
+    if app.probe == 1u32 { return s.environment(id, width, height, app.pixels[0usize:n]) }
+    // Carry on after the refusal. The writer must not have moved.
+    match s.environment(id, width, height, app.pixels[0usize:n]) {
+        Ok(v) => return Err(scene.Error.Application)
+        Err(e) => { }
+    }
+    return s.remove(scene.node(41u32))
+}
+
+func draw(s: edit[scene.Writer], frame: view[scene.Frame], app: edit[App]) -> Result[(), scene.Error] {
+    if app.probe != 0u32 { return probe(s, app) }
+    first := scene.node(5u32)
+    second := scene.node(6u32)
+    if frame.setup {
+        s.camera(scene.node(1u32), scene.xyz(0.0f32, 0.0f32, 5.0f32), scene.uniform(0.0f32), 1.0f32, 0.125f32, 256.0f32)?
+        paint(app.pixels[0usize:128usize], 16u32, 8u32, false)
+        s.environment(first, 16u32, 8u32, app.pixels[0usize:128usize])?
+    } else if frame.tick == 1u32 {
+        paint(app.pixels[0usize:128usize], 16u32, 8u32, true)
+        s.environment(first, 16u32, 8u32, app.pixels[0usize:128usize])?
+    } else if frame.tick == 2u32 {
+        s.remove(first)?
+    } else if frame.tick == 3u32 {
+        // A new size needs a fresh ID.
+        paint(app.pixels[0usize:32768usize], 256u32, 128u32, false)
+        s.environment(second, 256u32, 128u32, app.pixels[0usize:32768usize])?
+    } else if frame.tick == 4u32 {
+        s.remove(second)?
+    }
+    return Ok(())
+}
+
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, draw)
+}
