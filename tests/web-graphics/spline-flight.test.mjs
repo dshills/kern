@@ -43,14 +43,15 @@ function matColumns(matrices, index) {
 }
 
 // A track is a ring of `corners` swept over `stations`, with the first ring
-// written again at the end. Vertices are six floats: position, then normal.
+// written again at the end. Vertices start with six floats: position, then
+// normal. The deck's go on with texture coordinates and a tangent.
 function checkTrack(mesh, corners, stations, arches, id) {
   assert.ok(mesh, `Expected track geometry ${id}`);
-  const row = 2 * corners;
-  assert.equal(mesh.vertices.length / 6, row * (stations + 1), `track ${id} vertices`);
+  const row = 2 * corners, stride = mesh.stride;
+  assert.equal(mesh.vertices.length / stride, row * (stations + 1), `track ${id} vertices`);
   assert.equal(mesh.indices.length, 6 * corners * stations, `track ${id} indices`);
-  const at = i => Array.from(mesh.vertices.slice(6 * i, 6 * i + 3));
-  const normal = i => Array.from(mesh.vertices.slice(6 * i + 3, 6 * i + 6));
+  const at = i => Array.from(mesh.vertices.slice(stride * i, stride * i + 3));
+  const normal = i => Array.from(mesh.vertices.slice(stride * i + 3, stride * i + 6));
 
   // The seam: the last ring is the first one again, to the bit.
   for (let j = 0; j < row; j++) {
@@ -275,7 +276,10 @@ test('spline-flight loop continuity, arc-length speed, parallel transport framin
   // The setup frame is the largest, and has room to spare in the output.
   const {exports} = new WebAssembly.Instance(new WebAssembly.Module(wasm), {env: {kern_trap() {}}});
   const capacity = exports.scene_output_bytes();
-  assert.ok(setup.bytes * 2 < capacity, `Setup frame of ${setup.bytes} bytes in ${capacity}`);
+  // Keep room for a second copy of the geometry and materials. The deck
+  // texture is uploaded once and does not need a second slot.
+  const relief = setup.records.find(r => r.op === 15);
+  assert.ok(setup.bytes + (setup.bytes - relief.byteLength) < capacity, `Setup frame of ${setup.bytes} bytes in ${capacity}`);
 
   // 2. Paused frame (delta = 0, no pick) emits zero records so OrbitControls work uninterrupted.
   const paused = session.step({width: 1280, height: 720, delta: 0});

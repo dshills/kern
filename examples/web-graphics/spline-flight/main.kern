@@ -13,6 +13,7 @@ import "std/math"
 import "std/scene"
 import "std/spline"
 import "std/sweep"
+import "std/texture"
 
 // Path & framing resolution
 const NUM_WAYPOINTS: usize = 12usize
@@ -52,7 +53,7 @@ const GEO_STRINGER_RIGHT: u32 = 19u32
 const MAT_ARCH_STONE: u32 = 20u32
 const MAT_ARCH_COVE: u32 = 21u32
 const MAT_ARCH_ACCENT: u32 = 22u32
-const MAT_DECK_STONE: u32 = 23u32
+const MAT_DECK_METAL: u32 = 23u32
 const MAT_RAIL_GLOW: u32 = 24u32
 const MAT_CROWN_GLOW: u32 = 25u32
 
@@ -74,6 +75,21 @@ const LIGHT_KEY: u32 = 41u32
 const LIGHT_RIM: u32 = 42u32
 const LIGHT_UPLIGHT: u32 = 43u32
 
+// Textures
+const TEX_DECK_RELIEF: u32 = 50u32
+
+// Deck relief. One square tile covers half the distance between two arches,
+// about 2.15 units, and holds two lanes of panels half a panel apart. Cross
+// seams of one lane fall under the arches, and the middle of the deck is a
+// lane seam, so the center rail covers it.
+const DECK_TILES: f64 = 72.0f64 // around the loop, 2 * NUM_ARCHES
+const DECK_HALF_WIDTH: f64 = 2.85f64
+const RELIEF_SIZE: usize = 512usize // texels of about 4 mm
+const RELIEF_STRENGTH: f64 = 4.0f64 // texels from height 0 to height 255
+const PANEL_LENGTH: f64 = 512.0f64
+const PANEL_WIDTH: f64 = 256.0f64
+const GRIP_CELL: f64 = 16.0f64
+
 // Persistent application state (pointer-free Copy, zero-initialized by host).
 struct State {
     waypoints: [12]geometry.Vec3
@@ -82,6 +98,10 @@ struct State {
     frames: [144]sweep.Frame
     distance: f64
     palette: u32
+    // Room to draw the deck relief, used in setup only. It is too large for
+    // the 1 MiB stack: 512 * 512 RGBA8 texels, then all levels down to 1 x 1.
+    relief: [1048576]u8
+    relief_chain: [1398100]u8
 }
 
 // ---- Vector & frame helpers ----
@@ -337,7 +357,7 @@ func sweep_arch(
         if tapered { scales[k] = rib_scale_at(u) }
     }
     // sweep.size for 37 open stations and 8 corners with caps, and
-    // sweep.scratch_len for 8 corners. This scene has no textures.
+    // sweep.scratch_len for 8 corners. The arches do not use textures.
     var uvs: [608]scene.Vec2 = zero()
     var scratch: [24]u32 = zero()
     path := sweep.Path { closed: false, length: length, twist: 0.0f64 }
@@ -419,7 +439,7 @@ func emit_arch_accent(s: edit[scene.Writer]) -> Result[(), scene.Error] {
 // Corners of the profile stay crisp. Along the track the shading is smooth.
 func emit_track(s: edit[scene.Writer], st: view[State], path: sweep.Path, geo_id: u32, profile: view[]linalg.Vec2) -> Result[(), scene.Error] {
     // sweep.size for 144 closed stations and 6 corners. The 145th ring has the
-    // positions of the first; it is there for textures, which this scene lacks.
+    // positions of the first; it is there for textures, which only the deck has.
     var verts: [1740]scene.Vertex = zero()
     var uvs: [1740]scene.Vec2 = zero()
     var inds: [5184]u32 = zero()
@@ -429,6 +449,133 @@ func emit_track(s: edit[scene.Writer], st: view[State], path: sweep.Path, geo_id
         Ok(made) => return s.indexed(scene.geometry(geo_id), verts[:made.vertices], inds[:made.indices])
         Err(e) => return Err(scene.Error.Application)
     }
+}
+
+// ---- Deck: swept plate with a machined relief ----
+
+// Sweep the deck with texture coordinates and tangents. u runs forward and v
+// to the left across the top, both in tiles, with v = 0 on the center line.
+func emit_deck(s: edit[scene.Writer], st: view[State], path: sweep.Path) -> Result[(), scene.Error] {
+    // Counter-clockwise from the right edge of the top, where v starts.
+    profile := [
+        linalg.vec2(DECK_HALF_WIDTH, -2.12f64), linalg.vec2(-DECK_HALF_WIDTH, -2.12f64), linalg.vec2(-3.05f64, -2.32f64),
+        linalg.vec2(-2.40f64, -2.72f64), linalg.vec2(2.40f64, -2.72f64), linalg.vec2(3.05f64, -2.32f64)
+    ]
+    var around: f64 = 0.0f64
+    for k in 0usize..6usize { around = around + profile[(k + 1usize) % 6usize].subtract(profile[k]).length() }
+
+    var verts: [1740]scene.Vertex = zero()
+    var uvs: [1740]scene.Vec2 = zero()
+    var tangents: [1740]scene.Tangent = zero()
+    var inds: [5184]u32 = zero()
+    var scratch: [0]u32 = zero() // only caps need it
+    // Tiles must be square, as height_to_normal takes one scale for both axes.
+    // sweep would stretch v to close around the profile. Ask it for 0 to 1
+    // and scale that here. The joint is on a hard edge, so it needs no match.
+    tile := path.length / DECK_TILES
+    surface := sweep.Surface { ring: true, caps: false, crease: 0.0f64, tile: linalg.vec2(tile, around) }
+    match sweep.sweep_into(st.frames, path, profile, surface, scratch, verts, uvs, inds) {
+        Ok(made) => {
+            for i in 0usize..made.vertices {
+                uvs[i].y = f32((f64(uvs[i].y) * around - DECK_HALF_WIDTH) / tile)
+                // Each station has 12 vertices. The last ring is the first
+                // again, and gets the same tangents.
+                forward := to_scene_vec3(st.frames[(i / 12usize) % NUM_FRAMES].tangent)
+                n := verts[i].normal
+                lean := scene.dot(forward, n)
+                t := scene.normalized(scene.xyz(forward.x - lean * n.x, forward.y - lean * n.y, forward.z - lean * n.z))
+                tangents[i] = scene.tangent(t.x, t.y, t.z, 1.0f32)
+            }
+            return s.indexed_uv_tangent(scene.geometry(GEO_DECK), verts[:made.vertices], inds[:made.indices], uvs[:made.vertices], tangents[:made.vertices])
+        }
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+func smooth_step(x: f64) -> f64 {
+    t := math.clamp(x, 0.0f64, 1.0f64)
+    return t * t * (3.0f64 - 2.0f64 * t)
+}
+
+// A repeatable pseudo-random number from 0 up to 1.
+func grain(row: u32, segment: u32) -> f64 {
+    var h: u32 = wrapping_add(wrapping_mul(row, 374761393u32), wrapping_mul(segment, 668265263u32))
+    h = wrapping_mul(h ^ (h >> 13u32), 1274126177u32)
+    return f64((h ^ (h >> 16u32)) & 65535u32) / 65536.0f64
+}
+
+// Height from 0 to 255 of texel (col, row) of the tile, which repeats in both
+// directions. One step is 1/64 of a texel, or about 0.07 mm.
+func relief_height(col: usize, row: usize) -> f64 {
+    size := RELIEF_SIZE
+    lane := row / 256usize
+    // The second lane is shifted by half a panel.
+    x := f64((col + lane * 256usize) % size) + 0.5f64
+    y := f64(row % 256usize) + 0.5f64
+    edge_x := math.min(x, PANEL_LENGTH - x)
+    edge_y := math.min(y, PANEL_WIDTH - y)
+
+    // Panels with beveled edges, 11 mm above the gap between them.
+    var h: f64 = 25.0f64 + 165.0f64 * smooth_step((math.min(edge_x, edge_y) - 3.0f64) / 5.0f64)
+
+    // Long, faint marks of the brush along the track.
+    place := x / 64.0f64
+    segment := math.floor(place)
+    here := grain(u32(row), u32(segment))
+    next := grain(u32(row), (u32(segment) + 1u32) % 8u32)
+    h = h + 3.0f64 * math.lerp(here, next, smooth_step(place - segment))
+
+    // Flush fasteners in the corners and halfway along: a round groove each.
+    bolt_x := math.min(math.abs(edge_x - 17.0f64), math.abs(x - 0.5f64 * PANEL_LENGTH))
+    bolt_y := edge_y - 17.0f64
+    ring := math.abs(sqrt(bolt_x * bolt_x + bolt_y * bolt_y) - 4.0f64)
+    h = h - 70.0f64 * math.clamp(1.0f64 - ring / 1.8f64, 0.0f64, 1.0f64)
+
+    // Raised grip: one lozenge per cell, turned by 90 degrees from cell to
+    // cell. Two cells along each edge stay smooth, so that none is cut off.
+    cell_x := math.floor(x / GRIP_CELL)
+    cell_y := math.floor(y / GRIP_CELL)
+    if edge_x > 2.0f64 * GRIP_CELL && edge_y > 2.0f64 * GRIP_CELL {
+        dx := x - (cell_x + 0.5f64) * GRIP_CELL
+        dy := y - (cell_y + 0.5f64) * GRIP_CELL
+        var along: f64 = (dx + dy) * 0.7071067811865476f64
+        var across: f64 = (dx - dy) * 0.7071067811865476f64
+        if (u32(cell_x) + u32(cell_y)) % 2u32 == 1u32 {
+            swap := along
+            along = across
+            across = swap
+        }
+        along = along / 7.0f64
+        across = across / 2.4f64
+        h = h + 50.0f64 * smooth_step(1.5f64 * (1.0f64 - along * along - across * across))
+    }
+    return math.clamp(h, 0.0f64, 255.0f64)
+}
+
+// Draw the relief once and send it as a normal map with all its levels. Row 0
+// is the edge v = 1, and green points towards it, as std/texture and the
+// scene protocol agree.
+func emit_deck_relief(s: edit[scene.Writer], height: edit[]u8, chain: edit[]u8) -> Result[(), scene.Error] {
+    for row in 0usize..RELIEF_SIZE {
+        for col in 0usize..RELIEF_SIZE {
+            at := 4usize * (RELIEF_SIZE * row + col)
+            height[at] = u8(relief_height(col, row) + 0.5f64)
+            height[at + 3usize] = 255u8
+        }
+    }
+    match texture.height_to_normal(RELIEF_SIZE, RELIEF_SIZE, height, RELIEF_STRENGTH, texture.Edge.Repeat, chain) {
+        Ok(n) => {}
+        Err(e) => return Err(scene.Error.Application)
+    }
+    match texture.generate_chain_in_place(RELIEF_SIZE, RELIEF_SIZE, texture.Mode.NormalMap, chain) {
+        Ok(n) => return s.normal_texture(scene.texture(TEX_DECK_RELIEF), u32(RELIEF_SIZE), u32(RELIEF_SIZE), chain[:n])
+        Err(e) => return Err(scene.Error.Application)
+    }
+}
+
+// Every palette keeps the relief: a plain standard material would drop it.
+func deck_finish(s: edit[scene.Writer], tint: scene.Vec3, roughness: f32, metalness: f32) -> Result[(), scene.Error] {
+    return s.standard_normal(scene.material(MAT_DECK_METAL), tint, roughness, metalness, scene.texture(TEX_DECK_RELIEF))
 }
 
 // Sweep a luminous ribbon centered at (ox, oy) with half-extents (hx, hy).
@@ -455,7 +602,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
         s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.12f32, 0.17f32), 0.32f32, 0.62f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.70f32, 0.28f32), 0.22f32, 0.02f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.28f32, 0.88f32, 0.98f32), 0.20f32, 0.08f32)?
-        s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.07f32, 0.09f32, 0.13f32), 0.62f32, 0.28f32)?
+        deck_finish(s, scene.rgb(0.09f32, 0.115f32, 0.155f32), 0.58f32, 0.50f32)?
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.24f32, 0.84f32, 0.94f32), 0.20f32, 0.10f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.78f32, 0.38f32), 0.20f32, 0.04f32)?
         s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.42f32, 0.54f32, 0.70f32), 1.20f32)?
@@ -468,7 +615,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
         s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.15f32, 0.11f32, 0.10f32), 0.36f32, 0.50f32)?
         s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(1.0f32, 0.46f32, 0.22f32), 0.20f32, 0.04f32)?
         s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(1.0f32, 0.93f32, 0.78f32), 0.20f32, 0.06f32)?
-        s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.10f32, 0.08f32, 0.09f32), 0.62f32, 0.26f32)?
+        deck_finish(s, scene.rgb(0.135f32, 0.105f32, 0.11f32), 0.58f32, 0.48f32)?
         s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(1.0f32, 0.54f32, 0.26f32), 0.20f32, 0.08f32)?
         s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(1.0f32, 0.92f32, 0.76f32), 0.18f32, 0.05f32)?
         s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.60f32, 0.48f32, 0.58f32), 1.25f32)?
@@ -480,7 +627,7 @@ func apply_palette(s: edit[scene.Writer], palette: u32) -> Result[(), scene.Erro
     s.standard(scene.material(MAT_ARCH_STONE), scene.rgb(0.09f32, 0.13f32, 0.21f32), 0.30f32, 0.64f32)?
     s.standard(scene.material(MAT_ARCH_COVE), scene.rgb(0.42f32, 0.98f32, 0.78f32), 0.18f32, 0.04f32)?
     s.standard(scene.material(MAT_ARCH_ACCENT), scene.rgb(0.38f32, 0.70f32, 1.0f32), 0.20f32, 0.10f32)?
-    s.standard(scene.material(MAT_DECK_STONE), scene.rgb(0.06f32, 0.09f32, 0.15f32), 0.60f32, 0.32f32)?
+    deck_finish(s, scene.rgb(0.08f32, 0.12f32, 0.18f32), 0.57f32, 0.52f32)?
     s.standard(scene.material(MAT_RAIL_GLOW), scene.rgb(0.48f32, 0.98f32, 0.82f32), 0.16f32, 0.10f32)?
     s.standard(scene.material(MAT_CROWN_GLOW), scene.rgb(0.62f32, 0.86f32, 1.0f32), 0.16f32, 0.08f32)?
     s.ambient(scene.node(LIGHT_AMBIENT), scene.rgb(0.44f32, 0.64f32, 0.76f32), 1.30f32)?
@@ -511,6 +658,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     st.palette = 0u32
 
     s.group(scene.node(ID_WORLD), scene.root())?
+    emit_deck_relief(s, st.relief, st.relief_chain)? // before the palette, whose deck material uses it
     apply_palette(s, 0u32)?
 
     // Procedural architectural arch geometries (instanced 36 times along loop)
@@ -519,11 +667,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     emit_arch_accent(s)?
 
     // Continuous swept deck and illuminated guide ribbons along the closed spline
-    deck := [
-        linalg.vec2(-2.85f64, -2.12f64), linalg.vec2(2.85f64, -2.12f64), linalg.vec2(3.05f64, -2.32f64),
-        linalg.vec2(2.40f64, -2.72f64), linalg.vec2(-2.40f64, -2.72f64), linalg.vec2(-3.05f64, -2.32f64)
-    ]
-    emit_track(s, st, path, GEO_DECK, deck)?
+    emit_deck(s, st, path)?
     emit_ribbon(s, st, path, GEO_RAIL_LEFT, -2.52f64, -2.01f64, 0.14f64, 0.10f64)?
     emit_ribbon(s, st, path, GEO_RAIL_RIGHT, 2.52f64, -2.01f64, 0.14f64, 0.10f64)?
     emit_ribbon(s, st, path, GEO_RAIL_CENTER, 0.0f64, -2.08f64, 0.16f64, 0.05f64)?
@@ -545,7 +689,7 @@ func setup(s: edit[scene.Writer], st: edit[State]) -> Result[(), scene.Error] {
     s.instances(scene.node(NODE_ARCH_COVE), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_COVE), scene.material(MAT_ARCH_COVE), arch_mats)?
     s.instances(scene.node(NODE_ARCH_ACCENT), scene.node(ID_WORLD), scene.geometry(GEO_ARCH_ACCENT), scene.material(MAT_ARCH_ACCENT), arch_mats)?
 
-    s.mesh(scene.node(NODE_DECK), scene.node(ID_WORLD), scene.geometry(GEO_DECK), scene.material(MAT_DECK_STONE))?
+    s.mesh(scene.node(NODE_DECK), scene.node(ID_WORLD), scene.geometry(GEO_DECK), scene.material(MAT_DECK_METAL))?
     s.mesh(scene.node(NODE_RAIL_LEFT), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_LEFT), scene.material(MAT_RAIL_GLOW))?
     s.mesh(scene.node(NODE_RAIL_RIGHT), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_RIGHT), scene.material(MAT_RAIL_GLOW))?
     s.mesh(scene.node(NODE_RAIL_CENTER), scene.node(ID_WORLD), scene.geometry(GEO_RAIL_CENTER), scene.material(MAT_CROWN_GLOW))?
@@ -574,7 +718,7 @@ func draw(s: edit[scene.Writer], frame: view[scene.Frame], st: edit[State]) -> R
 
 extern "C" func scene_version() -> u32 { return 1u32 }
 extern "C" func scene_state_bytes() -> u32 { return u32(size_of[State]()) }
-extern "C" func scene_output_bytes() -> u32 { return 850000u32 }
+extern "C" func scene_output_bytes() -> u32 { return 2300000u32 }
 extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
     return scene.step(state, input, output, capacity, draw)
 }

@@ -50,7 +50,7 @@ correction and extruders. The change was compared with that version:
   through the road, and taps from below went through the deck. `std/sweep`
   takes either winding, so the deck is now solid and covers them.
 - The Wasm grows by 9 KB. `sweep_into` checks every frame and vertex, and
-  writes texture coordinates, which this scene drops.
+  writes texture coordinates, which the original track discarded.
 
 The arches came later, with `sweep_scaled_xy_into`. Against their own builder:
 
@@ -70,6 +70,20 @@ The arches came later, with `sweep_scaled_xy_into`. Against their own builder:
 - The old rib's end caps overlapped, left gaps and partly faced inward. Now the
   rib is closed.
 - The plinth bars and the crown keystone are plain boxes, with flat faces.
+
+## Deck relief
+
+Kern draws staggered metal panels, beveled seams, fasteners and raised grip
+into a repeating 512 × 512 height map. [`std/texture`](../../../docs/texture.md)
+converts it to tangent-space normals with repeating borders and generates
+all ten mip levels. The deck keeps the sweep UVs and supplies tangents.
+The host needs [scene ops 15 and 16](../../../specs/web-graphics/PROTOCOL.md#normal-textures).
+
+With the swept arches, setup grows from 359,320 to 1,799,212 bytes, including
+a 1,398,128-byte texture record. The scene reserves 2,300,000 output bytes
+and keeps about 2.4 MB of texture scratch space in its state. Palette changes
+reuse the texture. A normal flight frame still takes 68 bytes including the
+header. The grip stretches on the outside of tight curves.
 
 ## Offline build recipe
 
@@ -102,10 +116,12 @@ to require a specific backend; the page header reports the active backend.
 From the repository root (desktop Chrome installed):
 
 ```sh
-node --test tests/web-graphics/spline-flight.test.mjs
+node --test tests/web-graphics/spline-flight{,-deck}.test.mjs
 node tests/web-graphics/spline-flight.browser.mjs
 ```
 
+- `spline-flight-deck.test.mjs` checks the raw texture levels, tangent frames,
+  loop seam and map reuse across palettes.
 - `spline-flight.test.mjs` compiles `main.kern` to `wasm32`, steps the scene
   protocol session headlessly, and verifies constant arc-length camera speed,
   closed-loop seam continuity, parallel-transport arch framing closure, and
