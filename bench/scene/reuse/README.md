@@ -177,6 +177,34 @@ All 108 within-layout RGB comparisons matched exactly. Switching layouts
 changed at most 21 of 784,896 pixels per image, with the largest differences
 at high-contrast edges.
 
+### Moving instances
+
+Updating all 1,000 transforms in ten batches kept draw calls at 11 on
+both backends. Each batch uploaded 6,400 bytes of matrices per frame.
+Updating the matrices also triggered full refreshes with standard materials,
+so both material paths now had 11 full refreshes. The shared node added
+no consistent overhead. All 54 moving images matched fresh renders at the
+same poses.
+
+The [paired block medians](motion-m4-pro.csv) measure moving minus stationary
+boxes in microseconds, with the camera moving in both cases. The last two
+columns compare materials and a repeat run within the moving layout.
+
+| Standard material | Protocol | Apply | Render | Total in bursts | Total at display cadence |
+|---|---:|---:|---:|---:|---:|
+| WebGPU | 102 | 131 | 31 | 265 | 254 |
+| WebGL 2 | 96 | 131 | 19 | 247 | 806 |
+
+The phase columns use bursts of 20 consecutive frames. Totals are paired
+independently. Display-paced results varied more, especially on WebGL 2
+where launch medians ranged from 439 to 989 µs. A separate instrumented
+pass attributed about 95 µs per frame to recomputing batch bounding boxes.
+
+Unlike the camera-only tests, this run includes staging, validating and
+committing wire records. JavaScript prepared the records outside the timer.
+The measurements exclude Kern transform generation, Wasm calls, the session
+loop and GPU time. All batches were unparented.
+
 ## What is checked
 
 Both pool modes passed on both backends. The run fails otherwise.
