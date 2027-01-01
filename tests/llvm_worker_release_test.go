@@ -37,8 +37,10 @@ func TestLLVMWorkerReleaseBatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
 		libs, err := f.ImportedLibraries()
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
