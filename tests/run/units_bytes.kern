@@ -208,6 +208,7 @@ func main() -> i32 {
     parse("0x10 B")
     parse("64 KB")
     parse("64 kib")
+    parse("1 Eb")
     parse("64 K")
     parse("64 b")
     parse("64 ZiB")

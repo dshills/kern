@@ -45,6 +45,7 @@ EB 1000000000000000000 most 18 18000000000000000000 then none whole true
 [0x10 B] unit
 [64 KB] unit
 [64 kib] unit
+[1 Eb] unit
 [64 K] unit
 [64 b] unit
 [64 ZiB] unit

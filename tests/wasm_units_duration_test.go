@@ -179,6 +179,14 @@ sizes.forEach((by, i) => {
   assert.equal(lib.call("from_bytes", most * by, i, most), 1, symbols[i]);
   assert.equal(parse(size, most + " " + symbols[i], most * by), 0, symbols[i]);
   assert.equal(parse(size, most + 1n + symbols[i]), 3, symbols[i]);
+  // Unit symbols are case-sensitive at every letter, including the final B.
+  const symbol = symbols[i];
+  for (let j = 0; j < symbol.length; ++j) {
+    const c = symbol[j];
+    const flipped = c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase();
+    const text = "1 " + symbol.slice(0, j) + flipped + symbol.slice(j + 1);
+    assert.equal(parse(size, text), 2, text);
+  }
   if (i === 0) return;
   assert.equal(lib.call("to_bytes", most + 1n, i, 0n), 0, symbols[i]);
   assert.equal(lib.call("from_bytes", most * by - 1n, i, 0n), 0, symbols[i]);
