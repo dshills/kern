@@ -702,6 +702,10 @@ Use quadratic or cubic easing, `smoothstep`, or `smootherstep` to
 shape progress. `lerp` allows extrapolation. `cubic_bezier` and
 `catmull_rom` clamp their time parameter and operate on one f64 channel.
 
+Floating-point rounding can make `smoothstep`, `smootherstep`, and even
+`cubic_bezier` with ordered control points decrease slightly between
+adjacent representable inputs.
+
 ## Histograms (`std/histogram`)
 
 `Histogram.new(bounds)` copies a nonempty, strictly increasing slice of

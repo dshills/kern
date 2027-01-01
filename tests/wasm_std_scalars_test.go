@@ -3,11 +3,11 @@ package tests
 import "testing"
 
 // Combined Wasm regression covering the allocation-free scalar and value
-// modules std/math, std/geometry, std/noise, std/spatial and std/uuid. Extreme
-// floats, noise coordinates and dynamic UUID words cross the Wasm boundary
-// from Node so release builds exercise runtime Wasm instructions rather than
-// constant-folding everything.
+// modules std/animation, std/math, std/geometry, std/noise, std/spatial and
+// std/uuid. Node passes extreme floats, noise coordinates and UUID words
+// across the Wasm boundary to exercise runtime instructions in release builds.
 const wasmStdScalarsLibrary = `module lib
+import "std/animation"
 import "std/geometry"
 import "std/math"
 import "std/noise"
@@ -55,6 +55,22 @@ extern "C" func math_abs_f32(x: f32) -> f32 { return math.abs_f32(x) }
 extern "C" func math_min_f32(a: f32, b: f32) -> f32 { return math.min_f32(a, b) }
 extern "C" func math_max_f32(a: f32, b: f32) -> f32 { return math.max_f32(a, b) }
 extern "C" func math_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { return math.clamp_f32(x, lo, hi) }
+
+extern "C" func animation_check(t: f64, big: f64, zero: f64) -> u32 {
+    // Sample at 1/4 so in, out and in-out curves have distinct exact values.
+    if !pos_zero(animation.clamp_unit(zero)) || animation.linear(big) != 1.0f64 { return 1u32 }
+    if animation.ease_in_quad(t) != 0.0625f64 || animation.ease_out_quad(t) != 0.4375f64 || animation.ease_in_out_quad(t) != 0.125f64 { return 2u32 }
+    if animation.ease_in_cubic(t) != 0.015625f64 || animation.ease_out_cubic(t) != 0.578125f64 || animation.ease_in_out_cubic(t) != 0.0625f64 { return 3u32 }
+    if animation.smoothstep(t) != 0.15625f64 || animation.smootherstep(t) != 0.103515625f64 { return 4u32 }
+    if animation.smoothstep_range(1.0f64, 0.0f64, t) != 0.84375f64 || animation.smootherstep_range(1.0f64, 0.0f64, t) != 0.896484375f64 { return 5u32 }
+
+    // The span overflows, but these interpolated values are representable.
+    if animation.normalize(zero, big, -big) != 0.5f64 { return 6u32 }
+    if animation.lerp(-big, big, 2.0f64 * t) != 0.0f64 || animation.lerp_clamped(-big, big, -t) != -big { return 7u32 }
+    if animation.cubic_bezier(-big, -big, big, big, 2.0f64 * t) != 0.0f64 { return 8u32 }
+    if !near(animation.catmull_rom(-big, big, -big, big, t) / big, 0.6875f64, 0.000000000000001f64) { return 9u32 }
+    return 0u32
+}
 
 extern "C" func math_check(biggest: f64, smallest: f64, inf: f64, nan: f64) -> u32 {
     if !(math.pi > 3.14f64 && math.pi < 3.15f64 && math.e > 2.71f64 && math.e < 2.72f64) { return 1u32 }
@@ -333,6 +349,7 @@ const lib = openLibrary(
     math_min_f32: ["f32", "f32"],
     math_max_f32: ["f32", "f32"],
     math_clamp_f32: ["f32", "f32", "f32"],
+    animation_check: ["f64", "f64", "f64"],
     math_check: ["f64", "f64", "f64", "f64"],
     math_f32_check: ["f32", "f32", "f32", "f32", "f32", "f32", "f32", "f32"],
     vector_length: ["f64", "f64", "f64"],
@@ -350,6 +367,7 @@ const lib = openLibrary(
     math_min_f32: "f32",
     math_max_f32: "f32",
     math_clamp_f32: "f32",
+    animation_check: "u32",
     math_check: "u32",
     math_f32_check: "u32",
     vector_length: "f64",
@@ -365,6 +383,7 @@ const lib = openLibrary(
 assert.ok(Object.is(lib.call("math_min", 0, -0), -0), "math_min(0, -0)");
 assert.ok(Object.is(lib.call("math_min", -0, 0), -0), "math_min(-0, 0)");
 assert.ok(Number.isNaN(lib.call("math_min", NaN, 1)), "math_min(NaN, 1)");
+assert.equal(lib.call("animation_check", 0.25, Number.MAX_VALUE, -0), 0, "animation_check");
 assert.equal(lib.call("math_check", Number.MAX_VALUE, Number.MIN_VALUE, Infinity, NaN), 0, "math_check");
 
 const f32Max = (2 - 2 ** -23) * 2 ** 127;
