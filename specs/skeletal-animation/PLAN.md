@@ -9,7 +9,7 @@ results and outstanding platform checks. Keep implementation outside RC2.
 The first useful release ends at P5. P6–P7 are a separate performance
 decision. Each phase ends with tested, independently revertible commits.
 Record compiler revisions, commands, fixture hashes and actual results
-in a new `docs/reports/skeletal-animation.md` as work lands.
+in the verification report as work lands.
 
 ## Delivery map
 
@@ -111,13 +111,16 @@ common times across 24, 48 and 60 fps and irregular steps.
   intact. Keep contact scheduling in the demo until a second use proves
   the shared API.
 
+The [solver results](../../docs/reports/skeletal-animation.md#p4--two-link-contacts)
+cover synthetic terrain. The film comparison remains undocumented.
+
 **Gate.** Meet R7 contact bounds, detect a deliberately sliding foot,
 and show continuous knees through a pole singularity. Unreachable
 targets must produce finite poses and measurable residuals.
 
 ## P5 · Wildlife and release qualification
 
-- [ ] Build `examples/web-graphics/wildlife/` with one original rigged
+- [x] Build `examples/web-graphics/wildlife/` with one original rigged
   deer, neutral lighting, slope and reference grid. Expose fixed poses,
   single stepping, contact markers, skeleton overlay and weight inspection.
   Reuse the same binding for body and independently drawn details.
@@ -128,9 +131,26 @@ targets must produce finite poses and measurable residuals.
   Record actual backend, browser, OS, GPU, viewport and reduced-motion
   behavior. Include Safari on available hardware. Mark untested paths
   explicitly. Verify recovery, pause, picking and the 10,000-step run.
-- [ ] Publish module guides, asset preparation steps, a runnable example,
+- [x] Publish module guides, asset preparation steps, a runnable example,
   supported limits, performance data and known visual limitations.
-  Run the existing graphics qualification suite as well as new tests.
+- [ ] Run the existing graphics qualification suite as well as new tests.
+
+The [inspector](../../examples/web-graphics/wildlife/README.md#inspect-a-pose)
+shares the live rig. The [asset guide](../../docs/guides/skeletal-animation.md),
+[hoof tests](../../tests/skeletal-animation/hoof/hoof.test.mjs) and
+[cycle capture tool](../../tests/skeletal-animation/cycle/README.md) cover setup,
+stance limits and timestamped visual inspection.
+
+**Open for P5.** The [gait](../../examples/web-graphics/wildlife/gait/README.md)
+generates walk, stop and idle procedurally. Only the
+[listening gesture](../../examples/web-graphics/wildlife/attention/attention.kern)
+uses a masked clip. The scene meets the behavioral goal without
+the three separate clips specified above.
+
+Chrome exercised both hosts and the graphics suite passed `--fast`. The
+[Safari run](../../docs/reports/skeletal-animation.md#foreleg-revision) stopped before
+rendering because remote automation was disabled. Desktop qualification
+remains open. Physical iOS is untested.
 
 **Gate.** Meet R7 on the controlled fixtures and the reachable deer
 stances. Save a full gait cycle, a stop and a restart with timestamps.
@@ -157,18 +177,21 @@ If shading dominates, address that first.
 ## P6 · Design the optional GPU path
 
 The [PAL1 appendix and fixtures](palette/README.md) define the
-reviewed wire format. The fixtures specify expected results. Runtime
-qualification still requires the writer, registry and renderer checks below.
+reviewed wire format. The [writer](../../tests/skeletal-animation/palette-writer/writer.test.mjs)
+emits a 3,108-byte pose frame including 36 bytes of framing. The
+[registry tests](../../tests/web-graphics/palette-registry.test.mjs) check
+atomic rejection. The [selector](../../examples/web-graphics/direct/wildlife-selection.mjs)
+chooses the CPU fallback before Wasm starts.
 
 - [x] Write a protocol appendix and golden bytes before changing
   `std/scene`. Specify version negotiation, exact records, count limits,
   binding ownership, multiple actors sharing geometry, teardown, retained
   accounting and behavior on a rejected frame.
-- [ ] Implement the writer and registry validator against the same
+- [x] Implement the writer and registry validator against the same
   fixtures. Test truncated records, bad lengths, invalid joint indices,
   referenced resource removal, duplicate updates and recovery. Verify
   stock v1 and MET1 fixtures remain unchanged.
-- [ ] Keep CPU and GPU builds selectable with the same animation data.
+- [x] Keep CPU and GPU builds selectable with the same animation data.
   Choose a supported variant before instantiation. Document fallback.
 
 **Gate.** A pose-only update for 64 joints transfers 3,072 palette bytes
@@ -177,17 +200,29 @@ update leaves the committed scene untouched.
 
 ## P7 · Qualify GPU skinning
 
-- [ ] Prototype WebGPU storage buffers and WebGL 2 floating-point texture
+- [x] Prototype WebGPU storage buffers and WebGL 2 floating-point texture
   fetches in the direct renderer. Check actual device limits. Share layout
   fixtures across shaders. Keep the stock host on the CPU path until
   separately qualified.
-- [ ] Test transformed vertices through compute or transform feedback
+- [x] Test transformed vertices through compute or transform feedback
   where available, otherwise a dedicated readback pass. Compare against
   CPU positions and lighting vectors. Include shadows, conservative
   bounds, precise picking, device loss and restoration.
 - [ ] Repeat P5 measurements and compare identical frames. Record GPU
   overhead and small-mesh regressions. Keep acceleration opt-in until
   visual parity and a repeatable workload benefit are demonstrated.
+
+The [WebGPU](../../tests/skeletal-animation/palette-webgpu/README.md) and
+[WebGL 2](../../tests/skeletal-animation/palette-webgl/README.md) probes
+check vertex math. [Paired Wildlife replay](../../tests/skeletal-animation/wildlife-render/README.md)
+checks pixels, shadows and picks. The [verification report](../../docs/reports/skeletal-animation.md)
+records recovery tests separately.
+
+**Optional performance work.** The [five-run comparison](../../bench/skeletal-animation/palette/browser/README.md#five-run-qualification-on-apple-m4-pro)
+covers one and four actors on both backends. The [smaller Wildlife run](../../bench/skeletal-animation/wildlife-webgpu/README.md)
+records slower WebGL 2 pairs. Both measure through queue completion.
+Isolated GPU time where supported and paired display timing remain open.
+Neither blocks the portable release.
 
 **Gate.** R7 passes for both backends. No camera or shadow pass renders
 the bind pose during motion. Picking works without per-frame GPU readback.
