@@ -1,12 +1,20 @@
 //! phase: 6
 //! expect: output sync_channel_pool
 //! tsan: clean
-// A channel of one slot between six producers and six consumers, two of
-// them timed (specs/runtime RD5). A send wakes one receiver and a receive
-// one sender, so a wake that went to a thread which then ignored it would
-// leave a value queued with every consumer asleep: the program would hang.
+// Bounded Channel regressions (specs/runtime RD5):
+// 1. A channel of one slot between six producers and six consumers, two of
+//    them timed. A send wakes one receiver and a receive one sender, so a
+//    wake that went to a thread which then ignored it would leave a value
+//    queued with every consumer asleep: the program would hang.
+// 2. Strict FIFO order across ring-buffer wraparound, both in explicit
+//    full/partial wrap cycles (including close-and-drain across the wrap
+//    boundary) and in a bounded 1-producer / 1-consumer wraparound stream.
+// 3. Closing a full wrapped channel while senders are blocked in send: the
+//    woken senders retain ownership of their unsent nocopy values, and the
+//    already queued values stay intact until drained in FIFO order.
 module cc
 import "std/sync"
+
 func producer(ch: view[sync.Channel[u64]], n: u64) -> u64 {
     var i: u64 = 0u64
     while i < n {
@@ -36,8 +44,8 @@ func timed_consumer(ch: view[sync.Channel[u64]], total: view[Atomic[u64]]) -> u6
     }
     return 0u64
 }
-// every value sent is received exactly once
-func main() -> i32 {
+
+func pool() {
     ch := sync.Channel[u64].new(1usize)
     total := Atomic[u64].new(0u64)
     with outer := thread.scope() {
@@ -59,5 +67,364 @@ func main() -> i32 {
     }
     print_u64(total.load(Ordering.seq_cst))
     println()
+}
+
+func expect_send_ok(ch: view[sync.Channel[u64]], v: u64) {
+    match ch.send(v) {
+        Ok(u) => { }
+        Err(back) => { trap() }
+    }
+}
+func expect_try_send_ok(ch: view[sync.Channel[u64]], v: u64) {
+    match ch.try_send(v) {
+        Ok(u) => { }
+        Err(back) => { trap() }
+    }
+}
+func expect_try_send_err(ch: view[sync.Channel[u64]], v: u64) {
+    match ch.try_send(v) {
+        Ok(u) => { trap() }
+        Err(back) => { if back != v { trap() } }
+    }
+}
+func expect_send_err(ch: view[sync.Channel[u64]], v: u64) {
+    match ch.send(v) {
+        Ok(u) => { trap() }
+        Err(back) => { if back != v { trap() } }
+    }
+}
+func expect_recv(ch: view[sync.Channel[u64]], want: u64) {
+    match ch.recv() {
+        Some(v) => { if v != want { trap() } }
+        None => { trap() }
+    }
+}
+func expect_try_recv(ch: view[sync.Channel[u64]], want: u64) {
+    match ch.try_recv() {
+        Some(v) => { if v != want { trap() } }
+        None => { trap() }
+    }
+}
+func expect_recv_ns(ch: view[sync.Channel[u64]], want: u64) {
+    match ch.recv_ns(0u64) {
+        Some(v) => { if v != want { trap() } }
+        None => { trap() }
+    }
+}
+func expect_empty_closed(ch: view[sync.Channel[u64]]) {
+    match ch.recv() {
+        Some(v) => { trap() }
+        None => { }
+    }
+    match ch.try_recv() {
+        Some(v) => { trap() }
+        None => { }
+    }
+    match ch.recv_ns(0u64) {
+        Some(v) => { trap() }
+        None => { }
+    }
+}
+
+func seq_producer(ch: view[sync.Channel[u64]], count: u64) -> u64 {
+    var i: u64 = 1u64
+    while i <= count {
+        match ch.send(i) {
+            Ok(u) => { }
+            Err(v) => { trap() }
+        }
+        i = i + 1u64
+    }
+    return count
+}
+func seq_consumer(ch: view[sync.Channel[u64]], count: u64) -> u64 {
+    var expected: u64 = 1u64
+    while true {
+        match ch.recv() {
+            Some(v) => {
+                if v != expected { trap() }
+                expected = expected + 1u64
+            }
+            None => {
+                if expected != count + 1u64 { trap() }
+                return expected - 1u64
+            }
+        }
+    }
+    return 0u64
+}
+
+func run_fifo_stream(ch: view[sync.Channel[u64]], count: u64) -> Result[u64, SpawnErr] {
+    with outer := thread.scope() {
+        c := outer.spawn(seq_consumer, ch, count)?
+        with inner := thread.scope() {
+            match inner.spawn(seq_producer, ch, count) {
+                Ok(p) => { }
+                Err(e) => {
+                    ch.close()
+                    return Err(e)
+                }
+            }
+        }
+        ch.close()
+        return Ok(c.get())
+    }
+}
+
+func fifo_wraparound() {
+    ch := sync.Channel[u64].new(3usize)
+    if ch.capacity() != 3usize || ch.len() != 0usize { trap() }
+    match ch.try_recv() {
+        Some(v) => { trap() }
+        None => { }
+    }
+
+    // Fill [1, 2, 3], then advance head to 2 and wrap tail across slot 0..1.
+    expect_send_ok(ch, 1u64)
+    expect_try_send_ok(ch, 2u64)
+    expect_send_ok(ch, 3u64)
+    if ch.len() != 3usize { trap() }
+    expect_try_send_err(ch, 901u64)
+
+    expect_recv(ch, 1u64)
+    expect_try_recv(ch, 2u64)
+    if ch.len() != 1usize { trap() }
+
+    // Wrapped fill: 4 -> slot 0, 5 -> slot 1 while 3 sits at slot 2.
+    expect_send_ok(ch, 4u64)
+    expect_try_send_ok(ch, 5u64)
+    if ch.len() != 3usize { trap() }
+    expect_try_send_err(ch, 902u64)
+
+    // Pop 3 so head wraps from 2 back to 0, then refill slot 2 with 6.
+    expect_recv_ns(ch, 3u64)
+    if ch.len() != 2usize { trap() }
+    expect_send_ok(ch, 6u64)
+    if ch.len() != 3usize { trap() }
+
+    // Drive four more pop-2/push-2 cycles so every head phase (0, 1, 2) wraps.
+    var next_recv: u64 = 4u64
+    var next_send: u64 = 7u64
+    var cycle: u64 = 0u64
+    while cycle < 4u64 {
+        expect_recv(ch, next_recv)
+        next_recv = next_recv + 1u64
+        expect_try_recv(ch, next_recv)
+        next_recv = next_recv + 1u64
+        if ch.len() != 1usize { trap() }
+        expect_send_ok(ch, next_send)
+        next_send = next_send + 1u64
+        expect_try_send_ok(ch, next_send)
+        next_send = next_send + 1u64
+        if ch.len() != 3usize { trap() }
+        expect_try_send_err(ch, 903u64)
+        cycle = cycle + 1u64
+    }
+
+    // Close while full and wrapped (12 at slot 2, 13 at slot 0, 14 at slot 1)
+    // and verify FIFO drain across the wraparound boundary.
+    ch.close()
+    if !ch.is_closed() || ch.len() != 3usize { trap() }
+    expect_try_send_err(ch, 904u64)
+    expect_send_err(ch, 905u64)
+
+    expect_recv(ch, 12u64)
+    expect_try_recv(ch, 13u64)
+    expect_recv_ns(ch, 14u64)
+    if ch.len() != 0usize { trap() }
+    expect_empty_closed(ch)
+
+    // Bounded concurrent 1-producer / 1-consumer FIFO over 10 wraparounds.
+    stream := sync.Channel[u64].new(3usize)
+    var streamed: u64 = 0u64
+    match run_fifo_stream(stream, 30u64) {
+        Ok(n) => { streamed = n }
+        Err(e) => { trap() }
+    }
+    print_str("fifo wraparound: ")
+    print_u64(next_send - 1u64)
+    print_str(" ")
+    print_u64(streamed)
+    println()
+}
+
+struct Token nocopy { id: u64; drops: Shared[Atomic[u64]] }
+impl Token {
+    destructor(edit self) {
+        old := self.drops.get().fetch_add(1u64, Ordering.seq_cst)
+    }
+}
+
+func make_token(id: u64, drops: view[Shared[Atomic[u64]]]) -> Token {
+    return Token { id: id, drops: drops.clone() }
+}
+
+func blocked_sender(
+    ch: view[sync.Channel[Token]],
+    tok: own Token,
+    entered: view[sync.WaitGroup],
+    done: view[Atomic[u32]],
+) -> Token {
+    entered.done()
+    match ch.send(tok) {
+        Ok(u) => { trap() }
+        Err(back) => {
+            if back.drops.get().load(Ordering.seq_cst) != 0u64 { trap() }
+            finished := done.fetch_add(1u32, Ordering.seq_cst)
+            return back
+        }
+    }
+    trap()
+}
+
+func run_close_with_full_senders(
+    ch: view[sync.Channel[Token]],
+    d1: view[Shared[Atomic[u64]]],
+    d2: view[Shared[Atomic[u64]]],
+    d3: view[Shared[Atomic[u64]]],
+    d4: view[Shared[Atomic[u64]]],
+) -> Result[u64, SpawnErr] {
+    entered := sync.WaitGroup.new()
+    entered.add(2u32)
+    done := Atomic[u32].new(0u32)
+    with s := thread.scope() {
+        j1 := s.spawn(blocked_sender, ch, make_token(203u64, d3), entered, done)?
+        match s.spawn(blocked_sender, ch, make_token(204u64, d4), entered, done) {
+            Ok(j2) => {
+                // Both workers reached the send. Closing may race with either
+                // entering the wait, and ownership must hold in both cases.
+                entered.wait()
+                // Neither sender may complete while the channel is open and full,
+                // and neither queued nor blocked values may be dropped early.
+                if done.load(Ordering.seq_cst) != 0u32 { trap() }
+                if d1.get().load(Ordering.seq_cst) != 0u64 { trap() }
+                if d2.get().load(Ordering.seq_cst) != 0u64 { trap() }
+                if d3.get().load(Ordering.seq_cst) != 0u64 { trap() }
+                if d4.get().load(Ordering.seq_cst) != 0u64 { trap() }
+
+                ch.close()
+
+                r1 := j1.get()
+                r2 := j2.get()
+                if done.load(Ordering.seq_cst) != 2u32 { trap() }
+                if r1.id != 203u64 || r2.id != 204u64 { trap() }
+                if d3.get().load(Ordering.seq_cst) != 0u64 { trap() }
+                if d4.get().load(Ordering.seq_cst) != 0u64 { trap() }
+
+                id1 := r1.id
+                id2 := r2.id
+                drop(r1)
+                if d3.get().load(Ordering.seq_cst) != 1u64 { trap() }
+                if d4.get().load(Ordering.seq_cst) != 0u64 { trap() }
+                drop(r2)
+                if d4.get().load(Ordering.seq_cst) != 1u64 { trap() }
+                return Ok(id1 * 1000u64 + id2)
+            }
+            Err(e) => {
+                ch.close()
+                return Err(e)
+            }
+        }
+    }
+}
+
+func close_with_full_sender() {
+    d0 := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    d1 := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    d2 := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    d_try := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    d3 := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+    d4 := Shared[Atomic[u64]].new(Atomic[u64].new(0u64))
+
+    ch := sync.Channel[Token].new(2usize)
+    // Advance head to 1 so the full channel wraps around slot 1 -> slot 0.
+    match ch.try_send(make_token(100u64, d0)) {
+        Ok(u) => { }
+        Err(back) => { trap() }
+    }
+    match ch.recv() {
+        Some(v) => {
+            if v.id != 100u64 || d0.get().load(Ordering.seq_cst) != 0u64 { trap() }
+            drop(v)
+            if d0.get().load(Ordering.seq_cst) != 1u64 { trap() }
+        }
+        None => { trap() }
+    }
+
+    match ch.try_send(make_token(101u64, d1)) {
+        Ok(u) => { }
+        Err(back) => { trap() }
+    }
+    match ch.try_send(make_token(102u64, d2)) {
+        Ok(u) => { }
+        Err(back) => { trap() }
+    }
+    if ch.len() != 2usize { trap() }
+
+    // Non-blocking send on a full open channel also returns ownership intact.
+    match ch.try_send(make_token(200u64, d_try)) {
+        Ok(u) => { trap() }
+        Err(back) => {
+            if back.id != 200u64 || d_try.get().load(Ordering.seq_cst) != 0u64 { trap() }
+            drop(back)
+            if d_try.get().load(Ordering.seq_cst) != 1u64 { trap() }
+        }
+    }
+
+    var returned_pair: u64 = 0u64
+    match run_close_with_full_senders(ch, d1, d2, d3, d4) {
+        Ok(pair) => { returned_pair = pair }
+        Err(e) => { trap() }
+    }
+
+    // Queued items survived close and drain in FIFO order with intact ownership.
+    if !ch.is_closed() || ch.len() != 2usize { trap() }
+    if d1.get().load(Ordering.seq_cst) != 0u64 || d2.get().load(Ordering.seq_cst) != 0u64 { trap() }
+
+    var q1_id: u64 = 0u64
+    match ch.recv() {
+        Some(v) => {
+            q1_id = v.id
+            if q1_id != 101u64 || d1.get().load(Ordering.seq_cst) != 0u64 { trap() }
+            drop(v)
+            if d1.get().load(Ordering.seq_cst) != 1u64 || d2.get().load(Ordering.seq_cst) != 0u64 { trap() }
+        }
+        None => { trap() }
+    }
+
+    var q2_id: u64 = 0u64
+    match ch.try_recv() {
+        Some(v) => {
+            q2_id = v.id
+            if q2_id != 102u64 || d2.get().load(Ordering.seq_cst) != 0u64 { trap() }
+            drop(v)
+            if d2.get().load(Ordering.seq_cst) != 1u64 { trap() }
+        }
+        None => { trap() }
+    }
+
+    if ch.len() != 0usize { trap() }
+    match ch.recv() {
+        Some(v) => { trap() }
+        None => { }
+    }
+
+    print_str("close full sender: ")
+    print_u64(returned_pair / 1000u64)
+    print_str(" ")
+    print_u64(returned_pair % 1000u64)
+    print_str(" ")
+    print_u64(q1_id)
+    print_str(" ")
+    print_u64(q2_id)
+    println()
+}
+
+// every value sent is received exactly once, FIFO holds over wraparound,
+// and closing with blocked senders on a full channel retains ownership
+func main() -> i32 {
+    pool()
+    fifo_wraparound()
+    close_with_full_sender()
     return 0i32
 }
