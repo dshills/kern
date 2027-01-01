@@ -159,6 +159,22 @@ to check reflected directions, the longitude seam, HDR values, updates and
 removal in offline Chrome. It runs both WebGPU and WebGL 2 by default.
 Pass `webgpu` or `webgl2` to select one.
 
+### Check HDR recovery in Spline Flight
+
+From the repository root, build the demo and run the offline Chrome test.
+
+```sh
+npm --prefix examples/web-graphics run spline-flight
+node tests/web-graphics/environment-recovery.browser.mjs
+```
+
+The test switches palettes while paused, then triggers WebGPU device loss or
+WebGL 2 context loss through the browser APIs. It also checks automatic
+fallback by denying the next WebGPU adapter request. The recovered view must
+match a reference on the same backend and still respond to picks. Pass
+`webgpu`, `webgl2` or `fallback` to select a case. The fallback case also runs
+WebGL 2 to capture its reference.
+
 ## Embed Kern geometry in an existing Three.js app
 
 Run from the repository root with Go, Clang, LLD, Node and Chrome installed.
