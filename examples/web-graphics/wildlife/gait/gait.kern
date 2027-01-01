@@ -54,7 +54,9 @@ struct Moment {
     Hooves: [4]Hoof  // fore left, fore right, hind left, hind right
 }
 
-func wave(strides: f64) -> f64 { return linalg.sin_cos(2.0f64 * math.pi * strides).cos }
+func wave(strides: f64) -> f64 {
+    return linalg.sin_cos(2.0f64 * math.pi * (strides - math.floor(strides))).cos
+}
 
 // bump rises from 0 to 1 and returns over 0..1 with level ends, sooner than
 // it falls: a hoof snaps up and is then carried forward.
@@ -98,16 +100,33 @@ struct Wanted {
     fold: f64  // 0 to 1 while the hoof is carried forward
 }
 
-// elbow puts the joint between an upper arm of length a and a reach of
-// length b that ends at goal, behind the line between them.
-func elbow(shoulder: geometry.Vec3, goal: geometry.Vec3, a: f64, b: f64) -> geometry.Vec3 {
+// elbow_dir is the unit direction from shoulder to elbow for an upper arm of
+// length a and a remaining reach of length b ending at goal, behind the line
+// between them.
+func elbow_dir(shoulder: geometry.Vec3, goal: geometry.Vec3, a: f64, b: f64, bind: geometry.Vec3) -> geometry.Vec3 {
     ray := goal.subtract(shoulder)
-    axis := ik.unit(ray)
-    back := ik.project(axis, geometry.vec3(0.0f64, 0.0f64, 1.0f64))
-    d := math.clamp(ray.length(), math.abs(a - b), a + b)
-    along := (d * d + a * a - b * b) / (2.0f64 * d)
-    aside := sqrt(math.max(a * a - along * along, 0.0f64))
-    return shoulder.add(axis.scale(along)).add(back.scale(aside))
+    distance := ray.length()
+    var axis: geometry.Vec3 = ik.unit(ray)
+    if distance == 0.0f64 { axis = ik.unit(bind) }
+    var back: geometry.Vec3 = ik.project(axis, geometry.vec3(0.0f64, 0.0f64, 1.0f64))
+    if back.dot(back) == 0.0f64 {
+        back = ik.project(axis, geometry.vec3(0.0f64, 1.0f64, 0.0f64))
+    }
+    far := a + b
+    if distance >= far { return axis }
+    near := math.abs(a - b)
+    if distance <= near {
+        if distance == 0.0f64 && near == 0.0f64 { return back }
+        if a >= b { return axis }
+        return axis.scale(-1.0f64)
+    }
+    ratio := (a - b) / distance
+    span := distance / far
+    along := 0.5f64 * (span + ratio)
+    aside := 0.5f64 * sqrt(math.max(((far - distance) / far) * (1.0f64 + span) * (1.0f64 - ratio) * (1.0f64 + ratio), 0.0f64))
+    dir := ik.unit(axis.scale(along).add(back.scale(aside)))
+    if dir.dot(dir) == 0.0f64 { return axis }
+    return dir
 }
 
 // place_leg turns the top four joints of a leg below body and returns the
@@ -130,9 +149,14 @@ func place_leg(joints: view[]skeleton.Joint, locals: edit[]skeleton.Local, top: 
         // A nearly straight forearm and cannon share the work with the
         // shoulder, which would otherwise have to hold still.
         shoulder := under(body, locals[top])
-        reach := b2.add(b3).length() * (1.0f64 - 0.14f64 * want.fold)
-        bend := elbow(shoulder.translation, fetlock, b1.length(), reach)
-        locals[top].rotation = ik.swing(linalg.Quat.identity(), b1, ik.unit(body.rotation.conjugate().rotate(bend.subtract(shoulder.translation))))?
+        l2 := b2.length()
+        l3 := b3.length()
+        near23 := math.abs(l2 - l3)
+        far23 := l2 + l3
+        margin := 0.000000001f64 * (far23 - near23)
+        reach := math.clamp(b2.add(b3).length() * (1.0f64 - 0.14f64 * want.fold), near23 + margin, far23 - margin)
+        dir := elbow_dir(shoulder.translation, fetlock, b1.length(), reach, body.rotation.rotate(b1))
+        locals[top].rotation = ik.swing(linalg.Quat.identity(), b1, body.rotation.conjugate().rotate(dir))?
         above = under(body, locals[top])
         chain = ik.Chain { root: top + 1usize, mid: top + 2usize, tip: top + 3usize }
         goal = fetlock

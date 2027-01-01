@@ -15,7 +15,7 @@ const corner: f64 = 1.2f64
 
 // Ground is level, one endless plane, or a hill: level up to start metres
 // forward, climbing until start + run, then level. Make one with the
-// functions below. All of them pass through the origin.
+// functions below. A hill may begin behind the origin.
 struct Ground { grade: f64; start: f64; run: f64; endless: bool }
 
 // Flat is level ground.
@@ -52,14 +52,22 @@ impl Ground {
     // height is the y of the surface at z.
     func height(view self, z: f64) -> f64 {
         if self.endless { return -z * self.grade }
-        d := -z - self.start
+        x := -z
+        if x <= self.start { return 0.0f64 }
+        if self.run == 0.0f64 && math.is_finite(z) { return 0.0f64 }
+        d := x - self.start
+        if d > self.run && d - self.run >= corner { return self.grade * self.run }
         return self.grade * (eased(d, corner) - eased(d - self.run, corner))
     }
 
     // grade_at is the rise over run at z, positive uphill.
     func grade_at(view self, z: f64) -> f64 {
         if self.endless { return self.grade }
-        d := -z - self.start
+        x := -z
+        if x <= self.start { return 0.0f64 }
+        if self.run == 0.0f64 && math.is_finite(z) { return 0.0f64 }
+        d := x - self.start
+        if d > self.run && d - self.run >= corner { return 0.0f64 }
         return self.grade * (ease(d, corner) - ease(d - self.run, corner))
     }
 

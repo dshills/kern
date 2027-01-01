@@ -247,14 +247,213 @@ test('the seed changes steps and nothing else', () => {
 });
 
 test('it stands in the bind pose before and after', () => {
-  const run = targets[1][1];
-  for (const time of [-1e300, -5, 12, 1e9, 1e300]) {
-    const [m] = play(run, {seed: 9}, [time]);
-    good(m);
-    world(m).forEach(({at}, j) => assert.ok(size(sub(sub(at, m.actor), landmarks[j])) < 0.03, `joint ${j}`));
+  for (const [target, run] of targets) {
+    for (const time of [-Number.MAX_VALUE, -1.5e308, -1e300, -5, 12, 1e9, 1e300, 1.5e308, Number.MAX_VALUE]) {
+      const [m] = play(run, {seed: 9}, [time]);
+      good(m);
+      assert.equal(m.activity, 0, `${target} t=${time}`);
+      assert.ok(m.hooves.every(h => h.planted && h.reached), `${target} t=${time}`);
+      world(m).forEach(({at}, j) => assert.ok(size(sub(sub(at, m.actor), landmarks[j])) < 0.03, `${target} joint ${j}`));
+    }
   }
+  const run = targets[1][1];
   const [once] = play(run, {second: 0, start: 2}, [1e4]), [shifted] = play(run, {second: 0}, [1e4]);
   assert.equal(once.distance, shifted.distance);
+});
+
+test('transition boundaries and valid plan extremes', () => {
+  const boutLen = n => n === 0 ? 0 : n - 1 + LEAD[1] + SWING;
+  for (const [target, run] of targets) {
+    // Pre-start has all four hooves planted; Start lifts hind left; stops and ends land square.
+    for (const start of [-1000, 0, 5, 1000]) {
+      for (const period of [0.5, 0.7, 1.1, 1.3, 4.0]) {
+        for (const first of [2, 4, 17, 10000]) {
+          const course = {kind: 'flat', seed: 1, start, period, first, rest: 2, second: first};
+          const stops = start + period * boutLen(first);
+          const resumes = stops + 2;
+          const ends = resumes + period * boutLen(first);
+          const [before, atStart, atStop, atResume, atEnd] = play(run, course, [start - 1e-6, start, stops, resumes, ends]);
+          for (const m of [before, atStart, atStop, atResume, atEnd]) good(m);
+          assert.deepEqual(before.hooves.map(h => h.planted), [true, true, true, true], `${target} before`);
+          assert.deepEqual(atStart.hooves.map(h => h.planted), [true, true, false, true], `${target} start`);
+          assert.deepEqual(atStop.hooves.map(h => h.planted), [true, true, true, true], `${target} stop`);
+          assert.equal(atStop.activity, 0, `${target} stop activity`);
+          assert.equal(atStop.phase, boutLen(first), `${target} stop phase`);
+          assert.deepEqual(atResume.hooves.map(h => h.planted), [true, true, false, true], `${target} resume`);
+          assert.deepEqual(atEnd.hooves.map(h => h.planted), [true, true, true, true], `${target} end`);
+          assert.equal(atEnd.activity, 0, `${target} end activity`);
+          assert.equal(atEnd.phase, boutLen(first), `${target} end phase`);
+        }
+      }
+    }
+
+    // Rest = 0 joins two bouts continuously with strictly non-decreasing distance.
+    for (const course of [
+      {kind: 'flat', first: 2, rest: 0, second: 2, stride: 0.9, seed: 7},
+      {kind: 'ramp', grade: 0.3, first: 4, rest: 0, second: 4, period: 0.5, seed: 7},
+      {kind: 'hill', grade: 0.25, from: 1, run: 2, first: 4, rest: 0, second: 4, seed: 7},
+      {kind: 'flat', first: 10000, rest: 0, second: 10000, stride: 0.9, seed: 7},
+    ]) {
+      const period = course.period || (1.1 + 0.5 * Math.abs(course.grade ?? 0));
+      const join = period * boutLen(course.first);
+      const dt = 1e-6;
+      const ms = play(run, course, [join - dt, join, join + dt]);
+      for (const m of ms) good(m);
+      const ws = ms.map(world);
+      assert.ok(ms[1].distance >= ms[0].distance && ms[2].distance >= ms[1].distance, `${target} non-monotone distance`);
+      for (let j = 0; j < 29; j++) {
+        assert.ok(size(sub(ws[1][j].at, ws[0][j].at)) < 1e-5, `${target} jump before join joint ${j}`);
+        assert.ok(size(sub(ws[2][j].at, ws[1][j].at)) < 1e-5, `${target} jump after join joint ${j}`);
+      }
+      assert.deepEqual(ms[1].hooves.map(h => h.planted), [true, true, false, true], `${target} join lift`);
+    }
+
+    // Hills with large negative start avoid cancellation and overflow.
+    for (const from of [-1e20, -1e308, -Number.MAX_VALUE]) {
+      const [m] = play(run, {kind: 'hill', grade: 0.25, from, run: 2, seed: 1}, [2]);
+      good(m);
+      assert.equal(m.actor[1], 0.5, `${target} hill from=${from}`);
+      assert.ok(m.hooves.every(h => h.reached), `${target} hill from=${from}`);
+    }
+
+    // Single bout, zero-run hill, and tiny stride all succeed cleanly.
+    for (const course of [
+      {kind: 'ramp', grade: 0.3, first: 2, rest: 3, second: 0, seed: 7},
+      {kind: 'hill', grade: 0.3, from: 0, run: 0, first: 2, rest: 0, second: 2, seed: 7},
+      {kind: 'flat', stride: 1e-12, first: 2, rest: 0, second: 2, seed: 7},
+    ]) {
+      const [m] = play(run, course, [1.5]);
+      good(m);
+      assert.ok(m.hooves.every(h => h.reached), `${target} ${JSON.stringify(course)}`);
+    }
+  }
+});
+
+test('schedule methods and ground helpers handle boundary plans', () => {
+  writeFileSync(join(dir, 'schedule_check.kern'), `module schedcheck
+import "gait"
+import "std/math"
+
+func main() -> i32 {
+    single := gait.Walk(gait.Flat(), 1u64, 4u32, 3.0f64, 0u32)
+    if single.ends() != single.stops() { return 1i32 }
+    if single.distance(single.stops()) != single.distance(single.ends() + 10.0f64) { return 2i32 }
+
+    two := gait.Walk(gait.Flat(), 7u64, 2u32, 0.0f64, 2u32)
+    if two.resumes() != two.stops() { return 3i32 }
+    d0 := two.distance(two.stops() - 0.000001f64)
+    d1 := two.distance(two.stops())
+    d2 := two.distance(two.stops() + 0.000001f64)
+    if d1 < d0 || d2 < d1 { return 4i32 }
+
+    hill := gait.Hill(0.25f64, -100000000000000000000.0f64, 2.0f64)
+    if math.abs(hill.height(-1.0f64) - 0.5f64) > 0.000000000001f64 { return 5i32 }
+    if hill.grade_at(-1.0f64) != 0.0f64 { return 6i32 }
+    return 0i32
+}
+`);
+  compile('run', 'schedule_check.kern');
+});
+
+test('fore-leg IK handles coincident, collinear, unequal, and tiny-bone rigs', () => {
+  const clone = fn => joints.map((j, i) => {
+    const c = {parent: j.parent, move: [...j.move], turn: [...j.turn]};
+    fn(c, i);
+    return c;
+  });
+  const baseRig = clone((c, i) => {
+    if (i === 0) c.move = [0, 0.25, 0];
+    if (i === 1 || i === 2 || i === 9) c.move = [0, 0, 0];
+    if (i === 10) c.move = [0, -0.2, 0];
+    if (i === 11) c.move = [0, 0.1, 0];
+    if (i === 12) c.move = [0, 0.1, 0];
+    if (i === 13) c.move = [0, -0.25, 0];
+    if (i === 19 || i === 24) c.move[2] = 0.5;
+  });
+  const [probe] = play(targets[0][1], {seed: 1}, [-10], {rig: baseRig});
+  const exactWhereX = probe.hooves[0].target[0];
+  const exactWhereZ = probe.hooves[0].target[2];
+  const exactBreathY = world(probe)[0].at[1] - 0.25;
+
+  // 1. Exact fetlock == shoulder, both a == reach and a != reach.
+  const coincidentEqual = clone((c, i) => {
+    c.move = [...baseRig[i].move];
+    if (i === 10) c.move = [-exactWhereX / 2, -0.2, -exactWhereZ / 2];
+    if (i === 11) c.move = [-exactWhereX / 4, 0.1, -exactWhereZ / 4];
+    if (i === 12) c.move = [-exactWhereX / 4, 0.1, -exactWhereZ / 4];
+    if (i === 13) c.move = [0, -(0.25 + exactBreathY), 0];
+  });
+  const coincidentUnequal = clone((c, i) => {
+    c.move = [...baseRig[i].move];
+    if (i === 10) c.move = [0, -0.3, 0];
+    if (i === 11) c.move = [-exactWhereX, 0.15, 0];
+    if (i === 12) c.move = [0, 0.15, -exactWhereZ];
+    if (i === 13) c.move = [0, -(0.25 + exactBreathY), 0];
+  });
+
+  // 2. Collinear fetlock - shoulder purely along -Z (parallel to elbow pole).
+  const [stdBase] = play(targets[0][1], {seed: 1}, [-10]);
+  const scatterX = stdBase.hooves[0].target[0] - landmarks[13][0];
+  const scatterZ = stdBase.hooves[0].target[2] - landmarks[13][2];
+  const breathY = world(stdBase)[0].at[1] - joints[0].move[1];
+  const curShY = joints[0].move[1] + breathY + joints[1].move[1] + joints[2].move[1] + joints[9].move[1];
+  const collinearZ = clone((c, i) => {
+    if (i === 9) c.move[1] += (-joints[13].move[1] - curShY);
+    if (i === 10) c.move = [0, -0.25, 0];
+    if (i === 11) c.move = [-scatterX / 2, 0.125, (-0.35 - scatterZ) / 2];
+    if (i === 12) c.move = [-scatterX / 2, 0.125, (-0.35 - scatterZ) / 2];
+  });
+
+  // 3. Unequal forearm/cannon whose bind |b2+b3|*(1-0.14*fold) falls below |l2-l3|.
+  const unequalFore = clone((c, i) => {
+    if (i === 11) c.move = [0, -0.42, 0];
+    if (i === 12) c.move = [0, -0.02, 0];
+  });
+
+  // 4. Folded bind (b2 + b3 == 0) and tiny/subnormal fore-leg bones.
+  const foldedBind = clone((c, i) => {
+    if (i === 11) c.move = [0, -0.2, 0];
+    if (i === 12) c.move = [0, 0.2, 0];
+  });
+  const tinyFore = clone((c, i) => {
+    if (i >= 10 && i <= 13) c.move = c.move.map(x => x * 1e-160);
+  });
+  const subnormalUpper = clone((c, i) => {
+    if (i === 10) c.move = [0, -1e-320, 0];
+  });
+
+  for (const [target, run] of targets) {
+    for (const [label, rig] of [
+      ['coincident a==reach', coincidentEqual],
+      ['coincident a!=reach', coincidentUnequal],
+      ['collinear Z', collinearZ],
+    ]) {
+      const [m] = play(run, {seed: 1}, [-10], {rig});
+      good(m);
+      const w = world(m);
+      assert.ok(m.hooves[0].reached && m.hooves[0].residual === 0, `${target} ${label}`);
+      assert.ok(size(sub(w[13].at, m.hooves[0].target)) < 1e-12, `${target} ${label} tip error`);
+    }
+
+    const aLen = size(unequalFore[10].move), maxReach = aLen + 0.44;
+    for (const m of play(run, {seed: 1}, Array.from({length: 60}, (_, i) => i / 30), {rig: unequalFore})) {
+      good(m);
+      const w = world(m), h = m.hooves[0];
+      const sh = w[9].at, fe = w[12].at, tip = w[13].at;
+      const goalDist = size(sub(sub(h.target, sub(tip, fe)), sh));
+      if (goalDist < maxReach - 1e-9) {
+        assert.ok(h.reached && h.residual === 0, `${target} unequalFore reachable frame`);
+      }
+      assert.ok(Math.abs(size(sub(tip, h.target)) - h.residual) < 1e-9, `${target} unequalFore residual`);
+    }
+
+    for (const [label, rig] of [['foldedBind', foldedBind], ['tinyFore', tinyFore], ['subnormalUpper', subnormalUpper]]) {
+      const [m] = play(run, {seed: 1}, [1], {rig});
+      good(m);
+      const w = world(m), h = m.hooves[0];
+      assert.ok(Math.abs(size(sub(w[13].at, h.target)) - h.residual) < 1e-9, `${target} ${label} residual`);
+    }
+  }
 });
 
 test('an unreachable hoof is reported, not hidden', () => {
@@ -274,7 +473,7 @@ test('errors leave the destination alone', () => {
   const cases = [
     ...[{kind: 'ramp', grade: 0.31}, {kind: 'ramp', grade: NaN}, {kind: 'hill', grade: 0.1, run: -1}, {kind: 'hill', from: Infinity},
       {first: 0}, {first: 1}, {first: 10001}, {second: 1}, {second: 10001}, {rest: -1}, {rest: NaN}, {start: Infinity},
-      {period: 0.49}, {period: 5}, {period: NaN}, {stride: -1}, {stride: 0.91}, {stride: NaN}].map(course => [1, -1, course]),
+      {start: 1e308, rest: 1e308}, {period: 0.49}, {period: 5}, {period: NaN}, {stride: -1}, {stride: 0.91}, {stride: NaN}].map(course => [1, -1, course]),
     [2, -1, {}, NaN], [2, -1, {}, Infinity],
     [3, -1, {}, 1, {rig: []}], [3, -1, {}, 1, {rig: joints.slice(1)}], [3, -1, {}, 1, {rig: [...joints, joints[28]]}],
     [3, -1, {}, 1, {rig: swap(4, {move: [NaN, 0, 0]})}],

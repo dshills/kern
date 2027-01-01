@@ -536,3 +536,10 @@ All packets matched byte for byte. Neither profile grew linear memory.
 | Installed rc.2 | CPU | 554.42 | 255.29 | 597.63 | 272.54 |
 | Go seed | PAL1 | 12.13 | 6.42 | 17.21 | 9.92 |
 | Installed rc.2 | PAL1 | 20.54 | 12.42 | 28.13 | 17.63 |
+
+The byte-identical comparison above ends at `295b44f6`. The subsequent
+gait correction changes how the elbow direction is computed and reduces
+periodic motion before evaluating the cosine. In a 1,200-frame standard
+walk compared with `295b44f6`, the largest absolute change in an f32
+packet component was below 7.1e−17 for both profiles and both drivers.
+Use matching gait revisions for byte-exact performance comparisons.
