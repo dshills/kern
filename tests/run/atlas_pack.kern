@@ -1,0 +1,265 @@
+//! phase: 6
+//! expect: output atlas_pack
+// std/atlas packing: uniform tile grids with and without gutters, mixed-size
+// deterministic ordering modes, batch/incremental Input parity, multi-page
+// packing, 90-degree rotation and corner UVs, determinism with dirty scratch,
+// empty input, and Packer reset.
+module t
+import "std/atlas"
+
+func check(label: view[]u8, ok: bool) { print_str(label); print_str(" "); print_bool(ok); println() }
+
+func near(a: f64, b: f64) -> bool {
+    d := a - b
+    return d <= 0.000000000001f64 && -d <= 0.000000000001f64
+}
+
+func placements_valid(cfg: atlas.Config, sprites: view[]atlas.Size, ps: view[]atlas.Placement, pages: u32) -> bool {
+    if len(ps) != len(sprites) { return false }
+    bounds := atlas.rect(0u32, 0u32, cfg.width, cfg.height)
+    for i in 0usize..len(ps) {
+        p := ps[i]
+        if p.index != u32(i) { return false }
+        if p.page >= pages { return false }
+        if p.rotated && !cfg.allow_rotation { return false }
+        s := sprites[i]
+        if p.rotated {
+            if s.width == s.height { return false }
+            if p.rect.width != s.height || p.rect.height != s.width { return false }
+        } else {
+            if p.rect.width != s.width || p.rect.height != s.height { return false }
+        }
+        match atlas.padded_rect(p.rect, cfg.gutter) {
+            Ok(pr) => { if pr != p.padded { return false } }
+            Err(e) => return false
+        }
+        if !bounds.contains(p.padded) { return false }
+        match atlas.uv_pixel_center(p.rect, cfg.width, cfg.height, cfg.origin) {
+            Ok(uv) => { if uv != p.uv { return false } }
+            Err(e) => return false
+        }
+        for j in 0usize..i {
+            if ps[j].page == p.page && ps[j].padded.overlaps(p.padded) { return false }
+        }
+    }
+    return true
+}
+
+func uniform_grid() {
+    // 16 uniform 32x32 tiles with 0 gutter pack tightly into 128x128 (100% occupancy).
+    var sprites: [16]atlas.Size = zero()
+    for i in 0usize..16usize { sprites[i] = atlas.size(32u32, 32u32) }
+    var ps: [16]atlas.Placement = zero()
+    var slots: [16]atlas.Slot = zero()
+    var free: [17]atlas.Rect = zero()
+    cfg := atlas.config(128u32, 128u32, 0u32)
+    match atlas.pack(cfg, sprites, ps, slots, free) {
+        Ok(rep) => {
+            ok := rep.placed == 16usize && rep.pages == 1u32 && rep.used_area == 16384u64 && rep.padded_area == 16384u64 && rep.atlas_area == 16384u64 && near(rep.occupancy, 1.0f64) && placements_valid(cfg, sprites, ps, rep.pages)
+            // Every tile lands on an exact 32x32 grid cell and all 16 cells are covered once.
+            var seen: [16]bool = zero()
+            for i in 0usize..16usize {
+                if ps[i].rect.x % 32u32 != 0u32 || ps[i].rect.y % 32u32 != 0u32 { ok = false }
+                cell := usize(ps[i].rect.y / 32u32) * 4usize + usize(ps[i].rect.x / 32u32)
+                if cell >= 16usize || seen[cell] { ok = false } else { seen[cell] = true }
+            }
+            for i in 0usize..16usize { if !seen[i] { ok = false } }
+            check("grid_no_gutter", ok)
+        }
+        Err(e) => check("grid_no_gutter", false)
+    }
+
+    // 16 uniform 28x28 tiles with 2px gutter -> 32x32 padded each, exact 128x128 fill.
+    for i in 0usize..16usize { sprites[i] = atlas.size(28u32, 28u32) }
+    cfg_g := atlas.config(128u32, 128u32, 2u32)
+    match atlas.pack(cfg_g, sprites, ps, slots, free) {
+        Ok(rep) => {
+            ok := rep.placed == 16usize && rep.pages == 1u32 && rep.used_area == 12544u64 && rep.padded_area == 16384u64 && near(rep.padded_occupancy, 1.0f64) && placements_valid(cfg_g, sprites, ps, rep.pages)
+            var seen: [16]bool = zero()
+            for i in 0usize..16usize {
+                if ps[i].padded.x % 32u32 != 0u32 || ps[i].padded.y % 32u32 != 0u32 { ok = false }
+                if ps[i].rect.x != ps[i].padded.x + 2u32 || ps[i].rect.y != ps[i].padded.y + 2u32 { ok = false }
+                cell := usize(ps[i].padded.y / 32u32) * 4usize + usize(ps[i].padded.x / 32u32)
+                if cell >= 16usize || seen[cell] { ok = false } else { seen[cell] = true }
+            }
+            for i in 0usize..16usize { if !seen[i] { ok = false } }
+            check("grid_with_gutter", ok)
+        }
+        Err(e) => check("grid_with_gutter", false)
+    }
+}
+
+func orders_and_incremental_parity() {
+    sprites := [
+        atlas.size(20u32, 10u32),
+        atlas.size(40u32, 40u32),
+        atlas.size(12u32, 50u32),
+        atlas.size(30u32, 24u32),
+        atlas.size(12u32, 50u32),
+        atlas.size(16u32, 16u32),
+        atlas.size(8u32, 28u32),
+        atlas.size(24u32, 12u32)
+    ]
+    var p_ls: [8]atlas.Placement = zero()
+    var p_ar: [8]atlas.Placement = zero()
+    var p_in: [8]atlas.Placement = zero()
+    var p_inc: [8]atlas.Placement = zero()
+    var slots: [8]atlas.Slot = zero()
+    var free: [9]atlas.Rect = zero()
+
+    cfg_ls := atlas.config(128u32, 128u32, 1u32)
+    cfg_ls.order = atlas.Order.LargestSide
+    cfg_ar := atlas.config(128u32, 128u32, 1u32)
+    cfg_ar.order = atlas.Order.Area
+    cfg_in := atlas.config(128u32, 128u32, 1u32)
+    cfg_in.order = atlas.Order.Input
+
+    var ok_all: bool = true
+    match atlas.pack(cfg_ls, sprites, p_ls, slots, free) {
+        Ok(r) => { if !placements_valid(cfg_ls, sprites, p_ls, r.pages) { ok_all = false } }
+        Err(e) => ok_all = false
+    }
+    match atlas.pack(cfg_ar, sprites, p_ar, slots, free) {
+        Ok(r) => { if !placements_valid(cfg_ar, sprites, p_ar, r.pages) { ok_all = false } }
+        Err(e) => ok_all = false
+    }
+    match atlas.pack(cfg_in, sprites, p_in, slots, free) {
+        Ok(r) => { if !placements_valid(cfg_in, sprites, p_in, r.pages) { ok_all = false } }
+        Err(e) => ok_all = false
+    }
+    check("all_orders_valid", ok_all)
+
+    // Duplicate sprites 2 and 4 (both 12x50) must break ties deterministically:
+    // index 2 is placed before index 4, so under LargestSide index 2 gets the earlier slot.
+    dup_ok := p_ls[2usize].rect != p_ls[4usize].rect && (p_ls[2usize].rect.y < p_ls[4usize].rect.y || (p_ls[2usize].rect.y == p_ls[4usize].rect.y && p_ls[2usize].rect.x < p_ls[4usize].rect.x))
+    check("duplicate_tie_break", dup_ok)
+
+    // Incremental Packer must match batch pack with Order.Input identically.
+    match atlas.Packer.init(cfg_in, free) {
+        Ok(packer) => {
+            var p: atlas.Packer = packer
+            inc_ok := true
+            for i in 0usize..8usize {
+                match p.insert(sprites[i], free) {
+                    Ok(pl) => {
+                        p_inc[i] = pl
+                        if pl != p_in[i] { inc_ok = false }
+                    }
+                    Err(e) => inc_ok = false
+                }
+            }
+            if p.placed != 8u32 { inc_ok = false }
+            if !near(p.occupancy(), f64(p.used_area) / 16384.0f64) { inc_ok = false }
+            if !near(p.padded_occupancy(), f64(p.padded_area) / 16384.0f64) { inc_ok = false }
+            match p.reset(free) {
+                Ok(u) => {
+                    if p.placed != 0u32 || p.free_len != 1usize || p.used_area != 0u64 || p.padded_area != 0u64 { inc_ok = false }
+                    match p.insert(sprites[0usize], free) {
+                        Ok(pl0) => { if pl0 != p_inc[0usize] { inc_ok = false } }
+                        Err(e) => inc_ok = false
+                    }
+                }
+                Err(e) => inc_ok = false
+            }
+            check("incremental_parity_and_reset", inc_ok)
+        }
+        Err(e) => check("incremental_parity_and_reset", false)
+    }
+
+    // Dirty scratch buffers must not alter deterministic output.
+    var p_ls2: [8]atlas.Placement = zero()
+    for i in 0usize..8usize {
+        slots[i] = atlas.Slot { index: 999u32, width: 777u32, height: 888u32, x: 55u32, y: 66u32, page: 7u32, placed: true, rotated: true }
+        p_ls2[i].index = 123u32
+        p_ls2[i].page = 9u32
+    }
+    for i in 0usize..9usize { free[i] = atlas.rect(999u32, 999u32, 999u32, 999u32) }
+    match atlas.pack(cfg_ls, sprites, p_ls2, slots, free) {
+        Ok(r) => {
+            same := true
+            for i in 0usize..8usize { if p_ls[i] != p_ls2[i] { same = false } }
+            check("dirty_scratch_determinism", same)
+        }
+        Err(e) => check("dirty_scratch_determinism", false)
+    }
+}
+
+func multi_page_and_rotation() {
+    // 10 sprites of 30x30 with gutter 1 -> 32x32 padded.
+    // On a 64x64 page, exactly 4 fit per page -> 3 pages (4, 4, 2).
+    var tiles: [10]atlas.Size = zero()
+    for i in 0usize..10usize { tiles[i] = atlas.size(30u32, 30u32) }
+    var ps: [10]atlas.Placement = zero()
+    var slots: [10]atlas.Slot = zero()
+    var free: [11]atlas.Rect = zero()
+    cfg := atlas.config(64u32, 64u32, 1u32)
+    match atlas.pack_pages(cfg, 4u32, tiles, ps, slots, free) {
+        Ok(rep) => {
+            var counts: [3]u32 = [0u32, 0u32, 0u32]
+            for i in 0usize..10usize {
+                if ps[i].page < 3u32 { counts[usize(ps[i].page)] = counts[usize(ps[i].page)] + 1u32 }
+            }
+            ok := rep.placed == 10usize && rep.pages == 3u32 && rep.used_area == 9000u64 && rep.padded_area == 10240u64 && rep.atlas_area == 12288u64 && counts[0usize] == 4u32 && counts[1usize] == 4u32 && counts[2usize] == 2u32 && placements_valid(cfg, tiles, ps, rep.pages)
+            check("multi_page_pack", ok)
+        }
+        Err(e) => check("multi_page_pack", false)
+    }
+
+    // Rotation: 30x10 sprite with gutter 1 (padded 32x12) into 16x36 atlas.
+    // Must fail without rotation, succeed rotated with allow_rotation = true.
+    rot_sprites := [atlas.size(30u32, 10u32)]
+    var rp: [1]atlas.Placement = zero()
+    var rs: [1]atlas.Slot = zero()
+    var rf: [2]atlas.Rect = zero()
+    rcfg := atlas.config(16u32, 36u32, 1u32)
+    var rejected_no_rot: bool = false
+    match atlas.pack(rcfg, rot_sprites, rp, rs, rf) {
+        Ok(rep) => {}
+        Err(e) => {
+            match e {
+                TooLarge => rejected_no_rot = true
+                _ => {}
+            }
+        }
+    }
+    rcfg.allow_rotation = true
+    rcfg.origin = atlas.Origin.BottomLeft
+    var rot_ok: bool = false
+    match atlas.pack(rcfg, rot_sprites, rp, rs, rf) {
+        Ok(rep) => {
+            p := rp[0usize]
+            // Placed at padded (0,0,12,32), content (1,1,10,30).
+            // Pixel-center UVs (BottomLeft, 16x36):
+            //   u0 = 1.5 / 16, u1 = 10.5 / 16
+            //   v0 = (36 - 31 + 0.5) / 36 = 5.5 / 36 (bottom row y=30)
+            //   v1 = (36 - 1 - 1 + 0.5) / 36 = 34.5 / 36 (top row y=1)
+            c := p.corners(atlas.Origin.BottomLeft)
+            rot_ok = p.rotated && p.rect == atlas.rect(1u32, 1u32, 10u32, 30u32) && p.padded == atlas.rect(0u32, 0u32, 12u32, 32u32) && near(p.uv.u0, 1.5f64 / 16.0f64) && near(p.uv.u1, 10.5f64 / 16.0f64) && near(p.uv.v0, 5.5f64 / 36.0f64) && near(p.uv.v1, 34.5f64 / 36.0f64) && near(c.top_left.u, p.uv.u1) && near(c.top_left.v, p.uv.v1) && near(c.top_right.u, p.uv.u1) && near(c.top_right.v, p.uv.v0) && near(c.bottom_right.u, p.uv.u0) && near(c.bottom_right.v, p.uv.v0) && near(c.bottom_left.u, p.uv.u0) && near(c.bottom_left.v, p.uv.v1)
+        }
+        Err(e) => {}
+    }
+    check("rotation_fit_and_corners", rejected_no_rot && rot_ok)
+}
+
+func empty_pack() {
+    var sprites: [0]atlas.Size = zero()
+    var ps: [0]atlas.Placement = zero()
+    var slots: [0]atlas.Slot = zero()
+    var free: [0]atlas.Rect = zero()
+    cfg := atlas.config(64u32, 64u32, 2u32)
+    match atlas.pack(cfg, sprites, ps, slots, free) {
+        Ok(rep) => {
+            ok := rep.placed == 0usize && rep.pages == 0u32 && rep.used_area == 0u64 && rep.padded_area == 0u64 && rep.atlas_area == 0u64 && rep.occupancy == 0.0f64 && rep.padded_occupancy == 0.0f64
+            check("empty_pack", ok)
+        }
+        Err(e) => check("empty_pack", false)
+    }
+}
+
+func main() -> i32 {
+    uniform_grid()
+    orders_and_incremental_parity()
+    multi_page_and_rotation()
+    empty_pack()
+    return 0i32
+}

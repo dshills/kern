@@ -1,0 +1,7 @@
+uv_1x1_exact_center true
+uv_orientations_and_edges true
+uv_max_u32_and_texel_center true
+rect_queries_overflow_safe true
+checked_arithmetic_errors true
+batch_errors_and_atomicity true
+packer_errors_and_atomicity true

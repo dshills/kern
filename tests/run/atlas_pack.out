@@ -1,0 +1,9 @@
+grid_no_gutter true
+grid_with_gutter true
+all_orders_valid true
+duplicate_tie_break true
+incremental_parity_and_reset true
+dirty_scratch_determinism true
+multi_page_pack true
+rotation_fit_and_corners true
+empty_pack true

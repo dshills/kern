@@ -1,0 +1,912 @@
+// std/atlas: deterministic rectangular sprite and texture-tile atlas packing
+// into fixed-size pages with caller-selected gutter padding and pixel-center
+// UVs. Imported with `import "std/atlas"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic over slices the caller supplies:
+// nothing allocates, nothing uses `unsafe`, nothing traps, and nothing needs
+// a host. It runs identically in the interpreter, native programs,
+// freestanding images, and WebAssembly (`wasm32` and `wasm64`).
+//
+// Conventions:
+//   - Pixel rectangles are half-open: `[x, x + width) x [y, y + height)`.
+//   - Gutter padding reserves `gutter` exclusive texels on all four sides of
+//     every placed sprite. A sprite of `(w, h)` placed at content rectangle
+//     `(x, y, w, h)` owns the padded footprint
+//     `(x - gutter, y - gutter, w + 2 * gutter, h + 2 * gutter)` wholly inside
+//     `[0, atlas.width) x [0, atlas.height)`. Two placements on the same page
+//     never overlap in either content or padded footprints, so each sprite can
+//     extrude its edges into its own gutter without bleeding into a neighbor
+//     or crossing the atlas border.
+//   - Pixel-center UVs inset each edge by half a texel so linear filtering
+//     clamps at the outermost texel centers:
+//         u0 = (x + 0.5) / atlas_width
+//         u1 = (x + width - 1 + 0.5) / atlas_width
+//     and similarly for `v` according to `Origin` (`TopLeft` or `BottomLeft`).
+//     For a 1-texel-wide sprite, `u0 == u1` is the exact center of that texel.
+//   - Packing uses Guillotine Best Short Side Fit with Shorter Leftover Axis
+//     splitting and immediate disjoint free-rectangle coalescing. Every tie
+//     has a strict total-order tie-breaker, so output depends solely on inputs
+//     and `Config`. Because each placement increases the free-rectangle count
+//     by at most 1, `n + 1` free rectangles always suffice for `n` sprites.
+//   - All dimension, padding, coordinate, area, and capacity calculations use
+//     checked arithmetic. Every failing batch call leaves `placements`
+//     unchanged; every failing `Packer.insert` leaves the packer and `free`
+//     unchanged.
+module atlas
+
+import "std/sort"
+
+// Origin selects the vertical texture-coordinate convention.
+union Origin {
+    TopLeft     // v = 0 at top row (y = 0), v = 1 at bottom (WebGPU, Vulkan, Metal, D3D)
+    BottomLeft  // v = 0 at bottom row (y = height - 1), v = 1 at top (OpenGL, WebGL)
+}
+
+// Order selects the deterministic packing order used by batch packing.
+union Order {
+    LargestSide // longest side desc, shortest side desc, height desc, input index asc
+    Area        // area desc, longest side desc, height desc, input index asc
+    Input       // preserve caller's input order
+}
+
+// Error reports why a fallible atlas operation failed.
+union Error {
+    InvalidAtlas    // atlas width == 0, height == 0, or max_pages == 0
+    InvalidGutter   // 2 * gutter >= atlas width or 2 * gutter >= atlas height
+    InvalidSprite   // input sprite width == 0 or height == 0
+    InvalidRect     // rectangle width == 0 or height == 0
+    OutOfBounds     // coordinate or rectangle lies outside the atlas bounds
+    Overflow        // integer addition or multiplication overflowed u32, u64, or usize
+    TooLarge        // a sprite plus its gutter padding does not fit in an empty atlas page
+    NoSpace         // sprites do not fit within the allowed atlas page(s)
+    LengthMismatch  // placements length does not match sprites length
+    Capacity        // caller-owned scratch storage is too short, or count exceeds u32
+    CorruptState    // Packer metadata or caller-owned free-rect slice is inconsistent
+}
+
+// Size is the width and height of an input sprite or tile in texels.
+struct Size { width: u32; height: u32 }
+
+// Rect is a half-open pixel rectangle `[x, x + width) x [y, y + height)`.
+struct Rect { x: u32; y: u32; width: u32; height: u32 }
+
+// Uv is a normalized texture-coordinate rectangle in `[0, 1] x [0, 1]`
+// with `u0 <= u1` and `v0 <= v1`.
+struct Uv { u0: f64; v0: f64; u1: f64; v1: f64 }
+
+// UvPoint is a single normalized texture coordinate `(u, v)`.
+struct UvPoint { u: f64; v: f64 }
+
+// UvCorners holds the four sprite-local corner UVs in clockwise order
+// starting at the sprite's own top-left corner, accounting for both UV origin
+// and 90-degree clockwise rotation.
+struct UvCorners {
+    top_left: UvPoint
+    top_right: UvPoint
+    bottom_right: UvPoint
+    bottom_left: UvPoint
+}
+
+// Config configures a fixed-size atlas page, gutter padding, optional
+// 90-degree clockwise rotation, deterministic batch order, and UV origin.
+struct Config {
+    width: u32
+    height: u32
+    gutter: u32
+    allow_rotation: bool
+    order: Order
+    origin: Origin
+}
+
+// Placement is the packed position, exclusive padded footprint, page index,
+// rotation flag, and pixel-center UV coordinates of one sprite.
+struct Placement {
+    index: u32     // original input index (or 0-based insertion sequence for Packer)
+    page: u32      // 0-based atlas page index (always 0 for single-page pack)
+    rect: Rect     // sprite content region in atlas texels
+    padded: Rect   // exclusive footprint including gutter on all four sides
+    uv: Uv         // pixel-center UV coordinates for rect
+    rotated: bool  // true when placed rotated 90 degrees clockwise in the atlas
+}
+
+// Report summarizes a completed batch pack.
+struct Report {
+    placed: usize         // number of sprites packed
+    pages: u32            // number of atlas pages used (0 when placed == 0)
+    used_area: u64        // sum of sprite content areas in texels
+    padded_area: u64      // sum of padded footprints (including gutters) in texels
+    atlas_area: u64       // total area across used pages (pages * width * height)
+    occupancy: f64        // used_area / atlas_area (0.0 when pages == 0)
+    padded_occupancy: f64 // padded_area / atlas_area (0.0 when pages == 0)
+}
+
+// Slot is caller-owned scratch storage for one sprite during batch packing.
+// Its contents before and after a call have no meaning.
+struct Slot {
+    index: u32
+    width: u32
+    height: u32
+    x: u32
+    y: u32
+    page: u32
+    placed: bool
+    rotated: bool
+}
+
+// Packer packs sprites incrementally into a single fixed-size atlas page
+// backed by a caller-owned `edit[]Rect` free-rectangle slice.
+struct Packer {
+    config: Config
+    free_len: usize
+    placed: u32
+    used_area: u64
+    padded_area: u64
+}
+
+// size constructs a sprite or tile Size.
+func size(width: u32, height: u32) -> Size { return Size { width: width, height: height } }
+
+// rect constructs a half-open pixel Rect.
+func rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+    return Rect { x: x, y: y, width: width, height: height }
+}
+
+// config constructs a default Config for a fixed-size atlas page with the
+// given gutter padding, rotation disabled, LargestSide ordering, and TopLeft
+// UV origin.
+func config(width: u32, height: u32, gutter: u32) -> Config {
+    return Config {
+        width: width,
+        height: height,
+        gutter: gutter,
+        allow_rotation: false,
+        order: Order.LargestSide,
+        origin: Origin.TopLeft,
+    }
+}
+
+impl Size {
+    // is_empty reports whether either dimension is zero.
+    func is_empty(view self) -> bool { return self.width == 0u32 || self.height == 0u32 }
+
+    // area is the exact area in texels (`u32 * u32` never overflows `u64`).
+    func area(view self) -> u64 { return u64(self.width) * u64(self.height) }
+}
+
+impl Rect {
+    // is_empty reports whether either dimension is zero.
+    func is_empty(view self) -> bool { return self.width == 0u32 || self.height == 0u32 }
+
+    // right is the exclusive right edge `x + width`, or None on u32 overflow.
+    func right(view self) -> Option[u32] { return checked_add(self.x, self.width) }
+
+    // bottom is the exclusive bottom edge `y + height`, or None on u32 overflow.
+    func bottom(view self) -> Option[u32] { return checked_add(self.y, self.height) }
+
+    // area is the exact area in texels (`u32 * u32` never overflows `u64`).
+    func area(view self) -> u64 { return u64(self.width) * u64(self.height) }
+
+    // overlaps reports whether two half-open rectangles share at least one
+    // texel. Adjacent rectangles sharing only an edge do not overlap, and
+    // empty rectangles overlap nothing. Intermediate sums widen to u64 so no
+    // u32 rectangle can overflow.
+    func overlaps(view self, other: Rect) -> bool {
+        if self.is_empty() || other.is_empty() { return false }
+        ax0 := u64(self.x)
+        ay0 := u64(self.y)
+        ax1 := ax0 + u64(self.width)
+        ay1 := ay0 + u64(self.height)
+        bx0 := u64(other.x)
+        by0 := u64(other.y)
+        bx1 := bx0 + u64(other.width)
+        by1 := by0 + u64(other.height)
+        return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+    }
+
+    // contains reports whether `other` lies wholly inside `self`.
+    func contains(view self, other: Rect) -> bool {
+        ax0 := u64(self.x)
+        ay0 := u64(self.y)
+        ax1 := ax0 + u64(self.width)
+        ay1 := ay0 + u64(self.height)
+        bx0 := u64(other.x)
+        by0 := u64(other.y)
+        bx1 := bx0 + u64(other.width)
+        by1 := by0 + u64(other.height)
+        return bx0 >= ax0 && by0 >= ay0 && bx1 <= ax1 && by1 <= ay1
+    }
+}
+
+impl Placement {
+    // corners returns the four sprite-local corner UVs in clockwise order
+    // starting from the sprite's own top-left corner.
+    func corners(view self, origin: Origin) -> UvCorners {
+        return uv_corners(self.uv, origin, self.rotated)
+    }
+}
+
+// ---- Checked arithmetic helpers ----
+
+func add_u32(a: u32, b: u32) -> Result[u32, Error] {
+    match checked_add(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Overflow)
+    }
+}
+
+func mul_u32(a: u32, b: u32) -> Result[u32, Error] {
+    match checked_mul(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Overflow)
+    }
+}
+
+func add_u64(a: u64, b: u64) -> Result[u64, Error] {
+    match checked_add(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Overflow)
+    }
+}
+
+func mul_u64(a: u64, b: u64) -> Result[u64, Error] {
+    match checked_mul(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Overflow)
+    }
+}
+
+func add_usize(a: usize, b: usize) -> Result[usize, Error] {
+    match checked_add(a, b) {
+        Some(v) => return Ok(v)
+        None => return Err(Error.Overflow)
+    }
+}
+
+// ---- Sizing and UV helpers ----
+
+// free_capacity returns the minimum free-rectangle slice length guaranteed to
+// pack `sprite_count` sprites without hitting free-list capacity (`sprite_count + 1`).
+func free_capacity(sprite_count: usize) -> Result[usize, Error] {
+    return add_usize(sprite_count, 1usize)
+}
+
+// padded_size returns `(s.width + 2 * gutter, s.height + 2 * gutter)` with
+// checked u32 arithmetic.
+func padded_size(s: Size, gutter: u32) -> Result[Size, Error] {
+    if s.is_empty() { return Err(Error.InvalidSprite) }
+    pad2 := mul_u32(gutter, 2u32)?
+    pw := add_u32(s.width, pad2)?
+    ph := add_u32(s.height, pad2)?
+    return Ok(Size { width: pw, height: ph })
+}
+
+// padded_rect expands a content rectangle by `gutter` texels on all four sides
+// with checked u32 arithmetic.
+func padded_rect(r: Rect, gutter: u32) -> Result[Rect, Error] {
+    if r.is_empty() { return Err(Error.InvalidRect) }
+    pad2 := mul_u32(gutter, 2u32)?
+    pw := add_u32(r.width, pad2)?
+    ph := add_u32(r.height, pad2)?
+    if r.x < gutter || r.y < gutter { return Err(Error.OutOfBounds) }
+    px := r.x - gutter
+    py := r.y - gutter
+    add_u32(px, pw)?
+    add_u32(py, ph)?
+    return Ok(Rect { x: px, y: py, width: pw, height: ph })
+}
+
+// texel_center returns `(coord + 0.5) / extent`, the normalized center of
+// texel `coord` along an axis of `extent` texels.
+func texel_center(coord: u32, extent: u32) -> Result[f64, Error] {
+    if extent == 0u32 { return Err(Error.InvalidAtlas) }
+    if coord >= extent { return Err(Error.OutOfBounds) }
+    return Ok((f64(coord) + 0.5f64) / f64(extent))
+}
+
+// uv_pixel_center computes half-texel-inset pixel-center UVs for content
+// rectangle `r` inside an `atlas_width x atlas_height` atlas.
+//
+// `u0` and `u1` are the centers of the leftmost and rightmost texels of `r`;
+// `v0` and `v1` are the centers of the lowest-V and highest-V texels of `r`
+// under `origin`. For every valid rectangle, `0.0 < u0 <= u1 < 1.0` and
+// `0.0 < v0 <= v1 < 1.0`, with equality on any 1-texel axis.
+func uv_pixel_center(r: Rect, atlas_width: u32, atlas_height: u32, origin: Origin) -> Result[Uv, Error] {
+    if atlas_width == 0u32 || atlas_height == 0u32 { return Err(Error.InvalidAtlas) }
+    if r.is_empty() { return Err(Error.InvalidRect) }
+    right := add_u32(r.x, r.width)?
+    bottom := add_u32(r.y, r.height)?
+    if right > atlas_width || bottom > atlas_height { return Err(Error.OutOfBounds) }
+    last_x := right - 1u32
+    last_y := bottom - 1u32
+    inv_w := f64(atlas_width)
+    inv_h := f64(atlas_height)
+    u0 := (f64(r.x) + 0.5f64) / inv_w
+    u1 := (f64(last_x) + 0.5f64) / inv_w
+    var v0: f64 = 0.0f64
+    var v1: f64 = 0.0f64
+    match origin {
+        TopLeft => {
+            v0 = (f64(r.y) + 0.5f64) / inv_h
+            v1 = (f64(last_y) + 0.5f64) / inv_h
+        }
+        BottomLeft => {
+            // Compute flipped integer row indices before dividing so there is
+            // no 1.0 - v cancellation near v = 1 and 1-texel rows yield v0 == v1.
+            v0 = (f64(atlas_height - bottom) + 0.5f64) / inv_h
+            v1 = (f64(atlas_height - 1u32 - r.y) + 0.5f64) / inv_h
+        }
+    }
+    return Ok(Uv { u0: u0, v0: v0, u1: u1, v1: v1 })
+}
+
+// uv_texel_edges computes outer texel-boundary UVs `[x / W, (x + w) / W]`
+// (without half-texel inset) for content rectangle `r`.
+func uv_texel_edges(r: Rect, atlas_width: u32, atlas_height: u32, origin: Origin) -> Result[Uv, Error] {
+    if atlas_width == 0u32 || atlas_height == 0u32 { return Err(Error.InvalidAtlas) }
+    if r.is_empty() { return Err(Error.InvalidRect) }
+    right := add_u32(r.x, r.width)?
+    bottom := add_u32(r.y, r.height)?
+    if right > atlas_width || bottom > atlas_height { return Err(Error.OutOfBounds) }
+    inv_w := f64(atlas_width)
+    inv_h := f64(atlas_height)
+    u0 := f64(r.x) / inv_w
+    u1 := f64(right) / inv_w
+    var v0: f64 = 0.0f64
+    var v1: f64 = 0.0f64
+    match origin {
+        TopLeft => {
+            v0 = f64(r.y) / inv_h
+            v1 = f64(bottom) / inv_h
+        }
+        BottomLeft => {
+            v0 = f64(atlas_height - bottom) / inv_h
+            v1 = f64(atlas_height - r.y) / inv_h
+        }
+    }
+    return Ok(Uv { u0: u0, v0: v0, u1: u1, v1: v1 })
+}
+
+// uv_corners maps an axis-aligned atlas `Uv` rectangle (with `u0 <= u1`,
+// `v0 <= v1`) to the four sprite-local corners in clockwise order starting
+// from the sprite's top-left corner, accounting for `origin` and 90-degree
+// clockwise rotation.
+func uv_corners(uv: Uv, origin: Origin, rotated: bool) -> UvCorners {
+    var v_top: f64 = uv.v0
+    var v_bot: f64 = uv.v1
+    match origin {
+        TopLeft => {
+            v_top = uv.v0
+            v_bot = uv.v1
+        }
+        BottomLeft => {
+            v_top = uv.v1
+            v_bot = uv.v0
+        }
+    }
+    if !rotated {
+        return UvCorners {
+            top_left: UvPoint { u: uv.u0, v: v_top },
+            top_right: UvPoint { u: uv.u1, v: v_top },
+            bottom_right: UvPoint { u: uv.u1, v: v_bot },
+            bottom_left: UvPoint { u: uv.u0, v: v_bot },
+        }
+    }
+    // Rotated 90 degrees clockwise in atlas pixel space:
+    // sprite TL -> atlas TR, TR -> BR, BR -> BL, BL -> TL.
+    return UvCorners {
+        top_left: UvPoint { u: uv.u1, v: v_top },
+        top_right: UvPoint { u: uv.u1, v: v_bot },
+        bottom_right: UvPoint { u: uv.u0, v: v_bot },
+        bottom_left: UvPoint { u: uv.u0, v: v_top },
+    }
+}
+
+// ---- Internal validation and Guillotine core ----
+
+func validate_config(cfg: Config) -> Result[u32, Error] {
+    if cfg.width == 0u32 || cfg.height == 0u32 { return Err(Error.InvalidAtlas) }
+    pad2 := mul_u32(cfg.gutter, 2u32)?
+    if pad2 >= cfg.width || pad2 >= cfg.height { return Err(Error.InvalidGutter) }
+    return Ok(pad2)
+}
+
+func fits_page(pw: u32, ph: u32, cfg: Config) -> bool {
+    if pw <= cfg.width && ph <= cfg.height { return true }
+    if cfg.allow_rotation && ph <= cfg.width && pw <= cfg.height { return true }
+    return false
+}
+
+struct Candidate {
+    found: bool
+    free_index: usize
+    short_side: u32
+    long_side: u32
+    y: u32
+    x: u32
+    rotated: bool
+    padded_w: u32
+    padded_h: u32
+    content_w: u32
+    content_h: u32
+}
+
+func min_u32(a: u32, b: u32) -> u32 {
+    if a < b { return a }
+    return b
+}
+
+func max_u32(a: u32, b: u32) -> u32 {
+    if a > b { return a }
+    return b
+}
+
+// better_candidate defines a strict total order over candidate placements:
+// smallest short leftover side, then smallest long leftover side, then
+// smallest y, then smallest x, then unrotated before rotated.
+func better_candidate(best: Candidate, short_side: u32, long_side: u32, y: u32, x: u32, rotated: bool) -> bool {
+    if !best.found { return true }
+    if short_side != best.short_side { return short_side < best.short_side }
+    if long_side != best.long_side { return long_side < best.long_side }
+    if y != best.y { return y < best.y }
+    if x != best.x { return x < best.x }
+    return !rotated && best.rotated
+}
+
+func valid_free_rect(fr: Rect, cfg: Config) -> bool {
+    if fr.is_empty() { return false }
+    match checked_add(fr.x, fr.width) {
+        Some(rx) => { if rx > cfg.width { return false } }
+        None => return false
+    }
+    match checked_add(fr.y, fr.height) {
+        Some(ry) => { if ry > cfg.height { return false } }
+        None => return false
+    }
+    return true
+}
+
+func find_candidate(cfg: Config, sprite: Size, pw: u32, ph: u32, free: view[]Rect, free_len: usize) -> Result[Candidate, Error] {
+    var best: Candidate = zero()
+    for i in 0usize..free_len {
+        fr := free[i]
+        if !valid_free_rect(fr, cfg) { return Err(Error.CorruptState) }
+        if pw <= fr.width && ph <= fr.height {
+            lx := fr.width - pw
+            ly := fr.height - ph
+            ss := min_u32(lx, ly)
+            ls := max_u32(lx, ly)
+            if better_candidate(best, ss, ls, fr.y, fr.x, false) {
+                best = Candidate {
+                    found: true,
+                    free_index: i,
+                    short_side: ss,
+                    long_side: ls,
+                    y: fr.y,
+                    x: fr.x,
+                    rotated: false,
+                    padded_w: pw,
+                    padded_h: ph,
+                    content_w: sprite.width,
+                    content_h: sprite.height,
+                }
+            }
+        }
+        if cfg.allow_rotation && sprite.width != sprite.height && ph <= fr.width && pw <= fr.height {
+            lx := fr.width - ph
+            ly := fr.height - pw
+            ss := min_u32(lx, ly)
+            ls := max_u32(lx, ly)
+            if better_candidate(best, ss, ls, fr.y, fr.x, true) {
+                best = Candidate {
+                    found: true,
+                    free_index: i,
+                    short_side: ss,
+                    long_side: ls,
+                    y: fr.y,
+                    x: fr.x,
+                    rotated: true,
+                    padded_w: ph,
+                    padded_h: pw,
+                    content_w: sprite.height,
+                    content_h: sprite.width,
+                }
+            }
+        }
+    }
+    return Ok(best)
+}
+
+// try_merge coalesces two disjoint free rectangles that share an exact full edge.
+func try_merge(a: Rect, b: Rect) -> Option[Rect] {
+    if a.x == b.x && a.width == b.width {
+        match checked_add(a.y, a.height) {
+            Some(ab) => {
+                if ab == b.y {
+                    match checked_add(a.height, b.height) {
+                        Some(h) => return Some(Rect { x: a.x, y: a.y, width: a.width, height: h })
+                        None => return None
+                    }
+                }
+            }
+            None => {}
+        }
+        match checked_add(b.y, b.height) {
+            Some(bb) => {
+                if bb == a.y {
+                    match checked_add(a.height, b.height) {
+                        Some(h) => return Some(Rect { x: a.x, y: b.y, width: a.width, height: h })
+                        None => return None
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if a.y == b.y && a.height == b.height {
+        match checked_add(a.x, a.width) {
+            Some(ar) => {
+                if ar == b.x {
+                    match checked_add(a.width, b.width) {
+                        Some(w) => return Some(Rect { x: a.x, y: a.y, width: w, height: a.height })
+                        None => return None
+                    }
+                }
+            }
+            None => {}
+        }
+        match checked_add(b.x, b.width) {
+            Some(br) => {
+                if br == a.x {
+                    match checked_add(a.width, b.width) {
+                        Some(w) => return Some(Rect { x: b.x, y: a.y, width: w, height: a.height })
+                        None => return None
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return None
+}
+
+// push_and_merge_free inserts `item` into `free[0:free_len]`, cascading any
+// exact edge merges so no two free rectangles remain mergeable. Because
+// `free_len` only shrinks during merging and the final write happens after
+// all merges complete, callers only need `free_len < len(free)` beforehand.
+func push_and_merge_free(free: edit[]Rect, free_len: edit[usize], item: Rect) {
+    cur := item
+    var merged: bool = true
+    while merged {
+        merged = false
+        var i: usize = 0usize
+        while i < free_len {
+            match try_merge(free[i], cur) {
+                Some(combined) => {
+                    cur = combined
+                    free_len = free_len - 1usize
+                    free[i] = free[free_len]
+                    merged = true
+                    break
+                }
+                None => { i = i + 1usize }
+            }
+        }
+    }
+    free[free_len] = cur
+    free_len = free_len + 1usize
+}
+
+// split_free carves `cand` out of `free[cand.free_index]` using the Shorter
+// Leftover Axis Guillotine split and coalesces any adjacent free rectangles.
+// If the split needs more free slots than `len(free)`, it returns Capacity
+// without mutating `free` or `free_len`.
+func split_free(free: edit[]Rect, free_len: edit[usize], cand: Candidate) -> Result[(), Error] {
+    fr := free[cand.free_index]
+    rw := fr.width - cand.padded_w
+    rh := fr.height - cand.padded_h
+    var parts: usize = 0usize
+    if rw > 0u32 { parts = parts + 1usize }
+    if rh > 0u32 { parts = parts + 1usize }
+    if parts == 2usize && free_len >= len(free) { return Err(Error.Capacity) }
+
+    var r1: Rect = zero()
+    var r2: Rect = zero()
+    if rw > 0u32 && rh > 0u32 {
+        sx := add_u32(fr.x, cand.padded_w)?
+        sy := add_u32(fr.y, cand.padded_h)?
+        if rw <= rh {
+            // Horizontal split: bottom rectangle keeps full width `fr.width`.
+            r1 = Rect { x: sx, y: fr.y, width: rw, height: cand.padded_h }
+            r2 = Rect { x: fr.x, y: sy, width: fr.width, height: rh }
+        } else {
+            // Vertical split: right rectangle keeps full height `fr.height`.
+            r1 = Rect { x: sx, y: fr.y, width: rw, height: fr.height }
+            r2 = Rect { x: fr.x, y: sy, width: cand.padded_w, height: rh }
+        }
+    } else if rw > 0u32 {
+        sx := add_u32(fr.x, cand.padded_w)?
+        r1 = Rect { x: sx, y: fr.y, width: rw, height: fr.height }
+    } else if rh > 0u32 {
+        sy := add_u32(fr.y, cand.padded_h)?
+        r1 = Rect { x: fr.x, y: sy, width: fr.width, height: rh }
+    }
+
+    free_len = free_len - 1usize
+    free[cand.free_index] = free[free_len]
+    if parts >= 1usize { push_and_merge_free(free, free_len, r1) }
+    if parts == 2usize { push_and_merge_free(free, free_len, r2) }
+    return Ok(())
+}
+
+func make_placement(cfg: Config, index: u32, page: u32, px: u32, py: u32, content_w: u32, content_h: u32, pw: u32, ph: u32, rotated: bool) -> Result[Placement, Error] {
+    cx := add_u32(px, cfg.gutter)?
+    cy := add_u32(py, cfg.gutter)?
+    content := Rect { x: cx, y: cy, width: content_w, height: content_h }
+    padded := Rect { x: px, y: py, width: pw, height: ph }
+    uv := uv_pixel_center(content, cfg.width, cfg.height, cfg.origin)?
+    return Ok(Placement {
+        index: index,
+        page: page,
+        rect: content,
+        padded: padded,
+        uv: uv,
+        rotated: rotated,
+    })
+}
+
+// ---- Incremental Packer ----
+
+impl Packer {
+    // init initializes an empty single-page Packer backed by `free`.
+    // `len(free)` must be at least 1 (`free_capacity(n)` guarantees enough
+    // space for `n` insertions).
+    func init(cfg: Config, free: edit[]Rect) -> Result[Packer, Error] {
+        validate_config(cfg)?
+        if len(free) == 0usize { return Err(Error.Capacity) }
+        free[0usize] = Rect { x: 0u32, y: 0u32, width: cfg.width, height: cfg.height }
+        return Ok(Packer {
+            config: cfg,
+            free_len: 1usize,
+            placed: 0u32,
+            used_area: 0u64,
+            padded_area: 0u64,
+        })
+    }
+
+    // reset clears all placements and restores the full atlas page.
+    func reset(edit self, free: edit[]Rect) -> Result[(), Error] {
+        validate_config(self.config)?
+        if len(free) == 0usize { return Err(Error.Capacity) }
+        free[0usize] = Rect { x: 0u32, y: 0u32, width: self.config.width, height: self.config.height }
+        self.free_len = 1usize
+        self.placed = 0u32
+        self.used_area = 0u64
+        self.padded_area = 0u64
+        return Ok(())
+    }
+
+    // insert places one sprite into the atlas page, updating `free` in place.
+    // On any error, both `self` and `free` remain unchanged.
+    func insert(edit self, sprite: Size, free: edit[]Rect) -> Result[Placement, Error] {
+        validate_config(self.config)?
+        if self.free_len > len(free) { return Err(Error.CorruptState) }
+        padded := padded_size(sprite, self.config.gutter)?
+        if !fits_page(padded.width, padded.height, self.config) { return Err(Error.TooLarge) }
+
+        var next_placed: u32 = 0u32
+        match checked_add(self.placed, 1u32) {
+            Some(v) => next_placed = v
+            None => return Err(Error.Capacity)
+        }
+        next_used := add_u64(self.used_area, sprite.area())?
+        next_padded := add_u64(self.padded_area, padded.area())?
+
+        cand := find_candidate(self.config, sprite, padded.width, padded.height, free, self.free_len)?
+        if !cand.found { return Err(Error.NoSpace) }
+
+        placement := make_placement(
+            self.config,
+            self.placed,
+            0u32,
+            cand.x,
+            cand.y,
+            cand.content_w,
+            cand.content_h,
+            cand.padded_w,
+            cand.padded_h,
+            cand.rotated,
+        )?
+        split_free(free, self.free_len, cand)?
+        self.placed = next_placed
+        self.used_area = next_used
+        self.padded_area = next_padded
+        return Ok(placement)
+    }
+
+    // occupancy is the fraction of the atlas page covered by sprite content.
+    func occupancy(view self) -> f64 {
+        total := u64(self.config.width) * u64(self.config.height)
+        if total == 0u64 { return 0.0f64 }
+        return f64(self.used_area) / f64(total)
+    }
+
+    // padded_occupancy is the fraction of the atlas page covered by padded
+    // sprite footprints (content plus gutters).
+    func padded_occupancy(view self) -> f64 {
+        total := u64(self.config.width) * u64(self.config.height)
+        if total == 0u64 { return 0.0f64 }
+        return f64(self.padded_area) / f64(total)
+    }
+}
+
+// ---- Deterministic batch ordering comparators ----
+
+func less_largest_side(a: Slot, b: Slot) -> bool {
+    a_max := max_u32(a.width, a.height)
+    b_max := max_u32(b.width, b.height)
+    if a_max != b_max { return a_max > b_max }
+    a_min := min_u32(a.width, a.height)
+    b_min := min_u32(b.width, b.height)
+    if a_min != b_min { return a_min > b_min }
+    if a.height != b.height { return a.height > b.height }
+    return a.index < b.index
+}
+
+func less_area(a: Slot, b: Slot) -> bool {
+    a_area := u64(a.width) * u64(a.height)
+    b_area := u64(b.width) * u64(b.height)
+    if a_area != b_area { return a_area > b_area }
+    a_max := max_u32(a.width, a.height)
+    b_max := max_u32(b.width, b.height)
+    if a_max != b_max { return a_max > b_max }
+    if a.height != b.height { return a.height > b.height }
+    return a.index < b.index
+}
+
+// ---- Batch packing ----
+
+// pack deterministically packs all `sprites` into a single fixed-size atlas
+// page (`page == 0`). `placements` must have the same length as `sprites` and
+// receives each placement at its original input index (`placements[i]` is the
+// placement for `sprites[i]`). `slots` needs at least `len(sprites)` entries,
+// and `free` needs at least `free_capacity(len(sprites))` entries when
+// `sprites` is non-empty.
+//
+// On any error (including `NoSpace`), `placements` is untouched.
+func pack(cfg: Config, sprites: view[]Size, placements: edit[]Placement, slots: edit[]Slot, free: edit[]Rect) -> Result[Report, Error] {
+    return pack_pages(cfg, 1u32, sprites, placements, slots, free)
+}
+
+// pack_pages deterministically packs all `sprites` into at most `max_pages`
+// fixed-size atlas pages (`page` in `0..report.pages`). Each page is filled
+// in sorted sprite order before opening the next page, reusing the same
+// `free` scratch buffer across pages. `placements[i]` corresponds to
+// `sprites[i]`.
+//
+// On any error (including `NoSpace`), `placements` is untouched.
+func pack_pages(cfg: Config, max_pages: u32, sprites: view[]Size, placements: edit[]Placement, slots: edit[]Slot, free: edit[]Rect) -> Result[Report, Error] {
+    pad2 := validate_config(cfg)?
+    if max_pages == 0u32 { return Err(Error.InvalidAtlas) }
+
+    n := len(sprites)
+    if len(placements) != n { return Err(Error.LengthMismatch) }
+    if n > 4294967295usize { return Err(Error.Capacity) }
+    if len(slots) < n { return Err(Error.Capacity) }
+
+    if n == 0usize {
+        return Ok(Report {
+            placed: 0usize,
+            pages: 0u32,
+            used_area: 0u64,
+            padded_area: 0u64,
+            atlas_area: 0u64,
+            occupancy: 0.0f64,
+            padded_occupancy: 0.0f64,
+        })
+    }
+
+    need_free := free_capacity(n)?
+    if len(free) < need_free { return Err(Error.Capacity) }
+
+    var used_area: u64 = 0u64
+    var padded_area: u64 = 0u64
+    for i in 0usize..n {
+        s := sprites[i]
+        if s.is_empty() { return Err(Error.InvalidSprite) }
+        pw := add_u32(s.width, pad2)?
+        ph := add_u32(s.height, pad2)?
+        if !fits_page(pw, ph, cfg) { return Err(Error.TooLarge) }
+        used_area = add_u64(used_area, s.area())?
+        padded_area = add_u64(padded_area, u64(pw) * u64(ph))?
+        slots[i] = Slot {
+            index: u32(i),
+            width: s.width,
+            height: s.height,
+            x: 0u32,
+            y: 0u32,
+            page: 0u32,
+            placed: false,
+            rotated: false,
+        }
+    }
+
+    match cfg.order {
+        LargestSide => sort.by(slots[0usize:n], less_largest_side)
+        Area => sort.by(slots[0usize:n], less_area)
+        Input => {}
+    }
+
+    var remaining: usize = n
+    var pages_used: u32 = 0u32
+    while remaining > 0usize {
+        if pages_used >= max_pages { return Err(Error.NoSpace) }
+        page := pages_used
+        free[0usize] = Rect { x: 0u32, y: 0u32, width: cfg.width, height: cfg.height }
+        var free_len: usize = 1usize
+        var placed_on_page: usize = 0usize
+
+        for i in 0usize..n {
+            if slots[i].placed { continue }
+            sw := slots[i].width
+            sh := slots[i].height
+            pw := add_u32(sw, pad2)?
+            ph := add_u32(sh, pad2)?
+            cand := find_candidate(cfg, Size { width: sw, height: sh }, pw, ph, free, free_len)?
+            if cand.found {
+                split_free(free, free_len, cand)?
+                slots[i].x = cand.x
+                slots[i].y = cand.y
+                slots[i].page = page
+                slots[i].rotated = cand.rotated
+                slots[i].placed = true
+                placed_on_page = placed_on_page + 1usize
+                remaining = remaining - 1usize
+            }
+        }
+
+        // Defensive check: every sprite passed fits_page on an empty page, so
+        // at least one remaining sprite must place on a fresh page.
+        if placed_on_page == 0usize { return Err(Error.NoSpace) }
+        pages_used = add_u32(pages_used, 1u32)?
+    }
+
+    page_area := u64(cfg.width) * u64(cfg.height)
+    atlas_area := mul_u64(page_area, u64(pages_used))?
+
+    // All sprites fit and all totals succeeded; now write placements in
+    // original input index order.
+    for i in 0usize..n {
+        sl := slots[i]
+        var cw: u32 = sl.width
+        var ch: u32 = sl.height
+        if sl.rotated {
+            cw = sl.height
+            ch = sl.width
+        }
+        pw := add_u32(cw, pad2)?
+        ph := add_u32(ch, pad2)?
+        placements[usize(sl.index)] = make_placement(
+            cfg,
+            sl.index,
+            sl.page,
+            sl.x,
+            sl.y,
+            cw,
+            ch,
+            pw,
+            ph,
+            sl.rotated,
+        )?
+    }
+
+    return Ok(Report {
+        placed: n,
+        pages: pages_used,
+        used_area: used_area,
+        padded_area: padded_area,
+        atlas_area: atlas_area,
+        occupancy: f64(used_area) / f64(atlas_area),
+        padded_occupancy: f64(padded_area) / f64(atlas_area),
+    })
+}
