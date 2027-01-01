@@ -69,6 +69,8 @@ only lowers nearby terrain and that the bridge landings stay seated.
 It checks that the pool above the Center Street Dam ends inside the bank
 walls, the concrete return or the spillway, that its taper stays under I-235
 and that every route clears the raised water.
+[forest-test.mjs](forest-test.mjs) compares the culled trees with a scan of
+every tree along all three flights, for the camera and its reflection.
 For the Capitol it checks the trunks against the rendered ground artwork,
 tests the spacing of neighboring crowns and verifies tree heights against
 the terrain. It samples both older routes ten times per second and verifies
@@ -184,8 +186,36 @@ camera position and field of view 256 times at startup. Trees near the
 camera use all 600 leaf sprays and the full branch structure. The other
 two versions use 150 and 45 sprays of the same four crown shapes. The
 selected geometry stays fixed through playback, turns and seeks. The
-renderer can skip batches outside the view and uses a soft shade texture
-under the crowns in addition to the directional shadows.
+renderer uses a soft shade texture under the crowns in addition to the
+directional shadows.
+
+[forest/main.kern](forest/main.kern) culls these trees with
+[`std/cull`](../../../docs/cull.md). It sorts them along a Morton curve and
+builds one hierarchy of bounds at startup. [forest.mjs](forest.mjs) runs it as
+a second wasm32 module. The camera and the river's reflection each query it
+with their own projection, then draw only the matching trees with one
+instanced call per mesh. Each pass has separate matrix buffers because the
+reflection renders partway through the main pass. The sun's shadow map, drawn
+once, uses the full forest. Park and street trees are not part of this set.
+
+Use `?cull=0` to compare with the renderer's own culling, which tests whole
+batches of up to 1,024 trees. `cityStats()` in the console describes the
+latest draw in either mode.
+
+| Field | Meaning |
+| --- | --- |
+| `cull`, `backend` | Whether `std/cull` is on, and the renderer in use |
+| `render` | Render calls, draw calls and triangles over all passes |
+| `trees` | Trees in the hierarchy |
+| `view`, `mirror` | Results of the latest query for each pass |
+| ↳ `count` | Trees submitted |
+| ↳ `groups`, `objects` | Group and individual box tests |
+| ↳ `ms` | CPU time of the query, including matrix copies |
+| ↳ `queries`, `fallbacks` | Queries so far, and those that drew every tree |
+
+`trees`, `view` and `mirror` appear only with culling on. An unchanged camera
+reuses its last query. The first draw also counts the shadow map. Three.js
+updates the scene once per animation frame, so wait for two after a seek.
 
 ### Survey
 

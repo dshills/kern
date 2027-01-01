@@ -8,6 +8,7 @@ import {gunzipSync} from 'node:zlib';
 import {readFileSync} from 'node:fs';
 import {openScene} from '../scene-session.mjs';
 import {withBrowser} from '../test/launch.mjs';
+import './forest-test.mjs';
 const dir = new URL('../../../dist/des-moines/', import.meta.url);
 // Check that the supplied survey really contains the new roof coordinates
 // and each projected skyline strip. A stale map otherwise loads silently.
@@ -1274,6 +1275,13 @@ await withBrowser(async (browser, modes) => {
       });
       await page.waitForTimeout(350);
       await page.screenshot({path: new URL('grounds-' + mode + '.png', dir).pathname});
+      const {cull, trees, view: seen, mirror, render} = await page.evaluate(() => window.cityStats());
+      assert.ok(cull && trees === count);
+      for (const pass of [seen, mirror]) {
+        assert.equal(pass.fallbacks, 0);
+        assert.ok(pass.queries > 1 && pass.count > 0 && pass.count < trees);
+      }
+      assert.ok(render.triangles > 0);
       await page.keyboard.press('ArrowLeft');
       assert.equal(await page.locator('#seek').inputValue(), '54');
       await page.mouse.click(640, 430);

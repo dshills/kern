@@ -1,4 +1,5 @@
 import {damSpans, mirrorLevel} from './waterline.mjs';
+import {openForest} from './forest.mjs';
 import * as T from 'three/webgpu';
 import {
   attribute,
@@ -23,6 +24,7 @@ import {
   positionView,
   positionWorldDirection,
   positionWorld as world,
+  referenceAttribute,
   reflector,
   reflectVector,
   screenUV,
@@ -869,25 +871,30 @@ function city(view, ortho, infrared, grain, sky, facades, closeup, photo, ground
   view.get(918).material = treeShadow;
   const crown = new T.MeshStandardNodeMaterial();
   const height = smoothstep(2.3, 10.2, positionLocal.y);
-  const species = float(instanceIndex).mul(0.618034).fract().mul(0.78).add(tint.x.mul(0.22));
-  const pigment = mix(vec3(0.032, 0.063, 0.024), vec3(0.103, 0.125, 0.027), species);
   const tuft = varying(idx.div(32).floor().mul(0.381966).fract());
-  const scatter = pigment
-    .mul(spray.r.mul(1.65).add(0.36))
-    .mul(broken.mul(1.18).add(0.49))
-    .mul(tuft.mul(0.49).add(0.78))
-    .mul(height.mul(1.04).add(0.38));
-  crown.colorNode = scatter;
   const glow = normalWorldGeometry
     .dot(vec3(...view.get(7).position.toArray()))
     .mul(0.5)
     .add(0.5);
-  crown.emissiveNode = scatter.mul(back.pow(3).mul(0.31).add(0.035)).add(
-    scatter
-      .mul(vec3(0.62, 0.49, 0.14))
-      .mul(glow.pow(3))
-      .mul(height),
-  );
+  // A tree keeps its pigment from its index within its batch.
+  function pigmented(material, index) {
+    const species = index.mul(0.618034).fract().mul(0.78).add(tint.x.mul(0.22));
+    const pigment = mix(vec3(0.032, 0.063, 0.024), vec3(0.103, 0.125, 0.027), species);
+    const scatter = pigment
+      .mul(spray.r.mul(1.65).add(0.36))
+      .mul(broken.mul(1.18).add(0.49))
+      .mul(tuft.mul(0.49).add(0.78))
+      .mul(height.mul(1.04).add(0.38));
+    material.colorNode = scatter;
+    material.emissiveNode = scatter.mul(back.pow(3).mul(0.31).add(0.035)).add(
+      scatter
+        .mul(vec3(0.62, 0.49, 0.14))
+        .mul(glow.pow(3))
+        .mul(height),
+    );
+    return material;
+  }
+  pigmented(crown, float(instanceIndex));
   crown.opacityNode = spray.a.mul(gaps.mul(0.7).add(0.69));
   crown.alphaTest = 0.29;
   crown.normalNode = normalViewGeometry.add(detail.mul(0.63)).normalize();
@@ -902,6 +909,107 @@ function city(view, ortho, infrared, grain, sky, facades, closeup, photo, ground
   for (let id = 1000; view.get(id); id += 2) assignTree(id);
   view.get(497).material = foliage;
   view.get(96).material = crown;
+  // Culling moves instances within their buffers, so the crowns it draws
+  // read the original index that forest.mjs stores in the matrix.
+  const order = varying(referenceAttribute('instanceMatrix', 'mat4').element(0).w, 'vTreeIndex');
+  return {bark, crown: pigmented(crown.clone(), order.setInterpolation('flat'))};
+}
+
+// Draw the city trees from per-camera lists made by std/cull. The original
+// batches stay in the scene for picking and for the sun's shadow map, which
+// needs trees outside the view. Layers decide which pass sees which copy.
+const treeLayers = {source: 1, view: 2, mirror: 3};
+function cullForest(view, mirror, materials) {
+  const {scene, camera} = view;
+  const kinds = new Map();
+  for (let id = 1000; view.get(id); id += 2) {
+    const trunk = view.get(id),
+      crown = view.get(id + 1);
+    if (!kinds.has(trunk.geometry)) kinds.set(trunk.geometry, {crown: crown.geometry, batches: []});
+    kinds.get(trunk.geometry).batches.push(trunk.instanceMatrix.array);
+    trunk.layers.set(treeLayers.source);
+    crown.layers.set(treeLayers.source);
+  }
+  const forest = openForest(
+    bytes(FOREST_BYTES),
+    Array.from(kinds, ([trunk, {crown, batches}]) => {
+      const box = trunk.boundingBox.clone().union(crown.boundingBox);
+      return {bounds: [...box.min.toArray(), ...box.max.toArray()], batches};
+    }),
+    2,
+  );
+  const mirrored = mirror.getVirtualCamera(camera);
+  camera.layers.enable(treeLayers.view);
+  mirrored.layers.set(0);
+  mirrored.layers.enable(treeLayers.mirror);
+  const sun = view.get(7).shadow.camera;
+  sun.layers.set(0);
+  sun.layers.enable(treeLayers.source);
+
+  const clip = new T.Matrix4();
+  const passes = ['view', 'mirror'].map((name, i) => {
+    const source = forest.cameras[i];
+    const batches = Array.from(kinds, ([trunk, {crown}], k) => {
+      // The trunk and crown share one buffer, over the Wasm memory itself.
+      const matrices = new T.InstancedBufferAttribute(source.poses[k], 16);
+      matrices.setUsage(T.DynamicDrawUsage);
+      const meshes = [
+        [trunk, materials.bark],
+        [crown, materials.crown],
+      ].map(([geometry, material]) => {
+        const mesh = new T.InstancedMesh(geometry, material, 0);
+        mesh.instanceMatrix = matrices;
+        mesh.frustumCulled = false;
+        mesh.receiveShadow = true;
+        mesh.layers.set(treeLayers[name]);
+        scene.add(mesh);
+        return mesh;
+      });
+      return {matrices, meshes};
+    });
+    const stats = {queries: 0, count: 0, groups: 0, objects: 0, ms: 0, fallbacks: 0};
+    const last = new T.Matrix4();
+    return {
+      name,
+      camera: i ? mirrored : camera,
+      stats,
+      update(pose) {
+        clip.multiplyMatrices(pose.projectionMatrix, pose.matrixWorldInverse);
+        if (stats.queries && clip.equals(last)) return;
+        last.copy(clip);
+        const start = performance.now();
+        const found = source.query(clip.elements, pose.coordinateSystem === T.WebGPUCoordinateSystem);
+        stats.ms = performance.now() - start;
+        stats.queries++;
+        stats.fallbacks += found.fallback;
+        stats.count = found.count;
+        stats.groups = found.groups;
+        stats.objects = found.objects;
+        batches.forEach(({matrices, meshes}, k) => {
+          const count = source.counts[k];
+          for (const mesh of meshes) {
+            mesh.count = count;
+            mesh.visible = count > 0;
+          }
+          if (!count) return;
+          matrices.clearUpdateRanges();
+          matrices.addUpdateRange(0, count * 16);
+          matrices.needsUpdate = true;
+        });
+      },
+    };
+  });
+  // Runs once a render has settled its camera and before it lists objects.
+  // The reflection arrives here with its own oblique projection.
+  scene.onBeforeRender = (_renderer, _scene, active) => {
+    passes.find((pass) => pass.camera === active)?.update(active);
+  };
+  return {
+    trees: forest.count,
+    get stats() {
+      return Object.fromEntries(passes.map(({name, stats}) => [name, {...stats}]));
+    },
+  };
 }
 
 // World-space stone courses stay aligned across the individually
@@ -1628,7 +1736,7 @@ function river(view, grain) {
   const facing = varying(normalLocal.sub(tilt.mul(normalLocal.y)).normalize());
   surge.normalNode = transformNormalToView(facing).normalize();
   view.get(95).material = surge;
-  return mirror.target;
+  return mirror;
 }
 
 function lighting(view, renderer, sky) {
@@ -1767,15 +1875,29 @@ async function start() {
   const state = view.get(4).position;
   const grain = grainMap(),
     sky = panorama();
-  city(view, ortho, infrared, grain, sky, facades, closeup, photo, grounds);
+  const treeMaterials = city(view, ortho, infrared, grain, sky, facades, closeup, photo, grounds);
   photo.anisotropy = 8;
   grand(view, photo, sky, grain, closeup);
   storefronts(view, grain, sky, photo, closeup);
   streetFurniture(view, grain);
   architecture(view, grain, sky);
   pedestrians(view, grain);
-  const waterline = river(view, grain);
+  const mirror = river(view, grain);
+  const waterline = mirror.target;
   lighting(view, renderer, sky);
+  // ?cull=0 keeps the renderer's own culling of each whole batch.
+  const forest = query.get('cull') === '0' ? null : cullForest(view, mirror.reflector, treeMaterials);
+  // Count every pass of a draw, including the nested reflection.
+  renderer.info.autoReset = false;
+  window.cityStats = () => {
+    const {frameCalls, drawCalls, triangles} = renderer.info.render;
+    return {
+      cull: !!forest,
+      backend,
+      ...(forest && {trees: forest.trees, ...forest.stats}),
+      render: {calls: frameCalls, drawCalls, triangles},
+    };
+  };
   const pipeline = new T.RenderPipeline(renderer);
   const scenePass = pass(scene, camera);
   const color = scenePass.getTextureNode('output');
@@ -1793,6 +1915,7 @@ async function start() {
   pipeline.outputNode = vec4(film, 1);
   const draw = () => {
     waterline.position.y = mirrorLevel(camera.position);
+    renderer.info.reset();
     pipeline.render();
   };
   const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
@@ -1839,6 +1962,7 @@ async function start() {
   status.textContent = backend.toUpperCase();
   document.body.classList.add('ready');
   if (query.has('capture')) {
+    window.desMoinesBench = {renderer, view, backend};
     window.shoot = (t, raw = false) => {
       step(0, [t, 0]);
       draw();
@@ -1946,7 +2070,10 @@ async function start() {
     ) {
       document.body.classList.remove('clean');
     } else if (Math.hypot(e.clientX - down.x, e.clientY - down.y) < 4) {
+      // Picks search the original batches, which the camera does not draw.
+      if (forest) camera.layers.enable(treeLayers.source);
       const hit = view.pick((e.clientX * 2) / innerWidth - 1, 1 - (e.clientY * 2) / innerHeight);
+      if (forest) camera.layers.disable(treeLayers.source);
       command(hit ? undefined : [-1, 0], hit);
     } else command([-2, 0]);
     down = null;

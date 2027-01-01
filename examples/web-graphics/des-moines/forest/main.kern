@@ -1,0 +1,192 @@
+// Per-camera culling for the city trees. The page passes every tree once,
+// then calls forest_cull with the exact matrix of each camera that draws them.
+module forest
+import "std/cull"
+import "std/frustum"
+import "std/geometry"
+import "std/linalg"
+import "std/spatial"
+
+const max_trees: usize = 32768usize
+const max_kinds: usize = 16usize
+const cells: usize = 16384usize  // 128 x 128 cells of 48 m
+// Metres added to each box, to cover the renderer's f32 arithmetic.
+const margin: f64 = 0.05f64
+
+// A tree's matrix in the scene's column-major layout. An affine matrix has
+// a zero in column 0, row 3. The renderer ignores that row, so the page
+// stores the tree's index within its original batch there for the shader.
+struct Pose { m: [16]f32 }
+
+// One mesh variant at one level of detail. Every tree of a kind is drawn
+// by a single instanced call. Bounds cover both its trunk and its crown.
+struct Kind { bounds: [6]f32; count: u32; first: u32 }
+
+struct Stats { count: u32; groups: u32; objects: u32; fallback: u32 }
+
+struct Forest {
+    poses: [32768]Pose
+    boxes: [32768]spatial.Aabb
+    nodes: [8191]cull.Node  // cull.node_count(max_trees)
+    kinds: [32768]u8
+    ids: [32768]usize
+    firsts: [16]usize
+    count: usize
+    used: usize
+}
+
+// Interleave seven bits of each cell coordinate so that neighbors in the
+// array, and so the groups of the hierarchy, are neighbors on the ground.
+func morton(x: f32, z: f32) -> usize {
+    a := cell(x)
+    b := cell(z)
+    code := 0usize
+    for bit in 0u32..7u32 {
+        code = code | (((a >> bit) & 1usize) << (2u32 * bit)) | (((b >> bit) & 1usize) << (2u32 * bit + 1u32))
+    }
+    return code
+}
+
+func cell(v: f32) -> usize {
+    if !(v > -3072.0f32) { return 0usize }
+    if v >= 3071.0f32 { return 127usize }
+    return usize((v + 3072.0f32) / 48.0f32)
+}
+
+// The tight world box around a transformed local box.
+func bounds(p: view[Pose], k: view[Kind]) -> spatial.Aabb {
+    var low: [3]f64 = zero()
+    var high: [3]f64 = zero()
+    for row in 0usize..3usize {
+        low[row] = f64(p.m[12usize + row]) - margin
+        high[row] = f64(p.m[12usize + row]) + margin
+        for axis in 0usize..3usize {
+            scale := f64(p.m[4usize * axis + row])
+            a := scale * f64(k.bounds[axis])
+            b := scale * f64(k.bounds[axis + 3usize])
+            if a > b { c := a; a = b; b = c }
+            low[row] = low[row] + a
+            high[row] = high[row] + b
+        }
+    }
+    return spatial.Aabb { min: geometry.vec3(low[0], low[1], low[2]), max: geometry.vec3(high[0], high[1], high[2]) }
+}
+
+// The input holds the trees of each kind in turn. Sort them along the
+// Morton curve with a counting sort and build one hierarchy over them all.
+func plant(f: edit[Forest], poses: view[]Pose, kinds: edit[]Kind) -> bool {
+    f.count = 0usize
+    f.used = 0usize
+    if len(poses) > max_trees || len(kinds) > max_kinds { return false }
+    total := 0usize
+    for k in 0usize..len(kinds) {
+        n := usize(kinds[k].count)
+        if n > len(poses) - total { return false }
+        kinds[k].first = u32(total)
+        f.firsts[k] = total
+        total = total + n
+    }
+    if total != len(poses) { return false }
+    var starts: [16384]usize = zero()
+    for p in poses {
+        code := morton(p.m[12], p.m[14])
+        starts[code] = starts[code] + 1usize
+    }
+    next := 0usize
+    for code in 0usize..cells {
+        n := starts[code]
+        starts[code] = next
+        next = next + n
+    }
+    for k in 0usize..len(kinds) {
+        first := f.firsts[k]
+        for i in first..first + usize(kinds[k].count) {
+            code := morton(poses[i].m[12], poses[i].m[14])
+            slot := starts[code]
+            starts[code] = slot + 1usize
+            f.poses[slot] = poses[i]
+            f.boxes[slot] = bounds(poses[i], kinds[k])
+            f.kinds[slot] = u8(k)
+        }
+    }
+    match cull.build_into(f.boxes[:total], f.nodes) {
+        Ok(used) => f.used = used
+        Err(e) => return false
+    }
+    f.count = total
+    return true
+}
+
+// Write the visible trees of each kind from that kind's first slot on.
+// A camera std/frustum cannot represent draws the whole forest.
+func select(f: edit[Forest], clip: [16]f64, webgpu: bool, out_poses: edit[]Pose, counts: edit[]u32) -> Result[Stats, cull.Error] {
+    for k in 0usize..len(counts) { counts[k] = 0u32 }
+    depth := frustum.DepthRange.NegOneToOne
+    if webgpu { depth = frustum.DepthRange.ZeroToOne }
+    var stats: Stats = zero()
+    match frustum.Frustum.from_matrix(linalg.Mat4 { m: clip }, depth) {
+        Ok(camera) => {
+            found := cull.visible_into(camera, f.boxes[:f.count], f.nodes[:f.used], f.ids)?
+            stats.count = u32(found.count)
+            stats.groups = u32(found.groups)
+            stats.objects = u32(found.objects)
+        }
+        Err(e) => {
+            for i in 0usize..f.count { f.ids[i] = i }
+            stats.count = u32(f.count)
+            stats.fallback = 1u32
+        }
+    }
+    for i in 0usize..usize(stats.count) {
+        id := f.ids[i]
+        k := usize(f.kinds[id])
+        out_poses[f.firsts[k] + usize(counts[k])] = f.poses[id]
+        counts[k] = counts[k] + 1u32
+    }
+    return Ok(stats)
+}
+
+extern "C" func forest_bytes() -> u32 { return u32(size_of[Forest]()) }
+
+contract { requires "state addresses an exclusive, zeroed, 16-byte aligned region of forest_bytes(); poses and kinds address disjoint aligned arrays of trees and variants elements" }
+func plant_raw(state: RawPtr[u8], poses: RawPtr[Pose], trees: u32, kinds: RawPtr[Kind], variants: u32) -> i32 {
+    unsafe {
+        with f := ptr_edit(ptr_cast[Forest, u8](state)) {
+            with ps := ptr_view_seq(poses, usize(trees)) {
+                with ks := ptr_edit_seq(kinds, usize(variants)) {
+                    if !plant(f, ps, ks) { return -1i32 }
+                    return i32(f.used)
+                }
+            }
+        }
+    }
+}
+
+contract { requires "state was filled by forest_plant; clip addresses 16 values, out_poses max_trees poses, counts variants values and stats one element, all aligned and disjoint" }
+func cull_raw(state: RawPtr[u8], clip: RawPtr[[16]f64], webgpu: u32, out_poses: RawPtr[Pose], trees: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats]) -> i32 {
+    unsafe {
+        with f := ptr_edit(ptr_cast[Forest, u8](state)) {
+            with ps := ptr_edit_seq(out_poses, usize(trees)) {
+                with cs := ptr_edit_seq(counts, usize(variants)) {
+                    match select(f, ptr_load(clip), webgpu != 0u32, ps, cs) {
+                        Ok(s) => {
+                            ptr_store(stats, s)
+                            return i32(s.count)
+                        }
+                        Err(e) => return -1i32
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Returns the number of hierarchy nodes, or -1 for an invalid forest.
+extern "C" func forest_plant(state: RawPtr[u8], poses: RawPtr[Pose], trees: u32, kinds: RawPtr[Kind], variants: u32) -> i32 {
+    return plant_raw(state, poses, trees, kinds, variants)
+}
+
+// Returns the number of visible trees, or -1 on error.
+extern "C" func forest_cull(state: RawPtr[u8], clip: RawPtr[[16]f64], webgpu: u32, out_poses: RawPtr[Pose], trees: u32, counts: RawPtr[u32], variants: u32, stats: RawPtr[Stats]) -> i32 {
+    return cull_raw(state, clip, webgpu, out_poses, trees, counts, variants, stats)
+}

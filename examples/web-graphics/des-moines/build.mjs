@@ -17,6 +17,12 @@ const run = (cmd, args, cwd) => execFileSync(cmd, args, {cwd, stdio: 'inherit'})
 if (!process.env.KERN) run('go', ['build', '-o', kern, './cmd/kern'], root);
 const file = (name) => readFileSync(resolve(here, name));
 copyFileSync(resolve(here, 'kern.mod'), resolve(staging, 'kern.mod'));
+const forestStaging = resolve(dir, 'forest');
+mkdirSync(forestStaging, {recursive: true});
+for (const name of ['kern.mod', 'main.kern']) {
+  copyFileSync(resolve(here, 'forest', name), resolve(forestStaging, name));
+}
+run(kern, ['build', '--target=wasm32', '--opt=release', '-o', resolve(dir, 'forest.wasm')], forestStaging);
 function compile(source) {
   writeFileSync(resolve(staging, 'main.kern'), source);
   run(kern, ['build', '--target=wasm32', '--opt=release', '-o', resolve(dir, 'scene.wasm')], staging);
@@ -111,6 +117,7 @@ const result = await build({
         ),
       ),
     ),
+    FOREST_BYTES: JSON.stringify(readFileSync(resolve(dir, 'forest.wasm')).toString('base64')),
     SCENE_BYTES: JSON.stringify(bytes.toString('base64')),
     MAP_BYTES: JSON.stringify(terrain.toString('base64')),
     SCORE: JSON.stringify('data:audio/mpeg;base64,' + file('freefall.mp3').toString('base64')),
