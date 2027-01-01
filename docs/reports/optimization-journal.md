@@ -7438,3 +7438,36 @@ ms of 14.53 to 13.49 for krg, 10.00 to 10.35 for kdb and 98.11 to
 94.79 for the compiler. All 60 processes succeeded with matching output.
 These short runs exercise the kit on a fresh machine. They do not show
 a consistent application speedup.
+
+### Reuse dense body tables when syntax offsets stay fixed
+
+When every file starts at its previous node offset and the total node
+count matches, transfer the previous IDs, facts and argument modes.
+Restore fresh header data for every reparsed file, even if the edit
+preserves all node numbers. The regression alternates view and edit
+calls across files and checks the expected pass and failure each time.
+Shifted offsets still use the original per-node copy. A scratch attempt
+to rebuild three temporary vectors failed conditional-move checks and
+provided no timing evidence.
+
+The new self-literal workload edits a parser test and its expected byte
+span. Twenty paired apply/revert rounds against the 1109e7fa compiler,
+with clean-session checks and the LLVM worker, gave these median ms.
+Test verdicts and counts agreed. Both versions reused 30 of 32 objects
+on the compiler edits.
+
+| Host and edit | Apply before → after | Revert before → after |
+| --- | --- | --- |
+| M4 JIT, self-literal | 31.77 → 30.84 | 31.93 → 30.39 |
+| M4 JIT, self-live | 31.63 → 31.65 | 31.50 → 31.39 |
+| M4 JIT, krg body | 8.92 → 8.92 | 8.95 → 8.78 |
+| Linux native, self-literal | 41.41 → 39.62 | 48.77 → 43.27 |
+| Linux native, self-live | 40.62 → 41.29 | 43.48 → 53.53 |
+| Linux native, krg body | 14.55 → 14.60 | 14.89 → 14.52 |
+
+The large Linux self-live revert regression merited a repeat. Reversing
+compiler and workload order for 32 pairs without interleaved clean checks
+gave 38.77 → 38.74 apply and 38.72 → 39.42 revert. Literal edits still
+improved, 37.94 → 36.79 and 38.26 → 37.02, winning 26 and 30 pairs.
+The evidence supports a gain for aligned compiler edits only. Copying
+unchanged data after a shift remains a separate opportunity.

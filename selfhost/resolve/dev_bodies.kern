@@ -64,17 +64,35 @@ impl BodySnapshot {
         next.type_slots = take(self.c.type_slots)
         next.call_modes.rows = take(self.c.call_modes.rows)
         next.cap_uses = take(self.c.cap_uses)
+        // When the file boundaries did not move, keep the three dense
+        // tables and restore fresh header state only for reparsed files.
+        // A changed tree can have the same size but different node IDs.
+        aligned := self.c.ids.len() == next.ids.len()
+        for i in 0usize..files.len() {
+            if self.c.offsets.get(i) != next.offsets.get(i) { aligned = false; break }
+        }
+        if aligned {
+            self.c.ids = replace(next.ids, take(self.c.ids))
+            self.c.facts = replace(next.facts, take(self.c.facts))
+            self.c.call_modes.ids = replace(next.call_modes.ids, take(self.c.call_modes.ids))
+        }
         // Only trees moved intact by the loader have stable local nodes.
         // Their absolute offsets may shift when an earlier file changes.
         for i in 0usize..files.len() {
+            changed := false
             match g.prior.get(i) {
-                Some(old) => continue
+                Some(old) => changed = true
                 None => {}
             }
-            start := self.starts.as_view()[i] + 1usize
-            end := next.symbols.len()
-            if i + 1usize < files.len() { end = self.starts.as_view()[i + 1usize] + 1usize }
-            for j in start..end { next.symbols.as_edit()[j] = self.c.symbols.as_view()[j] }
+            if !changed {
+                start := self.starts.as_view()[i] + 1usize
+                end := next.symbols.len()
+                if i + 1usize < files.len() { end = self.starts.as_view()[i + 1usize] + 1usize }
+                for j in start..end { next.symbols.as_edit()[j] = self.c.symbols.as_view()[j] }
+            }
+            // After the swap copy changed ranges back. Without it,
+            // copy unchanged ranges forward to their new offsets.
+            if changed != aligned { continue }
             a := self.c.offsets.as_view()[i]
             b := next.offsets.as_view()[i]
             for j in 0usize..g.files.get(i).ast.node_count() {

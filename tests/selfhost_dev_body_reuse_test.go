@@ -151,3 +151,24 @@ func main() { use(Head, || { %s }) }
 		}
 	}
 }
+
+// A call can change both its target and its argument mode while preserving
+// every node offset. The unchanged caller must use the new result.
+func TestSelfhostDevBodySameShape(t *testing.T) {
+	dir, write, _ := selfhostJSONProject(t)
+	write("a.kern", "module app\nfunc left(x: view[u64]) -> u64 { return x }\nfunc plus(x: edit[u64]) -> u64 { x = x + 1u64; return x }\n")
+	write("c_test.kern", "module app\nfunc test_current() { expect(current() == 7u64) }\n")
+	edit := func(name string) {
+		write("b.kern", "module app\nfunc current() -> u64 { n := 7u64; return "+name+"(n) }\n")
+	}
+	edit("left")
+	session := nativeDev(t, dir, "--stdio", "a.kern", "b.kern", "c_test.kern")
+	for _, name := range []string{"left", "plus", "left", "plus", "left"} {
+		edit(name)
+		r := session("test")
+		if r.Result == nil || r.Result.Tests == nil || r.OK != (name == "left") ||
+			(name == "left" && r.Result.Tests.Pass != 1) || (name == "plus" && r.Result.Tests.Fail != 1) {
+			t.Fatalf("%s: %+v diagnostics %+v", name, r.Result, r.Diagnostics)
+		}
+	}
+}

@@ -79,6 +79,9 @@ EDITS = {
     "forge-helper": ("forge", "graph_test.kern", lambda t, n: t + f"\nfunc spare_rule(n: usize) -> bool {{ return n == {n}usize }}\nfunc test_spare() {{ expect(!spare_rule(1usize)) }}\n"),
     "forge-record": ("forge", "graph_test.kern", lambda t, n: t + f"\nstruct Spare {{ a: Vec[u16]; n: u64 }}\nfunc spare() -> Spare {{ return Spare {{ a: Vec[u16].new(), n: {n}u64 }} }}\nfunc test_spare() {{ s := spare(); expect(s.a.len() == 0usize && s.n == {n}u64) }}\n"),
     # Unlike the edits to suggest.kern, change the test selected by FILTERS.
+    "self-literal": ("selfhost", "main_test.kern", lambda t, n: swap(t,
+        (r'module a\n$\n', rf'module m{n}\n$\n'),
+        ("9:10 unexpected character", f"{9 + len(str(n))}:{10 + len(str(n))} unexpected character"))),
     "self-live": ("selfhost", "main_test.kern", lambda t, n: swap(t, (
         "func test_bad_lexeme() {\n    input := Vec[u8].new()\n",
         f"func test_bad_lexeme() {{\n    input := Vec[u8].new()\n    expect(input.len() < {n}usize)\n"))),
