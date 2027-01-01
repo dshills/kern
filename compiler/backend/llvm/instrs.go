@@ -246,6 +246,19 @@ func (e *emitter) intBits(t resolve.Type) (int, bool) {
 	return 0, false
 }
 
+func (fe *fnEmit) loadParam(l *ir.Local, dst *ir.Value) bool {
+	reg := fe.ssa.paramVal[l]
+	if reg == "" {
+		return false
+	}
+	if l.Conv == ast.ConvOwn && fe.e.isLarge(l.Type) {
+		fe.addrs[dst] = reg
+	} else {
+		fe.vals[dst] = reg
+	}
+	return true
+}
+
 func (fe *fnEmit) instr(in ir.Instr) {
 	e := fe.e
 	switch i := in.(type) {
@@ -254,8 +267,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.Load:
 		if i.Place.Local != nil && len(i.Place.Path) == 0 {
 			l := i.Place.Local
-			if reg := fe.ssa.paramVal[l]; reg != "" {
-				fe.vals[i.Dst] = reg
+			if fe.loadParam(l, i.Dst) {
 				return
 			}
 			if fe.ssa.localPromoted[l] {
@@ -304,8 +316,7 @@ func (fe *fnEmit) instr(in ir.Instr) {
 	case *ir.Move:
 		if i.Src.Local != nil && len(i.Src.Path) == 0 {
 			l := i.Src.Local
-			if reg := fe.ssa.paramVal[l]; reg != "" {
-				fe.vals[i.Dst] = reg
+			if fe.loadParam(l, i.Dst) {
 				return
 			}
 			if fe.ssa.localPromoted[l] {

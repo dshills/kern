@@ -1035,3 +1035,50 @@ func main() {
 		}
 	}
 }
+
+func TestLargePushForwardsPrivateArgument(t *testing.T) {
+	const src = `module t
+struct Big { data: [700000]u64 }
+func main() {
+    v := Vec[Big].new()
+    v.push(zero[Big]())
+    print_u64(v.get(0usize).data[699999usize])
+}`
+	for _, dwarf := range []bool{false, true} {
+		opts := llvm.Options{Triple: "aarch64-apple-macosx"}
+		if dwarf {
+			opts.Sources = map[string][]byte{"t.kern": []byte(src)}
+		}
+		text := emitWith(t, src, opts)
+		_, tail, found := strings.Cut(text, `define internal void @"Vec.push[T=Big]"(`)
+		body, _, _ := strings.Cut(tail, "\n}")
+		if !found || strings.Contains(body, `alloca %"T.Big"`) || !strings.Contains(body, `call void @"Vec.grow[T=Big]"`) ||
+			!strings.Contains(body, `, ptr %p1, i64 5600000, i1 false)`) {
+			t.Fatalf("DWARF %t: expected growth and a direct copy from the caller; got %s", dwarf, body)
+		}
+		if dwarf && !strings.Contains(body, "@llvm.dbg.declare(metadata ptr %p1,") {
+			t.Fatal("missing debug home for forwarded parameter")
+		}
+	}
+}
+
+func TestZeroArgumentScratch(t *testing.T) {
+	text := emit(t, `module m
+struct Big { data: [700000]u64 }
+func both(x: Big, y: Big) { print_u64(x.data[0usize] + y.data[0usize]) }
+func main() {
+    v := Vec[Big].new()
+    v.push(zero[Big]())
+    v.push(zero[Big]())
+    both(zero[Big](), zero[Big]())
+}`)
+	_, tail, found := strings.Cut(text, `define internal void @"m.main"(`)
+	body, _, _ := strings.Cut(tail, "\n}")
+	if !found || strings.Count(body, `alloca %"T.Big"`) != 2 || strings.Count(body, "call void @llvm.memset.") != 4 {
+		t.Fatalf("expected two distinct slots initialized at each use: %s", body)
+	}
+	args := regexp.MustCompile(`call void @"m.both"\(ptr (%\w+), ptr (%\w+)\)`).FindStringSubmatch(body)
+	if len(args) != 3 || args[1] == args[2] {
+		t.Fatalf("zero arguments aliased: %s", body)
+	}
+}

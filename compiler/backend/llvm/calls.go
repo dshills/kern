@@ -18,8 +18,26 @@ func (fe *fnEmit) typedArgs(args []*ir.Value) string { return fe.typedArgsFor(ar
 // C's when c is set.
 func (fe *fnEmit) typedArgsFor(args []*ir.Value, c bool) string {
 	var parts []string
+	reused := false
 	for _, a := range args {
 		if !c && !fe.isAccess(a) && fe.e.isLarge(a.Type) {
+			// A whole zero value has no backing storage to keep live. Refill
+			// one scratch slot across calls, never twice in the same call.
+			if !reused && fe.vals[a] == "zeroinitializer" && fe.addrs[a] == "" {
+				if fe.zeroArg == nil {
+					fe.zeroArg = make(map[string]string)
+				}
+				ty := fe.e.mty(a.Type)
+				addr := fe.zeroArg[ty]
+				if addr == "" {
+					addr = fe.alloca(ty)
+					fe.zeroArg[ty] = addr
+				}
+				fe.storeValue(a, addr)
+				parts = append(parts, "ptr "+addr)
+				reused = true
+				continue
+			}
 			// in memory: the value's own storage, which nothing writes
 			// while the callee copies from it
 			parts = append(parts, "ptr "+fe.spill(a))

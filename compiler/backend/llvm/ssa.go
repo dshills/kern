@@ -17,7 +17,7 @@ type ssaPlan struct {
 	// and every reload in place().
 	paramAddr map[*ir.Local]string
 	// paramVal maps non-mutated, non-address-taken by-value parameters directly
-	// to their incoming LLVM value register.
+	// to their incoming LLVM register, a read-only pointer for large values.
 	paramVal map[*ir.Local]string
 	// localPromoted marks non-parameter locals promoted to LLVM SSA registers
 	// (same-block locals and entry-block single-def locals).
@@ -29,7 +29,7 @@ type ssaPlan struct {
 }
 
 func planSSA(e *emitter, f *ir.Func) ssaPlan {
-	// Keep DWARF stack homes except for discarded prelude temporaries.
+	// Keep DWARF homes. A library argument can already have one in its caller.
 	if e.dbg != nil && !f.Library {
 		return ssaPlan{}
 	}
@@ -143,6 +143,17 @@ func planSSA(e *emitter, f *ir.Func) ssaPlan {
 
 	if len(takes) > 0 {
 		plan.discardTakes(f, takes)
+	}
+	// A large by-value parameter is already a private, read-only copy
+	// owned by the caller. Forward it in library code when the local
+	// has no writes, projections, access, or destruction.
+	if f.Library && !f.Closure && !cABI(f) {
+		for i, l := range f.Params {
+			if l.Conv == ast.ConvOwn && refs[l] == 1 && !addrTaken[l] && stores[l] == 0 &&
+				!typeMismatch[l] && e.isLarge(l.Type) && !needsDrop(l.Type) {
+				plan.paramVal[l] = fmt.Sprintf("%%p%d", i)
+			}
+		}
 	}
 	if e.dbg != nil {
 		return plan

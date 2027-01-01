@@ -420,6 +420,7 @@ type fnEmit struct {
 	tmp      int
 	vals     map[*ir.Value]string // LLVM register names
 	accs     map[*ir.Value]bool   // values defined by access_begin (they hold addresses)
+	zeroArg  map[string]string    // first large zero argument of each type across calls
 	addrs    map[*ir.Value]string // large aggregate values kept in memory: their private copy
 	pstores  strings.Builder      // parameter stores into their slots (after the stack check)
 	strs     map[*ir.Value][]byte // string literal values, for inline assembly templates
@@ -904,7 +905,11 @@ func (e *emitter) function(f *ir.Func, imported bool) {
 			}
 			varID := e.dbg.localVar(f, sub, l, pIdx >= 0, arg)
 			e.declare("llvm.dbg.declare", "void (metadata, metadata, metadata)")
-			fmt.Fprintf(&fe.pstores, "  call void @llvm.dbg.declare(metadata ptr %s, metadata !%d, metadata !DIExpression()), !dbg %s\n", fe.local(l), varID, loc)
+			addr := fe.ssa.paramVal[l]
+			if addr == "" {
+				addr = fe.local(l)
+			}
+			fmt.Fprintf(&fe.pstores, "  call void @llvm.dbg.declare(metadata ptr %s, metadata !%d, metadata !DIExpression()), !dbg %s\n", addr, varID, loc)
 		}
 	}
 	skip, choices := fe.shareArms()
