@@ -221,16 +221,50 @@ impl Graph {
     }
 }
 
-// A single top-level function can move every later node in its file.
-// Compare the bytes outside it, allowing only trailing whitespace in
-// the insertion. Never reuse the old declaration index for this edit.
+// A helper extraction can change callers on either side of the new
+// declaration. Recheck entire edited files with a fresh index, and
+// require exact agreement everywhere except function bodies and the
+// one inserted declaration. In particular, keep initializers intact.
+func same_except_bodies(more: view[Unit], less: view[Unit], extra: usize) -> bool {
+    a := Vec[DevBody].new()
+    b := Vec[DevBody].new()
+    if !more.spans(more.ast.declarations(), 0usize, false, a) ||
+        !less.spans(less.ast.declarations(), 0usize, false, b) { return false }
+    x := 0usize
+    y := 0usize
+    j := 0usize
+    skipped := false
+    for body in a.as_view() {
+        if body.node == extra {
+            start := more.ast.start(extra)
+            if start < x || start - x > len(less.ast.source()) - y { return false }
+            end := y + (start - x)
+            if !str.equal(more.ast.source()[x:start], less.ast.source()[y:end]) { return false }
+            x = more.ast.end(extra)
+            y = end
+            while x < len(more.ast.source()) && str.is_space(more.ast.source()[x]) { x = x + 1usize }
+            skipped = true
+            continue
+        }
+        if j >= b.len() { return false }
+        prev := b.as_view()[j]
+        j = j + 1usize
+        k := more.ast.kind(body.node)
+        if k != less.ast.kind(prev.node) { return false }
+        if k != syntax.N_FUNC && k != syntax.N_DESTRUCTOR { continue }
+        if body.start < x || prev.start < y ||
+            !str.equal(more.ast.source()[x:body.start], less.ast.source()[y:prev.start]) { return false }
+        x = body.end
+        y = prev.end
+    }
+    return j == b.len() && (extra == 0usize || skipped) &&
+        str.equal(more.ast.source()[x:], less.ast.source()[y:])
+}
+
 func extra_function(more: view[Unit], less: view[Unit]) -> usize {
     a := more.ast.declarations()
     b := less.ast.declarations()
     if more.ast.child_count(a) != less.ast.child_count(b) + 1usize { return 0usize }
-    size := len(more.ast.source())
-    base := len(less.ast.source())
-    if size <= base { return 0usize }
     for i in 0usize..more.ast.child_count(a) {
         n := more.ast.child(a, i)
         if i < less.ast.child_count(b) {
@@ -239,25 +273,18 @@ func extra_function(more: view[Unit], less: view[Unit]) -> usize {
         }
         if more.ast.kind(n) != syntax.N_FUNC || more.ast.child(n, 5usize) == 0usize ||
             more.ast.child(n, 6usize) != 0usize || len(more.ast.second(n)) != 0usize { return 0usize }
-        start := more.ast.start(n)
-        if start > base { return 0usize }
-        stop := start + (size - base)
-        if more.ast.end(n) > stop || !str.equal(more.ast.source()[0usize:start], less.ast.source()[0usize:start]) ||
-            !str.equal(more.ast.source()[stop:], less.ast.source()[start:]) { return 0usize }
-        for j in more.ast.end(n)..stop {
-            if !str.is_space(more.ast.source()[j]) { return 0usize }
-        }
+        if !same_except_bodies(more, less, n) { return 0usize }
         return n
     }
     return 0usize
 }
 
 impl Graph {
-    // Any mention in another file could be a caller or a shadowed
+    // Any mention in an unchanged file could be a caller or a shadowed
     // binding. A substring hit costs a full check, never a missed use.
-    func isolated_name(view self, file: usize, name: view[]u8) -> bool {
+    func isolated_name(view self, name: view[]u8) -> bool {
         for i in 0usize..self.files.len() {
-            if i == file { continue }
+            match self.prior.get(i) { Some(old) => continue; None => {} }
             match str.find(self.files.get(i).ast.source(), name) {
                 Some(at) => return false
                 None => {}
@@ -267,18 +294,21 @@ impl Graph {
     }
 
     func isolated_function(edit self) -> bool {
-        if self.files.len() != self.prior.len() || self.reused + 1usize != self.files.len() { return false }
+        if self.files.len() != self.prior.len() || self.reused == 0usize { return false }
         name := str.String.new()
-        changed := self.files.len()
+        retained := 0usize
         instances := false
         for i in 0usize..self.files.len() {
             if !self.files.get(i).standard && (!self.files.at(i).dev_meta(instances) || instances) { return false }
             match self.prior.get(i) {
                 Some(old) => {
-                    if changed != self.files.len() { return false }
-                    changed = i
                     with f := self.files.get(i) {
                         if old.standard || f.standard || !old.path.equals(f.path.as_view()) { return false }
+                        if f.ast.child_count(f.ast.declarations()) == old.ast.child_count(old.ast.declarations()) {
+                            if !same_except_bodies(f, old, 0usize) { return false }
+                            continue
+                        }
+                        if name.len() != 0usize { return false }
                         added := extra_function(f, old)
                         if added != 0usize {
                             name.push_str(f.ast.spelling(added))
@@ -289,11 +319,16 @@ impl Graph {
                         }
                     }
                 }
-                None => {}
+                None => retained = retained + 1usize
             }
         }
-        if changed == self.files.len() || !self.isolated_name(changed, name.as_view()) { return false }
-        for i in 0usize..self.files.len() { self.files.at(i).partial = i != changed }
+        if retained != self.reused || name.len() == 0usize || !self.isolated_name(name.as_view()) { return false }
+        for i in 0usize..self.files.len() {
+            match self.prior.get(i) {
+                Some(old) => {}
+                None => self.files.at(i).partial = true
+            }
+        }
         return true
     }
 }

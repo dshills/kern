@@ -438,7 +438,23 @@ func test_isolated_function() {
     check_isolated(b.as_view(), a.as_view(), other.as_view(), true)
     check_isolated(b.as_view(), a.as_view(), "module app\nfunc caller() { helper() }\n", false)
     check_isolated(a.as_view(), b.as_view(), "module app\nfunc dup[T](x: view[T]) -> T { return copy(x) }\n", false)
-    check_isolated(a.as_view(), "module app\nfunc helper() {}\nfunc tail() { helper() }\n", other.as_view(), false)
+    check_isolated(a.as_view(), "module app\nfunc helper() {}\nfunc tail() { helper() }\n", other.as_view(), true)
+    check_isolated(a.as_view(), "module app\nfunc tail() { helper() }\nfunc helper() {}\n", other.as_view(), true)
+    check_isolated(a.as_view(), "module app\nfunc helper() {}\nfunc tail(x: bool) {}\n", other.as_view(), false)
+    check_isolated("module app\nconst n: u64 = 1u64\n", "module app\nconst n: u64 = 2u64\nfunc helper() {}\n", other.as_view(), false)
     check_isolated(a.as_view(), "module app\nstruct Helper {}\nfunc tail() {}\n", other.as_view(), false)
     check_isolated(a.as_view(), "module app\nbudget { bounds_checks 0 }\nfunc helper() {}\nfunc tail() {}\n", other.as_view(), false)
+}
+
+func test_helper_extraction_across_files() {
+    g := new_graph()
+    g.prior.push(Some(dev_unit("module app\nfunc caller() {}\n")))
+    g.prior.push(Some(dev_unit("module app\nfunc tail() {}\n")))
+    g.prior.push(None)
+    g.files.push(dev_unit("module app\nfunc caller() { helper() }\n"))
+    g.files.push(dev_unit("module app\nfunc helper() {}\nfunc tail() {}\n"))
+    g.files.push(dev_unit("module app\nfunc untouched() { caller() }\n"))
+    g.reused = 1usize
+    expect(g.isolated_function())
+    expect(!g.files.get(0usize).partial && !g.files.get(1usize).partial && g.files.get(2usize).partial)
 }

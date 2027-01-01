@@ -1131,6 +1131,21 @@ func TestSelfhostDevFunctionChanges(t *testing.T) {
 	check(tail, 2)
 	check(helper+tail, 0)
 	check(strings.Replace(helper, "Tail()", "false", 1)+tail, 2)
+
+	// Inline and extract across files, then edit the caller again while
+	// retaining the new declaration index. Neither file can be skipped.
+	write("app.kern", caller)
+	check(tail, 0)
+	write("app.kern", strings.Replace(caller, "Tail()", "Helper(true)", 1))
+	check(helper+tail, 2)
+	write("app.kern", strings.Replace(caller, "Tail()", "Helper()", 1))
+	check(helper+tail, 0)
+	write("app.kern", strings.Replace(caller, "Tail()", "Helper(false)", 1))
+	check(helper+tail, 2)
+	write("app.kern", caller)
+	check(tail, 0)
+	check("func Helper() -> u64 { return 9u64 }\nfunc Tail() -> u64 { return Helper() }\n", 0)
+	check(tail, 0)
 }
 
 func TestSelfhostDevScanFallback(t *testing.T) {

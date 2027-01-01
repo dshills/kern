@@ -4260,3 +4260,38 @@ Both hosts rebuilt the compiler byte-identically and passed 204 compiler
 tests in each of debug and release plus the Go dev, checked loop, checked
 sum and zero resize tests. New coverage includes a mixed-field record,
 shrink and regrowth, cleared storage and a nonzero fill.
+
+## 2027-01-01 · Check a new helper and its callers together
+
+Adding an isolated function already avoided checking unrelated bodies.
+Putting a call in an existing function in the same edit lost that reuse.
+Compare the unchanged bytes between body spans, allowing one added or
+removed top-level function across the edited files. Rebuild the index
+and check all edited files in full. An unchanged file mentioning the
+helper, changed initializer or changed signature still forces the usual
+fallback. Budget and generic specialization guards remain in place.
+
+Added a helper-and-call case to bench/dev/selfhost_check_edits.py.
+The first 16 alternating pairs against 5ac3049e took 46.02 → 7.91 ms
+on Linux and 47.47 → 7.81 ms on M4 for the compiler. Linux kcache
+slowed from 3.44 to 3.64 ms, and Mac timings varied under load.
+
+Repeat with 32 alternating pairs, medians in ms for adding and calling
+a helper. All edits and reversions matched the prior compiler's replies.
+
+| Project | Linux x86-64 | M4 |
+| --- | ---: | ---: |
+| krg | 3.99 → 1.34 | 6.67 → 2.86 |
+| Forge | 3.36 → 1.14 | 9.59 → 4.20 |
+| kcache | 3.48 → 3.52 | 4.39 → 4.35 |
+| Compiler | 46.85 → 8.00 | 49.38 → 8.91 |
+
+Compiler helper edits improved in every pair. Single function additions
+on Linux took 5.85 → 5.90 ms for the compiler. The instance-sensitive
+kcache workload still needs a full check and remains slightly slower
+on Linux (10/32 helper wins). Mac timings remain noisy.
+
+Both hosts passed 205 debug and release compiler tests, byte-identical
+self-rebuilds and the Go development, checked loops, checked sum and
+zero resize groups. Cross-file tests compare incremental diagnostics
+against clean checks on wrong arguments, repair and removal.

@@ -28,7 +28,14 @@ def edits(source, marker):
     at = source.index("\n" + marker) + 1
     body = source.index("{\n", at) + 2
     insert = lambda pos, text: source[:pos] + text + source[pos:]
+
+    def helper(i):
+        declaration = f"func probe_{i}(n: usize) -> usize {{ return n + 1usize }}\n\n"
+        call = f"    probe := probe_{i}({i}usize)\n"
+        return source[:at] + declaration + source[at:body] + call + source[body:]
+
     return {
+        "helper": (True, helper),
         "comment": (True, lambda i: insert(at, f"// Note {i}.\n")),
         "syntax": (False, lambda i: insert(body, f"    probe := := {i}usize\n")),
         "body": (True, lambda i: insert(body, f"    probe := {i}usize\n")),
