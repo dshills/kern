@@ -204,6 +204,15 @@ func (g *callGraph) solve() callEffects {
 		}
 	}
 	paramDrops := g.linkDrops()
+	// A call inside a generic body can destroy an open parameter while
+	// a local loan is live. Use all instantiations for this check only.
+	if len(paramDrops) != 0 {
+		for _, site := range g.sites {
+			for _, tp := range site.drops {
+				site.calls(paramDrops[tp])
+			}
+		}
+	}
 	for _, n := range g.nodes {
 		for _, t := range n.succs {
 			t.preds = append(t.preds, n)
@@ -445,17 +454,18 @@ func (g *callGraph) methods(t resolve.Type, bounds []*resolve.Constraint, inside
 			if fd == nil {
 				continue
 			}
-			if n := g.funcs[fd]; n != nil {
-				out = append(out, n)
-			}
-			if named, ok := t.(*resolve.Named); ok {
-				for _, w := range slices.Concat(fd.OwnerParams, fd.Where) {
-					i := slices.IndexFunc(fd.OwnerParams, func(tp *resolve.TypeParamType) bool { return tp.Name == w.Name })
-					if i >= 0 && i < len(named.Args) {
-						out = append(out, g.methods(named.Args[i], w.Constraints, inside)...)
+			// A method selected through a bound can drop fields of own self.
+			// Bind its impl parameters as for a direct method call.
+			var args map[string]resolve.Type
+			if v, ok := t.(*resolve.Named); ok && len(v.Args) != 0 {
+				args = make(map[string]resolve.Type, len(v.Args))
+				for i, tp := range fd.OwnerParams {
+					if i < len(v.Args) {
+						args[tp.Name] = v.Args[i]
 					}
 				}
 			}
+			out = append(out, g.instance(fd, args, inside)...)
 		}
 	}
 	return out
