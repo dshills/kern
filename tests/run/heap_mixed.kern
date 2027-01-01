@@ -97,7 +97,41 @@ func exercise(less: func(Job, Job) -> bool) {
     }
 }
 
+struct Counted { key: usize; calls: RawPtr[usize] }
+
+contract { requires "calls points to the live counter owned by check_comparisons" }
+func counted_less(a: Counted, b: Counted) -> bool {
+    unsafe { ptr_store(a.calls, ptr_load(a.calls) + 1usize) }
+    return a.key < b.key
+}
+
+func check_comparisons() {
+    // Keep the counter's storage fixed until every heap has been dropped.
+    counter := Vec[usize].new()
+    counter.push(0usize)
+    calls := counter.ptr_at(0usize)
+    for n in [0usize, 1usize, 2usize, 3usize, 31usize, 32usize, 33usize, 1023usize] {
+        items := Vec[Counted].with_capacity(n)
+        for i in 0usize..n { items.push(Counted { key: n - i, calls: calls }) }
+        counter.at(0usize) = 0usize
+        h := collections.Heap[Counted].from_vec(move items, counted_less)
+        expect(counter.get(0usize) <= 2usize * n)
+
+        // Replacing the minimum with the largest key forces a full descent.
+        levels := 0usize
+        size := n
+        while size > 1usize { levels = levels + 1usize; size = size / 2usize }
+        counter.at(0usize) = 0usize
+        match h.replace_top(Counted { key: n + 1usize, calls: calls }) {
+            Some(old) => expect(old.key == 1usize)
+            None => expect(n == 0usize)
+        }
+        expect(counter.get(0usize) <= 2usize * levels)
+    }
+}
+
 func main() -> i32 {
+    check_comparisons()
     exercise(job_less)
     exercise(priority)
     print_str("heap mixed ok")
