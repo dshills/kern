@@ -140,6 +140,27 @@ function validateWorld(objects, previous, offset) {
   }
 }
 
+function validateVertices(vertices, stride, offset, id) {
+  for (let i = 0; i < vertices.length; i += stride) {
+    const x = vertices[i+3], y = vertices[i+4], z = vertices[i+5];
+    const squared = x*x + y*y + z*z;
+    // Strictly inside [0.999², 1.001²]. Keep the original hypot test near
+    // either boundary and scan failures in wire order for exact diagnostics.
+    if (stride === 6 && Number.isFinite(vertices[i]) && Number.isFinite(vertices[i+1]) &&
+        Number.isFinite(vertices[i+2]) && squared > 0.998002 && squared < 1.002) continue;
+    for (let j = i; j < i + stride; j++) {
+      if (!Number.isFinite(vertices[j])) fail('Nonfinite value', offset + 4*j, id);
+    }
+    const normal = [x, y, z];
+    if (!unit(normal)) fail('Invalid normal', offset + 4*(i+3), id);
+    if (stride === 12) {
+      const tangent = [vertices[i+8], vertices[i+9], vertices[i+10]], w = vertices[i+11];
+      if (!unit(tangent) || Math.abs(dot(normal, tangent)) > 0.001) fail('Invalid tangent', offset + 4*(i+8), id);
+      if (w !== 1 && w !== -1) fail('Invalid tangent handedness', offset + 4*(i+11), id);
+    }
+  }
+}
+
 function decodeRecord(view, start, end, op, id) {
   let cursor = start + 16;
   function require(ok, message) {
@@ -197,20 +218,19 @@ function decodeRecord(view, start, end, op, id) {
       const v = word(), n = word();
       require(v >= 3 && n > 0 && n % 3 === 0, 'Invalid triangle counts');
       size(24 + 4*stride*v + 4*n);
+      // Snapshot the aligned payload before Wasm reuses the frame buffer.
+      const indexStart = cursor + 4*stride*v;
       const vertices = new Float32Array(stride*v), indices = new Uint32Array(n);
-      for (let i = 0; i < vertices.length; i += stride) {
-        for (let j = 0; j < stride; j++) vertices[i+j] = number();
-        const normal = [vertices[i+3], vertices[i+4], vertices[i+5]];
-        if (!unit(normal)) fail('Invalid normal', cursor-4*(stride-3), id);
-        if (op === 14) {
-          const tangent = [vertices[i+8], vertices[i+9], vertices[i+10]], w = vertices[i+11];
-          if (!unit(tangent) || Math.abs(dot(normal, tangent)) > 0.001) fail('Invalid tangent', cursor-16, id);
-          if (w !== 1 && w !== -1) fail('Invalid tangent handedness', cursor-4, id);
-        }
+      if (LITTLE_ENDIAN) {
+        vertices.set(new Float32Array(view.buffer, view.byteOffset + cursor, vertices.length));
+        indices.set(new Uint32Array(view.buffer, view.byteOffset + indexStart, n));
+      } else {
+        for (let i = 0; i < vertices.length; i++) vertices[i] = view.getFloat32(cursor + 4*i, true);
+        for (let i = 0; i < n; i++) indices[i] = view.getUint32(indexStart + 4*i, true);
       }
+      validateVertices(vertices, stride, cursor, id);
       for (let i = 0; i < n; i++) {
-        indices[i] = word();
-        if (indices[i] >= v) fail('Invalid index', cursor-4, id);
+        if (indices[i] >= v) fail('Invalid index', indexStart + 4*i, id);
       }
       return {op:2, id, vertices, indices, stride};
     }

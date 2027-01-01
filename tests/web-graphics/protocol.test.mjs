@@ -115,6 +115,55 @@ test('owned data, staged resource replacement, reference counts, ID lifetime and
   r.stage(frame(record(1,20,words(0)))).commit();
 });
 
+test('geometry snapshots own both arrays across frame reuse and replacement', () => {
+  const r = setup();
+  for (const bytes of [frame(triangle), writerFrame(6), writerFrame(7)]) {
+    const source = Buffer.alloc(bytes.length + 32).subarray(16, -16);
+    bytes.copy(source);
+    const prior = r.objects.get(2);
+    const staged = r.stage(source);
+    source.fill(0);
+    staged.commit();
+    const g = r.objects.get(2);
+    assert.notEqual(g.indices.buffer, prior.indices.buffer);
+    assert.equal(g.vertices[g.stride], 1);
+    assert.deepEqual(g.indices, new Uint32Array([0,1,2]));
+  }
+});
+
+test('plain geometry agrees with hypot on both sides of each normal length limit', () => {
+  const r = setup();
+  for (const limit of [0.999, 1.001]) {
+    const x = Math.fround(limit - 1e-7);
+    const y = Math.sqrt(limit*limit - x*x);
+    for (const scale of [1 - 2e-7, 1, 1 + 2e-7]) {
+      const z = Math.fround(y * scale);
+      const bytes = frame(triangle);
+      floats(x, 0, z).copy(bytes, 52);
+      if (Math.abs(Math.hypot(x, 0, z) - 1) <= 0.001) r.stage(bytes).commit();
+      else assert.throws(() => r.stage(bytes), {message:/Invalid normal/, offset:52, id:2});
+    }
+  }
+});
+
+test('geometry errors preserve wire order, frame offsets and committed state', () => {
+  const r = setup(), original = structuredClone(r.objects);
+  const bytes = frame(material, triangle);
+  const last = 16 + material.length + 24 + 2*24;
+  const badIndex = changed(bytes, bytes.length-4, 0xffffffff);
+  const badNormal = changed(badIndex, last+20, 2, true);
+  function check(data, offset, message) {
+    assert.throws(() => r.stage(data), {code:'FRAME', id:2, offset, message});
+    assert.deepEqual(r.objects, original);
+  }
+  check(badIndex, bytes.length-4, /Invalid index/);
+  check(badNormal, last+12, /Invalid normal/);
+  for (let i = 0; i < 6; i++) {
+    const offset = last + 4*i;
+    check(changed(i < 3 ? bytes : badNormal, offset, i%2 ? Infinity : NaN, true), offset, /Nonfinite value/);
+  }
+});
+
 test('geometry, lighting, camera and instance data', () => {
   const r = setup();
   const mesh = record(5,42, words(1,2,3,1), matrices(1,0));
