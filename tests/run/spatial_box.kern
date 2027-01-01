@@ -161,6 +161,29 @@ func extremes() {
     show("least slope beside x", v(-3.0f64, 0.0f64, 0.0f64), v(1.0f64, -least, least))
 }
 
+func near_origin() {
+    least := parsed("5e-324")
+    inf := spatial.infinity
+    origin := v(0.0f64, 0.0f64, 0.0f64)
+    line := limits(-inf, inf)
+    along := ray(origin, v(10.0f64, 0.0f64, 0.0f64))
+    behind := spatial.Aabb { min: cube().min, max: v(-least, 1.0f64, 1.0f64) }
+    ahead := spatial.Aabb { min: v(least, -1.0f64, -1.0f64), max: cube().max }
+    show_in("behind forward ray", behind, along, spatial.forward())
+    show_in("ahead of backward interval", ahead, along, limits(-inf, 0.0f64))
+    show_in("at origin only", ahead, along, limits(0.0f64, 0.0f64))
+    quadrant := spatial.Aabb { min: ahead.min, max: v(1.0f64, -least, 1.0f64) }
+    show_in("disjoint slabs", quadrant, ray(origin, v(10.0f64, 10.0f64, 0.0f64)), line)
+    slow := v(least, 0.0f64, 0.0f64)
+    show_in("unbounded through cube", cube(), ray(origin, slow), line)
+    show_in("exit before finite range", cube(), ray(v(3.0f64, 0.0f64, 0.0f64), slow), line)
+    segment := spatial.Aabb { min: v(least, 0.0f64, 0.0f64), max: v(least, 1.0f64, 0.0f64) }
+    match segment.intersect(along, spatial.forward()) {
+        Some(hit) => check("segment beyond origin", hit.start == least && hit.end == least)
+        None => check("segment beyond origin", false)
+    }
+}
+
 // sweep compares intersect with its definition: with coordinates in
 // quarters, every sampled point is exact, and it is in the box just when
 // its parameter is in the interval.
@@ -201,6 +224,7 @@ func main() -> i32 {
     clipping()
     boxes()
     extremes()
+    near_origin()
     sweep()
     return 0i32
 }

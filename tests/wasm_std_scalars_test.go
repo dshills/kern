@@ -249,6 +249,13 @@ extern "C" func spatial_check(big: f64, least: f64, inf: f64, nan: f64) -> u32 {
     if !is_miss(far, spatial.Ray { origin: geometry.vec3(-big, 0.0f64, 0.0f64), direction: geometry.vec3(1.0f64, 0.0f64, 0.0f64) }, fwd) { return 18u32 }
     if !hit_eq(cube, spatial.Ray { origin: geometry.vec3(0.0f64, 0.0f64, 0.0f64), direction: geometry.vec3(least, 0.0f64, 0.0f64) }, fwd, 0.0f64, inf) { return 19u32 }
     if !is_miss(cube, spatial.Ray { origin: geometry.vec3(-3.0f64, 0.0f64, 0.0f64), direction: geometry.vec3(least, 0.0f64, 0.0f64) }, fwd) { return 20u32 }
+    // A nonzero crossing must stay on its side of the origin even if
+    // division rounds it to signed zero.
+    if spatial.crossing(least, 0.0f64, -big) != -least || spatial.crossing(-least, 0.0f64, -big) != least { return 21u32 }
+    if !pos_zero(spatial.crossing(least, least, -big)) { return 22u32 }
+    behind := spatial.Aabb { min: cube.min, max: geometry.vec3(-least, 1.0f64, 1.0f64) }
+    away := spatial.Ray { origin: geometry.vec3(0.0f64, 0.0f64, 0.0f64), direction: geometry.vec3(big, 0.0f64, 0.0f64) }
+    if !is_miss(behind, away, fwd) { return 23u32 }
     return 0u32
 }
 

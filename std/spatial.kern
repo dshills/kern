@@ -85,9 +85,10 @@ impl Aabb {
     //   - A touch on an edge or corner gives start == end.
     //   - A negative start in limits looks behind the origin.
     //   - An invalid box, ray or limits gives None.
-    //   - A crossing whose parameter is past the f64 range counts as at
-    //     infinity: entering there is a miss, and leaving there gives an
-    //     infinite end when limits allow one.
+    //   - Crossings beyond the f64 range become signed infinities. Entry
+    //     at positive infinity or exit at negative infinity is a miss.
+    //   - A nonzero crossing that rounds to zero uses the smallest nonzero
+    //     parameter of the same sign, keeping t = 0 for actual contact.
     func intersect(view self, ray: Ray, limits: Interval) -> Option[Interval] {
         if !self.valid() || !ray.valid() || !limits.valid() { return None }
         x := clip_axis(limits, self.min.x, self.max.x, ray.origin.x, ray.direction.x)
@@ -128,8 +129,19 @@ func clip_axis(t: Interval, low: f64, high: f64, origin: f64, direction: f64) ->
 // numbers and a direction other than zero. It is never a NaN.
 func crossing(plane: f64, origin: f64, direction: f64) -> f64 {
     distance := plane - origin
-    // adding 0 turns a -0 into 0
-    if geometry.finite(distance) { return distance / direction + 0.0f64 }
+    if geometry.finite(distance) {
+        t := distance / direction
+        if t != 0.0f64 { return t }
+        if distance == 0.0f64 { return 0.0f64 }
+        // Underflow. Build 2^-1074 using exact powers of two.
+        p67 := 1.0f64 / 147573952589676412928.0f64
+        p134 := p67 * p67
+        p268 := p134 * p134
+        p536 := p268 * p268
+        least := p536 * p536 * 0.25f64
+        if (distance < 0.0f64) != (direction < 0.0f64) { return -least }
+        return least
+    }
     // the subtraction overflowed, but the quotient may be in range; numbers
     // this large halve exactly
     return (plane * 0.5f64 - origin * 0.5f64) / direction * 2.0f64

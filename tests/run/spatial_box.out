@@ -69,4 +69,11 @@ least direction, outside miss
 least direction, inside 0 to Infinity
 least direction, on a face 0 to 0
 least slope beside x 2 to 4
+behind forward ray miss
+ahead of backward interval miss
+at origin only miss
+disjoint slabs miss
+unbounded through cube -Infinity to Infinity
+exit before finite range miss
+segment beyond origin true
 sweep hits 142 misses 147 wrong 0
