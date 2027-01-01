@@ -275,7 +275,7 @@ test('misses, an empty registry and unsupported input', () => {
 test('picking loads without Three.js or anything else from the host', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'kern-pick-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
-  for (const name of ['pick.mjs', 'scene.mjs']) {
+  for (const name of ['pick.mjs', 'scene.mjs', 'palette-bounds.mjs']) {
     copyFileSync(new URL('examples/web-graphics/direct/' + name, root), join(dir, name));
   }
   const alone = await import(pathToFileURL(join(dir, 'pick.mjs')));

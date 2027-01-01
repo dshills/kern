@@ -5,6 +5,7 @@
 // One deliberate difference: Three.js first tests a sphere that is too small
 // for a sheared object (a rotation under a nonuniform scale) and can miss its
 // corners. The direct renderer draws them, so they can be picked here.
+import {posedBounds} from './palette-bounds.mjs';
 import {cross, identity, local, multiply} from './scene.mjs';
 
 const NONE = 0xffffffff;
@@ -16,6 +17,8 @@ const unit = v => {
 // Scratch space. An instance or a triangle must not allocate.
 const placed = new Float64Array(16), inverse = new Float64Array(16);
 const origin = new Float64Array(3), direction = new Float64Array(3);
+const blend = new Float64Array(12);
+let posed = new Float32Array(0); // grows to the largest skin picked
 
 // Geometry records are immutable, and replacing a geometry makes a new one.
 const boxes = new WeakMap();
@@ -76,11 +79,11 @@ function toLocal(m, {eye, toward}) {
   return length > 0;
 }
 
-function meetsBox(box) {
+function meetsBox(min, max = min, offset = 3) {
   let enter = 0, leave = Infinity;
   for (let k = 0; k < 3; k++) {
     const scale = 1 / direction[k];
-    const a = (box[k] - origin[k]) * scale, b = (box[k+3] - origin[k]) * scale;
+    const a = (min[k] - origin[k]) * scale, b = (max[k+offset] - origin[k]) * scale;
     // A ray within a face gives NaN, which must not narrow the interval.
     const first = scale < 0 ? b : a, last = scale < 0 ? a : b;
     if (first > enter) enter = first;
@@ -89,12 +92,40 @@ function meetsBox(box) {
   return enter <= leave;
 }
 
+// Poses the positions of a PAL1 skin, with the blend and the f32 results of
+// std/skin. The result is scratch, valid until the next call. Nothing is kept
+// between picks, so a pose cannot go stale.
+function pose({vertices, stride}, {vertexCount, joints, weights}, {rows}) {
+  if (posed.length < 3*vertexCount) posed = new Float32Array(3*vertexCount);
+  for (let v = 0; v < vertexCount; v++) {
+    // The registry's weights were narrowed after their division by the sum.
+    let sum = 0;
+    for (let i = 4*v; i < 4*v+4; i++) sum += weights[i];
+    blend.fill(0);
+    // Active lanes come first. The rest are zero.
+    for (let i = 4*v; i < 4*v+4 && weights[i] > 0; i++) {
+      const w = weights[i]/sum, joint = 12*joints[i];
+      for (let k = 0; k < 12; k++) blend[k] += rows[joint+k]*w;
+    }
+    const at = v*stride, x = vertices[at], y = vertices[at+1], z = vertices[at+2];
+    for (let k = 0; k < 3; k++) {
+      posed[3*v+k] = blend[4*k]*x + blend[4*k+1]*y + blend[4*k+2]*z + blend[4*k+3];
+    }
+  }
+  return posed;
+}
+
 // The distance to the nearest visible front face, or Infinity. This is the
 // watertight test of Woop, Benthin and Wald (JCGT 2013): adjacent triangles
 // evaluate a shared edge identically, so no ray slips between them.
-function nearestFace(geometry, m, ray) {
-  if (!toLocal(m, ray) || !meetsBox(bounds(geometry))) return Infinity;
-  const {vertices, indices, stride} = geometry, {eye} = ray;
+function nearestFace(geometry, m, ray, skin, palette) {
+  if (!toLocal(m, ray)) return Infinity;
+  if (skin) {
+    const {min,max} = posedBounds(skin,geometry,palette);
+    if (!meetsBox(min,max,0)) return Infinity;
+  } else if (!meetsBox(bounds(geometry))) return Infinity;
+  const vertices = skin ? pose(geometry, skin, palette) : geometry.vertices;
+  const stride = skin ? 3 : geometry.stride, {indices} = geometry, {eye} = ray;
   const ax = Math.abs(direction[0]), ay = Math.abs(direction[1]), az = Math.abs(direction[2]);
   // Shear along the longest axis of the ray. A swap preserves the winding.
   const kz = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
@@ -134,7 +165,8 @@ function place(a, b, at) {
 }
 
 // x and y are normalized device coordinates with y up. A miss has ID 0, and
-// an object that is not a batch has instance 0xffffffff.
+// an object that is not a batch has instance 0xffffffff. A hit on a PAL1
+// skinned mesh has the ID of that mesh, not of its group, skin or palette.
 export function pick({objects, camera}, width, height, x, y) {
   if (!(width > 0 && height > 0)) throw Error('Invalid viewport');
   const result = {id: 0, instance: NONE};
@@ -148,9 +180,11 @@ export function pick({objects, camera}, width, height, x, y) {
     const world = r.transform ? multiply(parent, local(r.transform)) : parent;
     if (r.op === 1) { worlds.set(r.id, world); continue; }
     if (r.op === 10) throw Error('Direct picking does not support model assets');
-    const geometry = objects.get(r.geometry), count = r.op === 5 ? r.matrices.length/16 : 1;
+    // PAL1 skinned meshes (op 20) have no transform of their own.
+    const skin = r.op === 20 ? objects.get(r.skin) : undefined, palette = skin && objects.get(r.palette);
+    const geometry = objects.get((skin ?? r).geometry), count = r.op === 5 ? r.matrices.length/16 : 1;
     for (let i = 0; i < count; i++) {
-      const distance = nearestFace(geometry, r.op === 5 ? place(world, r.matrices, 16*i) : world, ray);
+      const distance = nearestFace(geometry, r.op === 5 ? place(world, r.matrices, 16*i) : world, ray, skin, palette);
       // Instances ascend, so an equal distance never replaces a lower one.
       if (distance < nearest || distance === nearest && distance < Infinity && r.id < result.id) {
         nearest = distance;
