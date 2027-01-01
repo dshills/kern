@@ -208,7 +208,19 @@ impl Index {
     func walk(edit self, f: view[Unit], n: usize, scope: usize, errors: edit[Diagnostics]) {
         if n == 0usize { return }
         k := f.ast.kind(n)
+        // Leaf expressions have no nested scopes or declarations.
+        if k == syntax.N_IDENT {
+            self.resolve_name(f, n, 0usize, errors)
+            return
+        }
+        if k == syntax.N_INT || k == syntax.N_FLOAT || k == syntax.N_STRING || k == syntax.N_BOOL || k == syntax.N_UNITLIT || k == syntax.N_PRIM || k == syntax.N_UNIT { return }
         a := f.ast.child(n, 0usize)
+        // Ordinary operators and argument wrappers only visit operands.
+        if k == syntax.N_BINARY || k == syntax.N_UNARY || k == syntax.N_PAREN || k == syntax.N_ARG {
+            self.walk(f, a, scope, errors)
+            if k == syntax.N_BINARY { self.walk(f, f.ast.child(n, 1usize), scope, errors) }
+            return
+        }
         b := f.ast.child(n, 1usize)
         mark := self.locals.len()
         inner := scope
@@ -296,7 +308,7 @@ impl Index {
                 return
             }
             self.resolve_name(f, n, target, errors)
-        } else if k == syntax.N_IDENT || k == syntax.N_MOVE || k == syntax.N_DROP {
+        } else if k == syntax.N_MOVE || k == syntax.N_DROP {
             self.resolve_name(f, n, 0usize, errors)
         }
         if walk_children {

@@ -7176,3 +7176,28 @@ rare-event-X still regressed 1.843 to 1.930 ms, while zzzzzzzz went
 1.505 to 1.471. Dense and all-match counts improved 18.72 to 17.15
 and 18.75 to 17.26 ms in all pairs. The two absent patterns take
 different search paths. The cause of the regression remains open.
+
+### Stack limits and front-end work
+
+Flange exposed two separate stack issues. The Go test runner lost the
+manifest limit and the self-hosted interpreter initialized the next spawn
+to 8 MiB regardless of the configured limit. Fixed at 16d70a2e. In the
+Go LLVM backend, cleaning up a Box or Vec of trivial 5.6 MB records
+reserved two whole stack copies. At 1a9013c5 the reproducer passed on Mac
+and Linux in debug, DWARF debug and release, with 5.6 MB peak heap and
+zero live allocations in debug. Passing the same record by value to
+Vec.push can still exceed the default stack.
+
+Skipped scope bookkeeping for leaves and plain operators. On M4, 16
+alternating instrumented checks saved a median 0.25 ms of name resolution
+on generated input and 0.98 ms on selfhost. Filtering loop bodies before
+whole-function vectorization analysis avoided 73 analyses on generated
+input and 54 on krg. All 23 emitted units matched. The full verifier
+still decides whether a loop can vectorize.
+
+Together on Linux, check medians in ms went from 8.88 to 8.86 kcache,
+6.25 to 6.15 httpd, 12.50 to 12.21 kawk (16 pairs each), and 86.13 to
+83.00 selfhost (6/6 faster). Sixteen alternating release builds with
+the standard batch worker and byte-identical executables gave generated
+260.36 to 261.39, kawk 277.98 to 278.64, krg 206.96 to 204.65.
+No consistent full release win. Retain for reduced checking work.

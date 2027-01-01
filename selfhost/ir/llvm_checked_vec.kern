@@ -20,6 +20,7 @@ import "std/str"
 const CheckedElem: usize = 1usize
 const CheckedRedU: usize = 2usize
 const CheckedRedS: usize = 3usize
+const CheckedBodyLimit: usize = 48usize
 
 const OpRefSSA: usize = 1usize
 const OpRefSlot: usize = 2usize
@@ -180,6 +181,26 @@ impl Function {
         }
     }
 
+    // The whole-function ordering and exposure checks are expensive.
+    // Both vector patterns need a straight-line body with an indexed
+    // access, one arithmetic operation and one cursor increment.
+    func possible_checked_body(view self, body: usize, head: usize) -> bool {
+        if body == 0usize || body >= self.labels.len() { return false }
+        start := self.labels.as_view()[body]
+        indexed := false
+        arith := 0usize
+        i := start + 1usize
+        while i < self.code.len() && i <= start + CheckedBodyLimit {
+            s := self.code.as_view()[i]
+            if s.op == Jump { return s.x == head && indexed && arith == 2usize }
+            if s.op >= Jump || s.op == Label || invocation(s.op) || s.op == Trap { return false }
+            if s.op == IndexPtr { indexed = true }
+            if s.op >= Add && s.op <= Mul { arith = arith + 1usize }
+            i = i + 1usize
+        }
+        return false
+    }
+
     func checked_vec_loops(view self, layouts: view[Vec[Layout]], options: HostedCode) -> Vec[CheckedLoop] {
         found := Vec[CheckedLoop].new()
         if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding ||
@@ -213,15 +234,16 @@ impl Function {
                 p = p + 1usize
             }
             if !hdr_ok || br_pos == 0usize { continue }
-            if !analyzed {
-                if !self.ordered() { return found }
-                exposed = self.exposed_slots(layouts)
-                analyzed = true
-            }
             br := self.code.as_view()[br_pos]
             body_lbl := br.y
             exit_lbl := br.z
             if body_lbl == head_lbl || exit_lbl == head_lbl || body_lbl == exit_lbl { continue }
+            if !analyzed {
+                if !self.possible_checked_body(body_lbl, head_lbl) { continue }
+                if !self.ordered() { return found }
+                exposed = self.exposed_slots(layouts)
+                analyzed = true
+            }
             if br.x <= head_pos { continue }
             cmp := self.code.as_view()[br.x]
             if cmp.op != Lt || cmp.x <= head_pos { continue }
@@ -266,7 +288,7 @@ impl Function {
             body_writes := 0usize
             body_ok := true
             q := body_pos + 1usize
-            while q < n_code && q <= body_pos + 48usize {
+            while q < n_code && q <= body_pos + CheckedBodyLimit {
                 st := self.code.as_view()[q]
                 if st.op == Jump {
                     if st.x == head_lbl { latch_pos = q } else { body_ok = false }

@@ -61,6 +61,10 @@ func test_checked_vec_elem_and_reduction_emission() {
     id0 := f0.emit(Op(Load, U64, v0, 0usize, 0usize, at))
     pd0 := f0.emit(Op(IndexPtr, S32, sd0, id0, 0usize, at))
     f0.effect(Write, pd0, sm0, 0usize, at)
+    // A back edge exactly 48 steps from the body label is eligible.
+    while f0.code.len() < f0.labels.as_view()[l2] + 48usize {
+        f0.literal(U64, 1u64, false, at)
+    }
     f0.effect(Jump, l1, 0usize, 0usize, at)
     f0.start(l3, at)
     f0.effect(Return, 0usize, 0usize, 0usize, at)
