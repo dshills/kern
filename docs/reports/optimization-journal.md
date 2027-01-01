@@ -3742,3 +3742,31 @@ The native/JIT and standby drivers now check expected counts as well as
 comparing replies. The affected krg case includes omitted tests in its
 total. A one-round Mac correctness run passed all seven sizes, krg,
 krg-all, traps-16 and props-4x25. No timing claim from that smoke run.
+
+### Defer speculative Clang startup for release builds
+
+Tested e244d01f on 26815271. It starts Clang processes after parsing,
+overlaps startup with checking and pipes LLVM IR to them. A failed check
+can therefore start processes it never uses. Two warmup pairs per case,
+then alternating order, warm runtime and fresh application outputs.
+Medians in ms with candidate wins in parentheses.
+
+| Workload | Ryzen 9800X3D Linux, 16 pairs | M4 Pro macOS, 12 pairs |
+| --- | --- | --- |
+| Generated scale 1 | 314.25 → 314.89 (4) | 615.01 → 611.17 (6) |
+| krg | 213.78 → 213.74 (9) | 465.79 → 465.81 (7) |
+| kawk | 314.41 → 314.81 (8) | 537.18 → 465.78 (10) |
+
+Every timed build ran and passed its checksum, search or field extraction
+check. Products matched byte for byte on Linux and after excluding Mach-O
+UUID and signature on macOS. Excluded a preliminary Mac comparison with
+different compiler build settings. Both measured Mac compilers used the
+same seed and split build settings. The machine was heavily loaded.
+Linux used Clang 18.1.3, so startup costs may differ on Clang 23.
+
+A follow-up restricted prelaunch to Apple silicon. Driver, cache, target
+and prelaunch checks and 202 compiler tests passed on Linux with this guard.
+Mac prelaunch checks and Go test lint passed. Keep the existing driver.
+Only kawk showed a convincing direction on this Mac. Repeat on quiet
+Apple silicon before accepting the additional process lifecycle and
+failure handling. The generated release build still exceeds 250 ms.
