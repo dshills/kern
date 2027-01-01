@@ -5055,3 +5055,55 @@ object reuse, diagnostic, callback and trap checks passed, with JIT
 also covered on M4. Native dev builds of both applications matched
 the checked-in output bytes before, during and after each change on
 both hosts. The bootstrap hash matched. The 10 ms target remains open.
+
+## 2027-01-01 · Index repeated bounds searches and joins
+
+Temporary phase timers on `c88e8340` measured 0.06 ms for the Linux
+runtime recheck after linking and 0.36 ms for the M4 JIT recheck
+including concurrent staging. Keep both checks. During repeated kload
+edits the phase that emits LLVM objects took 3.24 ms on Linux and 3.54
+on M4, versus 0.82 and 0.92 on stream-log. Bypassing glue pruning in
+scratch did not help. Per-function timers attributed over 3 ms to bounds
+analysis in one kload dependency on Linux. Timers were removed for the
+paired experiments.
+
+After eight expansions in a search with at least 32 constraints, index
+outgoing edges by the low bits of the left vertex. Walk newest first
+and compare full vertices so traversal and fuel consumption stay the
+same. At a join with at least 48 incoming facts, index them after 12
+position misses. Compare both endpoints and the gap, retaining the
+existing swap removal order. Each temporary index uses 1 KiB of stack
+and falls back to linear scans above the existing 256-edge cap.
+
+A six-pair Linux release emit-llvm trial on kload took 12.85 ms with
+neither index, 12.37 with just joins, 12.07 with just outgoing edges
+and 11.24 with both. Both indexes also gave the lowest median for krg
+and the compiler on both hosts in that trial.
+
+Linux produced identical LLVM, exit status and stderr for all 326
+tests/run inputs in both default and release modes against the baseline.
+Both machines rebuilt the compiler byte for byte, passed 218 internal
+tests per mode and reported zero live debug allocations. New tests cover
+collisions, reordered joins, differing gaps, full capacity and a path
+whose proof depends on traversal order.
+
+Final median wall ms over 12 alternating pairs on Linux 9800X3D and
+M4 Pro. Release emit-llvm includes startup and output capture after
+two warmup pairs, with identical source inputs and output bytes. These
+measurements exclude LLVM optimization and linking. Edited tests used
+structural_edits.py --clean with LLVM workers, Linux LLD and M4 JIT.
+
+| Workload | Linux | M4 Pro |
+| --- | ---: | ---: |
+| Emit kload | 12.65 → 11.63 | 16.78 → 15.35 |
+| Emit krg | 20.34 → 19.50 | 24.53 → 23.50 |
+| Emit compiler | 256.06 → 252.55 | 250.19 → 242.82 |
+| kload-add | 12.69 → 11.68 | 12.53 → 11.12 |
+| stream-limit | 11.13 → 11.04 | 10.77 → 10.70 |
+| krg body | 13.60 → 13.55 | 12.69 → 12.44 |
+| krg helper | 14.05 → 13.94 | 12.99 → 12.86 |
+
+Every kload edit and revert won on both machines. Stream-limit and
+Linux krg body edits were mixed. The 10 ms goal remains open.
+Focused bounds, budget, worker, parallel, dev and trap checks passed
+on both hosts, with JIT exercised on M4. The stage0 hash matched.

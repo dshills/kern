@@ -68,3 +68,42 @@ func test_bounds_join_reordered_facts() {
     expect(join.merge(empty))
     expect(join.facts.edges.len() == 0usize && join.facts.terms.len() == 0usize)
 }
+
+func test_bounds_indexed_search_order() {
+    facts := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    for i in 1usize..8usize { facts.add(i, i + 1usize, 0i64) }
+    facts.add(9usize, 10usize, 0i64)
+    // Only the branch via 9 succeeds. Visiting it after the dead ends
+    // exhausts the search budget before the final edge.
+    slow := facts.fork()
+    slow.add(8usize, 9usize, 0i64)
+    for i in 0usize..246usize {
+        facts.add(8usize, i + 11usize, 0i64)
+        slow.add(8usize, i + 11usize, 0i64)
+    }
+    facts.add(8usize, 9usize, 0i64)
+    // Same bucket as vertex 8, but this edge cannot prove 8 <= 10.
+    facts.add(264usize, 10usize, -1i64)
+    expect(facts.edges.len() == 256usize)
+    expect(facts.proves(1usize, 10usize, 0i64))
+    expect(!facts.proves(1usize, 10usize, -1i64))
+    expect(!slow.proves(1usize, 10usize, 0i64))
+}
+
+func test_bounds_indexed_join() {
+    first := Bounds { edges: Vec[Limit].new(), terms: Vec[usize].new() }
+    incoming := first.fork()
+    for i in 1usize..257usize {
+        first.add(i, 0usize, 1i64)
+        incoming.add(257usize - i, 0usize, 1i64)
+    }
+    join := JoinBounds { seen: true, facts: first.fork() }
+    expect(!join.merge(incoming))
+    // Same endpoints and same bucket respectively, but different facts.
+    with edge := incoming.edges.at(0usize) { edge.gap = 2i64 }
+    with edge := incoming.edges.at(1usize) { edge.left = 767usize }
+    expect(join.merge(incoming))
+    expect(join.facts.edges.len() == 254usize)
+    for i in 0usize..254usize { expect(join.facts.edges.as_view()[i] == first.edges.as_view()[i]) }
+    expect(!join.merge(incoming))
+}

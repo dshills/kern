@@ -59,10 +59,11 @@ impl Bounds {
     func proves(view self, a: usize, b: usize, gap: i64) -> bool {
         fuel := 128usize
         trail := zero[[12]usize]()
-        return self.path(a, b, gap, trail, 0usize, fuel)
+        next := zero[[512]u16]()
+        return self.path(a, b, gap, trail, 0usize, fuel, next)
     }
 
-    func path(view self, a: usize, b: usize, gap: i64, trail: edit[[12]usize], depth: usize, fuel: edit[usize]) -> bool {
+    func path(view self, a: usize, b: usize, gap: i64, trail: edit[[12]usize], depth: usize, fuel: edit[usize], next: edit[[512]u16]) -> bool {
         if gap >= 0i64 && (a == b || a == 0usize) { return true }
         if depth == 12usize || fuel == 0usize { return false }
         // A repeated vertex contributes a nonnegative cycle on any
@@ -70,14 +71,46 @@ impl Bounds {
         for j in 0usize..depth { if trail[j] == a { return false } }
         trail[depth] = a
         fuel = fuel - 1usize
+        // After eight expansions, index outgoing edges for the rest of
+        // this search. The first 256 entries are bucket heads, the rest
+        // link one-based edge indices. Push in forward order so traversal
+        // spends the same fuel on the same edges as the reverse scan.
+        if fuel <= 120usize && self.edges.len() >= 32usize && self.edges.len() <= 256usize {
+            if fuel == 120usize {
+                for j in 0usize..self.edges.len() {
+                    k := self.edges.as_view()[j].left & 255usize
+                    next[256usize + j] = next[k]
+                    next[k] = u16(j + 1usize)
+                }
+            }
+            slot := usize(next[a & 255usize])
+            while slot != 0usize {
+                e := self.edges.as_view()[slot - 1usize]
+                if e.left == a && self.path(e.right, b, gap - e.gap, trail, depth + 1usize, fuel, next) { return true }
+                slot = usize(next[255usize + slot])
+            }
+            return false
+        }
         i := self.edges.len()
         while i > 0usize {
             i = i - 1usize
             e := self.edges.as_view()[i]
-            if e.left == a && self.path(e.right, b, gap - e.gap, trail, depth + 1usize, fuel) { return true }
+            if e.left == a && self.path(e.right, b, gap - e.gap, trail, depth + 1usize, fuel, next) { return true }
         }
         return false
     }
+}
+
+// A join indexes at most 256 incoming facts in 512 slots. Always
+// compare the full constraint, including the gap, on a bucket hit.
+func limit_bucket(e: Limit) -> usize {
+    return ((e.left & 511usize) * 73usize + (e.right & 511usize) * 151usize) & 511usize
+}
+
+func limit_slot(edges: view[]Limit, slots: view[]u16, edge: Limit) -> usize {
+    i := limit_bucket(edge)
+    while slots[i] != 0u16 && edges[usize(slots[i]) - 1usize] != edge { i = (i + 1usize) & 511usize }
+    return i
 }
 
 impl JoinBounds {
@@ -89,13 +122,28 @@ impl JoinBounds {
             self.facts = incoming.fork()
             return true
         }
+        slots := zero[[512]u16]()
+        misses := 0usize
         before := self.facts.edges.len()
         i := 0usize
         while i < self.facts.edges.len() {
-            // Forks usually retain facts at the same index. A miss still
-            // needs a full search because removals swap in the last edge.
+            // Forks usually retain facts at the same index. Only build
+            // the incoming index after repeated misses. Keep the original
+            // swap removal order for later fuel-limited proof searches.
             edge := self.facts.edges.as_view()[i]
-            if (i < incoming.edges.len() && incoming.edges.as_view()[i] == edge) || incoming.contains(edge) { i = i + 1usize; continue }
+            if i < incoming.edges.len() && incoming.edges.as_view()[i] == edge { i = i + 1usize; continue }
+            misses = misses + 1usize
+            if misses < 12usize || incoming.edges.len() < 48usize || incoming.edges.len() > 256usize {
+                if incoming.contains(edge) { i = i + 1usize; continue }
+            } else {
+                if misses == 12usize {
+                    for j in 0usize..incoming.edges.len() {
+                        slot := limit_slot(incoming.edges.as_view(), slots[:], incoming.edges.as_view()[j])
+                        slots[slot] = u16(j + 1usize)
+                    }
+                }
+                if slots[limit_slot(incoming.edges.as_view(), slots[:], edge)] != 0u16 { i = i + 1usize; continue }
+            }
             last := self.facts.edges.len() - 1usize
             swap_at(self.facts.edges.as_edit(), i, last)
             self.facts.edges.pop()
