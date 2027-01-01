@@ -12,7 +12,9 @@ The [wasm32 benchmark](wasm/README.md) builds the same city inside WebAssembly
 and checks the tree and both front-only and two-sided picks byte for byte
 against native Kern. The [worker benchmark](worker/README.md) measures how
 building the tree off the main thread affects responsiveness, time to first
-pick and query latency in Node.
+pick and query latency in Node. The [browser benchmark](browser/README.md)
+runs those four arrangements in Chrome and measures animation frame gaps
+while the tree is built, with drawing disabled.
 
 Run it from anywhere in a checkout, with Go, Clang and Python 3 installed:
 
