@@ -1,0 +1,1639 @@
+// Speculative vector fast-path lowering for counted checked-integer slice,
+// array, and Vec loops:
+// 1. CheckedElem: dst[i] = lhs op rhs for checked Add/Sub/Mul across integer
+//    element types (excluding 64-bit Mul). Checks overflow across a SIMD
+//    chunk before storing, bailing to the scalar loop on any overflow.
+// 2. CheckedRedU: unsigned acc = acc +/- a[i] (u32, u64). Accumulates 4-way
+//    branchless SIMD lanes with per-lane carry masks; bails to scalar if any
+//    lane or final fold overflows/underflows.
+// 3. CheckedRedS: signed acc = acc +/- a[i] (i32, i64). Processes bounded
+//    chunks with 4-way SIMD sums and bitwise-OR magnitude envelopes (abs);
+//    commits each chunk only when every intermediate prefix sum is proven
+//    within [INT_MIN, INT_MAX], otherwise bails to the scalar loop at chunk
+//    start.
+// In every case the original scalar loop remains intact to handle short
+// tails, overlapping slices, bounds traps, and exact first-element overflow
+// traps with their original trap kind and source span.
+module ir
+import "std/str"
+
+const CheckedElem: usize = 1usize
+const CheckedRedU: usize = 2usize
+const CheckedRedS: usize = 3usize
+
+const OpRefSSA: usize = 1usize
+const OpRefSlot: usize = 2usize
+const OpRefFixed: usize = 3usize
+const OpRefVec: usize = 4usize
+const OpRefLit: usize = 5usize
+
+struct CheckedOperand {
+    kind: usize
+    ref_id: usize
+    ty: usize
+    fixed_len: usize
+}
+
+struct CheckedLoop {
+    kind: usize
+    entry_pos: usize
+    head_lbl: usize
+    i_slot: usize
+    acc_slot: usize
+    n_kind: usize
+    n_ref: usize
+    elem_ty: usize
+    arith_op: usize
+    dst: CheckedOperand
+    lhs: CheckedOperand
+    rhs: CheckedOperand
+}
+
+func cv_is_int(ty: usize) -> bool {
+    return ty >= S32 && ty < Float
+}
+
+func cv_is_slice_op(op: CheckedOperand) -> bool {
+    // Both scalar and sequence operands may be slots or SSA values.
+    // Only an aggregate carries a data pointer and a length.
+    return op.ty >= Aggregate
+}
+
+func cv_lanes(elem_ty: usize) -> usize {
+    return 16usize / (width(elem_ty) / 8usize)
+}
+
+impl Function {
+    func cv_slot_read_outside(view self, slot: usize, body_pos: usize, latch_pos: usize) -> bool {
+        with code := self.code.as_view() {
+            for i in 0usize..len(code) {
+                if i >= body_pos && i <= latch_pos { continue }
+                s := code[i]
+                if s.op == Load && s.x == slot { return true }
+            }
+        }
+        return false
+    }
+
+    func cv_is_cursor(view self, step_id: usize, i_head_load: usize, i_slot: usize, i_store: usize,
+                      var_slot: usize, var_store: usize, body_pos: usize) -> bool {
+        if step_id == i_head_load { return true }
+        if step_id <= body_pos { return false }
+        s := self.code.as_view()[step_id]
+        if s.op != Load { return false }
+        if var_store != 0usize && s.x == var_slot && step_id > var_store { return true }
+        if s.x == i_slot && step_id < i_store { return true }
+        return false
+    }
+
+    func cv_match_seq(view self, seq_id: usize, entry_pos: usize, body_pos: usize, elem_ty: usize,
+                      allow_vec: bool, exposed: view[]bool, layouts: view[Vec[Layout]],
+                      written_a: usize, written_b: usize, written_c: usize, written_d: usize) -> CheckedOperand {
+        none := zero[CheckedOperand]()
+        with code := self.code.as_view() {
+            base := code[seq_id]
+            bty := base.ty
+            if bty < Aggregate || bty - Aggregate >= layouts.len() { return none }
+            kind := 0usize
+            count := 0usize
+            match_elem := false
+            with l := layouts.get(bty - Aggregate) {
+                kind = l.Kind
+                count = l.Count
+                if l.Fields.len() == 1usize && l.Fields.as_view()[0usize] == elem_ty { match_elem = true }
+            }
+            if !match_elem { return none }
+            if kind == Sequence {
+                if seq_id < entry_pos {
+                    return CheckedOperand { kind: OpRefSSA, ref_id: seq_id, ty: bty, fixed_len: 0usize }
+                }
+                if base.op == Load && seq_id > body_pos {
+                    sl := base.x
+                    if exposed[sl] || sl == written_a || sl == written_b || sl == written_c || sl == written_d { return none }
+                    return CheckedOperand { kind: OpRefSlot, ref_id: sl, ty: bty, fixed_len: 0usize }
+                }
+                if allow_vec && base.op == VecView && seq_id > body_pos && base.x > body_pos {
+                    addr := code[base.x]
+                    if addr.op != SlotAddr { return none }
+                    sl := addr.x
+                    if sl == written_a || sl == written_b || sl == written_c || sl == written_d { return none }
+                    vty := self.Slots.as_view()[sl].ty
+                    if vty < Aggregate || vty - Aggregate >= layouts.len() { return none }
+                    ok_vec := false
+                    with vl := layouts.get(vty - Aggregate) {
+                        ok_vec = vl.Kind == Vector && vl.Fields.len() == 1usize && vl.Fields.as_view()[0usize] == elem_ty
+                    }
+                    if !ok_vec { return none }
+                    return CheckedOperand { kind: OpRefVec, ref_id: sl, ty: vty, fixed_len: 0usize }
+                }
+                return none
+            }
+            if kind == Fixed && count > 0usize && base.op == SlotAddr {
+                sl := base.x
+                if sl == written_a || sl == written_b || sl == written_c || sl == written_d { return none }
+                return CheckedOperand { kind: OpRefFixed, ref_id: sl, ty: bty, fixed_len: count }
+            }
+            return none
+        }
+    }
+
+    func cv_match_elem_read(view self, step_id: usize, entry_pos: usize, body_pos: usize, elem_ty: usize,
+                            i_head_load: usize, i_slot: usize, i_store: usize, var_slot: usize, var_store: usize,
+                            elem_slot: usize, elem_store: usize, allow_vec: bool,
+                            exposed: view[]bool, layouts: view[Vec[Layout]],
+                            written_a: usize, written_b: usize, written_c: usize, written_d: usize) -> CheckedOperand {
+        none := zero[CheckedOperand]()
+        id := step_id
+        if id <= body_pos { return none }
+        s0 := self.code.as_view()[id]
+        if elem_store != 0usize && s0.op == Load && s0.x == elem_slot && id > elem_store {
+            id = self.code.as_view()[elem_store].y
+            if id <= body_pos { return none }
+        }
+        rd := self.code.as_view()[id]
+        if rd.op != Read || rd.ty != elem_ty || rd.x <= body_pos { return none }
+        idx_op := self.code.as_view()[rd.x]
+        if idx_op.op != IndexPtr { return none }
+        if !self.cv_is_cursor(idx_op.y, i_head_load, i_slot, i_store, var_slot, var_store, body_pos) { return none }
+        return self.cv_match_seq(idx_op.x, entry_pos, body_pos, elem_ty, allow_vec, exposed, layouts,
+                                 written_a, written_b, written_c, written_d)
+    }
+
+    func cv_match_scalar(view self, step_id: usize, entry_pos: usize, body_pos: usize, elem_ty: usize,
+                         exposed: view[]bool, written_a: usize, written_b: usize, written_c: usize, written_d: usize) -> CheckedOperand {
+        none := zero[CheckedOperand]()
+        with code := self.code.as_view() {
+            s := code[step_id]
+            if s.ty != elem_ty { return none }
+            if s.op == Literal {
+                return CheckedOperand { kind: OpRefLit, ref_id: step_id, ty: elem_ty, fixed_len: 0usize }
+            }
+            if step_id < entry_pos {
+                return CheckedOperand { kind: OpRefSSA, ref_id: step_id, ty: elem_ty, fixed_len: 0usize }
+            }
+            if s.op == Load && step_id > body_pos {
+                sl := s.x
+                if exposed[sl] || sl == written_a || sl == written_b || sl == written_c || sl == written_d { return none }
+                return CheckedOperand { kind: OpRefSlot, ref_id: sl, ty: elem_ty, fixed_len: 0usize }
+            }
+            return none
+        }
+    }
+
+    func checked_vec_loops(view self, layouts: view[Vec[Layout]], options: HostedCode) -> Vec[CheckedLoop] {
+        found := Vec[CheckedLoop].new()
+        if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding ||
+            self.edge_base != 0usize || self.labels.len() < 4usize { return found }
+        // Fast pre-filter: require both an indexed access and checked arithmetic.
+        has_index := false
+        has_arith := false
+        for st in self.code.as_view() {
+            if st.op == IndexPtr { has_index = true }
+            if st.op >= Add && st.op <= Mul && cv_is_int(st.ty) { has_arith = true }
+            if has_index && has_arith { break }
+        }
+        if !has_index || !has_arith || !self.ordered() { return found }
+
+        exposed := self.exposed_slots(layouts)
+        word := Word(false)
+        n_code := self.code.len()
+        sentinel := self.Slots.len() + 1usize
+
+        for entry_pos in 1usize..n_code {
+            jmp := self.code.as_view()[entry_pos]
+            if jmp.op != Jump { continue }
+            head_lbl := jmp.x
+            if head_lbl == 0usize || head_lbl >= self.labels.len() { continue }
+            head_pos := self.labels.as_view()[head_lbl]
+            if head_pos != entry_pos + 1usize { continue }
+
+            // Header: straight-line `i < n` with Load(i_slot), optional Load(n_slot), Lt, Branch.
+            br_pos := 0usize
+            hdr_ok := true
+            p := head_pos + 1usize
+            while p < n_code && p <= head_pos + 8usize {
+                st := self.code.as_view()[p]
+                if st.op == Branch { br_pos = p; break }
+                if st.op != Load && st.op != Literal && st.op != Lt {
+                    hdr_ok = false; break
+                }
+                p = p + 1usize
+            }
+            if !hdr_ok || br_pos == 0usize { continue }
+            br := self.code.as_view()[br_pos]
+            body_lbl := br.y
+            exit_lbl := br.z
+            if body_lbl == head_lbl || exit_lbl == head_lbl || body_lbl == exit_lbl { continue }
+            if br.x <= head_pos { continue }
+            cmp := self.code.as_view()[br.x]
+            if cmp.op != Lt || cmp.x <= head_pos { continue }
+            i_head_load := cmp.x
+            il := self.code.as_view()[i_head_load]
+            if il.op != Load || il.ty != word || exposed.as_view()[il.x] { continue }
+            i_slot := il.x
+
+            // Upper bound n: SSA defined strictly before entry_pos, or unexposed slot load.
+            n_kind := 0usize
+            n_ref := 0usize
+            if cmp.y < entry_pos {
+                if self.code.as_view()[cmp.y].ty != word { continue }
+                n_kind = OpRefSSA
+                n_ref = cmp.y
+            } else if cmp.y > head_pos {
+                ns := self.code.as_view()[cmp.y]
+                if ns.op == Literal && ns.ty == word && !ns.negative {
+                    n_kind = OpRefLit
+                    n_ref = cmp.y
+                } else if ns.op == Load && ns.ty == word && !exposed.as_view()[ns.x] && ns.x != i_slot {
+                    n_kind = OpRefSlot
+                    n_ref = ns.x
+                } else { continue }
+            } else { continue }
+
+            // Scan straight-line body up to Jump(head_lbl).
+            body_pos := self.labels.as_view()[body_lbl]
+            latch_pos := 0usize
+            i_store := 0usize
+            var_store := 0usize
+            var_slot := sentinel
+            elem_store := 0usize
+            elem_slot := sentinel
+            acc_store := 0usize
+            acc_slot := sentinel
+            write_pos := 0usize
+            arith_pos := 0usize
+            body_arith := 0usize
+            body_index := 0usize
+            body_reads := 0usize
+            body_writes := 0usize
+            body_ok := true
+            q := body_pos + 1usize
+            while q < n_code && q <= body_pos + 48usize {
+                st := self.code.as_view()[q]
+                if st.op == Jump {
+                    if st.x == head_lbl { latch_pos = q } else { body_ok = false }
+                    break
+                }
+                if st.op >= Jump || st.op == Label || invocation(st.op) || st.op == Trap {
+                    body_ok = false; break
+                }
+                // Never allow reading i_slot after updating it.
+                if i_store != 0usize && st.op == Load && st.x == i_slot { body_ok = false; break }
+                if st.op == Store {
+                    if st.x == i_slot {
+                        if i_store != 0usize { body_ok = false; break }
+                        i_store = q
+                    } else if var_store == 0usize && st.y == i_head_load && !exposed.as_view()[st.x] {
+                        var_store = q
+                        var_slot = st.x
+                    } else if elem_store == 0usize && st.y > body_pos && self.code.as_view()[st.y].op == Read && !exposed.as_view()[st.x] {
+                        elem_store = q
+                        elem_slot = st.x
+                    } else if acc_store == 0usize && !exposed.as_view()[st.x] {
+                        acc_store = q
+                        acc_slot = st.x
+                    } else {
+                        body_ok = false; break
+                    }
+                } else if st.op == Write {
+                    body_writes = body_writes + 1usize
+                    write_pos = q
+                } else if st.op == Read {
+                    body_reads = body_reads + 1usize
+                } else if st.op == IndexPtr {
+                    body_index = body_index + 1usize
+                } else if st.op >= Add && st.op <= Mul {
+                    body_arith = body_arith + 1usize
+                } else if st.op != Load && st.op != Literal && st.op != Read && st.op != SlotAddr && st.op != VecView {
+                    body_ok = false; break
+                }
+                q = q + 1usize
+            }
+            if !body_ok || latch_pos == 0usize || i_store == 0usize || body_arith != 2usize { continue }
+            if !self.isolated_while(head_lbl, body_lbl, entry_pos, br_pos, latch_pos) { continue }
+
+            // Verify cursor update: i = cursor + 1.
+            inc_id := self.code.as_view()[i_store].y
+            if inc_id <= body_pos { continue }
+            inc := self.code.as_view()[inc_id]
+            if inc.op != Add || inc.ty != word || inc.y <= body_pos { continue }
+            inc_one := self.code.as_view()[inc.y]
+            if inc_one.op != Literal || inc_one.negative || inc_one.magnitude != 1u64 { continue }
+            if !self.cv_is_cursor(inc.x, i_head_load, i_slot, i_store, var_slot, var_store, body_pos) { continue }
+
+            // Locate the non-increment arithmetic step explicitly (in case it was also + 1u64).
+            arith_pos = 0usize
+            for k in (body_pos + 1usize)..latch_pos {
+                st := self.code.as_view()[k]
+                if st.op >= Add && st.op <= Mul && k != inc_id { arith_pos = k }
+            }
+            if arith_pos == 0usize { continue }
+            arith := self.code.as_view()[arith_pos]
+            elem_ty := arith.ty
+            if !cv_is_int(elem_ty) { continue }
+
+            // Check optional temporary slots are distinct and dead outside the loop.
+            if var_store != 0usize {
+                if var_slot == acc_slot || var_slot == elem_slot || (n_kind == OpRefSlot && var_slot == n_ref) { continue }
+                if self.cv_slot_read_outside(var_slot, body_pos, latch_pos) { continue }
+            }
+            if elem_store != 0usize {
+                if elem_slot == acc_slot || (n_kind == OpRefSlot && elem_slot == n_ref) { continue }
+                if self.cv_slot_read_outside(elem_slot, body_pos, latch_pos) { continue }
+            }
+            if acc_store != 0usize && n_kind == OpRefSlot && acc_slot == n_ref { continue }
+
+            // Pattern 1: Checked elementwise binary loop: dst[i] = lhs op rhs.
+            if body_writes == 1usize && acc_store == 0usize {
+                if arith.op == Mul && width(elem_ty) == 64usize { continue }
+                wr := self.code.as_view()[write_pos]
+                if wr.y != arith_pos || wr.x <= body_pos { continue }
+                didx := self.code.as_view()[wr.x]
+                if didx.op != IndexPtr { continue }
+                if !self.cv_is_cursor(didx.y, i_head_load, i_slot, i_store, var_slot, var_store, body_pos) { continue }
+                dst_op := self.cv_match_seq(didx.x, entry_pos, body_pos, elem_ty, false,
+                                            exposed.as_view(), layouts, i_slot, var_slot, elem_slot, sentinel)
+                if dst_op.kind == 0usize { continue }
+
+                // Match lhs and rhs: each is either a slice/array/Vec read at cursor or a loop-invariant scalar.
+                lhs_op := self.cv_match_elem_read(arith.x, entry_pos, body_pos, elem_ty,
+                                                  i_head_load, i_slot, i_store, var_slot, var_store,
+                                                  elem_slot, elem_store, true, exposed.as_view(), layouts,
+                                                  i_slot, var_slot, elem_slot, sentinel)
+                if lhs_op.kind == 0usize {
+                    lhs_op = self.cv_match_scalar(arith.x, entry_pos, body_pos, elem_ty,
+                                                  exposed.as_view(), i_slot, var_slot, elem_slot, sentinel)
+                }
+                if lhs_op.kind == 0usize { continue }
+
+                rhs_op := self.cv_match_elem_read(arith.y, entry_pos, body_pos, elem_ty,
+                                                  i_head_load, i_slot, i_store, var_slot, var_store,
+                                                  elem_slot, elem_store, true, exposed.as_view(), layouts,
+                                                  i_slot, var_slot, elem_slot, sentinel)
+                if rhs_op.kind == 0usize {
+                    rhs_op = self.cv_match_scalar(arith.y, entry_pos, body_pos, elem_ty,
+                                                  exposed.as_view(), i_slot, var_slot, elem_slot, sentinel)
+                }
+                if rhs_op.kind == 0usize { continue }
+
+                // Require a distinct indexed read for each sequence input.
+                // Reusing a temporary twice could otherwise hide a different
+                // indexed access and skip its bounds trap.
+                if elem_store != 0usize || arith.x == arith.y { continue }
+                if cv_is_slice_op(lhs_op) && cv_is_slice_op(rhs_op) &&
+                    self.code.as_view()[arith.x].x == self.code.as_view()[arith.y].x { continue }
+                expect_idx := 1usize
+                if cv_is_slice_op(lhs_op) { expect_idx = expect_idx + 1usize }
+                if cv_is_slice_op(rhs_op) { expect_idx = expect_idx + 1usize }
+                if expect_idx < 2usize || body_index != expect_idx || body_reads + 1usize != expect_idx { continue }
+
+                found.push(CheckedLoop {
+                    kind: CheckedElem, entry_pos: entry_pos, head_lbl: head_lbl,
+                    i_slot: i_slot, acc_slot: 0usize,
+                    n_kind: n_kind, n_ref: n_ref,
+                    elem_ty: elem_ty, arith_op: arith.op,
+                    dst: dst_op, lhs: lhs_op, rhs: rhs_op
+                })
+                continue
+            }
+
+            // Pattern 2/3: Checked integer reduction: acc = acc +/- a[i] for u32/u64/i32/i64.
+            if body_writes == 0usize && acc_store != 0usize && body_index == 1usize && body_reads == 1usize {
+                if arith.op != Add && arith.op != Sub { continue }
+                if elem_ty != U32 && elem_ty != U64 && elem_ty != S32 && elem_ty != S64 { continue }
+                if self.code.as_view()[acc_store].y != arith_pos { continue }
+                // Check which side is Load(acc_slot) and which is element read.
+                elem_id := 0usize
+                if arith.x > body_pos && self.code.as_view()[arith.x].op == Load && self.code.as_view()[arith.x].x == acc_slot {
+                    elem_id = arith.y
+                } else if arith.op == Add && arith.y > body_pos && self.code.as_view()[arith.y].op == Load && self.code.as_view()[arith.y].x == acc_slot {
+                    elem_id = arith.x
+                } else { continue }
+                src_op := self.cv_match_elem_read(elem_id, entry_pos, body_pos, elem_ty,
+                                                  i_head_load, i_slot, i_store, var_slot, var_store,
+                                                  elem_slot, elem_store, true, exposed.as_view(), layouts,
+                                                  i_slot, var_slot, elem_slot, acc_slot)
+                if src_op.kind == 0usize { continue }
+
+                // SSE2 has no packed unsigned i64 comparison. Emulating the
+                // carry checks costs more than the scalar loop on x86-64.
+                if elem_ty == U64 && !options.Arm64 { continue }
+                kind := CheckedRedS
+                if unsigned(elem_ty) { kind = CheckedRedU }
+                found.push(CheckedLoop {
+                    kind: kind, entry_pos: entry_pos, head_lbl: head_lbl,
+                    i_slot: i_slot, acc_slot: acc_slot,
+                    n_kind: n_kind, n_ref: n_ref,
+                    elem_ty: elem_ty, arith_op: arith.op,
+                    dst: zero[CheckedOperand](), lhs: src_op, rhs: zero[CheckedOperand]()
+                })
+            }
+        }
+        return found
+    }
+}
+
+func emit_cv_ov_decl(o: edit[str.String], seen: edit[[32]u64], op: usize, elem_ty: usize) {
+    w := cv_lanes(elem_ty)
+    idx := (op - Add) * 10usize + elem_ty
+    bit := 1u64 << u32(w)
+    if (seen[idx] & bit) != 0u64 { return }
+    seen[idx] = seen[idx] | bit
+    o.push_str("declare { ")
+    lanes(o, w, elem_ty)
+    ref(o, ", <", w)
+    o.push_str(" x i1> } @llvm.")
+    binary_name(o, op, unsigned(elem_ty))
+    ref(o, ".with.overflow.v", w)
+    type_name(o, elem_ty, true)
+    o.push(40u8)
+    lanes(o, w, elem_ty)
+    o.push_str(", ")
+    lanes(o, w, elem_ty)
+    o.push_str(")\n")
+}
+
+func emit_cv_or_i1_decl(o: edit[str.String], seen_or1: edit[u64], w: usize) {
+    bit := 1u64 << u32(w)
+    if (seen_or1 & bit) != 0u64 { return }
+    seen_or1 = seen_or1 | bit
+    ref(o, "declare i1 @llvm.vector.reduce.or.v", w)
+    ref(o, "i1(<", w)
+    o.push_str(" x i1>)\n")
+}
+
+func emit_cv_or_int_decl(o: edit[str.String], seen_or: edit[[17]u64], w: usize, elem_ty: usize) {
+    lt := lane_type(elem_ty)
+    bit := 1u64 << u32(lt)
+    if (seen_or[w] & bit) != 0u64 { return }
+    seen_or[w] = seen_or[w] | bit
+    o.push_str("declare ")
+    type_name(o, elem_ty, true)
+    ref(o, " @llvm.vector.reduce.or.v", w)
+    type_name(o, elem_ty, true)
+    o.push(40u8)
+    lanes(o, w, elem_ty)
+    o.push_str(")\n")
+}
+
+func emit_cv_abs_decl(o: edit[str.String], seen_abs: edit[[17]u64], w: usize, elem_ty: usize) {
+    lt := lane_type(elem_ty)
+    bit := 1u64 << u32(lt)
+    if (seen_abs[w] & bit) != 0u64 { return }
+    seen_abs[w] = seen_abs[w] | bit
+    o.push_str("declare ")
+    lanes(o, w, elem_ty)
+    ref(o, " @llvm.abs.v", w)
+    type_name(o, elem_ty, true)
+    o.push(40u8)
+    lanes(o, w, elem_ty)
+    o.push_str(", i1 immarg)\n")
+}
+
+impl Program {
+    // Analyze each function once, before parallel writers start. Skip the
+    // plan entirely in debug, profiling and non-hosted builds.
+    func plan_checked(view self, sites: edit[CallSites], options: HostedCode) {
+        if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding { return }
+        for fn in self.Funcs.as_view() {
+            sites.checked_start.push(sites.checked.len())
+            if fn.Omitted || fn.Imported { continue }
+            loops := fn.checked_vec_loops(self.Layouts, options)
+            for loop in loops.as_view() { sites.checked.push(loop) }
+        }
+        sites.checked_start.push(sites.checked.len())
+    }
+
+    func checked_vec_declarations(view self, o: edit[str.String], seen_red: edit[[17]u64], options: HostedCode, sites: view[CallSites]) {
+        if !options.Optimized || options.Wasm || options.DebugInfo || options.Profile || options.Freestanding { return }
+        seen_ov := zero[[32]u64]()
+        seen_or1 := 0u64
+        seen_or := zero[[17]u64]()
+        seen_abs := zero[[17]u64]()
+        for cl in sites.checked.as_view() {
+            w := cv_lanes(cl.elem_ty)
+            if cl.kind == CheckedElem {
+                emit_cv_ov_decl(o, seen_ov, cl.arith_op, cl.elem_ty)
+                emit_cv_or_i1_decl(o, seen_or1, w)
+            } else if cl.kind == CheckedRedU {
+                emit_cv_or_int_decl(o, seen_or, w, cl.elem_ty)
+                emit_cv_or_i1_decl(o, seen_or1, w)
+            } else if cl.kind == CheckedRedS {
+                emit_cv_abs_decl(o, seen_abs, w, cl.elem_ty)
+                emit_cv_or_int_decl(o, seen_or, w, cl.elem_ty)
+                if cl.elem_ty == S32 { emit_reduce_vec_decl(o, seen_red, w, S32) }
+            }
+        }
+    }
+}
+
+func emit_cv_align(o: edit[str.String], elem_ty: usize, unaligned: bool) {
+    if unaligned { o.push_str(", align 1") } else { ref(o, ", align ", width(elem_ty) / 8usize) }
+}
+
+// Load (ptr, len) for a slice, fixed array, or Vec operand into %cv.<tag>p.<id> and %cv.<tag>n.<id>.
+func emit_cv_unpack_seq(o: edit[str.String], id: usize, tag: view[]u8, op: CheckedOperand, unaligned: bool) {
+    if op.kind == OpRefFixed {
+        o.push_str("  %cv.")
+        o.push_str(tag)
+        ref(o, "p.", id)
+        ref(o, " = getelementptr %t", op.ty)
+        ref(o, ", ptr %s", op.ref_id)
+        o.push_str(", i32 0, i32 0\n  %cv.")
+        o.push_str(tag)
+        ref(o, "n.", id)
+        ref(o, " = add i64 0, ", op.fixed_len)
+        o.push(10u8)
+        return
+    }
+    if op.kind == OpRefVec {
+        o.push_str("  %cv.")
+        o.push_str(tag)
+        ref(o, "p.", id)
+        ref(o, " = load ptr, ptr %s", op.ref_id)
+        access_alignment(o, unaligned)
+        o.push_str("\n  %cv.")
+        o.push_str(tag)
+        ref(o, "lp.", id)
+        ref(o, " = getelementptr %t", op.ty)
+        ref(o, ", ptr %s", op.ref_id)
+        o.push_str(", i32 0, i32 1\n  %cv.")
+        o.push_str(tag)
+        ref(o, "n.", id)
+        o.push_str(" = load i64, ptr %cv.")
+        o.push_str(tag)
+        ref(o, "lp.", id)
+        access_alignment(o, unaligned)
+        o.push(10u8)
+        return
+    }
+    if op.kind == OpRefSlot {
+        o.push_str("  %cv.")
+        o.push_str(tag)
+        ref(o, "s.", id)
+        ref(o, " = load %t", op.ty)
+        ref(o, ", ptr %s", op.ref_id)
+        o.push_str("\n  %cv.")
+        o.push_str(tag)
+        ref(o, "p.", id)
+        ref(o, " = extractvalue %t", op.ty)
+        o.push_str(" %cv.")
+        o.push_str(tag)
+        ref(o, "s.", id)
+        o.push_str(", 0\n  %cv.")
+        o.push_str(tag)
+        ref(o, "n.", id)
+        ref(o, " = extractvalue %t", op.ty)
+        o.push_str(" %cv.")
+        o.push_str(tag)
+        ref(o, "s.", id)
+        o.push_str(", 1\n")
+        return
+    }
+    // OpRefSSA
+    o.push_str("  %cv.")
+    o.push_str(tag)
+    ref(o, "p.", id)
+    ref(o, " = extractvalue %t", op.ty)
+    ref(o, " %v", op.ref_id)
+    o.push_str(", 0\n  %cv.")
+    o.push_str(tag)
+    ref(o, "n.", id)
+    ref(o, " = extractvalue %t", op.ty)
+    ref(o, " %v", op.ref_id)
+    o.push_str(", 1\n")
+}
+
+func emit_cv_splat_scalar(o: edit[str.String], code: view[]Step, id: usize, tag: view[]u8, op: CheckedOperand, w: usize, elem_ty: usize) {
+    if op.kind == OpRefSlot {
+        o.push_str("  %cv.")
+        o.push_str(tag)
+        ref(o, "k.", id)
+        o.push_str(" = load ")
+        type_name(o, elem_ty, true)
+        ref(o, ", ptr %s", op.ref_id)
+        o.push(10u8)
+    } else if op.kind == OpRefLit {
+        o.push_str("  %cv.")
+        o.push_str(tag)
+        ref(o, "k.", id)
+        o.push_str(" = add ")
+        type_name(o, elem_ty, true)
+        o.push_str(" 0, ")
+        literal_value(o, code[op.ref_id])
+        o.push(10u8)
+    }
+    o.push_str("  %cv.")
+    o.push_str(tag)
+    ref(o, "ins.", id)
+    o.push_str(" = insertelement ")
+    lanes(o, w, elem_ty)
+    o.push_str(" poison, ")
+    type_name(o, elem_ty, true)
+    if op.kind == OpRefSSA {
+        ref(o, " %v", op.ref_id)
+    } else {
+        o.push_str(" %cv.")
+        o.push_str(tag)
+        ref(o, "k.", id)
+    }
+    o.push_str(", i32 0\n  %cv.")
+    o.push_str(tag)
+    ref(o, "v.", id)
+    o.push_str(" = shufflevector ")
+    lanes(o, w, elem_ty)
+    o.push_str(" %cv.")
+    o.push_str(tag)
+    ref(o, "ins.", id)
+    o.push_str(", ")
+    lanes(o, w, elem_ty)
+    o.push_str(" poison, ")
+    lanes(o, w, U32)
+    o.push_str(" zeroinitializer\n")
+}
+
+func emit_cv_alias_ok(o: edit[str.String], id: usize, tag: view[]u8, elem_ty: usize) {
+    // Disjoint or identical base pointer: (src_p == dst_p) || (dst_end <= src_beg) || (src_end <= dst_beg).
+    o.push_str("  %cv.")
+    o.push_str(tag)
+    ref(o, "beg.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, elem_ty, true)
+    o.push_str(", ptr %cv.")
+    o.push_str(tag)
+    ref(o, "p.", id)
+    ref(o, ", i64 %cv.i0.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "end.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, elem_ty, true)
+    o.push_str(", ptr %cv.")
+    o.push_str(tag)
+    ref(o, "p.", id)
+    ref(o, ", i64 %cv.n.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "eq.", id)
+    o.push_str(" = icmp eq ptr %cv.")
+    o.push_str(tag)
+    ref(o, "p.", id)
+    ref(o, ", %cv.dp.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "d1.", id)
+    ref(o, " = icmp ule ptr %cv.dend.", id)
+    o.push_str(", %cv.")
+    o.push_str(tag)
+    ref(o, "beg.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "d2.", id)
+    o.push_str(" = icmp ule ptr %cv.")
+    o.push_str(tag)
+    ref(o, "end.", id)
+    ref(o, ", %cv.dbeg.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "disj.", id)
+    o.push_str(" = or i1 %cv.")
+    o.push_str(tag)
+    ref(o, "d1.", id)
+    o.push_str(", %cv.")
+    o.push_str(tag)
+    ref(o, "d2.", id)
+    o.push_str("\n  %cv.")
+    o.push_str(tag)
+    ref(o, "ok.", id)
+    o.push_str(" = or i1 %cv.")
+    o.push_str(tag)
+    ref(o, "eq.", id)
+    o.push_str(", %cv.")
+    o.push_str(tag)
+    ref(o, "disj.", id)
+    o.push(10u8)
+}
+
+func emit_checked_elem(o: edit[str.String], code: view[]Step, cl: CheckedLoop, unaligned: bool) {
+    id := cl.entry_pos
+    w := cv_lanes(cl.elem_ty)
+    step := w * 2usize
+    has_l := cv_is_slice_op(cl.lhs)
+    has_r := cv_is_slice_op(cl.rhs)
+
+    emit_cv_unpack_seq(o, id, "d", cl.dst, unaligned)
+    if has_l { emit_cv_unpack_seq(o, id, "a", cl.lhs, unaligned) }
+    if has_r { emit_cv_unpack_seq(o, id, "b", cl.rhs, unaligned) }
+
+    // Bounds checks: i0 <= n, n <= dn, n <= an (if slice), n <= bn (if slice).
+    ref(o, "  %cv.b0.", id)
+    ref(o, " = icmp ule i64 %cv.i0.", id)
+    ref(o, ", %cv.n.", id)
+    ref(o, "\n  %cv.b1.", id)
+    ref(o, " = icmp ule i64 %cv.n.", id)
+    ref(o, ", %cv.dn.", id)
+    ref(o, "\n  %cv.b2.", id)
+    ref(o, " = and i1 %cv.b0.", id)
+    ref(o, ", %cv.b1.", id)
+    o.push(10u8)
+    cond_idx := 2usize
+    if has_l {
+        ref(o, "  %cv.bl.", id)
+        ref(o, " = icmp ule i64 %cv.n.", id)
+        ref(o, ", %cv.an.", id)
+        ref(o, "\n  %cv.b3.", id)
+        ref(o, " = and i1 %cv.b2.", id)
+        ref(o, ", %cv.bl.", id)
+        o.push(10u8)
+        cond_idx = 3usize
+    }
+    if has_r {
+        ref(o, "  %cv.br.", id)
+        ref(o, " = icmp ule i64 %cv.n.", id)
+        ref(o, ", %cv.bn.", id)
+        ref(o, "\n  %cv.b4.", id)
+        ref(o, " = and i1 %cv.b", cond_idx)
+        ref(o, ".", id)
+        ref(o, ", %cv.br.", id)
+        o.push(10u8)
+        cond_idx = 4usize
+    }
+    ref(o, "  br i1 %cv.b", cond_idx)
+    ref(o, ".", id)
+    ref(o, ", label %cv.pre.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, "\ncv.pre.", id)
+    o.push_str(":\n")
+
+    // Check remaining >= step and non-aliasing of distinct slices.
+    ref(o, "  %cv.rem0.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.i0.", id)
+    ref(o, "\n  %cv.ge.", id)
+    ref(o, " = icmp uge i64 %cv.rem0.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  %cv.dbeg.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.dp.", id)
+    ref(o, ", i64 %cv.i0.", id)
+    ref(o, "\n  %cv.dend.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.dp.", id)
+    ref(o, ", i64 %cv.n.", id)
+    o.push(10u8)
+    ok_tag := str.String.new()
+    ref(ok_tag, "%cv.ge.", id)
+    if has_l {
+        emit_cv_alias_ok(o, id, "a", cl.elem_ty)
+        ref(o, "  %cv.ok1.", id)
+        o.push_str(" = and i1 ")
+        o.push_str(ok_tag.as_view())
+        ref(o, ", %cv.aok.", id)
+        o.push(10u8)
+        ok_tag.clear()
+        ref(ok_tag, "%cv.ok1.", id)
+    }
+    if has_r {
+        emit_cv_alias_ok(o, id, "b", cl.elem_ty)
+        ref(o, "  %cv.ok2.", id)
+        o.push_str(" = and i1 ")
+        o.push_str(ok_tag.as_view())
+        ref(o, ", %cv.bok.", id)
+        o.push(10u8)
+        ok_tag.clear()
+        ref(ok_tag, "%cv.ok2.", id)
+    }
+    o.push_str("  br i1 ")
+    o.push_str(ok_tag.as_view())
+    ref(o, ", label %cv.enter.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, "\ncv.enter.", id)
+    o.push_str(":\n")
+    if !has_l { emit_cv_splat_scalar(o, code, id, "a", cl.lhs, w, cl.elem_ty) }
+    if !has_r { emit_cv_splat_scalar(o, code, id, "b", cl.rhs, w, cl.elem_ty) }
+    ref(o, "  br label %cv.loop.", id)
+
+    ref(o, "\ncv.loop.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.i.", id)
+    ref(o, " = phi i64 [ %cv.i0.", id)
+    ref(o, ", %cv.enter.", id)
+    ref(o, " ], [ %cv.in.", id)
+    ref(o, ", %cv.store.", id)
+    o.push_str(" ]\n")
+
+    if has_l {
+        ref(o, "  %cv.pa0.", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.ap.", id)
+        ref(o, ", i64 %cv.i.", id)
+        ref(o, "\n  %cv.pa1.", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.pa0.", id)
+        ref(o, ", i64 ", w)
+        ref(o, "\n  %cv.va0.", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.pa0.", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        ref(o, "\n  %cv.va1.", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.pa1.", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        o.push(10u8)
+    }
+    if has_r {
+        ref(o, "  %cv.pb0.", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.bp.", id)
+        ref(o, ", i64 %cv.i.", id)
+        ref(o, "\n  %cv.pb1.", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.pb0.", id)
+        ref(o, ", i64 ", w)
+        ref(o, "\n  %cv.vb0.", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.pb0.", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        ref(o, "\n  %cv.vb1.", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.pb1.", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        o.push(10u8)
+    }
+
+    for k in 0usize..2usize {
+        ref(o, "  %cv.r", k)
+        ref(o, ".", id)
+        o.push_str(" = call { ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", <", w)
+        o.push_str(" x i1> } @llvm.")
+        binary_name(o, cl.arith_op, unsigned(cl.elem_ty))
+        ref(o, ".with.overflow.v", w)
+        type_name(o, cl.elem_ty, true)
+        o.push(40u8)
+        lanes(o, w, cl.elem_ty)
+        if has_l { ref(o, " %cv.va", k); ref(o, ".", id) } else { ref(o, " %cv.av.", id) }
+        o.push_str(", ")
+        lanes(o, w, cl.elem_ty)
+        if has_r { ref(o, " %cv.vb", k); ref(o, ".", id) } else { ref(o, " %cv.bv.", id) }
+        o.push_str(")\n")
+        ref(o, "  %cv.ov", k)
+        ref(o, ".", id)
+        o.push_str(" = extractvalue { ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", <", w)
+        ref(o, " x i1> } %cv.r", k)
+        ref(o, ".", id)
+        o.push_str(", 1\n")
+    }
+    ref(o, "  %cv.ov.", id)
+    ref(o, " = or <", w)
+    ref(o, " x i1> %cv.ov0.", id)
+    ref(o, ", %cv.ov1.", id)
+    ref(o, "\n  %cv.any.", id)
+    ref(o, " = call i1 @llvm.vector.reduce.or.v", w)
+    ref(o, "i1(<", w)
+    ref(o, " x i1> %cv.ov.", id)
+    ref(o, ")\n  br i1 %cv.any.", id)
+    ref(o, ", label %cv.exit.", id)
+    ref(o, ", label %cv.store.", id)
+
+    ref(o, "\ncv.store.", id)
+    o.push_str(":\n")
+    for k in 0usize..2usize {
+        ref(o, "  %cv.v", k)
+        ref(o, ".", id)
+        o.push_str(" = extractvalue { ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", <", w)
+        ref(o, " x i1> } %cv.r", k)
+        ref(o, ".", id)
+        o.push_str(", 0\n")
+    }
+    ref(o, "  %cv.pd0.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.dp.", id)
+    ref(o, ", i64 %cv.i.", id)
+    ref(o, "\n  %cv.pd1.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.pd0.", id)
+    ref(o, ", i64 ", w)
+    o.push_str("\n  store ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.v0.", id)
+    ref(o, ", ptr %cv.pd0.", id)
+    emit_cv_align(o, cl.elem_ty, unaligned)
+    o.push_str("\n  store ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.v1.", id)
+    ref(o, ", ptr %cv.pd1.", id)
+    emit_cv_align(o, cl.elem_ty, unaligned)
+    ref(o, "\n  %cv.in.", id)
+    ref(o, " = add nuw i64 %cv.i.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  %cv.rem.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.in.", id)
+    ref(o, "\n  %cv.more.", id)
+    ref(o, " = icmp uge i64 %cv.rem.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  br i1 %cv.more.", id)
+    ref(o, ", label %cv.loop.", id)
+    ref(o, ", label %cv.exit.", id)
+
+    ref(o, "\ncv.exit.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.if.", id)
+    ref(o, " = phi i64 [ %cv.i.", id)
+    ref(o, ", %cv.loop.", id)
+    ref(o, " ], [ %cv.in.", id)
+    ref(o, ", %cv.store.", id)
+    ref(o, " ]\n  store i64 %cv.if.", id)
+    ref(o, ", ptr %s", cl.i_slot)
+    ref(o, "\n  br label %b", cl.head_lbl)
+    o.push(10u8)
+}
+
+func emit_checked_red_unsigned(o: edit[str.String], cl: CheckedLoop, unaligned: bool) {
+    id := cl.entry_pos
+    w := cv_lanes(cl.elem_ty)
+    step := w * 4usize
+
+    emit_cv_unpack_seq(o, id, "a", cl.lhs, unaligned)
+    ref(o, "  %cv.b0.", id)
+    ref(o, " = icmp ule i64 %cv.i0.", id)
+    ref(o, ", %cv.n.", id)
+    ref(o, "\n  %cv.b1.", id)
+    ref(o, " = icmp ule i64 %cv.n.", id)
+    ref(o, ", %cv.an.", id)
+    ref(o, "\n  %cv.bok.", id)
+    ref(o, " = and i1 %cv.b0.", id)
+    ref(o, ", %cv.b1.", id)
+    ref(o, "\n  br i1 %cv.bok.", id)
+    ref(o, ", label %cv.pre.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, "\ncv.pre.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.rem0.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.i0.", id)
+    ref(o, "\n  %cv.ge.", id)
+    ref(o, " = icmp uge i64 %cv.rem0.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  br i1 %cv.ge.", id)
+    ref(o, ", label %cv.loop.", id)
+    ref(o, ", label %b", cl.head_lbl)
+
+    ref(o, "\ncv.loop.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.i.", id)
+    ref(o, " = phi i64 [ %cv.i0.", id)
+    ref(o, ", %cv.pre.", id)
+    ref(o, " ], [ %cv.in.", id)
+    ref(o, ", %cv.loop.", id)
+    o.push_str(" ]\n")
+    for k in 0usize..4usize {
+        ref(o, "  %cv.a", k)
+        ref(o, ".", id)
+        o.push_str(" = phi ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " [ zeroinitializer, %cv.pre.", id)
+        ref(o, " ], [ %cv.na", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.loop.", id)
+        o.push_str(" ]\n")
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.ov", k)
+        ref(o, ".", id)
+        o.push_str(" = phi ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " [ zeroinitializer, %cv.pre.", id)
+        ref(o, " ], [ %cv.nov", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.loop.", id)
+        o.push_str(" ]\n")
+    }
+    ref(o, "  %cv.p0.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.ap.", id)
+    ref(o, ", i64 %cv.i.", id)
+    o.push(10u8)
+    for k in 1usize..4usize {
+        ref(o, "  %cv.p", k)
+        ref(o, ".", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.p0.", id)
+        ref(o, ", i64 ", k * w)
+        o.push(10u8)
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.l", k)
+        ref(o, ".", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.p", k)
+        ref(o, ".", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        o.push(10u8)
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.na", k)
+        ref(o, ".", id)
+        o.push_str(" = add ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.a", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.l", k)
+        ref(o, ".", id)
+        ref(o, "\n  %cv.c", k)
+        ref(o, ".", id)
+        o.push_str(" = icmp ult ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.na", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.l", k)
+        ref(o, ".", id)
+        ref(o, "\n  %cv.m", k)
+        ref(o, ".", id)
+        ref(o, " = sext <", w)
+        ref(o, " x i1> %cv.c", k)
+        ref(o, ".", id)
+        o.push_str(" to ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, "\n  %cv.nov", k)
+        ref(o, ".", id)
+        o.push_str(" = or ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.ov", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.m", k)
+        ref(o, ".", id)
+        o.push(10u8)
+    }
+    ref(o, "  %cv.in.", id)
+    ref(o, " = add nuw i64 %cv.i.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  %cv.rem.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.in.", id)
+    ref(o, "\n  %cv.more.", id)
+    ref(o, " = icmp uge i64 %cv.rem.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  br i1 %cv.more.", id)
+    ref(o, ", label %cv.loop.", id)
+    ref(o, ", label %cv.done.", id)
+
+    ref(o, "\ncv.done.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.ov01.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.nov0.", id)
+    ref(o, ", %cv.nov1.", id)
+    ref(o, "\n  %cv.ov23.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.nov2.", id)
+    ref(o, ", %cv.nov3.", id)
+    ref(o, "\n  %cv.ov03.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.ov01.", id)
+    ref(o, ", %cv.ov23.", id)
+    ref(o, "\n  %cv.ovr.", id)
+    o.push_str(" = call ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " @llvm.vector.reduce.or.v", w)
+    type_name(o, cl.elem_ty, true)
+    o.push(40u8)
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.ov03.", id)
+    ref(o, ")\n  %cv.any.", id)
+    o.push_str(" = icmp ne ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " %cv.ovr.", id)
+    ref(o, ", 0\n  br i1 %cv.any.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, ", label %cv.red.", id)
+
+    ref(o, "\ncv.red.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.s01.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.na0.", id)
+    ref(o, ", %cv.na1.", id)
+    ref(o, "\n  %cv.r01.", id)
+    o.push_str(" = icmp ult ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.s01.", id)
+    ref(o, ", %cv.na0.", id)
+    ref(o, "\n  %cv.s23.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.na2.", id)
+    ref(o, ", %cv.na3.", id)
+    ref(o, "\n  %cv.r23.", id)
+    o.push_str(" = icmp ult ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.s23.", id)
+    ref(o, ", %cv.na2.", id)
+    ref(o, "\n  %cv.s03.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.s01.", id)
+    ref(o, ", %cv.s23.", id)
+    ref(o, "\n  %cv.r03.", id)
+    o.push_str(" = icmp ult ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.s03.", id)
+    ref(o, ", %cv.s01.", id)
+    ref(o, "\n  %cv.ra.", id)
+    ref(o, " = or <", w)
+    ref(o, " x i1> %cv.r01.", id)
+    ref(o, ", %cv.r23.", id)
+    ref(o, "\n  %cv.rb.", id)
+    ref(o, " = or <", w)
+    ref(o, " x i1> %cv.ra.", id)
+    ref(o, ", %cv.r03.", id)
+    ref(o, "\n  %cv.rany.", id)
+    ref(o, " = call i1 @llvm.vector.reduce.or.v", w)
+    ref(o, "i1(<", w)
+    ref(o, " x i1> %cv.rb.", id)
+    ref(o, ")\n  br i1 %cv.rany.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, ", label %cv.fin.", id)
+
+    ref(o, "\ncv.fin.", id)
+    o.push_str(":\n")
+    // Horizontally fold lanes of %cv.s03.<id> with checked scalar adds.
+    for j in 0usize..w {
+        ref(o, "  %cv.e", j)
+        ref(o, ".", id)
+        o.push_str(" = extractelement ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.s03.", id)
+        ref(o, ", i32 ", j)
+        o.push(10u8)
+    }
+    if w == 2usize {
+        ref(o, "  %cv.delta.", id)
+        o.push_str(" = add ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.e0.", id)
+        ref(o, ", %cv.e1.", id)
+        ref(o, "\n  %cv.fov.", id)
+        o.push_str(" = icmp ult ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.delta.", id)
+        ref(o, ", %cv.e0.", id)
+        o.push(10u8)
+    } else {
+        // w == 4 (u32)
+        ref(o, "  %cv.f01.", id)
+        o.push_str(" = add i32 %cv.e0.")
+        num(o, id)
+        ref(o, ", %cv.e1.", id)
+        ref(o, "\n  %cv.fo01.", id)
+        ref(o, " = icmp ult i32 %cv.f01.", id)
+        ref(o, ", %cv.e0.", id)
+        ref(o, "\n  %cv.f23.", id)
+        ref(o, " = add i32 %cv.e2.", id)
+        ref(o, ", %cv.e3.", id)
+        ref(o, "\n  %cv.fo23.", id)
+        ref(o, " = icmp ult i32 %cv.f23.", id)
+        ref(o, ", %cv.e2.", id)
+        ref(o, "\n  %cv.delta.", id)
+        ref(o, " = add i32 %cv.f01.", id)
+        ref(o, ", %cv.f23.", id)
+        ref(o, "\n  %cv.fo03.", id)
+        ref(o, " = icmp ult i32 %cv.delta.", id)
+        ref(o, ", %cv.f01.", id)
+        ref(o, "\n  %cv.foa.", id)
+        ref(o, " = or i1 %cv.fo01.", id)
+        ref(o, ", %cv.fo23.", id)
+        ref(o, "\n  %cv.fov.", id)
+        ref(o, " = or i1 %cv.foa.", id)
+        ref(o, ", %cv.fo03.", id)
+        o.push(10u8)
+    }
+    ref(o, "  %cv.s0.", id)
+    o.push_str(" = load ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %s", cl.acc_slot)
+    o.push(10u8)
+    if cl.arith_op == Add {
+        ref(o, "  %cv.sn.", id)
+        o.push_str(" = add ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.s0.", id)
+        ref(o, ", %cv.delta.", id)
+        ref(o, "\n  %cv.sov.", id)
+        o.push_str(" = icmp ult ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.sn.", id)
+        ref(o, ", %cv.s0.", id)
+        o.push(10u8)
+    } else {
+        ref(o, "  %cv.sov.", id)
+        o.push_str(" = icmp ugt ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.delta.", id)
+        ref(o, ", %cv.s0.", id)
+        ref(o, "\n  %cv.sn.", id)
+        o.push_str(" = sub ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, " %cv.s0.", id)
+        ref(o, ", %cv.delta.", id)
+        o.push(10u8)
+    }
+    ref(o, "  %cv.bad.", id)
+    ref(o, " = or i1 %cv.fov.", id)
+    ref(o, ", %cv.sov.", id)
+    ref(o, "\n  br i1 %cv.bad.", id)
+    ref(o, ", label %b", cl.head_lbl)
+    ref(o, ", label %cv.commit.", id)
+
+    ref(o, "\ncv.commit.", id)
+    o.push_str(":\n")
+    ref(o, "  store i64 %cv.in.", id)
+    ref(o, ", ptr %s", cl.i_slot)
+    o.push_str("\n  store ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " %cv.sn.", id)
+    ref(o, ", ptr %s", cl.acc_slot)
+    ref(o, "\n  br label %b", cl.head_lbl)
+    o.push(10u8)
+}
+
+func emit_checked_red_signed(o: edit[str.String], cl: CheckedLoop, unaligned: bool) {
+    id := cl.entry_pos
+    w := cv_lanes(cl.elem_ty)
+    step := w * 4usize
+    chunk_cap := 2048usize
+    if cl.elem_ty == S32 { chunk_cap = 512usize }
+
+    emit_cv_unpack_seq(o, id, "a", cl.lhs, unaligned)
+    ref(o, "  %cv.b0.", id)
+    ref(o, " = icmp ule i64 %cv.i0.", id)
+    ref(o, ", %cv.n.", id)
+    ref(o, "\n  %cv.b1.", id)
+    ref(o, " = icmp ule i64 %cv.n.", id)
+    ref(o, ", %cv.an.", id)
+    ref(o, "\n  %cv.bok.", id)
+    ref(o, " = and i1 %cv.b0.", id)
+    ref(o, ", %cv.b1.", id)
+    ref(o, "\n  br i1 %cv.bok.", id)
+    ref(o, ", label %cv.pre.", id)
+    ref(o, ", label %b", cl.head_lbl)
+
+    ref(o, "\ncv.pre.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.rem0.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.i0.", id)
+    ref(o, "\n  %cv.ge.", id)
+    ref(o, " = icmp uge i64 %cv.rem0.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  br i1 %cv.ge.", id)
+    ref(o, ", label %cv.enter.", id)
+    ref(o, ", label %b", cl.head_lbl)
+
+    ref(o, "\ncv.enter.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.s0.", id)
+    o.push_str(" = load ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %s", cl.acc_slot)
+    ref(o, "\n  br label %cv.chk.", id)
+
+    ref(o, "\ncv.chk.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.ci.", id)
+    ref(o, " = phi i64 [ %cv.i0.", id)
+    ref(o, ", %cv.enter.", id)
+    ref(o, " ], [ %cv.cin.", id)
+    ref(o, ", %cv.cok.", id)
+    o.push_str(" ]\n")
+    ref(o, "  %cv.cs.", id)
+    o.push_str(" = phi ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " [ %cv.s0.", id)
+    ref(o, ", %cv.enter.", id)
+    ref(o, " ], [ %cv.csn.", id)
+    ref(o, ", %cv.cok.", id)
+    ref(o, " ]\n  %cv.crem.", id)
+    ref(o, " = sub nuw i64 %cv.n.", id)
+    ref(o, ", %cv.ci.", id)
+    ref(o, "\n  %cv.has.", id)
+    ref(o, " = icmp uge i64 %cv.crem.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  br i1 %cv.has.", id)
+    ref(o, ", label %cv.setup.", id)
+    ref(o, ", label %cv.exit.", id)
+
+    ref(o, "\ncv.setup.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.cap.", id)
+    ref(o, " = icmp ugt i64 %cv.crem.", id)
+    ref(o, ", ", chunk_cap)
+    ref(o, "\n  %cv.rk.", id)
+    ref(o, " = select i1 %cv.cap.", id)
+    ref(o, ", i64 ", chunk_cap)
+    ref(o, ", i64 %cv.crem.", id)
+    ref(o, "\n  %cv.k.", id)
+    ref(o, " = and i64 %cv.rk.", id)
+    o.push_str(", -")
+    o.push_u64(u64(step))
+    ref(o, "\n  %cv.cend.", id)
+    ref(o, " = add nuw i64 %cv.ci.", id)
+    ref(o, ", %cv.k.", id)
+    ref(o, "\n  br label %cv.loop.", id)
+
+    ref(o, "\ncv.loop.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.i.", id)
+    ref(o, " = phi i64 [ %cv.ci.", id)
+    ref(o, ", %cv.setup.", id)
+    ref(o, " ], [ %cv.in.", id)
+    ref(o, ", %cv.loop.", id)
+    o.push_str(" ]\n")
+    for k in 0usize..4usize {
+        ref(o, "  %cv.a", k)
+        ref(o, ".", id)
+        o.push_str(" = phi ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " [ zeroinitializer, %cv.setup.", id)
+        ref(o, " ], [ %cv.na", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.loop.", id)
+        o.push_str(" ]\n")
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.am", k)
+        ref(o, ".", id)
+        o.push_str(" = phi ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " [ zeroinitializer, %cv.setup.", id)
+        ref(o, " ], [ %cv.nam", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.loop.", id)
+        o.push_str(" ]\n")
+    }
+    ref(o, "  %cv.p0.", id)
+    o.push_str(" = getelementptr inbounds ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, ", ptr %cv.ap.", id)
+    ref(o, ", i64 %cv.i.", id)
+    o.push(10u8)
+    for k in 1usize..4usize {
+        ref(o, "  %cv.p", k)
+        ref(o, ".", id)
+        o.push_str(" = getelementptr inbounds ")
+        type_name(o, cl.elem_ty, true)
+        ref(o, ", ptr %cv.p0.", id)
+        ref(o, ", i64 ", k * w)
+        o.push(10u8)
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.l", k)
+        ref(o, ".", id)
+        o.push_str(" = load ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, ", ptr %cv.p", k)
+        ref(o, ".", id)
+        emit_cv_align(o, cl.elem_ty, unaligned)
+        o.push(10u8)
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.na", k)
+        ref(o, ".", id)
+        o.push_str(" = add ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.a", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.l", k)
+        ref(o, ".", id)
+        o.push(10u8)
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.ab", k)
+        ref(o, ".", id)
+        o.push_str(" = call ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " @llvm.abs.v", w)
+        type_name(o, cl.elem_ty, true)
+        o.push(40u8)
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.l", k)
+        ref(o, ".", id)
+        o.push_str(", i1 false)\n")
+    }
+    for k in 0usize..4usize {
+        ref(o, "  %cv.nam", k)
+        ref(o, ".", id)
+        o.push_str(" = or ")
+        lanes(o, w, cl.elem_ty)
+        ref(o, " %cv.am", k)
+        ref(o, ".", id)
+        ref(o, ", %cv.ab", k)
+        ref(o, ".", id)
+        o.push(10u8)
+    }
+    ref(o, "  %cv.in.", id)
+    ref(o, " = add nuw i64 %cv.i.", id)
+    ref(o, ", ", step)
+    ref(o, "\n  %cv.more.", id)
+    ref(o, " = icmp ult i64 %cv.in.", id)
+    ref(o, ", %cv.cend.", id)
+    ref(o, "\n  br i1 %cv.more.", id)
+    ref(o, ", label %cv.loop.", id)
+    ref(o, ", label %cv.env.", id)
+
+    ref(o, "\ncv.env.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.am01.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.nam0.", id)
+    ref(o, ", %cv.nam1.", id)
+    ref(o, "\n  %cv.am23.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.nam2.", id)
+    ref(o, ", %cv.nam3.", id)
+    ref(o, "\n  %cv.am03.", id)
+    o.push_str(" = or ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.am01.", id)
+    ref(o, ", %cv.am23.", id)
+    ref(o, "\n  %cv.m.", id)
+    o.push_str(" = call ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " @llvm.vector.reduce.or.v", w)
+    type_name(o, cl.elem_ty, true)
+    o.push(40u8)
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.am03.", id)
+    o.push_str(")\n")
+
+    if cl.elem_ty == S32 {
+        ref(o, "  %cv.m64.", id)
+        ref(o, " = zext i32 %cv.m.", id)
+        ref(o, " to i64\n  %cv.bnd.", id)
+        ref(o, " = mul nuw i64 %cv.k.", id)
+        ref(o, ", %cv.m64.", id)
+        ref(o, "\n  %cv.cs64.", id)
+        ref(o, " = sext i32 %cv.cs.", id)
+        ref(o, " to i64\n  %cv.hi.", id)
+        ref(o, " = add nsw i64 %cv.cs64.", id)
+        ref(o, ", %cv.bnd.", id)
+        ref(o, "\n  %cv.lo.", id)
+        ref(o, " = sub nsw i64 %cv.cs64.", id)
+        ref(o, ", %cv.bnd.", id)
+        ref(o, "\n  %cv.eok0.", id)
+        ref(o, " = icmp ule i64 %cv.bnd.", id)
+        ref(o, ", 2147483647\n  %cv.eok1.", id)
+        ref(o, " = icmp sle i64 %cv.hi.", id)
+        ref(o, ", 2147483647\n  %cv.eok2.", id)
+        ref(o, " = icmp sge i64 %cv.lo.", id)
+        ref(o, ", -2147483648\n  %cv.eok01.", id)
+        ref(o, " = and i1 %cv.eok0.", id)
+        ref(o, ", %cv.eok1.", id)
+        ref(o, "\n  %cv.eok.", id)
+        ref(o, " = and i1 %cv.eok01.", id)
+        ref(o, ", %cv.eok2.", id)
+        ref(o, "\n  br i1 %cv.eok.", id)
+        ref(o, ", label %cv.cok.", id)
+        ref(o, ", label %cv.exit.", id)
+    } else {
+        ref(o, "  %cv.bp.", id)
+        ref(o, " = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %cv.k.", id)
+        ref(o, ", i64 %cv.m.", id)
+        ref(o, ")\n  %cv.bnd.", id)
+        ref(o, " = extractvalue { i64, i1 } %cv.bp.", id)
+        ref(o, ", 0\n  %cv.bov.", id)
+        ref(o, " = extractvalue { i64, i1 } %cv.bp.", id)
+        ref(o, ", 1\n  %cv.bneg.", id)
+        ref(o, " = icmp slt i64 %cv.bnd.", id)
+        ref(o, ", 0\n  %cv.bhi.", id)
+        ref(o, " = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %cv.cs.", id)
+        ref(o, ", i64 %cv.bnd.", id)
+        ref(o, ")\n  %cv.hov.", id)
+        ref(o, " = extractvalue { i64, i1 } %cv.bhi.", id)
+        ref(o, ", 1\n  %cv.blo.", id)
+        ref(o, " = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %cv.cs.", id)
+        ref(o, ", i64 %cv.bnd.", id)
+        ref(o, ")\n  %cv.lov.", id)
+        ref(o, " = extractvalue { i64, i1 } %cv.blo.", id)
+        ref(o, ", 1\n  %cv.bad0.", id)
+        ref(o, " = or i1 %cv.bov.", id)
+        ref(o, ", %cv.bneg.", id)
+        ref(o, "\n  %cv.bad1.", id)
+        ref(o, " = or i1 %cv.hov.", id)
+        ref(o, ", %cv.lov.", id)
+        ref(o, "\n  %cv.bad.", id)
+        ref(o, " = or i1 %cv.bad0.", id)
+        ref(o, ", %cv.bad1.", id)
+        ref(o, "\n  br i1 %cv.bad.", id)
+        ref(o, ", label %cv.exit.", id)
+        ref(o, ", label %cv.cok.", id)
+    }
+
+    ref(o, "\ncv.cok.", id)
+    o.push_str(":\n")
+    ref(o, "  %cv.t01.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.na0.", id)
+    ref(o, ", %cv.na1.", id)
+    ref(o, "\n  %cv.t23.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.na2.", id)
+    ref(o, ", %cv.na3.", id)
+    ref(o, "\n  %cv.t03.", id)
+    o.push_str(" = add ")
+    lanes(o, w, cl.elem_ty)
+    ref(o, " %cv.t01.", id)
+    ref(o, ", %cv.t23.", id)
+    o.push(10u8)
+    if cl.elem_ty == S32 {
+        ref(o, "  %cv.delta.", id)
+        ref(o, " = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %cv.t03.", id)
+        o.push_str(")\n")
+    } else {
+        ref(o, "  %cv.e0.", id)
+        ref(o, " = extractelement <2 x i64> %cv.t03.", id)
+        ref(o, ", i32 0\n  %cv.e1.", id)
+        ref(o, " = extractelement <2 x i64> %cv.t03.", id)
+        ref(o, ", i32 1\n  %cv.delta.", id)
+        ref(o, " = add i64 %cv.e0.", id)
+        ref(o, ", %cv.e1.", id)
+        o.push(10u8)
+    }
+    ref(o, "  %cv.csn.", id)
+    if cl.arith_op == Add { o.push_str(" = add ") } else { o.push_str(" = sub ") }
+    type_name(o, cl.elem_ty, true)
+    ref(o, " %cv.cs.", id)
+    ref(o, ", %cv.delta.", id)
+    ref(o, "\n  %cv.cin.", id)
+    ref(o, " = add nuw i64 %cv.ci.", id)
+    ref(o, ", %cv.k.", id)
+    ref(o, "\n  br label %cv.chk.", id)
+
+    ref(o, "\ncv.exit.", id)
+    o.push_str(":\n")
+    ref(o, "  store i64 %cv.ci.", id)
+    ref(o, ", ptr %s", cl.i_slot)
+    o.push_str("\n  store ")
+    type_name(o, cl.elem_ty, true)
+    ref(o, " %cv.cs.", id)
+    ref(o, ", ptr %s", cl.acc_slot)
+    ref(o, "\n  br label %b", cl.head_lbl)
+    o.push(10u8)
+}
+
+func emit_checked_vec_fast_path(o: edit[str.String], code: view[]Step, cl: CheckedLoop, unaligned: bool) {
+    id := cl.entry_pos
+    if cl.n_kind == OpRefSlot {
+        ref(o, "  %cv.n.", id)
+        ref(o, " = load i64, ptr %s", cl.n_ref)
+        o.push(10u8)
+    } else if cl.n_kind == OpRefLit {
+        ref(o, "  %cv.n.", id)
+        o.push_str(" = add i64 0, ")
+        literal_value(o, code[cl.n_ref])
+        o.push(10u8)
+    } else {
+        ref(o, "  %cv.n.", id)
+        ref(o, " = add i64 %v", cl.n_ref)
+        o.push_str(", 0\n")
+    }
+    ref(o, "  %cv.i0.", id)
+    ref(o, " = load i64, ptr %s", cl.i_slot)
+    o.push(10u8)
+    if cl.kind == CheckedElem {
+        emit_checked_elem(o, code, cl, unaligned)
+    } else if cl.kind == CheckedRedU {
+        emit_checked_red_unsigned(o, cl, unaligned)
+    } else {
+        emit_checked_red_signed(o, cl, unaligned)
+    }
+}

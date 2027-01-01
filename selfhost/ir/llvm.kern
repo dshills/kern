@@ -634,6 +634,12 @@ impl Function {
         limits := self.inline_limits(layouts, options)
         latch := self.unroll_latch(layouts, options)
         reduction := 0usize
+        checked_vec := 0usize
+        checked_end := 0usize
+        if sites.checked_start.len() != 0usize {
+            checked_vec = sites.checked_start.as_view()[id]
+            checked_end = sites.checked_start.as_view()[id + 1usize]
+        }
         site_ord := 0usize
         while i < self.code.len() {
             step := self.code.as_view()[i]
@@ -660,6 +666,9 @@ impl Function {
                 // back to the original loop for the remaining elements.
                 emit_reduce_fast_path(o, reduces.as_view()[reduction])
                 reduction = reduction + 1usize
+            } else if checked_vec < checked_end && sites.checked.as_view()[checked_vec].entry_pos == i {
+                emit_checked_vec_fast_path(o, self.code.as_view(), sites.checked.as_view()[checked_vec], unaligned)
+                checked_vec = checked_vec + 1usize
             } else if scope == 0usize || step.op == Label {
                 self.instruction(o, id, i, step, layouts, unaligned, proven, options, sites, limits, funcs, held.as_view(), bulk, rel)
             } else {

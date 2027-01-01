@@ -105,6 +105,8 @@ struct CallSites nocopy {
     // that no unit has to search every function again.
     equal: Vec[bool]    // Layouts compared by value.
     spawned: Vec[bool]  // Callback layouts passed to a worker.
+    checked: Vec[CheckedLoop] // Shared by declarations and all copies of each body.
+    checked_start: Vec[usize] // Ranges in checked, indexed by function ID.
     reducers: Vec[usize] // Functions that may need vector intrinsics, in order.
 }
 

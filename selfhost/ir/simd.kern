@@ -85,6 +85,7 @@ impl Program {
             }
         }
         self.reduce_declarations(o, seen, options, sites)
+        self.checked_vec_declarations(o, seen, options, sites)
     }
 }
 

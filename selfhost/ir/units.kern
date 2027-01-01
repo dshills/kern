@@ -134,7 +134,7 @@ impl Program {
     // own direct dependencies declared even if it is never inlined.
     func plan_declarations(view self, part: edit[Partition], wasm: bool) -> CallSites {
         sites := CallSites { expansion: Vec[Expansion].new(), direct: Vec[bool].new(), callbacks: Vec[bool].new(), refs: Vec[AdapterRef].new(),
-            equal: Vec[bool].new(), spawned: Vec[bool].new(), reducers: Vec[usize].new() }
+            equal: Vec[bool].new(), spawned: Vec[bool].new(), reducers: Vec[usize].new(), checked: Vec[CheckedLoop].new(), checked_start: Vec[usize].new() }
         sites.callbacks.resize(self.Layouts.len(), false)
         sites.equal.resize(self.Layouts.len(), false)
         sites.spawned.resize(self.Layouts.len(), false)
@@ -192,12 +192,14 @@ impl Program {
         part := partition(1usize)
         part.prune = !options.Optimized && !options.DebugInfo && !options.Profile
         sites := self.plan_declarations(part, options.Wasm)
+        self.plan_checked(sites, options)
         self.llvm_unit(o, options, trim_prefix, target, 0usize, part, sites)
     }
 
     func llvm(view self, o: edit[str.String], options: HostedCode, trim_prefix: view[]u8, target: view[]u8) {
         part := partition(1usize)
         sites := self.plan_declarations(part, options.Wasm)
+        self.plan_checked(sites, options)
         self.llvm_part(o, options, trim_prefix, target, 0usize, part, sites)
     }
 
@@ -257,6 +259,7 @@ impl Program {
 
     func emit_units(view self, units: edit[Vec[str.String]], options: HostedCode, trim_prefix: view[]u8, target: view[]u8, part: edit[Partition], expansion: own Vec[Expansion], jobs: usize) {
         sites := self.plan_declarations(part, options.Wasm)
+        self.plan_checked(sites, options)
         sites.expansion = expansion
         least := 4usize
         if !options.Optimized { least = 8usize }

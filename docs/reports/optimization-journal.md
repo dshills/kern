@@ -3204,3 +3204,37 @@ and 2.32 → 2.34 s on Linux. Shared load and coarse subprocess timing
 limit interpretation. Both hosts passed 195 compiler tests with empty
 allocation reports, debug and optimized allocation failure fixtures and
 the exact out-of-memory trap location check. Checked SIMD remains separate.
+
+### Checked integer vector loops
+
+Adapted the checked arithmetic portion of Neon's 04ccc443. Plan matches
+once per native release build and share them with all unit writers.
+Check an elementwise chunk before storing. On overflow, aliasing hazards
+or insufficient lengths the original scalar path retains trap ordering
+and spans. Signed sums require a bound for every prefix. An unsigned
+64-bit sum regressed on Linux x86-64 from 12.90 to 18.84 ms (0/12),
+so only arm64 gets that reduction. Scalar Linux retest 12.93 → 12.93 ms.
+
+Two matcher bugs blocked the original prototype. Reusing one temporary
+could mask a second, unrelated bounds check. A scalar slot could also
+be mistaken for a slice and produce invalid LLVM. Reject ambiguous reads,
+distinguish aggregate operands and cover both examples with native tests.
+
+64 sums of 1,048,576 numbers initialized to index modulo 251, setting
+one more element to one per round. Checksum 8388080064, two warmups and
+12 alternating pairs. M4 Pro exploratory medians in ms before the final
+planning refactor were i32 19.78 → 4.18, u32 20.84 → 3.65, i64 20.11 →
+6.83 and u64 17.78 → 7.18. Final Linux medians i32 12.87 → 4.63, u32
+12.87 → 4.29, i64 12.94 → 9.97. Each enabled case won 12/12. These
+compare the scalar and vectorizing Kern compilers, not C.
+
+Both hosts matched 88,000 generated comparisons each (55,865 normal
+returns, 36,135 traps) across 176 kernels including overlapping buffers,
+prefix writes and trap spans. Both passed 196 compiler tests, 28 native
+comparisons, the matcher regressions and prefix overflow cases. kray
+images, latency-buckets, selfhost_slices and scoped_sum matched on both.
+Mac stages 2 and 3 matched byte for byte. krg, kzip and ksort passed
+application checks. These three emitted identical LLVM. M4 Pro emission
+grew by 0.20, 0.35 and 0.23 ms respectively in 30 paired runs. ksort
+release builds took 200 → 218 ms (0/8 wins) and 357 → 398 ms (8/16)
+in a repeat under variable load. Keep tracking full build costs.
