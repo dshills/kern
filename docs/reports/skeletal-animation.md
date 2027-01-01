@@ -182,3 +182,19 @@ node --test tests/skeletal-animation/{hoof,attachment,wildlife-palette}/*.test.m
 node --test tests/skeletal-animation/palette-webgpu-render/render.mjs
 node --test tests/skeletal-animation/palette-webgl-render/render.test.mjs
 ```
+
+### Wildlife pixel and pick comparison
+
+The [paired replay](../../tests/skeletal-animation/wildlife-render/README.md)
+ran on Chrome 159, Apple M4 Pro, at 960 × 540. It compares CPU and PAL1
+within each backend using synchronous draws. Transaction and context-loss
+tests run separately. Across 19 checkpoints per backend, at most two color
+pixels and three shadow-view pixels per checkpoint differed by more than
+8/255. The ground shadow matched exactly. A deliberately stale pose changed
+thousands of pixels during walking.
+
+Both backends agreed with CPU picking at all 5,057 grid points each. The
+interior comparisons against the drawn mesh IDs also passed (4,765 WebGL 2,
+4,759 WebGPU). During motion, non-uniform GPU uploads fell from 156,240 to
+1,392 bytes per update. This excludes setup and measures API payloads.
+It does not establish a frame rate.
