@@ -154,7 +154,28 @@ extra draw. All 216 RGB comparisons matched across three camera poses.
 Moving the camera and removing the environment each changed the image.
 
 This test excludes the Kern frame step, GPU timing and palette switches.
-It covers separate meshes. Instanced scenes need their own measurement.
+
+### Static instances
+
+For repeated geometry, batch by material first. In a [paired rerun](instancing-m4-pro.csv)
+with the same 1,000 boxes and ten materials, ten static batches reduced
+draws and full refreshes with the shared node from 1,001 to 11. Both totals
+include one extra draw. Standard materials still needed one full refresh.
+All variants made two buffer uploads per camera frame.
+
+| Layout | WebGPU paired increase | WebGL 2 paired increase | Slower blocks per backend |
+|---|---:|---:|---:|
+| Separate meshes | 0.871 ms | 0.848 ms | 12/12 |
+| Ten batches | 0.068 ms | 0.019 ms | 7/12 |
+
+Each browser ran both layouts using the camera protocol above. With ten
+draws for the boxes, the shared node's overhead fell within the variation
+seen when repeating the standard renderer. Draw count was a better predictor
+than box count here. This test left instance transforms fixed.
+
+All 108 within-layout RGB comparisons matched exactly. Switching layouts
+changed at most 21 of 784,896 pixels per image, with the largest differences
+at high-contrast edges.
 
 ## What is checked
 
