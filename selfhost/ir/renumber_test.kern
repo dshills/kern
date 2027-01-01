@@ -72,6 +72,30 @@ func test_renumber_functions() {
     expect(function_at(c, "N") == two && function_at(c, "4") == four && function_at(c, "dead") == 4usize)
 }
 
+func test_renumber_appended_location() {
+    last := NewNumbering()
+    a := blank_program()
+    add_functions(a, "123")
+    add_function(a, "generated", false, 0usize, 0usize)
+    a.renumber(last, 8usize)
+    b := blank_program()
+    add_function(b, "helper", true, 0usize, 2usize)
+    add_function(b, "generated", false, 0usize, 0usize)
+    add_functions(b, "123")
+    b.renumber(last, 8usize)
+    expect(b.validate_module(false))
+    expect(function_at(b, "generated") == 3usize && function_at(b, "helper") == 4usize)
+    expect(b.Entry == 4usize && b.Funcs.get(4usize).code.get(1usize).x == 3usize)
+    // Deleting an earlier function fills its row with the trailing helper.
+    c := blank_program()
+    add_functions(c, "13")
+    add_function(c, "helper", true, 0usize, 0usize)
+    add_function(c, "generated", false, 0usize, 0usize)
+    c.renumber(last, 8usize)
+    expect(function_at(c, "helper") == 1usize && function_at(c, "generated") == 3usize)
+    expect(function_at(c, "3") == 2usize)
+}
+
 // Names need not be unique. A repeated or missing name still gets a slot.
 func test_renumber_duplicates() {
     last := NewNumbering()
@@ -85,11 +109,13 @@ func test_renumber_duplicates() {
         expect(p.validate_module(false) && p.Funcs.len() == count * 2usize)
         located := 0usize
         for i in 0usize..p.Funcs.len() {
-            if p.Funcs.get(i).has_location() { expect(located == i); located = located + 1usize }
+            if i < last.located_prefix { expect(p.Funcs.get(i).has_location()) }
+            if p.Funcs.get(i).has_location() { located = located + 1usize }
             if p.Funcs.get(i).name.len() != 0usize { continue }
             // Each unnamed function calls the twin with its own number.
             expect(p.Funcs.get(p.Funcs.get(i).code.get(10usize).x).name.equals("same"))
         }
+        expect(located == count + (count + 1usize) / 2usize)
     }
 }
 

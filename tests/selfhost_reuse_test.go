@@ -110,6 +110,7 @@ func test_trap() { print_u64(outer(2usize)); println() }
 			// The same trap moves down by lines and by location rows.
 			{"rows before a trap", edit("func pick(i: usize) -> u64 { a", "// 1\n// 2\nfunc early(x: u64) -> u64 { return x }\nfunc pick(i: usize) -> u64 {\n    a", "a[i] }", "a[i]\n}"), original},
 			{"rename trap", edit("pick", "choose"), original},
+			{"trap in added helper", edit("func pick(i: usize) -> u64 { a", "func pick(i: usize) -> u64 { return added(i) + 1u64 }\nfunc added(i: usize) -> u64 { a"), original},
 			{"delete before trap", edit("func pad7(x: u64) -> u64 { return x + 7u64 }\n", "", "    n = n + pad7(1u64)\n", "", twice, "", "apply(twice, 21u64)", "42u64"), original},
 		}},
 	} {
@@ -140,6 +141,9 @@ func test_trap() { print_u64(outer(2usize)); println() }
 					}
 					if short == "trap" && !strings.Contains(fmt.Sprintf("%+v", f.Runs[0]), "app.outer") {
 						t.Errorf("%s: missing caller in %+v", name, f.Runs[0])
+					}
+					if short == "trap" && name == "trap in added helper" && !strings.Contains(fmt.Sprintf("%+v", f.Runs[0]), "app.added") {
+						t.Errorf("%s: missing new location in %+v", name, f.Runs[0])
 					}
 				}
 				x := warm.Result.Objects

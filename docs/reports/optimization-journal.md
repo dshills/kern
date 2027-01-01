@@ -4689,3 +4689,41 @@ including comparison and staging, and 2.42 ms in linking. A trace of
 the four concurrent LLVM jobs showed about 4, 5, 11 and 15 ms. The
 slowest rebuilt because a new function with a source location displaced
 the first function without one, changing two other units' references.
+
+## 2027-01-01 · Avoid displacing unrelated generated functions
+
+The trap table and every object count only functions with source locations.
+A new row can therefore follow a generated function without evicting it.
+Keep the original leading group of rows dense on deletion. Reserve enough
+functions to fill holes in that group even when names repeat or change
+location status. A simpler trial kept all surviving slots but could shift
+later trap rows when a deletion left a hole.
+
+Compared against the compiler from 600d50f4 using structural_edits.py
+with worker verification, alternating order, one warmup and ten measured
+pairs. Medians in ms for the complete krg edit and affected test request.
+A new session checked the first measured edit and its revert in each case.
+
+| Edit | Linux LLVM + LLD | M4 LLVM + JIT | Reused objects of 32 |
+| --- | ---: | ---: | ---: |
+| Extract helper | 28.09 → 24.20 | 20.27 → 18.42 | 28 → 29 |
+| Add closure | 39.19 → 24.35 | 26.52 → 18.72 | 25 → 28 |
+| Add test | 28.06 → 24.12 | 21.45 → 19.15 | 28 → 30 |
+| Edit body | 17.00 → 16.96 | 14.96 → 14.93 | 30 → 30 |
+| Delete helper | 23.10 → 23.28 | 17.90 → 17.92 | 29 → 29 |
+| Change field | 45.85 → 46.18 | 30.46 → 30.53 | 19 → 19 |
+
+Each of the first three improved in all ten pairs on both hosts. The
+25 ms target still misses on field changes. Six native pairs without
+workers gave 65.14 → 58.97 ms for Linux helper extraction and 95.44 →
+91.92 on M4. On the compiler itself, six worker pairs with one filtered
+test regressed slightly with unchanged hit counts. Body, helper and generic
+edits moved from 260.45/227.92/228.68 to 266.69/232.35/234.05 on Linux
+and 190.71/168.74/169.61 to 190.73/172.91/172.10 on M4.
+
+Both hosts passed 213 internal tests in debug and release, reported no
+live debug allocations and rebuilt the compiler byte for byte. Dev,
+source shift, checked loop and sum tests passed. The new helper trap
+matched a fresh build including the helper and caller frames. JIT tests
+ran on the M4 and the optional LLD test passed separately on both hosts.
+Go seed checking, bootstrap input hash and Go test package lint passed.

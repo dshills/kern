@@ -9,10 +9,10 @@
 module ir
 import "std/str"
 
-struct Numbering nocopy { funcs: Vec[str.String]; layouts: Vec[str.String] }
+struct Numbering nocopy { funcs: Vec[str.String]; layouts: Vec[str.String]; located_prefix: usize }
 
 func NewNumbering() -> Numbering {
-    return Numbering { funcs: Vec[str.String].new(), layouts: Vec[str.String].new() }
+    return Numbering { funcs: Vec[str.String].new(), layouts: Vec[str.String].new(), located_prefix: 0usize }
 }
 
 // Map each name to the slots that used it, in ascending order.
@@ -168,31 +168,44 @@ impl Program {
         return slots
     }
 
-    // Every object finds its trap rows by counting the functions with a
-    // location. Number those first, so a dead helper or the test driver
-    // never shifts the count. New functions take the slots of deleted ones.
-    // When a group shrinks, its last members move down.
+    // Trap rows count only functions with locations. Keep the initial
+    // prefix dense on deletion, but let new rows appear after unlocated
+    // functions. Growing the prefix would evict a surviving function and
+    // invalidate every object referring to it.
     func function_slots(view self, last: edit[Numbering], stride: usize) -> Vec[usize] {
         count := self.Funcs.len()
         located := 0usize
         for fn in self.Funcs.as_view() { if fn.has_location() { located = located + 1usize } }
+        if last.funcs.len() == 0usize || located < last.located_prefix { last.located_prefix = located }
+        overflow := located - last.located_prefix
         table := index_slots(last.funcs)
         used := Vec[bool].new()
         used.resize(count, false)
         slots := Vec[usize].new()
         for fn in self.Funcs.as_view() {
             slot := table.claim(last.funcs, fn.name.as_view())
-            if slot == 0usize || slot > count || (slot <= located) != fn.has_location() { slots.push(count); continue }
+            if slot == 0usize || slot > count { slots.push(count); continue }
+            if slot <= last.located_prefix {
+                if !fn.has_location() { slots.push(count); continue }
+            } else if fn.has_location() {
+                // Leave enough located functions to fill holes in the prefix.
+                if overflow == 0usize { slots.push(count); continue }
+                overflow = overflow - 1usize
+            }
             used.as_edit()[slot - 1usize] = true
             slots.push(slot - 1usize)
         }
-        self.place_light(slots, used, true, 0usize, located, stride)
-        self.place_light(slots, used, false, located, count, stride)
-        near := 0usize
-        far := located
-        for i in 0usize..count {
-            if slots.as_view()[i] != count { continue }
-            if self.Funcs.get(i).has_location() { slots.as_edit()[i] = next_free(used, near) } else { slots.as_edit()[i] = next_free(used, far) }
+        if located == last.located_prefix {
+            self.place_light(slots, used, true, 0usize, located, stride)
+            self.place_light(slots, used, false, located, count, stride)
+        }
+        cursor := 0usize
+        for group in [true, false] {
+            for i in 0usize..count {
+                if slots.as_view()[i] == count && self.Funcs.get(i).has_location() == group {
+                    slots.as_edit()[i] = next_free(used, cursor)
+                }
+            }
         }
         last.funcs.clear()
         for i in 0usize..count { last.funcs.push(str.String.new()) }
