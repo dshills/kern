@@ -1,0 +1,394 @@
+//! phase: 6
+//! expect: output compress
+// std/compress: raw DEFLATE (RFC 1951) and gzip (RFC 1952) encoding and
+// decoding across stored, fixed, and dynamic blocks, checked output limits,
+// stream/member boundaries, gzip header fields, and error reporting.
+module t
+
+import "std/checksum"
+import "std/compress"
+import "std/rand"
+import "std/str"
+
+func print_err(e: compress.Error) {
+    match e {
+        Truncated => print_str("Truncated")
+        Corrupt => print_str("Corrupt")
+        LimitExceeded => print_str("LimitExceeded")
+        InvalidHeader => print_str("InvalidHeader")
+        ChecksumMismatch => print_str("ChecksumMismatch")
+        SizeMismatch => print_str("SizeMismatch")
+        TrailingData => print_str("TrailingData")
+    }
+}
+
+func check_roundtrip(label: view[]u8, data: view[]u8) -> bool {
+    ok := true
+    match compress.deflate(data) {
+        Ok(def) => {
+            match compress.inflate(def.as_view(), len(data)) {
+                Ok(got) => {
+                    if !str.equal(got.as_view(), data) { ok = false }
+                }
+                Err(e) => { ok = false }
+            }
+            if len(data) > 0usize {
+                match compress.inflate(def.as_view(), len(data) - 1usize) {
+                    Ok(got) => { ok = false }
+                    Err(e) => {
+                        match e {
+                            LimitExceeded => { }
+                            _ => { ok = false }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    match compress.gzip(data) {
+        Ok(gz) => {
+            match compress.gunzip(gz.as_view(), len(data)) {
+                Ok(got) => {
+                    if !str.equal(got.as_view(), data) { ok = false }
+                }
+                Err(e) => { ok = false }
+            }
+            if len(data) > 0usize {
+                match compress.gunzip(gz.as_view(), len(data) - 1usize) {
+                    Ok(got) => { ok = false }
+                    Err(e) => {
+                        match e {
+                            LimitExceeded => { }
+                            _ => { ok = false }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    print_str(label)
+    print_str(": ")
+    print_bool(ok)
+    println()
+    return ok
+}
+
+func expect_inflate_err(label: view[]u8, data: view[]u8, limit: usize) {
+    print_str(label)
+    print_str(": ")
+    match compress.inflate(data, limit) {
+        Ok(got) => print_str("UNEXPECTED_OK")
+        Err(e) => print_err(e)
+    }
+    println()
+}
+
+func expect_gunzip_err(label: view[]u8, data: view[]u8, limit: usize) {
+    print_str(label)
+    print_str(": ")
+    match compress.gunzip(data, limit) {
+        Ok(got) => print_str("UNEXPECTED_OK")
+        Err(e) => print_err(e)
+    }
+    println()
+}
+
+// Build a gzip member with custom flags, optional FEXTRA/FNAME/FCOMMENT/FHCRC,
+// a raw DEFLATE payload, and explicit CRC32/ISIZE.
+func make_gzip(
+    flags: u8,
+    extra: view[]u8,
+    name: view[]u8,
+    comment: view[]u8,
+    bad_hcrc: bool,
+    raw_deflate: view[]u8,
+    crc: u32,
+    isize: u32
+) -> Vec[u8] {
+    res := Vec[u8].new()
+    res.push(31u8)
+    res.push(139u8)
+    res.push(8u8)
+    res.push(flags)
+    res.push(0u8); res.push(0u8); res.push(0u8); res.push(0u8)
+    res.push(0u8)
+    res.push(3u8)
+    if (flags & 4u8) != 0u8 {
+        var xl: [2]u8 = zero()
+        store_le[u16](xl, 0usize, u16(len(extra)))
+        res.extend(xl)
+        res.extend(extra)
+    }
+    if (flags & 8u8) != 0u8 {
+        res.extend(name)
+        res.push(0u8)
+    }
+    if (flags & 16u8) != 0u8 {
+        res.extend(comment)
+        res.push(0u8)
+    }
+    if (flags & 2u8) != 0u8 {
+        hcrc := checksum.crc32(res.as_view()) & 65535u32
+        if bad_hcrc { hcrc = hcrc ^ 1u32 }
+        var hbuf: [2]u8 = zero()
+        store_le[u16](hbuf, 0usize, truncate[u16](hcrc))
+        res.extend(hbuf)
+    }
+    res.extend(raw_deflate)
+    var tr: [8]u8 = zero()
+    store_le[u32](tr, 0usize, crc)
+    store_le[u32](tr, 4usize, isize)
+    res.extend(tr)
+    return res
+}
+
+// Produced by `printf 'hello, hello, hello, hello, kern\n' | gzip -9n` (fixed block).
+const ext_gzip_fixed: view[]u8 = "\x1f\x8b\x08\0\0\0\0\0\x02\x03\xcbH\xcd\xc9\xc9\xd7Q\xc8\xc0Fe\xa7\x16\xe5q\x01\0C\x05\xb2\xef!\0\0\0"
+
+const verse: view[]u8 = "A value has one owner, and the owner is a name.\nA name goes out of scope, and the value is destroyed.\nA value may be moved, and the name it left is dead.\nA value may be viewed by any number at once,\nor edited by one, and never both.\nAn access does not escape the call it was made for.\n"
+
+func main() -> i32 {
+    // 1. Round-trips across empty, tiny, repetitive, incompressible, and multi-block inputs.
+    ok := true
+    ok = check_roundtrip("empty", "") && ok
+    ok = check_roundtrip("one", "x") && ok
+    ok = check_roundtrip("two", "xy") && ok
+    ok = check_roundtrip("three", "xyz") && ok
+    ok = check_roundtrip("verse", verse) && ok
+
+    // Empty deflate must be the 2-byte fixed empty block 0x03 0x00.
+    match compress.deflate("") {
+        Ok(d) => {
+            print_str("empty_deflate_bytes: ")
+            print_bool(d.len() == 2usize && d.as_view()[0usize] == 3u8 && d.as_view()[1usize] == 0u8)
+            println()
+        }
+        Err(e) => { print_str("empty_deflate_bytes: false\n") }
+    }
+
+    // Long periodic repeats (distances 1, 2, 3, 7, 8, 9) and >32 KiB multi-block.
+    rep1 := Vec[u8].new()
+    for i in 0usize..5000usize { rep1.push(97u8) }
+    ok = check_roundtrip("repeat_d1", rep1.as_view()) && ok
+
+    rep3 := Vec[u8].new()
+    for i in 0usize..1500usize { rep3.extend("abc") }
+    ok = check_roundtrip("repeat_d3", rep3.as_view()) && ok
+
+    rep7 := Vec[u8].new()
+    for i in 0usize..600usize { rep7.extend("1234567") }
+    ok = check_roundtrip("repeat_d7", rep7.as_view()) && ok
+
+    // Random incompressible data (>32 KiB -> multiple stored blocks).
+    rng := rand.Rng.seeded(42u64)
+    noise := Vec[u8].new()
+    noise.resize(40000usize, 0u8)
+    rng.fill(noise.as_edit())
+    ok = check_roundtrip("noise_40k", noise.as_view()) && ok
+
+    // Compressible multi-block (>36 KiB -> multiple dynamic blocks).
+    big := Vec[u8].new()
+    for i in 0usize..140usize { big.extend(verse) }
+    ok = check_roundtrip("big_text", big.as_view()) && ok
+
+    // 2. Explicit stored, fixed, and dynamic block decoding.
+    // Two stored blocks: non-final "hi " (3 bytes) + final "kern" (4 bytes).
+    with stored_two := "\x00\x03\x00\xfc\xffhi \x01\x04\x00\xfb\xffkern" {
+        match compress.inflate(stored_two, 16usize) {
+            Ok(got) => {
+                print_str("stored_two: ")
+                print_str(got.as_view())
+                println()
+            }
+            Err(e) => { print_str("stored_two: ERR\n") }
+        }
+        // Empty stored block (BFINAL=1, BTYPE=0, LEN=0, NLEN=0xffff) with limit=0.
+        with stored_empty := "\x01\x00\x00\xff\xff" {
+            match compress.inflate(stored_empty, 0usize) {
+                Ok(got) => {
+                    print_str("stored_empty_lim0: ")
+                    print_bool(got.len() == 0usize)
+                    println()
+                }
+                Err(e) => { print_str("stored_empty_lim0: false\n") }
+            }
+        }
+        // External gzip -9n fixed Huffman stream (both gunzip and inner raw inflate).
+        match compress.gunzip(ext_gzip_fixed, 64usize) {
+            Ok(got) => {
+                print_str("ext_gzip_fixed: ")
+                print_str(got.as_view())
+            }
+            Err(e) => { print_str("ext_gzip_fixed: ERR\n") }
+        }
+        with inner := ext_gzip_fixed[10usize:len(ext_gzip_fixed) - 8usize] {
+            match compress.inflate(inner, 64usize) {
+                Ok(got) => {
+                    print_str("ext_raw_fixed: ")
+                    print_str(got.as_view())
+                }
+                Err(e) => { print_str("ext_raw_fixed: ERR\n") }
+            }
+        }
+
+        // 3. Checked output limit tests (stored, fixed, dynamic, high expansion, huge limit).
+        expect_inflate_err("stored_over_limit", stored_two, 6usize)
+    }
+    with inner := ext_gzip_fixed[10usize:len(ext_gzip_fixed) - 8usize] {
+        expect_inflate_err("fixed_over_limit", inner, 10usize)
+    }
+    match compress.deflate(rep1.as_view()) {
+        Ok(d) => {
+            expect_inflate_err("bomb_over_limit", d.as_view(), 500usize)
+            // Huge limit must not pre-allocate.
+            match compress.inflate(d.as_view(), 1000000000usize) {
+                Ok(got) => {
+                    print_str("huge_limit_ok: ")
+                    print_bool(got.len() == 5000usize)
+                    println()
+                }
+                Err(e) => { print_str("huge_limit_ok: false\n") }
+            }
+        }
+        Err(e) => { }
+    }
+    match compress.deflate("a") {
+        Ok(d) => {
+            expect_inflate_err("one_byte_lim0", d.as_view(), 0usize)
+        }
+        Err(e) => { }
+    }
+
+    // 4. Stream and member boundaries.
+    // Trailing byte after raw DEFLATE stream must be rejected.
+    match compress.deflate("hello") {
+        Ok(d) => {
+            with_trail := d.clone()
+            with_trail.push(0u8)
+            expect_inflate_err("raw_trailing_byte", with_trail.as_view(), 64usize)
+            concat_raw := d.clone()
+            concat_raw.extend(d.as_view())
+            expect_inflate_err("raw_concat_streams", concat_raw.as_view(), 64usize)
+        }
+        Err(e) => { }
+    }
+
+    // Concatenated gzip members: "first-" + "" + "second"
+    match compress.gzip("first-") {
+        Ok(g1) => {
+            match compress.gzip("") {
+                Ok(g2) => {
+                    match compress.gzip("second") {
+                        Ok(g3) => {
+                            multi := g1.clone()
+                            multi.extend(g2.as_view())
+                            multi.extend(g3.as_view())
+                            match compress.gunzip(multi.as_view(), 12usize) {
+                                Ok(got) => {
+                                    print_str("gzip_multi: ")
+                                    print_str(got.as_view())
+                                    println()
+                                }
+                                Err(e) => { print_str("gzip_multi: ERR\n") }
+                            }
+                            expect_gunzip_err("gzip_multi_limit", multi.as_view(), 11usize)
+                            // Trailing garbage after valid member.
+                            junk := g1.clone()
+                            junk.extend("xyz")
+                            expect_gunzip_err("gzip_trailing_junk", junk.as_view(), 64usize)
+                            partial_hdr := g1.clone()
+                            partial_hdr.push(31u8)
+                            partial_hdr.push(139u8)
+                            expect_gunzip_err("gzip_trailing_partial", partial_hdr.as_view(), 64usize)
+                        }
+                        Err(e) => { }
+                    }
+                }
+                Err(e) => { }
+            }
+        }
+        Err(e) => { }
+    }
+
+    // Member boundary LZ77 isolation: member 2 tries to back-reference into member 1.
+    // Fixed block: BFINAL=1 (1), BTYPE=01 (01), sym 257 (len=3, 7-bit 0000001 -> rev 1000000),
+    // dist 0 (d=1, 5-bit 00000), EOB 256 (7-bit 0000000) -> 22 bits:
+    // bits 0..7: 1 0 1 1 0 0 0 0 => 0x0b? Wait: let's compute exact LSB-first bits:
+    // b0=1 (BFINAL), b1=1, b2=0 (BTYPE=1),
+    // sym 257 = code 0000001 (MSB-first) -> stream bits b3..b9 = 0,0,0,0,0,0,1
+    // dist 0 = 00000 -> b10..b14 = 0,0,0,0,0
+    // sym 256 = 0000000 -> b15..b21 = 0,0,0,0,0,0,0
+    // byte0 (b0..b7) = 0b00000_01_1 = 0x03
+    // byte1 (b8..b15) = 0b0_00000_1_0 = 0x02
+    // byte2 (b16..b23) = 0x00
+    with bad_backref_raw := "\x03\x02\x00" {
+        expect_inflate_err("raw_bad_backref", bad_backref_raw, 64usize)
+        match compress.gzip("abcdef") {
+            Ok(g1) => {
+                g2 := make_gzip(0u8, "", "", "", false, bad_backref_raw, checksum.crc32("def"), 3u32)
+                cross := g1.clone()
+                cross.extend(g2.as_view())
+                expect_gunzip_err("gzip_cross_member_backref", cross.as_view(), 64usize)
+            }
+            Err(e) => { }
+        }
+    }
+
+    // 5. Gzip optional header fields (FTEXT|FHCRC|FEXTRA|FNAME|FCOMMENT = 31) and checksums.
+    match compress.deflate("header-test") {
+        Ok(raw) => {
+            crc := checksum.crc32("header-test")
+            full_hdr := make_gzip(31u8, "EX", "file.txt", "a comment", false, raw.as_view(), crc, 11u32)
+            match compress.gunzip(full_hdr.as_view(), 64usize) {
+                Ok(got) => {
+                    print_str("gzip_full_header: ")
+                    print_str(got.as_view())
+                    println()
+                }
+                Err(e) => { print_str("gzip_full_header: ERR\n") }
+            }
+            bad_fh := make_gzip(31u8, "EX", "file.txt", "a comment", true, raw.as_view(), crc, 11u32)
+            expect_gunzip_err("gzip_bad_fhcrc", bad_fh.as_view(), 64usize)
+
+            bad_crc := make_gzip(0u8, "", "", "", false, raw.as_view(), crc ^ 1u32, 11u32)
+            expect_gunzip_err("gzip_bad_crc", bad_crc.as_view(), 64usize)
+
+            bad_size := make_gzip(0u8, "", "", "", false, raw.as_view(), crc, 12u32)
+            expect_gunzip_err("gzip_bad_isize", bad_size.as_view(), 64usize)
+        }
+        Err(e) => { }
+    }
+
+    // 6. Invalid headers, truncation, and corrupt DEFLATE streams.
+    expect_inflate_err("raw_empty", "", 64usize)
+    expect_gunzip_err("gzip_empty", "", 64usize)
+    expect_gunzip_err("gzip_not_magic", "hello world", 64usize)
+    expect_gunzip_err("gzip_bad_method", "\x1f\x8b\x09\x00\x00\x00\x00\x00\x00\xff", 64usize)
+    expect_gunzip_err("gzip_reserved_flags", "\x1f\x8b\x08\x20\x00\x00\x00\x00\x00\xff", 64usize)
+    expect_gunzip_err("gzip_trunc_hdr", "\x1f\x8b\x08\x00\x00", 64usize)
+    expect_gunzip_err("gzip_trunc_extra", "\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x05\x00ab", 64usize)
+    expect_gunzip_err("gzip_trunc_fname", "\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xffabc", 64usize)
+    expect_gunzip_err("gzip_trunc_fcomment", "\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\xffabc", 64usize)
+    expect_gunzip_err("gzip_trunc_fhcrc", "\x1f\x8b\x08\x02\x00\x00\x00\x00\x00\xff\x01", 64usize)
+    expect_gunzip_err("gzip_trunc_trailer", ext_gzip_fixed[0usize:len(ext_gzip_fixed) - 1usize], 64usize)
+
+    // Reserved BTYPE=3 (BFINAL=1, BTYPE=11 -> 0x07).
+    expect_inflate_err("raw_btype3", "\x07", 64usize)
+    // Stored block with wrong NLEN.
+    expect_inflate_err("raw_bad_nlen", "\x01\x03\x00\x00\x00abc", 64usize)
+    // Stored block truncated payload.
+    expect_inflate_err("raw_trunc_stored", "\x01\x05\x00\xfa\xffab", 64usize)
+    // Fixed block with illegal literal/length symbol 286 (8-bit code 11000110 MSB-first):
+    // b0..b2 = 1,1,0 (BFINAL=1, BTYPE=1); b3..b10 = 1,1,0,0,0,1,1,0
+    // byte0 = 0b00011_01_1 = 0x1b; byte1 = 0b00000_011 = 0x03
+    expect_inflate_err("raw_illegal_lit286", "\x1b\x03", 64usize)
+    // Fixed block with literal 'a', sym 257 (len 3), and illegal distance code 30 (11110):
+    expect_inflate_err("raw_illegal_dist30", "\x4b\x04\x3e", 64usize)
+    // Dynamic block with HLIT=30 (nlit=287 > 286):
+    // b0..b2 = 1,0,1 (BFINAL=1, BTYPE=2 -> 0x05), b3..b7 = 30 (11110 -> 0xf0): byte0 = 0xf5
+    expect_inflate_err("raw_dyn_bad_nlit", "\xf5\x00\x00", 64usize)
+
+    return 0i32
+}

@@ -1,0 +1,1291 @@
+// std/compress: pure-Kern raw DEFLATE (RFC 1951) and gzip (RFC 1952)
+// compression and decompression. Imported with `import "std/compress"`;
+// every declaration is exported (spec/types.md §1).
+//
+// Public entry points:
+//   - deflate(data: view[]u8) -> Result[Vec[u8], Error]
+//   - inflate(data: view[]u8, limit: usize) -> Result[Vec[u8], Error]
+//   - gzip(data: view[]u8) -> Result[Vec[u8], Error]
+//   - gunzip(data: view[]u8, limit: usize) -> Result[Vec[u8], Error]
+//
+// Compression uses LZ77 with a 32 KiB sliding window and chooses the smallest
+// encoding per block among stored, fixed Huffman, and dynamic Huffman blocks
+// (with run-length coded code-length trees). Decompression supports stored,
+// fixed, and dynamic blocks, enforces a checked byte `limit` on output without
+// pre-allocating `limit` bytes, enforces stream and member boundaries, and
+// validates gzip headers (including FEXTRA, FNAME, FCOMMENT, FHCRC), CRC-32,
+// and ISIZE across concatenated gzip members.
+//
+// No `unsafe` block and no hosted runtime entry are used; malformed or hostile
+// inputs return `Err(Error)` values rather than trapping.
+module compress
+
+import "std/checksum"
+
+// Error explains why compression or decompression failed.
+union Error {
+    Truncated         // input ended before a header, block, code, or trailer completed
+    Corrupt           // malformed DEFLATE stream (block type, LEN/NLEN, Huffman tree, symbol, or distance)
+    LimitExceeded     // decompressed output would exceed the caller's byte limit
+    InvalidHeader     // invalid gzip header (magic bytes, compression method, or reserved flag bits)
+    ChecksumMismatch  // gzip header CRC-16 (FHCRC) or trailer CRC-32 did not match
+    SizeMismatch      // gzip trailer ISIZE (uncompressed length mod 2^32) did not match
+    TrailingData      // unexpected bytes after the final block of a raw DEFLATE stream
+}
+
+// ---- RFC 1951 tables ----
+
+const len_base: [29]u16 = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+    11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+    35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+    131u16, 163u16, 195u16, 227u16, 258u16
+]
+
+const len_extra: [29]u8 = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 0u8
+]
+
+const dist_base: [30]u16 = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16,
+    17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16,
+    257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16,
+    4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16
+]
+
+const dist_extra: [30]u8 = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+    7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+    11u8, 11u8, 12u8, 12u8, 13u8, 13u8
+]
+
+const cl_order: [19]u8 = [
+    16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+    11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8
+]
+
+// HuffmanCode is a canonical RFC 1951 Huffman table with a 9-bit direct
+// lookup table (`quick`). Each non-zero `quick` entry packs `(symbol << 4) | bits`.
+// Zero entries fall back to canonical bit-by-bit decoding up to `max_bits`.
+struct HuffmanCode {
+    count: [16]u16
+    symbol: [288]u16
+    quick: [512]u16
+    max_bits: u8
+}
+
+// Reverse the low `bits` bits of `code` into DEFLATE stream order (LSB first).
+budget { allocations 0 }
+func reverse_bits(code: u16, bits: usize) -> u16 {
+    var x: u16 = code
+    var y: u16 = 0u16
+    for k in 0usize..bits {
+        y = (y << 1u32) | (x & 1u16)
+        x = x >> 1u32
+    }
+    return y
+}
+
+// build_huffman populates `c` from symbol code lengths `lens` (0 = unused).
+// Returns 0 for a complete code (or all-zero unused alphabet), positive for
+// an incomplete code with codes to spare, and negative for an oversubscribed
+// (invalid) code.
+budget { allocations 0 }
+func build_huffman(c: edit[HuffmanCode], lens: view[]u8) -> i32 {
+    c.quick = zero()
+    for i in 0usize..16usize { c.count[i] = 0u16 }
+    var max_b: u8 = 0u8
+    for l in lens {
+        if l > 15u8 { return -1i32 }
+        c.count[usize(l)] = c.count[usize(l)] + 1u16
+        if l > max_b { max_b = l }
+    }
+    c.max_bits = max_b
+    if max_b == 0u8 { return 0i32 }
+    var left: i32 = 1i32
+    for l in 1usize..16usize {
+        left = left * 2i32 - i32(c.count[l])
+        if left < 0i32 { return left }
+    }
+    var offs: [16]u16 = zero()
+    for l in 1usize..15usize { offs[l + 1usize] = offs[l] + c.count[l] }
+    for s in 0usize..len(lens) {
+        l := usize(lens[s])
+        if l != 0usize {
+            c.symbol[usize(offs[l])] = u16(s)
+            offs[l] = offs[l] + 1u16
+        }
+    }
+    var first: u16 = 0u16
+    var at: usize = 0usize
+    for bits in 1usize..10usize {
+        step := 1usize << u32(bits)
+        for j in 0u16..c.count[bits] {
+            var idx: usize = usize(reverse_bits(first + j, bits))
+            entry := (c.symbol[at] << 4u32) | u16(bits)
+            while idx < 512usize {
+                c.quick[idx] = entry
+                idx = idx + step
+            }
+            at = at + 1usize
+        }
+        first = (first + c.count[bits]) * 2u16
+    }
+    return left
+}
+
+// init_fixed builds the RFC 1951 §3.2.6 fixed literal/length and distance codes.
+budget { allocations 0 }
+func init_fixed(lit: edit[HuffmanCode], dist: edit[HuffmanCode]) {
+    var lit_lens: [288]u8 = zero()
+    for i in 0usize..144usize { lit_lens[i] = 8u8 }
+    for i in 144usize..256usize { lit_lens[i] = 9u8 }
+    for i in 256usize..280usize { lit_lens[i] = 7u8 }
+    for i in 280usize..288usize { lit_lens[i] = 8u8 }
+    a := build_huffman(lit, lit_lens)
+    var dist_lens: [32]u8 = zero()
+    for i in 0usize..32usize { dist_lens[i] = 5u8 }
+    b := build_huffman(dist, dist_lens)
+}
+
+// ---- bit reader ----
+
+// BitReader reads bits LSB-first through a 64-bit accumulator.
+struct BitReader { at: usize; acc: u64; n: u32 }
+
+impl BitReader {
+    budget { allocations 0 }
+    func refill(edit self, data: view[]u8) {
+        if self.n <= 32u32 && len(data) - self.at >= 4usize {
+            self.acc = self.acc | (u64(load_le[u32](data, self.at)) << self.n)
+            self.n = self.n + 32u32
+            self.at = self.at + 4usize
+        }
+    }
+
+    // take_bits reads `count` bits (at most 16), lowest bit first.
+    budget { allocations 0 }
+    func take_bits(edit self, data: view[]u8, count: u32) -> Result[u32, Error] {
+        if self.n < count { self.refill(data) }
+        while self.n < count {
+            if self.at >= len(data) { return Err(Error.Truncated) }
+            self.acc = self.acc | (u64(data[self.at]) << self.n)
+            self.at = self.at + 1usize
+            self.n = self.n + 8u32
+        }
+        v := truncate[u32](self.acc & ((1u64 << count) - 1u64))
+        self.acc = self.acc >> count
+        self.n = self.n - count
+        return Ok(v)
+    }
+
+    // decode_slow decodes one canonical Huffman symbol bit by bit, stopping at
+    // `c.max_bits` so unused codes or empty tables report Corrupt promptly.
+    budget { allocations 0 }
+    func decode_slow(edit self, data: view[]u8, c: view[HuffmanCode]) -> Result[u32, Error] {
+        if c.max_bits == 0u8 { return Err(Error.Corrupt) }
+        var code: i32 = 0i32
+        var first: i32 = 0i32
+        var index: i32 = 0i32
+        top := usize(c.max_bits) + 1usize
+        for l in 1usize..top {
+            bit := self.take_bits(data, 1u32)?
+            code = code | i32(bit)
+            count := i32(c.count[l])
+            if code - count < first {
+                return Ok(u32(c.symbol[usize(index + (code - first))]))
+            }
+            index = index + count
+            first = (first + count) * 2i32
+            code = code * 2i32
+        }
+        return Err(Error.Corrupt)
+    }
+
+    // decode reads one Huffman symbol using the 9-bit table when enough bits
+    // are buffered, falling back to decode_slow for longer codes or near EOF.
+    budget { allocations 0 }
+    func decode(edit self, data: view[]u8, c: view[HuffmanCode]) -> Result[u32, Error] {
+        if self.n < 9u32 { self.refill(data) }
+        if self.n >= 9u32 {
+            entry := c.quick[usize(self.acc & 511u64)]
+            if entry != 0u16 {
+                bits := u32(entry & 15u16)
+                self.acc = self.acc >> bits
+                self.n = self.n - bits
+                return Ok(u32(entry >> 4u32))
+            }
+        }
+        return self.decode_slow(data, c)
+    }
+
+    // skip_to_byte discards the remaining bits of the current partial byte.
+    budget { allocations 0 }
+    func skip_to_byte(edit self) {
+        drop_bits := self.n % 8u32
+        self.acc = self.acc >> drop_bits
+        self.n = self.n - drop_bits
+    }
+
+    // byte_pos returns the exact byte offset in `data` after calling skip_to_byte.
+    budget { allocations 0 }
+    func byte_pos(view self) -> usize {
+        return self.at - usize(self.n / 8u32)
+    }
+}
+
+// ---- decompression ----
+
+// repeat_bytes copies `n` bytes from `start - distance` to `start`, handling
+// overlapping repeats (`distance < n`) without ever writing past `start + n`.
+budget { allocations 0 }
+func repeat_bytes(buf: edit[]u8, start: usize, distance: usize, n: usize) {
+    var pos: usize = start
+    end := pos + n
+    var stride: usize = distance
+    while stride < 8usize && pos < end {
+        buf[pos] = buf[pos - distance]
+        pos = pos + 1usize
+        if pos - start == stride { stride = stride + distance }
+    }
+    while pos + 8usize <= end {
+        word := load_le[u64](buf, pos - stride)
+        store_le[u64](buf, pos, word)
+        pos = pos + 8usize
+    }
+    while pos < end {
+        buf[pos] = buf[pos - distance]
+        pos = pos + 1usize
+    }
+}
+
+// decode_coded decodes one fixed or dynamic Huffman block into `restored`,
+// enforcing back-reference window bounds (`member`) and total output `limit`.
+func decode_coded(
+    r: edit[BitReader],
+    data: view[]u8,
+    lit: view[HuffmanCode],
+    dist: view[HuffmanCode],
+    restored: edit[Vec[u8]],
+    member: usize,
+    start: usize,
+    limit: usize
+) -> Result[usize, Error] {
+    var pos: usize = start
+    data_len := len(data)
+    var at: usize = r.at
+    var acc: u64 = r.acc
+    var bn: u32 = r.n
+    while true {
+        // Grow incrementally up to `limit`, keeping 266 bytes of slack when
+        // below `limit` so the fast loop can write 8-byte words safely.
+        if restored.len() < limit && restored.len() - pos < 266usize {
+            var step: usize = 32768usize
+            if pos == member { step = 512usize }
+            rem := limit - pos
+            var add: usize = step
+            if add > rem { add = rem }
+            need := pos + add
+            if need > restored.capacity() { restored.grow_to(need) }
+            restored.resize(need, 0u8)
+        }
+        // Fast path: enough input for two 32-bit refills and enough output
+        // slack and remaining limit for a maximum-length match (258 bytes + 8).
+        if data_len >= 12usize && at <= data_len - 12usize && restored.len() >= 266usize && pos <= restored.len() - 266usize && limit >= 258usize && pos <= limit - 258usize {
+            in_limit := data_len - 12usize
+            var finished: bool = false
+            var fail: Option[Error] = None
+            with buf := restored.as_edit() {
+                var out_limit: usize = len(buf) - 266usize
+                lim_bound := limit - 258usize
+                if lim_bound < out_limit { out_limit = lim_bound }
+                while at <= in_limit && pos <= out_limit {
+                    if bn <= 32u32 {
+                        acc = acc | (u64(load_le[u32](data, at)) << bn)
+                        at = wrapping_add(at, 4usize)
+                        bn = wrapping_add(bn, 32u32)
+                    }
+                    entry := lit.quick[usize(acc & 511u64)]
+                    var sym: u32 = 0u32
+                    if entry != 0u16 {
+                        bits := u32(entry & 15u16)
+                        acc = acc >> bits
+                        bn = wrapping_sub(bn, bits)
+                        sym = u32(entry >> 4u32)
+                    } else {
+                        r.at = at; r.acc = acc; r.n = bn
+                        match r.decode_slow(data, lit) {
+                            Ok(s) => { sym = s }
+                            Err(e) => { fail = Some(e); break }
+                        }
+                        at = r.at; acc = r.acc; bn = r.n
+                    }
+                    if sym < 256u32 {
+                        buf[pos] = truncate[u8](sym)
+                        pos = wrapping_add(pos, 1usize)
+                        continue
+                    }
+                    if sym == 256u32 {
+                        finished = true
+                        break
+                    }
+                    li := usize(sym - 257u32)
+                    if li >= 29usize { fail = Some(Error.Corrupt); break }
+                    le := u32(len_extra[li])
+                    n := usize(len_base[li]) + usize(acc & ((1u64 << le) - 1u64))
+                    acc = acc >> le
+                    bn = wrapping_sub(bn, le)
+                    if bn <= 32u32 {
+                        acc = acc | (u64(load_le[u32](data, at)) << bn)
+                        at = wrapping_add(at, 4usize)
+                        bn = wrapping_add(bn, 32u32)
+                    }
+                    dentry := dist.quick[usize(acc & 511u64)]
+                    var di: usize = 0usize
+                    if dentry != 0u16 {
+                        bits := u32(dentry & 15u16)
+                        acc = acc >> bits
+                        bn = wrapping_sub(bn, bits)
+                        di = usize(dentry >> 4u32)
+                    } else {
+                        r.at = at; r.acc = acc; r.n = bn
+                        match r.decode_slow(data, dist) {
+                            Ok(s) => { di = usize(s) }
+                            Err(e) => { fail = Some(e); break }
+                        }
+                        at = r.at; acc = r.acc; bn = r.n
+                    }
+                    if di >= 30usize { fail = Some(Error.Corrupt); break }
+                    de := u32(dist_extra[di])
+                    d := usize(dist_base[di]) + usize(acc & ((1u64 << de) - 1u64))
+                    acc = acc >> de
+                    bn = wrapping_sub(bn, de)
+                    if d > pos - member { fail = Some(Error.Corrupt); break }
+                    if d >= 8usize {
+                        var p: usize = pos
+                        end := wrapping_add(pos, n)
+                        while p < end && p + 8usize <= len(buf) {
+                            store_le[u64](buf, p, load_le[u64](buf, p - d))
+                            p = wrapping_add(p, 8usize)
+                        }
+                    } else {
+                        repeat_bytes(buf, pos, d, n)
+                    }
+                    pos = wrapping_add(pos, n)
+                }
+            }
+            r.at = at; r.acc = acc; r.n = bn
+            match fail {
+                Some(e) => { return Err(e) }
+                None => { }
+            }
+            if finished { return Ok(pos) }
+            continue
+        }
+        // Safe tail path near end of input or near `limit`.
+        r.at = at; r.acc = acc; r.n = bn
+        sym := r.decode(data, lit)?
+        if sym == 256u32 { return Ok(pos) }
+        if sym < 256u32 {
+            if pos >= limit { return Err(Error.LimitExceeded) }
+            with dst := restored.at(pos) { dst = truncate[u8](sym) }
+            pos = pos + 1usize
+        } else {
+            li := usize(sym - 257u32)
+            if li >= 29usize { return Err(Error.Corrupt) }
+            n := usize(len_base[li]) + usize(r.take_bits(data, u32(len_extra[li]))?)
+            di := usize(r.decode(data, dist)?)
+            if di >= 30usize { return Err(Error.Corrupt) }
+            d := usize(dist_base[di]) + usize(r.take_bits(data, u32(dist_extra[di]))?)
+            if d > pos - member { return Err(Error.Corrupt) }
+            if n > limit - pos { return Err(Error.LimitExceeded) }
+            repeat_bytes(restored.as_edit(), pos, d, n)
+            pos = pos + n
+        }
+        at = r.at; acc = r.acc; bn = r.n
+    }
+    r.at = at; r.acc = acc; r.n = bn
+    return Ok(pos)
+}
+
+// decode_dynamic_trees reads the dynamic Huffman header (RFC 1951 §3.2.7).
+func decode_dynamic_trees(
+    r: edit[BitReader],
+    data: view[]u8,
+    lit: edit[HuffmanCode],
+    dist: edit[HuffmanCode]
+) -> Result[(), Error] {
+    nlit := usize(r.take_bits(data, 5u32)?) + 257usize
+    ndist := usize(r.take_bits(data, 5u32)?) + 1usize
+    ncode := usize(r.take_bits(data, 4u32)?) + 4usize
+    if nlit > 286usize || ndist > 30usize { return Err(Error.Corrupt) }
+    var lens: [320]u8 = zero()
+    for i in 0usize..ncode {
+        lens[usize(cl_order[i])] = truncate[u8](r.take_bits(data, 3u32)?)
+    }
+    var meta: HuffmanCode = zero()
+    if build_huffman(meta, lens[0usize:19usize]) != 0i32 || meta.max_bits == 0u8 {
+        return Err(Error.Corrupt)
+    }
+    for i in 0usize..19usize { lens[i] = 0u8 }
+    total := nlit + ndist
+    var i: usize = 0usize
+    while i < total {
+        sym := r.decode(data, meta)?
+        if sym < 16u32 {
+            lens[i] = truncate[u8](sym)
+            i = i + 1usize
+        } else {
+            var value: u8 = 0u8
+            var times: usize = 0usize
+            if sym == 16u32 {
+                if i == 0usize { return Err(Error.Corrupt) }
+                value = lens[i - 1usize]
+                times = 3usize + usize(r.take_bits(data, 2u32)?)
+            } else if sym == 17u32 {
+                times = 3usize + usize(r.take_bits(data, 3u32)?)
+            } else if sym == 18u32 {
+                times = 11usize + usize(r.take_bits(data, 7u32)?)
+            } else {
+                return Err(Error.Corrupt)
+            }
+            if times > total - i { return Err(Error.Corrupt) }
+            for k in 0usize..times { lens[i + k] = value }
+            i = i + times
+        }
+    }
+    // Symbol 256 (end-of-block) must be present in every dynamic block.
+    if lens[256usize] == 0u8 { return Err(Error.Corrupt) }
+    // Incomplete literal/distance trees are valid only for a single code of length 1
+    // (and an all-zero distance tree when no back-references occur).
+    lit_left := build_huffman(lit, lens[0usize:nlit])
+    if lit_left < 0i32 || (lit_left > 0i32 && lit.max_bits != 1u8) {
+        return Err(Error.Corrupt)
+    }
+    dist_left := build_huffman(dist, lens[nlit:total])
+    if dist_left < 0i32 || (dist_left > 0i32 && dist.max_bits != 1u8) {
+        return Err(Error.Corrupt)
+    }
+    return Ok(())
+}
+
+// inflate_member decodes a single raw DEFLATE stream starting at `r`,
+// appending to `restored` (bounded by `limit`), and aligns `r` to the next
+// byte boundary after the final block.
+func inflate_member(
+    r: edit[BitReader],
+    data: view[]u8,
+    restored: edit[Vec[u8]],
+    limit: usize,
+    fixed_ready: edit[bool],
+    fixed_lit: edit[HuffmanCode],
+    fixed_dist: edit[HuffmanCode]
+) -> Result[(), Error] {
+    member := restored.len()
+    var pos: usize = member
+    var last: bool = false
+    while !last {
+        last = r.take_bits(data, 1u32)? == 1u32
+        kind := r.take_bits(data, 2u32)?
+        if kind == 0u32 {
+            r.skip_to_byte()
+            n := usize(r.take_bits(data, 16u32)?)
+            check := usize(r.take_bits(data, 16u32)?)
+            if n != (check ^ 65535usize) { return Err(Error.Corrupt) }
+            start := r.byte_pos()
+            if n > len(data) - start { return Err(Error.Truncated) }
+            if n > limit - pos { return Err(Error.LimitExceeded) }
+            restored.resize(pos, 0u8)
+            restored.extend(data[start:start + n])
+            pos = pos + n
+            r.at = start + n
+            r.acc = 0u64
+            r.n = 0u32
+        } else if kind == 1u32 {
+            if !fixed_ready {
+                init_fixed(fixed_lit, fixed_dist)
+                fixed_ready = true
+            }
+            pos = decode_coded(r, data, fixed_lit, fixed_dist, restored, member, pos, limit)?
+        } else if kind == 2u32 {
+            var lit: HuffmanCode = zero()
+            var dist: HuffmanCode = zero()
+            decode_dynamic_trees(r, data, lit, dist)?
+            pos = decode_coded(r, data, lit, dist, restored, member, pos, limit)?
+        } else {
+            return Err(Error.Corrupt)
+        }
+    }
+    r.skip_to_byte()
+    restored.resize(pos, 0u8)
+    return Ok(())
+}
+
+// inflate decompresses a complete raw DEFLATE stream (RFC 1951), rejecting
+// outputs larger than `limit` bytes and any trailing bytes after the final
+// DEFLATE block.
+func inflate(data: view[]u8, limit: usize) -> Result[Vec[u8], Error] {
+    if len(data) == 0usize { return Err(Error.Truncated) }
+    var r: BitReader = BitReader { at: 0usize, acc: 0u64, n: 0u32 }
+    var fixed_ready: bool = false
+    var fixed_lit: HuffmanCode = zero()
+    var fixed_dist: HuffmanCode = zero()
+    restored := Vec[u8].new()
+    inflate_member(r, data, restored, limit, fixed_ready, fixed_lit, fixed_dist)?
+    if r.byte_pos() != len(data) { return Err(Error.TrailingData) }
+    return Ok(restored)
+}
+
+// gunzip decompresses one or more concatenated gzip members (RFC 1952),
+// enforcing `limit` on the total decompressed byte count across all members,
+// resetting LZ77 history at every member boundary, and verifying header
+// fields (FEXTRA, FNAME, FCOMMENT, FHCRC), CRC-32, and ISIZE per member.
+func gunzip(data: view[]u8, limit: usize) -> Result[Vec[u8], Error] {
+    if len(data) == 0usize { return Err(Error.Truncated) }
+    var fixed_ready: bool = false
+    var fixed_lit: HuffmanCode = zero()
+    var fixed_dist: HuffmanCode = zero()
+    restored := Vec[u8].new()
+    var at: usize = 0usize
+    while at < len(data) {
+        member := at
+        if data[at] != 31u8 { return Err(Error.InvalidHeader) }
+        if len(data) - at < 2usize { return Err(Error.Truncated) }
+        if data[at + 1usize] != 139u8 { return Err(Error.InvalidHeader) }
+        if len(data) - at < 3usize { return Err(Error.Truncated) }
+        if data[at + 2usize] != 8u8 { return Err(Error.InvalidHeader) }
+        if len(data) - at < 10usize { return Err(Error.Truncated) }
+        flags := data[at + 3usize]
+        if (flags & 224u8) != 0u8 { return Err(Error.InvalidHeader) }
+        at = at + 10usize
+        // FEXTRA (bit 2): 2-byte LE XLEN followed by XLEN bytes.
+        if (flags & 4u8) != 0u8 {
+            if len(data) - at < 2usize { return Err(Error.Truncated) }
+            xlen := usize(load_le[u16](data, at))
+            at = at + 2usize
+            if len(data) - at < xlen { return Err(Error.Truncated) }
+            at = at + xlen
+        }
+        // FNAME (bit 3): zero-terminated file name.
+        if (flags & 8u8) != 0u8 {
+            while at < len(data) && data[at] != 0u8 { at = at + 1usize }
+            if at >= len(data) { return Err(Error.Truncated) }
+            at = at + 1usize
+        }
+        // FCOMMENT (bit 4): zero-terminated file comment.
+        if (flags & 16u8) != 0u8 {
+            while at < len(data) && data[at] != 0u8 { at = at + 1usize }
+            if at >= len(data) { return Err(Error.Truncated) }
+            at = at + 1usize
+        }
+        // FHCRC (bit 1): low 16 bits of CRC-32 over header bytes up to here.
+        if (flags & 2u8) != 0u8 {
+            if len(data) - at < 2usize { return Err(Error.Truncated) }
+            want_hcrc := u32(load_le[u16](data, at))
+            got_hcrc := checksum.crc32(data[member:at]) & 65535u32
+            if got_hcrc != want_hcrc { return Err(Error.ChecksumMismatch) }
+            at = at + 2usize
+        }
+        start := restored.len()
+        var r: BitReader = BitReader { at: at, acc: 0u64, n: 0u32 }
+        inflate_member(r, data, restored, limit, fixed_ready, fixed_lit, fixed_dist)?
+        at = r.byte_pos()
+        if len(data) - at < 8usize { return Err(Error.Truncated) }
+        want_crc := load_le[u32](data, at)
+        want_size := load_le[u32](data, at + 4usize)
+        with made := restored.as_view() {
+            if checksum.crc32(made[start:len(made)]) != want_crc {
+                return Err(Error.ChecksumMismatch)
+            }
+            if truncate[u32](len(made) - start) != want_size {
+                return Err(Error.SizeMismatch)
+            }
+        }
+        at = at + 8usize
+    }
+    return Ok(restored)
+}
+
+// ---- bit writer ----
+
+struct BitWriter { bytes: Vec[u8]; acc: u64; n: u32 }
+
+impl BitWriter {
+    func put(edit self, value: u32, count: u32) {
+        self.acc = self.acc | (u64(value) << self.n)
+        self.n = self.n + count
+        while self.n >= 8u32 {
+            self.bytes.push(truncate[u8](self.acc))
+            self.acc = self.acc >> 8u32
+            self.n = self.n - 8u32
+        }
+    }
+
+    func finish_byte(edit self) {
+        if self.n > 0u32 {
+            self.bytes.push(truncate[u8](self.acc))
+            self.acc = 0u64
+            self.n = 0u32
+        }
+    }
+
+    func put_le32(edit self, v: u32) {
+        var four: [4]u8 = zero()
+        store_le[u32](four, 0usize, v)
+        self.bytes.extend(four)
+    }
+}
+
+// ---- Huffman code construction ----
+
+// build_lengths computes length-limited canonical Huffman code lengths (each
+// <= `limit`) from symbol frequency `counts`. If the standard tree exceeds
+// `limit`, weights are flattened and rebuilt until within `limit`.
+budget { allocations 0 }
+func build_lengths(counts: view[]u32, limit: u8, lens: edit[]u8) {
+    n := len(counts)
+    if n > 286usize { trap() }
+    var weights: [286]u64 = zero()
+    for i in 0usize..n { weights[i] = u64(counts[i]) }
+    var used: [286]usize = zero()
+    var node_w: [572]u64 = zero()
+    var parent: [572]usize = zero()
+    while true {
+        for i in 0usize..n { lens[i] = 0u8 }
+        var leaves: usize = 0usize
+        for s in 0usize..n {
+            if weights[s] > 0u64 {
+                used[leaves] = s
+                leaves = leaves + 1usize
+            }
+        }
+        if leaves == 0usize { return }
+        if leaves == 1usize {
+            lens[used[0usize]] = 1u8
+            return
+        }
+        var i: usize = 1usize
+        while i < leaves {
+            u_val := used[i]
+            u_w := weights[u_val]
+            var j: usize = i
+            while j > 0usize && u_w < weights[used[j - 1usize]] {
+                used[j] = used[j - 1usize]
+                j = j - 1usize
+            }
+            used[j] = u_val
+            i = i + 1usize
+        }
+        for k in 0usize..leaves {
+            node_w[k] = weights[used[k]]
+            parent[k] = 0usize
+        }
+        var total_nodes: usize = leaves
+        target_nodes := 2usize * leaves - 1usize
+        var leaf: usize = 0usize
+        var inner: usize = leaves
+        while total_nodes < target_nodes {
+            var p0: usize = 0usize
+            if leaf < leaves && (inner >= total_nodes || node_w[leaf] <= node_w[inner]) {
+                p0 = leaf
+                leaf = leaf + 1usize
+            } else {
+                p0 = inner
+                inner = inner + 1usize
+            }
+            var p1: usize = 0usize
+            if leaf < leaves && (inner >= total_nodes || node_w[leaf] <= node_w[inner]) {
+                p1 = leaf
+                leaf = leaf + 1usize
+            } else {
+                p1 = inner
+                inner = inner + 1usize
+            }
+            at := total_nodes
+            node_w[at] = node_w[p0] + node_w[p1]
+            parent[at] = 0usize
+            parent[p0] = at
+            parent[p1] = at
+            total_nodes = total_nodes + 1usize
+        }
+        root := total_nodes - 1usize
+        var longest: u8 = 0u8
+        for k in 0usize..leaves {
+            var depth: u8 = 0u8
+            var at: usize = k
+            while at != root {
+                at = parent[at]
+                depth = depth + 1u8
+            }
+            lens[used[k]] = depth
+            if depth > longest { longest = depth }
+        }
+        if longest <= limit { return }
+        for s in 0usize..n {
+            if weights[s] > 0u64 { weights[s] = (weights[s] + 1u64) / 2u64 }
+        }
+    }
+}
+
+// canonical_codes assigns bit-reversed RFC 1951 canonical codes for `lens`.
+budget { allocations 0 }
+func canonical_codes(lens: view[]u8, codes: edit[]u16) {
+    var count: [16]u16 = zero()
+    for l in lens { count[usize(l)] = count[usize(l)] + 1u16 }
+    count[0usize] = 0u16
+    var next: [16]u16 = zero()
+    var code: u16 = 0u16
+    for l in 1usize..16usize {
+        code = (code + count[l - 1usize]) * 2u16
+        next[l] = code
+    }
+    for s in 0usize..len(lens) {
+        l := usize(lens[s])
+        if l != 0usize {
+            codes[s] = reverse_bits(next[l], l)
+            next[l] = next[l] + 1u16
+        }
+    }
+}
+
+// ---- compression ----
+
+// Token layout: bit 31 = repeat flag; bits 15..22 = length - 3; bits 0..14 = distance - 1.
+const repeat_bit: u32 = 2147483648u32
+
+budget { allocations 0 }
+func hash3_word(w: u32, mask: usize) -> usize {
+    v := wrapping_mul(w & 255u32, 2654435761u32) ^ wrapping_mul((w >> 8u32) & 255u32, 40503u32) ^ wrapping_mul((w >> 16u32) & 255u32, 2246822519u32)
+    return usize(v >> 12u32) & mask
+}
+
+budget { allocations 0 }
+func hash3(data: view[]u8, i: usize, mask: usize) -> usize {
+    v := wrapping_mul(u32(data[i]), 2654435761u32) ^ wrapping_mul(u32(data[i + 1usize]), 40503u32) ^ wrapping_mul(u32(data[i + 2usize]), 2246822519u32)
+    return usize(v >> 12u32) & mask
+}
+
+budget { allocations 0 }
+func same_run(data: view[]u8, a: usize, b: usize, most: usize) -> usize {
+    var n: usize = 0usize
+    while n + 8usize <= most {
+        different := load_le[u64](data, a + n) ^ load_le[u64](data, b + n)
+        if different != 0u64 {
+            return n + usize(count_trailing_zeros(different) >> 3u32)
+        }
+        n = n + 8usize
+    }
+    while n < most && data[a + n] == data[b + n] { n = n + 1usize }
+    return n
+}
+
+budget { allocations 0 }
+func longest_match(prev: view[]usize, prev_mask: usize, data: view[]u8, i: usize, first_cand: usize) -> u32 {
+    var min_p: usize = 0usize
+    if i > 32768usize { min_p = i - 32768usize }
+    var cand: usize = first_cand
+    p0 := cand - 1usize
+    if p0 < min_p { return 0u32 }
+    var most: usize = len(data) - i
+    if most > 258usize { most = 258usize }
+    var best: usize = 2usize
+    var best_dist: usize = 0usize
+    var end_byte: u8 = data[i + 2usize]
+    var tries: u32 = 0u32
+    while true {
+        p := cand - 1usize
+        if p < min_p { break }
+        if data[p + best] == end_byte {
+            n := same_run(data, p, i, most)
+            if n > best {
+                best = n
+                best_dist = i - p
+                if n == most { break }
+                end_byte = data[i + best]
+            }
+        }
+        tries = wrapping_add(tries, 1u32)
+        if tries >= 24u32 { break }
+        cand = prev[p & prev_mask]
+        if cand == 0usize { break }
+    }
+    if best < 3usize { return 0u32 }
+    return repeat_bit | (u32(best - 3usize) * 32768u32) | u32(best_dist - 1usize)
+}
+
+budget { allocations 0 }
+func len_symbol(n: usize) -> usize {
+    if n == 258usize { return 28usize }
+    v := n - 3usize
+    if v < 8usize { return v }
+    shift := 29u32 - count_leading_zeros(u32(v))
+    return 4usize * usize(shift) + (v >> shift)
+}
+
+budget { allocations 0 }
+func dist_symbol(d: usize) -> usize {
+    v := d - 1usize
+    if v < 4usize { return v }
+    shift := 30u32 - count_leading_zeros(u32(v))
+    return 2usize * usize(shift) + (v >> shift)
+}
+
+// emit_tokens writes the encoded tokens plus EOB using the given literal and
+// distance Huffman tables into `buf`, starting at `opos` with accumulator `(acc, bn)`.
+func emit_tokens(
+    w: edit[BitWriter],
+    toks: view[]u32,
+    lit_code: view[]u16,
+    lit_len: view[]u8,
+    dist_code: view[]u16,
+    dist_len: view[]u8,
+    init_opos: usize,
+    init_acc: u64,
+    init_bn: u32
+) {
+    var acc: u64 = init_acc
+    var bn: u32 = init_bn
+    var opos: usize = init_opos
+    with buf := w.bytes.as_edit() {
+        for tok in toks {
+            if (tok & repeat_bit) == 0u32 {
+                idx := usize(tok)
+                acc = acc | wrapping_shl(u64(lit_code[idx]), bn)
+                bn = wrapping_add(bn, u32(lit_len[idx]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+            } else {
+                n := usize((tok >> 15u32) & 255u32) + 3usize
+                d := usize(tok & 32767u32) + 1usize
+                ls := len_symbol(n)
+                ds := dist_symbol(d)
+                acc = acc | wrapping_shl(u64(lit_code[257usize + ls]), bn)
+                bn = wrapping_add(bn, u32(lit_len[257usize + ls]))
+                acc = acc | wrapping_shl(u64(n - usize(len_base[ls])), bn)
+                bn = wrapping_add(bn, u32(len_extra[ls]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+                acc = acc | wrapping_shl(u64(dist_code[ds]), bn)
+                bn = wrapping_add(bn, u32(dist_len[ds]))
+                acc = acc | wrapping_shl(u64(d - usize(dist_base[ds])), bn)
+                bn = wrapping_add(bn, u32(dist_extra[ds]))
+                if bn >= 32u32 {
+                    store_le[u32](buf, opos, truncate[u32](acc))
+                    opos = wrapping_add(opos, 4usize)
+                    acc = acc >> 32u32
+                    bn = wrapping_sub(bn, 32u32)
+                }
+            }
+        }
+        acc = acc | wrapping_shl(u64(lit_code[256usize]), bn)
+        bn = wrapping_add(bn, u32(lit_len[256usize]))
+        while bn >= 8u32 {
+            buf[opos] = truncate[u8](acc)
+            opos = opos + 1usize
+            acc = acc >> 8u32
+            bn = bn - 8u32
+        }
+    }
+    w.bytes.resize(opos, 0u8)
+    w.acc = acc
+    w.n = bn
+}
+
+// write_block writes one DEFLATE block, picking the smallest representation
+// among stored, fixed Huffman, and dynamic Huffman.
+func write_block(w: edit[BitWriter], data: view[]u8, toks: view[]u32, in_from: usize, in_to: usize, last: bool) {
+    var lit_n: [286]u32 = zero()
+    var dist_n: [30]u32 = zero()
+    var extra: u64 = 0u64
+    lit_n[256usize] = 1u32
+    for tok in toks {
+        if (tok & repeat_bit) == 0u32 {
+            lit_n[usize(tok)] = lit_n[usize(tok)] + 1u32
+        } else {
+            ls := len_symbol(usize((tok >> 15u32) & 255u32) + 3usize)
+            ds := dist_symbol(usize(tok & 32767u32) + 1usize)
+            lit_n[257usize + ls] = lit_n[257usize + ls] + 1u32
+            dist_n[ds] = dist_n[ds] + 1u32
+            extra = extra + u64(len_extra[ls]) + u64(dist_extra[ds])
+        }
+    }
+    raw := in_to - in_from
+    var final_bit: u32 = 0u32
+    if last { final_bit = 1u32 }
+
+    // 1. Exact bit cost for a stored block (including byte-alignment padding).
+    pad := (8u32 - ((w.n + 3u32) % 8u32)) % 8u32
+    stored_bits := 3u64 + u64(pad) + 32u64 + u64(raw) * 8u64
+
+    // 2. Exact bit cost for a fixed Huffman block.
+    var fixed_bits: u64 = 3u64 + extra
+    for i in 0usize..144usize { fixed_bits = fixed_bits + u64(lit_n[i]) * 8u64 }
+    for i in 144usize..256usize { fixed_bits = fixed_bits + u64(lit_n[i]) * 9u64 }
+    for i in 256usize..280usize { fixed_bits = fixed_bits + u64(lit_n[i]) * 7u64 }
+    for i in 280usize..286usize { fixed_bits = fixed_bits + u64(lit_n[i]) * 8u64 }
+    for i in 0usize..30usize { fixed_bits = fixed_bits + u64(dist_n[i]) * 5u64 }
+
+    // 3. Build dynamic Huffman tables and RLE-encoded code-length header.
+    var lit_len: [286]u8 = zero()
+    var dist_len: [30]u8 = zero()
+    build_lengths(lit_n, 15u8, lit_len)
+    build_lengths(dist_n, 15u8, dist_len)
+    var nlit: usize = 286usize
+    while nlit > 257usize && lit_len[nlit - 1usize] == 0u8 { nlit = nlit - 1usize }
+    var ndist: usize = 30usize
+    while ndist > 1usize && dist_len[ndist - 1usize] == 0u8 { ndist = ndist - 1usize }
+
+    var all_len: [316]u8 = zero()
+    for i in 0usize..nlit { all_len[i] = lit_len[i] }
+    for i in 0usize..ndist { all_len[nlit + i] = dist_len[i] }
+    total_len := nlit + ndist
+
+    var rle_sym: [316]u8 = zero()
+    var rle_extra: [316]u8 = zero()
+    var rle_len: usize = 0usize
+    var rle_extra_bits: u64 = 0u64
+    var ri: usize = 0usize
+    while ri < total_len {
+        v := all_len[ri]
+        var run: usize = 1usize
+        while ri + run < total_len && all_len[ri + run] == v { run = run + 1usize }
+        if v == 0u8 {
+            var left: usize = run
+            while left >= 11usize {
+                var chunk: usize = left
+                if chunk > 138usize { chunk = 138usize }
+                rle_sym[rle_len] = 18u8
+                rle_extra[rle_len] = truncate[u8](chunk - 11usize)
+                rle_len = rle_len + 1usize
+                rle_extra_bits = rle_extra_bits + 7u64
+                left = left - chunk
+            }
+            if left >= 3usize {
+                rle_sym[rle_len] = 17u8
+                rle_extra[rle_len] = truncate[u8](left - 3usize)
+                rle_len = rle_len + 1usize
+                rle_extra_bits = rle_extra_bits + 3u64
+                left = 0usize
+            }
+            while left > 0usize {
+                rle_sym[rle_len] = 0u8
+                rle_extra[rle_len] = 0u8
+                rle_len = rle_len + 1usize
+                left = left - 1usize
+            }
+        } else {
+            rle_sym[rle_len] = v
+            rle_extra[rle_len] = 0u8
+            rle_len = rle_len + 1usize
+            var left: usize = run - 1usize
+            while left >= 3usize {
+                var chunk: usize = left
+                if chunk > 6usize { chunk = 6usize }
+                rle_sym[rle_len] = 16u8
+                rle_extra[rle_len] = truncate[u8](chunk - 3usize)
+                rle_len = rle_len + 1usize
+                rle_extra_bits = rle_extra_bits + 2u64
+                left = left - chunk
+            }
+            while left > 0usize {
+                rle_sym[rle_len] = v
+                rle_extra[rle_len] = 0u8
+                rle_len = rle_len + 1usize
+                left = left - 1usize
+            }
+        }
+        ri = ri + run
+    }
+
+    var meta_n: [19]u32 = zero()
+    for i in 0usize..rle_len { meta_n[usize(rle_sym[i])] = meta_n[usize(rle_sym[i])] + 1u32 }
+    var meta_len: [19]u8 = zero()
+    build_lengths(meta_n, 7u8, meta_len)
+    var ncode: usize = 19usize
+    while ncode > 4usize && meta_len[usize(cl_order[ncode - 1usize])] == 0u8 { ncode = ncode - 1usize }
+
+    var dyn_bits: u64 = 17u64 + 3u64 * u64(ncode) + rle_extra_bits + extra
+    for i in 0usize..19usize { dyn_bits = dyn_bits + u64(meta_n[i]) * u64(meta_len[i]) }
+    for i in 0usize..286usize { dyn_bits = dyn_bits + u64(lit_n[i]) * u64(lit_len[i]) }
+    for i in 0usize..30usize { dyn_bits = dyn_bits + u64(dist_n[i]) * u64(dist_len[i]) }
+
+    // Choose stored if no Huffman block beats it.
+    if stored_bits <= fixed_bits && stored_bits <= dyn_bits {
+        w.put(final_bit, 1u32)
+        w.put(0u32, 2u32)
+        w.finish_byte()
+        w.put(u32(raw), 16u32)
+        w.put(u32(raw) ^ 65535u32, 16u32)
+        w.bytes.extend(data[in_from:in_to])
+        return
+    }
+
+    // Choose fixed Huffman when it is no larger than dynamic.
+    if fixed_bits <= dyn_bits {
+        var f_lit_len: [288]u8 = zero()
+        for i in 0usize..144usize { f_lit_len[i] = 8u8 }
+        for i in 144usize..256usize { f_lit_len[i] = 9u8 }
+        for i in 256usize..280usize { f_lit_len[i] = 7u8 }
+        for i in 280usize..288usize { f_lit_len[i] = 8u8 }
+        var f_lit_code: [288]u16 = zero()
+        canonical_codes(f_lit_len, f_lit_code)
+        var f_dist_len: [30]u8 = zero()
+        var f_dist_code: [30]u16 = zero()
+        for i in 0usize..30usize {
+            f_dist_len[i] = 5u8
+            f_dist_code[i] = reverse_bits(u16(i), 5usize)
+        }
+        start_pos := w.bytes.len()
+        need := start_pos + usize((fixed_bits + u64(w.n) + 7u64) / 8u64) + 8usize
+        if need > w.bytes.capacity() { w.bytes.grow_to(need) }
+        w.bytes.resize(need, 0u8)
+        var acc: u64 = w.acc
+        var bn: u32 = w.n
+        var opos: usize = start_pos
+        hdr := u64(final_bit) | (1u64 << 1u32)
+        acc = acc | wrapping_shl(hdr, bn)
+        bn = bn + 3u32
+        emit_tokens(w, toks, f_lit_code, f_lit_len, f_dist_code, f_dist_len, opos, acc, bn)
+        return
+    }
+
+    // Dynamic Huffman block.
+    var lit_code: [286]u16 = zero()
+    var dist_code: [30]u16 = zero()
+    var meta_code: [19]u16 = zero()
+    canonical_codes(lit_len, lit_code)
+    canonical_codes(dist_len, dist_code)
+    canonical_codes(meta_len, meta_code)
+
+    start_pos := w.bytes.len()
+    need := start_pos + usize((dyn_bits + u64(w.n) + 7u64) / 8u64) + 8usize
+    if need > w.bytes.capacity() { w.bytes.grow_to(need) }
+    w.bytes.resize(need, 0u8)
+    var acc: u64 = w.acc
+    var bn: u32 = w.n
+    var opos: usize = start_pos
+    with buf := w.bytes.as_edit() {
+        hdr := u64(final_bit) | (2u64 << 1u32) | (u64(nlit - 257usize) << 3u32) | (u64(ndist - 1usize) << 8u32) | (u64(ncode - 4usize) << 13u32)
+        acc = acc | wrapping_shl(hdr, bn)
+        bn = bn + 17u32
+        if bn >= 32u32 {
+            store_le[u32](buf, opos, truncate[u32](acc))
+            opos = opos + 4usize
+            acc = acc >> 32u32
+            bn = bn - 32u32
+        }
+        for i in 0usize..ncode {
+            acc = acc | wrapping_shl(u64(meta_len[usize(cl_order[i])]), bn)
+            bn = bn + 3u32
+            if bn >= 32u32 {
+                store_le[u32](buf, opos, truncate[u32](acc))
+                opos = opos + 4usize
+                acc = acc >> 32u32
+                bn = bn - 32u32
+            }
+        }
+        for i in 0usize..rle_len {
+            sym := usize(rle_sym[i])
+            acc = acc | wrapping_shl(u64(meta_code[sym]), bn)
+            bn = bn + u32(meta_len[sym])
+            if sym == 16usize {
+                acc = acc | wrapping_shl(u64(rle_extra[i]), bn)
+                bn = bn + 2u32
+            } else if sym == 17usize {
+                acc = acc | wrapping_shl(u64(rle_extra[i]), bn)
+                bn = bn + 3u32
+            } else if sym == 18usize {
+                acc = acc | wrapping_shl(u64(rle_extra[i]), bn)
+                bn = bn + 7u32
+            }
+            if bn >= 32u32 {
+                store_le[u32](buf, opos, truncate[u32](acc))
+                opos = opos + 4usize
+                acc = acc >> 32u32
+                bn = bn - 32u32
+            }
+        }
+    }
+    emit_tokens(w, toks, lit_code, lit_len, dist_code, dist_len, opos, acc, bn)
+}
+
+// deflate_into writes `data` as a raw DEFLATE stream into `w`.
+func deflate_into(data: view[]u8, w: edit[BitWriter]) {
+    data_len := len(data)
+    if data_len == 0usize {
+        // Final fixed Huffman block containing only end-of-block (2 bytes: 0x03 0x00).
+        w.put(1u32, 1u32)
+        w.put(1u32, 2u32)
+        w.put(0u32, 7u32)
+        w.finish_byte()
+        return
+    }
+    if data_len < 3usize {
+        var tiny: [2]u32 = zero()
+        for i in 0usize..data_len { tiny[i] = u32(data[i]) }
+        write_block(w, data, tiny[0usize:data_len], 0usize, data_len, true)
+        w.finish_byte()
+        return
+    }
+    var hash_size: usize = 32768usize
+    if data_len <= 1024usize { hash_size = 1024usize }
+    hash_mask := hash_size - 1usize
+    var toks_cap: usize = 32768usize
+    if data_len < toks_cap { toks_cap = data_len }
+
+    head_vec := Vec[usize].new()
+    prev_vec := Vec[usize].new()
+    toks_vec := Vec[u32].new()
+    head_vec.resize(hash_size, 0usize)
+    prev_vec.resize(hash_size, 0usize)
+    toks_vec.resize(toks_cap, 0u32)
+
+    var from_in: usize = 0usize
+    var ntoks: usize = 0usize
+    var i: usize = 0usize
+    with head := head_vec.as_edit() {
+        with prev := prev_vec.as_edit() {
+            with tok_buf := toks_vec.as_edit() {
+                if data_len >= 4usize {
+                    fast_end := data_len - 4usize
+                    while i <= fast_end {
+                        word := load_le[u32](data, i)
+                        h := hash3_word(word, hash_mask)
+                        first_cand := head[h]
+                        var found: u32 = 0u32
+                        if first_cand != 0usize {
+                            var min_p: usize = 0usize
+                            if i > 32768usize { min_p = i - 32768usize }
+                            if first_cand - 1usize >= min_p {
+                                var most: usize = data_len - i
+                                if most > 258usize { most = 258usize }
+                                w24 := word & 16777215u32
+                                var best: usize = 2usize
+                                var best_dist: usize = 0usize
+                                var end_byte: u8 = truncate[u8](word >> 16u32)
+                                var cand: usize = first_cand
+                                var tries: u32 = 0u32
+                                while true {
+                                    p := cand - 1usize
+                                    if p < min_p { break }
+                                    if data[p + best] == end_byte && (load_le[u32](data, p) & 16777215u32) == w24 {
+                                        n := same_run(data, p, i, most)
+                                        if n > best {
+                                            best = n
+                                            best_dist = i - p
+                                            if n == most { break }
+                                            end_byte = data[i + best]
+                                        }
+                                    }
+                                    tries = wrapping_add(tries, 1u32)
+                                    if tries >= 24u32 { break }
+                                    cand = prev[p & hash_mask]
+                                    if cand == 0usize { break }
+                                }
+                                if best >= 3usize {
+                                    found = repeat_bit | (u32(best - 3usize) * 32768u32) | u32(best_dist - 1usize)
+                                }
+                            }
+                        }
+                        prev[i & hash_mask] = first_cand
+                        head[h] = i + 1usize
+                        if found == 0u32 {
+                            tok_buf[ntoks] = word & 255u32
+                            ntoks = wrapping_add(ntoks, 1usize)
+                            i = wrapping_add(i, 1usize)
+                        } else {
+                            tok_buf[ntoks] = found
+                            ntoks = wrapping_add(ntoks, 1usize)
+                            n := usize((found >> 15u32) & 255u32) + 3usize
+                            next_i := wrapping_add(i, n)
+                            var pos: usize = wrapping_add(i, 1usize)
+                            var word_end: usize = next_i
+                            if word_end > fast_end + 1usize { word_end = fast_end + 1usize }
+                            while pos < word_end {
+                                hn := hash3_word(load_le[u32](data, pos), hash_mask)
+                                prev[pos & hash_mask] = head[hn]
+                                head[hn] = pos + 1usize
+                                pos = wrapping_add(pos, 1usize)
+                            }
+                            while pos < next_i {
+                                if pos + 3usize <= data_len {
+                                    hn := hash3(data, pos, hash_mask)
+                                    prev[pos & hash_mask] = head[hn]
+                                    head[hn] = pos + 1usize
+                                }
+                                pos = wrapping_add(pos, 1usize)
+                            }
+                            i = next_i
+                        }
+                        if i - from_in >= 32768usize {
+                            write_block(w, data, tok_buf[0usize:ntoks], from_in, i, i >= data_len)
+                            ntoks = 0usize
+                            from_in = i
+                        }
+                    }
+                }
+                while i < data_len {
+                    var found: u32 = 0u32
+                    if i + 3usize <= data_len {
+                        h := hash3(data, i, hash_mask)
+                        first_cand := head[h]
+                        if first_cand != 0usize {
+                            found = longest_match(prev, hash_mask, data, i, first_cand)
+                        }
+                        prev[i & hash_mask] = first_cand
+                        head[h] = i + 1usize
+                    }
+                    if found == 0u32 {
+                        tok_buf[ntoks] = u32(data[i])
+                        ntoks = wrapping_add(ntoks, 1usize)
+                        i = wrapping_add(i, 1usize)
+                    } else {
+                        tok_buf[ntoks] = found
+                        ntoks = wrapping_add(ntoks, 1usize)
+                        n := usize((found >> 15u32) & 255u32) + 3usize
+                        i = wrapping_add(i, n)
+                    }
+                    if i - from_in >= 32768usize {
+                        write_block(w, data, tok_buf[0usize:ntoks], from_in, i, i >= data_len)
+                        ntoks = 0usize
+                        from_in = i
+                    }
+                }
+                if from_in < data_len {
+                    write_block(w, data, tok_buf[0usize:ntoks], from_in, data_len, true)
+                }
+            }
+        }
+    }
+    w.finish_byte()
+}
+
+// deflate compresses `data` into a raw DEFLATE stream (RFC 1951).
+func deflate(data: view[]u8) -> Result[Vec[u8], Error] {
+    var w: BitWriter = BitWriter { bytes: Vec[u8].new(), acc: 0u64, n: 0u32 }
+    deflate_into(data, w)
+    return Ok(replace(w.bytes, Vec[u8].new()))
+}
+
+// gzip compresses `data` into a single RFC 1952 gzip member (minimal 10-byte
+// header with OS=255, raw DEFLATE payload, IEEE CRC-32, and ISIZE trailer).
+func gzip(data: view[]u8) -> Result[Vec[u8], Error] {
+    var w: BitWriter = BitWriter { bytes: Vec[u8].new(), acc: 0u64, n: 0u32 }
+    w.bytes.extend("\x1f\x8b\x08\0\0\0\0\0\0\xff")
+    deflate_into(data, w)
+    w.put_le32(checksum.crc32(data))
+    w.put_le32(truncate[u32](len(data)))
+    return Ok(replace(w.bytes, Vec[u8].new()))
+}

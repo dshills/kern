@@ -799,6 +799,7 @@ write into a caller-owned buffer instead.
 | `std/cli` | Hosted & freestanding | `Scanner` for short and long options over an argument vector the caller supplies. Hosted programs get theirs from `io.args`. |
 | `std/collections` | Hosted & freestanding | `Heap[T: Copy]`, a priority queue ordered by a comparator, with a fallible `try_push` |
 | `std/color` | Hosted & freestanding | `Rgba8` packing, hexadecimal parsing and formatting, and straight-alpha compositing |
+| `std/compress` | Hosted & freestanding | [Raw DEFLATE and gzip](compress.md) compression and decompression with a caller-specified output limit and per-member gzip checksum verification. |
 | `std/csv` | Hosted & freestanding | `Reader` and `Writer` for delimiter-separated records over caller buffers, without allocation |
 | `std/duration` | Hosted & freestanding | Checked arithmetic, parsing and normalized formatting of `time.Duration` without a clock. |
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
