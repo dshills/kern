@@ -1,0 +1,237 @@
+// Tests of image.kern: kern test, in this directory.
+module image
+import "std/geometry"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+
+// A small flight that the interpreter can do too.
+const few: usize = 300usize
+const short: usize = 16usize
+
+func camera_of(i: usize) -> Camera {
+    match make_camera(shape(i)) {
+        Some(c) => return c
+        None => trap_kind(explicit)
+    }
+}
+
+func near_to(a: f64, b: f64, part: f64) -> bool { return math.abs(a - b) <= part * math.abs(b) }
+
+func corner(i: usize) -> f64 {
+    s := shape(i)
+    return sqrt(s.width * s.width + s.height * s.height) / 2.0f64 / camera_of(i).image.camera.scale
+}
+
+func test_shapes() {
+    usual := camera_of(2usize).image.camera.scale
+    expect(near_to(usual, 540.0f64 * sqrt(3.0f64), 0.000000001f64))
+    for i in 0usize..5usize { expect(near_to(camera_of(i).image.camera.scale, usual, 0.000000001f64)) }
+    // turned on its side, the image has the same corners
+    expect(near_to(corner(4usize), corner(2usize), 0.000000001f64))
+    // the last one is 16 / 9 times as large
+    expect(near_to(camera_of(5usize).image.camera.scale, usual * 16.0f64 / 9.0f64, 0.000000001f64))
+    // docs/lod.md says how to get the size from the matrix
+    for i in 0usize..shapes {
+        c := camera_of(i)
+        expect(near_to(2.0f64 * c.image.camera.scale / c.projection.m[0usize], c.image.width, 0.000000001f64))
+        expect(near_to(2.0f64 * c.image.camera.scale / c.projection.m[5usize], c.image.height, 0.000000001f64))
+    }
+}
+
+func errors_agree(i: usize, c: geometry.Vec3, r: f64) -> bool {
+    image := camera_of(i).image
+    for level in 0usize..levels {
+        want := by_angles(image, c, r, angles_of(image, c, r), level)
+        if !same_error(full_error(image, c, r, level), want.full) || !same_error(image_error(image, c, r, level), want.shown) { return false }
+    }
+    return true
+}
+
+func test_errors() {
+    for i in 0usize..shapes {
+        image := camera_of(i).image
+        // in the middle, across an edge, next to the camera, beside it and cut,
+        // and with a cut in the image
+        for c in [geometry.vec3(0.5f64, 0.0f64, -10.0f64), geometry.vec3(6.0f64, 1.0f64, -7.0f64), geometry.vec3(2.0f64, 3.0f64, -2.5f64), geometry.vec3(3.0f64, 2.0f64, -0.5f64), geometry.vec3(0.0f64, 0.0f64, -2.05f64)] {
+            expect(errors_agree(i, c, 2.0f64))
+        }
+        middle_one := geometry.vec3(0.5f64, 0.0f64, -10.0f64)
+        expect(image_error(image, middle_one, 1.0f64, 3usize) == full_error(image, middle_one, 1.0f64, 3usize))
+        beside := geometry.vec3(3.0f64, 2.0f64, -0.5f64)
+        expect(!math.is_finite(full_error(image, beside, 2.0f64, 6usize)) && image_error(image, beside, 2.0f64, 6usize) < 1.0f64)
+        expect(!math.is_finite(image_error(image, geometry.vec3(0.0f64, 0.0f64, -2.05f64), 2.0f64, 6usize)))
+    }
+    // the example in docs/lod.md
+    image := camera_of(2usize).image
+    c := geometry.vec3(8.0f64, 0.0f64, -4.5f64)
+    expect(choose(image, c, 4.35f64) == 6u32 && image_choose(image, c, 4.35f64) == 5u32 && two_step(image, c, 4.35f64) == 5u32)
+    expect(!same_error(1.0f64, 1.00001f64) && !same_error(infinity, 1.0f64) && !same_error(1.0f64, infinity) && !same_error(0.0f64 / 0.0f64, 1.0f64))
+}
+
+// A small sphere that the near plane cuts just inside an edge of the image,
+// and one just outside.
+func test_cuts_at_the_edges() {
+    for i in 0usize..shapes {
+        image := camera_of(i).image
+        right := image.width / 2.0f64 * near / image.camera.scale
+        up := image.height / 2.0f64 * near / image.camera.scale
+        for way in [geometry.vec3(1.0f64, 0.0f64, 0.0f64), geometry.vec3(0.0f64, 1.0f64, 0.0f64), geometry.vec3(-1.0f64, 0.0f64, 0.0f64), geometry.vec3(0.0f64, -1.0f64, 0.0f64)] {
+            edge := geometry.vec3(way.x * right, way.y * up, -near)
+            expect(errors_agree(i, edge.add(way.scale(0.0009f64)), 0.001f64) && errors_agree(i, edge.add(way.scale(0.0011f64)), 0.001f64))
+            expect(!math.is_finite(image_error(image, edge.add(way.scale(0.0009f64)), 0.001f64, 6usize)))
+            expect(math.is_finite(image_error(image, edge.add(way.scale(0.0011f64)), 0.001f64, 6usize)))
+        }
+    }
+}
+
+// The near plane is about to cut this sphere, so the slack allows any finer
+// level. Both updates must stay at the one before, not go on to the finest.
+func test_updates_stay() {
+    for i in 0usize..shapes {
+        image := camera_of(i).image
+        c := geometry.vec3(0.0f64, 0.0f64, -0.1115f64)
+        coarsest := choose(image, c, 0.01f64)
+        expect(coarsest < 5u32 && image_choose(image, c, 0.01f64) == coarsest)
+        for previous in 0u32..7u32 {
+            want := coarsest
+            if previous > want { want = previous }
+            expect(update(image, c, 0.01f64, previous, usual_slack) == want && image_update(image, c, 0.01f64, previous, usual_slack) == want)
+            expect(update(image, c, 0.01f64, previous, 0.0f64) == coarsest && image_update(image, c, 0.01f64, previous, 0.0f64) == coarsest)
+        }
+    }
+}
+
+func test_may_keep() {
+    errors := [8.0f64, 2.0f64, 0.45f64, 0.1f64, 0.03f64, 0.01f64, 0.002f64]
+    // level 2 is within the tolerance, but not by the slack
+    expect(may_keep(errors, 2usize, 1usize, 2usize) && may_keep(errors, 2usize, 3usize, 3usize))
+    expect(!may_keep(errors, 2usize, 1usize, 3usize) && !may_keep(errors, 2usize, 3usize, 2usize) && !may_keep(errors, 2usize, 3usize, 4usize))
+    // from far finer it goes back to level 3, or stays finer near a cut
+    expect(may_keep(errors, 2usize, 6usize, 3usize) && may_keep(errors, 2usize, 6usize, 6usize) && !may_keep(errors, 2usize, 6usize, 2usize))
+}
+
+func levels_of(chosen: usize, image_chosen: usize, stepped: usize, updated: usize, image_updated: usize) -> Levels {
+    return Levels { chosen: chosen, image_chosen: image_chosen, stepped: stepped, updated: updated, image_updated: image_updated, previous: 4usize, image_previous: 3usize }
+}
+
+func test_checks_refuse_wrong_levels() {
+    full := [9.0f64, 4.0f64, 2.0f64, 0.45f64, 0.1f64, 0.03f64, 0.01f64]
+    shown := [8.0f64, 2.0f64, 0.45f64, 0.1f64, 0.03f64, 0.01f64, 0.002f64]
+    // the levels before were 4 and 3, which the updates keep
+    expect(check_levels(full, shown, levels_of(3usize, 2usize, 3usize, 4usize, 3usize)))
+    expect(check_levels(full, shown, levels_of(3usize, 2usize, 2usize, 4usize, 3usize)))
+    expect(!check_levels(full, shown, levels_of(2usize, 2usize, 2usize, 4usize, 3usize)))  // choose too coarse
+    expect(!check_levels(full, shown, levels_of(4usize, 2usize, 3usize, 4usize, 3usize)))  // or too fine
+    expect(!check_levels(full, shown, levels_of(3usize, 1usize, 3usize, 4usize, 3usize)))  // image_choose too coarse
+    expect(!check_levels(full, shown, levels_of(3usize, 3usize, 3usize, 4usize, 3usize)))  // or too fine
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 1usize, 4usize, 3usize)))  // two steps too coarse
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 4usize, 4usize, 3usize)))  // or too fine
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 3usize, 3usize, 3usize)))  // update did not keep its level
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 3usize, 5usize, 3usize)))  // or took a finer one
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 3usize, 4usize, 2usize)))  // image_update did not
+    expect(!check_levels(full, shown, levels_of(3usize, 2usize, 3usize, 4usize, 4usize)))  // or took a finer one
+}
+
+// Real meshes stay within image_error where the outline crosses a side of the
+// image, and come near it.
+func test_meshes() {
+    for i in [0usize, 4usize, 5usize] {
+        image := camera_of(i).image
+        most := 0.0f64
+        for level in 1usize..4usize {
+            match make_mesh(level) {
+                Some(m) => {
+                    for c in [geometry.vec3(0.5f64, 0.0f64, -10.0f64), geometry.vec3(1.0f64, 2.5f64, -2.5f64), geometry.vec3(3.0f64, 1.0f64, -1.5f64)] {
+                        var points: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+                        for v in m.vertices.as_view() { points.push(to_point(c, 2.0f64, v.position)) }
+                        off := outline_error(image, c, 2.0f64, points.as_view(), m.indices.as_view())
+                        bound := image_error(image, c, 2.0f64, level)
+                        expect(off <= bound)  // 0 if no outline is in the image
+                        most = math.max(most, off / bound)
+                    }
+                }
+                None => expect(false)
+            }
+        }
+        expect(most > 0.4f64)
+    }
+}
+
+// Every pass comes once in a frame, and in two rounds of seven frames each
+// pass comes twice at each place.
+func test_turns() {
+    var at: [49]usize = zero()
+    for round in 0usize..2usize {
+        for f in 0usize..passes {
+            var seen: [7]bool = zero()
+            for place in 0usize..passes {
+                pass := turn(round, f, place)
+                expect(!seen[pass])
+                seen[pass] = true
+                at[pass * passes + place] = at[pass * passes + place] + 1usize
+            }
+        }
+    }
+    for n in at { expect(n == 2usize) }
+    // the other way around in the next round
+    expect(turn(0usize, 3usize, 1usize) == 4usize && turn(1usize, 3usize, 1usize) == 2usize)
+}
+
+func test_middle() {
+    odd := [5.0f64, -1.0f64, 9.0f64]
+    even := [4.0f64, 1.0f64, 9.0f64, 2.0f64]
+    expect(middle(odd) == Middle { median: 5.0f64, low: -1.0f64, high: 9.0f64 })
+    expect(middle(even) == Middle { median: 3.0f64, low: 1.0f64, high: 9.0f64 })
+}
+
+func small_survey(i: usize, spheres: view[]Instance, frames: usize) -> Survey {
+    camera := camera_of(i)
+    flight := make_flight(camera, frames)
+    match survey(spheres, camera, flight.as_view()) {
+        Some(s) => return s
+        None => trap_kind(explicit)
+    }
+}
+
+// The survey checks every sphere itself. Two of the totals are those that
+// ../flight_test.kern expects.
+func test_usual_flight() {
+    spheres := make_scene(few)
+    s := small_survey(2usize, spheres.as_view(), short)
+    expect(s.visible == 855u64)
+    expect(s.policies[0usize].drawn == 145800u64)
+    expect(s.policies[3usize].drawn == 149280u64)
+}
+
+// passes_agree tells whether the timed passes draw the same in both orders.
+func passes_agree(i: usize) -> bool {
+    spheres := make_scene(100usize)
+    s := small_survey(i, spheres.as_view(), 7usize)
+    camera := camera_of(i)
+    frames := make_flight(camera, 7usize)
+    var times: Times = new_times(7usize)
+    return s.visible > 0u64 && fly_round(0usize, spheres.as_view(), camera, frames.as_view(), s, times) && fly_round(1usize, spheres.as_view(), camera, frames.as_view(), s, times)
+}
+
+func test_wide_passes() { expect(passes_agree(0usize)) }
+
+func test_usual_passes() { expect(passes_agree(2usize)) }
+
+func test_portrait_passes() { expect(passes_agree(4usize) && passes_agree(5usize)) }
+
+// A pass that draws something else than the survey is noticed.
+func test_passes_must_agree() {
+    spheres := make_scene(20usize)
+    camera := camera_of(2usize)
+    frames := make_flight(camera, 4usize)
+    match survey(spheres.as_view(), camera, frames.as_view()) {
+        Some(s) => {
+            var times: Times = new_times(4usize)
+            other := s
+            other.policies[4usize].drawn = other.policies[4usize].drawn + 20u64
+            expect(!fly_round(0usize, spheres.as_view(), camera, frames.as_view(), other, times))
+        }
+        None => expect(false)
+    }
+}

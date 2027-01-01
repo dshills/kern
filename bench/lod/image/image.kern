@@ -1,0 +1,1055 @@
+// What the image functions of std/lod cost and save in the flight of
+// ../flight.kern, for images from very wide to portrait. README.md explains
+// the measurement.
+//
+//     image                            the full run
+//     image smoke                      a small one: answers, no times
+//     image INSTANCES FRAMES ROUNDS    another size; 0 rounds give no times
+//
+// Everything but the times is the same in every run. The checks cover every
+// visible sphere in every frame; a wrong answer prints an error and exits 1.
+module image
+import "std/frustum"
+import "std/geometry"
+import "std/icosphere"
+import "std/io"
+import "std/linalg"
+import "std/lod"
+import "std/math"
+import "std/rand"
+import "std/refine"
+import "std/scene"
+import "std/sort"
+import "std/str"
+
+const near: f64 = 0.1f64
+const far: f64 = 250.0f64
+const tolerance: f64 = 0.5f64  // pixels
+const usual_slack: f64 = 0.2f64
+const levels: usize = 7usize  // 0 to 6
+const top: u32 = 6u32
+const hidden: u8 = 255u8
+const infinity: f64 = 1.0f64 / 0.0f64
+
+func limits() -> lod.Limits { return lod.Limits { tolerance: tolerance, least: 0u32, most: top } }
+
+// triangles is how many a level has.
+func triangles(level: usize) -> u64 { return 20u64 << u32(2usize * level) }
+
+// ---- the images ----
+
+// Shape is the size of an image in pixels, and its vertical field of view.
+struct Shape { width: f64; height: f64; degrees: f64 }
+
+const shapes: usize = 6usize
+
+// The first five have the same focal length, so a sphere has the same size in
+// pixels in all of them. The fifth is the third one turned on its side: its
+// 60 degrees are from left to right. The last one keeps 60 degrees from top to
+// bottom, as most engines do, and so shows a narrow view at a larger scale.
+func shape(i: usize) -> Shape {
+    all := [Shape { width: 3840.0f64, height: 1080.0f64, degrees: 60.0f64 }, Shape { width: 2560.0f64, height: 1080.0f64, degrees: 60.0f64 }, Shape { width: 1920.0f64, height: 1080.0f64, degrees: 60.0f64 }, Shape { width: 1080.0f64, height: 1080.0f64, degrees: 60.0f64 }, Shape { width: 1080.0f64, height: 1920.0f64, degrees: 91.4928445196772f64 }, Shape { width: 1080.0f64, height: 1920.0f64, degrees: 60.0f64 }]
+    return all[i]
+}
+
+// ---- the flight: the same numbers as in ../flight.kern ----
+
+struct Instance { center: geometry.Vec3; radius: f64 }
+
+// unit is a number in 0..1, without 1.
+func unit(r: edit[rand.Rng]) -> f64 { return f64(r.next_u64() >> 11u32) / 9007199254740992.0f64 }
+
+func spread(r: edit[rand.Rng], half: f64) -> f64 { return (unit(r) * 2.0f64 - 1.0f64) * half }
+
+// make_scene fills a box of 200 x 60 x 160 units. Radii go from 0.05 to 6, and
+// the number of spheres above a radius falls as one over it: half are below
+// 0.1 and one in 120 is above 3. Only + - * / are used, so that every machine
+// gets the same scene.
+func make_scene(n: usize) -> Vec[Instance] {
+    var r: rand.Rng = rand.Rng.seeded(2027u64)
+    var scene: Vec[Instance] = Vec[Instance].new()
+    for i in 0usize..n {
+        x := spread(r, 100.0f64)
+        y := spread(r, 30.0f64)
+        z := spread(r, 80.0f64)
+        scene.push(Instance { center: geometry.vec3(x, y, z), radius: 0.3f64 / (6.0f64 - unit(r) * 5.95f64) })
+    }
+    return scene
+}
+
+struct Frame { view_matrix: linalg.Mat4; frustum: frustum.Frustum }
+
+// Camera is what all frames of one image share.
+struct Camera { projection: linalg.Mat4; image: lod.Image }
+
+func make_camera(s: Shape) -> Option[Camera] {
+    match linalg.Mat4.perspective_zo(linalg.radians(s.degrees), s.width / s.height, near, far) {
+        Ok(p) => {
+            lens := lod.perspective(p.m[5usize] * s.height / 2.0f64, near)
+            return Some(Camera { projection: p, image: lod.Image { camera: lens, width: s.width, height: s.height } })
+        }
+        Err(e) => return None
+    }
+}
+
+// place is where the camera is at angle t of its lap.
+func place(t: f64) -> geometry.Vec3 {
+    once := linalg.sin_cos(t)
+    return geometry.vec3(75.0f64 * once.sin, 15.0f64 * linalg.sin_cos(3.0f64 * t).sin, 55.0f64 * once.cos)
+}
+
+func make_frame(camera: Camera, t: f64) -> Option[Frame] {
+    match linalg.Mat4.look_at(place(t), place(t + 0.4f64), geometry.vec3(0.0f64, 1.0f64, 0.0f64)) {
+        Ok(m) => {
+            match frustum.Frustum.from_matrix_webgpu(camera.projection.mul(m)) {
+                Ok(f) => return Some(Frame { view_matrix: m, frustum: f })
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// make_flight returns n frames of the smooth lap, or fewer if a matrix was
+// refused.
+func make_flight(camera: Camera, n: usize) -> Vec[Frame] {
+    var frames: Vec[Frame] = Vec[Frame].new()
+    for i in 0usize..n {
+        match make_frame(camera, 6.283185307179586f64 * f64(i) / f64(n)) {
+            Some(f) => frames.push(f)
+            None => return frames
+        }
+    }
+    return frames
+}
+
+// ---- the passes that are timed ----
+
+// Each pass writes the level of every instance, or hidden, and returns how
+// many there are of each level: what a renderer needs for its batches. They
+// differ only in how they get a level.
+
+func choose(image: lod.Image, c: geometry.Vec3, r: f64) -> u32 {
+    match lod.choose(image.camera, c, r, limits()) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func image_choose(image: lod.Image, c: geometry.Vec3, r: f64) -> u32 {
+    match lod.image_choose(image, c, r, limits()) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func update(image: lod.Image, c: geometry.Vec3, r: f64, previous: u32, slack: f64) -> u32 {
+    match lod.update(image.camera, c, r, limits(), previous, slack) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func image_update(image: lod.Image, c: geometry.Vec3, r: f64, previous: u32, slack: f64) -> u32 {
+    match lod.image_update(image, c, r, limits(), previous, slack) {
+        Ok(level) => return level
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+const fine: u32 = 4u32
+
+// two_step asks for the image only if choose wants a fine level. Coarser
+// levels are within the tolerance already, and have few triangles to save.
+func two_step(image: lod.Image, c: geometry.Vec3, r: f64) -> u32 {
+    level := choose(image, c, r)
+    if level < fine { return level }
+    return image_choose(image, c, r)
+}
+
+func cull_fixed(scene: view[]Instance, frame: view[Frame], level: usize, shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            shown[i] = u8(level)
+            counts[level] = counts[level] + 1u32
+        }
+    }
+    return counts
+}
+
+func cull_choose(scene: view[]Instance, image: lod.Image, frame: view[Frame], shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := choose(image, frame.view_matrix.transform_point(s.center), s.radius)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+func cull_image_choose(scene: view[]Instance, image: lod.Image, frame: view[Frame], shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := image_choose(image, frame.view_matrix.transform_point(s.center), s.radius)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+func cull_two_step(scene: view[]Instance, image: lod.Image, frame: view[Frame], shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := two_step(image, frame.view_matrix.transform_point(s.center), s.radius)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+// The passes that update also keep each sphere's last level in held. A hidden
+// sphere keeps the one it had.
+
+func cull_update(scene: view[]Instance, image: lod.Image, frame: view[Frame], held: edit[]u8, shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := update(image, frame.view_matrix.transform_point(s.center), s.radius, u32(held[i]), usual_slack)
+            held[i] = u8(level)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+func cull_image_update(scene: view[]Instance, image: lod.Image, frame: view[Frame], held: edit[]u8, shown: edit[]u8) -> [7]u32 {
+    var counts: [7]u32 = zero()
+    for i in 0usize..len(scene) {
+        s := scene[i]
+        shown[i] = hidden
+        if frame.frustum.intersects_sphere(frustum.sphere(s.center, s.radius)) {
+            level := image_update(image, frame.view_matrix.transform_point(s.center), s.radius, u32(held[i]), usual_slack)
+            held[i] = u8(level)
+            shown[i] = u8(level)
+            counts[usize(level)] = counts[usize(level)] + 1u32
+        }
+    }
+    return counts
+}
+
+func sum_triangles(counts: [7]u32) -> u64 {
+    sum := 0u64
+    for level in 0usize..levels { sum = sum + u64(counts[level]) * triangles(level) }
+    return sum
+}
+
+func sum_instances(counts: [7]u32) -> u64 {
+    sum := 0u64
+    for level in 0usize..levels { sum = sum + u64(counts[level]) }
+    return sum
+}
+
+// ---- checks that share no code with the library ----
+
+// planes is the least distance by which a sphere reaches into the view, over
+// the six planes: below 0 it is outside one of them. c is in view space.
+func planes(image: lod.Image, c: geometry.Vec3, r: f64) -> f64 {
+    across := image.width / 2.0f64 / image.camera.scale
+    up := image.height / 2.0f64 / image.camera.scale
+    z := -c.z
+    side := (z * across - math.abs(c.x)) / sqrt(1.0f64 + across * across)
+    rise := (z * up - math.abs(c.y)) / sqrt(1.0f64 + up * up)
+    return math.min(math.min(side, rise), math.min(z - near, far - z)) + r
+}
+
+func cut(c: geometry.Vec3, r: f64) -> bool { return -c.z - r <= near && -c.z + r > near }
+
+// window is how far a sphere's surface is from the part of the near plane that
+// the image shows. If it is below 0, a cut may be visible.
+func window(image: lod.Image, c: geometry.Vec3, r: f64) -> f64 {
+    half_x := image.width / 2.0f64 * near / image.camera.scale
+    half_y := image.height / 2.0f64 * near / image.camera.scale
+    x := math.clamp(c.x, -half_x, half_x)
+    y := math.clamp(c.y, -half_y, half_y)
+    return geometry.vec3(c.x - x, c.y - y, c.z + near).length() - r
+}
+
+const quarter: f64 = 1.5707963267948966f64
+
+// Angles are those that docs/lod.md speaks of, which the library avoids: from
+// the view's axis to the center, the angular radius, and from the axis to
+// a corner of the image.
+struct Angles { middle: f64; radius: f64; corner: f64 }
+
+func angles_of(image: lod.Image, c: geometry.Vec3, r: f64) -> Angles {
+    d := c.length()
+    return Angles {
+        middle: linalg.atan2_f64(sqrt(c.x * c.x + c.y * c.y), -c.z),
+        radius: linalg.atan2_f64(r, sqrt(math.max(0.0f64, (d - r) * (d + r)))),
+        corner: linalg.atan2_f64(sqrt(image.width * image.width + image.height * image.height) / 2.0f64, image.camera.scale),
+    }
+}
+
+// Errors are lod.error and lod.image_error.
+struct Errors { full: f64; shown: f64 }
+
+// by_angles works out both for a sphere that reaches beyond the near plane.
+func by_angles(image: lod.Image, c: geometry.Vec3, r: f64, angles: Angles, level: usize) -> Errors {
+    d := c.length()
+    if d <= r { return Errors { full: infinity, shown: infinity } }
+    inner := r * (1.0f64 - 0.3f64 / f64(1u64 << u32(2usize * level)) - 1.0f64 / 8388608.0f64)
+    b := linalg.atan2_f64(inner, sqrt((d - inner) * (d + inner)))
+    off := angles.radius - b
+    focal_part := image.camera.scale * linalg.sin_cos(off).sin
+    whole := between(focal_part, angles.middle + angles.radius, angles.middle + b)
+    is_cut := cut(c, r)
+    full := whole
+    if is_cut { full = infinity }
+    if is_cut && window(image, c, r) <= 0.0f64 { return Errors { full: full, shown: infinity } }
+    if angles.middle + b <= angles.corner { return Errors { full: full, shown: whole } }
+    // an edge that is not in the image counts as just outside it
+    if angles.corner + off >= quarter { return Errors { full: full, shown: full } }
+    return Errors { full: full, shown: between(focal_part, math.min(angles.middle + angles.radius, angles.corner + off), angles.corner) }
+}
+
+// between is the distance in the image between two angles from the axis.
+func between(focal_part: f64, larger: f64, smaller: f64) -> f64 {
+    if larger >= quarter { return infinity }
+    return focal_part / (linalg.sin_cos(larger).cos * linalg.sin_cos(smaller).cos)
+}
+
+func same_error(got: f64, want: f64) -> bool {
+    if !math.is_finite(want) { return !math.is_finite(got) }
+    return math.abs(got - want) <= 0.000001f64 * (1.0f64 + want)
+}
+
+// full_error and image_error are the library's, or NaN where it fails; that
+// makes a check fail.
+func full_error(image: lod.Image, c: geometry.Vec3, r: f64, level: usize) -> f64 {
+    match lod.error(image.camera, c, r, u32(level)) {
+        Ok(e) => return e
+        Err(e) => return 0.0f64 / 0.0f64
+    }
+}
+
+func image_error(image: lod.Image, c: geometry.Vec3, r: f64, level: usize) -> f64 {
+    match lod.image_error(image, c, r, u32(level)) {
+        Ok(e) => return e
+        Err(e) => return 0.0f64 / 0.0f64
+    }
+}
+
+// is_coarsest tells whether level is the coarsest one within the tolerance, or
+// the finest there is if none is. A NaN is never right.
+func is_coarsest(errors: view[]f64, level: usize) -> bool {
+    for coarser in 0usize..level { if !(errors[coarser] > tolerance) { return false } }
+    return level < levels && (errors[level] <= tolerance || level == levels - 1usize && errors[level] > tolerance)
+}
+
+// Levels are what the rules give one sphere. previous and image_previous are
+// what the updates got.
+struct Levels { chosen: usize; image_chosen: usize; stepped: usize; updated: usize; image_updated: usize; previous: usize; image_previous: usize }
+
+// may_keep tells whether an update may give a sphere this level. It takes the
+// coarsest good one if that is not coarser than the level before. Otherwise it
+// may keep the one before, and must not go below the level that is good enough
+// for the tolerance less the slack. How much finer it stays near a cut is left
+// to the tests.
+func may_keep(errors: view[]f64, coarsest: usize, previous: usize, level: usize) -> bool {
+    if previous <= coarsest { return level == coarsest }
+    held := coarsest
+    while held < levels - 1usize && errors[held] > tolerance * (1.0f64 - usual_slack) { held = held + 1usize }
+    if previous < held { held = previous }
+    return level >= held && level <= previous
+}
+
+func check_levels(full: view[]f64, shown: view[]f64, l: Levels) -> bool {
+    if !is_coarsest(full, l.chosen) || !is_coarsest(shown, l.image_chosen) { return false }
+    if l.image_chosen > l.chosen || l.image_updated > l.updated { return false }
+    // within the tolerance if any level is, and no finer than choose
+    if l.stepped < l.image_chosen || l.stepped > l.chosen { return false }
+    return may_keep(full, l.chosen, l.previous, l.updated) && may_keep(shown, l.image_chosen, l.image_previous, l.image_updated)
+}
+
+// ---- real meshes, as in ../close, but with all three edges of a triangle ----
+
+// Mesh is a level, for radius 1.
+struct Mesh nocopy { vertices: Vec[scene.Vertex]; indices: Vec[u32] }
+
+func make_mesh(level: usize) -> Option[Mesh] {
+    match icosphere.measure(u32(level)) {
+        Ok(size) => {
+            blank := scene.vertex(scene.uniform(0.0f32), scene.uniform(0.0f32))
+            var vertices: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var indices: Vec[u32] = Vec[u32].new()
+            var coarse: Vec[scene.Vertex] = Vec[scene.Vertex].new()
+            var coarse_indices: Vec[u32] = Vec[u32].new()
+            var work: Vec[refine.Side] = Vec[refine.Side].new()
+            for i in 0usize..size.vertices { vertices.push(blank) }
+            for i in 0usize..size.indices { indices.push(0u32) }
+            for i in 0usize..size.coarse_vertices { coarse.push(blank) }
+            for i in 0usize..size.coarse_indices {
+                coarse_indices.push(0u32)
+                work.push(refine.Side { a: 0u32, b: 0u32, corner: 0u32 })
+            }
+            match icosphere.build(u32(level), 1.0f32, vertices.as_edit(), indices.as_edit(), coarse.as_edit(), coarse_indices.as_edit(), work.as_edit()) {
+                Ok(made) => return Some(Mesh { vertices: vertices, indices: indices })
+                Err(e) => return None
+            }
+        }
+        Err(e) => return None
+    }
+}
+
+// to_point gives view space, but with the distance along the axis for z.
+func to_point(c: geometry.Vec3, r: f64, p: scene.Vec3) -> geometry.Vec3 {
+    return geometry.vec3(c.x + r * f64(p.x), c.y + r * f64(p.y), -(c.z + r * f64(p.z)))
+}
+
+// in_image tells whether a point, with its distance for z, is in the image.
+func in_image(image: lod.Image, p: geometry.Vec3) -> bool {
+    return p.z > 0.0f64 && math.abs(p.x) * image.camera.scale <= p.z * image.width / 2.0f64 && math.abs(p.y) * image.camera.scale <= p.z * image.height / 2.0f64
+}
+
+const outline_samples: usize = 32usize
+
+// outline_error is how far the outline of a mesh is from the true one, without
+// the rounding to pixels: the most over those of 32 directions around the
+// center in which the true outline is in the image. points are the vertices.
+//
+// A plane through the eye and the center cuts the true outline at the angle a
+// from the center, and the mesh's where the edges that cross the plane reach
+// the farthest from it.
+func outline_error(image: lod.Image, center: geometry.Vec3, radius: f64, points: view[]geometry.Vec3, indices: view[]u32) -> f64 {
+    distance := center.length()
+    if distance <= radius { return 0.0f64 }
+    axis := geometry.vec3(center.x, center.y, -center.z).over(distance)
+    tangent := sqrt((distance - radius) * (distance + radius))
+    u := axis.cross(geometry.vec3(0.0f64, 1.0f64, 0.0f64))
+    if math.abs(axis.y) > 0.9f64 { u = axis.cross(geometry.vec3(1.0f64, 0.0f64, 0.0f64)) }
+    u = u.over(u.length())
+    v := axis.cross(u)
+    worst := 0.0f64
+    for i in 0usize..outline_samples {
+        turn := linalg.sin_cos(6.283185307179586f64 * (f64(i) + 0.5f64) / f64(outline_samples))
+        w := u.scale(turn.cos).add(v.scale(turn.sin))
+        edge := axis.scale(tangent / distance).add(w.scale(radius / distance))
+        // not in the image, or before the near plane
+        if !in_image(image, edge) || edge.z * tangent < near { continue }
+        normal := axis.cross(w)
+        best := -infinity  // the tangent of the angle from the center
+        for t in 0usize..len(indices) / 3usize {
+            p := points[usize(indices[3usize * t])]
+            q := points[usize(indices[3usize * t + 1usize])]
+            r := points[usize(indices[3usize * t + 2usize])]
+            sp := normal.dot(p)
+            sq := normal.dot(q)
+            sr := normal.dot(r)
+            if (sp < 0.0f64) == (sq < 0.0f64) && (sq < 0.0f64) == (sr < 0.0f64) { continue }
+            if (sp < 0.0f64) != (sq < 0.0f64) { best = math.max(best, slope(p, q, sp / (sp - sq), axis, w)) }
+            if (sq < 0.0f64) != (sr < 0.0f64) { best = math.max(best, slope(q, r, sq / (sq - sr), axis, w)) }
+            if (sr < 0.0f64) != (sp < 0.0f64) { best = math.max(best, slope(r, p, sr / (sr - sp), axis, w)) }
+        }
+        reached := axis.add(w.scale(best))
+        if reached.z <= 0.0f64 { return infinity }
+        worst = math.max(worst, image.camera.scale * linalg.vec2(edge.x / edge.z - reached.x / reached.z, edge.y / edge.z - reached.y / reached.z).length())
+    }
+    return worst
+}
+
+// slope is the tangent of the angle from the axis to a point on an edge.
+func slope(p: geometry.Vec3, q: geometry.Vec3, part: f64, axis: geometry.Vec3, w: geometry.Vec3) -> f64 {
+    at := p.add(q.subtract(p).scale(part))
+    return at.dot(w) / at.dot(axis)
+}
+
+// ---- survey: triangles, errors and checks ----
+
+const policies: usize = 5usize  // choose, image_choose, two_step, update, image_update
+
+// Policy counts triangles. close has those of the close spheres only: the ones
+// that lod.error finds not good enough at the finest level.
+struct Policy { drawn: u64; worst: u64; frame: u64; close: u64 }
+
+struct Survey {
+    frames: u64
+    visible: u64
+    close: u64
+    cut: u64
+    holes: u64  // spheres whose cut may be visible, so that there is no bound
+    over: u64  // spheres for which image_error is above the tolerance at the finest level
+    coarser: u64  // spheres that image_choose gives a coarser level than choose
+    fine: u64  // spheres that choose gives level 4 or more
+    policies: [5]Policy
+    largest: f64  // the largest finite image_error at the level of image_choose
+    measured: f64  // the largest error of a mesh that was drawn coarser
+}
+
+func wrong(why: view[]u8, frame: usize, instance: usize) -> bool {
+    print_str("error: ")
+    print_str(why)
+    print_str(", frame ")
+    print_u64(u64(frame))
+    print_str(" instance ")
+    print_u64(u64(instance))
+    println()
+    return false
+}
+
+// survey checks each visible sphere in each frame, and measures the real mesh
+// of each one that gets a coarser level than choose gives.
+func survey(scene: view[]Instance, camera: Camera, frames: view[]Frame) -> Option[Survey] {
+    image := camera.image
+    var meshes: Vec[Mesh] = Vec[Mesh].new()  // levels from 0, made when needed
+    var all: Survey = zero()
+    all.frames = u64(len(frames))
+    var held: Vec[usize] = Vec[usize].new()
+    var image_held: Vec[usize] = Vec[usize].new()
+    for i in 0usize..len(scene) {
+        held.push(0usize)
+        image_held.push(0usize)
+    }
+    var points: Vec[geometry.Vec3] = Vec[geometry.Vec3].new()
+    var full: [7]f64 = zero()
+    var shown: [7]f64 = zero()
+    for f in 0usize..len(frames) {
+        for i in 0usize..len(scene) {
+            r := scene[i].radius
+            c := frames[f].view_matrix.transform_point(scene[i].center)
+            seen := frames[f].frustum.intersects_sphere(frustum.sphere(scene[i].center, r))
+            reach := planes(image, c, r)
+            if math.abs(reach) > 0.000000001f64 && seen != (reach > 0.0f64) {
+                wrong("culling differs", f, i)
+                return None
+            }
+            if !seen { continue }
+
+            is_cut := cut(c, r)
+            // where the cut is about to show, rounding decides
+            sure := !is_cut || math.abs(window(image, c, r)) > 0.000000001f64
+            angles := angles_of(image, c, r)
+            for level in 0usize..levels {
+                full[level] = full_error(image, c, r, level)
+                shown[level] = image_error(image, c, r, level)
+                want := by_angles(image, c, r, angles, level)
+                if !same_error(full[level], want.full) || sure && !same_error(shown[level], want.shown) || !(shown[level] <= full[level]) {
+                    wrong("the error differs", f, i)
+                    return None
+                }
+            }
+            previous := held.as_view()[i]
+            image_previous := image_held.as_view()[i]
+            l := Levels {
+                chosen: usize(choose(image, c, r)),
+                image_chosen: usize(image_choose(image, c, r)),
+                stepped: usize(two_step(image, c, r)),
+                updated: usize(update(image, c, r, u32(previous), usual_slack)),
+                image_updated: usize(image_update(image, c, r, u32(image_previous), usual_slack)),
+                previous: previous,
+                image_previous: image_previous,
+            }
+            if !check_levels(full, shown, l) {
+                wrong("a wrong level", f, i)
+                return None
+            }
+            held.as_edit()[i] = l.updated
+            image_held.as_edit()[i] = l.image_updated
+
+            all.visible = all.visible + 1u64
+            is_close := full[levels - 1usize] > tolerance
+            if is_close { all.close = all.close + 1u64 }
+            if is_cut { all.cut = all.cut + 1u64 }
+            if l.chosen >= usize(fine) { all.fine = all.fine + 1u64 }
+            if shown[levels - 1usize] > tolerance { all.over = all.over + 1u64 }
+            if math.is_finite(shown[l.image_chosen]) { all.largest = math.max(all.largest, shown[l.image_chosen]) } else { all.holes = all.holes + 1u64 }
+            given := [l.chosen, l.image_chosen, l.stepped, l.updated, l.image_updated]
+            for p in 0usize..policies {
+                n := triangles(given[p])
+                all.policies[p].frame = all.policies[p].frame + n
+                if is_close { all.policies[p].close = all.policies[p].close + n }
+            }
+            if l.image_chosen < l.chosen {
+                all.coarser = all.coarser + 1u64
+                while meshes.len() <= l.image_chosen {
+                    match make_mesh(meshes.len()) {
+                        Some(m) => meshes.push(m)
+                        None => {
+                            wrong("no mesh", f, i)
+                            return None
+                        }
+                    }
+                }
+                points.clear()
+                for v in meshes.as_view()[l.image_chosen].vertices.as_view() { points.push(to_point(c, r, v.position)) }
+                off := outline_error(image, c, r, points.as_view(), meshes.as_view()[l.image_chosen].indices.as_view())
+                if !(off <= shown[l.image_chosen] + 0.000001f64) {
+                    wrong("a mesh is off by more than its bound", f, i)
+                    return None
+                }
+                all.measured = math.max(all.measured, off)
+            }
+        }
+        for p in 0usize..policies {
+            all.policies[p].drawn = all.policies[p].drawn + all.policies[p].frame
+            all.policies[p].worst = most_of(all.policies[p].worst, all.policies[p].frame)
+            all.policies[p].frame = 0u64
+        }
+    }
+    return Some(all)
+}
+
+func most_of(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+// ---- timing ----
+
+const passes: usize = 7usize  // cull only, the five policies, and choose again
+
+func run_pass(pass: usize, scene: view[]Instance, image: lod.Image, frame: view[Frame], held: edit[]u8, image_held: edit[]u8, shown: edit[]u8) -> [7]u32 {
+    if pass == 0usize { return cull_fixed(scene, frame, 4usize, shown) }
+    if pass == 1usize { return cull_choose(scene, image, frame, shown) }
+    if pass == 2usize { return cull_image_choose(scene, image, frame, shown) }
+    if pass == 3usize { return cull_two_step(scene, image, frame, shown) }
+    if pass == 4usize { return cull_update(scene, image, frame, held, shown) }
+    if pass == 5usize { return cull_image_update(scene, image, frame, image_held, shown) }
+    return cull_choose(scene, image, frame, shown)
+}
+
+// Pair compares pass b with pass a, which do the same job.
+struct Pair { a: usize; b: usize }
+
+const pairs: usize = 4usize
+
+func pair(i: usize) -> Pair {
+    all := [Pair { a: 1usize, b: 2usize }, Pair { a: 1usize, b: 3usize }, Pair { a: 4usize, b: 5usize }, Pair { a: 1usize, b: 6usize }]
+    return all[i]
+}
+
+// Times is what was measured for one image. fastest has the least time of each
+// frame over all rounds, one pass after the other. ratios and extras have one
+// number a round for each pair, one pair after the other.
+struct Times nocopy {
+    fastest: Vec[u64]
+    ratios: [4]Vec[f64]
+    extras: [4]Vec[f64]
+}
+
+func less(a: f64, b: f64) -> bool { return a < b }
+
+// Middle is the median of some numbers, and the smallest and largest.
+struct Middle { median: f64; low: f64; high: f64 }
+
+func middle(xs: view[]f64) -> Middle {
+    var sorted: Vec[f64] = Vec[f64].new()
+    for x in xs { sorted.push(x) }
+    sort.by(sorted.as_edit(), less)
+    n := sorted.len()
+    m := (sorted.as_view()[(n - 1usize) / 2usize] + sorted.as_view()[n / 2usize]) / 2.0f64
+    return Middle { median: m, low: sorted.as_view()[0usize], high: sorted.as_view()[n - 1usize] }
+}
+
+// matches tells whether shown has the levels that counts says.
+func matches(shown: view[]u8, counts: [7]u32) -> bool {
+    var again: [7]u32 = zero()
+    for level in shown {
+        if level == hidden { continue }
+        if usize(level) >= levels { return false }
+        again[usize(level)] = again[usize(level)] + 1u32
+    }
+    for level in 0usize..levels { if again[level] != counts[level] { return false } }
+    return true
+}
+
+// turn is which pass comes at a place in a frame. Each frame starts with
+// another pass, and every other round goes the other way around, so that no
+// pass always follows the same one.
+func turn(round: usize, f: usize, place: usize) -> usize {
+    start := (round / 2usize + f) % passes
+    if round % 2usize == 0usize { return (start + place) % passes }
+    return (start + passes - place) % passes
+}
+
+// fly_round times all passes on each frame, one right after the other, and
+// adds the round to times. Each answer is checked outside the clock: the
+// levels against the counts, and the totals against the survey.
+func fly_round(round: usize, scene: view[]Instance, camera: Camera, frames: view[]Frame, s: Survey, times: edit[Times]) -> bool {
+    var held: Vec[u8] = Vec[u8].new()
+    var image_held: Vec[u8] = Vec[u8].new()
+    var shown: Vec[u8] = Vec[u8].new()
+    for i in 0usize..len(scene) {
+        held.push(0u8)
+        image_held.push(0u8)
+        shown.push(hidden)
+    }
+    var ratios: [4]Vec[f64] = [Vec[f64].new(), Vec[f64].new(), Vec[f64].new(), Vec[f64].new()]
+    var extras: [4]Vec[f64] = [Vec[f64].new(), Vec[f64].new(), Vec[f64].new(), Vec[f64].new()]
+    var drawn: [7]u64 = zero()
+    for f in 0usize..len(frames) {
+        var spent: [7]u64 = zero()
+        visible := 0u64
+        for place in 0usize..passes {
+            pass := turn(round, f, place)
+            begun := now_ns()
+            counts := run_pass(pass, scene, camera.image, frames[f], held.as_edit(), image_held.as_edit(), shown.as_edit())
+            spent[pass] = now_ns() - begun
+            if !matches(shown.as_view(), counts) { return wrong("a timed pass miscounted", f, pass) }
+            drawn[pass] = drawn[pass] + sum_triangles(counts)
+            visible = sum_instances(counts)
+            at := pass * len(frames) + f
+            if spent[pass] < times.fastest.as_view()[at] { times.fastest.as_edit()[at] = spent[pass] }
+        }
+        for i in 0usize..pairs {
+            a := f64(spent[pair(i).a])
+            b := f64(spent[pair(i).b])
+            if a > 0.0f64 { ratios[i].push(b / a) }
+            if visible > 0u64 { extras[i].push((b - a) / f64(visible)) }
+        }
+    }
+    for pass in 1usize..passes {
+        want := s.policies[0usize].drawn
+        if pass < 6usize { want = s.policies[pass - 1usize].drawn }
+        if drawn[pass] != want { return wrong("a timed pass and the survey differ", round, pass) }
+    }
+    for i in 0usize..pairs {
+        if ratios[i].len() == 0usize || extras[i].len() == 0usize { return wrong("nothing was timed", round, i) }
+        times.ratios[i].push(middle(ratios[i].as_view()).median)
+        times.extras[i].push(middle(extras[i].as_view()).median)
+    }
+    return true
+}
+
+func new_times(frames: usize) -> Times {
+    var fastest: Vec[u64] = Vec[u64].new()
+    for i in 0usize..passes * frames { fastest.push(18446744073709551615u64) }
+    return Times {
+        fastest: fastest,
+        ratios: [Vec[f64].new(), Vec[f64].new(), Vec[f64].new(), Vec[f64].new()],
+        extras: [Vec[f64].new(), Vec[f64].new(), Vec[f64].new(), Vec[f64].new()],
+    }
+}
+
+// fastest is the sum over the frames of the least time of a pass, in ns a frame.
+func fastest(t: view[Times], pass: usize, frames: usize) -> f64 {
+    sum := 0u64
+    for f in 0usize..frames { sum = sum + t.fastest.as_view()[pass * frames + f] }
+    return f64(sum) / f64(frames)
+}
+
+// ---- tables ----
+
+func commas(n: u64) {
+    if n < 1000u64 {
+        print_u64(n)
+        return
+    }
+    commas(n / 1000u64)
+    rest := n % 1000u64
+    print_str(",")
+    if rest < 100u64 { print_str("0") }
+    if rest < 10u64 { print_str("0") }
+    print_u64(rest)
+}
+
+// fixed prints x, which is not negative, with that many decimals.
+func fixed(x: f64, decimals: u32) {
+    if !math.is_finite(x) {
+        print_str("∞")
+        return
+    }
+    one := 1u64
+    for i in 0u32..decimals { one = one * 10u64 }
+    scaled := u64(math.round(x * f64(one)))
+    commas(scaled / one)
+    if decimals == 0u32 { return }
+    print_str(".")
+    rest := scaled % one
+    place := one / 10u64
+    while place > 0u64 {
+        print_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+func cell() { print_str(" | ") }
+
+func row_end() {
+    print_str(" |")
+    println()
+}
+
+func line(s: view[]u8) {
+    print_str(s)
+    println()
+}
+
+func ratio(a: u64, b: u64) -> f64 {
+    if b == 0u64 { return 0.0f64 }
+    return f64(a) / f64(b)
+}
+
+// signed is fixed for a number that may be negative.
+func signed(x: f64, decimals: u32) {
+    if x < 0.0f64 { print_str("−") } else { print_str("+") }
+    fixed(math.abs(x), decimals)
+}
+
+func shape_name(i: usize) {
+    s := shape(i)
+    print_str("| ")
+    print_u64(u64(s.width))
+    print_str(" × ")
+    print_u64(u64(s.height))
+    print_str(", ")
+    fixed(s.degrees, 0u32)
+    print_str("°")
+}
+
+// saved prints by how many percent b is less than a.
+func saved(a: u64, b: u64) {
+    fixed(100.0f64 * ratio(a - b, a), 1u32)
+    print_str("%")
+}
+
+func print_triangles(all: view[]Survey) {
+    line("| Image | Visible | `choose` | `image_choose` | Fewer | `update` | `image_update` | Fewer |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..shapes {
+        s := all[i]
+        shape_name(i)
+        cell()
+        fixed(ratio(s.visible, s.frames), 0u32)
+        for p in [0usize, 1usize, 3usize, 4usize] {
+            cell()
+            fixed(ratio(s.policies[p].drawn, s.frames), 0u32)
+            if p == 1usize || p == 4usize {
+                before := 0usize
+                if p == 4usize { before = 3usize }
+                cell()
+                saved(s.policies[before].drawn, s.policies[p].drawn)
+            }
+        }
+        row_end()
+    }
+    println()
+    line("| Image | Most in a frame: `choose` | `image_choose` | `update` | `image_update` | For close spheres: `choose` | `image_choose` | Two steps, in all |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..shapes {
+        s := all[i]
+        shape_name(i)
+        for p in [0usize, 1usize, 3usize, 4usize] {
+            cell()
+            commas(s.policies[p].worst)
+        }
+        for p in [0usize, 1usize] {
+            cell()
+            fixed(ratio(s.policies[p].close, s.frames), 0u32)
+        }
+        cell()
+        fixed(ratio(s.policies[2usize].drawn, s.frames), 0u32)
+        row_end()
+    }
+    println()
+    line("| Image | Visible, all frames | Level 4 and up | Close | Cut | Cut may be visible | Above 0.5 px | Largest `image_error` | Coarser than `choose` | Largest measured |")
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..shapes {
+        s := all[i]
+        shape_name(i)
+        for n in [s.visible, s.fine, s.close, s.cut, s.holes, s.over] {
+            cell()
+            commas(n)
+        }
+        cell()
+        fixed(s.largest, 3u32)
+        print_str(" px")
+        cell()
+        commas(s.coarser)
+        cell()
+        fixed(s.measured, 3u32)
+        print_str(" px")
+        row_end()
+    }
+    println()
+}
+
+func print_pass(p: usize) {
+    if p == 0usize { print_str("cull only") }
+    if p == 1usize { print_str("`choose`") }
+    if p == 2usize { print_str("`image_choose`") }
+    if p == 3usize { print_str("two steps") }
+    if p == 4usize { print_str("`update`") }
+    if p == 5usize { print_str("`image_update`") }
+    if p == 6usize { print_str("`choose` again") }
+}
+
+func print_range(m: Middle, decimals: u32) {
+    signed(m.median, decimals)
+    print_str(" (")
+    signed(m.low, decimals)
+    print_str(" to ")
+    signed(m.high, decimals)
+    print_str(")")
+}
+
+func print_times(times: view[]Times, frames: usize) {
+    print_str("| Image")
+    for pass in 0usize..passes {
+        cell()
+        print_pass(pass)
+    }
+    row_end()
+    line("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for i in 0usize..shapes {
+        shape_name(i)
+        for pass in 0usize..passes {
+            cell()
+            fixed(fastest(times[i], pass, frames) / 1000.0f64, 1u32)
+            print_str(" µs")
+        }
+        row_end()
+    }
+    println()
+    line("| Image | Pass | Instead of | Whole pass | Added per visible sphere |")
+    line("| --- | --- | --- | ---: | ---: |")
+    for i in 0usize..shapes {
+        for k in 0usize..pairs {
+            shape_name(i)
+            cell()
+            print_pass(pair(k).b)
+            cell()
+            print_pass(pair(k).a)
+            cell()
+            m := middle(times[i].ratios[k].as_view())
+            print_range(Middle { median: 100.0f64 * (m.median - 1.0f64), low: 100.0f64 * (m.low - 1.0f64), high: 100.0f64 * (m.high - 1.0f64) }, 1u32)
+            print_str(" %")
+            cell()
+            print_range(middle(times[i].extras[k].as_view()), 1u32)
+            print_str(" ns")
+            row_end()
+        }
+    }
+    println()
+}
+
+// ---- main ----
+
+func run(instances: usize, count: usize, rounds: usize) -> bool {
+    scene := make_scene(instances)
+    var cameras: Vec[Camera] = Vec[Camera].new()
+    var flights: Vec[Vec[Frame]] = Vec[Vec[Frame]].new()
+    var surveys: Vec[Survey] = Vec[Survey].new()
+    var times: Vec[Times] = Vec[Times].new()
+    for i in 0usize..shapes {
+        match make_camera(shape(i)) {
+            Some(camera) => {
+                frames := make_flight(camera, count)
+                if frames.len() != count { return wrong("no matrix for a frame", 0usize, i) }
+                cameras.push(camera)
+                flights.push(frames)
+                times.push(new_times(count))
+            }
+            None => return wrong("no projection", 0usize, i)
+        }
+    }
+    // one thread an image; all of them end before anything is timed
+    handles := Vec[Join[Option[Survey]]].new()
+    with group := thread.scope() {
+        for back in 0usize..shapes {
+            i := shapes - 1usize - back  // the last first, so that pop gives them in order
+            match group.spawn(survey, scene.as_view(), cameras.as_view()[i], flights.as_view()[i].as_view()) {
+                Ok(j) => handles.push(j)
+                Err(e) => return wrong("no thread", 0usize, i)
+            }
+        }
+    }
+    for i in 0usize..shapes {
+        match handles.pop() {
+            Some(j) => match j.get() {
+                Some(s) => surveys.push(s)
+                None => return false
+            }
+            None => return false
+        }
+    }
+    commas(u64(instances))
+    print_str(" spheres, ")
+    commas(u64(count))
+    print_str(" frames, ")
+    print_u64(u64(rounds))
+    line(" timed rounds.")
+    println()
+    print_triangles(surveys.as_view())
+    // without rounds the passes still fly once, for their answers
+    flown := rounds
+    if flown == 0usize { flown = 1usize }
+    for round in 0usize..flown {
+        for i in 0usize..shapes {
+            if !fly_round(round, scene.as_view(), cameras.as_view()[i], flights.as_view()[i].as_view(), surveys.as_view()[i], times.as_edit()[i]) { return false }
+        }
+    }
+    if rounds > 0usize { print_times(times.as_view(), count) }
+    line("Every answer passed.")
+    return true
+}
+
+func number(args: view[Vec[Vec[u8]]], at: usize) -> Option[usize] {
+    match str.parse_u64(args.as_view()[at].as_view()) {
+        Some(n) => if n <= 10000000u64 { return Some(usize(n)) }
+        None => return None
+    }
+    return None
+}
+
+func usage() -> i32 {
+    line("usage: image [smoke | INSTANCES FRAMES ROUNDS]")
+    return 2i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    instances := 10000usize
+    frames := 1200usize
+    rounds := 4usize  // an even number, for both orders of the passes
+    if args.len() == 2usize && str.equal(args.as_view()[1usize].as_view(), "smoke") {
+        instances = 1000usize
+        frames = 120usize
+        rounds = 0usize
+    } else if args.len() == 4usize {
+        match number(args, 1usize) {
+            Some(n) => instances = n
+            None => return usage()
+        }
+        match number(args, 2usize) {
+            Some(n) => frames = n
+            None => return usage()
+        }
+        match number(args, 3usize) {
+            Some(n) => rounds = n
+            None => return usage()
+        }
+        if instances == 0usize || frames == 0usize { return usage() }
+    } else if args.len() != 1usize {
+        return usage()
+    }
+    if !run(instances, frames, rounds) { return 1i32 }
+    return 0i32
+}
