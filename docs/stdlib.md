@@ -526,6 +526,22 @@ The caller decides whether to sleep and how many times to retry.
 When converting a delay to a deadline, leave room for the current clock
 reading. `time.after(delay)` traps if the sum exceeds `u64` nanoseconds.
 
+## Render resolution and exposure (`std/render`)
+
+The same allocation-free functions run on native and web targets. This
+example requests a balanced drawing buffer for a high-density phone.
+The result is 585 × 1266 pixels. For camera metering and the web stage,
+see [Kern Render](../examples/web-graphics/render/README.md).
+
+```kern
+module example
+import "std/render"
+
+func phone_size() -> render.Size {
+    return render.resolution(390.0f64, 844.0f64, 3.0f64, render.balanced, render.webgpu)
+}
+```
+
 ## Rate limiting (`std/ratelimit`)
 
 `ratelimit.Bucket.new(100u64, time.seconds(1u64), 20u64, now)` creates
@@ -798,6 +814,7 @@ write into a caller-owned buffer instead.
 | `std/spline` | Hosted & freestanding | [3D camera paths](spline.md) with cubic Bézier and centripetal Catmull–Rom curves, distance sampling and parallel transport. |
 | `std/refine` | Hosted & freestanding | [Subdivide triangle meshes](refine.md) with shared edge midpoints while preserving winding and UV seams. |
 | `std/icosphere` | Hosted & freestanding | [Indexed geodesic spheres](icosphere.md) with shared vertices, radial normals and caller-owned scratch storage. |
+| `std/render` | Hosted & freestanding | [Choose a render resolution and meter a camera](../examples/web-graphics/render/README.md#resolution-and-exposure-in-kern) from viewport size, pixel budget, view direction and sunlight. |
 | `std/lod` | Hosted & freestanding | [Select scene detail](lod.md) from projected size or sphere outline error, with per-object hysteresis for visible IDs. |
 | `std/revolve` | Hosted & freestanding | [Surfaces of revolution](revolve.md) from radius and height profiles, with smooth or sharp creases, axis poles and UV seams. |
 | `std/sweep` | Hosted & freestanding | [Sweep meshes](sweep.md) along 3D paths with open or closed profiles, per-frame taper on one or both axes, crease normals, UV seams and optional caps. |

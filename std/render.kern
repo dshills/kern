@@ -1,0 +1,171 @@
+// Drawing-buffer size policy. Stateless: CSS size, device pixel ratio, profile
+// and backend in; integer pixel size out.
+// Profiles: 0 balanced, 1 cinematic, 2 performance, 3 capture.
+// Backends: 0 webgpu, 1 webgl2. Unknown codes get balanced and webgl2.
+module render
+import "std/math"
+
+const balanced: u32 = 0u32
+const cinematic: u32 = 1u32
+const performance: u32 = 2u32
+const capture: u32 = 3u32
+const webgpu: u32 = 0u32
+const webgl2: u32 = 1u32
+
+// Most pixels rendered per CSS pixel along one axis.
+func density_cap(profile: u32) -> f64 {
+    if profile == cinematic { return 2.0f64 }
+    if profile == performance { return 1.0f64 }
+    return 1.5f64
+}
+
+// Total pixel budget on WebGPU.
+func pixel_budget(profile: u32, phone: bool) -> f64 {
+    if profile == cinematic {
+        if phone { return 2000000.0f64 }
+        return 8294400.0f64
+    }
+    if profile == performance {
+        if phone { return 600000.0f64 }
+        return 2073600.0f64
+    }
+    if phone { return 1200000.0f64 }
+    return 3686400.0f64
+}
+
+struct Size { width: u32; height: u32 }
+
+func pixels(width: f64, height: f64, scale: f64, bias: f64) -> Size {
+    return Size {
+        width: u32(math.max(1.0f64, math.floor(width * scale + bias))),
+        height: u32(math.max(1.0f64, math.floor(height * scale + bias)))
+    }
+}
+
+// CSS dimensions and pixel ratio in, physical drawing buffer out.
+func resolution(width: f64, height: f64, dpr: f64, profile: u32, backend: u32) -> Size {
+    // A hidden or unmeasured canvas still gets a valid 1 x 1 buffer.
+    if !(math.is_finite(width) && math.is_finite(height) && width > 0.0f64 && height > 0.0f64) {
+        return Size { width: 1u32, height: 1u32 }
+    }
+    long := math.max(width, height)
+    if profile == capture {
+        // Capture is the CSS size itself; only the texture limit can shrink it.
+        fit := math.min(1.0f64, 8192.0f64 / long)
+        return pixels(width, height, fit, 0.5f64)
+    }
+    density := 1.0f64
+    if math.is_finite(dpr) && dpr > 0.0f64 { density = dpr }
+    scale := math.min(density, density_cap(profile))
+    scale = math.min(scale, 4096.0f64 / long)
+    phone := math.min(width, height) <= 600.0f64
+    budget := pixel_budget(profile, phone)
+    if backend != webgpu { budget = budget * 0.75f64 }
+    area := (width * scale) * (height * scale)
+    if area > budget { scale = scale * sqrt(budget / area) }
+    // Round down to stay within budget; the nudge absorbs float error.
+    return pixels(width, height, scale, 0.000001f64)
+}
+
+const luma_red: f64 = 0.2126f64
+const luma_green: f64 = 0.7152f64
+const luma_blue: f64 = 0.0722f64
+// Pitch and solar-alignment windows, as direction cosines.
+const down_edge: f64 = 0.68f64
+const sky_edge: f64 = 0.55f64
+const sun_start: f64 = 0.15f64
+const sun_end: f64 = 0.98f64
+// Exposure swing in EV stops.
+const ev_down: f64 = 0.15f64
+const ev_sky: f64 = 0.15f64
+const ev_sun: f64 = 0.20f64
+// Midtone contrast around 18% grey, fading at both ends.
+const contrast: f64 = 0.10f64
+const pivot: f64 = 0.18f64
+const shadow_floor: f64 = 0.04f64
+const highlight_fade: f64 = 0.50f64
+// Highlight shoulder, with a ceiling of 1 / rolloff_slope.
+const rolloff_knee: f64 = 0.28f64
+const rolloff_soft: f64 = 0.08f64
+const rolloff_slope: f64 = 0.50f64
+
+// Tuning by index, so the shader host reads it from here. The order matches
+// OPTICS_PARAMS in index.mjs. An unknown index is -1.
+func optics_param(index: u32) -> f64 {
+    if index == 0u32 { return luma_red }
+    if index == 1u32 { return luma_green }
+    if index == 2u32 { return luma_blue }
+    if index == 3u32 { return down_edge }
+    if index == 4u32 { return sky_edge }
+    if index == 5u32 { return sun_start }
+    if index == 6u32 { return sun_end }
+    if index == 7u32 { return ev_down }
+    if index == 8u32 { return ev_sky }
+    if index == 9u32 { return ev_sun }
+    if index == 10u32 { return contrast }
+    if index == 11u32 { return pivot }
+    if index == 12u32 { return shadow_floor }
+    if index == 13u32 { return highlight_fade }
+    if index == 14u32 { return rolloff_knee }
+    if index == 15u32 { return rolloff_soft }
+    if index == 16u32 { return rolloff_slope }
+    return -1.0f64
+}
+
+func smooth(edge0: f64, edge1: f64, x: f64) -> f64 {
+    t := math.clamp((x - edge0) / (edge1 - edge0), 0.0f64, 1.0f64)
+    return t * t * (3.0f64 - 2.0f64 * t)
+}
+
+// 2 to the ev by Taylor series, accurate to rounding for |ev| <= 1.
+func exposure_multiplier(ev: f64) -> f64 {
+    x := ev * 0.6931471805599453f64
+    term := 1.0f64
+    sum := 1.0f64
+    n := 1u32
+    while n <= 18u32 {
+        term = term * x / f64(n)
+        sum = sum + term
+        n = n + 1u32
+    }
+    return sum
+}
+
+func largest(x: f64, y: f64, z: f64) -> f64 {
+    return math.max(math.abs(x), math.max(math.abs(y), math.abs(z)))
+}
+
+// Linear exposure multiplier for a camera looking along (fx, fy, fz) with the
+// sun toward (sx, sy, sz), +y up. Neither needs to be unit length. A zero or
+// non-finite direction gives 1, leaving the frame as it is.
+func exposure_gain(fx: f64, fy: f64, fz: f64, sx: f64, sy: f64, sz: f64) -> f64 {
+    // dividing by the largest component first keeps the squares in range
+    f := largest(fx, fy, fz)
+    s := largest(sx, sy, sz)
+    if !(f > 0.0f64 && math.is_finite(f) && s > 0.0f64 && math.is_finite(s)) { return 1.0f64 }
+    ax := fx / f
+    ay := fy / f
+    az := fz / f
+    bx := sx / s
+    by := sy / s
+    bz := sz / s
+    forward := sqrt(ax * ax + ay * ay + az * az)
+    sun := sqrt(bx * bx + by * by + bz * bz)
+    pitch := math.clamp(ay / forward, -1.0f64, 1.0f64)
+    align := math.clamp((ax * bx + ay * by + az * bz) / (forward * sun), -1.0f64, 1.0f64)
+    down := smooth(0.0f64, down_edge, -pitch)
+    sky := smooth(0.0f64, sky_edge, pitch)
+    into_sun := smooth(sun_start, sun_end, align)
+    return exposure_multiplier(down * ev_down - sky * ev_sky - into_sun * ev_sun)
+}
+
+// Multiplier for an exposed linear colour of the given luminance. The shader
+// evaluates the same curve per pixel, and this is its numeric reference.
+func tone_scale(luminance: f64) -> f64 {
+    luma := math.max(0.0f64, luminance)
+    s := (luma - pivot) / (luma + pivot) * (luma / (luma + shadow_floor)) / (luma * highlight_fade + 1.0f64)
+    factor := s * contrast + 1.0f64
+    excess := math.max(luma * factor - rolloff_knee, 0.0f64)
+    rolloff := excess * excess / (excess + rolloff_soft) * rolloff_slope + 1.0f64
+    return factor / rolloff
+}

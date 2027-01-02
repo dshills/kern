@@ -1,0 +1,12 @@
+module optics
+import "std/render"
+
+extern "C" func optics_param(index: u32) -> f64 {
+    return render.optics_param(index)
+}
+extern "C" func optics_gain(fx: f64, fy: f64, fz: f64, sx: f64, sy: f64, sz: f64) -> f64 {
+    return render.exposure_gain(fx, fy, fz, sx, sy, sz)
+}
+extern "C" func optics_scale(luminance: f64) -> f64 {
+    return render.tone_scale(luminance)
+}

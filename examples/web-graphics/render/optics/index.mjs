@@ -36,13 +36,13 @@ function jsSmoothstep(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
-function validateCamera(camera) {
+export function validateCamera(camera) {
   if (!camera || !camera.matrixWorld || camera.matrixWorld.isMatrix4 !== true) {
     throw new TypeError('cameraResponse requires a Three.js camera with a live matrixWorld');
   }
 }
 
-function validateSun(sun) {
+export function validateSun(sun) {
   if (!sun || typeof sun !== 'object') {
     throw new TypeError('cameraResponse requires a sun direction Vector3');
   }
@@ -163,10 +163,8 @@ export function cameraResponse(color, camera, sun) {
 
   const world = uniform(camera.matrixWorld);
   const light = uniform(sun.isVector3 ? sun : new Vector3(sun.x, sun.y, sun.z));
-  const p = OPTICS_PARAMS;
-  const lumaWeights = vec3(...p.lumaWeights);
-
   return Fn(() => {
+    const p = OPTICS_PARAMS;
     const forward = world.mul(vec4(0, 0, -1, 0)).xyz.normalize();
     const pitch = forward.y.clamp(-1, 1);
     const sunAlign = forward.dot(light.normalize()).clamp(-1, 1);
@@ -176,15 +174,25 @@ export function cameraResponse(color, camera, sun) {
     const intoSun = smoothstep(p.sunStart, p.sunEnd, sunAlign);
     const ev = down.mul(p.evDown).sub(sky.mul(p.evSky)).sub(intoSun.mul(p.evSun));
 
-    const exposed = color.max(0).mul(exp2(ev));
-    const luma = exposed.dot(lumaWeights);
-    const s = luma.sub(p.pivot).div(luma.add(p.pivot))
-      .mul(luma.div(luma.add(p.shadowFloor)))
-      .div(luma.mul(p.highlightFade).add(1));
-    const factor = s.mul(p.contrast).add(1);
-    const shaped = luma.mul(factor);
-    const excess = shaped.sub(p.rolloffKnee).max(0);
-    const rolloff = excess.mul(excess).div(excess.add(p.rolloffSoft)).mul(p.rolloffSlope).add(1);
-    return exposed.mul(factor.div(rolloff));
+    return toneRecovery(color.max(0).mul(exp2(ev)), p);
   })();
+}
+
+/**
+ * Per-pixel highlight recovery of an exposed, non-negative linear HDR vec3
+ * node. Shared with the Kern-metered entry so the two shaders cannot differ.
+ *
+ * @param {import('three/webgpu').Node} exposed
+ * @param {typeof OPTICS_PARAMS} p
+ */
+export function toneRecovery(exposed, p) {
+  const luma = exposed.dot(vec3(...p.lumaWeights));
+  const s = luma.sub(p.pivot).div(luma.add(p.pivot))
+    .mul(luma.div(luma.add(p.shadowFloor)))
+    .div(luma.mul(p.highlightFade).add(1));
+  const factor = s.mul(p.contrast).add(1);
+  const shaped = luma.mul(factor);
+  const excess = shaped.sub(p.rolloffKnee).max(0);
+  const rolloff = excess.mul(excess).div(excess.add(p.rolloffSoft)).mul(p.rolloffSlope).add(1);
+  return exposed.mul(factor.div(rolloff));
 }

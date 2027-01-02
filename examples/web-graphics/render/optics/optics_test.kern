@@ -1,0 +1,34 @@
+module optics
+import "std/math"
+
+func near(a: f64, b: f64) -> bool { return math.abs(a - b) < 0.000000000001f64 }
+
+func test_level_away_from_sun_is_unity() {
+    expect(near(optics_gain(1.0f64, 0.0f64, 0.0f64, -0.5f64, 0.2f64, 0.8f64), 1.0f64))
+}
+
+func test_full_down_opens_and_full_sky_stops_down() {
+    down := optics_gain(0.0f64, -1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    up := optics_gain(0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    expect(near(down, 1.109569472067845f64))
+    expect(near(up, 0.9012504626108302f64))
+    expect(near(down * up, 1.0f64))
+}
+
+func test_into_sun_stops_down() {
+    expect(near(optics_gain(1.0f64, 0.0f64, 0.0f64, 3100.0f64, 0.0f64, 0.0f64), 0.8705505632961241f64))
+}
+
+func test_degenerate_directions_leave_the_frame() {
+    expect(optics_gain(0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64) == 1.0f64)
+    expect(optics_gain(1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64) == 1.0f64)
+}
+
+func test_mid_grey_and_black_are_fixed() {
+    expect(near(optics_scale(0.18f64) * 0.18f64, 0.18f64))
+    expect(optics_scale(0.0f64) == 1.0f64)
+}
+
+func test_highlights_stay_under_the_ceiling() {
+    expect(1000.0f64 * optics_scale(1000.0f64) < 1.0f64 / 0.5f64)
+}

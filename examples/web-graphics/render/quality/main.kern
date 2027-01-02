@@ -1,0 +1,8 @@
+module quality
+import "std/render"
+
+extern "C" func quality_size(width: f64, height: f64, dpr: f64, profile: u32, backend: u32, axis: u32) -> u32 {
+    size := render.resolution(width, height, dpr, profile, backend)
+    if axis == 0u32 { return size.width }
+    return size.height
+}
