@@ -53,16 +53,57 @@ func extension(length: f64, rest: f64) -> f64 { return length - rest }
 // breaks reports whether an extension is past the tensile limit.
 func breaks(extension: f64, rest: f64, limit: f64) -> bool { return extension > limit * rest }
 
+const two_to_60: f64 = 1152921504606846976.0f64
+const two_to_300: f64 = two_to_60 * two_to_60 * two_to_60 * two_to_60 * two_to_60
+const two_to_900: f64 = two_to_300 * two_to_300 * two_to_300
+
+// least_normal is 2^-1022. Results below it have lost digits to underflow.
+const least_normal: f64 = 1.0f64 / (two_to_900 * two_to_60 * two_to_60 * 4.0f64)
+
+// full reports a magnitude that kept all its digits. It may be infinite.
+func full(x: f64) -> bool { return x >= least_normal || x <= -least_normal }
+
 // axial_force is the force on a, in newtons. The force on b is its
 // negative. delta runs from a to b and length is its nonzero length.
+// A force too large for an f64 comes back nonfinite. Otherwise no
+// intermediate overflow or underflow spoils it.
 func axial_force(delta: geometry.Vec3, length: f64, extension: f64, stiffness: f64) -> geometry.Vec3 {
-    return delta.scale(stiffness * extension / length)
+    tension := stiffness * extension
+    k := tension / length
+    // In this range k, length and their product, the tension, are all normal.
+    square := k * k
+    if square >= 1.0f64 / two_to_900 && square <= two_to_900 && length >= 1.0f64 / two_to_300 { return delta.scale(k) }
+    return extreme_force(delta, length, k, extension, stiffness)
+}
+
+// extreme_force takes what axial_force's quick test turns away. Plain
+// scaling still serves an unstretched link and any k, length and tension
+// that are normal. Otherwise it scales the unit direction, because k or
+// length may be out of range when the force is not.
+func extreme_force(delta: geometry.Vec3, length: f64, k: f64, extension: f64, stiffness: f64) -> geometry.Vec3 {
+    tension := stiffness * extension
+    if extension == 0.0f64 || (full(tension) && full(k) && geometry.finite(k) && length >= least_normal) { return delta.scale(k) }
+    match delta.normalized() {
+        None => return delta.scale(k)
+        Some(u) => {
+            if geometry.finite(tension) { return u.scale(tension) }
+            // The tension can overflow while each component still fits.
+            return u.scale(0.25f64 * stiffness * extension).scale(4.0f64)
+        }
+    }
 }
 
 // elastic_energy is the energy stored at this extension, and so the
 // energy released if the link breaks there.
 func elastic_energy(extension: f64, stiffness: f64) -> f64 {
-    return 0.5f64 * stiffness * extension * extension
+    half := 0.5f64 * stiffness
+    if (!full(half) || !full(half * extension)) && (extension > 1.0f64 || extension < -1.0f64) {
+        // A long extension would magnify digits lost to underflow. Move
+        // 2^600 from its square to the stiffness, which is exact.
+        e := extension / two_to_300
+        return 0.5f64 * (stiffness * two_to_300 * two_to_300) * e * e
+    }
+    return half * extension * extension
 }
 
 // finite_vector is geometry.finite on each component, tested as one sum:

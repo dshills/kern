@@ -76,6 +76,7 @@ func preflight_fail(p: view[]geometry.Vec3, links: view[]fracture.Link, want: fr
 }
 
 func scalars() {
+    extremes()
     expect(fracture.extension(1.125f64, 1.0f64) == 0.125f64)
     expect(fracture.extension(0.5f64, 1.0f64) == -0.5f64)
     expect(!fracture.breaks(0.125f64, 1.0f64, 0.125f64))
@@ -261,12 +262,64 @@ func late_failures() {
     expect(force[2usize] == at(0.0f64, 0.0f64, 0.0f64) && force[3usize] == at(7.0f64, 7.0f64, 7.0f64))
     expect(damage(p, links, flags, after) == 1usize && after[0usize] && !after[1usize] && after[2usize])
 
-    // The smallest positive separation still has a length. Its square
-    // underflows, and dividing by it can overflow the force.
+    // The smallest positive separation still has a length and a direction,
+    // though dividing by it would overflow.
     tiny := 1.0f64 / power(1022usize) / power(52usize)
     p[1usize] = at(tiny, 0.0f64, 0.0f64)
-    forces_fail(p, links[0usize:1usize], flags[0usize:1usize], force, fracture.Error.Nonfinite(fracture.Stage.LinkForce, 0usize))
+    forces(p, links[0usize:1usize], flags[0usize:1usize], force)
+    expect(force[0usize] == at(-8.0f64, 0.0f64, 0.0f64) && force[1usize] == at(8.0f64, 0.0f64, 0.0f64))
     expect(damage(p, links[0usize:1usize], flags[0usize:1usize], after) == 0usize)
+}
+
+func near(x: f64, want: f64) -> bool {
+    d := (x - want) / want
+    return d < 0.000000000000001f64 && d > -0.000000000000001f64
+}
+
+// Forces and energies that fit an f64 although a step on the way does not.
+func extremes() {
+    tiny := 1.0f64 / power(1022usize) / power(52usize)
+    large := power(1000usize)
+    small := 1.0f64 / large
+    root := sqrt(0.5f64)
+
+    // Ordinary inputs keep the plain expression's exact bits.
+    d := at(0.3f64, -0.7f64, 1.1f64)
+    l := d.length()
+    expect(fracture.axial_force(d, l, l - 1.0f64, 7.3f64) == d.scale(7.3f64 * (l - 1.0f64) / l))
+    expect(fracture.elastic_energy(0.3f64, 7.3f64) == 0.5f64 * 7.3f64 * 0.3f64 * 0.3f64)
+    expect(fracture.axial_force(d, l, 0.0f64, 7.3f64) == at(0.0f64, 0.0f64, 0.0f64))
+
+    // A subnormal diagonal: its length rounds to one unit, 41% short.
+    match fracture.stretch(0usize, spring(0usize, 1usize), at(0.0f64, 0.0f64, 0.0f64), at(tiny, -tiny, 0.0f64)) {
+        Ok(s) => {
+            f := fracture.axial_force(s.delta, s.length, s.extension, 8.0f64)
+            expect(near(f.x, -8.0f64 * root) && near(f.y, 8.0f64 * root) && f.z == 0.0f64)
+        }
+        Err(e) => trap()
+    }
+
+    // tension / length underflows, then overflows.
+    wide := at(large, large, 0.0f64)
+    f := fracture.axial_force(wide, wide.length(), 1.0f64, 1.0f64 / power(60usize))
+    expect(near(f.x, root / power(60usize)) && f.y == f.x)
+    short := at(0.0f64, small, 0.0f64)
+    expect(near(fracture.axial_force(short, small, -1.0f64, power(100usize)).y, -power(100usize)))
+
+    // The tension overflows and its components fit. One more doubling
+    // and they do not.
+    cube := at(1.0f64, 1.0f64, 1.0f64)
+    g := fracture.axial_force(cube, cube.length(), 2.0f64, power(1023usize))
+    expect(near(g.x / power(1023usize), 2.0f64 / sqrt(3.0f64)) && g.y == g.x && g.z == g.x)
+    expect(!geometry.finite(fracture.axial_force(cube, cube.length(), 4.0f64, power(1023usize)).x))
+
+    // Half of the least stiffness is zero, and a tiny tension loses digits.
+    expect(fracture.elastic_energy(power(537usize), tiny) == 0.5f64)
+    expect(fracture.elastic_energy(-power(537usize), tiny) == 0.5f64)
+    expect(near(fracture.elastic_energy(100.3f64 * power(500usize), 3.0f64 * tiny), 15090.135f64 / power(74usize)))
+    expect(fracture.elastic_energy(large, tiny) == power(925usize))
+    expect(!geometry.finite(fracture.elastic_energy(large, 1.0f64)))
+    expect(fracture.elastic_energy(0.0f64, tiny) == 0.0f64)
 }
 
 func main() -> i32 {
