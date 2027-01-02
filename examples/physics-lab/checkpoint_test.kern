@@ -1,0 +1,457 @@
+module lab
+import "std/fracture"
+import "std/geometry"
+import "std/math"
+
+// Where fields of checkpoint_pair's 388 bytes start.
+const pair_total: usize = 388usize
+const pair_state: usize = 187usize
+
+// checkpoint_pair is a support at 0 joined to a 2 kg point at x = 1, which
+// an impulse at tick 0 pushes outward. It is small enough to corrupt fully.
+func checkpoint_pair(s: edit[Simulation]) {
+    s = zero()
+    s.nodes = 2usize
+    s.links = 1usize
+    s.numerator = 1u64
+    s.denominator = 100u64
+    s.mass[0usize] = 1.0f64
+    s.mass[1usize] = 2.0f64
+    s.fixed[0usize] = true
+    s.banks[0usize].p[1usize] = geometry.vec3(1.0f64, 0.0f64, 0.0f64)
+    s.bonds[0usize] = fracture.Link { a: 0usize, b: 1usize, rest: 1.0f64, stiffness: 10.0f64, limit: 0.5f64 }
+    s.commands[0usize] = Command { tick: 0u64, sequence: 7usize, node: 1usize, impulse: true,
+                                   value: geometry.vec3(0.25f64, 0.0f64, 0.0f64) }
+    s.count = 1usize
+}
+
+// checkpoint_refused checks that src is refused and s does not change.
+func checkpoint_refused(s: edit[Simulation], src: view[]u8) {
+    var before: [512]u8 = zero()
+    var after: [512]u8 = zero()
+    n := checkpoint_saved(s, before)
+    active := s.active
+    match restore(s, src) {
+        Ok(u) => expect(false)
+        Err(e) => match e {
+            Invalid => {}
+            Capacity => expect(false)
+            Numeric => expect(false)
+        }
+    }
+    expect(s.active == active)
+    expect(checkpoint_saved(s, after) == n)
+    expect(checkpoint_same(before, after))
+}
+
+func checkpoint_saved(s: view[Simulation], dst: edit[]u8) -> usize {
+    match save(s, dst) {
+        Ok(n) => return n
+        Err(e) => { expect(false); return 0usize }
+    }
+}
+
+func checkpoint_unsaved(s: view[Simulation]) {
+    var dst: [512]u8 = zero()
+    for i in 0usize..512usize { dst[i] = 170u8 }
+    match save(s, dst) {
+        Ok(n) => expect(false)
+        Err(e) => {}
+    }
+    for i in 0usize..512usize { expect(dst[i] == 170u8) }
+}
+
+func checkpoint_restored(s: edit[Simulation], src: view[]u8) {
+    match restore(s, src) {
+        Ok(u) => {}
+        Err(e) => expect(false)
+    }
+}
+
+func checkpoint_step(s: edit[Simulation], events: edit[]BreakEvent) -> usize {
+    match advance(s, true, events) {
+        Ok(n) => return n
+        Err(e) => { expect(false); return 0usize }
+    }
+}
+
+func checkpoint_same(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) { if a[i] != b[i] { return false } }
+    return true
+}
+
+func checkpoint_real(x: f64, bits: u64) {
+    expect(real_bits(x) == bits)
+    match real_from(bits) {
+        Ok(y) => { expect(y == x); expect(math.negative_zero(y) == math.negative_zero(x)) }
+        Err(e) => expect(false)
+    }
+}
+
+func checkpoint_bits(bits: u64) {
+    match real_from(bits) {
+        Ok(x) => expect(real_bits(x) == bits)
+        Err(e) => expect(false)
+    }
+}
+
+func test_checkpoint_real_bits() {
+    checkpoint_real(0.0f64, 0u64)
+    checkpoint_real(-0.0f64, 9223372036854775808u64)
+    checkpoint_real(1.0f64, 4607182418800017408u64)
+    checkpoint_real(-2.5f64, 13836183955189006336u64)
+    checkpoint_real(0.1f64, 4591870180066957722u64)
+    checkpoint_real(1.0f64 / 3.0f64, 4599676419421066581u64)
+    // Every exponent, with the fraction empty, full and mixed.
+    for e in 0u64..2047u64 {
+        at := e << 52u32
+        checkpoint_bits(at)
+        checkpoint_bits(at | 4503599627370495u64)
+        checkpoint_bits(at | (1u64 << 63u32) | 2815437129687125u64)
+    }
+    huge := pow2(1023u64)
+    for x in [huge * 2.0f64, -huge * 2.0f64, huge * 2.0f64 - huge * 2.0f64] {
+        match real_from(real_bits(x)) {
+            Ok(y) => expect(false)
+            Err(e) => {}
+        }
+    }
+}
+
+func test_checkpoint_layout() {
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var b: [512]u8 = zero()
+    for i in 0usize..512usize { b[i] = 170u8 }
+    expect(checkpoint_saved(s, b) == pair_total)
+    for i in pair_total..512usize { expect(b[i] == 170u8) }
+    expect(checkpoint_same(b[0usize:8usize], "KPHYSLAB"))
+    head := [1u64, 1u64, 1u64, 388u64, 2u64, 1u64, 1u64, 1u64, 100u64,
+             4607182418800017408u64, 4611686018427387904u64]
+    for i in 0usize..len(head) { expect(load_le[u64](b, 8usize + 8usize * i) == head[i]) }
+    expect(b[96usize] == 1u8 && b[97usize] == 0u8)
+    expect(load_le[u64](b, 106usize) == 1u64)                     // link b
+    expect(load_le[u64](b, 146usize) == 7u64)                     // command sequence
+    expect(b[162usize] == 1u8)                                    // impulse
+    expect(load_le[u64](b, 163usize) == 4598175219545276416u64)   // 0.25 N s
+    expect(load_le[u64](b, pair_state) == 0u64)
+    expect(load_le[u64](b, pair_state + 40usize) == 4607182418800017408u64) // x of point 1
+}
+
+func test_checkpoint_space() {
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var exact: [388]u8 = zero()
+    expect(checkpoint_saved(s, exact) == pair_total)
+    var short: [387]u8 = zero()
+    for i in 0usize..387usize { short[i] = 170u8 }
+    match save(s, short) {
+        Ok(n) => expect(false)
+        Err(e) => {}
+    }
+    for i in 0usize..387usize { expect(short[i] == 170u8) }
+}
+
+func test_checkpoint_truncated() {
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var b: [512]u8 = zero()
+    n := checkpoint_saved(s, b)
+    var events: [64]BreakEvent = zero()
+    checkpoint_step(s, events)
+    for i in 0usize..n { expect(!checkpoint_accepts(s, b[0usize:i])) }
+    checkpoint_refused(s, b[0usize:n - 1usize])
+    checkpoint_refused(s, b[0usize:n + 1usize])
+    checkpoint_restored(s, b[0usize:n])
+    expect(s.tick == 0u64)
+}
+
+func checkpoint_accepts(s: edit[Simulation], src: view[]u8) -> bool {
+    match restore(s, src) {
+        Ok(u) => return true
+        Err(e) => return false
+    }
+}
+
+func test_checkpoint_model_bytes() {
+    // Every byte before the state names the run, so none may differ.
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var b: [512]u8 = zero()
+    n := checkpoint_saved(s, b)
+    for i in 0usize..pair_state {
+        was := b[i]
+        b[i] = was ^ 1u8
+        expect(!checkpoint_accepts(s, b[0usize:n]))
+        b[i] = was
+    }
+    b[8usize] = 2u8 // a later format
+    checkpoint_refused(s, b[0usize:n])
+    b[8usize] = 1u8
+    b[16usize] = 2u8 // a later solver
+    checkpoint_refused(s, b[0usize:n])
+    b[16usize] = 1u8
+    checkpoint_restored(s, b[0usize:n])
+}
+
+func test_checkpoint_other_run() {
+    var s: Simulation = zero()
+    var b: [512]u8 = zero()
+    checkpoint_pair(s)
+    n := checkpoint_saved(s, b)
+    s.bonds[0usize].limit = 0.25f64
+    checkpoint_refused(s, b[0usize:n])
+    checkpoint_pair(s)
+    s.commands[0usize].value.x = 0.5f64
+    checkpoint_refused(s, b[0usize:n])
+    checkpoint_pair(s)
+    s.commands[0usize].sequence = 8usize
+    checkpoint_refused(s, b[0usize:n])
+    checkpoint_pair(s)
+    s.count = 0usize
+    checkpoint_refused(s, b[0usize:n])
+    checkpoint_pair(s)
+    s.denominator = 200u64
+    checkpoint_refused(s, b[0usize:n])
+    checkpoint_pair(s)
+    s.banks[0usize].p[0usize].y = 0.125f64 // the support is elsewhere
+    checkpoint_refused(s, b[0usize:n])
+}
+
+// checkpoint_patched checks that one wrong word of a good checkpoint, taken
+// after one step, is refused.
+func checkpoint_patched(at: usize, v: u64) {
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var events: [64]BreakEvent = zero()
+    checkpoint_step(s, events)
+    var b: [512]u8 = zero()
+    n := checkpoint_saved(s, b)
+    expect(load_le[u64](b, at) != v)
+    checkpoint_pair(s)
+    store_le[u64](b, at, v)
+    checkpoint_refused(s, b[0usize:n])
+}
+
+func test_checkpoint_bad_words() {
+    infinity := 9218868437227405312u64
+    one := 4607182418800017408u64
+    checkpoint_patched(pair_state, 0u64)                            // tick behind cursor
+    checkpoint_patched(pair_state, 18446744073709551615u64)         // no step left
+    checkpoint_patched(pair_state + 8usize, 0u64)                   // command not consumed
+    checkpoint_patched(pair_state + 8usize, 2u64)                   // past the last command
+    checkpoint_patched(pair_state + 8usize, 4294967297u64)          // 1 if cut to 32 bits
+    checkpoint_patched(pair_state + 16usize, one)                   // support moved
+    checkpoint_patched(pair_state + 16usize, 1u64 << 63u32)         // support at -0
+    checkpoint_patched(pair_state + 40usize, infinity)              // position
+    checkpoint_patched(pair_state + 40usize, infinity | 1u64)       // NaN
+    checkpoint_patched(pair_state + 40usize, 0u64)                  // on the support
+    checkpoint_patched(pair_state + 40usize, 4611686018427387904u64) // past the limit, unbroken
+    checkpoint_patched(pair_state + 64usize, one)                   // support velocity
+    checkpoint_patched(pair_state + 88usize, infinity)              // velocity
+}
+
+func test_checkpoint_bad_totals() {
+    infinity := 9218868437227405312u64
+    one := 4607182418800017408u64
+    totals := pair_state + 113usize
+    checkpoint_patched(totals, one)                                 // energy lost, nothing broken
+    checkpoint_patched(totals, one | (1u64 << 63u32))               // negative loss
+    checkpoint_patched(totals + 8usize, infinity)                   // work
+    checkpoint_patched(totals + 16usize, infinity)                  // reaction
+    checkpoint_patched(totals + 40usize, 1u64)                      // first break, nothing broken
+    checkpoint_patched(totals + 48usize, 1u64)                      // label
+    checkpoint_patched(totals + 48usize, 4294967296u64)             // 0 if cut to 32 bits
+    checkpoint_patched(totals + 64usize, 2u64)                      // components
+    checkpoint_patched(totals + 64usize, 0u64)                      // never reduced
+    checkpoint_patched(totals + 72usize, one)                       // detached
+    checkpoint_patched(totals + 80usize, one)                       // largest
+}
+
+func test_checkpoint_bad_flag() {
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    var b: [512]u8 = zero()
+    n := checkpoint_saved(s, b)
+    flag := pair_state + 112usize
+    b[flag] = 2u8
+    checkpoint_refused(s, b[0usize:n])
+    b[flag] = 1u8 // cut by hand before the first step
+    checkpoint_restored(s, b[0usize:n])
+    expect(s.banks[s.active].broken[0usize])
+}
+
+func test_checkpoint_save_refuses() {
+    infinity := pow2(1023u64) * 2.0f64
+    var s: Simulation = zero()
+    checkpoint_pair(s)
+    s.cursor = 1usize
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.tick = 18446744073709551615u64
+    s.cursor = 1usize
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.work = infinity
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.banks[0usize].p[1usize].y = infinity
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.bonds[0usize].stiffness = infinity
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.banks[0usize].p[1usize].x = 1.75f64
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.nodes = 65usize
+    checkpoint_unsaved(s)
+    checkpoint_pair(s)
+    s.reaction.z = infinity
+    checkpoint_unsaved(s)
+    // A bad model in the destination is refused too, not searched forever.
+    var b: [512]u8 = zero()
+    checkpoint_pair(s)
+    n := checkpoint_saved(s, b)
+    s.bonds[0usize].stiffness = infinity
+    expect(!checkpoint_accepts(s, b[0usize:n]))
+}
+
+// checkpoint_cut is the pair after one step with its link cut by hand.
+func checkpoint_cut(s: edit[Simulation]) {
+    var events: [64]BreakEvent = zero()
+    checkpoint_pair(s)
+    s.banks[0usize].broken[0usize] = true
+    checkpoint_step(s, events)
+}
+
+func test_checkpoint_damaged_totals() {
+    var s: Simulation = zero()
+    var b: [512]u8 = zero()
+    checkpoint_cut(s)
+    s.lost = 1.0f64
+    s.first_break = 1u64
+    expect(checkpoint_saved(s, b) == pair_total)
+    s.lost = -1.0f64
+    checkpoint_unsaved(s)
+    checkpoint_cut(s)
+    s.first_break = 2u64 // after the tick it is saved at
+    checkpoint_unsaved(s)
+    // Only a model that has not stepped may lack component totals.
+    checkpoint_cut(s)
+    s.components = 0usize
+    s.labels[1usize] = 0usize
+    s.detached = 0.0f64
+    s.largest = 0.0f64
+    checkpoint_unsaved(s)
+}
+
+// checkpoint_replay runs model s to its end, restoring fresh from each tick
+// in starts. Each restored run must then give the same events and the same
+// checkpoint, which holds the whole state, at every remaining tick.
+func checkpoint_replay(s: edit[Simulation], fresh: view[Simulation], ticks: u64, before: u64) {
+    var events: [64]BreakEvent = zero()
+    var again: [64]BreakEvent = zero()
+    var want: [10088]u8 = zero()
+    var got: [10088]u8 = zero()
+    while s.tick < before { checkpoint_step(s, events) }
+    n := checkpoint_saved(s, want)
+    var r: Simulation = fresh
+    // Put the copy's bank roles the other way round and spoil the spare.
+    r.active = 1usize
+    r.banks[1usize] = fresh.banks[0usize]
+    for i in 0usize..64usize {
+        r.banks[0usize].p[i] = geometry.vec3(9.0f64, 9.0f64, 9.0f64)
+        r.banks[0usize].v[i] = geometry.vec3(9.0f64, 9.0f64, 9.0f64)
+        r.banks[0usize].broken[i] = true
+    }
+    checkpoint_restored(r, want[0usize:n])
+    expect(checkpoint_saved(r, got) == n)
+    expect(checkpoint_same(want, got))
+    while s.tick < ticks {
+        k := checkpoint_step(s, events)
+        expect(checkpoint_step(r, again) == k)
+        for i in 0usize..k {
+            a := events[i]
+            b := again[i]
+            expect(a.tick == b.tick && a.id == b.id && a.a == b.a && a.b == b.b)
+            expect(real_bits(a.extension) == real_bits(b.extension) && real_bits(a.energy) == real_bits(b.energy))
+        }
+        expect(checkpoint_saved(s, want) == n)
+        expect(checkpoint_saved(r, got) == n)
+        expect(checkpoint_same(want, got))
+    }
+}
+
+// checkpoint_first_break is the tick that publishes the first break.
+func checkpoint_first_break(fresh: view[Simulation], ticks: u64) -> u64 {
+    var s: Simulation = fresh
+    var events: [64]BreakEvent = zero()
+    while s.tick < ticks && s.first_break == 0u64 { checkpoint_step(s, events) }
+    expect(s.first_break != 0u64)
+    return s.first_break
+}
+
+func test_checkpoint_replay_ring() {
+    var fresh: Simulation = zero()
+    ring(fresh, 1.0f64, 100usize)
+    at := checkpoint_first_break(fresh, 40u64)
+    for start in [0u64, at - 1u64, at] {
+        var s: Simulation = fresh
+        checkpoint_replay(s, fresh, at + 4u64, start)
+    }
+}
+
+// checkpoint_loaded is the panel with an impulse, then a pull on one corner
+// for ticks 2 to 5 that changes at tick 4, and a last kick.
+func checkpoint_loaded(s: edit[Simulation]) {
+    panel(s, 4.0f64, 200usize)
+    for i in 0usize..4usize {
+        var pull: f64 = 50.0f64
+        if i >= 2usize { pull = -75.0f64 }
+        s.commands[s.count] = Command { tick: 2u64 + u64(i), sequence: 0usize, node: 11usize, impulse: false,
+                                        value: geometry.vec3(0.0f64, pull, 10.0f64) }
+        s.count = s.count + 1usize
+    }
+    s.commands[s.count] = Command { tick: 8u64, sequence: 1usize, node: 5usize, impulse: true,
+                                    value: geometry.vec3(0.0f64, 0.5f64, 0.0f64) }
+    s.count = s.count + 1usize
+}
+
+func test_checkpoint_replay_loads() {
+    var fresh: Simulation = zero()
+    checkpoint_loaded(fresh)
+    for start in [1u64, 3u64, 4u64, 5u64, 8u64] {
+        var s: Simulation = fresh
+        checkpoint_replay(s, fresh, 12u64, start)
+    }
+}
+
+func test_checkpoint_replay_panel_break() {
+    var fresh: Simulation = zero()
+    checkpoint_loaded(fresh)
+    at := checkpoint_first_break(fresh, 200u64)
+    for start in [at - 1u64, at] {
+        var s: Simulation = fresh
+        checkpoint_replay(s, fresh, at + 4u64, start)
+    }
+}
+
+func test_checkpoint_rewind() {
+    // Going back heals nothing by accident: the flags are the saved ones.
+    var s: Simulation = zero()
+    ring(s, 1.0f64, 100usize)
+    var b: [10088]u8 = zero()
+    n := checkpoint_saved(s, b)
+    at := checkpoint_first_break(s, 40u64)
+    var events: [64]BreakEvent = zero()
+    while s.tick < at { checkpoint_step(s, events) }
+    var broken: [10088]u8 = zero()
+    expect(checkpoint_saved(s, broken) == n)
+    checkpoint_restored(s, b[0usize:n])
+    expect(s.tick == 0u64 && s.first_break == 0u64 && s.lost == 0.0f64)
+    for i in 0usize..64usize { expect(!s.banks[s.active].broken[i]) }
+    checkpoint_restored(s, broken[0usize:n])
+    expect(s.tick == at && s.first_break == at && s.lost > 0.0f64)
+}

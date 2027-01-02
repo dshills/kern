@@ -1,0 +1,13 @@
+module lab
+
+// The caller converts its presentation clock to an absolute tick. A frame
+// cap defers work without changing the physical timestep or skipping loads.
+func advance_to(s: edit[Simulation], target: u64, limit: usize) -> Result[u64, Fault] {
+    if target < s.tick { return Err(Invalid) }
+    var remaining: usize = limit
+    while s.tick < target && remaining > 0usize {
+        step(s)?
+        remaining = remaining - 1usize
+    }
+    return Ok(target - s.tick)
+}

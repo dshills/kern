@@ -1,0 +1,297 @@
+// Checkpoints of a Simulation between steps.
+//
+// A checkpoint is little-endian with no padding. Counts, indices and f64
+// bits are u64 words, flags are bytes of 0 or 1, and only slots in use are
+// written. For N nodes, L links and C commands the sections are:
+//
+//     model   magic, format, solver, units, total bytes, N, L, C,
+//             step numerator, step denominator,
+//             N masses, N fixed flags,
+//             L links (a, b, rest, stiffness, limit),
+//             C commands (tick, sequence, node, impulse flag, x, y, z)
+//     state   tick, cursor, N positions, N velocities, L broken flags,
+//             lost, work, reaction, first break,
+//             N labels, components, detached, largest
+//
+// The model section is the exact identity of the run. It is compared with
+// the destination and never loaded, so build the same model first and then
+// restore into it. Bank roles and the spare bank are not part of a
+// checkpoint because no later step depends on them.
+module lab
+import "std/fracture"
+import "std/geometry"
+import "std/math"
+
+const checkpoint_magic: u64 = 4774181000853344331u64 // "KPHYSLAB"
+const checkpoint_format: u64 = 1u64
+// Change the solver revision whenever step would compute different bits.
+const checkpoint_solver: u64 = 1u64
+const checkpoint_si: u64 = 1u64
+
+const two_52: u64 = 4503599627370496u64
+
+// model_bytes and checkpoint_bytes need counts already known to be in range.
+func model_bytes(s: view[Simulation]) -> usize {
+    return 80usize + 9usize * s.nodes + 40usize * s.links + 49usize * s.count
+}
+
+func checkpoint_bytes(s: view[Simulation]) -> usize {
+    return model_bytes(s) + 88usize + 56usize * s.nodes + s.links
+}
+
+// pow2 is 2^n, exact for n up to 1023.
+func pow2(n: u64) -> f64 {
+    var result: f64 = 1.0f64
+    var square: f64 = 2.0f64
+    var left: u64 = n
+    while left > 0u64 {
+        if left % 2u64 == 1u64 { result = result * square }
+        left = left / 2u64
+        if left > 0u64 { square = square * square }
+    }
+    return result
+}
+
+// real_bits is the IEEE 754 encoding of a finite x. Every scaling is by a
+// power of two and exact, so no unsafe cast is needed. Anything else becomes
+// one infinity or one NaN, which real_from refuses.
+func real_bits(x: f64) -> u64 {
+    var sign: u64 = 0u64
+    if x < 0.0f64 || math.negative_zero(x) { sign = 1u64 << 63u32 }
+    if math.is_nan(x) { return (2047u64 << 52u32) | 1u64 }
+    if math.is_inf(x) { return sign | (2047u64 << 52u32) }
+    var a: f64 = math.abs(x)
+    if a < 1.0f64 / pow2(1022u64) { return sign | u64(a * pow2(537u64) * pow2(537u64)) }
+    // Bring a into [2^52, 2^53), where it is the significand.
+    low := f64(two_52)
+    var exponent: u64 = 1075u64
+    var k: u64 = 512u64
+    while k > 0u64 {
+        scale := pow2(k)
+        while a < 2.0f64 * low / scale {
+            a = a * scale
+            exponent = exponent - k
+        }
+        while a >= low * scale {
+            a = a / scale
+            exponent = exponent + k
+        }
+        k = k / 2u64
+    }
+    return sign | (exponent << 52u32) | (u64(a) - two_52)
+}
+
+// real_from undoes real_bits. Infinities and NaNs are refused.
+func real_from(bits: u64) -> Result[f64, Fault] {
+    exponent := (bits >> 52u32) & 2047u64
+    fraction := bits & (two_52 - 1u64)
+    if exponent == 2047u64 { return Err(Invalid) }
+    var x: f64 = 0.0f64
+    if exponent == 0u64 {
+        x = f64(fraction) / pow2(537u64) / pow2(537u64)
+    } else if exponent >= 1075u64 {
+        x = f64(fraction + two_52) * pow2(exponent - 1075u64)
+    } else {
+        down := 1075u64 - exponent
+        x = f64(fraction + two_52) / pow2(down / 2u64) / pow2(down - down / 2u64)
+    }
+    if bits >> 63u32 == 1u64 { x = -x }
+    return Ok(x)
+}
+
+// The writers advance at past what they wrote. Callers have checked the size.
+func write_word(dst: edit[]u8, at: edit[usize], v: u64) {
+    store_le[u64](dst, at, v)
+    at = at + 8usize
+}
+
+func write_real(dst: edit[]u8, at: edit[usize], v: f64) { write_word(dst, at, real_bits(v)) }
+
+func write_vector(dst: edit[]u8, at: edit[usize], v: geometry.Vec3) {
+    write_real(dst, at, v.x)
+    write_real(dst, at, v.y)
+    write_real(dst, at, v.z)
+}
+
+func write_flag(dst: edit[]u8, at: edit[usize], v: bool) {
+    dst[at] = 0u8
+    if v { dst[at] = 1u8 }
+    at = at + 1usize
+}
+
+func read_word(src: view[]u8, at: edit[usize]) -> u64 {
+    v := load_le[u64](src, at)
+    at = at + 8usize
+    return v
+}
+
+// read_small reads a count or index, none of which passes 64 in this lab.
+func read_small(src: view[]u8, at: edit[usize]) -> Result[usize, Fault] {
+    v := read_word(src, at)
+    if v > 64u64 { return Err(Invalid) }
+    return Ok(usize(v))
+}
+
+func read_real(src: view[]u8, at: edit[usize]) -> Result[f64, Fault] {
+    return real_from(read_word(src, at))
+}
+
+func read_vector(src: view[]u8, at: edit[usize]) -> Result[geometry.Vec3, Fault] {
+    x := read_real(src, at)?
+    y := read_real(src, at)?
+    z := read_real(src, at)?
+    return Ok(geometry.vec3(x, y, z))
+}
+
+func read_flag(src: view[]u8, at: edit[usize]) -> Result[bool, Fault] {
+    v := src[at]
+    at = at + 1usize
+    if v > 1u8 { return Err(Invalid) }
+    return Ok(v == 1u8)
+}
+
+func write_model(s: view[Simulation], dst: edit[]u8) -> usize {
+    var at: usize = 0usize
+    write_word(dst, at, checkpoint_magic)
+    write_word(dst, at, checkpoint_format)
+    write_word(dst, at, checkpoint_solver)
+    write_word(dst, at, checkpoint_si)
+    write_word(dst, at, u64(checkpoint_bytes(s)))
+    write_word(dst, at, u64(s.nodes))
+    write_word(dst, at, u64(s.links))
+    write_word(dst, at, u64(s.count))
+    write_word(dst, at, s.numerator)
+    write_word(dst, at, s.denominator)
+    for i in 0usize..s.nodes { write_real(dst, at, s.mass[i]) }
+    for i in 0usize..s.nodes { write_flag(dst, at, s.fixed[i]) }
+    for i in 0usize..s.links {
+        link := s.bonds[i]
+        write_word(dst, at, u64(link.a))
+        write_word(dst, at, u64(link.b))
+        write_real(dst, at, link.rest)
+        write_real(dst, at, link.stiffness)
+        write_real(dst, at, link.limit)
+    }
+    for i in 0usize..s.count {
+        c := s.commands[i]
+        write_word(dst, at, c.tick)
+        write_word(dst, at, u64(c.sequence))
+        write_word(dst, at, u64(c.node))
+        write_flag(dst, at, c.impulse)
+        write_vector(dst, at, c.value)
+    }
+    return at
+}
+
+// check_committed accepts only a state that step could continue from. It
+// recomputes the component reductions of c in place to compare them, so c
+// is a scratch copy. It is unchanged when this returns Ok.
+func check_committed(c: edit[Simulation]) -> Result[(), Fault] {
+    check_lab(c)?
+    bank := c.active
+    if !math.is_finite(c.lost) || c.lost < 0.0f64 || !math.is_finite(c.work) || !valid_vector(c.reaction) ||
+       c.first_break > c.tick { return Err(Invalid) }
+    var damaged: bool = false
+    for i in 0usize..c.links { if c.banks[bank].broken[i] { damaged = true } }
+    // Damage without a first break is allowed: a link may be cut by hand.
+    if !damaged && (c.first_break != 0u64 || c.lost != 0.0f64) { return Err(Invalid) }
+
+    // Every survivor of a committed step is within its limit, and the next
+    // step begins by computing these forces.
+    var after: [64]bool = zero()
+    match fracture.damage_into(c.banks[bank].p[0usize:c.nodes], c.bonds[0usize:c.links],
+                               c.banks[bank].broken[0usize:c.links], after) {
+        Err(e) => return Err(Invalid)
+        Ok(k) => { if k != 0usize { return Err(Invalid) } }
+    }
+    var force: [64]geometry.Vec3 = zero()
+    match internal_forces(c, bank, force) {
+        Err(e) => return Err(Invalid)
+        Ok(u) => {}
+    }
+
+    labels := c.labels
+    components := c.components
+    detached := c.detached
+    largest := c.largest
+    if components == 0usize && c.nodes > 0usize {
+        // The first step makes the first reduction. Until then all are zero.
+        if c.tick != 0u64 || detached != 0.0f64 || largest != 0.0f64 { return Err(Invalid) }
+        for i in 0usize..c.nodes { if labels[i] != 0usize { return Err(Invalid) } }
+        return Ok(())
+    }
+    match groups(c, bank) {
+        Err(e) => return Err(Invalid)
+        Ok(u) => {}
+    }
+    if c.components != components || c.detached != detached || c.largest != largest { return Err(Invalid) }
+    for i in 0usize..c.nodes { if c.labels[i] != labels[i] { return Err(Invalid) } }
+    c.labels = labels
+    return Ok(())
+}
+
+// save writes s to the front of dst and returns the length, at most 10,088
+// bytes. Keep exactly that many: restore refuses a tail. A short dst or a
+// state that step would refuse gives Invalid and leaves dst untouched.
+func save(s: view[Simulation], dst: edit[]u8) -> Result[usize, Fault] {
+    var checked: Simulation = s
+    check_committed(checked)?
+    total := checkpoint_bytes(s)
+    if len(dst) < total { return Err(Invalid) }
+    var at: usize = write_model(s, dst)
+    bank := s.active
+    write_word(dst, at, s.tick)
+    write_word(dst, at, u64(s.cursor))
+    for i in 0usize..s.nodes { write_vector(dst, at, s.banks[bank].p[i]) }
+    for i in 0usize..s.nodes { write_vector(dst, at, s.banks[bank].v[i]) }
+    for i in 0usize..s.links { write_flag(dst, at, s.banks[bank].broken[i]) }
+    write_real(dst, at, s.lost)
+    write_real(dst, at, s.work)
+    write_vector(dst, at, s.reaction)
+    write_word(dst, at, s.first_break)
+    for i in 0usize..s.nodes { write_word(dst, at, u64(s.labels[i])) }
+    write_word(dst, at, u64(s.components))
+    write_real(dst, at, s.detached)
+    write_real(dst, at, s.largest)
+    return Ok(at)
+}
+
+// restore replaces the state of s with the one in src. s must already hold
+// the same model, step and commands, at any tick. Anything else, including
+// a support that is not where s has it, gives Invalid and leaves s as it was.
+func restore(s: edit[Simulation], src: view[]u8) -> Result[(), Fault] {
+    check_lab(s)?
+    if len(src) != checkpoint_bytes(s) { return Err(Invalid) }
+    // Room for a model with every slot in use: 80 + 64 * (9 + 40 + 49).
+    var model: [6352]u8 = zero()
+    var at: usize = write_model(s, model)
+    for i in 0usize..at { if src[i] != model[i] { return Err(Invalid) } }
+
+    var c: Simulation = s
+    bank := c.active
+    c.tick = read_word(src, at)
+    c.cursor = read_small(src, at)?
+    for i in 0usize..c.nodes {
+        p := read_vector(src, at)?
+        if c.fixed[i] && !same_bits(p, s.banks[bank].p[i]) { return Err(Invalid) }
+        c.banks[bank].p[i] = p
+    }
+    for i in 0usize..c.nodes { c.banks[bank].v[i] = read_vector(src, at)? }
+    for i in 0usize..c.links { c.banks[bank].broken[i] = read_flag(src, at)? }
+    c.lost = read_real(src, at)?
+    c.work = read_real(src, at)?
+    c.reaction = read_vector(src, at)?
+    c.first_break = read_word(src, at)
+    for i in 0usize..c.nodes { c.labels[i] = read_small(src, at)? }
+    c.components = read_small(src, at)?
+    c.detached = read_real(src, at)?
+    c.largest = read_real(src, at)?
+    check_committed(c)?
+    s = c
+    return Ok(())
+}
+
+func same_bits(a: geometry.Vec3, b: geometry.Vec3) -> bool {
+    return real_bits(a.x) == real_bits(b.x) && real_bits(a.y) == real_bits(b.y) &&
+           real_bits(a.z) == real_bits(b.z)
+}

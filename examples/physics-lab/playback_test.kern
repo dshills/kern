@@ -1,0 +1,36 @@
+module lab
+
+func play_to(s: edit[Simulation], target: u64, limit: usize) -> u64 {
+    match advance_to(s, target, limit) {
+        Ok(debt) => return debt
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func test_frame_rates_and_catchup() {
+    var direct: Simulation = zero()
+    var shown: Simulation = zero()
+    var expected: [10088]u8 = zero()
+    var actual: [10088]u8 = zero()
+    rates := [24u64, 60u64, 13u64]
+    for i in 0usize..3usize {
+        panel(direct, 8.0f64, 1600usize)
+        panel(shown, 8.0f64, 1600usize)
+        rate := rates[i]
+        var frame: u64 = 1u64
+        while frame <= rate {
+            target := 1600u64 * frame / rate
+            expect(play_to(shown, target, 0usize) == target - direct.tick)
+            expect(play_to(shown, target, 1usize) == target - direct.tick - 1u64)
+            while shown.tick < target {
+                left := play_to(shown, target, usize(frame % 11u64) + 3usize)
+                expect(left == target - shown.tick)
+            }
+            while direct.tick < target { must_step(direct) }
+            expect(checkpoint_saved(direct, expected) == checkpoint_saved(shown, actual))
+            expect(checkpoint_same(expected, actual))
+            frame = frame + 1u64
+        }
+        match advance_to(shown, 0u64, 1usize) { Err(e) => {}; Ok(n) => trap_kind(explicit) }
+    }
+}
