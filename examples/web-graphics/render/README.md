@@ -63,6 +63,36 @@ const finish = surface(maps, kind, uvMetres, tangentWorld, bitangentWorld);
   node internals. Recheck the reflection and layer tests before upgrading
   Three.js. Multiply linear color by the contact occlusion scalar before bloom.
 
+## Temporal anti-aliasing
+
+Use `?taa=1` with any preset, including `?render=all&taa=1`. Play the
+flight to accumulate samples. A fresh seek starts with a centered frame.
+The default path still uses the original renderer without temporal targets.
+
+[The Kern policy](temporal/main.kern) selects an eight-point Halton cycle,
+caps the history weight at 0.85, and rejects changes in camera pose, lens or
+time that would leave too little overlap. The [resolve](temporal/index.mjs)
+takes a perspective camera, the linear RGB film node and the scene pass's
+view Z. Call `render(seconds, reset)` once per frame and `dispose()` on teardown.
+Use a full-frame camera and explicitly reset after changing scene contents.
+
+The renderer stores HDR color and eye distance in three RGBA16F buffers
+(about 47.5 MiB at 1920 × 1080). Before tone mapping, it reprojects the
+previous image, checks depth and constrains history to nearby colors. Fast
+motion reduces the blend. Repeated samples at identical time and pose can
+average across silhouettes. Camera jitter is removed before picking.
+There are no object motion vectors. Vehicles, moving water and foliage
+can still leave short trails. The extra GPU memory and two fullscreen
+passes are reasons to measure on the intended device before enabling it.
+
+Run these checks after building Des Moines. The browser test measures
+static convergence, repeatability, motion and a hard cut on Grand Avenue.
+
+```sh
+node tests/web-graphics/temporal.browser.mjs webgpu webgl2
+KERN_RENDER_ALL=1 node tests/web-graphics/temporal.browser.mjs auto webgl2
+```
+
 ## Local illumination
 
 The [Des Moines adapter](../des-moines/render-modes.mjs) rasterizes the

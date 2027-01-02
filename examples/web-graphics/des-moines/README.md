@@ -39,6 +39,12 @@ comparison, pause at the same point with `?render=classic&t=16.5` and
 Try `?render=illumination&t=16.5` to isolate the light reflected by nearby
 buildings on Grand Avenue. In illumination and all modes, `cityStats().probes`
 reports grid cells, occupied ray samples and one-time bake time in milliseconds.
+Add `&taa=1` to any render preset or use `?taa=1` alone to try
+[temporal anti-aliasing](../render/README.md#temporal-anti-aliasing).
+Press Play to build history. `cityStats().taa` reports frame age and the
+maximum history weight before per-pixel rejection. In capture mode
+`shoot(t, true)` stays independent of earlier frames. Use
+`shoot(t, true, true)` on successive animation frames to retain history.
 These options leave the flight, soundtrack and tree detail settings alone.
 
 | Control | Action |
