@@ -17,6 +17,7 @@ repository root. Open `dist/des-moines/index.html` and append a query.
 | `?render=atmosphere&t=4` | Color and contrast from the foreground to the skyline |
 | `?render=lighting&t=16.5` | Ground contact and shadow edges on Grand Avenue |
 | `?render=illumination&t=16.5` | Local reflections and indirect light on the street |
+| `?render=volumetric&t=43` | Wind-driven cloud layers and mist above the river |
 | `?render=all&t=43` | Combined effects and the reflected view |
 | `?render=classic` | Original rendering, still the default |
 
@@ -62,6 +63,28 @@ const finish = surface(maps, kind, uvMetres, tangentWorld, bitangentWorld);
   main camera share each frame's maps. This relies on r188's CSM and shadow
   node internals. Recheck the reflection and layer tests before upgrading
   Three.js. Multiply linear color by the contact occlusion scalar before bloom.
+
+## Volumetric atmosphere
+
+Compare `?render=atmosphere` with `?render=volumetric` at the same flight
+time. The latter adds three [cloud decks](clouds/main.kern) to the scattering
+sky. Each samples a shared, tiled noise texture and looks toward the sun
+to shade its interior. Wind uses flight time, so seeking restores the same
+sky. The river mirror sees the cloud layers. The environment used for
+material lighting remains the original HDR panorama.
+
+The [valley pass](volume/index.mjs) reconstructs a ray from the flight
+camera and linear eye depth. It takes 20 staggered samples up to the first
+surface or 1,050 metres. Air thins with altitude. A shallower layer follows
+the [riverbanks](volume/main.kern) and collects around the dam. Survey
+roofs cast long shadows through both layers, leaving brighter shafts in
+the gaps. The pass runs before temporal accumulation.
+
+The [roof field](shafts/index.mjs) assumes a fixed sun and static buildings.
+It misses overhangs, trees and traffic. Rebuild it when the sun or buildings
+move. The pass uses the main view's depth, so reflected scenery gets mist
+along the camera-to-water segment only. Other cities need their own bank
+profile and matching world bounds for the two maps.
 
 ## Temporal anti-aliasing
 

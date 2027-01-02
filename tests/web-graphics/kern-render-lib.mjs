@@ -6,7 +6,14 @@ import assert from 'node:assert/strict';
 import {parseArgs} from 'node:util';
 
 export const BASELINE_MODE = 'classic';
-export const VALID_VARIANTS = ['materials', 'atmosphere', 'lighting', 'illumination', 'all'];
+export const VALID_VARIANTS = [
+  'materials',
+  'atmosphere',
+  'lighting',
+  'illumination',
+  'volumetric',
+  'all',
+];
 export const VALID_RENDER_MODES = [BASELINE_MODE, ...VALID_VARIANTS];
 export const PROBE_RENDER_MODES = ['illumination', 'all'];
 export const VALID_BACKENDS = ['auto', 'webgpu', 'webgl2'];
@@ -56,15 +63,41 @@ export const ILLUMINATION_DIFF_LIMITS = {
   minSuiteMaxChanged2Ratio: 0.0005,
 };
 
+export const VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS = {
+  ...DIFF_LIMITS,
+  // Comparing volumetric directly against atmosphere isolates layered clouds
+  // and depth-aware volumetric haze/shafts beyond base atmospheric scattering.
+  minSuiteMaxShotMae: 0.05,
+  minSuiteMeanMae: 0.01,
+  minSuiteMaxDiff: 4,
+  minSuiteMaxChanged2Ratio: 0.001,
+};
+
 export function diffLimitsForVariant(variant, baseline = BASELINE_MODE) {
   if (variant === 'illumination' || (baseline === 'illumination' && variant === BASELINE_MODE)) {
     return ILLUMINATION_DIFF_LIMITS;
+  }
+  if (
+    (variant === 'volumetric' && baseline === 'atmosphere') ||
+    (variant === 'atmosphere' && baseline === 'volumetric')
+  ) {
+    return VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS;
   }
   return DIFF_LIMITS;
 }
 
 export function requiresProbes(renderMode) {
   return PROBE_RENDER_MODES.includes(renderMode);
+}
+
+export function shouldCompareVolumetricToAtmosphere(baseline, variants) {
+  return (
+    baseline !== 'atmosphere' &&
+    baseline !== 'volumetric' &&
+    Array.isArray(variants) &&
+    variants.includes('atmosphere') &&
+    variants.includes('volumetric')
+  );
 }
 
 const CANONICAL_NAMES = new Map(DEFAULT_SHOTS.map((shot) => [shot.t, shot.name]));
@@ -74,11 +107,11 @@ export function usageText() {
     'Usage: node tests/web-graphics/kern-render.browser.mjs [options] [auto|webgpu|webgl2 ...]',
     '',
     'Compare Des Moines ?capture&render=classic against render variants',
-    '(materials, atmosphere, lighting, illumination, all) with visual stats and GPU-synced timings.',
+    '(materials, atmosphere, lighting, illumination, volumetric, all) with visual stats and GPU-synced timings.',
     '',
     'Options:',
-    '  --variant, --variants <list>  Comma-separated variants: materials,atmosphere,lighting,illumination,all',
-    '                                (or classic for baseline-only smoke check). Default: all five.',
+    '  --variant, --variants <list>  Comma-separated variants: materials,atmosphere,lighting,illumination,volumetric,all',
+    '                                (or classic for baseline-only smoke check). Default: all six.',
     '  --baseline <mode>             Baseline render mode. Default: classic.',
     '  --backend, --backends <list>  Comma-separated backends: auto,webgpu,webgl2. Default: auto.',
     '  --times <list>                Comma-separated timestamps in seconds. Default: 4,16.5,31.5,43,56.',
@@ -743,6 +776,22 @@ export function formatConsoleReport(report) {
             `dLuma=${fmtSigned(d.meanLumaDelta, 1)} >8=${fmtPct(d.changed8Ratio)} >16=${fmtPct(d.changed16Ratio)} max=${d.maxDiff}  ` +
             `luma=${fmt(s.meanLuma, 1)} med=${fmt(t.total.median)}ms`,
         );
+      }
+      if (variant.vsAtmosphere) {
+        const vs = variant.vsAtmosphere;
+        const atd = vs.timingDelta;
+        lines.push(
+          `  vs [${vs.baselineMode}] gpu-sync delta=${fmtSigned(atd?.deltaMs)}ms / ${fmtSigned(atd?.deltaPct, 1)}% ` +
+            `(cpu=${fmtSigned(atd?.cpuDeltaMs)}ms wait=${fmtSigned(atd?.gpuWaitDeltaMs)}ms)`,
+        );
+        for (const shot of vs.shots) {
+          const d = shot.diff;
+          lines.push(
+            `    ${shot.name.padEnd(12)} t=${String(shot.t).padStart(4)}  ` +
+              `mae=${fmt(d.mae)} rmse=${fmt(d.rmse)} corr=${fmt(d.lumaCorr, 3)} ` +
+              `dLuma=${fmtSigned(d.meanLumaDelta, 1)} >8=${fmtPct(d.changed8Ratio)} >16=${fmtPct(d.changed16Ratio)} max=${d.maxDiff}`,
+          );
+        }
       }
     }
   }

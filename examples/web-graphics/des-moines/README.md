@@ -35,7 +35,9 @@ or Python environment is needed to watch or build the flight.
 Try [Kern Render](../render/README.md) with `?render=all`. For a direct
 comparison, pause at the same point with `?render=classic&t=16.5` and
 `?render=all&t=16.5`. The individual modes are `materials`, `atmosphere`,
-`lighting` and `illumination`. Use `cityStats().renderMode` to check the active mode.
+`lighting`, `illumination` and `volumetric`. Compare `?render=atmosphere&t=43`
+with `?render=volumetric&t=43` to see the cloud decks and river mist.
+Use `cityStats().renderMode` to check the active mode.
 Try `?render=illumination&t=16.5` to isolate the light reflected by nearby
 buildings on Grand Avenue. In illumination and all modes, `cityStats().probes`
 reports grid cells, occupied ray samples and one-time bake time in milliseconds.

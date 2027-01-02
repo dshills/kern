@@ -7,7 +7,8 @@
 // Examples:
 //   node tests/web-graphics/kern-render.browser.mjs
 //   node tests/web-graphics/kern-render.browser.mjs --backend webgpu --variant materials
-//   node tests/web-graphics/kern-render.browser.mjs --backends webgpu,webgl2 --variants materials,all
+//   node tests/web-graphics/kern-render.browser.mjs --baseline atmosphere --variant volumetric
+//   node tests/web-graphics/kern-render.browser.mjs --backends webgpu,webgl2 --variants materials,volumetric,all
 //   node tests/web-graphics/kern-render.browser.mjs --out-dir /tmp/kern-render
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
@@ -25,6 +26,7 @@ import {
   computeImageStats,
   formatConsoleReport,
   parseCliArgs,
+  shouldCompareVolumetricToAtmosphere,
   summarizeTimingDelta,
   summarizeTimings,
   usageText,
@@ -517,6 +519,52 @@ async function captureRenderMode(browser, baseUrl, {renderMode, backend, config}
   }
 }
 
+async function compareCapturedModes(decoder, baseCapture, varCapture, config) {
+  const shotDiffs = [];
+  const comparedShots = [];
+  for (let i = 0; i < config.shots.length; i++) {
+    const baseShot = baseCapture.shots[i];
+    const varShot = varCapture.shots[i];
+    const pairLabel = `${varCapture.actualBackend} ${baseCapture.renderMode}->${varCapture.renderMode} ${baseShot.name}(t=${baseShot.t})`;
+    assertPoseMatch(baseShot.pose, varShot.pose, pairLabel);
+
+    const {diff, diffPngDataUrl} = await decoder.evaluate(comparePngPairInPage, {
+      baseUrl: baseCapture.pngs.get(baseShot.t),
+      varUrl: varCapture.pngs.get(varShot.t),
+      width: config.viewport.width,
+      height: config.viewport.height,
+      emitDiffPng: !!config.outDir,
+    });
+
+    if (config.outDir && diffPngDataUrl) {
+      const diffFile = [
+        sanitizeFileToken(varCapture.actualBackend),
+        'diff',
+        sanitizeFileToken(baseCapture.renderMode),
+        'vs',
+        sanitizeFileToken(varCapture.renderMode),
+        sanitizeFileToken(baseShot.name),
+        `t${sanitizeFileToken(baseShot.t)}`,
+      ].join('-') + '.png';
+      writeFileSync(join(config.outDir, diffFile), pngBufferFromDataUrl(diffPngDataUrl));
+    }
+
+    shotDiffs.push({shot: baseShot, diff});
+    comparedShots.push({
+      ...varShot,
+      diff,
+    });
+  }
+
+  assertVariantDiffs(shotDiffs, {
+    baseline: baseCapture.renderMode,
+    variant: varCapture.renderMode,
+    backend: varCapture.actualBackend,
+  });
+
+  return {shotDiffs, comparedShots};
+}
+
 export async function runKernRenderSuite(config) {
   const htmlPath = config.html ? resolve(config.html) : DEFAULT_HTML;
   if (!existsSync(htmlPath)) {
@@ -555,6 +603,7 @@ export async function runKernRenderSuite(config) {
           config,
         });
 
+        const capturedByMode = new Map();
         const variantReports = [];
         for (const variantMode of config.variants) {
           const variant = await captureRenderMode(browser, baseUrl, {
@@ -567,57 +616,37 @@ export async function runKernRenderSuite(config) {
             baseline.actualBackend,
             `Backend switched between ${config.baseline} (${baseline.actualBackend}) and ${variantMode} (${variant.actualBackend})`,
           );
-
-          const shotDiffs = [];
-          const comparedShots = [];
-          for (let i = 0; i < config.shots.length; i++) {
-            const baseShot = baseline.shots[i];
-            const varShot = variant.shots[i];
-            const pairLabel = `${variant.actualBackend} ${config.baseline}->${variantMode} ${baseShot.name}(t=${baseShot.t})`;
-            assertPoseMatch(baseShot.pose, varShot.pose, pairLabel);
-
-            const {diff, diffPngDataUrl} = await decoder.evaluate(comparePngPairInPage, {
-              baseUrl: baseline.pngs.get(baseShot.t),
-              varUrl: variant.pngs.get(varShot.t),
-              width: config.viewport.width,
-              height: config.viewport.height,
-              emitDiffPng: !!config.outDir,
-            });
-
-            if (config.outDir && diffPngDataUrl) {
-              const diffFile = [
-                sanitizeFileToken(variant.actualBackend),
-                'diff',
-                sanitizeFileToken(config.baseline),
-                'vs',
-                sanitizeFileToken(variantMode),
-                sanitizeFileToken(baseShot.name),
-                `t${sanitizeFileToken(baseShot.t)}`,
-              ].join('-') + '.png';
-              writeFileSync(join(config.outDir, diffFile), pngBufferFromDataUrl(diffPngDataUrl));
-            }
-
-            shotDiffs.push({shot: baseShot, diff});
-            comparedShots.push({
-              ...varShot,
-              diff,
-            });
+          if (variantMode === 'atmosphere' || variantMode === 'volumetric') {
+            capturedByMode.set(variantMode, variant);
           }
 
-          assertVariantDiffs(shotDiffs, {
-            baseline: config.baseline,
-            variant: variantMode,
-            backend: variant.actualBackend,
-          });
+          const {comparedShots} = await compareCapturedModes(decoder, baseline, variant, config);
 
-          variantReports.push({
+          const variantReport = {
             renderMode: variant.renderMode,
             reportedRenderMode: variant.reportedRenderMode,
             probes: variant.probes,
             timings: variant.timings,
             timingDelta: summarizeTimingDelta(baseline.timings, variant.timings),
             shots: comparedShots,
-          });
+          };
+          variantReports.push(variantReport);
+        }
+
+        // When both atmosphere and volumetric are captured under another baseline,
+        // verify volumetric adds a visible, plausible layer over atmosphere itself.
+        if (shouldCompareVolumetricToAtmosphere(config.baseline, config.variants)) {
+          const atmosphere = capturedByMode.get('atmosphere');
+          const volumetric = capturedByMode.get('volumetric');
+          const {comparedShots} = await compareCapturedModes(decoder, atmosphere, volumetric, config);
+          const volumetricReport = variantReports.find(r => r.renderMode === 'volumetric');
+          if (volumetricReport) {
+            volumetricReport.vsAtmosphere = {
+              baselineMode: 'atmosphere',
+              timingDelta: summarizeTimingDelta(atmosphere.timings, volumetric.timings),
+              shots: comparedShots.map(({name, t, diff}) => ({name, t, diff})),
+            };
+          }
         }
 
         report.backends.push({

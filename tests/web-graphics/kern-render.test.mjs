@@ -8,6 +8,7 @@ import {
   PROBE_RENDER_MODES,
   VALID_RENDER_MODES,
   VALID_VARIANTS,
+  VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS,
   assertNoRendererErrors,
   assertNonBlank,
   assertPoseMatch,
@@ -20,6 +21,7 @@ import {
   formatConsoleReport,
   parseCliArgs,
   requiresProbes,
+  shouldCompareVolumetricToAtmosphere,
   summarizeTimingDelta,
   summarizeTimings,
   usageText,
@@ -393,7 +395,7 @@ test('cityStats().probes validation enforces positive cells/hits, finite nonnega
   assertProbesForMode('all', validSamples, 'all');
 
   // Modes without probes are not required to expose cityStats().probes.
-  for (const mode of ['classic', 'materials', 'atmosphere', 'lighting']) {
+  for (const mode of ['classic', 'materials', 'atmosphere', 'lighting', 'volumetric']) {
     assertProbesForMode(mode, [{context: 'startup', probes: null}], mode);
   }
 
@@ -482,4 +484,211 @@ test('formatConsoleReport prints probe stats when present', () => {
   });
   assert.doesNotMatch(text, /Baseline \[classic\].*probes=/);
   assert.match(text, /Variant  \[illumination\].*probes=768\/1024\(2\.40ms\)/);
+});
+
+test('volumetric mode is part of default variants, CLI parsing, URL builder, usage, and mode predicates', () => {
+  assert.ok(VALID_VARIANTS.includes('volumetric'));
+  assert.ok(VALID_RENDER_MODES.includes('volumetric'));
+  assert.equal(requiresProbes('volumetric'), false);
+  assert.equal(requiresProbes('all'), true);
+
+  const def = parseCliArgs([], {});
+  assert.ok(def.variants.includes('volumetric'));
+  assert.equal(shouldCompareVolumetricToAtmosphere(def.baseline, def.variants), true);
+
+  const onlyVolumetric = parseCliArgs(['--variant', 'volumetric', '--backend', 'webgpu'], {});
+  assert.deepEqual(onlyVolumetric.variants, ['volumetric']);
+  assert.equal(
+    shouldCompareVolumetricToAtmosphere(onlyVolumetric.baseline, onlyVolumetric.variants),
+    false,
+  );
+
+  const reversePair = parseCliArgs(['--variants', 'volumetric,atmosphere'], {});
+  assert.deepEqual(reversePair.variants, ['volumetric', 'atmosphere']);
+  assert.equal(
+    shouldCompareVolumetricToAtmosphere(reversePair.baseline, reversePair.variants),
+    true,
+  );
+
+  const directAtmoBase = parseCliArgs(
+    ['--baseline', 'atmosphere', '--variant', 'volumetric', '--backend', 'webgl2'],
+    {},
+  );
+  assert.equal(directAtmoBase.baseline, 'atmosphere');
+  assert.deepEqual(directAtmoBase.variants, ['volumetric']);
+  assert.equal(
+    shouldCompareVolumetricToAtmosphere(directAtmoBase.baseline, directAtmoBase.variants),
+    false,
+  );
+
+  const reverseDirectBase = parseCliArgs(
+    ['--baseline', 'volumetric', '--variant', 'atmosphere'],
+    {},
+  );
+  assert.equal(
+    shouldCompareVolumetricToAtmosphere(reverseDirectBase.baseline, reverseDirectBase.variants),
+    false,
+  );
+
+  const url = buildDesMoinesUrl('http://127.0.0.1:4123', {
+    renderMode: 'volumetric',
+    backend: 'webgpu',
+  });
+  assert.equal(url, 'http://127.0.0.1:4123/?capture&clean&render=volumetric&renderer=webgpu');
+  assert.match(usageText(), /volumetric/);
+  assert.match(usageText(), /Default: all six\./);
+});
+
+test('volumetric diff validation covers classic baseline and incremental atmosphere delta', () => {
+  const w = 64;
+  const h = 36;
+  const classic = makeSceneRgba(w, h);
+  const atmosphere = makeSceneRgba(w, h, {brightness: 4, warmth: 6, contrast: 1.03});
+
+  assert.equal(diffLimitsForVariant('volumetric'), DIFF_LIMITS);
+  assert.equal(diffLimitsForVariant('volumetric', 'classic'), DIFF_LIMITS);
+  assert.equal(diffLimitsForVariant('classic', 'volumetric'), DIFF_LIMITS);
+  assert.equal(diffLimitsForVariant('volumetric', 'atmosphere'), VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS);
+  assert.equal(diffLimitsForVariant('atmosphere', 'volumetric'), VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS);
+
+  // Subtle layered cloud band in the upper sky plus a light volumetric shaft over atmosphere.
+  const volumetricSkyline = new Uint8ClampedArray(atmosphere);
+  for (let y = 2; y < 8; y++) {
+    for (let x = 10; x < 34; x++) {
+      const idx = (y * w + x) * 4;
+      volumetricSkyline[idx] = Math.min(255, volumetricSkyline[idx] + 8);
+      volumetricSkyline[idx + 1] = Math.min(255, volumetricSkyline[idx + 1] + 6);
+      volumetricSkyline[idx + 2] = Math.min(255, volumetricSkyline[idx + 2] + 4);
+    }
+  }
+  for (let y = 16; y < 28; y++) {
+    for (let x = 28; x < 33; x++) {
+      const idx = (y * w + x) * 4;
+      volumetricSkyline[idx] = Math.min(255, volumetricSkyline[idx] + 6);
+      volumetricSkyline[idx + 1] = Math.min(255, volumetricSkyline[idx + 1] + 5);
+      volumetricSkyline[idx + 2] = Math.min(255, volumetricSkyline[idx + 2] + 3);
+    }
+  }
+
+  // Full classic -> volumetric shift clears standard DIFF_LIMITS.
+  const classicToVolDiff = compareImagePixels(classic, volumetricSkyline, w, h);
+  assertVariantDiffs([{shot: DEFAULT_SHOTS[0], diff: classicToVolDiff}], {
+    baseline: 'classic',
+    variant: 'volumetric',
+    backend: 'webgpu',
+  });
+
+  // Incremental atmosphere -> volumetric delta (with subtle clouds/shafts on skyline & capitol,
+  // unchanged on close street) clears VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS.
+  const sameAtmoDiff = compareImagePixels(atmosphere, atmosphere, w, h);
+  const deltaAtmoDiff = compareImagePixels(atmosphere, volumetricSkyline, w, h);
+  assert.ok(deltaAtmoDiff.mae >= VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS.minSuiteMaxShotMae);
+  assert.ok(deltaAtmoDiff.maxDiff >= VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS.minSuiteMaxDiff);
+  assert.ok(
+    deltaAtmoDiff.changed2Ratio >= VOLUMETRIC_ATMOSPHERE_DIFF_LIMITS.minSuiteMaxChanged2Ratio,
+  );
+
+  const flightVsAtmo = [
+    {shot: DEFAULT_SHOTS[0], diff: deltaAtmoDiff},
+    {shot: DEFAULT_SHOTS[1], diff: sameAtmoDiff},
+    {shot: DEFAULT_SHOTS[2], diff: sameAtmoDiff},
+    {shot: DEFAULT_SHOTS[3], diff: sameAtmoDiff},
+    {shot: DEFAULT_SHOTS[4], diff: sameAtmoDiff},
+  ];
+  assertVariantDiffs(flightVsAtmo, {
+    baseline: 'atmosphere',
+    variant: 'volumetric',
+    backend: 'webgpu',
+  });
+
+  // No-op volumetric (identical to atmosphere) fails cleanly.
+  const noopVsAtmo = validateVariantDiffs(
+    DEFAULT_SHOTS.map((shot) => ({shot, diff: sameAtmoDiff})),
+    {baseline: 'atmosphere', variant: 'volumetric'},
+  );
+  assert.ok(noopVsAtmo.some((msg) => msg.includes('no visible effect')));
+
+  // Pure 1-bit rounding noise over atmosphere also fails.
+  const oneBit = new Uint8ClampedArray(atmosphere);
+  for (let i = 0; i < oneBit.length; i += 16) {
+    oneBit[i] = Math.min(255, oneBit[i] + 1);
+  }
+  const noiseVsAtmo = validateVariantDiffs(
+    DEFAULT_SHOTS.map((shot) => ({shot, diff: compareImagePixels(atmosphere, oneBit, w, h)})),
+    {baseline: 'atmosphere', variant: 'volumetric'},
+  );
+  assert.ok(noiseVsAtmo.some((msg) => msg.includes('max channel diff')));
+  assert.ok(noiseVsAtmo.some((msg) => msg.includes('max changed(>2)')));
+
+  // Washed-out white haze/fog blowout still fails per-shot plausibility bounds.
+  const washedOut = makeSolidRgba(w, h, [245, 245, 245]);
+  const blowoutIssues = validateVariantDiffs(
+    [{shot: DEFAULT_SHOTS[0], diff: compareImagePixels(atmosphere, washedOut, w, h)}],
+    {baseline: 'atmosphere', variant: 'volumetric'},
+  );
+  assert.ok(blowoutIssues.some((msg) => msg.includes('mae=') || msg.includes('lumaCorr')));
+});
+
+test('formatConsoleReport prints volumetric vs atmosphere delta when present', () => {
+  const baseTimings = summarizeTimings([
+    {cpuMs: 2.0, gpuWaitMs: 8.0, totalMs: 10.0, drawCalls: 120, triangles: 500000},
+  ]);
+  const atmoTimings = summarizeTimings([
+    {cpuMs: 2.1, gpuWaitMs: 8.4, totalMs: 10.5, drawCalls: 122, triangles: 500000},
+  ]);
+  const volTimings = summarizeTimings([
+    {cpuMs: 2.4, gpuWaitMs: 9.6, totalMs: 12.0, drawCalls: 126, triangles: 502000},
+  ]);
+  const stats = computeImageStats(makeSceneRgba(64, 36), 64, 36);
+  const classicDiff = compareImagePixels(
+    makeSceneRgba(64, 36),
+    makeSceneRgba(64, 36, {brightness: 8, warmth: 6}),
+    64,
+    36,
+  );
+  const atmoDiff = compareImagePixels(
+    makeSceneRgba(64, 36, {brightness: 4, warmth: 4}),
+    makeSceneRgba(64, 36, {brightness: 8, warmth: 6}),
+    64,
+    36,
+  );
+
+  const withVsAtmo = formatConsoleReport({
+    viewport: {width: 640, height: 360},
+    samples: 1,
+    warmup: 1,
+    outDir: null,
+    backends: [
+      {
+        requestedBackend: 'webgpu',
+        actualBackend: 'webgpu',
+        gpu: 'Test GPU',
+        baseline: {
+          renderMode: 'classic',
+          reportedRenderMode: 'classic',
+          probes: null,
+          timings: baseTimings,
+          shots: [{name: 'skyline', t: 4, imageStats: stats, timings: baseTimings}],
+        },
+        variants: [
+          {
+            renderMode: 'volumetric',
+            reportedRenderMode: 'volumetric',
+            probes: null,
+            timings: volTimings,
+            timingDelta: summarizeTimingDelta(baseTimings, volTimings),
+            shots: [{name: 'skyline', t: 4, imageStats: stats, timings: volTimings, diff: classicDiff}],
+            vsAtmosphere: {
+              baselineMode: 'atmosphere',
+              timingDelta: summarizeTimingDelta(atmoTimings, volTimings),
+              shots: [{name: 'skyline', t: 4, diff: atmoDiff}],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  assert.match(withVsAtmo, /Variant  \[volumetric\]/);
+  assert.match(withVsAtmo, /vs \[atmosphere\] gpu-sync delta=\+1\.50ms/);
+  assert.match(withVsAtmo, /    skyline      t=   4  mae=/);
 });
