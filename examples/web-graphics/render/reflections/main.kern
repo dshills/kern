@@ -1,0 +1,79 @@
+// Radiance that a facade sends back along a reflected ray, under the low
+// Des Moines evening sun. Lengths are metres and colours are linear.
+// Channels 0, 1, 2 are red, green, blue. Direction k points along
+// (cos(k pi/4), sin(k pi/4)) in world x, z, and the facade it hits is taken
+// to face back along it. Every export is pure and takes numbers only.
+module reflections
+import "std/math"
+
+// Unit vector toward the sun, the reverse of the ray (0.535, -0.176, -0.826).
+const sun_x: f64 = -0.535f64
+const sun_z: f64 = 0.826f64
+// Rise of the sun's ray per metre of horizontal travel.
+const sun_slope: f64 = 0.17883f64
+// Height of the facade below its roof whose sunlight is averaged.
+const band: f64 = 30.0f64
+// Extinction per metre: 2 % contrast left at 14 km.
+const haze_extinction: f64 = 0.00027943f64
+const inv_pi: f64 = 0.3183098861837907f64
+const diagonal: f64 = 0.7071067811865476f64
+
+func dir_x(k: u32) -> f64 {
+    if k == 0u32 { return 1.0f64 }
+    if k == 1u32 || k == 7u32 { return diagonal }
+    if k == 2u32 || k == 6u32 { return 0.0f64 }
+    if k == 4u32 { return -1.0f64 }
+    return -diagonal
+}
+
+// Sunlight irradiance on a surface facing the sun.
+func sun(channel: u32) -> f64 {
+    if channel == 0u32 { return 2.5f64 }
+    if channel == 1u32 { return 1.212f64 }
+    return 0.505f64
+}
+
+// Sky irradiance on a vertical wall.
+func sky(channel: u32) -> f64 {
+    if channel == 0u32 { return 0.42f64 }
+    if channel == 1u32 { return 0.55f64 }
+    return 0.80f64
+}
+
+// Radiance of the haze toward the horizon.
+func haze(channel: u32) -> f64 {
+    if channel == 0u32 { return 0.56f64 }
+    if channel == 1u32 { return 0.42f64 }
+    return 0.38f64
+}
+
+// e to the -x for x >= 0, by halving into a short series.
+func decay(x: f64) -> f64 {
+    if !(x > 0.0f64) { return 1.0f64 }
+    if x > 700.0f64 { return 0.0f64 }
+    t := -x
+    halvings := 0u32
+    while t < -0.25f64 {
+        t = t * 0.5f64
+        halvings = halvings + 1u32
+    }
+    y := 1.0f64 + t * (1.0f64 + t / 2.0f64 * (1.0f64 + t / 3.0f64 * (1.0f64 + t / 4.0f64 * (1.0f64 + t / 5.0f64 * (1.0f64 + t / 6.0f64)))))
+    for i in 0u32..halvings { y = y * y }
+    return y
+}
+
+// Fraction of the facade's upper band that clears the shadow of a roof
+// standing distance metres toward the sun. Distance 0 means nothing there.
+extern "C" func reflections_lit(roof: f64, occluder_roof: f64, distance: f64) -> f64 {
+    if !(distance > 0.0f64) { return 1.0f64 }
+    shadow := occluder_roof - distance * sun_slope
+    return math.clamp((roof - shadow) / band, 0.0f64, 1.0f64)
+}
+
+extern "C" func reflections_radiance(k: u32, distance: f64, albedo: f64, lit: f64, channel: u32) -> f64 {
+    // The z component of direction k is the x component two steps back.
+    facing := math.max(0.0f64, -(dir_x(k % 8u32) * sun_x + dir_x((k % 8u32 + 6u32) % 8u32) * sun_z))
+    wall := albedo * inv_pi * (sun(channel) * facing * lit + sky(channel))
+    clear := decay(distance * haze_extinction)
+    return wall * clear + haze(channel) * (1.0f64 - clear)
+}
