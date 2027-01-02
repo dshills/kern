@@ -51,8 +51,8 @@ extern "C" func volume_river_density(x: f64, z: f64) -> f64 {
 extern "C" func volume_falloff() -> f64 { return 48.0f64 }
 
 // Extinction per metre of the haze at river datum.
-extern "C" func volume_extinction() -> f64 { return 0.00022f64 }
+extern "C" func volume_extinction() -> f64 { return 0.000175f64 }
 
 // Extra mist over the river, as a multiple of the haze:
 // The extra layer hugs the water with a shorter scale height than the valley haze.
-extern "C" func volume_river_gain() -> f64 { return 3.0f64 }
+extern "C" func volume_river_gain() -> f64 { return 1.35f64 }

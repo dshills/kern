@@ -52,7 +52,7 @@ export function valleyLight(api, geometry, sun) {
       clear.mulAssign(transmission);
     });
     const forward = direction.dot(light).clamp().pow(6);
-    const sunlit = vec3(1, 0.69, 0.37).mul(forward.mul(2.5).add(0.96));
+    const sunlit = vec3(1, 0.69, 0.37).mul(forward.mul(1.65).add(0.88));
     return mix(vec3(0.19, 0.25, 0.35), color, clear).add(sunlit.mul(lit));
   })();
 }

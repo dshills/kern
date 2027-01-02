@@ -64,5 +64,5 @@ test('lookup texture has x along width and z along height', () => {
 });
 
 test('policy values', () => {
-  assert.deepEqual(volumePolicy(api), {falloff: 48, extinction: 0.00022, riverGain: 3});
+  assert.deepEqual(volumePolicy(api), {falloff: 48, extinction: 0.000175, riverGain: 1.35});
 });
