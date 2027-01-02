@@ -8,14 +8,19 @@
 //             step numerator, step denominator,
 //             N masses, N fixed flags,
 //             L links (a, b, rest, stiffness, limit),
-//             C commands (tick, sequence, node, impulse flag, x, y, z)
+//             C commands (tick, sequence, node, impulse flag, x, y, z),
+//             initial N positions, N velocities, L broken flags
 //     state   tick, cursor, N positions, N velocities, L broken flags,
 //             lost, work, reaction, first break,
 //             N labels, components, detached, largest
 //
 // The model section is the exact identity of the run. It is compared with
 // the destination and never loaded, so build the same model first and then
-// restore into it. Bank roles and the spare bank are not part of a
+// restore into it. A Simulation does not keep its initial state, so the
+// caller copies the active bank before the first step and passes that copy to
+// save and restore. Two runs that differ only in how they began are then
+// different runs. Work, loss and reaction are checked against what the run
+// could have produced, but only a replay can prove their values. Bank roles and the spare bank are not part of a
 // checkpoint because no later step depends on them.
 module lab
 import "std/fracture"
@@ -23,7 +28,7 @@ import "std/geometry"
 import "std/math"
 
 const checkpoint_magic: u64 = 4774181000853344331u64 // "KPHYSLAB"
-const checkpoint_format: u64 = 1u64
+const checkpoint_format: u64 = 2u64
 // Change the solver revision whenever step would compute different bits.
 const checkpoint_solver: u64 = 1u64
 const checkpoint_si: u64 = 1u64
@@ -32,7 +37,7 @@ const two_52: u64 = 4503599627370496u64
 
 // model_bytes and checkpoint_bytes need counts already known to be in range.
 func model_bytes(s: view[Simulation]) -> usize {
-    return 80usize + 9usize * s.nodes + 40usize * s.links + 49usize * s.count
+    return 80usize + 57usize * s.nodes + 41usize * s.links + 49usize * s.count
 }
 
 func checkpoint_bytes(s: view[Simulation]) -> usize {
@@ -150,7 +155,7 @@ func read_flag(src: view[]u8, at: edit[usize]) -> Result[bool, Fault] {
     return Ok(v == 1u8)
 }
 
-func write_model(s: view[Simulation], dst: edit[]u8) -> usize {
+func write_model(s: view[Simulation], initial: view[Bank], dst: edit[]u8) -> usize {
     var at: usize = 0usize
     write_word(dst, at, checkpoint_magic)
     write_word(dst, at, checkpoint_format)
@@ -180,21 +185,60 @@ func write_model(s: view[Simulation], dst: edit[]u8) -> usize {
         write_flag(dst, at, c.impulse)
         write_vector(dst, at, c.value)
     }
+    for i in 0usize..s.nodes { write_vector(dst, at, initial.p[i]) }
+    for i in 0usize..s.nodes { write_vector(dst, at, initial.v[i]) }
+    for i in 0usize..s.links { write_flag(dst, at, initial.broken[i]) }
     return at
+}
+
+// check_history accepts only a state that a run from initial could reach, as
+// far as the state alone can show.
+func check_history(s: view[Simulation], initial: view[Bank]) -> Result[(), Fault] {
+    bank := s.active
+    var supported: bool = false
+    for i in 0usize..s.nodes {
+        p := initial.p[i]
+        v := initial.v[i]
+        if !valid_vector(p) || !valid_vector(v) { return Err(Invalid) }
+        if s.fixed[i] {
+            supported = true
+            if v.x != 0.0f64 || v.y != 0.0f64 || v.z != 0.0f64 { return Err(Invalid) }
+        }
+        // Supports never move, and nothing has moved before the first step.
+        if (s.fixed[i] || s.tick == 0u64) && !same_bits(s.banks[bank].p[i], p) { return Err(Invalid) }
+        if s.tick == 0u64 && !same_bits(s.banks[bank].v[i], v) { return Err(Invalid) }
+    }
+    // The first step refuses a start with a link past its limit.
+    var after: [64]bool = zero()
+    match fracture.damage_into(initial.p[0usize:s.nodes], s.bonds[0usize:s.links],
+                               initial.broken[0usize:s.links], after) {
+        Err(e) => return Err(Invalid)
+        Ok(k) => { if k != 0usize { return Err(Invalid) } }
+    }
+
+    // Links never heal. Only a break after the start loses energy, and the
+    // first one sets first_break.
+    var damaged: bool = false
+    for i in 0usize..s.links {
+        if initial.broken[i] && !s.banks[bank].broken[i] { return Err(Invalid) }
+        if s.banks[bank].broken[i] && !initial.broken[i] { damaged = true }
+    }
+    if damaged != (s.first_break != 0u64) || s.first_break > s.tick { return Err(Invalid) }
+    if !damaged && real_bits(s.lost) != 0u64 { return Err(Invalid) }
+    // Only commands do work and only supports react. Both totals start at +0.
+    if s.cursor == 0usize && real_bits(s.work) != 0u64 { return Err(Invalid) }
+    if (s.tick == 0u64 || !supported) && !same_bits(s.reaction, geometry.vec3(0.0f64, 0.0f64, 0.0f64)) { return Err(Invalid) }
+    return Ok(())
 }
 
 // check_committed accepts only a state that step could continue from. It
 // recomputes the component reductions of c in place to compare them, so c
 // is a scratch copy. It is unchanged when this returns Ok.
-func check_committed(c: edit[Simulation]) -> Result[(), Fault] {
+func check_committed(c: edit[Simulation], initial: view[Bank]) -> Result[(), Fault] {
     check_lab(c)?
     bank := c.active
-    if !math.is_finite(c.lost) || c.lost < 0.0f64 || !math.is_finite(c.work) || !valid_vector(c.reaction) ||
-       c.first_break > c.tick { return Err(Invalid) }
-    var damaged: bool = false
-    for i in 0usize..c.links { if c.banks[bank].broken[i] { damaged = true } }
-    // Damage without a first break is allowed: a link may be cut by hand.
-    if !damaged && (c.first_break != 0u64 || c.lost != 0.0f64) { return Err(Invalid) }
+    if !math.is_finite(c.lost) || c.lost < 0.0f64 || !math.is_finite(c.work) || !valid_vector(c.reaction) { return Err(Invalid) }
+    check_history(c, initial)?
 
     // Every survivor of a committed step is within its limit, and the next
     // step begins by computing these forces.
@@ -215,7 +259,7 @@ func check_committed(c: edit[Simulation]) -> Result[(), Fault] {
     detached := c.detached
     largest := c.largest
     if components == 0usize && c.nodes > 0usize {
-        // The first step makes the first reduction. Until then all are zero.
+        // The first step reduces at the latest. Until then all are zero.
         if c.tick != 0u64 || detached != 0.0f64 || largest != 0.0f64 { return Err(Invalid) }
         for i in 0usize..c.nodes { if labels[i] != 0usize { return Err(Invalid) } }
         return Ok(())
@@ -230,15 +274,15 @@ func check_committed(c: edit[Simulation]) -> Result[(), Fault] {
     return Ok(())
 }
 
-// save writes s to the front of dst and returns the length, at most 10,088
-// bytes. Keep exactly that many: restore refuses a tail. A short dst or a
+// save writes s to the front of dst and returns the length, at most 13,224
+// bytes. initial is the active bank as it was before the first step. Keep exactly that many: restore refuses a tail. A short dst or a
 // state that step would refuse gives Invalid and leaves dst untouched.
-func save(s: view[Simulation], dst: edit[]u8) -> Result[usize, Fault] {
+func save(s: view[Simulation], initial: view[Bank], dst: edit[]u8) -> Result[usize, Fault] {
     var checked: Simulation = s
-    check_committed(checked)?
+    check_committed(checked, initial)?
     total := checkpoint_bytes(s)
     if len(dst) < total { return Err(Invalid) }
-    var at: usize = write_model(s, dst)
+    var at: usize = write_model(s, initial, dst)
     bank := s.active
     write_word(dst, at, s.tick)
     write_word(dst, at, u64(s.cursor))
@@ -257,25 +301,21 @@ func save(s: view[Simulation], dst: edit[]u8) -> Result[usize, Fault] {
 }
 
 // restore replaces the state of s with the one in src. s must already hold
-// the same model, step and commands, at any tick. Anything else, including
-// a support that is not where s has it, gives Invalid and leaves s as it was.
-func restore(s: edit[Simulation], src: view[]u8) -> Result[(), Fault] {
+// the same model, step and commands, at any tick, and initial must be the bank
+// that run began with. Anything else gives Invalid and leaves s as it was.
+func restore(s: edit[Simulation], initial: view[Bank], src: view[]u8) -> Result[(), Fault] {
     check_lab(s)?
     if len(src) != checkpoint_bytes(s) { return Err(Invalid) }
-    // Room for a model with every slot in use: 80 + 64 * (9 + 40 + 49).
-    var model: [6352]u8 = zero()
-    var at: usize = write_model(s, model)
+    // Room for a model with every slot in use: 80 + 64 * (57 + 41 + 49).
+    var model: [9488]u8 = zero()
+    var at: usize = write_model(s, initial, model)
     for i in 0usize..at { if src[i] != model[i] { return Err(Invalid) } }
 
     var c: Simulation = s
     bank := c.active
     c.tick = read_word(src, at)
     c.cursor = read_small(src, at)?
-    for i in 0usize..c.nodes {
-        p := read_vector(src, at)?
-        if c.fixed[i] && !same_bits(p, s.banks[bank].p[i]) { return Err(Invalid) }
-        c.banks[bank].p[i] = p
-    }
+    for i in 0usize..c.nodes { c.banks[bank].p[i] = read_vector(src, at)? }
     for i in 0usize..c.nodes { c.banks[bank].v[i] = read_vector(src, at)? }
     for i in 0usize..c.links { c.banks[bank].broken[i] = read_flag(src, at)? }
     c.lost = read_real(src, at)?
@@ -286,7 +326,7 @@ func restore(s: edit[Simulation], src: view[]u8) -> Result[(), Fault] {
     c.components = read_small(src, at)?
     c.detached = read_real(src, at)?
     c.largest = read_real(src, at)?
-    check_committed(c)?
+    check_committed(c, initial)?
     s = c
     return Ok(())
 }

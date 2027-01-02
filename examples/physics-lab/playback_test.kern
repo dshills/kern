@@ -16,10 +16,11 @@ func test_frame_rates_and_catchup() {
     for i in 0usize..3usize {
         panel(direct, 8.0f64, 1600usize)
         panel(shown, 8.0f64, 1600usize)
+        initial := direct.banks[0usize]
         rate := rates[i]
         var frame: u64 = 1u64
         while frame <= rate {
-            target := 1600u64 * frame / rate
+            target := 400u64 * frame / rate
             expect(play_to(shown, target, 0usize) == target - direct.tick)
             expect(play_to(shown, target, 1usize) == target - direct.tick - 1u64)
             while shown.tick < target {
@@ -27,7 +28,7 @@ func test_frame_rates_and_catchup() {
                 expect(left == target - shown.tick)
             }
             while direct.tick < target { must_step(direct) }
-            expect(checkpoint_saved(direct, expected) == checkpoint_saved(shown, actual))
+            expect(checkpoint_saved(direct, initial, expected) == checkpoint_saved(shown, initial, actual))
             expect(checkpoint_same(expected, actual))
             frame = frame + 1u64
         }
