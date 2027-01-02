@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import io
+import subprocess
 import runpy
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,16 @@ ci = runpy.run_path(str(SCRIPT))
 
 
 class SelectionTests(unittest.TestCase):
+    @patch("sys.argv", ["ci-tests.py", "fixtures"])
+    @patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(
+        1, ["go", "test"], output="fixture build failed"))
+    def test_discovery_error(self, _output):
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit) as exit_status:
+                ci["main"]()
+            self.assertEqual(exit_status.exception.code, 1)
+            self.assertIn("fixture build failed", err.getvalue())
+
     def test_matrix_covers_all_lanes(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
         suites = re.findall(r"^ +suite: \[([^\]]+)\]", workflow, re.M)
@@ -20,7 +32,7 @@ class SelectionTests(unittest.TestCase):
     def test_partition(self, output):
         names = {"TestFixtures", "TestFixturesNew", "TestSelfhostIR", "TestQ",
                  "TestZ", "TestA", "Example", "FuzzCheck"}
-        output.return_value = "\n".join(sorted(names)) + "\nBenchmarkNew\nok pkg\n"
+        output.return_value = "\n".join(sorted(names)) + "\nBenchmarkNew\nTest config loaded\nok pkg\n"
         seen = set()
         for group in ci["LANES"][1:]:
             args, selected = ci["selection"](group)

@@ -30,7 +30,7 @@ def selection(group):
         return packages, set()
     # Use this runner's build tags and architecture. Include examples and fuzz seeds.
     listing = subprocess.check_output(["go", "test", "./tests", "-list=."], text=True)
-    names = {s for s in listing.splitlines() if s.startswith(("Test", "Fuzz", "Example"))}
+    names = {s for s in listing.splitlines() if s.isidentifier() and s.startswith(("Test", "Fuzz", "Example"))}
     selected = {s for s in names if lane(s) == group}
     if not selected:
         sys.exit(f"no tests discovered for {group}")
@@ -42,12 +42,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", choices=LANES)
     group = parser.parse_args().group
-    args, expected = selection(group)
+    try:
+        args, expected = selection(group)
+    except subprocess.CalledProcessError as exc:
+        print(exc.output or "", end="", file=sys.stderr)
+        sys.exit(exc.returncode)
     print(f"{group}: {len(expected)} tests" if expected else f"{len(args)} packages", flush=True)
     with tempfile.TemporaryDirectory() as folder:
         events = Path(folder) / "events.jsonl"
         with events.open("wb") as out:
-            result = subprocess.run(["go", "test", "-json", "-timeout=40m", *args], stdout=out)
+            result = subprocess.run(["go", "test", "-json", "-count=1", "-timeout=40m", *args], stdout=out)
         # Preserve Go's status and diagnostics even if the timing report fails.
         if result.returncode:
             with events.open() as stream:
@@ -57,9 +61,10 @@ def main():
                     except json.JSONDecodeError:
                         print(line, end="")
                         continue
-                    if "Output" in event and (event.get("OutputType") != "frame"
-                                              or "--- FAIL:" in event["Output"]):
-                        print(event["Output"], end="")
+                    output = event.get("Output", "")
+                    if not output.lstrip().startswith(("=== RUN ", "=== PAUSE ", "=== CONT ",
+                                                       "=== NAME ", "--- PASS:", "--- SKIP:")):
+                        print(output, end="")
         report = subprocess.run([sys.executable, str(Path(__file__).with_name("test-timings.py")), str(events)])
         if result.returncode or report.returncode:
             sys.exit(1)

@@ -72,6 +72,28 @@ class TestTimings(unittest.TestCase):
         self.assertNotIn("TestParent/subA", rendered)
         self.assertNotIn("TestFast", rendered)
 
+    def test_cached_replay_does_not_inflate_timings(self):
+        report = mod.parse_events(_jsonl(
+            {"Action": "pass", "Package": "p", "Test": "TestA", "Elapsed": 35},
+            {"Action": "output", "Package": "p", "Output": "ok  \tp\t(cached)\n"},
+            {"Action": "pass", "Package": "p", "Elapsed": 0.005},
+            {"Action": "pass", "Package": "p", "Test": "TestA", "Elapsed": 2},
+            {"Action": "output", "Package": "p", "Output": "some data (cached)\n"},
+            {"Action": "pass", "Package": "p", "Elapsed": 2.1},
+        ))
+        self.assertTrue(report.packages["p"].cached)
+        self.assertEqual(report.tests["p", "TestA"].elapsed, 2)
+        self.assertEqual(report.tests["p", "TestA"].runs, 2)
+
+    def test_failed_build_is_reported_once(self):
+        report = mod.parse_events(_jsonl(
+            {"Action": "build-fail", "ImportPath": "dep"},
+            {"Action": "fail", "Package": "p", "FailedBuild": "dep"},
+            {"Action": "fail", "Package": "q", "FailedBuild": "missing"},
+        ))
+        self.assertEqual(report.build_failures, ["dep", "missing"])
+        self.assertTrue(report.has_failure)
+
     def test_skipped_and_cached_exit_zero(self) -> None:
         lines = _jsonl(
             {"Action": "start", "Package": "example.com/empty"},

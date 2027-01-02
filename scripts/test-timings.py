@@ -90,6 +90,8 @@ def parse_events(lines: Iterable[str]) -> Report:
     started_packages: dict[str, int] = {}
     running_tests: dict[tuple[str, str], int] = {}
     cached_packages: set[str] = set()
+    # Go announces a cache hit only after replaying the individual test events.
+    pending: dict[str, list[tuple[TestTiming, float]]] = {}
     seen_build_failures: set[str] = set()
     seen_failed_subtests: set[tuple[str, str]] = set()
 
@@ -129,9 +131,14 @@ def parse_events(lines: Iterable[str]) -> Report:
 
         if action == "output" and not test:
             output = event.get("Output")
-            if isinstance(output, str) and "(cached)" in output:
+            if isinstance(output, str) and output.rstrip() == f"ok  \t{pkg}\t(cached)":
                 cached_packages.add(pkg)
             continue
+
+        failed_build = event.get("FailedBuild")
+        if isinstance(failed_build, str) and failed_build and failed_build not in seen_build_failures:
+            seen_build_failures.add(failed_build)
+            report.build_failures.append(failed_build)
 
         if action == "build-fail":
             if pkg not in seen_build_failures:
@@ -164,7 +171,7 @@ def parse_events(lines: Iterable[str]) -> Report:
             if entry is None:
                 entry = TestTiming(package=pkg, test=test)
                 report.tests[key] = entry
-            entry.elapsed += elapsed
+            pending.setdefault(pkg, []).append((entry, elapsed))
             entry.runs += 1
             entry.status = _merge_status(entry.status, action)
         else:
@@ -177,8 +184,16 @@ def parse_events(lines: Iterable[str]) -> Report:
             entry.elapsed += elapsed
             entry.runs += 1
             entry.status = _merge_status(entry.status, action)
-            if pkg in cached_packages and action == "pass" and elapsed == 0.0:
-                entry.cached = True
+            cached = pkg in cached_packages and action == "pass"
+            cached_packages.discard(pkg)
+            entry.cached |= cached
+            for test_entry, duration in pending.pop(pkg, []):
+                if not cached:
+                    test_entry.elapsed += duration
+
+    for unfinished in pending.values():
+        for test_entry, duration in unfinished:
+            test_entry.elapsed += duration
 
     report.incomplete_packages = sorted(p for p, count in started_packages.items() if count > 0)
     report.incomplete_tests = sorted(k for k, count in running_tests.items() if count > 0)
