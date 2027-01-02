@@ -594,7 +594,7 @@ export async function createRenderer(canvas, {profile} = {}) {
     }
 
     return {
-      backend:'webgpu',prepare,
+      backend:'webgpu',limit:device.limits.maxTextureDimension2D,prepare,
       get failure() { return failure; },
       draw(frame) {
         available();

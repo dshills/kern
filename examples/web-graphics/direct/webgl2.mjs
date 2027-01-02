@@ -624,7 +624,7 @@ export async function createRenderer(canvas) {
   canvas.addEventListener('webglcontextlost',lost);
   attempt(build);
   return {
-    backend:'webgl2',
+    backend:'webgl2',limit:Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS)),
     get failure() { if (!failure && gl.isContextLost()) lost(); return failure; },
     prepare,
     draw(frame) {

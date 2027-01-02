@@ -10,11 +10,15 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
-  photographic:{type:'boolean'}, title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'}, 'wildlife-pair':{type:'boolean'},
+  engine:{type:'string',default:'three'}, photographic:{type:'boolean'}, title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'}, 'wildlife-pair':{type:'boolean'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
 const {target} = args;
+const kernEngine = args.engine==='kern';
+if (!kernEngine && args.engine!=='three') throw Error('Expected --engine kern or three');
+if (kernEngine && (!args.project || target!=='wasm32' || args.cutaway || args['wildlife-inspect'] || args['wildlife-pair']))
+  throw Error('Kern Render requires --project and a wasm32 scene without extensions');
 const inspect = args['wildlife-inspect'];
 if (inspect && (!args.project || args.cutaway)) throw Error('Use --wildlife-inspect with the wildlife project only');
 if (!['wasm32','wasm64'].includes(target)) throw Error('Expected wasm32 or wasm64');
@@ -30,9 +34,9 @@ if (args['wildlife-pair']) {
 const dest = resolve(args.out ?? resolve(root,'dist/web-graphics'));
 mkdirSync(dest,{recursive:true});
 const template = readFileSync(resolve(here,'stage.html.in'),'utf8');
-const license = readFileSync(resolve(here,'node_modules/three/LICENSE'),'utf8');
+const license = kernEngine ? null : readFileSync(resolve(here,'node_modules/three/LICENSE'),'utf8');
 let kern = process.env.KERN;
-if (!kern && (!args.module || args.photographic)) {
+if (!kern && (!args.module || args.photographic || kernEngine)) {
   kern = resolve(root,'dist/kern-scenes');
   execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
 }
@@ -44,6 +48,7 @@ function escapeText(value) {
 async function pack(name,title,guide) {
   const cwd = resolve(args.project ?? resolve(here,name));
   const assets = await readAssets(cwd);
+  if (kernEngine && assets.length) throw Error('Kern Render does not support external models');
   const base = resolve(dest,name+(target==='wasm64'?'64':''));
   const path = args.module ?? base+'.wasm';
   if (!args.module) execFileSync(kern,['build','--target='+target,'--opt=release','-o',path,...(inspect ? ['inspect/main.kern'] : [])],{cwd,stdio:'inherit'});
@@ -57,15 +62,23 @@ async function pack(name,title,guide) {
   writeFileSync(base+'.json', JSON.stringify(inventory,null,2)+'\n');
   for (const test of [false,true]) {
     const result = await build({
-      absWorkingDir:here,entryPoints:['stage.mjs'],bundle:true,write:false,
+      absWorkingDir:here,entryPoints:[kernEngine?'../../render/stage.mjs':'stage.mjs'],metafile:kernEngine,bundle:true,write:false,
       minify:true,target:'es2022',format:'iife',
-      plugins:args.photographic ? [kernModules(kern, dest)] : [],
+      plugins:args.photographic || kernEngine ? [kernModules(kern, dest)] : [],
       define:{PHOTOGRAPHIC:String(!!args.photographic), WILDLIFE_INSPECT:String(!!inspect), CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
-        SCENE_MODELS:JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
+        SCENE_MODELS:kernEngine?"null":JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
     });
+    if (kernEngine) {
+      const inputs=Object.keys(result.metafile.inputs);
+      for (const file of inputs) {
+        if (!/^(?:\.\.\/\.\.\/render\/|direct\/|render\/|scene-protocol\.mjs$|\.\.\/wasm64\/host\.mjs$)/.test(file) ||
+            /three|node_modules|tsl/i.test(file)) throw Error('Unexpected Kern Render dependency '+file);
+      }
+      if (!test) writeFileSync(base+'.inputs.json',JSON.stringify(inputs,null,2)+'\n');
+    }
     const page = template.replace('<button id="play"',name==='box'||inspect?'<button hidden id="play"':'<button id="play"')
       .replace(/SCENE_TITLE|SCENE_GUIDE|\/\*BUNDLE\*\//g, key =>
-        key === 'SCENE_TITLE' ? escapeText(title) : key === 'SCENE_GUIDE' ? escapeText(guide) : result.outputFiles[0].text) + '\n<!-- Three.js\n'+license+'-->\n';
+        key === 'SCENE_TITLE' ? escapeText(title) : key === 'SCENE_GUIDE' ? escapeText(guide) : result.outputFiles[0].text) + (kernEngine?'':'\n<!-- Three.js\n'+license+'-->\n');
     const path = base+(test?'-test':'')+'.html';
     writeFileSync(path,page);
     console.log(path);
