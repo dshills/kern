@@ -37,6 +37,10 @@ func trace_run_one(out_path: view[]u8, strength_arg: view[]u8, steps_arg: view[]
             return 2i32
         }
     }
+    if !trace_valid_strength(strength) {
+        trace_err("ring_trace_native: strength must be finite and non-negative\n")
+        return 2i32
+    }
     var steps_u64: u64 = 0u64
     match str.parse_u64(steps_arg) {
         Some(v) => { steps_u64 = v }

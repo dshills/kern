@@ -10,7 +10,7 @@
 //   node specs/kern-physics/probe/p0_verify.mjs [--kern=dist/physics-study/kern] [--out-dir=dist/physics-study/p0]
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -428,6 +428,119 @@ function runInjectedDifferenceTests(baseTraceBytes, outDir) {
     );
   }
 
+  // Copies a trace and edits its header fields in place.
+  const withHeader = (bytes, edit) => {
+    const copy = Uint8Array.from(bytes);
+    edit(new DataView(copy.buffer));
+    return copy;
+  };
+
+  // 14. 'report' mode excuses discrete differences but never continuous ones
+  {
+    const flagOnly = mutateTraceBytes(baseTraceBytes, {
+      kind: 'broken_from',
+      frame: 100,
+      id: intactLinkAt100,
+      value: 1,
+    });
+    const both = mutateTraceBytes(flagOnly, { kind: 'v', frame: 120, id: 5, component: 'y', delta: 1e-6 });
+    const cmpFlag = compareTraces(baseTraceBytes, flagOnly, { discreteMode: 'report' });
+    const cmpBoth = compareTraces(baseTraceBytes, both, { discreteMode: 'report' });
+    const ok =
+      cmpFlag.ok &&
+      !cmpFlag.discreteOk &&
+      cmpFlag.firstBrokenDiff?.tick === 100 &&
+      !cmpBoth.ok &&
+      !cmpBoth.continuousOk &&
+      cmpBoth.firstContinuousDiff?.tick === 120;
+    record('report_mode_keeps_continuous', ok, `flag_only.ok=${cmpFlag.ok}, flag_and_velocity.ok=${cmpBoth.ok}`);
+  }
+
+  // 15. Common-tick overlap must include stepped state, not just the initial condition
+  {
+    const even = mutateTraceBytes(baseTraceBytes, { kind: 'subset_frames', frames: [0, 2, 4] });
+    const odd = mutateTraceBytes(baseTraceBytes, { kind: 'subset_frames', frames: [0, 1, 3] });
+    const later = mutateTraceBytes(baseTraceBytes, { kind: 'subset_frames', frames: [0, 1, 4] });
+    const zeroOnly = compareTraces(even, odd, { commonTicks: true });
+    const stepped = compareTraces(even, later, { commonTicks: true });
+    const ok = !zeroOnly.ok && zeroOnly.firstDiff?.field === 'tick' && stepped.ok && stepped.framesCompared === 2;
+    record('common_ticks_needs_stepped_state', ok, formatDiffEntry(zeroOnly.firstDiff));
+  }
+
+  // 16. Header dt and strength compare relatively, even far below the old 1e-15 absolute floor
+  {
+    const compareField = (offset, a, b) =>
+      compareTraces(
+        withHeader(baseTraceBytes, (dv) => dv.setFloat64(offset, a, true)),
+        withHeader(baseTraceBytes, (dv) => dv.setFloat64(offset, b, true)),
+        { checkHeaderMeta: true }
+      );
+    const dtBad = compareField(32, 1e-16, 2e-16);
+    const dtRounded = compareField(32, 1e-16, 1e-16 * (1 + 1e-15));
+    const strengthBad = compareField(40, 1e-16, 2e-16);
+    const ok =
+      !dtBad.ok && dtBad.firstDiff?.component === 'dt' && dtRounded.ok &&
+      !strengthBad.ok && strengthBad.firstDiff?.component === 'meta';
+    record('header_scalars_compare_relatively', ok, formatDiffEntry(dtBad.firstDiff));
+  }
+
+  // 17. Energy drift is null, not a perfect 0, when a trace carries no diagnostics
+  {
+    const bare = summarizeRingTrace(mutateTraceBytes(baseTraceBytes, { kind: 'strip_diagnostics' }));
+    const full = summarizeRingTrace(baseTraceBytes);
+    const ok = bare.peakEnergyRel === null && full.peakEnergyRel > 0 && bare.finalMask === full.finalMask;
+    record('uninstrumented_energy_is_null', ok, `bare=${bare.peakEnergyRel}, full=${full.peakEnergyRel}`);
+  }
+
+  // 18. Invalid programmatic options throw instead of silently changing the policy
+  {
+    const invalid = [
+      { absTol: Number.NaN },
+      { absTol: -1 },
+      { relTol: Number.POSITIVE_INFINITY },
+      { relTol: '1e-9' },
+      { discreteMode: 'reprot' },
+      { compareDiagnostics: 'required' },
+      { commonTicks: 'false' },
+      { checkHeaderMeta: 1 },
+      { checkMonotonicDamage: 'no' },
+      { absTolerance: 1e-10 },
+    ];
+    for (const options of invalid) {
+      assert.throws(() => compareTraces(baseTraceBytes, baseTraceBytes, options), TypeError, JSON.stringify(options));
+    }
+    record('invalid_options_throw', true, `${invalid.length} invalid option sets rejected`);
+  }
+
+  // 19. A zero-frame trace is a validation failure, not a crash
+  {
+    const empty = mutateTraceBytes(baseTraceBytes, { kind: 'subset_frames', frames: [] });
+    const cmp = compareTraces(empty, empty);
+    const cmpCommon = compareTraces(baseTraceBytes, empty, { commonTicks: true });
+    assert.throws(() => summarizeRingTrace(empty), /no frames/);
+    const ok =
+      !cmp.ok &&
+      cmp.validationError?.field === 'frame_count' &&
+      cmp.validationError?.side === 'reference' &&
+      cmpCommon.validationError?.side === 'candidate';
+    record('zero_frame_trace_rejected', ok, formatDiffEntry(cmp.firstDiff));
+  }
+
+  // 20. CLI exit codes for the same policies
+  {
+    const cliDir = path.join(outDir, 'fault-cli');
+    const compareCli = path.join(__dirname, 'trace_compare.mjs');
+    const ref = path.join(cliDir, 'ref.ktr');
+    const status = (...args) => spawnSync(process.execPath, [compareCli, ...args], { encoding: 'utf8' }).status;
+    const got = [
+      status(ref, path.join(cliDir, 'bad_flag.ktr'), '--discrete-mode=report'),
+      status(ref, path.join(cliDir, 'bad_vel.ktr'), '--discrete-mode=report', '--json'),
+      status(ref, ref, '--abs-tol='),
+      status(ref, ref, '--rel-tol=-1'),
+    ];
+    record('cli_policy_exit_codes', got.join() === '0,1,2,2', `exits=${got.join()}`);
+  }
+
   return results;
 }
 
@@ -558,7 +671,7 @@ function main() {
         assert.equal(s.pieces, group.pieces, `${targetName} ${tag} pieces mismatch`);
         assert.equal(s.largestNodes, group.largest, `${targetName} ${tag} largest mismatch`);
         assert(s.peakMomentum < 1e-10, `${targetName} ${tag} momentum ${s.peakMomentum}`);
-        assert(s.peakEnergyRel < 0.005, `${targetName} ${tag} energy_rel ${s.peakEnergyRel}`);
+        assert(s.peakEnergyRel !== null && s.peakEnergyRel < 0.005, `${targetName} ${tag} energy_rel ${s.peakEnergyRel}`);
         assert(s.peakIntactXError < 3e-6, `${targetName} ${tag} intact_x_error ${s.peakIntactXError}`);
         if (group.strength === 3) {
           assert.equal(s.finalMask, 0n, `${targetName} ${tag} expected zero breaks`);
@@ -622,7 +735,7 @@ function main() {
       ['wasm32', wasmSummary],
     ]) {
       assert(s.peakMomentum < 1e-10, `${targetName} ${tag} momentum ${s.peakMomentum}`);
-      assert(s.peakEnergyRel < 0.005, `${targetName} ${tag} energy_rel ${s.peakEnergyRel}`);
+      assert(s.peakEnergyRel !== null && s.peakEnergyRel < 0.005, `${targetName} ${tag} energy_rel ${s.peakEnergyRel}`);
       assert(s.peakIntactXError < 3e-6, `${targetName} ${tag} intact_x_error ${s.peakIntactXError}`);
     }
 

@@ -41,7 +41,7 @@ For the 12-node, 23-link panel: `frame_bytes = 56 + 576 + 24 = 656` bytes (1 zer
 | `12` | `4` | `u32` LE | `flags` | Bit `0` (`1`): `HAS_DIAGNOSTICS`. Bits `1..31` must be `0`. |
 | `16` | `4` | `u32` LE | `node_count` | Number of nodes `N` |
 | `20` | `4` | `u32` LE | `link_count` | Number of links `M` |
-| `24` | `4` | `u32` LE | `frame_count` | Number of frames `F` |
+| `24` | `4` | `u32` LE | `frame_count` | Number of frames `F` (`>= 1`; a zero-frame trace fails validation) |
 | `28` | `4` | `u32` LE | `reserved` | Must be `0` |
 | `32` | `8` | `f64` LE | `dt` | Fixed step duration `h` in SI seconds (`> 0`, finite) |
 | `40` | `8` | `f64` LE | `strength` | Fixture strength scale (finite; `0.0` if not applicable) |
@@ -81,10 +81,21 @@ mode `trace_compare.mjs` compares diagnostics only when both traces set
   pass iff `|a - b| <= absTol + relTol * max(|a|, |b|)` with defaults
   `absTol = 1e-10`, `relTol = 1e-9` (SI units).
 - **Discrete fields (`broken[0..M-1]`):** exact match per link on every tick in
-  default `exact` mode. Never averaged away. On intentionally threshold-sensitive
+  default `exact` mode. Never averaged away.
+  `report` mode excuses these differences only: a continuous mismatch still fails,
+  including one that follows from a differing break. On intentionally threshold-sensitive
   fixtures (`strength = 1.75`), cross-target / refinement checks may pass
   `--discrete-mode=report` to record exact first differing tick/link/values
   without making fragment count a universal golden.
+- **Header `dt` (and `strength` with `--check-header-meta`):** relative tolerance
+  `1e-12` with no absolute floor, so small time steps are told apart.
+- **Common ticks:** `--common-ticks` needs at least one shared tick after tick 0;
+  the shared initial condition alone is not evidence of agreement.
+- **Options:** `compareTraces` throws `TypeError` on unknown keys, unknown modes,
+  non-boolean switches, and tolerances that are not finite and `>= 0`.
+- **Ring summary:** `summarizeRingTrace` returns `peakEnergyRel = null` when the
+  trace has no diagnostics or no positive initial energy. Check for `null` before
+  comparing it with a bound, because `null < 0.005` is true in JavaScript.
 - **Diagnostics on failure:** reports the first differing `{ tick, field, id,
   component, expected, actual, absDiff, limit }`, separate `firstBrokenDiff`
   and `firstContinuousDiff`, peak per-field errors, and final damage masks.
@@ -97,7 +108,7 @@ mkdir -p dist/physics-study
 go build -o dist/physics-study/kern ./cmd/kern
 
 # 2. Run full P0 verification (builds native + wasm32, runs all 18 cases,
-#    verifies legacy check.mjs parity, repeatability, and 13 injected-diff tests)
+#    verifies legacy check.mjs parity, repeatability, and 20 comparator tests)
 node specs/kern-physics/probe/p0_verify.mjs --kern=dist/physics-study/kern --out-dir=dist/physics-study/p0
 
 # 3. Compare a Physics Lab trace against a generated reference trace

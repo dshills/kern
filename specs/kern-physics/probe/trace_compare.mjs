@@ -6,8 +6,8 @@
 // Options:
 //   --abs-tol=<f64>        Absolute continuous tolerance (default: 1e-10)
 //   --rel-tol=<f64>        Relative continuous tolerance (default: 1e-9)
-//   --discrete-mode=<m>    exact (default) or report (report discrete diffs without failing)
-//   --common-ticks         Compare only ticks present in both traces
+//   --discrete-mode=<m>    exact (default) or report (discrete diffs do not fail; continuous diffs still do)
+//   --common-ticks         Compare only ticks present in both traces (needs one past tick 0)
 //   --ignore-diag          Skip stored/kinetic/momentum even if both set HAS_DIAGNOSTICS
 //   --require-diag         Require both traces to set HAS_DIAGNOSTICS and compare them
 //   --check-header-meta    Also require header strength and seed to match
@@ -30,6 +30,49 @@ export const TRACE_FLAG_DIAGNOSTICS = 1;
 export const DEFAULT_TOLERANCE = Object.freeze({ absTol: 1e-10, relTol: 1e-9 });
 
 const AXES = ['x', 'y', 'z'];
+
+const COMPARE_OPTIONS = new Set([
+  'absTol',
+  'relTol',
+  'discreteMode',
+  'compareDiagnostics',
+  'commonTicks',
+  'checkHeaderMeta',
+  'checkMonotonicDamage',
+]);
+
+// Rejects bad options up front: a misspelled mode or key must not silently weaken a comparison.
+function resolveCompareOptions(options) {
+  for (const key of Object.keys(options)) {
+    if (!COMPARE_OPTIONS.has(key)) throw new TypeError(`Unknown compareTraces option: ${key}`);
+  }
+  const resolved = {
+    absTol: options.absTol ?? DEFAULT_TOLERANCE.absTol,
+    relTol: options.relTol ?? DEFAULT_TOLERANCE.relTol,
+    discreteMode: options.discreteMode ?? 'exact',
+    compareDiagnostics: options.compareDiagnostics ?? 'auto',
+    commonTicks: options.commonTicks ?? false,
+    checkHeaderMeta: options.checkHeaderMeta ?? false,
+    checkMonotonicDamage: options.checkMonotonicDamage ?? true,
+  };
+  for (const key of ['absTol', 'relTol']) {
+    if (!Number.isFinite(resolved[key]) || resolved[key] < 0) {
+      throw new TypeError(`Invalid ${key}: ${String(resolved[key])} (expected a finite number >= 0)`);
+    }
+  }
+  for (const [key, allowed] of [
+    ['discreteMode', ['exact', 'report']],
+    ['compareDiagnostics', ['auto', 'require', 'ignore']],
+    ['commonTicks', [true, false]],
+    ['checkHeaderMeta', [true, false]],
+    ['checkMonotonicDamage', [true, false]],
+  ]) {
+    if (!allowed.includes(resolved[key])) {
+      throw new TypeError(`Invalid ${key}: ${String(resolved[key])} (expected ${allowed.join(', ')})`);
+    }
+  }
+  return resolved;
+}
 
 export function align8(n) {
   return (n + 7) & ~7;
@@ -164,6 +207,21 @@ export function validateTrace(trace, options = {}) {
   const { nodeCount, linkCount, frameCount, hasDiagnostics } = trace.header;
   const { pRelOffset, vRelOffset, brokenRelOffset, padBytes } = trace.layout;
   const { dv, bytes } = trace;
+
+  if (frameCount === 0) {
+    return {
+      ok: false,
+      error: {
+        kind: 'validation',
+        tick: null,
+        field: 'frame_count',
+        id: null,
+        component: null,
+        value: 0,
+        message: 'Trace has no frames (frame_count must be at least 1)',
+      },
+    };
+  }
 
   let prevTick = null;
   const prevBroken = checkMonotonicDamage ? new Uint8Array(linkCount) : null;
@@ -341,16 +399,10 @@ function continuousDiff(a, b, absTol, relTol) {
 }
 
 export function compareTraces(refInput, candInput, options = {}) {
+  const { absTol, relTol, discreteMode, compareDiagnostics, commonTicks, checkHeaderMeta, checkMonotonicDamage } =
+    resolveCompareOptions(options);
   const ref = refInput.header ? refInput : parseTrace(refInput);
   const cand = candInput.header ? candInput : parseTrace(candInput);
-
-  const absTol = options.absTol ?? DEFAULT_TOLERANCE.absTol;
-  const relTol = options.relTol ?? DEFAULT_TOLERANCE.relTol;
-  const discreteMode = options.discreteMode ?? 'exact'; // 'exact' | 'report'
-  const compareDiagnostics = options.compareDiagnostics ?? 'auto'; // 'auto' | 'require' | 'ignore'
-  const commonTicks = options.commonTicks ?? false;
-  const checkHeaderMeta = options.checkHeaderMeta ?? false;
-  const checkMonotonicDamage = options.checkMonotonicDamage ?? true;
 
   const refValid = validateTrace(ref, { checkMonotonicDamage });
   if (!refValid.ok) {
@@ -390,7 +442,8 @@ export function compareTraces(refInput, candInput, options = {}) {
     };
   }
 
-  const dtCheck = continuousDiff(rh.dt, ch.dt, 1e-15, 1e-12);
+  // Relative only: an absolute floor would hide real differences between very small steps.
+  const dtCheck = continuousDiff(rh.dt, ch.dt, 0, 1e-12);
   if (!dtCheck.ok) {
     return {
       ok: false,
@@ -411,7 +464,7 @@ export function compareTraces(refInput, candInput, options = {}) {
   }
 
   if (checkHeaderMeta) {
-    const strCheck = continuousDiff(rh.strength, ch.strength, 1e-15, 1e-12);
+    const strCheck = continuousDiff(rh.strength, ch.strength, 0, 1e-12);
     if (!strCheck.ok || rh.seed !== ch.seed) {
       return {
         ok: false,
@@ -509,7 +562,9 @@ export function compareTraces(refInput, candInput, options = {}) {
         ci++;
       }
     }
-    if (pairs.length === 0) {
+    // Ticks increase strictly, so the last pair tells whether any stepped state overlaps.
+    // Tick 0 alone is only the shared initial condition.
+    if (pairs.length === 0 || pairs[pairs.length - 1][2] === 0) {
       return {
         ok: false,
         bitwiseEqual: false,
@@ -519,9 +574,12 @@ export function compareTraces(refInput, candInput, options = {}) {
           field: 'tick',
           id: null,
           component: null,
-          expected: 'at least one common tick',
-          actual: 0,
-          message: 'No common ticks found between reference and candidate traces',
+          expected: 'at least one common tick after tick 0',
+          actual: pairs.length,
+          message:
+            pairs.length === 0
+              ? 'No common ticks found between reference and candidate traces'
+              : 'Only tick 0 is common to both traces: no stepped state to compare',
         },
       };
     }
@@ -697,7 +755,8 @@ export function compareTraces(refInput, candInput, options = {}) {
 
   const discreteOk = firstBrokenDiff === null;
   const continuousOk = firstContinuousDiff === null;
-  const ok = discreteMode === 'report' ? true : discreteOk && continuousOk;
+  // 'report' excuses discrete differences only.
+  const ok = continuousOk && (discreteMode === 'report' || discreteOk);
 
   return {
     ok,
@@ -726,12 +785,13 @@ export function summarizeRingTrace(input) {
   const { nodeCount, linkCount, frameCount, dt, strength, seed, hasDiagnostics } = trace.header;
   const { pRelOffset, vRelOffset, brokenRelOffset } = trace.layout;
   const { dv, bytes } = trace;
+  if (frameCount === 0) throw new Error('Cannot summarize a trace with no frames');
   const steps = frameCount - 1;
   const w = 200 * Math.sin(Math.PI / nodeCount);
 
   let mask = 0n;
   let firstBreakTick = null;
-  let peakEnergyRel = 0;
+  let peakEnergyRel = null; // null: no diagnostics, or no positive initial energy to compare with
   let peakMomentum = 0;
   let peakIntactXError = 0;
   let initialEnergy = null;
@@ -780,7 +840,7 @@ export function summarizeRingTrace(input) {
     if (initialEnergy === null) initialEnergy = energy;
     const momMag = Math.hypot(px, py, pz);
     if (hasDiagnostics && initialEnergy > 0) {
-      peakEnergyRel = Math.max(peakEnergyRel, Math.abs(energy / initialEnergy - 1));
+      peakEnergyRel = Math.max(peakEnergyRel ?? 0, Math.abs(energy / initialEnergy - 1));
     }
     peakMomentum = Math.max(peakMomentum, momMag);
     if (mask === 0n && nodeCount > 0) {
@@ -951,14 +1011,16 @@ function runCli(argv) {
     compareDiagnostics: 'auto',
     checkHeaderMeta: false,
     checkMonotonicDamage: true,
-    json: false,
   };
+  let json = false;
+  // Number('') is 0, so an empty tolerance has to be turned into an invalid one.
+  const toleranceArg = (text) => (text.trim() === '' ? Number.NaN : Number(text));
 
   for (const arg of argv) {
     if (arg.startsWith('--abs-tol=')) {
-      opts.absTol = Number(arg.slice('--abs-tol='.length));
+      opts.absTol = toleranceArg(arg.slice('--abs-tol='.length));
     } else if (arg.startsWith('--rel-tol=')) {
-      opts.relTol = Number(arg.slice('--rel-tol='.length));
+      opts.relTol = toleranceArg(arg.slice('--rel-tol='.length));
     } else if (arg.startsWith('--discrete-mode=')) {
       opts.discreteMode = arg.slice('--discrete-mode='.length);
       if (opts.discreteMode !== 'exact' && opts.discreteMode !== 'report') {
@@ -976,7 +1038,7 @@ function runCli(argv) {
     } else if (arg === '--allow-monotonic-off') {
       opts.checkMonotonicDamage = false;
     } else if (arg === '--json') {
-      opts.json = true;
+      json = true;
     } else if (arg === '-h' || arg === '--help') {
       console.log(
         'Usage: node trace_compare.mjs <ref.ktr> <cand.ktr> [--abs-tol=1e-10] [--rel-tol=1e-9] [--common-ticks] [--ignore-diag|--require-diag] [--check-header-meta] [--json]'
@@ -1006,7 +1068,7 @@ function runCli(argv) {
     result = compareTraces(refBytes, candBytes, opts);
   } catch (err) {
     const failure = { ok: false, error: err.message };
-    if (opts.json) {
+    if (json) {
       console.log(JSON.stringify(failure, null, 2));
     } else {
       console.error(`FAIL: ${err.message}`);
@@ -1014,7 +1076,7 @@ function runCli(argv) {
     process.exit(1);
   }
 
-  if (opts.json) {
+  if (json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
     console.log(formatComparisonReport(result, `${path.basename(positional[0])} vs ${path.basename(positional[1])}`));

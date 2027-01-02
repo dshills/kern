@@ -5,6 +5,7 @@
 // ticks 0..=steps using the exact start() and step() from ring.kern.
 module ring_probe
 import "std/geometry"
+import "std/math"
 
 const trace_header_bytes: usize = 64usize
 const trace_version: u32 = 1u32
@@ -16,6 +17,10 @@ const trace_ring_frame_bytes: usize = 3192usize
 func trace_total_bytes(steps: usize) -> usize {
     if steps == 0usize || steps > trace_max_steps { return 0usize }
     return trace_header_bytes + (steps + 1usize) * trace_ring_frame_bytes
+}
+
+func trace_valid_strength(strength: f64) -> bool {
+    return math.is_finite(strength) && strength >= 0.0f64
 }
 
 contract { requires "base is 8-byte aligned and addresses at least off + 8 writable bytes; off is a multiple of 8" }
@@ -101,6 +106,7 @@ func trace_write_frame(frame_base: RawPtr[u8], tick: u64, r: view[Ring]) {
 // into dst. Returns total bytes written, or 0 if parameters/buffer are invalid.
 contract { requires "dst addresses dst_bytes writable bytes when dst_bytes > 0" }
 func trace_run(dst: RawPtr[u8], dst_bytes: usize, steps: usize, strength: f64, seed: u64) -> usize {
+    if !trace_valid_strength(strength) { return 0usize }
     needed := trace_total_bytes(steps)
     if needed == 0usize || dst_bytes < needed { return 0usize }
     var addr: usize = 0usize
