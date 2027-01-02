@@ -1,4 +1,6 @@
-import {damSpans, mirrorLevel} from './waterline.mjs';
+import {signatures as weatherTypes, weatherMap, weatheredConcrete} from '../render/weathering/index.mjs';
+import weatherBytes from '../render/weathering/kern.mod';
+import {damSpans, mirrorLevel, poolLevel} from './waterline.mjs';
 import {openForest} from './forest.mjs';
 import {configureRender} from './render-modes.mjs';
 import {temporalPipeline} from '../render/temporal/index.mjs';
@@ -1557,6 +1559,31 @@ function pedestrians(view, grain) {
   view.get(971).material = view.get(918).material;
 }
 
+const crossings = [32, 70, 71, 72, 73, 74, 75, 76, 77];
+
+function bridgeConcrete(view) {
+  const map = weatherMap(renderLibrary(weatherBytes, weatherTypes));
+  // Only the concrete batches get runoff. The rest of the city shares
+  // the same source materials, including the Capitol limestone.
+  for (const level of [0, poolLevel]) {
+    const concrete = new Map();
+    for (const id of [15, 16]) {
+      const source = view.get(id);
+      const mat = new T.MeshStandardNodeMaterial();
+      const base = vec3(...source.color.toArray()).mul(vec3(0.91, 0.86, 0.74));
+      mat.colorNode = weatheredConcrete(map, base, world, normalWorldGeometry, float(level));
+      mat.roughnessNode = smoothstep(0.06, 0.55, world.y.sub(level)).mul(0.46).add(0.32);
+      concrete.set(source, mat);
+    }
+    for (const id of crossings) {
+      if (mirrorLevel(view.get(id).position) !== level) continue;
+      view.get(id).traverse(obj => {
+        if (concrete.has(obj.material)) obj.material = concrete.get(obj.material);
+      });
+    }
+  }
+}
+
 function architecture(view, grain, sky) {
   const coords = vec2(world.x.add(world.z), world.y);
   const stain = texture(grain, coords.mul(vec2(0.0019, 0.00034))).r;
@@ -1624,7 +1651,7 @@ function architecture(view, grain, sky) {
     }
     materials.set(view.get(id), light);
   }
-  for (const id of [30, 32, 34, 35, 37, 97, 70, 71, 72, 73, 74, 75, 76, 77]) {
+  for (const id of [30, 34, 35, 37, 97, ...crossings]) {
     view.get(id).traverse((obj) => {
       if (materials.has(obj.material)) obj.material = materials.get(obj.material);
     });
@@ -1952,6 +1979,7 @@ async function start() {
   grand(view, photo, sky, grain, closeup);
   storefronts(view, grain, sky, photo, closeup);
   streetFurniture(view, grain);
+  bridgeConcrete(view);
   architecture(view, grain, sky);
   pedestrians(view, grain);
   const mirror = river(view, grain);

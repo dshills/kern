@@ -1,0 +1,143 @@
+// Weathering for concrete bridges: one seamless mask texture and the sizes
+// the shader lays it out by. Row zero is the bottom, so water runs toward
+// smaller y. Every export is pure and takes numbers only. Lengths are metres.
+module weathering
+import "std/math"
+
+const size: u32 = 512u32
+const rust_sources: u32 = 11u32
+
+func hash(x: u32, y: u32, seed: u32) -> f64 {
+    h := wrapping_add(wrapping_mul(x, 374761393u32), wrapping_mul(y, 668265263u32))
+    h = wrapping_add(h, wrapping_mul(seed, 2246822519u32))
+    h = wrapping_mul(h ^ (h >> 13u32), 1274126177u32)
+    h = h ^ (h >> 16u32)
+    return f64(h % 65536u32) / 65535.0f64
+}
+
+func ease(t: f64) -> f64 {
+    c := math.clamp(t, 0.0f64, 1.0f64)
+    return c * c * (3.0f64 - 2.0f64 * c)
+}
+
+func fract(x: f64) -> f64 { return x - math.floor(x) }
+
+// Value noise on a lattice of fx by fy cells that wraps at the tile edge.
+// u and v may lie outside the tile by less than one repeat.
+func value(u: f64, v: f64, fx: u32, fy: u32, seed: u32) -> f64 {
+    x := fract(u) * f64(fx)
+    y := fract(v) * f64(fy)
+    i := u32(math.floor(x))
+    j := u32(math.floor(y))
+    a := ease(x - f64(i))
+    b := ease(y - f64(j))
+    i0 := i % fx
+    j0 := j % fy
+    i1 := (i + 1u32) % fx
+    j1 := (j + 1u32) % fy
+    low := math.lerp(hash(i0, j0, seed), hash(i1, j0, seed), a)
+    high := math.lerp(hash(i0, j1, seed), hash(i1, j1, seed), a)
+    return math.lerp(low, high, b)
+}
+
+func fractal(u: f64, v: f64, fx: u32, fy: u32, octaves: u32, seed: u32) -> f64 {
+    sum := 0.0f64
+    total := 0.0f64
+    gain := 1.0f64
+    sx := fx
+    sy := fy
+    for octave in 0u32..octaves {
+        sum = sum + gain * value(u, v, sx, sy, seed + octave)
+        total = total + gain
+        gain = gain * 0.55f64
+        sx = sx * 2u32
+        sy = sy * 2u32
+    }
+    return sum / total
+}
+
+// Runoff: narrow columns, long in the vertical, gathered into uneven curtains.
+func streak(u: f64, v: f64) -> f64 {
+    sway := (value(u, v, 16u32, 12u32, 5u32) - 0.5f64) * 0.006f64
+    fine := fractal(u + sway, v, 72u32, 3u32, 3u32, 17u32)
+    broad := fractal(u + sway, v, 19u32, 2u32, 2u32, 29u32)
+    return ease((fine * 0.55f64 + broad * 0.45f64 - 0.46f64) * 4.0f64)
+}
+
+// Hairline cracks follow the borders of jittered cells, bent by noise, and
+// show only in scattered patches.
+func crack(u: f64, v: f64) -> f64 {
+    cells := 5u32
+    x := fract(u + (fractal(u, v, 12u32, 12u32, 3u32, 41u32) - 0.5f64) * 0.09f64) * f64(cells)
+    y := fract(v + (fractal(u, v, 12u32, 12u32, 3u32, 43u32) - 0.5f64) * 0.09f64) * f64(cells)
+    i := u32(math.floor(x))
+    j := u32(math.floor(y))
+    first := 9.0f64
+    second := 9.0f64
+    for b in 0u32..3u32 {
+        for a in 0u32..3u32 {
+            ci := (i + cells + a - 1u32) % cells
+            cj := (j + cells + b - 1u32) % cells
+            dx := f64(i) + f64(a) - 1.0f64 + hash(ci, cj, 47u32) - x
+            dy := f64(j) + f64(b) - 1.0f64 + hash(ci, cj, 53u32) - y
+            d := sqrt(dx * dx + dy * dy)
+            if d < first {
+                second = first
+                first = d
+            } else if d < second {
+                second = d
+            }
+        }
+    }
+    line := 1.0f64 - ease((second - first) / 0.035f64)
+    patch := ease((fractal(u, v, 4u32, 4u32, 2u32, 59u32) - 0.48f64) * 5.0f64)
+    return line * patch
+}
+
+// A few seeping fixings: a small spot with a thin tail that fades downward.
+func rust(u: f64, v: f64) -> f64 {
+    most := 0.0f64
+    wobble := (value(u, v, 40u32, 24u32, 61u32) - 0.5f64) * 0.009f64
+    for s in 0u32..rust_sources {
+        du := fract(u + wobble - hash(s, 1u32, 67u32) + 0.5f64) - 0.5f64
+        sag := fract(hash(s, 2u32, 67u32) - v)
+        if sag > 0.5f64 { sag = sag - 1.0f64 }
+        length := 0.07f64 + 0.2f64 * hash(s, 3u32, 67u32)
+        width := 0.003f64 + 0.006f64 * hash(s, 4u32, 67u32)
+        spot := 1.0f64 - ease(sqrt(du * du + sag * sag) / (width * 1.8f64))
+        tail := 0.0f64
+        if sag > 0.0f64 && sag < length {
+            fade := 1.0f64 - sag / length
+            tail = (1.0f64 - ease(math.abs(du) / (width * (1.0f64 + sag / length)))) * fade * 0.85f64
+        }
+        most = math.max(most, math.max(spot, tail))
+    }
+    return most * (0.65f64 + 0.35f64 * value(u, v, 96u32, 96u32, 71u32))
+}
+
+func mottle(u: f64, v: f64) -> f64 {
+    n := fractal(u, v, 6u32, 6u32, 6u32, 79u32)
+    return math.clamp(0.5f64 + (n - 0.5f64) * 1.9f64, 0.0f64, 1.0f64)
+}
+
+func byte(x: f64) -> u32 { return u32(math.clamp(x, 0.0f64, 1.0f64) * 255.0f64 + 0.5f64) }
+
+extern "C" func weather_size() -> u32 { return size }
+
+// RGBA, red lowest: runoff streaks, cracks, mottling and rust.
+extern "C" func weather_texel(x: u32, y: u32) -> u32 {
+    u := f64(x % size) / f64(size)
+    v := f64(y % size) / f64(size)
+    return byte(streak(u, v)) | (byte(crack(u, v)) << 8u32) |
+        (byte(mottle(u, v)) << 16u32) | (byte(rust(u, v)) << 24u32)
+}
+
+// 0 texture tile, 1 spacing of upright joints, 2 height of a concrete lift,
+// 3 joint width, 4 reach of waterline grime above the water.
+extern "C" func weather_length(which: u32) -> f64 {
+    if which == 0u32 { return 9.0f64 }
+    if which == 1u32 { return 6.1f64 }
+    if which == 2u32 { return 1.35f64 }
+    if which == 3u32 { return 0.028f64 }
+    return 1.25f64
+}
