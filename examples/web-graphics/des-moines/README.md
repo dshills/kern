@@ -142,6 +142,19 @@ The camera interpolates position, heading, pitch, bank and field of view
 between timed keys in each shot. The page applies the bank after the
 shared host points the camera at its target.
 
+### River crossings
+
+At `?render=all&t=31.5`, look along the cables of the Women of Achievement
+Bridge for the hanger collars, transverse ribs and walkway joints. At
+`?render=all&t=41` the camera passes under the road girders. At 43 seconds
+the raised rail, drainage pipes and pointed pier ends stand out against the
+water. These are illustrative structural details fitted to the existing
+spans. They do not reproduce engineering drawings of individual bridges.
+
+Kern batches the new parts with the existing materials. The renderer gives
+only the bridge concrete a weathered finish and sets the wet band from
+the local river level. The rest of the city keeps its original materials.
+
 ### Grand Avenue
 
 This part of the route follows the westbound direction in the map data.

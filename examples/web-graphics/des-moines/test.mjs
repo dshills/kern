@@ -1,7 +1,7 @@
 // Run after build.mjs. Exercise every second of the rail independently of
 // browser frame rate, then verify picking and playback through the real host.
 import {Matrix4, Quaternion, Vector3} from 'three';
-import {damSpans, mirrorLevel, poolLevel} from './waterline.mjs';
+import {damSpans, mirrorLevel, poolLevel, pierFootprint} from './waterline.mjs';
 import {OBB} from 'three/addons/math/OBB.js';
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -283,6 +283,20 @@ assert.deepEqual(
 // finials, using actual transformed vertices rather than keyframe data.
 const capitolMeshes = first.filter((r) => r.op === 4 && r.parent === 31);
 const transforms = new Map(first.filter((r) => r.op === 6).map((r) => [r.id, r]));
+// Each crossing should disturb the water only at its submerged supports.
+for (const id of [32, 70, 71, 72, 73, 74, 75, 76, 77]) {
+  const {translation, rotation, scale} = transforms.get(id);
+  const parent = new Matrix4().compose(
+    new Vector3(...translation), new Quaternion(...rotation), new Vector3(...scale),
+  );
+  const piers = boxes(id, 16).map(m => pierFootprint(new Matrix4().fromArray(m).premultiply(parent))).filter(Boolean);
+  assert.equal(piers.length, id === 32 ? 2 : 5, 'Pier count at crossing ' + id);
+  for (const pier of piers) {
+    assert.ok(Math.abs(pier.width - (id === 32 ? 6 : 3.4)) < 0.01);
+    assert.ok(pier.length > 3);
+    assert.ok(Math.abs(pier.yaw - 2 * Math.atan2(rotation[1], rotation[3])) < 1e-5);
+  }
+}
 // Test the emitted lamps against the actual rotated bridge parts, including
 // the pedestrian bridge. Expand each lamp by half a metre for clearance.
 const poles = boxes(0, 19).filter((m) => Math.abs(m[13] - 4.94) < 0.01 && Math.abs(m[5] - 4.6) < 0.01);

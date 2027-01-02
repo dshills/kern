@@ -439,6 +439,22 @@ func riverwalk(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error]
             zb := side * 12.0f32 * (1.0f32 - r * r / 4900.0f32)
             beam(b, cream, scene.xyz(x, 8.0f32, za), scene.xyz(r, 8.0f32, zb), 1.65f32, 5.6f32)
             beam(b, soffit, scene.xyz(x, 8.88f32, za), scene.xyz(r, 8.88f32, zb), 0.2f32, 4.6f32)
+            // Transverse ribs below the deck and a pale drip edge.
+            b.box(soffit, x + 1.75f32, 7.08f32, (za + zb) * 0.5f32, 0.24f32, 0.3f32, 5.35f32)
+            for edge in [-2.76f32, 2.76f32] {
+                beam(b, chalk, scene.xyz(x, 7.34f32, za + edge * 1.05f32), scene.xyz(r, 7.34f32, zb + edge * 1.05f32), 0.17f32, 0.2f32)
+            }
+            if i % 4usize == 1usize {
+                for edge in [-2.4f32, 2.4f32] {
+                    b.box(soffit, x, 6.92f32, za + edge, 0.17f32, 0.58f32, 0.17f32)
+                }
+            }
+            // Finger joints: paired strips across the walking surface.
+            if i % 8usize == 4usize {
+                for lip in [-0.1f32, 0.1f32] {
+                    b.box(chalk, x + lip, 8.985f32, za, 0.08f32, 0.03f32, 4.6f32)
+                }
+            }
             for edge in [-2.55f32, 2.55f32] {
                 for y in [7.46f32, 8.62f32, 9.33f32, 9.72f32] {
                     beam(b, zinc, scene.xyz(x, y, za + edge * 1.093f32), scene.xyz(r, y, zb + edge * 1.093f32), 0.085f32, 0.092f32)
@@ -455,11 +471,20 @@ func riverwalk(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error]
                 b.box(soffit, x, 7.2f32, za, 0.37f32, 0.61f32, 5.58f32)
                 beam(b, cream, arch(x - 8.0f32), scene.xyz(x, 8.8f32, za), 0.13f32, 0.13f32)
                 beam(b, cream, scene.xyz(x, 8.8f32, za), arch(x + 8.0f32), 0.13f32, 0.13f32)
+                // Hanger anchor collars on the arch rib.
+                for e in [-8.0f32, 8.0f32] {
+                    b.box(chalk, x + e, arch(x + e).y, 0.0f32, 0.5f32, 0.5f32, 1.9f32)
+                }
             }
         }
     }
     b.box(cream, 0.0f32, 8.0f32, 0.0f32, 9.0f32, 1.7f32, 24.0f32)
-    for side in [-1.0f32, 1.0f32] { b.box(soffit, side * 70.0f32, 3.0f32, 0.0f32, 6.0f32, 11.0f32, 10.0f32) }
+    for side in [-1.0f32, 1.0f32] {
+        b.box(soffit, side * 70.0f32, 3.0f32, 0.0f32, 6.0f32, 11.0f32, 10.0f32)
+        // Skewback bearing where each end of the arch springs.
+        b.box(chalk, side * 70.0f32, 8.62f32, 0.0f32, 3.2f32, 0.34f32, 3.0f32)
+        b.box(cream, side * 69.6f32, 9.0f32, 0.0f32, 1.5f32, 0.5f32, 2.3f32)
+    }
     return b.send(s, 32u32)
 }
 
@@ -467,6 +492,108 @@ func riverwalk(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error]
 // Shared deck centers, lengths, turns and widths for construction and lamp clearance.
 func bridgeSpans() -> [8][5]f32 {
     return [[173.0f32, -203.5f32, 145.0f32, 0.041f32, 22.0f32], [194.0f32, -99.0f32, 145.0f32, 0.038f32, 21.0f32], [228.0f32, 2.0f32, 156.0f32, 0.043f32, 24.0f32], [275.0f32, 155.0f32, 158.0f32, 0.039f32, 26.0f32], [297.0f32, 246.0f32, 168.0f32, 0.0415f32, 7.0f32], [315.0f32, 305.0f32, 192.0f32, 0.043f32, 6.0f32], [398.0f32, 579.0f32, 241.0f32, -0.002f32, 41.0f32], [157.0f32, -746.0f32, 330.0f32, 0.004f32, 43.0f32]]
+}
+
+// Plate girders under a deck, haunched over each pier, with floor beams,
+// bearing shoes and cutwaters. Only uses bins every road span already sends.
+func understructure(b: edit[Batch], length: f32, w: f32) {
+    lines := 2usize
+    if w > 10.0f32 { lines = 5usize }
+    // Inset the fascia girders so their bearings sit wholly on the caps.
+    half := w * 0.5f32 - 0.76f32
+    end := length / 3.0f32
+    for k in 0usize..lines {
+        z := half * (2.0f32 * f32(k) / f32(lines - 1usize) - 1.0f32)
+        // River spans stop on the outer bearings. The approaches over
+        // the banks are plain slab, where the ground rises to meet them.
+        river := length * 0.6666667f32 + 5.4f32
+        b.box(soffit, 0.0f32, 4.97f32, z, river, 0.54f32, 0.22f32)
+        b.box(zinc, 0.0f32, 4.72f32, z, river, 0.08f32, 0.48f32)
+        for j in 1usize..6usize {
+            x := (f32(j) / 6.0f32 - 0.5f32) * length
+            // No haunch reaches past the outer piers into the banks.
+            if j > 1usize { beam(b, soffit, scene.xyz(x - 10.0f32, 4.78f32, z), scene.xyz(x - 2.6f32, 4.56f32, z), 0.34f32, 0.2f32) }
+            if j < 5usize { beam(b, soffit, scene.xyz(x + 2.6f32, 4.56f32, z), scene.xyz(x + 10.0f32, 4.78f32, z), 0.34f32, 0.2f32) }
+            // Elastomeric bearings either side of the shaft, on pedestals
+            // cast down into the cap.
+            for e in [-2.3f32, 2.3f32] { b.box(black, x + e, 4.4f32, z, 0.7f32, 0.56f32, 0.5f32) }
+        }
+    }
+    ribs := usize(length / 3.0f32)
+    for j in 0usize..ribs {
+        x := length * ((f32(j) + 0.5f32) / f32(ribs) - 0.5f32)
+        // Web stiffeners on the river spans, clear of piers and banks.
+        clear := x > -end && x < end
+        for k in 1usize..6usize {
+            gap := x - (f32(k) / 6.0f32 - 0.5f32) * length
+            if gap > -4.0f32 && gap < 4.0f32 { clear = false }
+        }
+        if clear {
+            for side in [-1.0f32, 1.0f32] { b.box(zinc, x, 4.98f32, side * (half + 0.13f32), 0.09f32, 0.48f32, 0.07f32) }
+        }
+        if j % 2usize == 0usize { b.box(soffit, x, 5.04f32, 0.0f32, 0.24f32, 0.36f32, half * 2.0f32) }
+    }
+    nose := (w - 2.5f32) * 0.5f32
+    for j in 1usize..6usize {
+        x := (f32(j) / 6.0f32 - 0.5f32) * length
+        for side in [-1.0f32, 1.0f32] {
+            b.part(soffit, scene.xyz(x, 0.9f32, side * nose), yaw(0.125f32), scene.xyz(2.38f32, 5.4f32, 2.38f32))
+            b.part(cream, scene.xyz(x, 3.72f32, side * nose), yaw(0.125f32), scene.xyz(2.6f32, 0.24f32, 2.6f32))
+        }
+        // Footing collar breaks the reflection at the waterline.
+        b.box(soffit, x, 0.35f32, 0.0f32, 4.0f32, 0.9f32, w - 2.1f32)
+    }
+}
+
+// Expansion joints, kerb drainage, fascia downpipes and parapet relief.
+func deckDetails(b: edit[Batch], length: f32, w: f32) {
+    wide := w > 10.0f32
+    for j in 0usize..7usize {
+        x := (f32(j) / 6.0f32 - 0.5f32) * length
+        if j == 0usize { x = x + 0.2f32 }
+        if j == 6usize { x = x - 0.2f32 }
+        for lip in [-0.11f32, 0.11f32] {
+            b.box(zinc, x + lip, 7.44f32, 0.0f32, 0.09f32, 0.06f32, w - 1.1f32)
+        }
+        for side in [-1.0f32, 1.0f32] {
+            z := side * (w * 0.5f32 - 0.3f32)
+            // The joint continues as a slot through the fascia and parapet.
+            b.box(black, x, 6.86f32, side * (w * 0.5f32 - 0.01f32), 0.09f32, 2.8f32, 0.08f32)
+            b.box(cream, x - 0.55f32, 7.74f32, z, 0.72f32, 1.9f32, 0.7f32)
+            b.box(cream, x + 0.55f32, 7.74f32, z, 0.72f32, 1.9f32, 0.7f32)
+        }
+    }
+    for side in [-1.0f32, 1.0f32] {
+        edge := side * w * 0.5f32
+        // Drip cornice and the shadow reveal below it.
+        b.box(cream, 0.0f32, 6.86f32, edge, length, 0.2f32, 0.24f32)
+        b.box(black, 0.0f32, 6.72f32, edge, length, 0.07f32, 0.08f32)
+        for j in 1usize..6usize {
+            x := (f32(j) / 6.0f32 - 0.5f32) * length + 3.25f32
+            b.box(black, x, 6.6f32, edge + side * 0.04f32, 0.48f32, 0.3f32, 0.14f32)
+            b.box(zinc, x, 4.9f32, edge + side * 0.11f32, 0.18f32, 3.3f32, 0.18f32)
+            for y in [5.4f32, 6.25f32] { b.box(zinc, x, y, edge + side * 0.07f32, 0.34f32, 0.09f32, 0.28f32) }
+        }
+        if wide {
+            gutter := side * (w * 0.5f32 - 2.9f32)
+            b.box(zinc, 0.0f32, 7.43f32, gutter, length, 0.04f32, 0.2f32)
+            for j in 0usize..12usize {
+                x := length * ((f32(j) + 0.5f32) / 12.0f32 - 0.5f32)
+                b.box(zinc, x, 7.45f32, gutter - side * 0.28f32, 0.82f32, 0.05f32, 0.42f32)
+                for bar in [-0.2f32, 0.0f32, 0.2f32] {
+                    b.box(black, x + bar, 7.48f32, gutter - side * 0.28f32, 0.07f32, 0.02f32, 0.34f32)
+                }
+            }
+            z := side * (w * 0.5f32 - 0.3f32)
+            posts := usize(length / 2.6f32)
+            for j in 0usize..posts + 1usize {
+                x := (length - 0.2f32) * (f32(j) / f32(posts) - 0.5f32)
+                b.box(zinc, x, 8.83f32, z, 0.1f32, 0.86f32, 0.1f32)
+            }
+            b.box(zinc, 0.0f32, 8.84f32, z, length, 0.06f32, 0.07f32)
+            b.box(zinc, 0.0f32, 9.29f32, z, length, 0.11f32, 0.16f32)
+        }
+    }
 }
 
 func bridges(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
@@ -482,8 +609,10 @@ func bridges(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
         for j in 1usize..6usize {
             x := (f32(j) / 6.0f32 - 0.5f32) * length
             b.box(soffit, x, 2.2f32, 0.0f32, 3.4f32, 8.0f32, w - 2.5f32)
-            b.box(cream, x, 4.7f32, 0.0f32, 6.0f32, 1.4f32, w - 1.0f32)
+            b.box(cream, x, 4.22f32, 0.0f32, 6.0f32, 0.44f32, w - 1.0f32)
         }
+        understructure(b, length, w)
+        deckDetails(b, length, w)
         for side in [-1.0f32, 1.0f32] {
             z := side * (w * 0.5f32 - 0.3f32)
             b.box(cream, 0.0f32, 7.53f32, z, length, 1.46f32, 0.53f32)
@@ -505,12 +634,34 @@ func bridges(s: edit[scene.Writer], b: edit[Batch]) -> Result[(), scene.Error] {
                     b.box(bronze, x, 8.86f32, z, 0.33f32, 3.5f32, 0.31f32)
                 }
                 b.box(bronze, 0.0f32, 10.6f32, z, length, 0.42f32, 0.4f32)
+                // Warren web members and gusset plates between the posts.
+                pitch := length / 42.0f32
+                for j in 0usize..41usize {
+                    x := length * (f32(j) / 42.0f32 - 0.5f32)
+                    low := 8.5f32
+                    high := 10.45f32
+                    if j % 2usize == 1usize { low = 10.45f32; high = 8.5f32 }
+                    beam(b, bronze, scene.xyz(x, low, z), scene.xyz(x + pitch, high, z), 0.14f32, 0.14f32)
+                    b.box(bronze, x, 10.42f32, z, 0.72f32, 0.44f32, 0.44f32)
+                }
             }
         }
         for side in [-1.0f32, 1.0f32] {
             start := side * length * 0.5f32
             beam(b, soffit, scene.xyz(start, 6.19f32, 0.0f32), scene.xyz(start + side * 27.0f32, 3.64f32, 0.0f32), 2.29f32, w)
             beam(b, black, scene.xyz(start, 7.31f32, 0.0f32), scene.xyz(start + side * 27.0f32, 4.76f32, 0.0f32), 0.21f32, w - 2.0f32)
+            // Sloping approach parapets carry the rail line down to the bank.
+            far := start + side * 27.0f32
+            for edge in [-1.0f32, 1.0f32] {
+                z := edge * (w * 0.5f32 - 0.3f32)
+                if side > 0.0f32 {
+                    beam(b, cream, scene.xyz(start, 7.75f32, z), scene.xyz(far, 5.2f32, z), 0.8f32, 0.46f32)
+                    beam(b, zinc, scene.xyz(start, 8.22f32, z), scene.xyz(far, 5.67f32, z), 0.12f32, 0.52f32)
+                } else {
+                    beam(b, cream, scene.xyz(far, 5.2f32, z), scene.xyz(start, 7.75f32, z), 0.8f32, 0.46f32)
+                    beam(b, zinc, scene.xyz(far, 5.67f32, z), scene.xyz(start, 8.22f32, z), 0.12f32, 0.52f32)
+                }
+            }
         }
         b.send(s, id)?
     }

@@ -16,3 +16,19 @@ export function mirrorLevel({x, z}) {
   const d = damSpans.reduce((d, [a, w, k]) => d + MathUtils.clamp(x - a, 0, w) * k, z + 443);
   return poolLevel * (1 - MathUtils.smoothstep(d, -6, -2));
 }
+
+// Kern emits bridge supports as upright unit boxes scaled in metres.
+// Read the submerged shafts before replacing the original soffit material.
+// Avoid copying bridgeSpans into the renderer, including its turns-to-radians
+// conversion. The local X and Z columns give width and streamwise length.
+export function pierFootprint(matrix) {
+  const m = matrix.elements;
+  const x = m[12], z = m[14];
+  const level = mirrorLevel({x, z});
+  // Ignore collars and pointed cutwaters. Only the shaft continues up
+  // through the bearing level, four metres above the river.
+  const halfHeight = Math.abs(m[5]) * 0.5;
+  if (m[13] - halfHeight >= level || m[13] + halfHeight < level + 4) return null;
+  return {x, z, width: Math.hypot(m[0], m[2]), length: Math.hypot(m[8], m[10]),
+    yaw: Math.atan2(m[8], m[10])};
+}
