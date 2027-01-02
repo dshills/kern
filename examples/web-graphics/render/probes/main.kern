@@ -1,0 +1,159 @@
+// Spatial probe tracing on a 2D city heightfield grid.
+// Eight grid directions k = 0..7 match (cos(k * pi / 4), sin(k * pi / 4)) in
+// world (x, z), traced out to 240 m. Every export is pure and scalar so the
+// host needs no linear memory protocol.
+module probes
+import "std/math"
+
+const direction_count: u32 = 8u32
+const max_distance: f64 = 240.0f64
+const sqrt2: f64 = 1.414213562373095048802f64
+const max_step_limit: f64 = 1048576.0f64
+
+// Count trailing zero bits in a non-zero u32 using constant shift counts only.
+func ctz32(v: u32) -> u32 {
+    x := v
+    n := 0u32
+    if (x & 65535u32) == 0u32 {
+        n = n + 16u32
+        x = x >> 16u32
+    }
+    if (x & 255u32) == 0u32 {
+        n = n + 8u32
+        x = x >> 8u32
+    }
+    if (x & 15u32) == 0u32 {
+        n = n + 4u32
+        x = x >> 4u32
+    }
+    if (x & 3u32) == 0u32 {
+        n = n + 2u32
+        x = x >> 2u32
+    }
+    if (x & 1u32) == 0u32 {
+        n = n + 1u32
+    }
+    return n
+}
+
+// Mask with the lowest `bits` (0..32) set to 1.
+func low_mask(bits: u32) -> u32 {
+    if bits == 0u32 { return 0u32 }
+    if bits >= 32u32 { return 4294967295u32 }
+    return (1u32 << bits) - 1u32
+}
+
+// Number of traced grid directions.
+extern "C" func probe_directions() -> u32 {
+    return direction_count
+}
+
+// Maximum trace reach in metres.
+extern "C" func probe_max_distance() -> f64 {
+    return max_distance
+}
+
+// Grid X step (-1, 0, +1) for direction k = (cos(k * pi / 4), sin(k * pi / 4)).
+extern "C" func probe_dir_x(k: u32) -> i32 {
+    if k == 0u32 || k == 1u32 || k == 7u32 { return 1i32 }
+    if k == 3u32 || k == 4u32 || k == 5u32 { return -1i32 }
+    return 0i32
+}
+
+// Grid Z step (-1, 0, +1) for direction k = (cos(k * pi / 4), sin(k * pi / 4)).
+extern "C" func probe_dir_z(k: u32) -> i32 {
+    if k == 1u32 || k == 2u32 || k == 3u32 { return 1i32 }
+    if k == 5u32 || k == 6u32 || k == 7u32 { return -1i32 }
+    return 0i32
+}
+
+// Distance in metres for a single grid step along direction k.
+extern "C" func probe_step_length(k: u32, step: f64) -> f64 {
+    if k >= direction_count || !(step > 0.0f64) || !math.is_finite(step) { return 0.0f64 }
+    if (k & 1u32) != 0u32 { return step * sqrt2 }
+    return step
+}
+
+// Maximum integer grid steps along direction k whose distance stays <= 240 m.
+extern "C" func probe_max_steps(k: u32, step: f64) -> u32 {
+    len := probe_step_length(k, step)
+    if !(len > 0.0f64) { return 0u32 }
+    raw := math.floor(max_distance / len)
+    if !(raw > 0.0f64) { return 0u32 }
+    if raw >= max_step_limit { return u32(max_step_limit) }
+    n := u32(raw)
+    if f64(n) * len > max_distance && n > 0u32 { n = n - 1u32 }
+    if f64(n + 1u32) * len <= max_distance && f64(n + 1u32) <= max_step_limit { n = n + 1u32 }
+    return n
+}
+
+// Distance in metres for a hit at 1-based step count `hit_step` (0 for no hit).
+extern "C" func probe_distance(k: u32, step: f64, hit_step: u32) -> f64 {
+    if hit_step == 0u32 { return 0.0f64 }
+    len := probe_step_length(k, step)
+    if !(len > 0.0f64) { return 0.0f64 }
+    dist := f64(hit_step) * len
+    if dist > max_distance { return 0.0f64 }
+    return dist
+}
+
+// Trace up to 64 packed occupancy bits along a ray window.
+// Bit i (0 <= i < count <= 64; 0..31 in `lo`, 32..63 in `hi`) is 1 if the cell
+// at window offset i + 1 is occupied.
+// `inside`: 1 if still inside the starting building (haven't seen empty yet),
+//           0 if already outside.
+// Returns:
+//   > 0 : 1-based offset of the first hit cell in this window
+//     0 : no hit in this window, and the ray is now outside
+//    -1 : no hit in this window, and all `count` cells were occupied (still inside)
+extern "C" func probe_trace_window(lo: u32, hi: u32, count: u32, inside: u32) -> i32 {
+    n := count
+    if n > 64u32 { n = 64u32 }
+    if n == 0u32 {
+        if inside != 0u32 { return -1i32 }
+        return 0i32
+    }
+
+    lo_bits := n
+    if lo_bits > 32u32 { lo_bits = 32u32 }
+    hi_bits := 0u32
+    if n > 32u32 { hi_bits = n - 32u32 }
+
+    lo_mask := low_mask(lo_bits)
+    hi_mask := low_mask(hi_bits)
+    m_lo := lo & lo_mask
+    m_hi := hi & hi_mask
+
+    if inside == 0u32 {
+        if m_lo != 0u32 { return i32(ctz32(m_lo) + 1u32) }
+        if m_hi != 0u32 { return i32(32u32 + ctz32(m_hi) + 1u32) }
+        return 0i32
+    }
+
+    empty_lo := m_lo ^ lo_mask
+    if empty_lo != 0u32 {
+        first_empty := ctz32(empty_lo)
+        after_lo := 0u32
+        if first_empty < 31u32 {
+            after_lo = m_lo & (4294967295u32 ^ low_mask(first_empty + 1u32))
+        }
+        if after_lo != 0u32 { return i32(ctz32(after_lo) + 1u32) }
+        if m_hi != 0u32 { return i32(32u32 + ctz32(m_hi) + 1u32) }
+        return 0i32
+    }
+
+    if hi_bits == 0u32 { return -1i32 }
+
+    empty_hi := m_hi ^ hi_mask
+    if empty_hi != 0u32 {
+        first_empty := ctz32(empty_hi)
+        after_hi := 0u32
+        if first_empty < 31u32 {
+            after_hi = m_hi & (4294967295u32 ^ low_mask(first_empty + 1u32))
+        }
+        if after_hi != 0u32 { return i32(32u32 + ctz32(after_hi) + 1u32) }
+        return 0i32
+    }
+
+    return -1i32
+}
