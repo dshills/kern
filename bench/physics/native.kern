@@ -1,0 +1,222 @@
+// The native driver. bench.mjs writes the fixture, chooses the run and
+// judges the results; this program only calls the two sides and reports.
+//
+//     native once FIXTURE OUTPUT
+//     native time FIXTURE forces|points CALLS WARMUP PAIRS
+//
+// A fixture is 8 u64: nodes, links, flags, capacity, seconds (f64 bits) and
+// three zeros. Then, each starting on 8 bytes: nodes positions (3 f64),
+// links (a, b as u64, then 3 f64), flags bytes, nodes velocities and nodes
+// accelerations.
+//
+// once makes one call of each side and writes, for hand then lib: the
+// forces code, capacity + 2 force vectors (the last two are guards, and all
+// start as filler), the points code, the positions and the velocities.
+//
+// time prints one line a batch, after WARMUP unprinted pairs:
+//
+//     PAIR SIDE PLACE WALL_NS CPU_NS INSTRUCTIONS CYCLES HASH
+//
+// SIDE is 0 for hand and 1 for lib. PLACE is 0 for the side that went
+// first, which alternates. Restoring inputs and hashing are untimed.
+module physbench
+import "std/fracture"
+import "std/geometry"
+import "std/io"
+import "std/str"
+
+const filler: u8 = 165u8
+
+func die(why: view[]u8) -> i32 {
+    eprint_str(why)
+    eprint_str("\n")
+    return 1i32
+}
+
+// Block is memory that lives as long as the program.
+struct Block { base: RawPtr[u8]; size: usize }
+
+impl Block {
+    contract { ensures "base addresses size bytes of filler, aligned to 8, never freed" }
+    func new(size: usize) -> Block {
+        unsafe {
+            b := Block { base: heap_alloc(size + 8usize, 8usize), size: size }
+            b.blank()
+            return b
+        }
+    }
+    contract { requires "base addresses size writable bytes" }
+    func blank(view self) { unsafe { for i in 0usize..self.size { ptr_store(ptr_offset(self.base, isize(i)), filler) } } }
+    contract { requires "both blocks are live; from has size bytes at offset" }
+    func copy_from(view self, from: Block, offset: usize) {
+        if offset > from.size || self.size > from.size - offset { trap_kind(explicit) }
+        unsafe { ptr_copy(self.base, ptr_offset(from.base, isize(offset)), self.size) }
+    }
+    contract { requires "the block is live and initialized" }
+    func append_to(view self, all: edit[Vec[u8]]) { unsafe { with bytes := ptr_view_seq(self.base, self.size) { all.extend(bytes) } } }
+    contract { requires "the block is live and initialized, and its size is a multiple of 8" }
+    func hash(view self) -> u64 {
+        var h: u64 = 14695981039346656037u64
+        unsafe {
+            for i in 0usize..self.size / 8usize {
+                h = wrapping_mul(h ^ ptr_load(ptr_cast[u64, u8](ptr_offset(self.base, isize(i * 8usize)))), 1099511628211u64)
+            }
+        }
+        return h
+    }
+}
+
+struct Job {
+    input: Block
+    nodes: usize
+    links: usize
+    flags: usize
+    capacity: usize
+    seconds: f64
+    links_at: usize
+    flags_at: usize
+    velocities_at: usize
+    accelerations_at: usize
+    force: Block
+    positions: Block
+    velocities: Block
+}
+
+func up8(n: usize) -> usize { return (n + 7usize) / 8usize * 8usize }
+
+contract { requires "input is a whole fixture" }
+func open_job(input: Block) -> Job {
+    unsafe {
+        h := ptr_load(ptr_cast[[8]u64, u8](input.base))
+        nodes := usize(h[0])
+        links := usize(h[1])
+        flags := usize(h[2])
+        capacity := usize(h[3])
+        links_at := 64usize + 24usize * nodes
+        flags_at := links_at + size_of[fracture.Link]() * links
+        velocities_at := flags_at + up8(flags)
+        if velocities_at + 48usize * nodes != input.size { trap_kind(explicit) }
+        return Job {
+            input: input,
+            nodes: nodes,
+            links: links,
+            flags: flags,
+            capacity: capacity,
+            seconds: ptr_load(ptr_cast[f64, u8](ptr_offset(input.base, 32isize))),
+            links_at: links_at,
+            flags_at: flags_at,
+            velocities_at: velocities_at,
+            accelerations_at: velocities_at + 24usize * nodes,
+            force: Block.new(24usize * (capacity + 2usize)),
+            positions: Block.new(24usize * nodes),
+            velocities: Block.new(24usize * nodes),
+        }
+    }
+}
+
+impl Job {
+    contract { requires "the job comes from open_job" }
+    func at[T](view self, offset: usize) -> RawPtr[T] { unsafe { return ptr_cast[T, u8](ptr_offset(self.input.base, isize(offset))) } }
+
+    contract { requires "the job comes from open_job" }
+    func forces(view self, side: usize, calls: usize) -> u64 {
+        unsafe {
+            if side == 0usize { return hand_forces(self.at[V3](64usize), self.nodes, self.at[Bond](self.links_at), self.links, self.at[bool](self.flags_at), self.flags, ptr_cast[V3, u8](self.force.base), self.capacity, calls) }
+            return lib_forces(self.at[geometry.Vec3](64usize), self.nodes, self.at[fracture.Link](self.links_at), self.links, self.at[bool](self.flags_at), self.flags, ptr_cast[geometry.Vec3, u8](self.force.base), self.capacity, calls)
+        }
+    }
+
+    contract { requires "the job comes from open_job" }
+    func points(view self, side: usize, calls: usize) -> u64 {
+        unsafe {
+            if side == 0usize { return hand_points(ptr_cast[P3, u8](self.positions.base), ptr_cast[P3, u8](self.velocities.base), self.at[P3](self.accelerations_at), self.nodes, self.seconds, calls) }
+            return lib_points(ptr_cast[geometry.Vec3, u8](self.positions.base), ptr_cast[geometry.Vec3, u8](self.velocities.base), self.at[geometry.Vec3](self.accelerations_at), self.nodes, self.seconds, calls)
+        }
+    }
+
+    contract { requires "the job comes from open_job" }
+    func reset(view self) {
+        unsafe {
+            self.force.blank()
+            self.positions.copy_from(self.input, 64usize)
+            self.velocities.copy_from(self.input, self.velocities_at)
+        }
+    }
+}
+
+func put_word(all: edit[Vec[u8]], x: u64) { for i in 0u32..8u32 { all.push(truncate[u8](x >> (8u32 * i))) } }
+
+contract { requires "the job comes from open_job" }
+func once(job: Job, path: view[]u8) -> i32 {
+    all := Vec[u8].new()
+    unsafe {
+        for side in 0usize..2usize {
+            job.reset()
+            put_word(all, job.forces(side, 1usize))
+            job.force.append_to(all)
+            put_word(all, job.points(side, 1usize))
+            job.positions.append_to(all)
+            job.velocities.append_to(all)
+        }
+    }
+    match io.write_file(path, all.as_view()) {
+        Ok(v) => return 0i32
+        Err(e) => return die("cannot write the output")
+    }
+}
+
+contract { requires "the job comes from open_job" }
+func timed(job: Job, points: bool, calls: usize, warmup: usize, pairs: usize) -> i32 {
+    unsafe {
+        info := counter_block()
+        for pair in 0usize..(warmup + pairs) {
+            for place in 0usize..2usize {
+                side := (pair + place) % 2usize
+                job.reset()
+                before := read_counters(info)
+                var code: u64 = 0u64
+                if points { code = job.points(side, calls) } else { code = job.forces(side, calls) }
+                after := read_counters(info)
+                if code != 0u64 { return die("a timed call failed") }
+                if pair < warmup { continue }
+                var hash: u64 = job.force.hash()
+                if points { hash = job.positions.hash() ^ job.velocities.hash() }
+                for x in [u64(pair - warmup), u64(side), u64(place), after.wall - before.wall, after.cpu - before.cpu, after.instructions - before.instructions, after.cycles - before.cycles] {
+                    print_u64(x)
+                    print_str(" ")
+                }
+                print_u64(hash)
+                println()
+            }
+        }
+    }
+    return 0i32
+}
+
+func number(s: view[]u8) -> usize {
+    match str.parse_u64(s) {
+        Some(n) => return usize(n)
+        None => trap_kind(explicit)
+    }
+}
+
+func argument(args: view[Vec[Vec[u8]]], i: usize) -> view[]u8 { return args.as_view()[i].as_view() }
+
+contract { ensures "the input block holds the whole fixture before open_job reads it" }
+func main() -> i32 {
+    args := io.args()
+    if args.len() < 4usize { return die("usage: see native.kern") }
+    match io.read_file(argument(args, 2usize)) {
+        Err(e) => return die("cannot read the fixture")
+        Ok(bytes) => {
+            unsafe {
+                input := Block.new(bytes.len())
+                ptr_store_seq(input.base, bytes.as_view())
+                job := open_job(input)
+                if str.equal(argument(args, 1usize), "once") { return once(job, argument(args, 3usize)) }
+                if !str.equal(argument(args, 1usize), "time") || args.len() != 7usize { return die("usage: see native.kern") }
+                return timed(job, str.equal(argument(args, 3usize), "points"), number(argument(args, 4usize)), number(argument(args, 5usize)), number(argument(args, 6usize)))
+            }
+        }
+    }
+}

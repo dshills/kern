@@ -1,0 +1,162 @@
+// The handwritten control for fracture.forces_into. It calls nothing in
+// std and declares its own types. Layout, checks, check order, error
+// payloads, expression order and partial writes match the library.
+module physbench
+
+struct V3 { x: f64; y: f64; z: f64 }
+struct Bond { a: usize; b: usize; rest: f64; stiffness: f64; limit: f64 }
+
+union HandBuffer { HandBroken; HandForce }
+union HandParameter { HandRest; HandStiffness; HandLimit; HandBreak }
+union HandStage { HandPosition; HandLength; HandLink; HandNode }
+union HandError {
+    HandShape(buffer: HandBuffer, required: usize, actual: usize)
+    HandShort(buffer: HandBuffer, required: usize, actual: usize)
+    HandEndpoint(link: usize)
+    HandBad(link: usize, parameter: HandParameter)
+    HandNonfinite(stage: HandStage, id: usize)
+    HandCoincident(link: usize)
+}
+
+// hand_rescaled is the length when the plain squares overflow or lose
+// digits. Normal models never come here.
+func hand_rescaled(x: f64, y: f64, z: f64, square: f64) -> f64 {
+    if square != square { return square }
+    if square - square != 0.0f64 {
+        p32 := 4294967296.0f64
+        p64 := p32 * p32
+        p128 := p64 * p64
+        p256 := p128 * p128
+        k := 2.0f64 * p256 * p256
+        u := x / k
+        v := y / k
+        w := z / k
+        return k * sqrt(u * u + v * v + w * w)
+    }
+    var m: f64 = 0.0f64
+    if x > m { m = x }
+    if -x > m { m = -x }
+    if y > m { m = y }
+    if -y > m { m = -y }
+    if z > m { m = z }
+    if -z > m { m = -z }
+    if m == 0.0f64 { return m }
+    u := x / m
+    v := y / m
+    w := z / m
+    return m * sqrt(u * u + v * v + w * w)
+}
+
+func hand_forces_into(p: view[]V3, links: view[]Bond, broken: view[]bool, force: edit[]V3) -> Result[(), HandError] {
+    if len(broken) != len(links) { return Err(HandShape(HandBroken, len(links), len(broken))) }
+    if len(force) < len(p) { return Err(HandShort(HandForce, len(p), len(force))) }
+    for i in 0usize..len(links) {
+        l := links[i]
+        if l.a >= len(p) || l.b >= len(p) || l.a == l.b { return Err(HandEndpoint(i)) }
+        if l.rest - l.rest != 0.0f64 || l.rest <= 0.0f64 { return Err(HandBad(i, HandRest)) }
+        if l.stiffness - l.stiffness != 0.0f64 || l.stiffness <= 0.0f64 { return Err(HandBad(i, HandStiffness)) }
+        if l.limit - l.limit != 0.0f64 || l.limit < 0.0f64 { return Err(HandBad(i, HandLimit)) }
+        most := l.limit * l.rest
+        if most - most != 0.0f64 { return Err(HandBad(i, HandBreak)) }
+    }
+    for i in 0usize..len(p) {
+        q := p[i]
+        if q.x - q.x != 0.0f64 || q.y - q.y != 0.0f64 || q.z - q.z != 0.0f64 { return Err(HandNonfinite(HandPosition, i)) }
+    }
+    for i in 0usize..len(p) { force[i] = V3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 } }
+    for i in 0usize..len(links) {
+        if broken[i] { continue }
+        l := links[i]
+        a := p[l.a]
+        b := p[l.b]
+        x := b.x - a.x
+        y := b.y - a.y
+        z := b.z - a.z
+        square := x * x + y * y + z * z
+        var length: f64 = 0.0f64
+        // 1e-30 and a finite square: the plain root is accurate.
+        if square >= 0.000000000000000000000000000001f64 && square - square == 0.0f64 {
+            length = sqrt(square)
+        } else {
+            length = hand_rescaled(x, y, z, square)
+        }
+        if length - length != 0.0f64 { return Err(HandNonfinite(HandLength, i)) }
+        if length == 0.0f64 { return Err(HandCoincident(i)) }
+        k := l.stiffness * (length - l.rest) / length
+        fx := x * k
+        fy := y * k
+        fz := z * k
+        if fx - fx != 0.0f64 || fy - fy != 0.0f64 || fz - fz != 0.0f64 { return Err(HandNonfinite(HandLink, i)) }
+        g := force[l.a]
+        force[l.a] = V3 { x: g.x + fx, y: g.y + fy, z: g.z + fz }
+        h := force[l.b]
+        force[l.b] = V3 { x: h.x - fx, y: h.y - fy, z: h.z - fz }
+    }
+    for i in 0usize..len(p) {
+        f := force[i]
+        if f.x - f.x != 0.0f64 || f.y - f.y != 0.0f64 || f.z - f.z != 0.0f64 { return Err(HandNonfinite(HandNode, i)) }
+    }
+    return Ok(())
+}
+
+// Codes are kind * 2^56 + detail * 2^48 + id; 0 is Ok. forces_lib.kern
+// encodes the library's errors the same way, outside the kernel.
+func hand_code(kind: u64, detail: u64, id: usize) -> u64 { return kind * 72057594037927936u64 + detail * 281474976710656u64 + u64(id) }
+
+func hand_result(r: Result[(), HandError]) -> u64 {
+    match r {
+        Ok(v) => return 0u64
+        Err(e) => {
+            match e {
+                HandShape(b, required, actual) => return hand_code(1u64, 0u64, actual)
+                HandShort(b, required, actual) => return hand_code(2u64, 0u64, actual)
+                HandEndpoint(i) => return hand_code(3u64, 0u64, i)
+                HandBad(i, which) => {
+                    var d: u64 = 0u64
+                    match which {
+                        HandRest => { d = 1u64 }
+                        HandStiffness => { d = 2u64 }
+                        HandLimit => { d = 3u64 }
+                        HandBreak => { d = 4u64 }
+                    }
+                    return hand_code(4u64, d, i)
+                }
+                HandNonfinite(stage, i) => {
+                    var d: u64 = 0u64
+                    match stage {
+                        HandPosition => { d = 1u64 }
+                        HandLength => { d = 2u64 }
+                        HandLink => { d = 3u64 }
+                        HandNode => { d = 4u64 }
+                    }
+                    return hand_code(5u64, d, i)
+                }
+                HandCoincident(i) => return hand_code(6u64, 0u64, i)
+            }
+        }
+    }
+}
+
+// The exported batch runs the same call several times, so that timing and
+// host crossings stay outside the kernel. It stops at the first error.
+extern "C" func hand_forces(p: RawPtr[V3], nodes: usize, links: RawPtr[Bond], count: usize, broken: RawPtr[bool], flags: usize, force: RawPtr[V3], capacity: usize, calls: usize) -> u64 {
+    return hand_forces_batch(p, nodes, links, count, broken, flags, force, capacity, calls)
+}
+contract { requires "each pointer addresses its count of initialized, aligned elements; force overlaps nothing" }
+func hand_forces_batch(p: RawPtr[V3], nodes: usize, links: RawPtr[Bond], count: usize, broken: RawPtr[bool], flags: usize, force: RawPtr[V3], capacity: usize, calls: usize) -> u64 {
+    for c in 0usize..calls {
+        unsafe {
+            with ps := ptr_view_seq(p, nodes) {
+                with ls := ptr_view_seq(links, count) {
+                    with bs := ptr_view_seq(broken, flags) {
+                        with fs := ptr_edit_seq(force, capacity) {
+                            code := hand_result(hand_forces_into(ps, ls, bs, fs))
+                            if code != 0u64 { return code }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0u64
+}

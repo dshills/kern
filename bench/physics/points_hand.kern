@@ -1,0 +1,38 @@
+// The handwritten control for dynamics.kick and dynamics.drift: one pass
+// that kicks each velocity, then drifts the point with the new velocity.
+// The two sides share the loop and its length check.
+module physbench
+
+struct P3 { x: f64; y: f64; z: f64 }
+
+func hand_points_into(p: edit[]P3, v: edit[]P3, a: view[]P3, seconds: f64) -> bool {
+    if len(v) != len(p) || len(a) != len(p) { return false }
+    for i in 0usize..len(p) {
+        g := a[i]
+        u := v[i]
+        w := P3 { x: u.x + g.x * seconds, y: u.y + g.y * seconds, z: u.z + g.z * seconds }
+        v[i] = w
+        q := p[i]
+        p[i] = P3 { x: q.x + w.x * seconds, y: q.y + w.y * seconds, z: q.z + w.z * seconds }
+    }
+    return true
+}
+
+extern "C" func hand_points(p: RawPtr[P3], v: RawPtr[P3], a: RawPtr[P3], nodes: usize, seconds: f64, calls: usize) -> u64 {
+    return hand_points_batch(p, v, a, nodes, seconds, calls)
+}
+contract { requires "p, v and a address nodes initialized, aligned, disjoint elements" }
+func hand_points_batch(p: RawPtr[P3], v: RawPtr[P3], a: RawPtr[P3], nodes: usize, seconds: f64, calls: usize) -> u64 {
+    for c in 0usize..calls {
+        unsafe {
+            with ps := ptr_edit_seq(p, nodes) {
+                with vs := ptr_edit_seq(v, nodes) {
+                    with gs := ptr_view_seq(a, nodes) {
+                        if !hand_points_into(ps, vs, gs, seconds) { return 1u64 }
+                    }
+                }
+            }
+        }
+    }
+    return 0u64
+}

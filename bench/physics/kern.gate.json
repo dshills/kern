@@ -1,0 +1,74 @@
+{
+  "gate_version": 1,
+  "opt": "release",
+  "roots": [
+    {
+      "name": "physbench.hand_forces_into",
+      "label": "proven",
+      "counts": {"allocations": 0, "bounds_checks": 2, "copies": 8, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "bounds_checks", "function": "physbench.hand_forces_into", "text": "p[l.a]"},
+        {"class": "bounds_checks", "function": "physbench.hand_forces_into", "text": "p[l.b]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "force[i]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "force[l.a]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "force[l.b]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "links[i]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "links[i]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "p[i]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "p[l.a]"},
+        {"class": "copies", "function": "physbench.hand_forces_into", "text": "p[l.b]"}
+      ]
+    },
+    {
+      "name": "physbench.hand_points_into",
+      "label": "proven",
+      "counts": {"allocations": 0, "bounds_checks": 0, "copies": 4, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "copies", "function": "physbench.hand_points_into", "text": "a[i]"},
+        {"class": "copies", "function": "physbench.hand_points_into", "text": "p[i]"},
+        {"class": "copies", "function": "physbench.hand_points_into", "text": "v[i]"},
+        {"class": "copies", "function": "physbench.hand_points_into", "text": "w"}
+      ]
+    },
+    {
+      "name": "physbench.lib_forces_into",
+      "label": "proven",
+      "counts": {"allocations": 0, "bounds_checks": 2, "copies": 19, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "bounds_checks", "function": "physbench.forces_into", "text": "p[link.a]"},
+        {"class": "bounds_checks", "function": "physbench.forces_into", "text": "p[link.b]"},
+        {"class": "copies", "function": "Vec3.length", "text": "scaled"},
+        {"class": "copies", "function": "Vec3.length", "text": "self"},
+        {"class": "copies", "function": "Vec3.length", "text": "u"},
+        {"class": "copies", "function": "physbench.check_inputs", "text": "p[i]"},
+        {"class": "copies", "function": "physbench.check_inputs", "text": "validate(len(p), links)"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "check_inputs(p, links)"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "f"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "f"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "f"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "force[i]"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "link"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "links[i]"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "p[link.a]"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "p[link.b]"},
+        {"class": "copies", "function": "physbench.forces_into", "text": "s.delta"},
+        {"class": "copies", "function": "physbench.lib_forces_into", "text": "forces_into(p, links, broken, force)"},
+        {"class": "copies", "function": "physbench.stretch", "text": "a"},
+        {"class": "copies", "function": "physbench.stretch", "text": "delta"},
+        {"class": "copies", "function": "physbench.validate", "text": "links[i]"}
+      ]
+    },
+    {
+      "name": "physbench.lib_points_into",
+      "label": "proven",
+      "counts": {"allocations": 0, "bounds_checks": 0, "copies": 5, "unsafe_ops": 0, "foreign_calls": 0, "indirect_calls": 0},
+      "entries": [
+        {"class": "copies", "function": "physbench.lib_points_into", "text": "a[i]"},
+        {"class": "copies", "function": "physbench.lib_points_into", "text": "p[i]"},
+        {"class": "copies", "function": "physbench.lib_points_into", "text": "v[i]"},
+        {"class": "copies", "function": "physbench.lib_points_into", "text": "w"},
+        {"class": "copies", "function": "physbench.lib_points_into", "text": "w"}
+      ]
+    }
+  ]
+}

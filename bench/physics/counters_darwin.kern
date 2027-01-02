@@ -1,0 +1,34 @@
+// Cost readings for the native driver on macOS. proc_pid_rusage gives the
+// retired instructions and cycles of this process, which has one thread.
+// Instructions barely move with host load; wall time does.
+module physbench
+
+extern "C" func getpid() -> i32
+extern "C" func proc_pid_rusage(pid: i32, flavor: i32, info: RawPtr[u64]) -> i32
+extern "C" func clock_gettime_nsec_np(id: i32) -> u64
+
+struct Reading { wall: u64; cpu: u64; instructions: u64; cycles: u64 }
+
+// 64 words are more than rusage_info_v4's 37. After the 16-byte uuid,
+// ri_instructions and ri_cycles are the 30th and 31st 64-bit fields.
+contract { ensures "the block is 512 zeroed bytes, aligned to 8, never freed" }
+func counter_block() -> RawPtr[u64] {
+    unsafe {
+        p := ptr_cast[u64, u8](heap_alloc(512usize, 8usize))
+        for i in 0usize..64usize { ptr_store(ptr_offset(p, isize(i)), 0u64) }
+        return p
+    }
+}
+
+contract { requires "info comes from counter_block" }
+func read_counters(info: RawPtr[u64]) -> Reading {
+    unsafe {
+        if proc_pid_rusage(getpid(), 4i32, info) != 0i32 { trap_kind(explicit) }
+        return Reading {
+            wall: now_ns(),
+            cpu: clock_gettime_nsec_np(16i32),  // CLOCK_THREAD_CPUTIME_ID
+            instructions: ptr_load(ptr_offset(info, 31isize)),
+            cycles: ptr_load(ptr_offset(info, 32isize)),
+        }
+    }
+}

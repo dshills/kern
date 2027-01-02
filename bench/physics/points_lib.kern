@@ -1,0 +1,34 @@
+// The library side: dynamics.kick and dynamics.drift in the same loop as
+// points_hand.kern.
+module physbench
+import "std/dynamics"
+import "std/geometry"
+
+func lib_points_into(p: edit[]geometry.Vec3, v: edit[]geometry.Vec3, a: view[]geometry.Vec3, seconds: f64) -> bool {
+    if len(v) != len(p) || len(a) != len(p) { return false }
+    for i in 0usize..len(p) {
+        w := dynamics.kick(v[i], a[i], seconds)
+        v[i] = w
+        p[i] = dynamics.drift(p[i], w, seconds)
+    }
+    return true
+}
+
+extern "C" func lib_points(p: RawPtr[geometry.Vec3], v: RawPtr[geometry.Vec3], a: RawPtr[geometry.Vec3], nodes: usize, seconds: f64, calls: usize) -> u64 {
+    return lib_points_batch(p, v, a, nodes, seconds, calls)
+}
+contract { requires "p, v and a address nodes initialized, aligned, disjoint elements" }
+func lib_points_batch(p: RawPtr[geometry.Vec3], v: RawPtr[geometry.Vec3], a: RawPtr[geometry.Vec3], nodes: usize, seconds: f64, calls: usize) -> u64 {
+    for c in 0usize..calls {
+        unsafe {
+            with ps := ptr_edit_seq(p, nodes) {
+                with vs := ptr_edit_seq(v, nodes) {
+                    with gs := ptr_view_seq(a, nodes) {
+                        if !lib_points_into(ps, vs, gs, seconds) { return 1u64 }
+                    }
+                }
+            }
+        }
+    }
+    return 0u64
+}

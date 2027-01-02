@@ -1,0 +1,67 @@
+// The library side: fracture.forces_into behind the same exported batch
+// and the same error codes as forces_hand.kern.
+module physbench
+import "std/fracture"
+import "std/geometry"
+
+func lib_forces_into(p: view[]geometry.Vec3, links: view[]fracture.Link, broken: view[]bool, force: edit[]geometry.Vec3) -> Result[(), fracture.Error] {
+    return fracture.forces_into(p, links, broken, force)
+}
+
+func lib_code(kind: u64, detail: u64, id: usize) -> u64 { return kind * 72057594037927936u64 + detail * 281474976710656u64 + u64(id) }
+
+func lib_result(r: Result[(), fracture.Error]) -> u64 {
+    match r {
+        Ok(v) => return 0u64
+        Err(e) => {
+            match e {
+                BadShape(b, required, actual) => return lib_code(1u64, 0u64, actual)
+                ShortOutput(b, required, actual) => return lib_code(2u64, 0u64, actual)
+                BadEndpoint(i) => return lib_code(3u64, 0u64, i)
+                BadParameter(i, which) => {
+                    var d: u64 = 0u64
+                    match which {
+                        RestLength => { d = 1u64 }
+                        Stiffness => { d = 2u64 }
+                        StrainLimit => { d = 3u64 }
+                        BreakExtension => { d = 4u64 }
+                    }
+                    return lib_code(4u64, d, i)
+                }
+                Nonfinite(stage, i) => {
+                    var d: u64 = 0u64
+                    match stage {
+                        Position => { d = 1u64 }
+                        LinkLength => { d = 2u64 }
+                        LinkForce => { d = 3u64 }
+                        NodeForce => { d = 4u64 }
+                    }
+                    return lib_code(5u64, d, i)
+                }
+                Coincident(i) => return lib_code(6u64, 0u64, i)
+            }
+        }
+    }
+}
+
+extern "C" func lib_forces(p: RawPtr[geometry.Vec3], nodes: usize, links: RawPtr[fracture.Link], count: usize, broken: RawPtr[bool], flags: usize, force: RawPtr[geometry.Vec3], capacity: usize, calls: usize) -> u64 {
+    return lib_forces_batch(p, nodes, links, count, broken, flags, force, capacity, calls)
+}
+contract { requires "each pointer addresses its count of initialized, aligned elements; force overlaps nothing" }
+func lib_forces_batch(p: RawPtr[geometry.Vec3], nodes: usize, links: RawPtr[fracture.Link], count: usize, broken: RawPtr[bool], flags: usize, force: RawPtr[geometry.Vec3], capacity: usize, calls: usize) -> u64 {
+    for c in 0usize..calls {
+        unsafe {
+            with ps := ptr_view_seq(p, nodes) {
+                with ls := ptr_view_seq(links, count) {
+                    with bs := ptr_view_seq(broken, flags) {
+                        with fs := ptr_edit_seq(force, capacity) {
+                            code := lib_result(lib_forces_into(ps, ls, bs, fs))
+                            if code != 0u64 { return code }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0u64
+}

@@ -1,0 +1,11 @@
+// Cost readings for the native driver where counters_darwin.kern does not
+// apply. Only wall time is known; the other readings are 0 and bench.mjs
+// reports them as missing.
+module physbench
+
+struct Reading { wall: u64; cpu: u64; instructions: u64; cycles: u64 }
+
+contract { ensures "null; read_counters here ignores it" }
+func counter_block() -> RawPtr[u64] { unsafe { return ptr_null[u64]() } }
+
+func read_counters(info: RawPtr[u64]) -> Reading { return Reading { wall: now_ns(), cpu: 0u64, instructions: 0u64, cycles: 0u64 } }
