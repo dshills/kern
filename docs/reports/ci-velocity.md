@@ -6,7 +6,7 @@ persistent self-hosted test session. It runs the full project first and
 explains which tests it selects on subsequent edits. See the
 [edit loop](../dev.md) for limits and fallback behavior. For a change to
 one compiler fixture, select it directly, for example
-`go test ./tests -run '^TestFixtures$/^run$/^animation.kern$' -count=1`.
+`go test ./tests -run '^TestFixtures$/^run$/^animation_curves[.]kern$' -count=1`.
 
 ## Starting point
 
