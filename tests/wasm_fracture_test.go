@@ -7,29 +7,25 @@ import (
 	"testing"
 )
 
-// TestWasmFracture runs the fracture fixtures as Wasm libraries, which have
-// no host to lean on, and sweeps the ring of specs/kern-physics/probe over
-// every step size. At each tick the ring is compared with an independent
-// force loop; the last two arguments are the first break and piece count.
-func TestWasmFracture(t *testing.T) {
-	// library replaces a fixture's main with exported functions.
-	library := func(name, exports string) string {
-		source, err := os.ReadFile(filepath.Join("run", name+".kern"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _, found := strings.Cut(string(source), "\nfunc main() -> i32 {")
-		if !found {
-			t.Fatalf("%s has no main", name)
-		}
-		_, body, found = strings.Cut(body, "\nmodule t\n")
-		if !found {
-			t.Fatalf("%s is not module t", name)
-		}
-		return "module lib\n" + body + exports
+func fractureLibrary(t *testing.T, name, exports string) string {
+	t.Helper()
+	source, err := os.ReadFile(filepath.Join("run", name+".kern"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Run("checks", func(t *testing.T) {
-		testWasmStdLibrary(t, library("fracture", `
+	body, _, found := strings.Cut(string(source), "\nfunc main() -> i32 {")
+	if !found {
+		t.Fatalf("%s has no main", name)
+	}
+	_, body, found = strings.Cut(body, "\nmodule t\n")
+	if !found {
+		t.Fatalf("%s is not module t", name)
+	}
+	return "module lib\n" + body + exports
+}
+
+func TestWasmFractureChecks(t *testing.T) {
+	testWasmStdLibrary(t, fractureLibrary(t, "fracture", `
 extern "C" func checks() {
     scalars()
     thresholds()
@@ -44,9 +40,12 @@ import {openLibrary} from "../examples/wasm64/host.mjs";
 const [path, arch] = process.argv.slice(1);
 openLibrary(readFileSync(path), {checks: []}, arch, {checks: null}).call("checks");
 `)
-	})
-	t.Run("motion", func(t *testing.T) {
-		testWasmStdLibrary(t, library("fracture_motion", `
+}
+
+// Compare every tick against an independent force loop at each step size.
+// The last two ring arguments give the first break and piece count.
+func TestWasmFractureMotion(t *testing.T) {
+	testWasmStdLibrary(t, fractureLibrary(t, "fracture_motion", `
 extern "C" func check_ring(strength: f64, steps: usize, first: usize, pieces: usize) {
     ring(strength, steps, first, pieces)
 }
@@ -77,5 +76,4 @@ for (const fixed of [0, 1]) {
   }
 }
 `)
-	})
 }
