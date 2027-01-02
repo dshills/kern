@@ -11,6 +11,7 @@ compiler for the evidence you need to review a change.
 | Give an agent useful feedback | [Run a failing edit and repair it](ai-coding.md) | [Request schema](../tools/agent-api/schema.md) and [JSON Schema](../tools/agent-api/schema.json) |
 | Iterate on a project | [Test on save or over stdin](dev.md) | [Editor setup](editors.md) |
 | Review a performance change | [Catch a new allocation site](../examples/gate/README.md) | [Cost gates](cost-gate.md) and [bounds proofs](bounds-checks.md) |
+| Simulate forces and fracture | [Springs, fracture and pieces](physics.md) | [Numerical control](../specs/kern-physics/probe/README.md) |
 | Put Kern in a browser | [Build an interactive sculpture](../examples/web-graphics/README.md) | [Call a Wasm library from JavaScript](../examples/wasm64/README.md) |
 | Work on the compiler | [Build Kern with Kern](self-hosting.md) | [Implementation status and verification](../selfhost/PLAN.md) |
 

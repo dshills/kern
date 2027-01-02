@@ -836,8 +836,8 @@ write into a caller-owned buffer instead.
 | `std/decimal` | Hosted & freestanding | [Fixed-point decimal arithmetic](decimal.md) with a 128-bit magnitude, scales from 0 to 38, checked conversions and seven rounding modes. |
 | `std/deque` | Hosted & freestanding | `Deque[T]`, a growable double-ended queue that accepts move-only elements, with fallible pushes |
 | `std/fmt` | Hosted & freestanding | `Writer` for padded text, integers and hexadecimal in a caller buffer, without allocation |
-| `std/dynamics` | Hosted & freestanding | Linear velocity kicks and position drifts over 3D vectors |
-| `std/fracture` | Hosted & freestanding | Axial spring forces and irreversible tensile damage in caller-owned slices |
+| `std/dynamics` | Hosted & freestanding | [Linear velocity kicks and position drifts](physics.md) over 3D vectors |
+| `std/fracture` | Hosted & freestanding | [Axial spring forces and irreversible tensile damage](physics.md) in caller-owned slices |
 | `std/geometry` | Hosted & freestanding | `f64` vectors and affine transforms in three dimensions |
 | `std/linalg` | Hosted & freestanding | [Linear algebra](linalg.md) with fixed-size matrices, quaternions, camera transforms and pivoted linear solvers. |
 | `std/mesh` | Hosted & freestanding | [Normals, tangents and quality checks](mesh.md) for indexed triangles, with seam welding and mirrored UV splitting in caller-owned storage. |
