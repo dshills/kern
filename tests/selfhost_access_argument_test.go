@@ -50,3 +50,39 @@ func TestSelfhostAccessArguments(t *testing.T) {
 	}
 	run(0, &diag.CheckResult{}, "check", "main.kern")
 }
+
+func TestSelfhostSliceEquality(t *testing.T) {
+	dir, write, run := selfhostJSONProject(t)
+	for _, tc := range []struct {
+		params, expr string
+		bytes        bool
+	}{
+		{"a: view[]u8, b: view[]u8", "a == b", true},
+		{"a: edit[]u8", `a != "once"`, true},
+		{"", `"foo" == "once"`, true},
+		{"a: view[]u32, b: view[]u32", "a != b", false},
+	} {
+		src := "module main\nfunc same(" + tc.params + ") -> bool { return " + tc.expr + " }\nfunc main() {}\n"
+		write("main.kern", src)
+		start := strings.Index(src, tc.expr)
+		want := diag.Span{Start: start, End: start + len(tc.expr)}
+		for name, ds := range map[string][]diag.Diagnostic{
+			"Go":    checkFiles(project.Load(dir, []string{"main.kern"}).Files),
+			"check": run(2, &diag.CheckResult{}, "check", "main.kern"),
+			"build": run(2, nil, "build", "-o", "out", "main.kern"),
+		} {
+			if len(ds) != 1 || ds[0].Code != "TYPE_MISMATCH" || ds[0].Span != want || strings.Contains(ds[0].Message, "str.equal") != tc.bytes {
+				t.Errorf("%s %s: want TYPE_MISMATCH at %+v, got %+v", name, tc.expr, want, ds)
+			}
+		}
+	}
+	write("main.kern", `module main
+import "std/str"
+func same(a: [2]u8, b: [2]u8) -> bool { return a == b }
+func main() { expect(!str.equal("foo", "once")) }
+`)
+	if ds := checkFiles(project.Load(dir, []string{"main.kern"}).Files); len(ds) != 0 {
+		t.Fatal(ds)
+	}
+	run(0, &diag.CheckResult{}, "check", "main.kern")
+}

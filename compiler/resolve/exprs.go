@@ -931,6 +931,12 @@ func (c *fnCtx) binary(sc *scope, x *ast.Binary, want Type) Type {
 		}
 		if !Identical(lt, rt) {
 			c.errorf("TYPE_MISMATCH", x.Pos, "cannot compare %s with %s", typeString(lt), typeString(rt))
+		} else if slice, ok := lt.(*Slice); ok && (x.Op == "==" || x.Op == "!=") {
+			msg := "slices cannot be compared directly"
+			if Identical(slice.Elem, &Prim{Name: "u8"}) {
+				msg += ". Use str.equal from std/str to compare bytes"
+			}
+			c.errorf("TYPE_MISMATCH", x.Pos, "%s", msg)
 		} else if _, bad := lt.(*Bad); !bad && x.Op != "==" && x.Op != "!=" && !IsInteger(lt) && !IsFloat(lt) {
 			c.errorf("TYPE_MISMATCH", x.Pos, "ordering comparison on %s", typeString(lt))
 		}

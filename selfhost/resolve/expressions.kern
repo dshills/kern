@@ -507,8 +507,16 @@ impl Typing {
             if cmp { self.require_type(f, n, lt, rt, errors) } else { self.require_type(f, b, expected, rt, errors) }
         }
         if cmp {
-            if lt != 0usize && lt == rt && !numeric(lt) && !str.equal(op, "==") && !str.equal(op, "!=") {
-                f.error(n, "TYPE_MISMATCH", "ordering comparison requires numeric operands", errors)
+            if lt != 0usize && lt == rt && !numeric(lt) {
+                if !str.equal(op, "==") && !str.equal(op, "!=") {
+                    f.error(n, "TYPE_MISMATCH", "ordering comparison requires numeric operands", errors)
+                } else if self.shape(lt).tag == SLICE {
+                    if self.shape(lt).a == U8 {
+                        f.error(n, "TYPE_MISMATCH", "slices cannot be compared directly. Use str.equal from std/str to compare bytes", errors)
+                    } else {
+                        f.error(n, "TYPE_MISMATCH", "slices cannot be compared directly", errors)
+                    }
+                }
             }
             return BOOL
         }
