@@ -8,7 +8,9 @@ physics modules have shipped as part of this proposal.
 The first milestone is a headless fracture library used by two independent
 models and one optional viewer. The next milestone is rigid collision and
 response. Keep those deliverables separate so a convincing destruction
-scene cannot mask a faulty contact solver.
+scene cannot mask a faulty contact solver. Start the
+[scientific validation record](#scientific-milestones) with P0 and reuse it
+throughout. The additional solvers and GPU work have independent gates.
 
 ## Delivery rules
 
@@ -202,8 +204,131 @@ render timings separately. No browser dependencies in library-only builds.
    Test mass, centre of mass, angular momentum, singular inertia and residual
    energy. Keep flexible motion for degenerate fragments until a policy exists.
    Use a breakable structure with falling debris as the combined showcase.
-4. **Particles and grids.** Validate neighbor lists against all pairs before
-   particle forces. Require still-water equilibrium, dam-break refinement,
-   wet/dry positivity and mass balance before shallow-water promotion.
-   Scope compressible flow separately. Consider GPU backends only after
-   CPU profiling identifies a bottleneck and a reference comparison exists.
+4. **Particles.** Validate neighbor lists against all pairs before particle
+   forces. The grid solvers below can advance independently.
+
+## Scientific milestones
+
+S0 starts with the existing controls. S1–S5 extend the roadmap independently
+of P0–P6 delivery. Follow the prerequisites in the table.
+Keep prototypes local until two consumers
+exercise the shared operations. Apply P4 cost checks and P5 portability
+checks to each proposed portable module. Publish failed and unavailable
+checks alongside passes.
+
+| Work | Requires | Deliverable |
+| --- | --- | --- |
+| S0 · Scientific validation | P0 controls, then each new fixture | Reproducible case, refinement and uncertainty reports |
+| S1 · Sparse linear algebra | S0 report format | CSR assembly, product, iterative solve and independent oracle |
+| S2 · Finite elements | S1, constrained fixtures | Bar and solid mechanics examples with recovered stresses |
+| S3 · Shallow water | S0 report format | Conservative dam-break simulation and measured comparison |
+| S4 · Compressible flow | S3 face and boundary tests | Ideal-gas shock tube, then a separate heat-transfer study |
+| S5 · GPU compute | Profiled CPU bottleneck and verified reference from P4, S1, S3 or S4 | Metal prototype, numerical comparison and measured crossover if one exists |
+
+### S0 · Scientific validation and uncertainty
+
+Implement the [evidence contract](SPEC.md#scientific-validation-and-uncertainty)
+in Lab tooling. Capture machine-readable inputs, results and a short report
+with separate sections for numerical checks, physical comparisons and
+assumptions. First use the existing ring checks. Extend the 1.75× case
+to seeds 0–255 at 1,600 and 3,200 steps over 0.4 s. Reuse each sampled set
+of thresholds exactly. Count disagreements in final link mask, component
+count and largest mass separately. Keep per-seed rows, including failures.
+Use the supported panel to test the same report with external work and
+reactions. Add mesh refinement when the first spatial solver lands.
+
+**Exit** — regenerate the report from recorded inputs, detect an injected
+state error and retain threshold-sensitive cases. Reject mismatched units,
+missing samples and reused calibration cases in validation comparisons.
+A missing physical reference leaves validation open. Verification may
+pass independently. For each new solver, specify norms, numerical budgets
+and the reason for each tolerance before collecting acceptance results.
+
+### S1 · Sparse linear algebra
+
+Build [CSR operations](SPEC.md#sparse-linear-algebra) over borrowed spans.
+Measure storage and overflow before assembly. Test unsorted triplets,
+duplicate contributions, empty and rectangular matrices, malformed offsets,
+short buffers and sentinels. Compare products with an independently
+assembled dense matrix. Exercise conjugate gradients with and without Jacobi
+on a diagonal system and a discretized 1D Poisson problem. Include a zero
+right-hand side, an exact initial guess, a bad diagonal, a negative-curvature
+fixture and an exhausted iteration budget.
+
+**Exit** — compare small solves against independent dense elimination and
+larger manufactured cases against a known vector. Verify the recomputed
+residual and forward error independently. No false success on breakdown.
+Report memory per entry, assembly time, product time, iterations and total
+solve time separately. Show that product-only builds omit solver code.
+
+### S2 · Finite element methods
+
+Implement [elasticity](SPEC.md#finite-element-methods) first on a supported
+bar under axial load F. Check extension `FL/(EA)`, stress `F/A`, reactions
+and work. Exercise a prescribed nonzero displacement. Next assemble linear
+tetrahedra. Check zero strain under translation and infinitesimal rigid
+rotation, stiffness symmetry and constant strain in a multi-element affine
+patch with free interior nodes. Exercise inverted and sliver elements,
+conflicting constraints and a free body with unresolved rigid modes.
+
+**Exit** — check force and moment balance. For proportional loading from
+zero, compare strain energy with half the dot product of final displacement
+and final nodal forces including reactions. Refine a cantilever on at least
+three meshes and compare tip displacement to an independent reference with matched
+supports and loading. Report stress away from support singularities.
+Tighten solver tolerance separately to isolate mesh error. Keep the first
+release's tensile link law out of continuum failure predictions.
+
+### S3 · Shallow-water CFD
+
+Implement the [finite-volume contract](SPEC.md#computational-fluid-dynamics)
+with a documented first-order flux, reflecting and transmissive boundaries,
+then bed source balancing and wet/dry fronts. Check uniform and still water,
+a single shared face, closed volume, outflow balance, dry cells and rejected
+steps above the Courant limit. Compare a flat-bed dam break with the exact
+1D solution before boundary reflections. Measure depth error against cell
+averages, wave position and arrival time on three successively doubled grids.
+
+**Exit** — preserve equilibrium and positivity, close the water budget and
+show refinement of the declared observables. For physical validation, use
+the no-obstacle case in Table 3 of the [Vosoughi et al. flume measurements](https://doi.org/10.17632/64sy6w5vkz.1).
+Check geometry, gate timing, initial depths, gauge positions, units and
+measurement uncertainty before selecting the comparison window. Archive the
+dataset version and conversion procedure. Compare predicted water levels at
+the recorded positions and times without fitting to those samples. Document
+missing inputs and discrepancies under S0. Keep 2D terrain work separate.
+
+### S4 · Compressible CFD and heat transport
+
+Use the same face accounting with a distinct gas flux, signal speeds and
+equation of state. Verify a stationary uniform gas and a moving contact.
+Run Sod's shock tube at γ = 1.4 with left and right states
+`(ρ,u,p) = (1,0,1)` and `(0.125,0,0.1)` in consistent SI units. On a
+one-metre interval split at the midpoint, compare at 0.2 s against an
+independent exact Riemann solution. Check rarefaction, contact and shock
+separately. Reject negative internal energy and invalid boundary data.
+
+**Exit** — show decreasing integrated density error under grid refinement,
+locate the shock within a declared spatial tolerance, and balance mass,
+momentum and energy including boundary fluxes. Verify adaptive-step replay
+and failed-step recovery. Before coupling heat transport, separately test
+a conducting slab against analytic transient decay and insulated energy
+balance. Document thermal stability and energy exchange before promotion.
+
+### S5 · GPU compute
+
+Profile CPU cases first. Pick one measured bottleneck such as a CSR product
+or a face-flux pass. Implement the [Metal adapter](SPEC.md#optional-gpu-compute)
+without changing the CPU API. Test odd sizes, partial workgroups, empty
+inputs, buffer bounds, device unavailability, failed completion and restart.
+Compare intermediate fields and final observables to CPU controls at matched
+precision and to the f64 reference. Repeat identical dispatches and report
+reduction-order sensitivity, including any changed discrete events.
+
+**Exit** — publish hardware, precision, workload sizes, peak memory, cold
+setup, upload, dispatch, execution, synchronization, readback and end-to-end
+timings. Use P4 paired runs for both resident and round-trip workloads.
+Require agreement within predeclared budgets and a repeatable end-to-end
+benefit on the named workload before recommending acceleration. Report a
+negative result if appropriate. Verify CPU-only native and wasm32 clients
+link no device code and still pass on systems without Metal.

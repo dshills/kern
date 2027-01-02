@@ -28,7 +28,9 @@ explicit conversion.
 | `std/fracture` | Axial law, failure decision and ordered bond passes | Geometry and scalar math. No graph traversal or presentation |
 | [std/graph](../../std/graph.kern) | Caller-buffer undirected components | Integer IDs only. No positions, masses or fracture types |
 | Physics Lab in `examples/physics-lab` | Assembly, sizing, commands, checkpoints, diagnostics, optional drawing | Composes the three modules. Remains application code initially |
-| Subsequent independent modules | `std/collision`, `std/rigid`, particle neighbors, grid solvers | Promote separately on evidence of reuse |
+| Subsequent independent modules | `std/collision`, `std/rigid`, particle neighbors | Promote separately on evidence of reuse |
+| [Scientific computing](#scientific-computing) | Sparse linear algebra, finite elements, conservative flow solvers | Assembled elasticity uses sparse algebra. Explicit flow remains independent |
+| Optional extensions | Metal compute adapter and Lab validation tools | Neither is linked by ordinary CPU users |
 
 Names and signatures are proposals. Prototype in ordinary Kern modules.
 Avoid an umbrella import, global world, entity registry, implicit scheduler,
@@ -246,6 +248,13 @@ error fell from 0.151% to 0.075% to 0.035%. Repeating a result and
 converging on a result are separate tests. This experiment establishes
 a numerical control only. It measures no library overhead.
 
+In a separate sweep of this probe at 1.75× (seeds 0–255, 0.4 s, 1,600 vs
+3,200 steps), 13 pairs differed in final damage mask, nine in component
+count and one in largest mass. Both existing wasm32 builds agreed on these
+three final outputs for every run on Node 26.15.1, macOS arm64. These are
+observations for the [S0 study](PLAN.md#scientific-milestones), not universal
+thresholds. The 18-row probe checker alone does not run this sweep.
+
 ## Later model boundaries
 
 * **Collision queries** use [spatial](../../std/spatial.kern) bounds and
@@ -261,8 +270,129 @@ a numerical control only. It measures no library overhead.
   friction impulses, restitution thresholds and fixed solver iterations.
   Preserve warm starts in checkpoints. Rigid conversion must account for
   linear and angular momentum and report discarded internal vibration.
-* **Particles and fields** share indexing and measurement where useful.
-  Neighbor search needs bounded output and stable ordering. Shallow water
-  needs conservative face fluxes, nonnegative depth, boundary accounting
-  and a wave-speed timestep limit. Compressible gas needs its own equation
-  of state and energy tests. None inherit a spring integrator by default.
+* **Particles** require bounded neighbor lists with stable ordering. The
+  grid models below operate on cell averages independently of particle lists.
+
+## Scientific computing
+
+The [scientific milestones](PLAN.md#scientific-milestones) extend the library
+beyond the initial fracture release. The following are proposed contracts.
+Keep the same sizing, disjoint storage and failure rules as the point model.
+A failed solve may expose a labeled candidate for diagnosis. Only a
+successful result can replace committed data. Static solves have no clock.
+Flow solvers own their timestep rules. Neither requires the fracture driver.
+
+### Scientific validation and uncertainty
+
+Each model names the question, observable, units, initial and boundary
+conditions, valid parameter range and acceptance criterion before running.
+The Lab stores a reproducible case description and a result record including
+input sources, build, backend, precision, mesh, timestep history, solver
+tolerances, sampled parameters, raw observations and failures. Recording
+is optional and external to the numerical kernels.
+
+Follow the [NASA distinction between verification and validation](https://www.grc.nasa.gov/www/wind/valid/tutorial/overview.html)
+and report uncertainties alongside both.
+
+* **Verification** checks equations and implementation against independent
+  solutions, balance laws and refinement. Vary spatial resolution, timestep
+  and iterative tolerance independently where applicable. Compare at matching
+  physical positions and times. Preserve disagreements in discrete events.
+* **Validation** compares a stated prediction with independent measurements.
+  Keep calibration data separate. Specify the measurement procedure, units,
+  uncertainty and acceptable discrepancy. Limit any claim to the tested
+  observable and conditions. Unknown measurement error stays unknown.
+* **Uncertainty** distinguishes discretization error, uncertain inputs and
+  model assumptions. Pair runs on identical sampled inputs across resolutions,
+  retain seed lists and report sample counts, spread and failures. Sensitivity
+  to an assumed range alone cannot establish real-world probabilities.
+
+### Sparse linear algebra
+
+Prototype `std/sparse` with independent assembly, matrix-vector product and
+iterative solve operations. A real f64 compressed sparse row matrix has
+R + 1 monotone offsets starting at zero and ending at the entry count, with
+finite values and strictly increasing in-range column IDs within each row.
+Allow empty rows. Assembly orders triplets by row, column and contribution
+ID, adding duplicates in that order. Size for the input count before
+compaction. Expose matrix storage, assembly scratch and solve workspace
+separately. A product never builds a preconditioner or copies the matrix.
+
+Start with [preconditioned conjugate gradients](https://petsc.org/release/manualpages/KSP/KSPCG/)
+for symmetric positive definite systems. Support identity and Jacobi
+preconditioning by static selection. For an n-vector solve, publish space
+for the candidate solution, residual, search direction, matrix product and
+any preconditioned residual or cached diagonal. Positive definiteness is a caller
+precondition. A positive diagonal alone cannot prove it. Accept an initial
+guess, finite nonnegative absolute and relative tolerances and an iteration
+limit. Check the initial guess and confirm success by recomputing
+`||b − Ax||₂ ≤ max(atol, rtol × ||b||₂)`. Report iterations and true
+residual on completion. Distinguish bad dimensions, invalid Jacobi diagonal,
+nonpositive search curvature, nonfinite arithmetic and iteration exhaustion.
+Keep a failed iterate separate from an accepted solution.
+
+### Finite element methods
+
+Prototype `std/fem` with small-strain static elasticity on supplied meshes.
+Use a two-node axial bar as the assembly control and four-node linear
+tetrahedra for 3D solids. Each node has three displacement components in
+node-major order. Use metres, newtons and pascals. Require positive area
+for bars, positive Young's modulus and, for isotropic solids, Poisson ratio
+strictly between −1 and 0.5. Document conditioning near incompressibility.
+Reject invalid connectivity, inverted elements and near-degenerate geometry
+using a declared scale-relative threshold.
+
+Expose element stiffness and strain recovery separately from global assembly.
+For a tetrahedron form `Kₑ = V Bᵀ D B` with constant strain operator B and
+isotropic elasticity tensor D. Assemble in element ID order. Eliminate
+prescribed displacements symmetrically, adjusting the right-hand side
+for nonzero values. Solve the constrained system only with adequate supports
+and recover reactions from the original equations. Return displacements,
+reactions, element strain, stress and elastic energy. Report unresolved
+rigid modes or solver breakdown without silently adding supports. Treat
+bending as a mesh-convergence question. Plasticity, large rotations and
+crack propagation require separate material and evolution laws.
+See the [DOLFINx elasticity example](https://docs.fenicsproject.org/dolfinx/main/python/demos/demo_elasticity.html).
+
+### Computational fluid dynamics
+
+Start with explicit finite volumes on a uniform 1D grid. Store cell averages
+in caller buffers. Compute each interior face flux once and apply equal and
+opposite contributions to adjacent cells. Declare face orientation, boundary
+states, source terms and the admissible Courant number for each scheme.
+Estimate an admissible step from cell widths and bounding wave
+speeds. Reject oversized steps before publication. For adaptive runs record
+every accepted step and split at command times. Replay checks the recorded
+steps against the stability limit. Account separately for boundary transport,
+sources and numerical corrections. Reject inadmissible states without
+silently flooring them or changing the step.
+
+* [Shallow water](https://www.clawpack.org/riemann_book/html/Shallow_water.html)
+  evolves depth and discharge per unit width. Specify bed elevation, gravity,
+  wet/dry treatment and zero discharge in dry cells. Preserve nonnegative
+  depth and a lake at rest over a varying bed. Report gauge depth, arrival
+  time at a declared threshold and water balance.
+* [Compressible Euler flow](https://www.clawpack.org/riemann_book/html/Euler.html)
+  evolves mass, momentum and total energy densities. Begin with an ideal gas,
+  γ > 1, `p = (γ − 1)(E − ρu²/2)` and positive density and pressure. Exclude
+  vacuum initially. Report shock location and all three conservation balances.
+  Heat transport needs a separate energy flux, material coefficients, thermal
+  boundary conditions and a diffusion timestep or implicit solve.
+
+### Optional GPU compute
+
+Use a native [Metal compute](https://developer.apple.com/documentation/metal/performing-calculations-on-a-gpu)
+adapter first. Specify each operation by buffer layouts, dimensions, precision,
+ownership, read/write ranges, synchronization points and reduction order.
+Keep device setup, pipeline creation, allocation, dispatch and transfers
+outside portable Kern kernels. Require an explicit caller choice of CPU or
+device path. No dependency on a display, renderer or graphics backend.
+
+Keep the f64 CPU reference. Qualify device precision separately, including
+an equivalent-precision CPU comparison for any f32 experiment. Expose
+unsupported precision, unavailable device, insufficient memory and failed
+completion. Publish only after synchronization and result checks. A failed
+device run may restart from the last committed CPU checkpoint on explicit
+request. Record the backend change. A parallel reduction with variable
+order cannot claim deterministic replay. Carry the same operation contract
+to any subsequent backend and requalify its numerical behavior and cost.
