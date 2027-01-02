@@ -32,12 +32,13 @@ if (( !selfhost )); then
     # A skipped test or an empty suite cannot qualify the compiler.
     go test -count=1 -v ./compiler/target ./compiler/backend/wasm | tee "$tmp/tests.log"
     go test -count=1 -v -run '^TestWasm' ./compiler/analysis ./compiler/backend/llvm ./cmd/kern | tee -a "$tmp/tests.log"
-    # Discover suites independently of the run log so a missing width cannot
-    # disappear from the checks. Only these three tests run without subtests.
     wasm='^Test(Selfhost)?Wasm'
-    suites=$(go test -list "$wasm" ./tests | grep -E "$wasm" |
+    go test -count=1 -v -o "$tmp/tests.test" -run "^TestFixtures$/^negative$/^wasm_|$wasm" ./tests | tee -a "$tmp/tests.log"
+    # Discover suites independently of the run log so a missing width cannot
+    # disappear from the checks. Ask the binary that just ran, which saves
+    # linking it twice. Only these three tests run without subtests.
+    suites=$(cd tests && "$tmp/tests.test" -test.list "$wasm" | grep -E "$wasm" |
         grep -Ev '^TestSelfhostWasm(Diagnostics|Widths|SourceCommands)$')
-    go test -count=1 -v -run "^TestFixtures$/^negative$/^wasm_|$wasm" ./tests | tee -a "$tmp/tests.log"
     if grep -Eq -- '--- SKIP:|no tests to run' "$tmp/tests.log"; then exit 1; fi
     for name in TestResolve TestLibrary TestLibraryExecution TestInspect TestWasmExports \
         TestWasmCheckedExecution TestWasmCLIBuildAndAssembly TestFixtures/negative/wasm_unavailable.kern \
