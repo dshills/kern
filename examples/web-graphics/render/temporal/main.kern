@@ -1,0 +1,45 @@
+// Temporal accumulation policy: camera jitter, history weight and history
+// rejection. Every export is pure and takes numbers only.
+module temporal
+import "std/math"
+
+func halton(index: u32, base: u32) -> f64 {
+    i := index
+    fraction := 1.0f64
+    result := 0.0f64
+    while i > 0u32 {
+        fraction = fraction / f64(base)
+        result = result + fraction * f64(i % base)
+        i = i / base
+    }
+    return result
+}
+
+// Subpixel offset in pixels, in [-0.5, 0.5), on axis 0 (x) or 1 (y). Index 0
+// is the centred reset frame; later indices cycle through Halton points 1..8.
+extern "C" func temporal_jitter(index: u32, axis: u32) -> f64 {
+    if index == 0u32 { return 0.0f64 }
+    point := (index - 1u32) % 8u32 + 1u32
+    base := 2u32
+    if axis != 0u32 { base = 3u32 }
+    return halton(point, base) - 0.5f64
+}
+
+// Blend weight of the history for a history `age` frames old: a running
+// average, age / (age + 1), capped at 0.85 so the image stays responsive.
+extern "C" func temporal_history_weight(age: f64) -> f64 {
+    if !(age > 0.0f64) { return 0.0f64 }
+    if age >= 6.0f64 { return 0.85f64 }
+    return math.min(age / (age + 1.0f64), 0.85f64)
+}
+
+// 1 when the history must be dropped: time ran backwards or stalled past
+// 0.12 s, the camera jumped over 35 m or turned sharply (quaternion dot), or
+// the field of view changed by more than 4 degrees. NaN also drops it.
+extern "C" func temporal_discontinuity(dt: f64, translation: f64, dot: f64, fov_delta: f64) -> u32 {
+    if !(dt >= 0.0f64 && dt <= 0.12f64) { return 1u32 }
+    if !(translation <= 35.0f64) { return 1u32 }
+    if !(math.abs(dot) >= 0.985f64) { return 1u32 }
+    if !(math.abs(fov_delta) <= 4.0f64) { return 1u32 }
+    return 0u32
+}
