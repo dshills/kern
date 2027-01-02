@@ -1,3 +1,4 @@
+import {cameraResponse} from '../render/optics/index.mjs';
 import {signatures as weatherTypes, weatherMap, weatheredConcrete} from '../render/weathering/index.mjs';
 import weatherBytes from '../render/weathering/kern.mod';
 import {damSpans, mirrorLevel, poolLevel} from './waterline.mjs';
@@ -2015,12 +2016,10 @@ async function start() {
   const vignette = screenUV.sub(0.5).dot(screenUV.sub(0.5)).mul(-0.53).add(1.06);
   const surface = color.rgb.mul(occlusion);
   const radiance = scatter ? scatter(surface, camera, scenePass.getViewZNode()) : surface;
-  // Leave shadow exposure alone. Ease bright cloud and water reflections
-  // into the ACES shoulder together, keeping their colour ratios intact.
+  // Meter the flight camera, never the mirror or fullscreen quad.
   const combined = radiance.add(glare.rgb.mul(scatter ? 0.65 : 1));
-  const luminance = combined.dot(vec3(0.2126, 0.7152, 0.0722));
-  const rolloff = luminance.sub(0.32).max(0).mul(0.48).add(1);
-  const exposed = (scatter ? combined.div(rolloff) : combined).mul(vignette);
+  const response = scatter ? cameraResponse(combined, camera, view.get(7).position.clone().normalize()) : combined;
+  const exposed = response.mul(vignette);
   const film = exposed.mul(vec3(1.04, 1, 0.935)).add(vec3(0.003, 0.004, 0.007));
   pipeline.outputNode = vec4(film, 1);
   const temporal = query.get('taa') === '1'

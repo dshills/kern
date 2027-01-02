@@ -50,6 +50,12 @@ const finish = surface(maps, kind, uvMetres, tangentWorld, bitangentWorld);
   factor and assign roughness and metalness directly. Reuse the maps across
   draws and dispose `maps.map` with the scene. The Des Moines adapter passes
   its glass mask separately to keep window reflections intact.
+- [Weathering](weathering/index.mjs) packs runoff, hairline cracks, mottling
+  and rust into a single repeating texture. Create `weatherMap(api)` once,
+  then call `weatheredConcrete(map, color, position, normal, waterY)` with
+  linear color, world position in metres, world normal and a local water
+  elevation as TSL nodes. Set wet roughness separately and dispose the map
+  when the scene closes.
 - [Atmosphere](atmosphere/main.kern) integrates Rayleigh and aerosol
   scattering with ozone absorption and a diffuse approximation. Two 16 × 64
   tables are generated once. Pass an equirectangular HDR cloud texture and
@@ -85,6 +91,17 @@ It misses overhangs, trees and traffic. Rebuild it when the sun or buildings
 move. The pass uses the main view's depth, so reflected scenery gets mist
 along the camera-to-water segment only. Other cities need their own bank
 profile and matching world bounds for the two maps.
+
+## Camera response
+
+In `volumetric` and `all`, the [optics module](optics/index.mjs) applies
+a small exposure correction based on camera pitch and alignment with the
+sun. Pointing into the sun reduces exposure. Looking down at the ground
+raises it. A smooth luminance curve protects bright reflections before
+ACES tone mapping. The adjustment depends on the current pose only, so
+scrubbing the flight never carries over the previous shot's exposure.
+For another scene, pass linear HDR color, the main camera and a direction
+toward the sun to `cameraResponse` before the display transform.
 
 ## Temporal anti-aliasing
 
