@@ -1,0 +1,68 @@
+module lab
+import "std/geometry"
+import "std/math"
+
+// One evaluation per call. Output is independent of native struct layout.
+// Each sample holds 8 summary scalars and 7 scalars per node in the ring.
+extern "C" func measure(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, is_panel: u32) -> usize {
+    if is_panel > 1u32 { return 0usize }
+    return trace_into(dst, capacity, steps, strength, is_panel)
+}
+
+contract { requires "dst addresses capacity writable aligned doubles" }
+func trace_into(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, is_panel: u32) -> usize {
+    if steps == 0usize || steps > 12800usize || !math.is_finite(strength) || strength < 0.0f64 { return 0usize }
+    var stride: usize = 456usize
+    var s: Simulation = zero()
+    if is_panel == 1u32 {
+        panel(s, strength, steps)
+        stride = 8usize
+    } else {
+        ring(s, strength, steps)
+    }
+    needed := stride * (steps + 1usize)
+    if capacity < needed { return 0usize }
+    match groups(s, 0usize) {
+        Ok(u) => { }
+        Err(e) => return 0usize
+    }
+    unsafe {
+        with data := ptr_edit_seq(dst, needed) {
+            for t in 0usize..(steps + 1usize) {
+                if t > 0usize {
+                    match step(s) {
+                        Ok(u) => { }
+                        Err(e) => return 0usize
+                    }
+                }
+                at := t * stride
+                var momentum: geometry.Vec3 = zero()
+                for i in 0usize..s.nodes {
+                    v := s.banks[s.active].v[i]
+                    momentum = momentum.add(v.scale(s.mass[i]))
+                    if is_panel == 0u32 {
+                        p := s.banks[s.active].p[i]
+                        off := at + 8usize + 7usize * i
+                        data[off] = p.x
+                        data[off + 1usize] = p.y
+                        data[off + 2usize] = p.z
+                        data[off + 3usize] = v.x
+                        data[off + 4usize] = v.y
+                        data[off + 5usize] = v.z
+                        data[off + 6usize] = 0.0f64
+                        if s.banks[s.active].broken[i] { data[off + 6usize] = 1.0f64 }
+                    }
+                }
+                data[at] = s.lost
+                data[at + 1usize] = accounted(s) - s.work
+                data[at + 2usize] = f64(s.first_break)
+                data[at + 3usize] = f64(s.components)
+                data[at + 4usize] = s.detached
+                data[at + 5usize] = s.largest
+                data[at + 6usize] = momentum.x - s.reaction.x
+                data[at + 7usize] = momentum.y - s.reaction.y
+            }
+        }
+    }
+    return needed
+}

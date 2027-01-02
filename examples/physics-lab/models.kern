@@ -1,0 +1,121 @@
+module lab
+import "std/fracture"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/rand"
+
+const ring_nodes: usize = 64usize
+const ring_seed: u64 = 42u64
+const ring_stiffness: f64 = 10000.0f64
+
+const panel_cols: usize = 4usize
+const panel_rows: usize = 3usize
+const panel_stiffness: f64 = 10000.0f64
+const panel_seam_limit: f64 = 0.02f64
+const panel_body_limit: f64 = 0.10f64
+
+// ring resets s and fills the 64-point unit-circle fracture ring using seed 42.
+func ring(s: edit[Simulation], strength: f64, steps: usize) {
+    s = zero()
+    s.nodes = ring_nodes
+    s.links = ring_nodes
+    s.numerator = 2u64
+    s.denominator = 5u64 * u64(steps)
+
+    rng := rand.Rng.seeded(ring_seed)
+    for i in 0usize..ring_nodes {
+        angle := linalg.sin_cos(2.0f64 * math.pi * f64(i) / f64(ring_nodes))
+        p := geometry.vec3(angle.cos, angle.sin, 0.0f64)
+        s.mass[i] = 1.0f64
+        s.banks[0usize].p[i] = p
+        s.banks[0usize].v[i] = p
+        s.bonds[i].limit = strength * (0.04f64 + f64(rng.below(6001u64)) * 0.00001f64)
+    }
+    for i in 0usize..ring_nodes {
+        j := (i + 1usize) % ring_nodes
+        rest := s.banks[0usize].p[j].subtract(s.banks[0usize].p[i]).length()
+        s.bonds[i] = fracture.Link {
+            a: i,
+            b: j,
+            rest: rest,
+            stiffness: ring_stiffness,
+            limit: s.bonds[i].limit,
+        }
+    }
+}
+
+func panel_append_link(s: edit[Simulation], a: usize, b: usize, limit: f64) {
+    rest := s.banks[0usize].p[b].subtract(s.banks[0usize].p[a]).length()
+    s.bonds[s.links] = fracture.Link {
+        a: a,
+        b: b,
+        rest: rest,
+        stiffness: panel_stiffness,
+        limit: limit,
+    }
+    s.links = s.links + 1usize
+}
+
+// panel resets s and fills the 4x3 unit-spacing supported panel with the left
+// column pinned, 2% middle-seam limits, 10% elsewhere, and tick 0 +X impulses
+// on the right column.
+func panel(s: edit[Simulation], impulse: f64, steps: usize) {
+    s = zero()
+    s.nodes = panel_cols * panel_rows
+    s.numerator = 2u64
+    s.denominator = 5u64 * u64(steps)
+
+    for y in 0usize..panel_rows {
+        for x in 0usize..panel_cols {
+            id := panel_cols * y + x
+            s.mass[id] = 1.0f64
+            s.fixed[id] = x == 0usize
+            s.banks[0usize].p[id] = geometry.vec3(f64(x), f64(y), 0.0f64)
+        }
+    }
+
+    // Horizontal links: 3 rows x 3 spans = 9. Seam crosses x = 1 to x = 2.
+    for y in 0usize..panel_rows {
+        for x in 0usize..(panel_cols - 1usize) {
+            a := panel_cols * y + x
+            b := a + 1usize
+            var limit: f64 = panel_body_limit
+            if x == 1usize { limit = panel_seam_limit }
+            panel_append_link(s, a, b, limit)
+        }
+    }
+
+    // Vertical links: 2 spans x 4 columns = 8.
+    for y in 0usize..(panel_rows - 1usize) {
+        for x in 0usize..panel_cols {
+            a := panel_cols * y + x
+            b := a + panel_cols
+            panel_append_link(s, a, b, panel_body_limit)
+        }
+    }
+
+    // Lower-left to upper-right cell diagonals: 2 rows x 3 columns = 6.
+    for y in 0usize..(panel_rows - 1usize) {
+        for x in 0usize..(panel_cols - 1usize) {
+            a := panel_cols * y + x
+            b := a + panel_cols + 1usize
+            var limit: f64 = panel_body_limit
+            if x == 1usize { limit = panel_seam_limit }
+            panel_append_link(s, a, b, limit)
+        }
+    }
+
+    if impulse != 0.0f64 {
+        for y in 0usize..panel_rows {
+            s.commands[y] = Command {
+                tick: 0u64,
+                sequence: y,
+                node: panel_cols * y + (panel_cols - 1usize),
+                impulse: true,
+                value: geometry.vec3(impulse, 0.0f64, 0.0f64),
+            }
+        }
+        s.count = panel_rows
+    }
+}

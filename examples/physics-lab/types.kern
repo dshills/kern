@@ -1,0 +1,40 @@
+module lab
+import "std/geometry"
+import "std/fracture"
+
+union Fault { Invalid; Capacity; Numeric }
+struct Command {
+    tick: u64
+    sequence: usize
+    node: usize
+    impulse: bool
+    value: geometry.Vec3
+}
+struct Bank {
+    p: [64]geometry.Vec3
+    v: [64]geometry.Vec3
+    broken: [64]bool
+}
+struct Simulation {
+    nodes: usize
+    links: usize
+    mass: [64]f64
+    fixed: [64]bool
+    bonds: [64]fracture.Link
+    numerator: u64
+    denominator: u64
+    commands: [64]Command
+    count: usize
+    cursor: usize
+    tick: u64
+    banks: [2]Bank
+    active: usize
+    lost: f64
+    work: f64
+    reaction: geometry.Vec3
+    first_break: u64
+    labels: [64]usize
+    components: usize
+    detached: f64
+    largest: f64
+}

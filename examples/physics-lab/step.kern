@@ -1,0 +1,225 @@
+module lab
+import "std/geometry"
+import "std/dynamics"
+import "std/fracture"
+import "std/graph"
+import "std/math"
+
+struct BreakEvent {
+    tick: u64
+    id: usize
+    a: usize
+    b: usize
+    extension: f64
+    energy: f64
+}
+
+func valid_vector(v: geometry.Vec3) -> bool {
+    return math.is_finite(v.x) && math.is_finite(v.y) && math.is_finite(v.z)
+}
+
+// The example is bounded to 64 points and 64 links. The libraries are not.
+func check_lab(s: view[Simulation]) -> Result[(), Fault] {
+    if s.nodes > 64usize || s.links > 64usize || s.active > 1usize || s.count > 64usize || s.cursor > s.count || s.numerator == 0u64 || s.denominator == 0u64 || s.tick == 18446744073709551615u64 { return Err(Invalid) }
+    for i in 0usize..s.nodes {
+        v := s.banks[s.active].v[i]
+        if !valid_vector(v) || !math.is_finite(s.mass[i]) || s.mass[i] <= 0.0f64 { return Err(Invalid) }
+        if s.fixed[i] && (v.x != 0.0f64 || v.y != 0.0f64 || v.z != 0.0f64) { return Err(Invalid) }
+    }
+    for i in 0usize..s.count {
+        c := s.commands[i]
+        if c.node >= s.nodes || !valid_vector(c.value) || (c.impulse && s.fixed[c.node]) || ((i < s.cursor) != (c.tick < s.tick)) { return Err(Invalid) }
+        if i > 0usize {
+            last := s.commands[i - 1usize]
+            if last.tick > c.tick || (last.tick == c.tick && last.sequence >= c.sequence) { return Err(Invalid) }
+        }
+    }
+    return Ok(())
+}
+
+// Publish connectivity only after the complete reduction succeeds.
+func groups(s: edit[Simulation], bank: usize) -> Result[(), Fault] {
+    var a: [64]usize = zero()
+    var b: [64]usize = zero()
+    var labels: [64]usize = zero()
+    var parent: [64]usize = zero()
+    var size: [64]usize = zero()
+    var mass: [64]f64 = zero()
+    var anchored: [64]bool = zero()
+    var n: usize = 0usize
+    for i in 0usize..s.links {
+        if !s.banks[bank].broken[i] {
+            a[n] = s.bonds[i].a
+            b[n] = s.bonds[i].b
+            n = n + 1usize
+        }
+    }
+    var count: usize = 0usize
+    match graph.components_into(s.nodes, a[0usize:n], b[0usize:n], labels, parent, size) {
+        Err(e) => return Err(Invalid)
+        Ok(k) => { count = k }
+    }
+    var largest: f64 = 0.0f64
+    var detached: f64 = 0.0f64
+    for i in 0usize..s.nodes {
+        id := labels[i]
+        mass[id] = mass[id] + s.mass[i]
+        if s.fixed[i] { anchored[id] = true }
+    }
+    for i in 0usize..s.nodes {
+        if !math.is_finite(mass[i]) { return Err(Numeric) }
+        if mass[i] > largest { largest = mass[i] }
+        if !anchored[i] { detached = detached + mass[i] }
+    }
+    if !math.is_finite(detached) { return Err(Numeric) }
+    s.detached = detached
+    s.largest = largest
+    s.components = count
+    s.labels = labels
+    return Ok(())
+}
+
+func internal_forces(s: view[Simulation], bank: usize, force: edit[]geometry.Vec3) -> Result[(), Fault] {
+    match fracture.forces_into(s.banks[bank].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[bank].broken[0usize:s.links], force) {
+        Err(e) => return Err(Numeric)
+        Ok(u) => return Ok(())
+    }
+}
+
+func advance(s: edit[Simulation], record: bool, events: edit[]BreakEvent) -> Result[usize, Fault] {
+    check_lab(s)?
+    old := s.active
+    next := 1usize - old
+    h := f64(s.numerator) / f64(s.denominator)
+    half := 0.5f64 * h
+    var force: [64]geometry.Vec3 = zero()
+    var load: [64]geometry.Vec3 = zero()
+    var work: f64 = s.work
+    var lost: f64 = s.lost
+    var reaction: geometry.Vec3 = s.reaction
+    var cursor: usize = s.cursor
+    if s.tick == 0u64 {
+        var initial: [64]bool = zero()
+        match fracture.damage_into(s.banks[old].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[old].broken[0usize:s.links], initial) {
+            Err(e) => return Err(Invalid)
+            Ok(k) => { if k != 0usize { return Err(Invalid) } }
+        }
+    }
+    internal_forces(s, old, force)?
+    for i in 0usize..s.nodes {
+        s.banks[next].v[i] = s.banks[old].v[i]
+    }
+    while cursor < s.count {
+        c := s.commands[cursor]
+        if c.tick != s.tick { break }
+        i := c.node
+        if c.impulse {
+            v := s.banks[next].v[i]
+            after := v.add(c.value.over(s.mass[i]))
+            work = work + 0.5f64 * s.mass[i] * (after.dot(after) - v.dot(v))
+            s.banks[next].v[i] = after
+        } else {
+            load[i] = load[i].add(c.value)
+        }
+        cursor = cursor + 1usize
+    }
+    for i in 0usize..s.nodes {
+        p := s.banks[old].p[i]
+        f := force[i].add(load[i])
+        if s.fixed[i] {
+            s.banks[next].p[i] = p
+            reaction = reaction.subtract(f.scale(half))
+        } else {
+            v := dynamics.kick(s.banks[next].v[i], f.over(s.mass[i]), half)
+            x := dynamics.drift(p, v, h)
+            if !valid_vector(x) || !valid_vector(v) { return Err(Numeric) }
+            work = work + load[i].dot(x.subtract(p))
+            s.banks[next].p[i] = x
+            s.banks[next].v[i] = v
+        }
+    }
+    var flags: [64]bool = zero()
+    var changes: usize = 0usize
+    match fracture.damage_into(s.banks[next].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[old].broken[0usize:s.links], flags) {
+        Err(e) => return Err(Numeric)
+        Ok(k) => { changes = k }
+    }
+    if record && changes > len(events) { return Err(Capacity) }
+    s.banks[next].broken = flags
+    internal_forces(s, next, force)?
+    for i in 0usize..s.nodes {
+        f := force[i].add(load[i])
+        if s.fixed[i] {
+            reaction = reaction.subtract(f.scale(half))
+        } else {
+            v := dynamics.kick(s.banks[next].v[i], f.over(s.mass[i]), half)
+            if !valid_vector(v) { return Err(Numeric) }
+            s.banks[next].v[i] = v
+        }
+    }
+    if changes > 0usize {
+        for i in 0usize..s.links {
+            if flags[i] && !s.banks[old].broken[i] {
+                lost = lost + event_at(s, next, i).energy
+            }
+        }
+    }
+    if !math.is_finite(lost) || !math.is_finite(work) || !valid_vector(reaction) { return Err(Numeric) }
+    if changes > 0usize || s.components == 0usize { groups(s, next)? }
+    // No fallible operations below this point.
+    if changes > 0usize {
+        if s.first_break == 0u64 { s.first_break = s.tick + 1u64 }
+        if record {
+            var at: usize = 0usize
+            for i in 0usize..s.links {
+                if flags[i] && !s.banks[old].broken[i] {
+                    events[at] = event_at(s, next, i)
+                    at = at + 1usize
+                }
+            }
+        }
+    }
+    s.lost = lost
+    s.work = work
+    s.reaction = reaction
+    s.cursor = cursor
+    s.tick = s.tick + 1u64
+    s.active = next
+    return Ok(changes)
+}
+
+func event_at(s: view[Simulation], bank: usize, i: usize) -> BreakEvent {
+    link := s.bonds[i]
+    d := s.banks[bank].p[link.b].subtract(s.banks[bank].p[link.a])
+    e := d.length() - link.rest
+    return BreakEvent {
+        tick: s.tick + 1u64,
+        id: i,
+        a: link.a,
+        b: link.b,
+        extension: e,
+        energy: fracture.elastic_energy(e, link.stiffness),
+    }
+}
+
+func step(s: edit[Simulation]) -> Result[(), Fault] {
+    var unused: [1]BreakEvent = zero()
+    advance(s, false, unused)?
+    return Ok(())
+}
+
+func accounted(s: view[Simulation]) -> f64 {
+    var energy: f64 = s.lost
+    for i in 0usize..s.links {
+        if !s.banks[s.active].broken[i] {
+            link := s.bonds[i]
+            d := s.banks[s.active].p[link.b].subtract(s.banks[s.active].p[link.a])
+            energy = energy + fracture.elastic_energy(d.length() - link.rest, link.stiffness)
+        }
+    }
+    for i in 0usize..s.nodes {
+        v := s.banks[s.active].v[i]
+        energy = energy + 0.5f64 * s.mass[i] * v.dot(v)
+    }
+    return energy
+}

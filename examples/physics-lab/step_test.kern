@@ -1,0 +1,66 @@
+module lab
+import "std/geometry"
+
+func must_step(s: edit[Simulation]) {
+    match step(s) {
+        Ok(u) => { }
+        Err(e) => trap_kind(explicit)
+    }
+}
+
+func test_commit_or_retry() {
+    var s: Simulation = zero()
+    ring(s, 0.0f64, 1600usize)
+    var events: [64]BreakEvent = zero()
+    events[0usize].tick = 999u64
+    match advance(s, true, events[0usize:63usize]) {
+        Ok(n) => trap_kind(explicit)
+        Err(e) => {
+            match e {
+                Capacity => { }
+                _ => trap_kind(explicit)
+            }
+        }
+    }
+    expect(s.tick == 0u64 && s.active == 0usize && s.lost == 0.0f64)
+    expect(events[0usize].tick == 999u64)
+    match advance(s, true, events) {
+        Err(e) => trap_kind(explicit)
+        Ok(n) => expect(n == 64usize)
+    }
+    var lost: f64 = 0.0f64
+    for i in 0usize..64usize {
+        expect(events[i].id == i && events[i].tick == 1u64)
+        lost = lost + events[i].energy
+    }
+    expect(s.components == 64usize && lost > 0.0f64 && lost == s.lost)
+    must_step(s)
+    expect(s.lost == lost && s.first_break == 1u64)
+}
+
+func test_late_error_preserves_load_and_state() {
+    var s: Simulation = zero()
+    panel(s, 8.0f64, 1600usize)
+    var huge: f64 = 10.0f64
+    for j in 0usize..8usize { huge = huge * huge }
+    s.commands[2usize].value.x = huge
+    match step(s) {
+        Ok(u) => trap_kind(explicit)
+        Err(e) => { }
+    }
+    expect(s.cursor == 0usize && s.tick == 0u64 && s.active == 0usize)
+    expect(s.banks[0usize].v[3usize].x == 0.0f64 && s.work == 0.0f64 && s.lost == 0.0f64)
+    s.commands[2usize].value.x = 8.0f64
+    must_step(s)
+    expect(s.cursor == 3usize && s.work == 96.0f64)
+}
+
+func test_redundant_seam_and_detachment() {
+    var s: Simulation = zero()
+    for i in 1usize..3usize {
+        panel(s, 4.0f64 * f64(i), 1600usize)
+        for t in 0usize..300usize { must_step(s) }
+        expect(s.first_break > 0u64 && s.components == i)
+        expect(s.detached == 6.0f64 * f64(i - 1usize))
+    }
+}

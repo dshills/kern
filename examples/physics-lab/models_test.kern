@@ -1,0 +1,310 @@
+module lab
+import "std/fracture"
+import "std/geometry"
+import "std/math"
+import "std/rand"
+
+func poison_simulation(s: edit[Simulation]) {
+    s.nodes = 37usize
+    s.links = 41usize
+    s.numerator = 99u64
+    s.denominator = 77u64
+    s.count = 13usize
+    s.cursor = 5usize
+    s.tick = 19u64
+    s.active = 1usize
+    s.lost = 12.5f64
+    s.work = 7.25f64
+    s.reaction = geometry.vec3(1.0f64, 2.0f64, 3.0f64)
+    s.first_break = 23u64
+    s.components = 4usize
+    s.detached = 6.0f64
+    s.largest = 10.0f64
+    for i in 0usize..64usize {
+        s.mass[i] = 9.0f64
+        s.fixed[i] = true
+        s.bonds[i] = fracture.Link { a: 1usize, b: 2usize, rest: 3.0f64, stiffness: 4.0f64, limit: 5.0f64 }
+        s.commands[i] = Command {
+            tick: 8u64,
+            sequence: i,
+            node: 3usize,
+            impulse: true,
+            value: geometry.vec3(4.0f64, 5.0f64, 6.0f64),
+        }
+        s.banks[0usize].p[i] = geometry.vec3(7.0f64, 8.0f64, 9.0f64)
+        s.banks[0usize].v[i] = geometry.vec3(-1.0f64, -2.0f64, -3.0f64)
+        s.banks[0usize].broken[i] = true
+        s.banks[1usize].p[i] = geometry.vec3(11.0f64, 12.0f64, 13.0f64)
+        s.banks[1usize].v[i] = geometry.vec3(14.0f64, 15.0f64, 16.0f64)
+        s.banks[1usize].broken[i] = true
+        s.labels[i] = 55usize
+    }
+}
+
+func vec3_is_zero(v: geometry.Vec3) -> bool {
+    return v.x == 0.0f64 && v.y == 0.0f64 && v.z == 0.0f64
+}
+
+func expect_zero_runtime_state(s: view[Simulation]) {
+    expect(s.cursor == 0usize)
+    expect(s.tick == 0u64)
+    expect(s.active == 0usize)
+    expect(s.lost == 0.0f64)
+    expect(s.work == 0.0f64)
+    expect(vec3_is_zero(s.reaction))
+    expect(s.first_break == 0u64)
+    expect(s.components == 0usize)
+    expect(s.detached == 0.0f64)
+    expect(s.largest == 0.0f64)
+    for i in 0usize..64usize {
+        expect(!s.banks[0usize].broken[i])
+        expect(vec3_is_zero(s.banks[1usize].p[i]))
+        expect(vec3_is_zero(s.banks[1usize].v[i]))
+        expect(!s.banks[1usize].broken[i])
+        expect(s.labels[i] == 0usize)
+    }
+}
+
+func test_ring_model_and_reset() {
+    var s: Simulation = zero()
+    poison_simulation(s)
+    ring(s, 2.0f64, 1600usize)
+
+    expect(s.nodes == 64usize)
+    expect(s.links == 64usize)
+    expect(s.numerator == 2u64)
+    expect(s.denominator == 8000u64)
+    expect(s.count == 0usize)
+    expect_zero_runtime_state(s)
+
+    rng := rand.Rng.seeded(42u64)
+    for i in 0usize..64usize {
+        expect(s.mass[i] == 1.0f64)
+        expect(!s.fixed[i])
+        expect(s.commands[i].tick == 0u64)
+        expect(s.commands[i].sequence == 0usize)
+        expect(s.commands[i].node == 0usize)
+        expect(!s.commands[i].impulse)
+        expect(vec3_is_zero(s.commands[i].value))
+
+        p := s.banks[0usize].p[i]
+        v := s.banks[0usize].v[i]
+        expect(p.z == 0.0f64)
+        expect(math.abs(p.length() - 1.0f64) < 0.00000000000001f64)
+        expect(v.x == p.x && v.y == p.y && v.z == p.z)
+
+        expected_limit := 2.0f64 * (0.04f64 + f64(rng.below(6001u64)) * 0.00001f64)
+        link := s.bonds[i]
+        expect(link.a == i)
+        expect(link.b == (i + 1usize) % 64usize)
+        expect(link.stiffness == 10000.0f64)
+        expect(link.limit == expected_limit)
+    }
+
+    // Cardinal nodes on the unit circle.
+    expect(math.abs(s.banks[0usize].p[0usize].x - 1.0f64) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[0usize].y) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[16usize].x) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[16usize].y - 1.0f64) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[32usize].x + 1.0f64) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[32usize].y) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[48usize].x) < 0.00000000000001f64)
+    expect(math.abs(s.banks[0usize].p[48usize].y + 1.0f64) < 0.00000000000001f64)
+
+    for i in 0usize..64usize {
+        j := (i + 1usize) % 64usize
+        chord := s.banks[0usize].p[j].subtract(s.banks[0usize].p[i]).length()
+        expect(s.bonds[i].rest == chord)
+    }
+
+    // Initial configuration validates and is stress-free and intact.
+    match fracture.validate(s.nodes, s.bonds[0usize:s.links]) {
+        Ok(u) => { }
+        Err(e) => { expect(false) }
+    }
+    var forces: [64]geometry.Vec3 = zero()
+    match fracture.forces_into(s.banks[0usize].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[0usize].broken[0usize:s.links], forces[0usize:s.nodes]) {
+        Ok(u) => { }
+        Err(e) => { expect(false) }
+    }
+    for i in 0usize..s.nodes {
+        expect(vec3_is_zero(forces[i]))
+    }
+    var after: [64]bool = zero()
+    match fracture.damage_into(s.banks[0usize].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[0usize].broken[0usize:s.links], after[0usize:s.links]) {
+        Ok(n) => { expect(n == 0usize) }
+        Err(e) => { expect(false) }
+    }
+}
+
+func test_ring_strength_and_determinism() {
+    var a: Simulation = zero()
+    var b: Simulation = zero()
+    var c: Simulation = zero()
+    ring(a, 1.0f64, 400usize)
+    ring(b, 1.0f64, 400usize)
+    ring(c, 3.0f64, 3200usize)
+
+    expect(a.denominator == 2000u64)
+    expect(c.denominator == 16000u64)
+    for i in 0usize..64usize {
+        expect(a.banks[0usize].p[i].x == b.banks[0usize].p[i].x)
+        expect(a.banks[0usize].p[i].y == b.banks[0usize].p[i].y)
+        expect(a.bonds[i].rest == b.bonds[i].rest)
+        expect(a.bonds[i].limit == b.bonds[i].limit)
+        expect(a.bonds[i].limit >= 0.04f64 && a.bonds[i].limit <= 0.10f64)
+        expect(math.abs(c.bonds[i].limit - 3.0f64 * a.bonds[i].limit) < 0.00000000000001f64)
+    }
+}
+
+func test_panel_model_and_reset() {
+    var s: Simulation = zero()
+    poison_simulation(s)
+    panel(s, 2.0f64, 1600usize)
+
+    expect(s.nodes == 12usize)
+    expect(s.links == 23usize)
+    expect(s.numerator == 2u64)
+    expect(s.denominator == 8000u64)
+    expect(s.count == 3usize)
+    expect_zero_runtime_state(s)
+
+    // Grid coordinates, unit mass, pinned left column, zero initial velocity.
+    for y in 0usize..3usize {
+        for x in 0usize..4usize {
+            id := 4usize * y + x
+            expect(s.mass[id] == 1.0f64)
+            expect(s.fixed[id] == (x == 0usize))
+            p := s.banks[0usize].p[id]
+            expect(p.x == f64(x) && p.y == f64(y) && p.z == 0.0f64)
+            expect(vec3_is_zero(s.banks[0usize].v[id]))
+        }
+    }
+
+    // Unused tail slots are zeroed.
+    for i in 12usize..64usize {
+        expect(s.mass[i] == 0.0f64)
+        expect(!s.fixed[i])
+        expect(vec3_is_zero(s.banks[0usize].p[i]))
+        expect(vec3_is_zero(s.banks[0usize].v[i]))
+    }
+    for i in 23usize..64usize {
+        expect(s.bonds[i].a == 0usize && s.bonds[i].b == 0usize)
+        expect(s.bonds[i].rest == 0.0f64 && s.bonds[i].stiffness == 0.0f64 && s.bonds[i].limit == 0.0f64)
+    }
+    for i in 3usize..64usize {
+        expect(s.commands[i].tick == 0u64 && s.commands[i].sequence == 0usize && s.commands[i].node == 0usize)
+        expect(!s.commands[i].impulse && vec3_is_zero(s.commands[i].value))
+    }
+
+    // Classify all 23 links and check seam vs non-seam limits and rest lengths.
+    var horiz: usize = 0usize
+    var vert: usize = 0usize
+    var diag: usize = 0usize
+    var seam_horiz: usize = 0usize
+    var seam_diag: usize = 0usize
+    var has_ll_diag: bool = false
+    diag_len := sqrt(2.0f64)
+
+    for i in 0usize..s.links {
+        link := s.bonds[i]
+        expect(link.a < link.b && link.b < s.nodes)
+        expect(link.stiffness == 10000.0f64)
+
+        // Ensure no duplicate links.
+        for j in (i + 1usize)..s.links {
+            other := s.bonds[j]
+            expect(!(other.a == link.a && other.b == link.b))
+            expect(!(other.a == link.b && other.b == link.a))
+        }
+
+        ax := link.a % 4usize
+        ay := link.a / 4usize
+        bx := link.b % 4usize
+        by := link.b / 4usize
+        dx := bx - ax
+        dy := by - ay
+        crosses_seam := ax == 1usize && bx == 2usize
+
+        if dx == 1usize && dy == 0usize {
+            horiz = horiz + 1usize
+            expect(link.rest == 1.0f64)
+            if crosses_seam {
+                seam_horiz = seam_horiz + 1usize
+                expect(link.limit == 0.02f64)
+                expect((link.a == 1usize && link.b == 2usize) || (link.a == 5usize && link.b == 6usize) || (link.a == 9usize && link.b == 10usize))
+            } else {
+                expect(link.limit == 0.10f64)
+            }
+        } else if dx == 0usize && dy == 1usize {
+            vert = vert + 1usize
+            expect(link.rest == 1.0f64)
+            expect(link.limit == 0.10f64)
+        } else if dx == 1usize && dy == 1usize {
+            diag = diag + 1usize
+            expect(link.rest == diag_len)
+            if link.a == 0usize && link.b == 5usize { has_ll_diag = true }
+            if crosses_seam {
+                seam_diag = seam_diag + 1usize
+                expect(link.limit == 0.02f64)
+                expect((link.a == 1usize && link.b == 6usize) || (link.a == 5usize && link.b == 10usize))
+            } else {
+                expect(link.limit == 0.10f64)
+            }
+        } else {
+            expect(false)
+        }
+    }
+    expect(horiz == 9usize)
+    expect(vert == 8usize)
+    expect(diag == 6usize)
+    expect(seam_horiz == 3usize)
+    expect(seam_diag == 2usize)
+    expect(has_ll_diag)
+
+    // Tick 0 +X impulses on right column nodes 3, 7, 11.
+    for y in 0usize..3usize {
+        cmd := s.commands[y]
+        expect(cmd.tick == 0u64)
+        expect(cmd.sequence == y)
+        expect(cmd.node == 4usize * y + 3usize)
+        expect(cmd.impulse)
+        expect(cmd.value.x == 2.0f64 && cmd.value.y == 0.0f64 && cmd.value.z == 0.0f64)
+    }
+
+    // Initial configuration validates and is stress-free and intact.
+    match fracture.validate(s.nodes, s.bonds[0usize:s.links]) {
+        Ok(u) => { }
+        Err(e) => { expect(false) }
+    }
+    var forces: [64]geometry.Vec3 = zero()
+    match fracture.forces_into(s.banks[0usize].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[0usize].broken[0usize:s.links], forces[0usize:s.nodes]) {
+        Ok(u) => { }
+        Err(e) => { expect(false) }
+    }
+    for i in 0usize..s.nodes {
+        expect(vec3_is_zero(forces[i]))
+    }
+    var after: [64]bool = zero()
+    match fracture.damage_into(s.banks[0usize].p[0usize:s.nodes], s.bonds[0usize:s.links], s.banks[0usize].broken[0usize:s.links], after[0usize:s.links]) {
+        Ok(n) => { expect(n == 0usize) }
+        Err(e) => { expect(false) }
+    }
+}
+
+func test_panel_rest_no_commands() {
+    var s: Simulation = zero()
+    panel(s, 4.0f64, 1600usize)
+    expect(s.count == 3usize)
+
+    panel(s, 0.0f64, 400usize)
+    expect(s.nodes == 12usize)
+    expect(s.links == 23usize)
+    expect(s.numerator == 2u64)
+    expect(s.denominator == 2000u64)
+    expect(s.count == 0usize)
+    for i in 0usize..64usize {
+        expect(!s.commands[i].impulse)
+        expect(vec3_is_zero(s.commands[i].value))
+    }
+}
