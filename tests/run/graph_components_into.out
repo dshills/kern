@@ -1,0 +1,33 @@
+plain: 3 [0 1 2 1 2 1]
+swapped: 3 [0 1 2 1 2 1]
+no edges: 6 [0 1 2 3 4 5]
+exact: 3 [0 1 2 1 2 1]
+smaller: 1 [0 0]
+larger again: 3 [0 1 2 1 2 1]
+loops and repeats: 2 [0 1 0]
+labels: labels needs 6
+parent: parent needs 6
+size: size needs 6
+no space: labels needs 6
+no parent or size: parent needs 6
+no edges, no space: labels needs 6
+b short: b needs 3
+b long: b needs 2
+b missing: b needs 3
+uneven before ends: b needs 3
+space before ends: size needs 6
+bad a: bad a at 1
+bad b: bad b at 1
+bad both: bad a at 1
+largest: bad b at 0
+b before a: bad b at 1
+no nodes: 0 []
+no nodes, space: 0 []
+no nodes, an edge: bad a at 0
+arrays: 3
+exhaustive: 1100 graphs, connected 772
+panel: links 23, seam 5, whole 1, less a diagonal 1
+panel: parted in 120 orders
+ring: cut
+reuse: 1/8 1/8 1/8 1/8 2/5 2/5 in calls 3
+long: labeled

@@ -56,6 +56,10 @@
 //     sets.join(0usize, 2usize)?          // true: they were apart
 //     sets.same(2usize, 0usize)?          // true
 //     sets.count()                        // 3
+//
+// components_into labels the components of a whole list of undirected edges
+// in slices of the caller's, and allocates nothing. Sets only ever join, so
+// it is also the way to follow edges that are removed: label what is left.
 module graph
 
 // GraphErr is why a graph could not be ordered, measured or transposed.
@@ -597,6 +601,105 @@ func turn(offsets: view[]usize, targets: view[]usize, starts: edit[]usize, sourc
     }
 }
 
+// root_of is the root of node's tree, where parent[v] is a node nearer the
+// root than v, or v if it is the root. It links every node on the way directly
+// to the root.
+func root_of(parent: edit[]usize, node: usize) -> usize {
+    var root: usize = node
+    while parent[root] != root { root = parent[root] }
+    var at: usize = node
+    while parent[at] != root {
+        next := parent[at]
+        parent[at] = root
+        at = next
+    }
+    return root
+}
+
+// ComponentErr is why components_into labeled nothing. They are listed in the
+// order in which they are looked for.
+union ComponentErr {
+    // b does not have as many entries as a, which is this number.
+    EdgeCount(usize)
+    // The slice named has fewer entries than there are nodes, which is this
+    // number.
+    ShortLabels(usize)
+    ShortParent(usize)
+    ShortSize(usize)
+    // a[at] or b[at] is not a node. at is the first edge with such an end, and
+    // BadA is reported if both of its ends are wrong.
+    BadA(usize)
+    BadB(usize)
+}
+
+// components_into finds the connected components of the undirected graph with
+// the nodes 0..nodes and an edge between a[i] and b[i] for each i, and returns
+// how many there are. After Ok, labels[v] is the smallest node in the
+// component of v, so two nodes are connected if their labels are equal, and v
+// is the first of its component if labels[v] == v.
+//
+//     // 0 - 2 and 3 - 2; 1 is alone
+//     a := [0usize, 3usize]
+//     b := [2usize, 2usize]
+//     var labels: [4]usize = zero()
+//     var parent: [4]usize = zero()
+//     var size: [4]usize = zero()
+//     graph.components_into(4usize, a, b, labels, parent, size)?
+//     // 2, and labels is 0 1 0 0
+//
+// Labels and count depend only on which nodes are connected: not on the order
+// of the edges, the order of their ends, repeated edges or self-edges. A node
+// without edges is a component. A graph without nodes has none.
+//
+// labels, parent and size each need one entry per node. They may be longer,
+// and entries past the last node are left alone. What they hold before does
+// not matter. After Ok, parent and size are of no further use, and labels
+// stays right, without another call, until the edges change. To remove an
+// edge, call again without it.
+//
+// The lengths are checked first and then every edge, before anything is
+// written: on Err all three slices are as they were. It allocates nothing, and
+// takes O((n + m) * a(n)) time for n nodes and m edges, with a as for
+// DisjointSets.
+func components_into(nodes: usize, a: view[]usize, b: view[]usize, labels: edit[]usize, parent: edit[]usize, size: edit[]usize) -> Result[usize, ComponentErr] {
+    if len(a) != len(b) { return Err(EdgeCount(len(a))) }
+    if len(labels) < nodes { return Err(ShortLabels(nodes)) }
+    if len(parent) < nodes { return Err(ShortParent(nodes)) }
+    if len(size) < nodes { return Err(ShortSize(nodes)) }
+    for i in 0usize..len(a) {
+        if a[i] >= nodes { return Err(BadA(i)) }
+        if b[i] >= nodes { return Err(BadB(i)) }
+    }
+    // No node is called nodes, so it marks a root whose label is not known.
+    for v in 0usize..nodes {
+        labels[v] = nodes
+        parent[v] = v
+        size[v] = 1usize
+    }
+    var count: usize = nodes
+    for i in 0usize..len(a) {
+        var into: usize = root_of(parent, a[i])
+        var from: usize = root_of(parent, b[i])
+        if into == from { continue }
+        if size[into] < size[from] {
+            smaller := into
+            into = from
+            from = smaller
+        }
+        parent[from] = into
+        size[into] = size[into] + size[from]
+        count = count - 1usize
+    }
+    // Nodes are visited in order, so the first to reach a root is the smallest
+    // of its component. Only the labels of roots are read back.
+    for v in 0usize..nodes {
+        root := root_of(parent, v)
+        if labels[root] == nodes { labels[root] = v }
+        labels[v] = labels[root]
+    }
+    return Ok(count)
+}
+
 // SetErr is why an operation on DisjointSets was refused.
 union SetErr {
     // The argument with this value is not a node; the first such argument.
@@ -644,18 +747,7 @@ impl DisjointSets {
     // for every member. It changes only when join says so.
     func find(edit self, node: usize) -> Result[usize, SetErr] {
         if node >= self.parent.len() { return Err(BadNode(node)) }
-        var root: usize = node
-        with parent := self.parent.as_edit() {
-            while parent[root] != root { root = parent[root] }
-            // Link each node on the path directly to the representative.
-            var at: usize = node
-            while parent[at] != root {
-                next := parent[at]
-                parent[at] = root
-                at = next
-            }
-        }
-        return Ok(root)
+        with parent := self.parent.as_edit() { return Ok(root_of(parent, node)) }
     }
 
     // join merges the sets of a and b, and returns whether they were apart.

@@ -1,0 +1,107 @@
+//! phase: 6
+//! expect: output graph_components_fixed
+//! env: freestanding
+// graph.components_into on bare metal with no heap: the 4 x 3 panel of
+// specs/kern-physics in arrays on the stack, each two entries longer than the
+// panel has nodes and never cleared between calls. The five links of its
+// middle seam are cut one at a time. A bad link and a missing one change
+// nothing, and the two guard entries of each array stay as main made them.
+// The budgets hold each function here to no allocation sites of its own.
+module fs
+import "std/graph"
+
+const NODES: usize = 12usize
+const ROOM: usize = 14usize
+const LINKS: usize = 23usize
+// Neither a node of the panel nor a size in it.
+const MARK: usize = 77usize
+
+struct Work nocopy {
+    labels: [14]usize
+    parent: [14]usize
+    size: [14]usize
+}
+
+impl Work {
+    budget { allocations 0 }
+    func guarded(view self) -> bool {
+        for i in NODES..ROOM {
+            if self.labels[i] != MARK || self.parent[i] != MARK || self.size[i] != MARK { return false }
+        }
+        return true
+    }
+}
+
+budget { allocations 0 }
+func label(name: view[]u8, w: edit[Work], a: view[]usize, b: view[]usize) {
+    old_labels := w.labels
+    old_parent := w.parent
+    old_size := w.size
+    r := graph.components_into(NODES, a, b, w.labels, w.parent, w.size)
+    print_str(name)
+    print_str(": ")
+    match r {
+        Ok(count) => print_u64(u64(count))
+        Err(e) => {
+            match e {
+                EdgeCount(n) => { print_str("b needs "); print_u64(u64(n)) }
+                BadA(at) => { print_str("bad a at "); print_u64(u64(at)) }
+                BadB(at) => { print_str("bad b at "); print_u64(u64(at)) }
+                _ => print_str("short")
+            }
+        }
+    }
+    print_str(" [")
+    for v in 0usize..NODES {
+        if v > 0usize { print_str(" ") }
+        print_u64(u64(w.labels[v]))
+    }
+    print_str("]")
+    var same: bool = true
+    for i in 0usize..ROOM {
+        if w.labels[i] != old_labels[i] || w.parent[i] != old_parent[i] || w.size[i] != old_size[i] { same = false }
+    }
+    if same { print_str(", unchanged") } else { print_str(", written") }
+    if w.guarded() { print_str(", guards kept") } else { print_str(", GUARDS LOST") }
+    println()
+}
+
+budget { allocations 0 }
+func main() -> i32 {
+    var w: Work = Work { labels: zero(), parent: zero(), size: zero() }
+    for i in 0usize..ROOM {
+        w.labels[i] = MARK
+        w.parent[i] = MARK
+        w.size[i] = MARK
+    }
+    // The links that cross from column 1 to column 2 are put last, so a cut
+    // panel is a prefix.
+    var a: [23]usize = zero()
+    var b: [23]usize = zero()
+    var m: usize = 0usize
+    for crossing in 0usize..2usize {
+        for y in 0usize..3usize {
+            for x in 0usize..4usize {
+                v := 4usize * y + x
+                if (x == 1usize) == (crossing == 1usize) {
+                    if x < 3usize { a[m] = v; b[m] = v + 1usize; m = m + 1usize }
+                    if x < 3usize && y < 2usize { a[m] = v; b[m] = v + 5usize; m = m + 1usize }
+                }
+                if crossing == 0usize && y < 2usize { a[m] = v; b[m] = v + 4usize; m = m + 1usize }
+            }
+        }
+    }
+    if m != LINKS { print_str("wrong panel"); println(); return 1i32 }
+
+    label("b short", w, a, b[0usize:22usize])
+    label("whole", w, a, b)
+    for cut in 1usize..6usize { label("cut", w, a[0usize:LINKS - cut], b[0usize:LINKS - cut]) }
+    label("no links", w, a[0usize:0usize], b[0usize:0usize])
+    good := a[22usize]
+    a[22usize] = NODES
+    label("bad link", w, a, b)
+    label("bad end", w, b, a)
+    a[22usize] = good
+    label("whole again", w, a, b)
+    return 0i32
+}

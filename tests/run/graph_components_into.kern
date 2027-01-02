@@ -1,0 +1,500 @@
+//! phase: 6
+//! expect: output
+//! test-hooks: true
+// std/graph components_into: every simple graph of up to five nodes compared
+// with a breadth-first search, edges reversed, repeated and looped, the order
+// of validation, slices left alone on refusal and past the last node, dirty
+// reuse, no allocation, a long chain, and the cut panel and ring of
+// specs/kern-physics.
+module run
+import "std/graph"
+
+// No node or label of the graphs here, so a slot that still holds it was not
+// written.
+const mark: usize = 77777usize
+
+func check(ok: bool, what: view[]u8) {
+    if !ok {
+        print_str("FAILED: ")
+        print_str(what)
+        println()
+    }
+}
+
+func print_at(what: view[]u8, at: usize) {
+    print_str(what)
+    print_u64(u64(at))
+}
+
+// Links is a list of undirected edges.
+struct Links nocopy {
+    a: Vec[usize]
+    b: Vec[usize]
+}
+
+impl Links {
+    func new() -> Links { return Links { a: Vec[usize].new(), b: Vec[usize].new() } }
+
+    func add(edit self, a: usize, b: usize) {
+        self.a.push(a)
+        self.b.push(b)
+    }
+
+    func clear(edit self) {
+        self.a.clear()
+        self.b.clear()
+    }
+}
+
+// Work is a workspace whose slices can have different lengths.
+struct Work nocopy {
+    labels: Vec[usize]
+    parent: Vec[usize]
+    size: Vec[usize]
+}
+
+func work(labels: usize, parent: usize, size: usize) -> Work {
+    w := Work { labels: Vec[usize].new(), parent: Vec[usize].new(), size: Vec[usize].new() }
+    w.labels.resize(labels, mark)
+    w.parent.resize(parent, mark)
+    w.size.resize(size, mark)
+    return w
+}
+
+func run(w: edit[Work], nodes: usize, a: view[]usize, b: view[]usize) -> Result[usize, graph.ComponentErr] {
+    return graph.components_into(nodes, a, b, w.labels.as_edit(), w.parent.as_edit(), w.size.as_edit())
+}
+
+// untouched: every entry from index from on is as work made it.
+func untouched(w: view[Work], from: usize) -> bool {
+    for i in from..w.labels.len() { if w.labels.get(i) != mark { return false } }
+    for i in from..w.parent.len() { if w.parent.get(i) != mark { return false } }
+    for i in from..w.size.len() { if w.size.get(i) != mark { return false } }
+    return true
+}
+
+func show(label: view[]u8, w: edit[Work], nodes: usize, a: view[]usize, b: view[]usize) {
+    r := run(w, nodes, a, b)
+    print_str(label)
+    print_str(": ")
+    match r {
+        Ok(count) => {
+            print_u64(u64(count))
+            print_str(" [")
+            for v in 0usize..nodes {
+                if v > 0usize { print_str(" ") }
+                print_u64(u64(w.labels.get(v)))
+            }
+            print_str("]")
+        }
+        Err(e) => {
+            match e {
+                EdgeCount(n) => print_at("b needs ", n)
+                ShortLabels(n) => print_at("labels needs ", n)
+                ShortParent(n) => print_at("parent needs ", n)
+                ShortSize(n) => print_at("size needs ", n)
+                BadA(at) => print_at("bad a at ", at)
+                BadB(at) => print_at("bad b at ", at)
+            }
+        }
+    }
+    println()
+}
+
+// refuse is show with a fresh workspace, none of which may be written.
+func refuse(label: view[]u8, given: own Work, nodes: usize, a: view[]usize, b: view[]usize) {
+    w := given
+    show(label, w, nodes, a, b)
+    check(untouched(w, 0usize), "a refusal wrote to the workspace")
+}
+
+// search is the reference, and shares nothing with std/graph. It starts a
+// breadth-first search at each node not seen yet, in ascending order, so the
+// start is the smallest node of what it reaches. It returns the number of
+// searches.
+func search(nodes: usize, links: view[Links], want: edit[Vec[usize]], queue: edit[Vec[usize]]) -> usize {
+    want.clear()
+    want.resize(nodes, mark)
+    var starts: usize = 0usize
+    for start in 0usize..nodes {
+        if want.get(start) != mark { continue }
+        starts = starts + 1usize
+        want.at(start) = start
+        queue.clear()
+        queue.push(start)
+        var head: usize = 0usize
+        while head < queue.len() {
+            v := queue.get(head)
+            head = head + 1usize
+            for i in 0usize..links.a.len() {
+                a := links.a.get(i)
+                b := links.b.get(i)
+                if a == v && want.get(b) == mark { want.at(b) = start; queue.push(b) }
+                if b == v && want.get(a) == mark { want.at(a) = start; queue.push(a) }
+            }
+        }
+    }
+    return starts
+}
+
+// Lab is a workspace for graphs of at most room nodes that is never cleared,
+// and the reference's own.
+struct Lab nocopy {
+    w: Work
+    room: usize
+    want: Vec[usize]
+    queue: Vec[usize]
+}
+
+func lab(room: usize) -> Lab {
+    return Lab { w: work(room + 1usize, room + 2usize, room + 3usize), room: room, want: Vec[usize].new(), queue: Vec[usize].new() }
+}
+
+// agree labels the graph and returns the count, having compared both with the
+// reference.
+func agree(l: edit[Lab], nodes: usize, links: view[Links]) -> usize {
+    expected := search(nodes, links, l.want, l.queue)
+    match run(l.w, nodes, links.a.as_view(), links.b.as_view()) {
+        Ok(count) => {
+            check(count == expected, "not the count of the reference")
+            for v in 0usize..nodes { check(l.w.labels.get(v) == l.want.get(v), "not the label of the reference") }
+        }
+        Err(e) => check(false, "a good graph is refused")
+    }
+    check(untouched(l.w, l.room), "written past the last node")
+    return expected
+}
+
+// exhaustive tries every simple graph of 0 to 5 nodes: bit k of mask is the
+// presence of the k-th pair. Each is given as it is, and then backwards with
+// its ends swapped, its first edge repeated and a loop at its last node.
+func exhaustive() {
+    l := lab(5usize)
+    links := Links.new()
+    var graphs: usize = 0usize
+    var connected: usize = 0usize
+    for nodes in 0usize..6usize {
+        pairs := Links.new()
+        for a in 0usize..nodes {
+            for b in a + 1usize..nodes { pairs.add(a, b) }
+        }
+        for mask in 0usize..(1usize << u32(pairs.a.len())) {
+            links.clear()
+            for k in 0usize..pairs.a.len() {
+                if (mask >> u32(k)) & 1usize == 1usize { links.add(pairs.a.get(k), pairs.b.get(k)) }
+            }
+            count := agree(l, nodes, links)
+            graphs = graphs + 1usize
+            if count == 1usize { connected = connected + 1usize }
+            if nodes == 0usize { continue }
+
+            links.clear()
+            links.add(nodes - 1usize, nodes - 1usize)
+            var k: usize = pairs.a.len()
+            while k > 0usize {
+                k = k - 1usize
+                if (mask >> u32(k)) & 1usize == 1usize { links.add(pairs.b.get(k), pairs.a.get(k)) }
+            }
+            if links.a.len() > 1usize { links.add(links.a.get(1usize), links.b.get(1usize)) }
+            check(agree(l, nodes, links) == count, "the order of the edges matters")
+        }
+    }
+    // Connected labeled graphs of 1 to 5 nodes: 1 + 1 + 4 + 38 + 728.
+    print_at("exhaustive: ", graphs)
+    print_at(" graphs, connected ", connected)
+    println()
+}
+
+// Cut is a model with one flag per link. alive is what a driver passes on:
+// the links that are left, in their order.
+struct Cut nocopy {
+    nodes: usize
+    links: Links
+    broken: Vec[bool]
+    alive: Links
+}
+
+func cut(nodes: usize, links: own Links) -> Cut {
+    m := links.a.len()
+    c := Cut { nodes: nodes, links: links, broken: Vec[bool].new(), alive: Links.new() }
+    c.broken.resize(m, false)
+    return c
+}
+
+func mend(c: edit[Cut]) {
+    for i in 0usize..c.broken.len() { c.broken.at(i) = false }
+}
+
+func label(l: edit[Lab], c: edit[Cut]) -> usize {
+    c.alive.clear()
+    for i in 0usize..c.broken.len() {
+        if c.broken.get(i) == false { c.alive.add(c.links.a.get(i), c.links.b.get(i)) }
+    }
+    return agree(l, c.nodes, c.alive)
+}
+
+// mass is that of the component called name, at one kg per node.
+func mass(l: view[Lab], nodes: usize, name: usize) -> usize {
+    var kg: usize = 0usize
+    for v in 0usize..nodes { if l.w.labels.get(v) == name { kg = kg + 1usize } }
+    return kg
+}
+
+// detached is the mass of the components without a node of the left column of
+// the panel, which is pinned.
+func detached(l: view[Lab]) -> usize {
+    var held: [12]bool = zero()
+    for y in 0usize..3usize { held[l.w.labels.get(4usize * y)] = true }
+    var kg: usize = 0usize
+    for v in 0usize..12usize { if !held[l.w.labels.get(v)] { kg = kg + 1usize } }
+    return kg
+}
+
+// panel is 4 x 3 nodes, 4y + x, with a diagonal up and right in each cell.
+func panel() {
+    links := Links.new()
+    seam := Vec[usize].new()
+    var diagonal: usize = mark
+    for y in 0usize..3usize {
+        for x in 0usize..4usize {
+            v := 4usize * y + x
+            if x < 3usize {
+                if x == 1usize { seam.push(links.a.len()) }
+                links.add(v, v + 1usize)
+            }
+            if y < 2usize { links.add(v, v + 4usize) }
+            if x < 3usize && y < 2usize {
+                if v == 0usize { diagonal = links.a.len() }
+                if x == 1usize { seam.push(links.a.len()) }
+                links.add(v, v + 5usize)
+            }
+        }
+    }
+    print_at("panel: links ", links.a.len())
+    print_at(", seam ", seam.len())
+    c := cut(12usize, links)
+    l := lab(12usize)
+    print_at(", whole ", label(l, c))
+    check(detached(l) == 0usize, "the whole panel is loose")
+    c.broken.at(diagonal) = true
+    print_at(", less a diagonal ", label(l, c))
+    check(mass(l, 12usize, 0usize) == 12usize && detached(l) == 0usize, "a diagonal holds the panel")
+    println()
+
+    // Every order of the five cuts: the digits of code choose the next of
+    // those that are left.
+    var orders: usize = 0usize
+    for code in 0usize..120usize {
+        mend(c)
+        left := Vec[usize].new()
+        for i in 0usize..seam.len() { left.push(seam.get(i)) }
+        var rest: usize = code
+        while left.len() > 0usize {
+            pick := rest % left.len()
+            rest = rest / left.len()
+            c.broken.at(left.get(pick)) = true
+            left.at(pick) = left.get(left.len() - 1usize)
+            left.pop()
+            count := label(l, c)
+            if left.len() > 0usize {
+                check(count == 1usize && detached(l) == 0usize, "the panel parts early")
+            } else {
+                check(count == 2usize, "the panel does not part")
+                for v in 0usize..12usize {
+                    var side: usize = 0usize
+                    if v % 4usize >= 2usize { side = 2usize }
+                    check(l.w.labels.get(v) == side, "a node is on the wrong side")
+                }
+                check(mass(l, 12usize, 0usize) == 6usize && mass(l, 12usize, 2usize) == 6usize, "not six kg each")
+                check(detached(l) == 6usize, "not six kg detached")
+                orders = orders + 1usize
+            }
+        }
+    }
+    print_at("panel: parted in ", orders)
+    print_str(" orders")
+    println()
+}
+
+func ring_of(nodes: usize) -> Cut {
+    links := Links.new()
+    for v in 0usize..nodes { links.add(v, (v + 1usize) % nodes) }
+    return cut(nodes, links)
+}
+
+// split cuts links i < j of a ring, where link i follows node i. Nodes i + 1
+// to j come loose from the part with node 0.
+func split(l: edit[Lab], c: edit[Cut], i: usize, j: usize) {
+    mend(c)
+    c.broken.at(i) = true
+    c.broken.at(j) = true
+    check(label(l, c) == 2usize, "two cuts do not make two chains")
+    check(mass(l, c.nodes, i + 1usize) == j - i, "wrong mass between the cuts")
+    check(mass(l, c.nodes, 0usize) == c.nodes - (j - i), "wrong mass around the cuts")
+}
+
+func ring() {
+    small := ring_of(12usize)
+    l := lab(12usize)
+    check(label(l, small) == 1usize, "a ring is not one component")
+    for i in 0usize..12usize {
+        mend(small)
+        small.broken.at(i) = true
+        check(label(l, small) == 1usize && mass(l, 12usize, 0usize) == 12usize, "one cut parts a ring")
+        for j in i + 1usize..12usize { split(l, small, i, j) }
+    }
+    // The ring of the reference probe.
+    big := ring_of(64usize)
+    m := lab(64usize)
+    check(label(m, big) == 1usize, "the large ring is not one component")
+    big.broken.at(63usize) = true
+    check(label(m, big) == 1usize && mass(m, 64usize, 0usize) == 64usize, "one cut parts the large ring")
+    split(m, big, 9usize, 40usize)
+    split(m, big, 20usize, 63usize)
+    for i in 0usize..64usize { big.broken.at(i) = true }
+    check(label(m, big) == 64usize, "points without links are connected")
+    print_str("ring: cut")
+    println()
+}
+
+// reuse is a driver that labels only on ticks with new damage. Nothing but
+// labels is kept in between: the rest is filled with the largest usize, which
+// would be out of bounds as a parent and overflow as a size.
+func reuse() {
+    c := ring_of(8usize)
+    l := lab(8usize)
+    breaks := [mark, 2usize, mark, mark, 5usize, mark]
+    var count: usize = label(l, c)
+    var calls: usize = 1usize
+    print_str("reuse:")
+    for tick in 0usize..len(breaks) {
+        if breaks[tick] != mark {
+            c.broken.at(breaks[tick]) = true
+            count = label(l, c)
+            calls = calls + 1usize
+        }
+        for v in 0usize..8usize {
+            l.w.parent.at(v) = wrapping_sub(0usize, 1usize)
+            l.w.size.at(v) = wrapping_sub(0usize, 1usize)
+        }
+        print_at(" ", count)
+        print_at("/", mass(l, 8usize, 0usize))
+    }
+    print_at(" in calls ", calls)
+    println()
+}
+
+// long is a chain given from its far end, in a workspace of its exact size.
+func long() {
+    n := 20000usize
+    w := work(n, n, n)
+    links := Links.new()
+    var v: usize = n - 1usize
+    while v > 0usize {
+        links.add(v, v - 1usize)
+        v = v - 1usize
+    }
+    match run(w, n, links.a.as_view(), links.b.as_view()) {
+        Ok(count) => {
+            check(count == 1usize, "a long chain is in pieces")
+            for i in 0usize..n { check(w.labels.get(i) == 0usize, "a long chain is labeled wrong") }
+        }
+        Err(e) => check(false, "a long chain is refused")
+    }
+    print_str("long: labeled")
+    println()
+}
+
+// fixed keeps the whole workspace in arrays, and allocates nothing: the
+// failure asked for first is still pending at the end.
+func fixed(a: view[]usize, b: view[]usize) {
+    var labels: [6]usize = zero()
+    var parent: [6]usize = zero()
+    var size: [6]usize = zero()
+    testing.fail_next_alloc()
+    match graph.components_into(6usize, a, b, labels, parent, size) {
+        Ok(count) => {
+            print_at("arrays: ", count)
+            println()
+        }
+        Err(e) => check(false, "arrays are refused")
+    }
+    match graph.components_into(7usize, a, b, labels, parent, size) {
+        Ok(count) => check(false, "short arrays are accepted")
+        Err(e) => { }
+    }
+    probe := Vec[u8].new()
+    match probe.try_reserve(1usize) {
+        Ok(u) => check(false, "components_into allocated")
+        Err(e) => { }
+    }
+}
+
+func main() {
+    none := Vec[usize].new()
+    // 5 - 3 - 1 and 4 - 2, found from their larger ends; 0 is alone.
+    a := [5usize, 3usize, 4usize]
+    b := [3usize, 1usize, 2usize]
+    w := work(7usize, 8usize, 9usize)
+    show("plain", w, 6usize, a, b)
+    show("swapped", w, 6usize, b, a)
+    check(untouched(w, 6usize), "written past the last node")
+    show("no edges", w, 6usize, none.as_view(), none.as_view())
+    exact := work(6usize, 6usize, 6usize)
+    show("exact", exact, 6usize, a, b)
+    // A smaller graph leaves the entries of the larger one before it.
+    one := [0usize]
+    two := [1usize]
+    show("smaller", exact, 2usize, one, two)
+    check(exact.labels.get(5usize) == 1usize && exact.labels.get(4usize) == 2usize, "a smaller graph wrote past its nodes")
+    show("larger again", exact, 6usize, a, b)
+    loops := [1usize, 1usize, 0usize, 2usize, 0usize]
+    ends := [1usize, 1usize, 2usize, 0usize, 2usize]
+    show("loops and repeats", exact, 3usize, loops, ends)
+
+    // One entry short in each slice in turn, and the order they are named in.
+    refuse("labels", work(5usize, 6usize, 6usize), 6usize, a, b)
+    refuse("parent", work(6usize, 5usize, 6usize), 6usize, a, b)
+    refuse("size", work(6usize, 6usize, 5usize), 6usize, a, b)
+    refuse("no space", work(0usize, 0usize, 0usize), 6usize, a, b)
+    refuse("no parent or size", work(6usize, 0usize, 0usize), 6usize, a, b)
+    refuse("no edges, no space", work(5usize, 5usize, 5usize), 6usize, none.as_view(), none.as_view())
+    most := wrapping_sub(0usize, 1usize)
+    match run(w, most, a, b) {
+        Err(e) => {
+            match e {
+                ShortLabels(n) => check(n == most, "wrong need for the most nodes")
+                _ => check(false, "wrong refusal of the most nodes")
+            }
+        }
+        Ok(count) => check(false, "the most nodes are accepted")
+    }
+
+    // Lengths are checked before space, and space before ends.
+    wild := [0usize, 6usize, most]
+    good := [1usize, 2usize, 3usize]
+    refuse("b short", work(0usize, 0usize, 0usize), 6usize, a, b[0usize:2usize])
+    refuse("b long", work(6usize, 6usize, 6usize), 6usize, a[0usize:2usize], b)
+    refuse("b missing", work(6usize, 6usize, 6usize), 6usize, a, none.as_view())
+    refuse("uneven before ends", work(6usize, 6usize, 6usize), 6usize, wild, b[0usize:2usize])
+    refuse("space before ends", work(6usize, 6usize, 5usize), 6usize, wild, good)
+    refuse("bad a", work(6usize, 6usize, 6usize), 6usize, wild, good)
+    refuse("bad b", work(6usize, 6usize, 6usize), 6usize, good, wild)
+    refuse("bad both", work(6usize, 6usize, 6usize), 6usize, wild, wild)
+    refuse("largest", work(6usize, 6usize, 6usize), 6usize, good[2usize:3usize], wild[2usize:3usize])
+    // The first bad edge is named, whichever end is wrong.
+    late := [1usize, 2usize, 9usize]
+    refuse("b before a", work(6usize, 6usize, 6usize), 6usize, late, wild)
+
+    // A graph without nodes needs no space, has no edges, and writes nothing.
+    refuse("no nodes", work(0usize, 0usize, 0usize), 0usize, none.as_view(), none.as_view())
+    refuse("no nodes, space", work(6usize, 6usize, 6usize), 0usize, none.as_view(), none.as_view())
+    refuse("no nodes, an edge", work(6usize, 6usize, 6usize), 0usize, one, one)
+
+    fixed(a, b)
+    exhaustive()
+    panel()
+    ring()
+    reuse()
+    long()
+}

@@ -1,0 +1,12 @@
+b short: b needs 23 [77 77 77 77 77 77 77 77 77 77 77 77], unchanged, guards kept
+whole: 1 [0 0 0 0 0 0 0 0 0 0 0 0], written, guards kept
+cut: 1 [0 0 0 0 0 0 0 0 0 0 0 0], unchanged, guards kept
+cut: 1 [0 0 0 0 0 0 0 0 0 0 0 0], unchanged, guards kept
+cut: 1 [0 0 0 0 0 0 0 0 0 0 0 0], unchanged, guards kept
+cut: 1 [0 0 0 0 0 0 0 0 0 0 0 0], unchanged, guards kept
+cut: 2 [0 0 2 2 0 0 2 2 0 0 2 2], written, guards kept
+no links: 12 [0 1 2 3 4 5 6 7 8 9 10 11], written, guards kept
+bad link: bad a at 22 [0 1 2 3 4 5 6 7 8 9 10 11], unchanged, guards kept
+bad end: bad b at 22 [0 1 2 3 4 5 6 7 8 9 10 11], unchanged, guards kept
+whole again: 1 [0 0 0 0 0 0 0 0 0 0 0 0], written, guards kept
+{"halt":{"code":0}}
