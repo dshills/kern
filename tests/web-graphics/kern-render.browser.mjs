@@ -18,6 +18,7 @@ import {
   assertNoRendererErrors,
   assertNonBlank,
   assertPoseMatch,
+  assertProbesForMode,
   assertVariantDiffs,
   buildDesMoinesUrl,
   compareImagePixels,
@@ -121,6 +122,16 @@ async function runRenderPassInPage({
 
   const reportedRenderMode = verifyRenderMode(initialStats, 'startup');
 
+  function snapshotProbes(probes) {
+    if (!probes || typeof probes !== 'object' || Array.isArray(probes)) {
+      return probes === undefined ? null : probes;
+    }
+    return {cells: probes.cells, hits: probes.hits, ms: probes.ms};
+  }
+
+  const initialProbes = snapshotProbes(initialStats?.probes);
+  const probeSamples = [{context: 'startup', probes: initialProbes}];
+
   let gpu = null;
   if (actualBackend === 'webgpu') {
     const info = renderer.backend?.device?.adapterInfo;
@@ -210,6 +221,10 @@ async function runRenderPassInPage({
 
       const stats = window.cityStats();
       verifyRenderMode(stats, `timing pass ${pass + 1} shot ${shot.name}`);
+      probeSamples.push({
+        context: `timing pass ${pass + 1} shot ${shot.name}`,
+        probes: snapshotProbes(stats?.probes),
+      });
       const rInfo = renderer.info?.render || null;
       const drawCalls = stats?.render?.drawCalls ?? rInfo?.drawCalls ?? null;
       const triangles = stats?.render?.triangles ?? rInfo?.triangles ?? null;
@@ -251,6 +266,10 @@ async function runRenderPassInPage({
     const pose = snapshotPose();
     const stats = window.cityStats();
     verifyRenderMode(stats, `capture shot ${shot.name}`);
+    probeSamples.push({
+      context: `capture shot ${shot.name}`,
+      probes: snapshotProbes(stats?.probes),
+    });
     await waitGpu();
     checkGlErrors(`capture ${shot.name}`);
 
@@ -290,6 +309,10 @@ async function runRenderPassInPage({
       await nextFrame();
       frames.push(pixels(t));
       const stats = window.cityStats();
+      probeSamples.push({
+        context: `shadow comparison culled t=${t}`,
+        probes: snapshotProbes(stats?.probes),
+      });
       await waitGpu();
       culledTriangles += stats.render.triangles;
       for (let i = 0; i < count; i++) {
@@ -304,7 +327,12 @@ async function runRenderPassInPage({
       for (const [i, t] of times.entries()) {
         await nextFrame();
         const reference = pixels(t);
-        originalTriangles += window.cityStats().render.triangles;
+        const refStats = window.cityStats();
+        probeSamples.push({
+          context: `shadow comparison reference t=${t}`,
+          probes: snapshotProbes(refStats?.probes),
+        });
+        originalTriangles += refStats.render.triangles;
         await waitGpu();
         // Match the film test's one-code-value allowance for GPU rounding.
         let peak = 0;
@@ -327,6 +355,8 @@ async function runRenderPassInPage({
     requestedBackend,
     actualBackend,
     gpu,
+    probes: initialProbes,
+    probeSamples,
     deviceErrors: [...(window.__kernRenderDeviceErrors || [])],
     glErrors,
     shots: capturedShots,
@@ -432,6 +462,7 @@ async function captureRenderMode(browser, baseUrl, {renderMode, backend, config}
       },
       label,
     );
+    assertProbesForMode(renderMode, raw.probeSamples, label);
 
     const pngs = new Map();
     const allTimingSamples = [];
@@ -476,6 +507,7 @@ async function captureRenderMode(browser, baseUrl, {renderMode, backend, config}
       requestedBackend: backend,
       actualBackend: raw.actualBackend,
       gpu: raw.gpu,
+      probes: raw.probes,
       timings: summarizeTimings(allTimingSamples),
       shots,
       pngs,
@@ -581,6 +613,7 @@ export async function runKernRenderSuite(config) {
           variantReports.push({
             renderMode: variant.renderMode,
             reportedRenderMode: variant.reportedRenderMode,
+            probes: variant.probes,
             timings: variant.timings,
             timingDelta: summarizeTimingDelta(baseline.timings, variant.timings),
             shots: comparedShots,
@@ -594,6 +627,7 @@ export async function runKernRenderSuite(config) {
           baseline: {
             renderMode: baseline.renderMode,
             reportedRenderMode: baseline.reportedRenderMode,
+            probes: baseline.probes,
             timings: baseline.timings,
             shots: baseline.shots,
           },

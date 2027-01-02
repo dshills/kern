@@ -3,19 +3,29 @@ import test from 'node:test';
 import {
   BASELINE_MODE,
   DEFAULT_SHOTS,
+  DIFF_LIMITS,
+  ILLUMINATION_DIFF_LIMITS,
+  PROBE_RENDER_MODES,
+  VALID_RENDER_MODES,
   VALID_VARIANTS,
   assertNoRendererErrors,
   assertNonBlank,
   assertPoseMatch,
+  assertProbesForMode,
   assertVariantDiffs,
   buildDesMoinesUrl,
   compareImagePixels,
   computeImageStats,
+  diffLimitsForVariant,
   formatConsoleReport,
   parseCliArgs,
+  requiresProbes,
   summarizeTimingDelta,
   summarizeTimings,
+  usageText,
   validateNonBlank,
+  validateProbes,
+  validateProbesForMode,
   validateVariantDiffs,
 } from './kern-render-lib.mjs';
 
@@ -251,4 +261,225 @@ test('error, pose, timing summary, and console formatting helpers work cleanly',
   assert.match(text, /Baseline \[classic\]/);
   assert.match(text, /Variant  \[materials\]/);
   assert.match(text, /\+2\.00ms/);
+});
+
+test('illumination mode is part of default variants, CLI parsing, URL builder, and usage', () => {
+  assert.ok(VALID_VARIANTS.includes('illumination'));
+  assert.ok(VALID_RENDER_MODES.includes('illumination'));
+  assert.deepEqual(PROBE_RENDER_MODES, ['illumination', 'all']);
+  assert.equal(requiresProbes('illumination'), true);
+  assert.equal(requiresProbes('all'), true);
+  assert.equal(requiresProbes('classic'), false);
+  assert.equal(requiresProbes('materials'), false);
+  assert.equal(requiresProbes('atmosphere'), false);
+  assert.equal(requiresProbes('lighting'), false);
+
+  const def = parseCliArgs([], {});
+  assert.ok(def.variants.includes('illumination'));
+
+  const onlyIllum = parseCliArgs(['--variant', 'illumination', '--backend', 'webgpu'], {});
+  assert.deepEqual(onlyIllum.variants, ['illumination']);
+
+  const url = buildDesMoinesUrl('http://127.0.0.1:4123', {
+    renderMode: 'illumination',
+    backend: 'auto',
+  });
+  assert.equal(url, 'http://127.0.0.1:4123/?capture&clean&render=illumination&renderer=auto');
+  assert.match(usageText(), /illumination/);
+});
+
+test('illumination diff validation allows subtle survey-building changes with unchanged Capitol', () => {
+  const w = 64;
+  const h = 36;
+  const base = makeSceneRgba(w, h);
+
+  assert.equal(diffLimitsForVariant('illumination'), ILLUMINATION_DIFF_LIMITS);
+  assert.equal(diffLimitsForVariant('materials'), DIFF_LIMITS);
+
+  // Subtle illumination shift confined to a small building patch (~2% of frame, +4..5 RGB),
+  // leaving the rest of the frame (and the Capitol shot entirely) unchanged.
+  const subtleStreet = new Uint8ClampedArray(base);
+  for (let y = 20; y < 27; y++) {
+    for (let x = 24; x < 31; x++) {
+      const idx = (y * w + x) * 4;
+      subtleStreet[idx] = Math.min(255, subtleStreet[idx] + 5);
+      subtleStreet[idx + 1] = Math.min(255, subtleStreet[idx + 1] + 4);
+      subtleStreet[idx + 2] = Math.min(255, subtleStreet[idx + 2] + 3);
+    }
+  }
+
+  const unchangedDiff = compareImagePixels(base, base, w, h);
+  const subtleDiff = compareImagePixels(base, subtleStreet, w, h);
+  assert.ok(subtleDiff.mae >= ILLUMINATION_DIFF_LIMITS.minSuiteMaxShotMae);
+  assert.ok(subtleDiff.mae < DIFF_LIMITS.minSuiteMaxShotMae);
+  assert.equal(subtleDiff.maxDiff, 5);
+  assert.ok(subtleDiff.changed2Ratio >= ILLUMINATION_DIFF_LIMITS.minSuiteMaxChanged2Ratio);
+
+  const flightDiffs = [
+    {shot: DEFAULT_SHOTS[0], diff: unchangedDiff}, // skyline
+    {shot: DEFAULT_SHOTS[1], diff: subtleDiff}, // street (survey buildings)
+    {shot: DEFAULT_SHOTS[2], diff: unchangedDiff}, // river-dive
+    {shot: DEFAULT_SHOTS[3], diff: unchangedDiff}, // river-mirror
+    {shot: DEFAULT_SHOTS[4], diff: unchangedDiff}, // capitol (no effect)
+  ];
+
+  // Passes for illumination across the flight even though Capitol and other frames are unchanged.
+  assertVariantDiffs(flightDiffs, {
+    baseline: 'classic',
+    variant: 'illumination',
+    backend: 'webgpu',
+  });
+
+  // Same tiny diff still fails stricter full-scene variants like materials.
+  const strictIssues = validateVariantDiffs(flightDiffs, {
+    baseline: 'classic',
+    variant: 'materials',
+  });
+  assert.ok(strictIssues.length > 0);
+
+  // Pure 1-bit rounding noise across the flight still fails for illumination.
+  const oneBit = new Uint8ClampedArray(base);
+  for (let i = 0; i < oneBit.length; i += 16) {
+    oneBit[i] = Math.min(255, oneBit[i] + 1);
+  }
+  const noiseDiff = compareImagePixels(base, oneBit, w, h);
+  const noiseIssues = validateVariantDiffs(
+    DEFAULT_SHOTS.map((shot) => ({shot, diff: noiseDiff})),
+    {baseline: 'classic', variant: 'illumination'},
+  );
+  assert.ok(noiseIssues.some((msg) => msg.includes('max channel diff')));
+  assert.ok(noiseIssues.some((msg) => msg.includes('max changed(>2)')));
+
+  // Corrupted Capitol shot is still rejected even when street has valid subtle diff.
+  const inverted = new Uint8ClampedArray(base.length);
+  for (let i = 0; i < base.length; i += 4) {
+    inverted[i] = 255 - base[i];
+    inverted[i + 1] = 255 - base[i + 1];
+    inverted[i + 2] = 255 - base[i + 2];
+    inverted[i + 3] = 255;
+  }
+  const badCapitolIssues = validateVariantDiffs(
+    [
+      {shot: DEFAULT_SHOTS[1], diff: subtleDiff},
+      {shot: DEFAULT_SHOTS[4], diff: compareImagePixels(base, inverted, w, h)},
+    ],
+    {baseline: 'classic', variant: 'illumination'},
+  );
+  assert.ok(badCapitolIssues.some((msg) => msg.includes('capitol') && msg.includes('lumaCorr')));
+});
+
+test('cityStats().probes validation enforces positive cells/hits, finite nonnegative ms, and constancy', () => {
+  assert.deepEqual(validateProbes({cells: 512, hits: 320, ms: 0}), []);
+  assert.deepEqual(validateProbes({cells: 512, hits: 320, ms: 4.75}), []);
+
+  assert.ok(validateProbes(null).length > 0);
+  assert.ok(validateProbes(undefined).length > 0);
+  assert.ok(validateProbes({cells: 0, hits: 10, ms: 1}).some((m) => m.includes('cells')));
+  assert.ok(validateProbes({cells: -4, hits: 10, ms: 1}).some((m) => m.includes('cells')));
+  assert.ok(validateProbes({cells: 1.5, hits: 10, ms: 1}).some((m) => m.includes('cells')));
+  assert.ok(validateProbes({cells: 10, hits: 0, ms: 1}).some((m) => m.includes('hits')));
+  assert.ok(validateProbes({cells: 10, hits: -1, ms: 1}).some((m) => m.includes('hits')));
+  assert.ok(validateProbes({cells: 10, hits: 5, ms: -0.01}).some((m) => m.includes('ms')));
+  assert.ok(validateProbes({cells: 10, hits: 5, ms: Number.NaN}).some((m) => m.includes('ms')));
+  assert.ok(validateProbes({cells: 10, hits: 5, ms: Infinity}).some((m) => m.includes('ms')));
+
+  const validSamples = [
+    {context: 'startup', probes: {cells: 1024, hits: 700, ms: 3.5}},
+    {context: 'timing pass 1 shot skyline', probes: {cells: 1024, hits: 700, ms: 3.5}},
+    {context: 'capture shot capitol', probes: {cells: 1024, hits: 700, ms: 3.5}},
+  ];
+
+  assertProbesForMode('illumination', validSamples, 'illum');
+  assertProbesForMode('all', validSamples, 'all');
+
+  // Modes without probes are not required to expose cityStats().probes.
+  for (const mode of ['classic', 'materials', 'atmosphere', 'lighting']) {
+    assertProbesForMode(mode, [{context: 'startup', probes: null}], mode);
+  }
+
+  // Missing probes fails for illumination and all.
+  assert.throws(
+    () => assertProbesForMode('illumination', [{context: 'startup', probes: null}], 'illum-missing'),
+    /missing or invalid cityStats\(\)\.probes/,
+  );
+  assert.throws(
+    () => assertProbesForMode('all', [], 'all-empty'),
+    /recorded no cityStats\(\)\.probes/,
+  );
+
+  // Probes must remain constant across captures (cells, hits, and ms).
+  const driftingHits = [
+    {context: 'startup', probes: {cells: 1024, hits: 700, ms: 3.5}},
+    {context: 'capture shot street', probes: {cells: 1024, hits: 701, ms: 3.5}},
+  ];
+  assert.ok(
+    validateProbesForMode('illumination', driftingHits).some((m) => m.includes('probes changed')),
+  );
+  assert.throws(
+    () => assertProbesForMode('all', driftingHits, 'all-drift'),
+    /probes changed/,
+  );
+
+  const driftingMs = [
+    {context: 'startup', probes: {cells: 1024, hits: 700, ms: 3.5}},
+    {context: 'capture shot capitol', probes: {cells: 1024, hits: 700, ms: 3.6}},
+  ];
+  assert.throws(
+    () => assertProbesForMode('illumination', driftingMs, 'illum-ms-drift'),
+    /probes changed/,
+  );
+
+  const driftingCells = [
+    {context: 'startup', probes: {cells: 1024, hits: 700, ms: 3.5}},
+    {context: 'capture shot skyline', probes: {cells: 2048, hits: 700, ms: 3.5}},
+  ];
+  assert.throws(
+    () => assertProbesForMode('all', driftingCells, 'all-cells-drift'),
+    /probes changed/,
+  );
+});
+
+test('formatConsoleReport prints probe stats when present', () => {
+  const timings = summarizeTimings([
+    {cpuMs: 2.0, gpuWaitMs: 8.0, totalMs: 10.0, drawCalls: 120, triangles: 500000},
+  ]);
+  const stats = computeImageStats(makeSceneRgba(64, 36), 64, 36);
+  const diff = compareImagePixels(
+    makeSceneRgba(64, 36),
+    makeSceneRgba(64, 36, {brightness: 3}),
+    64,
+    36,
+  );
+  const text = formatConsoleReport({
+    viewport: {width: 640, height: 360},
+    samples: 1,
+    warmup: 1,
+    outDir: null,
+    backends: [
+      {
+        requestedBackend: 'webgpu',
+        actualBackend: 'webgpu',
+        gpu: 'Test GPU',
+        baseline: {
+          renderMode: 'classic',
+          reportedRenderMode: 'classic',
+          probes: null,
+          timings,
+          shots: [{name: 'skyline', t: 4, imageStats: stats, timings}],
+        },
+        variants: [
+          {
+            renderMode: 'illumination',
+            reportedRenderMode: 'illumination',
+            probes: {cells: 1024, hits: 768, ms: 2.4},
+            timings,
+            timingDelta: summarizeTimingDelta(timings, timings),
+            shots: [{name: 'skyline', t: 4, imageStats: stats, timings, diff}],
+          },
+        ],
+      },
+    ],
+  });
+  assert.doesNotMatch(text, /Baseline \[classic\].*probes=/);
+  assert.match(text, /Variant  \[illumination\].*probes=768\/1024\(2\.40ms\)/);
 });

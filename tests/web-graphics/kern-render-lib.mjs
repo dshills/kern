@@ -6,8 +6,9 @@ import assert from 'node:assert/strict';
 import {parseArgs} from 'node:util';
 
 export const BASELINE_MODE = 'classic';
-export const VALID_VARIANTS = ['materials', 'atmosphere', 'lighting', 'all'];
+export const VALID_VARIANTS = ['materials', 'atmosphere', 'lighting', 'illumination', 'all'];
 export const VALID_RENDER_MODES = [BASELINE_MODE, ...VALID_VARIANTS];
+export const PROBE_RENDER_MODES = ['illumination', 'all'];
 export const VALID_BACKENDS = ['auto', 'webgpu', 'webgl2'];
 
 export const DEFAULT_SHOTS = [
@@ -44,6 +45,28 @@ export const DIFF_LIMITS = {
   minSuiteMaxChanged2Ratio: 0.005,
 };
 
+export const ILLUMINATION_DIFF_LIMITS = {
+  ...DIFF_LIMITS,
+  // Illumination probes only affect survey buildings (Capitol and river/sky are
+  // unchanged), so verify a subtle real change across the flight rather than
+  // requiring every frame or the flight mean to clear full-scene thresholds.
+  minSuiteMaxShotMae: 0.02,
+  minSuiteMeanMae: 0,
+  minSuiteMaxDiff: 3,
+  minSuiteMaxChanged2Ratio: 0.0005,
+};
+
+export function diffLimitsForVariant(variant, baseline = BASELINE_MODE) {
+  if (variant === 'illumination' || (baseline === 'illumination' && variant === BASELINE_MODE)) {
+    return ILLUMINATION_DIFF_LIMITS;
+  }
+  return DIFF_LIMITS;
+}
+
+export function requiresProbes(renderMode) {
+  return PROBE_RENDER_MODES.includes(renderMode);
+}
+
 const CANONICAL_NAMES = new Map(DEFAULT_SHOTS.map((shot) => [shot.t, shot.name]));
 
 export function usageText() {
@@ -51,11 +74,11 @@ export function usageText() {
     'Usage: node tests/web-graphics/kern-render.browser.mjs [options] [auto|webgpu|webgl2 ...]',
     '',
     'Compare Des Moines ?capture&render=classic against render variants',
-    '(materials, atmosphere, lighting, all) with visual stats and GPU-synced timings.',
+    '(materials, atmosphere, lighting, illumination, all) with visual stats and GPU-synced timings.',
     '',
     'Options:',
-    '  --variant, --variants <list>  Comma-separated variants: materials,atmosphere,lighting,all',
-    '                                (or classic for baseline-only smoke check). Default: all four.',
+    '  --variant, --variants <list>  Comma-separated variants: materials,atmosphere,lighting,illumination,all',
+    '                                (or classic for baseline-only smoke check). Default: all five.',
     '  --baseline <mode>             Baseline render mode. Default: classic.',
     '  --backend, --backends <list>  Comma-separated backends: auto,webgpu,webgl2. Default: auto.',
     '  --times <list>                Comma-separated timestamps in seconds. Default: 4,16.5,31.5,43,56.',
@@ -530,7 +553,71 @@ export function assertPoseMatch(basePose, varPose, label, eps = 1e-3) {
   );
 }
 
-export function validateVariantDiffs(shotDiffs, {baseline, variant, limits = DIFF_LIMITS}) {
+export function validateProbes(probes) {
+  if (!probes || typeof probes !== 'object' || Array.isArray(probes)) {
+    return [`missing or invalid cityStats().probes (${JSON.stringify(probes)})`];
+  }
+  const reasons = [];
+  const {cells, hits, ms} = probes;
+  if (typeof cells !== 'number' || !Number.isInteger(cells) || cells <= 0) {
+    reasons.push(`probes.cells must be a positive integer (got ${JSON.stringify(cells)})`);
+  }
+  if (typeof hits !== 'number' || !Number.isInteger(hits) || hits <= 0) {
+    reasons.push(`probes.hits must be a positive integer (got ${JSON.stringify(hits)})`);
+  }
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    reasons.push(`probes.ms must be finite and >= 0 (got ${JSON.stringify(ms)})`);
+  }
+  return reasons;
+}
+
+export function probesEqual(a, b) {
+  return !!a && !!b && a.cells === b.cells && a.hits === b.hits && a.ms === b.ms;
+}
+
+export function validateProbesForMode(renderMode, probeSamples) {
+  if (!requiresProbes(renderMode)) return [];
+  if (!Array.isArray(probeSamples) || !probeSamples.length) {
+    return [`renderMode="${renderMode}" recorded no cityStats().probes samples`];
+  }
+  const issues = [];
+  let baseline = null;
+  let baselineContext = null;
+  for (let i = 0; i < probeSamples.length; i++) {
+    const entry = probeSamples[i];
+    const hasWrapper = entry !== null && typeof entry === 'object' && 'probes' in entry;
+    const context = hasWrapper && entry.context ? entry.context : `capture #${i + 1}`;
+    const probes = hasWrapper ? entry.probes : entry;
+    const reasons = validateProbes(probes);
+    if (reasons.length) {
+      issues.push(`${context}: ${reasons.join('; ')}`);
+      continue;
+    }
+    if (!baseline) {
+      baseline = {cells: probes.cells, hits: probes.hits, ms: probes.ms};
+      baselineContext = context;
+    } else if (!probesEqual(baseline, probes)) {
+      issues.push(
+        `${context}: probes changed from ${baselineContext} ` +
+          `({cells:${baseline.cells}, hits:${baseline.hits}, ms:${baseline.ms}} -> ` +
+          `{cells:${probes.cells}, hits:${probes.hits}, ms:${probes.ms}})`,
+      );
+    }
+  }
+  return issues;
+}
+
+export function assertProbesForMode(renderMode, probeSamples, label) {
+  const issues = validateProbesForMode(renderMode, probeSamples);
+  assert.equal(
+    issues.length,
+    0,
+    `${label}: invalid cityStats().probes:\n  ${issues.join('\n  ')}`,
+  );
+}
+
+export function validateVariantDiffs(shotDiffs, {baseline, variant, limits}) {
+  const activeLimits = limits ?? diffLimitsForVariant(variant, baseline);
   const issues = [];
   if (!shotDiffs.length) {
     issues.push('no shots compared');
@@ -549,44 +636,44 @@ export function validateVariantDiffs(shotDiffs, {baseline, variant, limits = DIF
     if (diff.maxDiff > maxDiff) maxDiff = diff.maxDiff;
     if (diff.changed2Ratio > maxChanged2Ratio) maxChanged2Ratio = diff.changed2Ratio;
 
-    if (diff.mae > limits.maxShotMae) {
-      issues.push(`${tag}: mae=${diff.mae.toFixed(2)} > ${limits.maxShotMae} (excessive divergence)`);
+    if (diff.mae > activeLimits.maxShotMae) {
+      issues.push(`${tag}: mae=${diff.mae.toFixed(2)} > ${activeLimits.maxShotMae} (excessive divergence)`);
     }
-    if (diff.rmse > limits.maxShotRmse) {
-      issues.push(`${tag}: rmse=${diff.rmse.toFixed(2)} > ${limits.maxShotRmse} (excessive divergence)`);
+    if (diff.rmse > activeLimits.maxShotRmse) {
+      issues.push(`${tag}: rmse=${diff.rmse.toFixed(2)} > ${activeLimits.maxShotRmse} (excessive divergence)`);
     }
-    if (diff.lumaCorr < limits.minShotLumaCorr) {
+    if (diff.lumaCorr < activeLimits.minShotLumaCorr) {
       issues.push(
-        `${tag}: lumaCorr=${diff.lumaCorr.toFixed(3)} < ${limits.minShotLumaCorr} (scene structure lost)`,
+        `${tag}: lumaCorr=${diff.lumaCorr.toFixed(3)} < ${activeLimits.minShotLumaCorr} (scene structure lost)`,
       );
     }
-    if (Math.abs(diff.meanLumaDelta) > limits.maxAbsLumaDelta) {
+    if (Math.abs(diff.meanLumaDelta) > activeLimits.maxAbsLumaDelta) {
       issues.push(
-        `${tag}: meanLumaDelta=${diff.meanLumaDelta.toFixed(2)} exceeds +/-${limits.maxAbsLumaDelta}`,
+        `${tag}: meanLumaDelta=${diff.meanLumaDelta.toFixed(2)} exceeds +/-${activeLimits.maxAbsLumaDelta}`,
       );
     }
   }
 
   if (variant !== baseline) {
     const meanMae = sumMae / shotDiffs.length;
-    if (maxShotMae < limits.minSuiteMaxShotMae) {
+    if (maxShotMae < activeLimits.minSuiteMaxShotMae) {
       issues.push(
-        `variant "${variant}" had no visible effect vs "${baseline}" (max shot mae=${maxShotMae.toFixed(3)} < ${limits.minSuiteMaxShotMae})`,
+        `variant "${variant}" had no visible effect vs "${baseline}" (max shot mae=${maxShotMae.toFixed(3)} < ${activeLimits.minSuiteMaxShotMae})`,
       );
     }
-    if (meanMae < limits.minSuiteMeanMae) {
+    if (activeLimits.minSuiteMeanMae > 0 && meanMae < activeLimits.minSuiteMeanMae) {
       issues.push(
-        `variant "${variant}" mean mae=${meanMae.toFixed(3)} < ${limits.minSuiteMeanMae} vs "${baseline}"`,
+        `variant "${variant}" mean mae=${meanMae.toFixed(3)} < ${activeLimits.minSuiteMeanMae} vs "${baseline}"`,
       );
     }
-    if (maxDiff < limits.minSuiteMaxDiff) {
+    if (maxDiff < activeLimits.minSuiteMaxDiff) {
       issues.push(
-        `variant "${variant}" max channel diff=${maxDiff} < ${limits.minSuiteMaxDiff} vs "${baseline}"`,
+        `variant "${variant}" max channel diff=${maxDiff} < ${activeLimits.minSuiteMaxDiff} vs "${baseline}"`,
       );
     }
-    if (maxChanged2Ratio < limits.minSuiteMaxChanged2Ratio) {
+    if (maxChanged2Ratio < activeLimits.minSuiteMaxChanged2Ratio) {
       issues.push(
-        `variant "${variant}" max changed(>2)=${(maxChanged2Ratio * 100).toFixed(2)}% < ${(limits.minSuiteMaxChanged2Ratio * 100).toFixed(2)}% vs "${baseline}"`,
+        `variant "${variant}" max changed(>2)=${(maxChanged2Ratio * 100).toFixed(2)}% < ${(activeLimits.minSuiteMaxChanged2Ratio * 100).toFixed(2)}% vs "${baseline}"`,
       );
     }
   }
@@ -608,6 +695,8 @@ const fmt = (n, digits = 2) => (Number.isFinite(n) ? n.toFixed(digits) : 'n/a');
 const fmtSigned = (n, digits = 2) =>
   Number.isFinite(n) ? `${n >= 0 ? '+' : ''}${n.toFixed(digits)}` : 'n/a';
 const fmtPct = (ratio) => (Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : 'n/a');
+const fmtProbes = (probes) =>
+  probes ? ` probes=${probes.hits}/${probes.cells}(${fmt(probes.ms)}ms)` : '';
 
 export function formatConsoleReport(report) {
   const lines = [];
@@ -623,7 +712,7 @@ export function formatConsoleReport(report) {
     lines.push(
       `Baseline [${base.renderMode}] renderMode=${base.reportedRenderMode ?? 'missing'} ` +
         `gpu-sync median=${fmt(base.timings.total.median)}ms (cpu=${fmt(base.timings.cpu.median)}ms wait=${fmt(base.timings.gpuWait.median)}ms p95=${fmt(base.timings.total.p95)}ms) ` +
-        `draws=${fmt(base.timings.drawCalls?.median, 0)} tri=${fmt(base.timings.triangles?.median, 0)}`,
+        `draws=${fmt(base.timings.drawCalls?.median, 0)} tri=${fmt(base.timings.triangles?.median, 0)}${fmtProbes(base.probes)}`,
     );
     for (const shot of base.shots) {
       const s = shot.imageStats;
@@ -642,7 +731,7 @@ export function formatConsoleReport(report) {
         `Variant  [${variant.renderMode}] renderMode=${variant.reportedRenderMode ?? 'missing'} ` +
           `gpu-sync median=${fmt(variant.timings.total.median)}ms ` +
           `(${fmtSigned(td?.deltaMs)}ms / ${fmtSigned(td?.deltaPct, 1)}%, cpu=${fmt(variant.timings.cpu.median)}ms wait=${fmt(variant.timings.gpuWait.median)}ms p95=${fmt(variant.timings.total.p95)}ms) ` +
-          `draws=${fmt(variant.timings.drawCalls?.median, 0)} tri=${fmt(variant.timings.triangles?.median, 0)}`,
+          `draws=${fmt(variant.timings.drawCalls?.median, 0)} tri=${fmt(variant.timings.triangles?.median, 0)}${fmtProbes(variant.probes)}`,
       );
       for (const shot of variant.shots) {
         const s = shot.imageStats;
