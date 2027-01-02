@@ -11,7 +11,8 @@ own their data and control flow.
 **Zero cost means zero avoidable abstraction overhead.** Integration,
 validation, contact searches and storage have real costs. Every public
 operation must say who pays them, how much storage it needs and what happens
-when it fails. This is an acceptance requirement awaiting measurement.
+when it fails. The [first measurements](../../bench/physics/README.md) cover the force and
+integration kernels. Whole-step costs are still open.
 
 ## Scope and dependency direction
 

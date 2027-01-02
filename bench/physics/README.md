@@ -5,14 +5,58 @@ than the same loop written by hand? This covers that part of
 [P4](../../specs/kern-physics/PLAN.md); [what is missing](#not-covered) is
 listed below.
 
-**In the recorded runs, the Go driver showed no clear overhead.** With the
-self-hosted compiler, `forces_into` took **1.7 to 2.3 times as long on
-wasm32** and about 10 to 18% longer on native when links were live. P4
-should not call these kernels zero-cost until that is fixed or accepted.
+## Current measurements
 
-**The timings are historical.** They come from two runs on a busy host and
-have not been repeated since. Read [provenance](#provenance) before quoting
-them.
+On Apple M4 Pro the self-hosted **native force loop still costs 8–18%
+more CPU time** than the checked handwritten loop for intact and sparsely
+broken models. The repeated run confirms the gap. On the largest intact
+grid the library retires about 12% more instructions. The Go driver stayed
+within 3% on these force workloads. Allocation-free does not imply equal
+execution time.
+
+The earlier 1.7–2.3× wasm32 slowdown did not recur. Both the force path
+and the control changed, including the new extreme-value fallback, so
+these ratios cannot isolate a single optimization. The largest self-hosted
+Wasm case has a wide spread. Treat the timing as workload-specific.
+
+Each cell gives median library/hand CPU time and the middle 50% of paired
+ratios over five processes with 20 alternating pairs each. Below 1 favors
+the library. All 44 checks passed before timing. The host was busy.
+
+| Target | Kernel | Model | Damage | Go driver | Self-hosted | Repeat self-hosted |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| native | forces | ring64 | intact | 0.980 (0.948–1.055) | 1.078 (1.074–1.099) | 1.079 (1.076–1.096) |
+| wasm32 | forces | ring64 | intact | 1.011 (0.976–1.042) | 0.727 (0.719–0.732) | 0.728 (0.717–0.737) |
+| native | forces | ring64 | sparse | 0.989 (0.984–1.000) | 1.100 (1.093–1.109) | 1.094 (1.090–1.101) |
+| wasm32 | forces | ring64 | sparse | 1.024 (1.019–1.029) | 0.735 (0.728–0.744) | 0.742 (0.725–0.755) |
+| native | forces | ring64 | all | 0.933 (0.924–1.006) | 0.999 (0.958–1.009) | 0.993 (0.947–1.034) |
+| wasm32 | forces | ring64 | all | 1.012 (0.998–1.074) | 1.000 (0.976–1.007) | 1.004 (0.997–1.019) |
+| native | points | ring64 | - | 1.002 (1.002–1.003) | 1.002 (1.002–1.003) | 1.003 (1.002–1.003) |
+| wasm32 | points | ring64 | - | 1.005 (0.931–1.050) | 0.957 (0.952–1.002) | 0.956 (0.953–0.977) |
+| native | forces | grid4096 | intact | 1.023 (1.005–1.038) | 1.147 (1.117–1.175) | 1.166 (1.118–1.202) |
+| wasm32 | forces | grid4096 | intact | 1.027 (1.024–1.030) | 0.702 (0.695–0.712) | 0.690 (0.687–0.697) |
+| native | forces | grid4096 | sparse | 0.976 (0.903–0.978) | 1.118 (1.088–1.198) | 1.141 (1.117–1.143) |
+| wasm32 | forces | grid4096 | sparse | 1.019 (1.003–1.023) | 0.712 (0.693–0.728) | 0.703 (0.693–0.719) |
+| native | forces | grid4096 | all | 1.001 (0.927–1.070) | 1.001 (0.986–1.101) | 1.000 (0.966–1.072) |
+| wasm32 | forces | grid4096 | all | 1.005 (1.003–1.023) | 0.998 (0.995–1.007) | 0.995 (0.921–1.002) |
+| native | points | grid4096 | - | 1.006 (1.005–1.009) | 1.009 (1.005–1.011) | 1.005 (1.002–1.008) |
+| wasm32 | points | grid4096 | - | 1.002 (0.990–1.013) | 0.999 (0.986–1.010) | 1.001 (0.995–1.008) |
+| native | forces | grid65536 | intact | 1.030 (1.006–1.045) | 1.183 (1.177–1.203) | 1.179 (1.167–1.204) |
+| wasm32 | forces | grid65536 | intact | 1.027 (0.992–1.034) | 1.012 (0.692–1.041) | 1.055 (1.038–1.073) |
+| native | forces | grid65536 | sparse | 0.988 (0.965–1.015) | 1.152 (1.104–1.184) | 1.129 (1.119–1.131) |
+| wasm32 | forces | grid65536 | sparse | 1.018 (1.016–1.021) | 1.029 (0.997–1.045) | 1.039 (1.019–1.053) |
+| native | forces | grid65536 | all | 1.000 (0.994–1.075) | 0.946 (0.803–1.001) | 0.994 (0.862–1.000) |
+| wasm32 | forces | grid65536 | all | 1.006 (0.998–1.015) | 1.003 (0.982–1.021) | 1.000 (0.979–1.017) |
+| native | points | grid65536 | - | 1.018 (1.013–1.031) | 1.018 (1.012–1.025) | 1.017 (1.012–1.026) |
+| wasm32 | points | grid65536 | - | 1.000 (0.994–1.006) | 0.992 (0.985–0.999) | 0.995 (0.989–1.008) |
+
+Raw samples and source hashes for the [Go driver](after-go.json),
+[self-hosted compiler](after-self.json) and [repeat](again-self.json)
+are from benchmark revision `71dea16d`. The Go driver reported that
+revision with a dirty suffix. The measured source paths were clean at
+run time. The self-hosted compiler was rebuilt from archived `b4722b85`
+and read the same library through `KERN_ROOT`. Both runs used release
+optimization. The earlier baseline below remains for comparison.
 
 ## Run it
 

@@ -2,8 +2,12 @@
 
 [Design contract](SPEC.md) · [Reference experiment](probe/README.md)
 
-**Status** — proposal with a reproduced numerical experiment. No production
-physics modules have shipped as part of this proposal.
+**Status** — the [spring and connectivity APIs](../../docs/physics.md),
+[headless models and interactive viewer](../../examples/physics-lab/README.md)
+are implemented. The [cost study](../../bench/physics/README.md) covers
+forces and integration. P4 remains open for whole-step comparisons,
+damage, events, graph costs and peak storage measurements. Treat zero
+overhead as a goal until those checks pass.
 
 The first milestone is a headless fracture library used by two independent
 models and one optional viewer. The next milestone is rigid collision and
