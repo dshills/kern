@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dshills/kern/compiler/check"
 	"github.com/dshills/kern/compiler/ir"
+	"github.com/dshills/kern/compiler/lexer"
 	"github.com/dshills/kern/compiler/lower"
 	"github.com/dshills/kern/compiler/opt"
 	"github.com/dshills/kern/compiler/resolve"
@@ -59,8 +61,57 @@ func runBoth(t *testing.T, what, file string, mod *ir.Module, hooks bool) {
 	}
 }
 
+// computeStd lists the library modules that only compute, and import only
+// each other. A module missing from it costs time, never isolation.
+var computeStd = func() map[string]bool {
+	pure := map[string]bool{}
+	for _, name := range strings.Fields(`
+	animation ascii atlas base64 bigint bits bitset bvh bytes calendar
+	checksum cli collections color compress csv cull decimal deque
+	dynamics edges extrude fmt fracture frustum geometry glob graph hex
+	histogram icosphere ik isosurface json linalg lines lod map mass math mesh
+	motion noise occlusion pack path png pose ppm projectshadow refine
+	regex revolve ring scene sdf search section set skeleton sort spatial
+	spline stats str sweep texture toml triangulate unicode units url
+	utf8 uuid varint wav yaml zip
+	`) {
+		pure[name] = true
+	}
+	return pure
+}()
+
+// computeOnly reports whether a fixture touches nothing an interpreter
+// shares with its process: descriptors, children, signals, standard input
+// and the clock are all reached through a library module outside
+// computeStd. Programs that spawn threads are left out as well, so that
+// load from a sibling cannot change how they are scheduled.
+func computeOnly(src []byte) bool {
+	tokens, errs := lexer.Lex(src)
+	if len(errs) != 0 {
+		return false
+	}
+	for i, token := range tokens {
+		if token.Kind == lexer.KwExtern || token.Text == "spawn" {
+			return false
+		}
+		if token.Kind != lexer.KwImport {
+			continue
+		}
+		if i+1 >= len(tokens) || tokens[i+1].Kind != lexer.String {
+			return false
+		}
+		name, std := strings.CutPrefix(tokens[i+1].Text, "std/")
+		if !std || !computeStd[name] {
+			return false
+		}
+	}
+	return true
+}
+
 // TestCompiledMatchesGenericFixtures runs every run and trap fixture both
-// ways, in both configurations.
+// ways, in both configurations. Fixtures that only compute run beside each
+// other, within the limit of go test -parallel, once the others have
+// finished one at a time.
 func TestCompiledMatchesGenericFixtures(t *testing.T) {
 	var paths []string
 	for _, dir := range []string{"run", "trap"} {
@@ -73,32 +124,44 @@ func TestCompiledMatchesGenericFixtures(t *testing.T) {
 	if len(paths) < 100 {
 		t.Fatalf("found %d fixtures", len(paths))
 	}
-	ran := 0
+	var ran, finished atomic.Int64
+	// Cleanup runs after the parallel subtests. A -run filter that selects
+	// some fixtures only must not fail the count.
+	t.Cleanup(func() {
+		t.Logf("%d fixture runs", ran.Load())
+		if finished.Load() == int64(len(paths)) && ran.Load() < 150 {
+			t.Errorf("only %d fixture runs", ran.Load())
+		}
+	})
 	for _, path := range paths {
-		f, err := source.Load(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		text := string(f.Bytes)
-		if strings.Contains(text, "//! native-only") || strings.Contains(text, "//! env: freestanding") || strings.Contains(text, "//! c-file") {
-			continue
-		}
-		hooks := strings.Contains(text, "//! test-hooks")
-		for _, level := range []string{"debug", "release"} {
-			if hooks && level == "release" {
-				continue // test hooks are a debug-build facility
+		name := filepath.Base(filepath.Dir(path)) + "/" + filepath.Base(path)
+		t.Run(name, func(t *testing.T) {
+			defer finished.Add(1)
+			f, err := source.Load(path)
+			if err != nil {
+				t.Fatal(err)
 			}
-			mod, why := lowerFor([]*source.File{f}, level)
-			if mod == nil || mod.Entry == "" {
-				_ = why // fixtures that do not lower here are covered elsewhere
-				continue
+			text := string(f.Bytes)
+			if strings.Contains(text, "//! native-only") || strings.Contains(text, "//! env: freestanding") || strings.Contains(text, "//! c-file") {
+				return
 			}
-			runBoth(t, filepath.Base(path)+" "+level, path, mod, hooks)
-			ran++
-		}
-	}
-	if ran < 150 {
-		t.Fatalf("only %d fixture runs", ran)
+			if computeOnly(f.Bytes) {
+				t.Parallel()
+			}
+			hooks := strings.Contains(text, "//! test-hooks")
+			for _, level := range []string{"debug", "release"} {
+				if hooks && level == "release" {
+					continue // test hooks are a debug-build facility
+				}
+				mod, why := lowerFor([]*source.File{f}, level)
+				if mod == nil || mod.Entry == "" {
+					_ = why // fixtures that do not lower here are covered elsewhere
+					continue
+				}
+				runBoth(t, filepath.Base(path)+" "+level, path, mod, hooks)
+				ran.Add(1)
+			}
+		})
 	}
 }
 
