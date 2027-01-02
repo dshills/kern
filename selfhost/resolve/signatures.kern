@@ -6,7 +6,7 @@ impl Typing {
     // Function types can accept accesses. Only the element or argument
     // itself must be a value.
     func check_element(view self, f: view[Unit], n: usize, ty: usize, errors: edit[Diagnostics]) {
-        if self.access_result(ty) || self.shape(ty).tag == SLICE {
+        if self.access_result(ty) {
             f.error(n, "ACC_ESCAPE_STORE", "an access or unsized slice cannot be used as an element or type argument", errors)
         }
     }
@@ -26,10 +26,13 @@ impl Typing {
             return self.function_type(f, a, f.ast.child(n, 1usize), f.ast.flagged(n, syntax.F_VIEW), errors)
         }
         if k == syntax.N_ARRAY || k == syntax.N_RAWPTR || k == syntax.N_SLICE || k == syntax.N_ACCESS {
+            // view[[]T] and edit[[]T] borrow the slice directly.
+            borrowed := k == syntax.N_ACCESS && !f.ast.flagged(n, syntax.F_SEQ) && f.ast.kind(a) == syntax.N_SLICE
+            if borrowed { a = f.ast.child(a, 0usize) }
             elem := self.read_type(f, a, errors)
-            // A non-sequence access can borrow a slice as view[[]T].
-            if k != syntax.N_ACCESS || f.ast.flagged(n, syntax.F_SEQ) || f.ast.kind(a) != syntax.N_SLICE {
-                self.check_element(f, a, elem, errors)
+            self.check_element(f, a, elem, errors)
+            if k == syntax.N_SLICE {
+                f.error(n, "ACC_ESCAPE_STORE", "an unsized slice requires a borrow; use view[]T or edit[]T", errors)
             }
             if k == syntax.N_ARRAY {
                 count := f.ast.number(n)
@@ -48,7 +51,7 @@ impl Typing {
                 return self.intern(ARRAY, usize(count), elem, 0usize)
             }
             if k == syntax.N_RAWPTR { return self.intern(PTR, 0usize, elem, 0usize) }
-            if k == syntax.N_SLICE || f.ast.flagged(n, syntax.F_SEQ) {
+            if borrowed || k == syntax.N_SLICE || f.ast.flagged(n, syntax.F_SEQ) {
                 elem = self.intern(SLICE, 0usize, elem, 0usize)
                 if k == syntax.N_SLICE { return elem }
             }

@@ -81,8 +81,7 @@ func (s *scope) child() *scope {
 // function values that take accesses as parameters.
 func (r *resolver) resolveElement(m *Module, file string, sc *scope, t ast.TypeExpr) Type {
 	elem := r.resolveType(m, file, sc, t)
-	switch elem.(type) {
-	case *Access, *Slice:
+	if _, ok := elem.(*Access); ok {
 		r.errorf("ACC_ESCAPE_STORE", file, t.Span(), "an access or unsized slice cannot be used as an element or type argument")
 	}
 	return elem
@@ -105,11 +104,12 @@ func (r *resolver) resolveType(m *Module, file string, sc *scope, t ast.TypeExpr
 		}
 		return &Array{Len: t.Len, Elem: elem}
 	case *ast.SliceType:
+		r.errorf("ACC_ESCAPE_STORE", file, t.Span(), "an unsized slice requires a borrow; use view[]T or edit[]T")
 		return &Slice{Elem: r.resolveElement(m, file, sc, t.Elem)}
 	case *ast.AccessType:
 		// view[[]T] and edit[[]T] can borrow a slice directly.
-		if _, ok := t.Elem.(*ast.SliceType); ok && !t.Seq {
-			return &Access{Edit: t.Edit, Elem: r.resolveType(m, file, sc, t.Elem)}
+		if slice, ok := t.Elem.(*ast.SliceType); ok && !t.Seq {
+			return &Access{Edit: t.Edit, Elem: &Slice{Elem: r.resolveElement(m, file, sc, slice.Elem)}}
 		}
 		return &Access{Edit: t.Edit, Seq: t.Seq, Elem: r.resolveElement(m, file, sc, t.Elem)}
 	case *ast.RawPtrType:

@@ -13,6 +13,10 @@ func TestSelfhostAccessArguments(t *testing.T) {
 	for _, tc := range []struct{ name, body, invalid string }{
 		{"view slice", "func main() { v := Vec[view[]u8].new(); print_u64(u64(v.len())) }", "view[]u8"},
 		{"edit slice", "func main() { v := Vec[edit[]u8].new() }", "edit[]u8"},
+		{"slice parameter", "func compose(arena: []u8) -> u8 { return arena[0usize] }", "[]u8"},
+		{"slice result", "func make() -> []u8 { while true {} }", "[]u8"},
+		{"slice field", "struct Item { bytes: []u8 }", "[]u8"},
+		{"slice callback", "func apply(cb: func([]u8) -> u64) {}", "[]u8"},
 		{"unsized", "func main() { v := Vec[[]u8].new() }", "[]u8"},
 		{"nested", "func main() { v := Vec[Option[edit[u64]]].new() }", "edit[u64]"},
 		{"field", "struct Item { list: Vec[view[u8]] }", "view[u8]"},
