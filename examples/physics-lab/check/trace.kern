@@ -3,7 +3,7 @@ import "std/geometry"
 import "std/math"
 
 // One evaluation per call. Output is independent of native struct layout.
-// Each sample holds 8 summary scalars and 7 scalars per node in the ring.
+// Each sample holds 9 summary scalars and 7 scalars per node in the ring.
 extern "C" func measure(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, is_panel: u32) -> usize {
     if is_panel > 1u32 { return 0usize }
     return trace_into(dst, capacity, steps, strength, is_panel)
@@ -12,11 +12,11 @@ extern "C" func measure(dst: RawPtr[f64], capacity: usize, steps: usize, strengt
 contract { requires "dst addresses capacity writable aligned doubles" }
 func trace_into(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, is_panel: u32) -> usize {
     if steps == 0usize || steps > 12800usize || !math.is_finite(strength) || strength < 0.0f64 { return 0usize }
-    var stride: usize = 456usize
+    var stride: usize = 457usize
     var s: Simulation = zero()
     if is_panel == 1u32 {
         panel(s, strength, steps)
-        stride = 8usize
+        stride = 9usize
     } else {
         ring(s, strength, steps)
     }
@@ -42,7 +42,7 @@ func trace_into(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, 
                     momentum = momentum.add(v.scale(s.mass[i]))
                     if is_panel == 0u32 {
                         p := s.banks[s.active].p[i]
-                        off := at + 8usize + 7usize * i
+                        off := at + 9usize + 7usize * i
                         data[off] = p.x
                         data[off + 1usize] = p.y
                         data[off + 2usize] = p.z
@@ -61,6 +61,7 @@ func trace_into(dst: RawPtr[f64], capacity: usize, steps: usize, strength: f64, 
                 data[at + 5usize] = s.largest
                 data[at + 6usize] = momentum.x - s.reaction.x
                 data[at + 7usize] = momentum.y - s.reaction.y
+                data[at + 8usize] = momentum.z - s.reaction.z
             }
         }
     }
