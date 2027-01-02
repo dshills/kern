@@ -44,12 +44,16 @@ func check_wasm_frame(narrow: bool) {
     fn.slot(1usize, U64)
     dst := fn.slot(2usize, Aggregate)
     record := fn.slot(3usize, Aggregate + 1usize)
+    snapshot := fn.slot(4usize, Aggregate + 1usize)
     entry := fn.label()
     fn.start(entry, at)
     bytes := fn.emit(Op(Zero, Aggregate, 0usize, 0usize, 0usize, at))
     fn.effect(Store, dst, bytes, 0usize, at)
     empty := fn.emit(Op(Zero, Aggregate + 1usize, 0usize, 0usize, 0usize, at))
     fn.effect(Store, record, empty, 0usize, at)
+    addr := fn.emit(Op(SlotAddr, Aggregate + 1usize, record, 0usize, 0usize, at))
+    value := fn.emit(Op(Read, Aggregate + 1usize, addr, 0usize, 0usize, at))
+    fn.effect(Store, snapshot, value, 0usize, at)
     fn.effect(Return, 0usize, 0usize, 0usize, at)
     p.Funcs.push(fn)
     p.Entry = p.Funcs.len()
@@ -70,6 +74,12 @@ func check_wasm_frame(narrow: bool) {
         expect(llvm_position(text, "@kern_sysalloc") == n)
         expect(llvm_position(text, "@drop.") == n)
         expect(llvm_position(text, "freeze") == n)
+        expect(llvm_position(text, "load %t13,") == n)
+        if narrow {
+            expect(llvm_position(text, "call void @llvm.memmove.p0.p0.i32(ptr %s3, ptr %v") < n)
+        } else {
+            expect(llvm_position(text, "call void @llvm.memmove.p0.p0.i64(ptr %s3, ptr %v") < n)
+        }
         expect((llvm_position(text, "\"warn-stack-size\"=\"2147483647\"") < n) == narrow)
         if narrow {
             expect(llvm_position(text, "@llvm.memset.p0.i32(ptr %s1, i8 0, i32 131072, i1 false)") < n)
@@ -207,4 +217,23 @@ func test_llvm_wasm_library_site() {
             expect(llvm_position(text, "@f.3") == n)
         }
     }
+}
+
+func test_wasm_copy_preserves_snapshot() {
+    layouts := Vec[Layout].new()
+    array := NewLayout(Fixed, "bytes", 1024usize, false)
+    array.Fields.push(Byte)
+    array.ABI = array.measure(layouts)
+    layouts.push(array)
+    fn := NewFunction(str.String.from("demo.snapshot"), 0usize, Void, 1usize)
+    src := fn.slot(1usize, Aggregate)
+    dst := fn.slot(2usize, Aggregate)
+    at := zero[Span]()
+    entry := fn.label()
+    fn.start(entry, at)
+    value := fn.emit(Op(Load, Aggregate, src, 0usize, 0usize, at))
+    fn.effect(Store, dst, value, 0usize, at)
+    expect(fn.wasm_copies(layouts).as_view()[value])
+    fn.effect(Store, src, value, 0usize, at)
+    expect(!fn.wasm_copies(layouts).as_view()[value])
 }

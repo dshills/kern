@@ -116,6 +116,43 @@ impl Function {
         return false
     }
 
+    func bulk_uses(view self, uses: edit[Vec[usize]], users: edit[Vec[usize]]) -> bool {
+        uses.resize(self.code.len(), 0usize)
+        users.resize(self.code.len(), 0usize)
+        for i in 0usize..self.code.len() {
+            s := self.code.as_view()[i]
+            mask := result_fields(s.op)
+            if mask == 8usize { return false }
+            if (mask & 1usize) != 0usize { bulk_use(uses, users, s.x, i) }
+            if (mask & 2usize) != 0usize { bulk_use(uses, users, s.y, i) }
+            if (mask & 4usize) != 0usize { bulk_use(uses, users, s.z, i) }
+            args := arg_range(s)
+            for j in 0usize..args[1usize] { bulk_use(uses, users, self.Args.as_view()[args[0usize] + j], i) }
+        }
+        return true
+    }
+
+    // Keep the Wasm ABI unchanged. A large read immediately consumed by
+    // a single local store can copy at the store without delaying a read
+    // across a mutation. LLVM otherwise scalarizes even nested arrays.
+    func wasm_copies(view self, layouts: view[Vec[Layout]]) -> Vec[bool] {
+        held := Vec[bool].new()
+        uses := Vec[usize].new()
+        users := Vec[usize].new()
+        for i in 1usize..self.code.len() {
+            dst := self.code.as_view()[i]
+            if dst.op != Store || dst.y != i - 1usize { continue }
+            src := self.code.as_view()[dst.y]
+            if (src.op != Read && src.op != Load) || !bulky(layouts, src.ty) { continue }
+            if uses.len() == 0usize {
+                if !self.bulk_uses(uses, users) { return held }
+                held.resize(self.code.len(), false)
+            }
+            if uses.as_view()[dst.y] == 1usize { held.as_edit()[dst.y] = true }
+        }
+        return held
+    }
+
     // Find large values with a single use that can take them from memory.
     // Emit nothing at the definition of such a value. Its user writes it
     // straight into the destination with bulk_into.
@@ -125,18 +162,7 @@ impl Function {
         found := false
         for s in self.code.as_view() { if bulk_copy_type(layouts, s.ty, optimized) { found = true; break } }
         if !found { return held }
-        uses.resize(self.code.len(), 0usize)
-        users.resize(self.code.len(), 0usize)
-        for i in 0usize..self.code.len() {
-            s := self.code.as_view()[i]
-            mask := result_fields(s.op)
-            if mask == 8usize { return held }
-            if (mask & 1usize) != 0usize { bulk_use(uses, users, s.x, i) }
-            if (mask & 2usize) != 0usize { bulk_use(uses, users, s.y, i) }
-            if (mask & 4usize) != 0usize { bulk_use(uses, users, s.z, i) }
-            args := arg_range(s)
-            for j in 0usize..args[1usize] { bulk_use(uses, users, self.Args.as_view()[args[0usize] + j], i) }
-        }
+        if !self.bulk_uses(uses, users) { return held }
         // failed_outputs also reads the tag of a forwarded Result to
         // decide whether to destroy initialized owning outputs.
         inspect_result := false
