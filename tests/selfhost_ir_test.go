@@ -349,6 +349,7 @@ func main() { unsafe { asm(("nop\nnop")) } }
 		if log, err := exec.Command("clang", "-c", "-fno-omit-frame-pointer", "../runtime/hosted/src/kern_rt.c", "-o", obj).CombinedOutput(); err != nil {
 			t.Fatalf("hosted runtime: %v: %s", err, log)
 		}
+		slots := newIRSlots(t)
 		t.Run("unsigned addition", func(t *testing.T) {
 			for _, width := range []int{8, 16, 32, 64} {
 				t.Run(fmt.Sprint(width), func(t *testing.T) {
@@ -564,9 +565,14 @@ __attribute__((constructor)) static void arm(void) { kern_test_fail_next_alloc()
 						// Exercise native manifest discovery, including imported files.
 						files = nil
 					}
-					fixture, _, err := readFixture(headerPath)
+					fixture, all, err := readFixture(headerPath)
 					if err != nil {
 						t.Fatal(err)
+					}
+					// Each fixture owns its directory and only reads the shared
+					// runtime objects. Those that touch the host stay serial.
+					if group == "run" && hermeticFiles(all) {
+						slots.parallel(t)
 					}
 					h := parseHeader(t, fixture)
 					runtimeObj := obj
@@ -2344,6 +2350,9 @@ func main() {
 			{"skipped trap", "func fail() -> bool { trap() }\nfunc main() { print_bool(false && fail()); print_bool(true || fail()) }", "trap explicit"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				if hermeticSource([]byte(tc.src)) {
+					slots.parallel(t)
+				}
 				dir := t.TempDir()
 				path := filepath.Join(dir, "main.kern")
 				write(t, path, "module demo\n"+tc.src+"\n")
