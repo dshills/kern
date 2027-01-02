@@ -19,6 +19,7 @@ import "std/geometry"
 import "std/io"
 import "std/linalg"
 import "std/scene"
+import "std/str"
 import "std/sweep"
 
 const filler: u8 = 165u8  // as in mesh.mjs
@@ -50,7 +51,7 @@ impl Block {
     contract { requires "both blocks hold as many initialized bytes as their sizes" }
     func equal(view self, other: Block) -> bool {
         unsafe {
-            with a := ptr_view_seq(self.base, self.size) { with b := ptr_view_seq(other.base, other.size) { return a == b } }
+            with a := ptr_view_seq(self.base, self.size) { with b := ptr_view_seq(other.base, other.size) { return str.equal(a, b) } }
         }
     }
 }

@@ -93,7 +93,46 @@ class Report(unittest.TestCase):
         self.assertIn(f"{report['module_bytes']:,} bytes", readme)
 
 
+# Takes the place of native.kern's main, to try its Block.equal.
+EQUAL_MAIN = """
+contract { requires "nothing" }
+func main() -> i32 {
+    unsafe {
+        a := Block.new(13usize)
+        b := Block.new(13usize)
+        if !a.equal(b) { return 1i32 }
+        for i in 0usize..13usize {
+            ptr_store(ptr_offset(b.base, isize(i)), 0u8)
+            if a.equal(b) || b.equal(a) { return 2i32 }
+            ptr_store(ptr_offset(b.base, isize(i)), filler)
+            if !a.equal(b) { return 3i32 }
+        }
+        if a.equal(Block.new(12usize)) { return 4i32 }
+    }
+    print_str("done")
+    println()
+    return 0i32
+}
+"""
+
+
 class Programs(unittest.TestCase):
+    def test_block_equal(self):
+        """Equal bytes in two blocks are equal, and any other byte or size is not."""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            wasm.prepare(work, None)
+            native = work / "source/native.kern"
+            source, main = native.read_text(), "\nfunc main() -> i32 {"
+            self.assertEqual(source.count(main), 1)
+            native.write_text(source.replace(main, "\nfunc native_main() -> i32 {") + EQUAL_MAIN)
+            for opt in ("debug", "release"):
+                with self.subTest(opt):
+                    program = work / ("equal-" + opt)
+                    wasm.block.call([work / "kern", "build", "--opt=" + opt, "-o", program, "native.kern", "mesh.kern", "sweeping.kern"],
+                                    native.parent)
+                    self.assertEqual(wasm.block.call([program]), "done\n")
+
     def test_small_run(self):
         """The real programs agree, and a changed output is noticed."""
         with tempfile.TemporaryDirectory() as tmp:
