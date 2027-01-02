@@ -1,0 +1,69 @@
+// Directional indirect irradiance for a vertical surface at street level.
+// The surroundings are eight 45 degree sectors, each open sky above at most
+// one wall. Only the upper hemisphere counts. All values are relative to an
+// unobstructed wall under a uniform white sky, which is 1. Every export is
+// pure and takes numbers only.
+module irradiance
+import "std/math"
+
+const half_pi: f64 = 1.570796326794896619231f64
+const quarter_pi: f64 = 0.785398163397448309616f64
+const two_over_pi: f64 = 0.636619772367581343076f64
+const tan_eighth_pi: f64 = 0.414213562373095048802f64
+
+// Arctangent for x >= 0. The series sees |y| <= tan(pi/8).
+func atan_f64(x: f64) -> f64 {
+    y := x
+    if x > 1.0f64 { y = 1.0f64 / x }
+    base := 0.0f64
+    if y > tan_eighth_pi {
+        y = (y - 1.0f64) / (y + 1.0f64)
+        base = quarter_pi
+    }
+    y2 := y * y
+    series := 0.0f64
+    for i in 0i32..11i32 {
+        series = 1.0f64 / f64(21i32 - 2i32 * i) - y2 * series
+    }
+    angle := base + y * series
+    if x > 1.0f64 { return half_pi - angle }
+    return angle
+}
+
+// Cosine-weighted share of a sector that a wall covers, from the horizon to
+// elevation a = atan(rise / distance): the integral of cos^2 over [0, a]
+// divided by that over [0, pi/2]. A distance of zero means no hit.
+extern "C" func irradiance_wall_share(distance: f64, rise: f64) -> f64 {
+    if !(distance > 0.0f64) || !math.is_finite(distance) { return 0.0f64 }
+    if !(rise > 0.0f64) || !math.is_finite(rise) { return 0.0f64 }
+    t := rise / distance
+    if t > 100000000.0f64 { return 1.0f64 }
+    return two_over_pi * (atan_f64(t) + t / (1.0f64 + t * t))
+}
+
+// Cosine weight of the sector `offset` steps of 45 degrees from the normal:
+// the integral of max(cos, 0) over the sector, halved. The eight sum to 1.
+extern "C" func irradiance_weight(offset: i32) -> f64 {
+    m := offset % 8i32
+    if m < 0i32 { m = m + 8i32 }
+    if m == 0i32 { return 0.382683432365089771728f64 }
+    if m == 1i32 || m == 7i32 { return 0.270598050073098492200f64 }
+    if m == 2i32 || m == 6i32 { return 0.038060233744356621936f64 }
+    return 0.0f64
+}
+
+// Brightness of a wall of albedo 1 relative to the sky. `facing` is the
+// cosine between the wall's normal and the sun. Negative or NaN is shade,
+// lit only by the sky; `sunlight` is what the sun adds head-on.
+extern "C" func irradiance_wall_light(facing: f64, skylight: f64, sunlight: f64) -> f64 {
+    lit := 0.0f64
+    if facing > 0.0f64 { lit = math.min(facing, 1.0f64) }
+    return skylight + lit * sunlight
+}
+
+// One channel of one sector: sky above the wall, bounced light below.
+extern "C" func irradiance_sector(share: f64, albedo: f64, light: f64) -> f64 {
+    a := 0.0f64
+    if albedo > 0.0f64 { a = math.min(albedo, 1.0f64) }
+    return 1.0f64 - share + share * a * light
+}
