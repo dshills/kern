@@ -22,6 +22,10 @@
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size. A list of shadows has a map for each.
 //
+// A frame with photo:{gain,environment} adds HDR environment light and a
+// photographic output curve. See photo.mjs. The environment textures live
+// until a frame has none or another environment object.
+//
 // For transactional publication await prepare(frame), commit the CPU revision,
 // then await ticket.submit(). Call ticket.discard() instead on stale work.
 // One outstanding ticket. Only draw, submit and device failures are terminal.
@@ -29,6 +33,8 @@
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
 import {wgslShadow, wgslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, wgslTone} from './tone.mjs';
+import {wgslPhoto, wgslSky, photoMode} from './photo.mjs';
+import {LAYERS, filterEnvironment} from './photo-environment.mjs';
 
 const MAX_SUNS = 4, SAMPLES = 4, DEPTH = 'depth24plus', MAP = 'depth32float';
 const STRIDES = [6,8,12]; // f32 components per vertex in scene opcodes 2, 13 and 14
@@ -61,13 +67,13 @@ fn blend(joints: vec4u, weights: vec4f, v: vec4f) -> vec3f {
 }
 `;
 const point = skin => skin ? 'vec4f(blend(joints,weights,vec4f(position,1)),1)' : 'mat4x4f(i0,i1,i2,i3)*vec4f(position,1)';
-const code = (pbr, shadow, tone, open, skin) => `
+const code = (pbr, shadow, tone, open, skin, photo) => `
 ${skin ? deform(shadow ? 3 : 1) : ''}
 struct Frame {
   viewProjection: mat4x4f,
   ambient: vec3f,
   toSun: array<vec4f,${MAX_SUNS}>,
-  sun: array<vec4f,${MAX_SUNS}>,${pbr ? '\n  eye: vec3f,' : ''}
+  sun: array<vec4f,${MAX_SUNS}>,${pbr ? '\n  eye: vec3f,' : ''}${photo ? ' gain: f32,' : ''}
 }
 struct Node { world: mat4x4f, worldNormal: mat3x3f, albedo: vec3f${pbr ? ', metalness: f32, roughness: f32' : ''} }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -88,9 +94,9 @@ ${skin ? `  var direction = blend(joints,weights,vec4f(normal,0));
   let p = node.world*(${point(skin)});
   return Varyings(frame.viewProjection*p,node.worldNormal*n${pbr ? ',frame.eye-p.xyz' : ''}${each(shadow,k => `,(shadow${k}.toLight*p).xyz`)}${open ? ',vertexOpenness' : ''});
 }
-${open ? 'var<private> openness: f32;\n' : ''}${several(shadow) ? wgslShadows(shadow) : shadow ? wgslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? wgslTone : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
+${open ? 'var<private> openness: f32;\n' : ''}${several(shadow) ? wgslShadows(shadow) : shadow ? wgslShadow(shadow === 'soft') : ''}${photo === 'sky' ? wgslSky : ''}${pbr ? pbrLight(shadow,open,photo === 'sky') : ''}${tone ? wgslTone : ''}${photo ? wgslPhoto : ''}@fragment fn fragment(in: Varyings) -> @location(0) vec4f {
 ${several(shadow) ? '  look(in);\n' : shadow ? '  visibility = seen(in.inLight);\n' : ''}${open ? '  openness = in.openness;\n' : ''}  let n = normalize(in.normal);
-${pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = ${ambientLight(open)};
+${photo ? '  let c = expose(shade(n,normalize(in.toEye/largest(in.toEye))));' : pbr ? `  let c = ${limit('shade(n,normalize(in.toEye/largest(in.toEye)))',tone)};` : `  var light = ${ambientLight(open)};
   for (var i = 0; i < ${MAX_SUNS}; i++) { light += ${shadow ? 'lit(i)' : 'frame.sun[i].xyz'}*max(dot(n,frame.toSun[i].xyz),0); }
   let c = ${limit('node.albedo*light',tone)};`}
   return vec4f(mix(12.92*c,1.055*pow(c,vec3f(1/2.4))-.055,step(vec3f(.0031308),c)),1);
@@ -110,7 +116,7 @@ struct Shadow { toLight: mat4x4f, settings: vec4f }
 
 // Keep in step with the GLSL in webgl2.mjs. The lights are irradiance over pi,
 // so the pi in the GGX distribution and in the diffuse term cancels.
-const pbrLight = (shadow, open) => `
+const pbrLight = (shadow, open, sky) => `
 // Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
 fn bounce(c: f32, r: f32) -> vec2f {
   let s = c/(c+1.2*r*r+.002);
@@ -134,7 +140,10 @@ fn shade(n: vec3f, v: vec3f) -> vec3f {
   let diffuse = node.albedo*(1-node.metalness)*(1-reflectance(vec3f(.04),e).x);
   // Ambient light is uniform, so its reflection needs no direction.
   var light = ${ambientLight(open)}*(diffuse+mirror);
-  for (var i = 0; i < ${MAX_SUNS}; i++) {
+${sky ? `  // A rough lobe leans toward the normal, since none of it is below the surface.
+  let once = f0*e.x+(1-f0)*e.y;
+  light += ${open ? 'clamp(openness,0,1)*' : ''}(skyFill(n)*(diffuse+mirror-once)+skyMirror(mix(reflect(-v,n),n,a2),r)*once);
+` : ''}  for (var i = 0; i < ${MAX_SUNS}; i++) {
     let l = frame.toSun[i].xyz;
     let nl = min(dot(n,l),1);
     if (nl <= 0) { continue; }
@@ -165,7 +174,7 @@ export async function createRenderer(canvas, {profile} = {}) {
   // compared by content too.
   const caches = ['vertices','indices','instances','joints','weights','palettes','shaded','layouts'];
   function snapshot(base) {
-    const state = {maps:base?.maps ?? [],caster:base?.caster};
+    const state = {maps:base?.maps ?? [],caster:base?.caster,lens:base?.lens,sky:base?.sky};
     for (const name of caches) state[name] = new Map(base?.[name]);
     return state;
   }
@@ -264,18 +273,20 @@ export async function createRenderer(canvas, {profile} = {}) {
     live.shaded.set('diffuse,false,false,false',diffuse);
 
     // The first frame that needs a shader compiles it.
-    function pipelinesFor(state, {shading = 'diffuse', shadow, toneMapping = 'none', openness}, skin = false) {
+    function pipelinesFor(state, {shading = 'diffuse', shadow, toneMapping = 'none', openness, photo}, skin = false) {
       const {shaded,caster} = state;
       if (shading !== 'diffuse' && shading !== 'pbr') throw Error('Unknown direct shading '+shading);
       if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
+      const mode = photoMode({photo,shading,toneMapping});
       const tone = toneMapping !== 'none', filter = shadowFilter(shadow);
-      const open = !!openness, key = [shading,filter,tone,open].join()+(skin ? ',skin' : '');
+      const open = !!openness, key = [shading,filter,tone,open].join()+(skin ? ',skin' : '')+(mode && ','+mode);
       if (!shaded.has(key)) {
         // Geometry without texture coordinates looks the same in both frames.
-        const plain = open ? pipelinesFor(state,{shading,shadow,toneMapping},skin) : new Map();
-        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open,skin)});
+        const plain = open ? pipelinesFor(state,{shading,shadow,toneMapping,photo},skin) : new Map();
+        const module = device.createShaderModule({code:code(shading === 'pbr',filter,tone,open,skin,mode)});
         const reads = shadow && caster.reads(state.layouts,shadowList(shadow).length);
-        const colorLayout = skin ? withPalette(reads ? [layout,reads.settings,reads.read] : [layout])
+        const colorLayout = mode === 'sky' ? device.createPipelineLayout({bindGroupLayouts:
+          [state.lens.layout,...reads ? [reads.settings,reads.read] : [],...skin ? [paletteLayout] : []]}) : skin ? withPalette(reads ? [layout,reads.settings,reads.read] : [layout])
           : reads ? reads.colorLayout : pipelineLayout;
         shaded.set(key,new Map(STRIDES.map(stride => [stride,open && stride === 6 ? plain.get(6) :
           device.createRenderPipeline(pipeline(module,stride,colorLayout,open,skin))])));
@@ -371,6 +382,51 @@ export async function createRenderer(canvas, {profile} = {}) {
       });
       return contents;
     }
+    // Group 0 also holds the environment, because shadows and palettes need
+    // the other three. Depth passes keep the smaller group.
+    function createLens() {
+      const texture = (binding, viewDimension) => ({binding,visibility:GPUShaderStage.FRAGMENT,texture:{viewDimension}});
+      return {
+        layout:device.createBindGroupLayout({entries:[
+          {binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{minBindingSize:4*FRAME_FLOATS}},
+          {binding:1,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{hasDynamicOffset:true,minBindingSize:4*NODE_FLOATS}},
+          texture(2,'2d'),texture(3,'2d-array'),
+          {binding:4,visibility:GPUShaderStage.FRAGMENT,sampler:{}},
+        ]}),
+        sampler:device.createSampler({addressModeU:'repeat',magFilter:'linear',minFilter:'linear'}),
+      };
+    }
+    function syncSky(state, source) {
+      if (state.sky?.source === source) return;
+      const filtered = source && filterEnvironment(source);
+      retire(state,state.sky?.base);
+      retire(state,state.sky?.layers);
+      state.sky = undefined;
+      if (!source) return;
+      const upload = (data, width, height, depth) => {
+        const texture = own(state,device.createTexture({size:[width,height,depth],format:'rgba16float',
+          usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST}));
+        device.queue.writeTexture({texture},data,{bytesPerRow:8*width,rowsPerImage:height},[width,height,depth]);
+        return texture;
+      };
+      state.sky = {source,base:upload(filtered.base,filtered.width,filtered.height,1),
+        layers:upload(filtered.layers,filtered.cols,filtered.rows,LAYERS)};
+    }
+    // Uniforms move when they grow, so the group depends on them too.
+    function skyBinding(state) {
+      const {sky,lens,uniforms} = state;
+      if (sky.uniforms === uniforms) return sky.group;
+      const group = device.createBindGroup({layout:lens.layout,entries:[
+        {binding:0,resource:{buffer:uniforms,size:4*FRAME_FLOATS}},
+        {binding:1,resource:{buffer:uniforms,size:4*NODE_FLOATS}},
+        {binding:2,resource:sky.base.createView()},
+        {binding:3,resource:sky.layers.createView({dimension:'2d-array'})},
+        {binding:4,resource:lens.sampler},
+      ]});
+      // A prepared frame may be discarded, so leave the live object alone.
+      state.sky = {...sky,uniforms,group};
+      return group;
+    }
     const createSingle = () => sync(live,new Map(),0,GPUBufferUsage.VERTEX,
       new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));
     const single = profile === 'PAL1' ? await checked(createSingle) : createSingle();
@@ -407,7 +463,7 @@ export async function createRenderer(canvas, {profile} = {}) {
     }
 
     // One aligned block for the frame, then one for each draw, in one write.
-    function writeUniforms(state, {draws, ambient, toSun, sun, viewProjection, eye, shading}) {
+    function writeUniforms(state, {draws, ambient, toSun, sun, viewProjection, eye, shading, photo}) {
       let {values,uniforms} = state;
       const align = device.limits.minUniformBufferOffsetAlignment/4;
       const block = floats => Math.ceil(floats/align)*align;
@@ -431,6 +487,7 @@ export async function createRenderer(canvas, {profile} = {}) {
       }
       const pbr = shading === 'pbr';
       if (pbr) values.set(eye,20+8*MAX_SUNS);
+      if (photo) values[23+8*MAX_SUNS] = photo.gain;
       draws.forEach(({world,worldNormal,albedo,metalness,roughness},i) => {
         const at = start+stride*i;
         values.set(world,at);
@@ -473,7 +530,8 @@ export async function createRenderer(canvas, {profile} = {}) {
       const {vertices,indices,instances,joints,weights,palettes} = state;
       const {draws, shadow} = frame, shadows = shadowList(shadow), shapes = new Set(), batches = new Set();
       if (shadow) state.caster ??= createCaster();
-      const {caster} = state;
+      const {caster} = state, environment = photoMode(frame) === 'sky' ? frame.photo.environment : undefined;
+      if (environment) state.lens ??= createLens();
       const pipelines = pipelinesFor(state,frame);
       const skins = new Set(), revisions = new Set();
       for (const {node,skin,palette,geometry,instances} of draws) {
@@ -502,11 +560,12 @@ export async function createRenderer(canvas, {profile} = {}) {
       sweep(state,palettes,revisions);
       const contents = syncMaps(state,frame,shadows);
       const {maps,reading} = state;
+      syncSky(state,environment);
       const offset = writeUniforms(state,frame), encoder = device.createCommandEncoder();
-      const record = (pass, pipelines, posed, group, casters) => draws.forEach(({node,geometry,skin,palette,instances:count},i) => {
+      const record = (pass, pipelines, posed, group, bindings, casters) => draws.forEach(({node,geometry,skin,palette,instances:count},i) => {
         if (casters && !casters.has(node.id)) return;
         pass.setPipeline((skin ? posed : pipelines).get(geometry.stride));
-        pass.setBindGroup(0,state.bindings,[offset(i)]);
+        pass.setBindGroup(0,bindings,[offset(i)]);
         pass.setVertexBuffer(0,sync(state,vertices,geometry.id,GPUBufferUsage.VERTEX,geometry.vertices));
         if (skin) {
           pass.setBindGroup(group,paletteBinding(state,palette));
@@ -522,7 +581,7 @@ export async function createRenderer(canvas, {profile} = {}) {
         const pass = encoder.beginRenderPass({colorAttachments:[],
           depthStencilAttachment:{view:map.view,depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
         pass.setBindGroup(1,map.bindings);
-        record(pass,caster.depth,caster.skinned,2,shadow.casters);
+        record(pass,caster.depth,caster.skinned,2,state.bindings,shadow.casters);
         pass.end();
         map.content = contents[i];
       });
@@ -531,7 +590,7 @@ export async function createRenderer(canvas, {profile} = {}) {
         pass.setBindGroup(1,reading.settings);
         pass.setBindGroup(2,reading.maps);
       }
-      record(pass,pipelines,skinned,shadow ? 3 : 1);
+      record(pass,pipelines,skinned,shadow ? 3 : 1,environment ? skyBinding(state) : state.bindings);
       pass.end();
       return encoder.finish();
     }
@@ -594,7 +653,8 @@ export async function createRenderer(canvas, {profile} = {}) {
     }
 
     return {
-      backend:'webgpu',limit:device.limits.maxTextureDimension2D,prepare,
+      backend:'webgpu',prepare,
+      get limit() { return device.limits.maxTextureDimension2D; },
       get failure() { return failure; },
       draw(frame) {
         available();

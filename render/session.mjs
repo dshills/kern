@@ -3,6 +3,10 @@ import {encodeInput, MAX_BYTES} from '../examples/web-graphics/scene-protocol.mj
 import {decoder, packetBytes} from './packet.mjs';
 
 const align = n => Math.ceil(n/16)*16;
+const failures=[null,'invalid frame range','bad magic','bad version','bad record','unknown opcode',
+  'unsupported feature','invalid value','invalid ID','missing reference','invalid removal',
+  'hierarchy too deep','camera or environment conflict','ID capacity','payload capacity',
+  'arena capacity','world transform overflow'];
 const arenaSize = 32*1024*1024;
 
 export function session(scene, renderer, photographic=false) {
@@ -16,10 +20,10 @@ export function session(scene, renderer, photographic=false) {
     throw Error('Expected KSCN v1 within storage limits');
   const state = app.reserve(stateSize+80+capacity), input=state+stateSize, output=input+80;
   const core = openLibrary(renderer,{
-    registry_bytes:[],scratch_bytes:[],render_apply:Array(5).fill('u32'),
+    render_diagnostic:['u32'],registry_bytes:[],scratch_bytes:[],render_apply:Array(5).fill('u32'),
     prepare_frame:[...Array(11).fill('u32'),'f32','f32','f32','u32'],
     render_pick:['u32','u32','u32','u32','f32','f32'],
-  },'wasm32',{registry_bytes:'u32',scratch_bytes:'u32',render_apply:'i32',prepare_frame:'i32',render_pick:'u64'});
+  },'wasm32',{render_diagnostic:'u64',registry_bytes:'u32',scratch_bytes:'u32',render_apply:'i32',prepare_frame:'i32',render_pick:'u64'});
   const registrySize=align(core.call('registry_bytes')),scratchSize=align(core.call('scratch_bytes'));
   const registry=core.reserve(registrySize+scratchSize+arenaSize+packetBytes+capacity);
   const scratch=registry+registrySize, arena=scratch+scratchSize, packet=arena+arenaSize, staging=packet+packetBytes;
@@ -51,7 +55,12 @@ export function session(scene, renderer, photographic=false) {
       incoming.set(app.view(output,length,16));
       copied+=length;
       const status=core.call('render_apply',registry,arena,arenaSize,staging,length);
-      if(status) throw Error('Kern registry rejected tick '+tick+' ('+status+')');
+      if(status) {
+        const details=core.call('render_diagnostic',registry);
+        const id=Number(details>>32n), offset=Number(details&0xffffffffn);
+        throw Object.assign(Error('Kern registry tick '+tick+', '+failures[-status]+
+          ' at byte '+offset+' (ID '+id+')'),{id,offset,status});
+      }
       tick++;
       stopped=false;
     },

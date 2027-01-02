@@ -3,6 +3,7 @@ module renderer
 struct Scratch {
     camera: Camera
     plans: Plan
+    bounds: BoundsCache
 }
 
 extern "C" func scratch_bytes() -> u32 { return u32(size_of[Scratch]()) }
@@ -13,8 +14,15 @@ func compose(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[
     camera := s.camera
     matrix := project_camera(camera, r, arena, width, height, (flags & 4u32) != 0u32, yaw, pitch, zoom, reset != 0u32)
     if !camera.ready { return -6i32 }
-    status := plan(r, arena, s.plans, packet)
-    if status != 0i32 { return status }
+    available := len(packet)
+    if (flags & 1u32) != 0u32 {
+        if available < 336usize { return -1i32 }
+        available = available - 80usize
+    }
+    with space := packet[:available] {
+        code := plan(r, arena, s.plans, space)
+        if code != 0i32 { return code }
+    }
     size := 256u32 + load_le[u32](packet, 144usize) * 160u32
     store_le[u32](packet, 0usize, 826692171u32)
     store_le[u32](packet, 4usize, size)
@@ -36,6 +44,10 @@ func compose(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[
         store_le[u32](packet, 236usize, r.entries[at].revision)
     }
     s.camera = camera
+    if (flags & 1u32) != 0u32 {
+        size = photograph(r, arena, s, packet, size)
+        store_le[u32](packet, 4usize, size)
+    }
     return i32(size)
 }
 
@@ -54,12 +66,15 @@ extern "C" func prepare_frame(state: RawPtr[Registry], arena: RawPtr[u8], capaci
     return frame_at(state, arena, capacity, scratch, buffer, length, width, height, flags, generation, serial, yaw, pitch, zoom, reset)
 }
 
+func pick_snapshot(s: view[Scratch], r: view[Registry], arena: view[]u8, x: f32, y: f32) -> u64 {
+    hit := pick_camera(s.camera, r, arena, s.plans, x, y)
+    return (u64(hit.instance) << 32u32) | u64(hit.id)
+}
+
 contract { requires "aligned registry, arena and scratch remain unchanged since a successful prepare_frame" }
 func pick_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], x: f32, y: f32) -> u64 {
     unsafe {
-        s := ptr_view(scratch)
-        hit := pick_camera(s.camera, ptr_view(state), ptr_view_seq(arena, usize(capacity)), s.plans, x, y)
-        return (u64(hit.instance) << 32u32) | u64(hit.id)
+        return pick_snapshot(ptr_view(scratch), ptr_view(state), ptr_view_seq(arena, usize(capacity)), x, y)
     }
 }
 

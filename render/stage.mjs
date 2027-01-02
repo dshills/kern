@@ -64,6 +64,7 @@ async function connect(replay=false) {
   const device=await createRenderer(mode);
   if(stopped) return device.renderer.dispose();
   active=device;
+  active.limit=device.renderer.limit;
   const {canvas,renderer,fallback}=device;
   if(replay) { scene.restart(); replay=!!scene.tick; };
   bind(canvas);
@@ -81,7 +82,7 @@ function draw(now,replay=false) {
     if(renderer.failure) throw renderer.failure;
     const w=stage.clientWidth,h=stage.clientHeight;
     if(w && h && !document.hidden) {
-      const {width,height}=display(w,h,devicePixelRatio,renderer.backend,renderer.limit);
+      const {width,height}=display(w,h,devicePixelRatio,renderer.backend,active.limit);
       const resize=width!==canvas.width || height!==canvas.height;
       if(resize) { canvas.width=width;canvas.height=height; }
       if(!replay && (!scene.tick || pending || resize || !paused)) {
@@ -94,6 +95,8 @@ function draw(now,replay=false) {
         frame=scene.plan(width,height,renderer.backend,controls);
         controls={};
         renderer.draw(frame);
+        $('status').textContent='Kern Render / '+renderer.backend.toUpperCase()+' / wasm32 / '+
+          (PHOTOGRAPHIC?'photo':'diffuse')+' / '+width+'×'+height;
         dirty=false;
         presented++;
         failures=0;

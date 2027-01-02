@@ -1,0 +1,111 @@
+module renderer
+import "std/math"
+import "std/render"
+
+// A mesh's local bounds survive transforms and device changes. A replacement
+// at the same registry index invalidates them even if byte offsets coincide.
+struct BoundsCache { boxes: [4096]CamBox; revisions: [4096]u32 }
+
+func extend_bounds(box: edit[CamBox], local: view[CamBox], m: view[[16]f64]) {
+    for row in 0usize..3usize {
+        low := m[12usize + row]
+        high := low
+        for col in 0usize..3usize {
+            a := m[4usize*col + row]*local.low[col]
+            b := m[4usize*col + row]*local.high[col]
+            low = low + math.min(a,b)
+            high = high + math.max(a,b)
+        }
+        box.low[row] = math.min(box.low[row],low)
+        box.high[row] = math.max(box.high[row],high)
+    }
+}
+
+func caster_bounds(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: view[]u8, count: usize) -> CamBox {
+    var box: CamBox = CamBox {
+        low: [cam_infinity, cam_infinity, cam_infinity],
+        high: [-cam_infinity, -cam_infinity, -cam_infinity],
+    }
+    for i in 0usize..count {
+        d := 256usize + 160usize*i
+        mesh := find(r, load_le[u32](packet, d + 4usize))
+        node := find(r, load_le[u32](packet, d))
+        e := r.entries[mesh]
+        if s.bounds.revisions[mesh] != e.revision {
+            s.bounds.boxes[mesh] = cam_bounds(arena, e.offset, cam_stride(e.op))
+            s.bounds.revisions[mesh] = e.revision
+        }
+        at := usize(load_le[u32](packet, d + 20usize))
+        n := usize(load_le[u32](packet, d + 16usize))
+        for j in 0usize..n {
+            m := cam_place(s.plans.worlds[node], arena, at + 64usize*j)
+            extend_bounds(box, s.bounds.boxes[mesh], m)
+        }
+    }
+    return box
+}
+
+// Fit every caster, including objects outside the eye frustum. Quantize
+// radius by eighth stops and snap the center to shadow texels.
+func photograph(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[]u8, size: u32) -> u32 {
+    slot := 0usize
+    best := 0.0f64
+    index := 0usize
+    best_id := 0u32
+    for i in 0usize..r.count {
+        entry := r.entries[i]
+        if !entry.live || entry.op != 8u32 { continue }
+        light := cam_vector(packet, 92usize + 12usize*index)
+        power := cam_dot(light,light)
+        if power > best || (power == best && entry.id < best_id) {
+            slot = index
+            best = power
+            best_id = entry.id
+        }
+        index = index + 1usize
+    }
+    count := usize(load_le[u32](packet,144usize))
+    if best == 0.0f64 || count == 0usize { return size }
+    z := cam_unit(cam_vector(packet,44usize + 12usize*slot))
+    forward := cam_minus(cam_wide(s.camera.target),cam_wide(s.camera.eye))
+    gain := render.exposure_gain(forward[0usize],forward[1usize],forward[2usize],z[0usize],z[1usize],z[2usize])
+    store_le[u32](packet,28usize,pl_bits(gain))
+    box := caster_bounds(r, arena, s, packet, count)
+    var center: [3]f64 = zero()
+    var extent: [3]f64 = zero()
+    for i in 0usize..3usize {
+        center[i] = (box.high[i]+box.low[i])*0.5f64
+        extent[i] = (box.high[i]-box.low[i])*0.5f64
+    }
+    radius := sqrt(cam_dot(extent,extent))
+    if !(radius > 0.0f64 && math.is_finite(radius)) { return size }
+    step := 1.0905077326652577f64
+    scale := 1.0f64
+    while scale < radius { scale = scale*step }
+    while scale/step >= radius { scale = scale/step }
+    half := scale*2048.0f64/2032.0f64
+    texel := half/1024.0f64
+    var up: [3]f64 = [0.0f64,1.0f64,0.0f64]
+    if math.abs(z[1usize]) >= 0.9f64 { up = [1.0f64,0.0f64,0.0f64] }
+    x := cam_unit(cam_cross(up,z))
+    y := cam_cross(z,x)
+    var axes: [3][3]f64 = [x,y,z]
+    tail := usize(size)
+    for i in 0usize..16usize { store_le[u32](packet,tail+4usize*i,0u32) }
+    for row in 0usize..3usize {
+        axis := axes[row]
+        for col in 0usize..3usize {
+            store_le[u32](packet,tail+16usize*col+4usize*row,pl_bits(axis[col]/half))
+        }
+        origin := cam_dot(axis,center)
+        if row < 2usize { origin = math.round(origin/texel)*texel }
+        store_le[u32](packet,tail+48usize+4usize*row,pl_bits(-origin/half))
+    }
+    store_le[u32](packet,tail+60usize,pl_bits(1.0f64))
+    store_le[u32](packet,tail+64usize,pl_bits(0.5f64))
+    store_le[u32](packet,tail+68usize,pl_bits(0.5f64))
+    store_le[u32](packet,tail+72usize,u32(slot))
+    store_le[u32](packet,tail+76usize,2048u32)
+    store_le[u32](packet,24usize,load_le[u32](packet,24usize) | 2u32)
+    return size+80u32
+}

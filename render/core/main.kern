@@ -16,3 +16,18 @@ func apply_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, input: 
 extern "C" func render_apply(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, input: RawPtr[u8], length: u32) -> i32 {
     return apply_at(state, arena, capacity, input, length)
 }
+
+func diagnostic(r: view[Registry]) -> u64 {
+    return (u64(r.error_id) << 32u32) | u64(r.error_offset)
+}
+
+contract { requires "state points at a live, aligned Registry after render_apply" }
+func diagnostic_at(state: RawPtr[Registry]) -> u64 {
+    unsafe {
+        return diagnostic(ptr_view(state))
+    }
+}
+
+extern "C" func render_diagnostic(state: RawPtr[Registry]) -> u64 {
+    return diagnostic_at(state)
+}

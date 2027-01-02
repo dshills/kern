@@ -19,6 +19,10 @@
 // draws comes first, unless the map already shows them. The map lives until a
 // frame has none or another size. A list of shadows has a map for each.
 //
+// A frame with photo:{gain,environment} adds HDR environment light and a
+// photographic output curve. See photo.mjs. The environment textures live
+// until a frame has none or another environment object.
+//
 // For an immutable directFrame, await prepare(frame), then either discard()
 // or await submit() after CPU commit. One outstanding frame per renderer.
 // Preparation failures release only staging. A draw, submit or context
@@ -28,8 +32,12 @@
 import {MIN_ROUGHNESS, ggxTotal, ggxEdge, sameIndices} from './scene.mjs';
 import {glslShadow, glslShadows, mapContent, reuseMaps, sameContent, shadowFilter, shadowList} from './shadow.mjs';
 import {TONES, glslTone} from './tone.mjs';
+import {glslPhoto, glslSky, photoMode} from './photo.mjs';
+import {LAYERS, filterEnvironment} from './photo-environment.mjs';
 
 const MAX_SUNS = 4, RESTORE_MS = 5000;
+// Texture units 0 to 3 hold shadow maps and the next one a palette.
+const SKY_UNIT = MAX_SUNS+1;
 const IDENTITY = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
 // Shadow is a shadowFilter. Several shadows number their variables from 0.
@@ -88,15 +96,15 @@ ${skin ? `  vec3 turned = vec4(normal,0.)*pose;
 const limit = (light, tone) => tone ? `tone(${light})` : `min(${light},1.)`;
 // Multisampling can extrapolate past the values at the vertices, so clamp here.
 const ambientLight = open => open ? 'ambient*clamp(openness,0.,1.)' : 'ambient';
-const fragmentSource = (pbr, shadow, tone, open) => `#version 300 es
+const fragmentSource = (pbr, shadow, tone, open, photo) => `#version 300 es
 precision highp float;
 in vec3 shadingNormal;
 uniform vec3 albedo, ambient;
 uniform vec3 toSun[${MAX_SUNS}], sun[${MAX_SUNS}];
 out vec4 color;
-${open ? 'in float openness;\n' : ''}${several(shadow) ? glslShadows(shadow) : shadow ? glslShadow(shadow === 'soft') : ''}${pbr ? pbrLight(shadow,open) : ''}${tone ? glslTone : ''}void main() {
+${open ? 'in float openness;\n' : ''}${several(shadow) ? glslShadows(shadow) : shadow ? glslShadow(shadow === 'soft') : ''}${photo === 'sky' ? glslSky : ''}${pbr ? pbrLight(shadow,open,photo === 'sky') : ''}${tone ? glslTone : ''}${photo ? glslPhoto : ''}void main() {
 ${several(shadow) ? '  look();\n' : shadow ? '  visibility = seen();\n' : ''}${pbr ? `  float far = max(abs(toEye.x),max(abs(toEye.y),abs(toEye.z)));
-  vec3 c = ${limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ${ambientLight(open)};
+  vec3 c = ${photo ? 'expose(shade(normalize(shadingNormal),normalize(toEye/far)))' : limit('shade(normalize(shadingNormal),normalize(toEye/far))',tone)};` : `  vec3 n = normalize(shadingNormal), light = ${ambientLight(open)};
   for (int i = 0; i < ${MAX_SUNS}; i++) light += ${shadow ? 'lit(i)' : 'sun[i]'}*max(dot(n,toSun[i]),0.);
   vec3 c = ${limit('albedo*light',tone)};`}
   color = vec4(mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c)),1.);
@@ -122,7 +130,7 @@ void main() {}`;
 const glsl = numbers => numbers.map(x => Number.isInteger(x) ? x+'.' : x);
 // Keep in step with the WGSL in webgpu.mjs. The lights are irradiance over pi,
 // so the pi in the GGX distribution and in the diffuse term cancels.
-const pbrLight = (shadow, open) => `
+const pbrLight = (shadow, open, sky) => `
 in vec3 toEye;
 uniform float metalness, roughness;
 // Single-bounce reflectance of uniform light: with Fresnel 1, then the edge.
@@ -148,7 +156,10 @@ vec3 shade(vec3 n, vec3 v) {
   vec3 diffuse = albedo*(1.-metalness)*(1.-reflectance(vec3(.04),e).x);
   // Ambient light is uniform, so its reflection needs no direction.
   vec3 light = ${ambientLight(open)}*(diffuse+mirror);
-  for (int i = 0; i < ${MAX_SUNS}; i++) {
+${sky ? `  // A rough lobe leans toward the normal, since none of it is below the surface.
+  vec3 once = f0*e.x+(1.-f0)*e.y;
+  light += ${open ? 'clamp(openness,0.,1.)*' : ''}(skyFill(n)*(diffuse+mirror-once)+skyMirror(mix(reflect(-v,n),n,a2),r)*once);
+` : ''}  for (int i = 0; i < ${MAX_SUNS}; i++) {
     vec3 l = toSun[i];
     float nl = min(dot(n,l),1.);
     if (nl <= 0.) continue;
@@ -231,13 +242,13 @@ export async function createRenderer(canvas) {
     }
     return item;
   }
-  function surface(state, shading = 'diffuse', shadow = false, toneMapping = 'none', open = false, skin = false) {
+  function surface(state, shading = 'diffuse', shadow = false, toneMapping = 'none', open = false, skin = false, photo = '') {
     const pbr = shading === 'pbr';
     if (!pbr && shading !== 'diffuse') throw Error('Unknown direct shading '+shading);
     if (!TONES.includes(toneMapping)) throw Error('Unknown tone mapping '+toneMapping);
     const tone = toneMapping !== 'none';
-    return select(state,[shading,shadow,tone,open,skin].join(),() => [vertexSource(pbr,shadow,open,skin),fragmentSource(pbr,shadow,tone,open)],
-      [...UNIFORMS,...skin ? ['palette'] : [],...pbr ? ['eye','metalness','roughness'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
+    return select(state,[shading,shadow,tone,open,skin].join()+(photo && ','+photo),() => [vertexSource(pbr,shadow,open,skin),fragmentSource(pbr,shadow,tone,open,photo)],
+      [...UNIFORMS,...skin ? ['palette'] : [],...pbr ? ['eye','metalness','roughness'] : [],...photo ? ['gain'] : [],...photo === 'sky' ? ['skyBase','skyLayers'] : [],...shadow ? shadow.split('+').flatMap((filter,k) =>
         ['toLight','shadow','shadowSun','shadowMap',...filter === 'soft' ? ['softness'] : []].map(name => name+(several(shadow) ? k : ''))) : []]);
   }
   function build() {
@@ -397,9 +408,33 @@ export async function createRenderer(canvas) {
     if (status !== gl.FRAMEBUFFER_COMPLETE) throw Error('WebGL 2 cannot draw a shadow map. Status '+status);
     return map;
   }
+  function syncSky(state, source) {
+    if (active.sky?.source === source) { state.sky = active.sky; return; }
+    const {base,width,height,layers,cols,rows} = filterEnvironment(source);
+    const sky = state.sky = {source}; // Even if the rest fails, release can find it.
+    for (const name of ['base','layers']) {
+      const target = name === 'base' ? gl.TEXTURE_2D : gl.TEXTURE_2D_ARRAY;
+      sky[name] = alive(gl.createTexture());
+      gl.bindTexture(target,sky[name]);
+      if (name === 'base') {
+        gl.texStorage2D(target,1,gl.RGBA16F,width,height);
+        gl.texSubImage2D(target,0,0,0,width,height,gl.RGBA,gl.HALF_FLOAT,base);
+      } else {
+        gl.texStorage3D(target,1,gl.RGBA16F,cols,rows,LAYERS);
+        gl.texSubImage3D(target,0,0,0,0,cols,rows,LAYERS,gl.RGBA,gl.HALF_FLOAT,layers);
+      }
+      for (const [key,value] of [['MIN_FILTER','LINEAR'],['MAG_FILTER','LINEAR'],['WRAP_S','REPEAT'],['WRAP_T','CLAMP_TO_EDGE']]) {
+        gl.texParameteri(target,gl['TEXTURE_'+key],gl[value]);
+      }
+      gl.bindTexture(target,null);
+    }
+    allocated = true;
+  }
   function plan(state, frame, isolated) {
     const {draws,toSun,sun,shading,shadow,toneMapping,openness} = frame;
     if (toSun.length !== 3*MAX_SUNS || sun.length !== 3*MAX_SUNS) throw Error('Expected '+MAX_SUNS+' directional lights');
+    const photo = photoMode(frame);
+    if (photo === 'sky') syncSky(state,frame.photo.environment);
     const shadows = shadowList(shadow), filter = shadowFilter(shadow);
     const contents = shadows.map(shadow => mapContent({draws,shadow}));
     const {taken} = reuseMaps(active.maps,shadows,contents);
@@ -425,9 +460,9 @@ export async function createRenderer(canvas) {
           ['toLight','world','shadow',...skin ? ['palette'] : []]);
         pass.commands.push({...command,shader});
       }
-      return {...command,shader:surface(state,shading,filter,toneMapping,open,skin)};
+      return {...command,shader:surface(state,shading,filter,toneMapping,open,skin,photo)};
     });
-    if (!color.length) surface(state,shading,filter,toneMapping);
+    if (!color.length) surface(state,shading,filter,toneMapping,false,false,photo);
     return {frame,shadows,depth,color};
   }
   function issue({draw,array,texture,shader:{uniforms}}) {
@@ -480,6 +515,7 @@ export async function createRenderer(canvas) {
     drop(state.palettes,keep?.palettes,['texture'],t => gl.deleteTexture(t));
     drop(state.programs,keep?.programs,['program'],p => gl.deleteProgram(p));
     for (const map of state.maps) if (!keep?.maps.includes(map)) dropMap(map);
+    if (state.sky && state.sky !== keep?.sky) for (const name of ['base','layers']) if (state.sky[name]) gl.deleteTexture(state.sky[name]);
   }
   function close(reason) {
     if (failure) return;
@@ -508,7 +544,7 @@ export async function createRenderer(canvas) {
   }
 
   function render({frame,shadows,depth,color}) {
-    const {ambient,toSun,sun,viewProjection,eye,background,shading} = frame;
+    const {ambient,toSun,sun,viewProjection,eye,background,shading,photo} = frame;
     const pbr = shading === 'pbr', ready = new Set();
     depth.forEach(drawMap);
     // The browser may give a very large canvas a smaller drawing buffer.
@@ -523,6 +559,15 @@ export async function createRenderer(canvas) {
       gl.uniform3fv(uniforms.toSun,toSun);
       gl.uniform3fv(uniforms.sun,sun);
       if (pbr) gl.uniform3fv(uniforms.eye,eye);
+      if (photo) gl.uniform1f(uniforms.gain,photo.gain);
+      if (active.sky) {
+        gl.activeTexture(gl.TEXTURE0+SKY_UNIT);
+        gl.bindTexture(gl.TEXTURE_2D,active.sky.base);
+        gl.uniform1i(uniforms.skyBase,SKY_UNIT);
+        gl.activeTexture(gl.TEXTURE0+SKY_UNIT+1);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY,active.sky.layers);
+        gl.uniform1i(uniforms.skyLayers,SKY_UNIT+1);
+      }
       shadows.forEach((shadow,unit) => { // Each sampler reads its own texture unit.
         const k = shadows.length > 1 ? unit : '';
         gl.activeTexture(gl.TEXTURE0+unit);
@@ -551,6 +596,13 @@ export async function createRenderer(canvas) {
       issue(command);
     }
     gl.bindVertexArray(null);
+    if (active.sky) {
+      gl.activeTexture(gl.TEXTURE0+SKY_UNIT+1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY,null);
+      gl.activeTexture(gl.TEXTURE0+SKY_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D,null);
+      gl.activeTexture(gl.TEXTURE0);
+    }
     if (active.palettes.size) {
       gl.activeTexture(gl.TEXTURE0+MAX_SUNS);
       gl.bindTexture(gl.TEXTURE_2D,null);
@@ -624,7 +676,8 @@ export async function createRenderer(canvas) {
   canvas.addEventListener('webglcontextlost',lost);
   attempt(build);
   return {
-    backend:'webgl2',limit:Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS)),
+    backend:'webgl2',
+    get limit() { return Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),...gl.getParameter(gl.MAX_VIEWPORT_DIMS)); },
     get failure() { if (!failure && gl.isContextLost()) lost(); return failure; },
     prepare,
     draw(frame) {
