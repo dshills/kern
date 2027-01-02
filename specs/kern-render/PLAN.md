@@ -1,6 +1,8 @@
 # Implementing Kern Render
 
-**Proposed · 2027-01-01** · [Specification](SPEC.md)
+**Opt-in implementation · 2027-01-01** · [Specification](SPEC.md)
+
+See the [implementation](../../render/README.md) and [measured results](../../docs/reports/kern-render.md) for delivered features and open gates. The checklist below preserves the full qualification targets.
 
 Build one complete path from an unchanged Kern scene to a browser canvas.
 Start with the box, then light Sun Pavilion with its own HDR environment.

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {withBrowser} from '../../examples/web-graphics/test/launch.mjs';
 
 await withBrowser(async (browser,names)=>{
-  for(const name of names) for(const mode of ['auto','webgpu','webgl2']) {
+  assert.ok(names.length);
+  const modes=process.env.FIREFOX?['webgl2']:['auto','webgpu','webgl2'];
+  for(const name of names) for(const mode of modes) {
     const page=await browser.newPage({viewport:{width:1120,height:800},offline:true,
       hasTouch:true,reducedMotion:'reduce'});
     const errors=[];
@@ -61,6 +63,18 @@ await withBrowser(async (browser,names)=>{
       assert.equal(restored.tick,sized.tick);
       assert.deepEqual(restored.memory,first.memory);
       assert.ok(restored.mesh);
+      if(name==='box' && mode!=='auto') {
+        for(let i=0;i<19;i++) {
+          await page.setViewportSize({width:400+i,height:680});
+          await wait(t=>kr.info().tick>t,restored.tick);
+          const mark=await info();
+          await page.evaluate(()=>kr.lose());
+          await wait(n=>kr.info().generation>n && kr.info().mesh>0,mark.generation);
+          restored.tick=(await info()).tick;
+          assert.equal(restored.tick,mark.tick);
+          assert.deepEqual((await info()).memory,first.memory);
+        }
+      }
       await page.click('#play');
       await wait(t=>kr.info().tick>t+2,restored.tick);
       console.log(name,mode,first.backend,first.stats,'interaction, motion and recovery passed');
@@ -68,5 +82,20 @@ await withBrowser(async (browser,names)=>{
       console.error(name,mode,errors,await page.textContent('#error'));
       throw error;
     } finally {await page.close()}
+  }
+  if(names.includes('box') && !process.env.FIREFOX) {
+    for(const mode of ['auto','webgpu']) {
+      const page=await browser.newPage({offline:true,reducedMotion:'reduce'});
+      try {
+        await page.addInitScript(()=>Object.defineProperty(navigator,'gpu',{value:undefined}));
+        await page.goto(new URL('../../dist/kr-box/scene-test.html?renderer='+mode,import.meta.url).href);
+        await page.waitForFunction(()=>window.kr?.info().presented || document.querySelector('#error').textContent);
+        if(mode==='auto') {
+          assert.equal(await page.evaluate(()=>kr.info().backend),'webgl2');
+          assert.ok(await page.getAttribute('#status','title'));
+        } else assert.ok(await page.textContent('#error'));
+      } finally { await page.close() }
+    }
+    console.log('Missing WebGPU correctly falls back in auto and stops in forced mode');
   }
 });

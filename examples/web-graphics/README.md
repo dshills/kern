@@ -6,6 +6,10 @@ inside a bundled Three.js host. Try the sculpture first. Use the small
 For a moving camera, procedural car bodies and a wet road that mirrors
 the skyline, [build Nightline](nightline/README.md), the README film.
 
+For a wasm32 scene without Three.js, try [Kern Render](../../render/README.md).
+It runs scene updates, frame planning, orbit, picking and shadow fitting
+in Kern. Use `--engine kern --photographic` with the Pavilion project.
+
 The experimental [direct renderer](direct/README.md) draws a subset of Kern
 scenes in WebGPU or WebGL 2 without Three.js. [Porcelain](porcelain/README.md)
 turns signed distance fields into four hollow vessels with interactive glazes

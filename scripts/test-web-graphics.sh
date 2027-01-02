@@ -4,7 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
-    echo 'usage: scripts/test-web-graphics.sh [--fast|--ci|--desktop|--require-all] [--reuse|--selfhost]'
+    echo 'usage: scripts/test-web-graphics.sh [--fast|--ci|--desktop|--require-all|--kern-render] [--reuse|--selfhost]'
+    echo '  --kern-render   opt-in wasm32 Kern Render matrix with Chrome WebGPU and WebGL 2'
     echo '  --fast          compiler, Node, Wasmtime and Chrome (default)'
     echo '  --ci            add locked Firefox and short transfer probes'
     echo '  --desktop       include desktop Safari, lifetime tests and full timings'
@@ -15,13 +16,17 @@ usage() {
 mode='' reuse=0 selfhost=0
 for arg in "$@"; do
     case "$arg" in
-        --fast|--ci|--desktop|--require-all) [[ -z "$mode" ]] || { usage; exit 2; }; mode=$arg ;;
+        --fast|--ci|--desktop|--require-all|--kern-render) [[ -z "$mode" ]] || { usage; exit 2; }; mode=$arg ;;
         --reuse) reuse=1 ;;
         --selfhost) selfhost=1 ;;
         --help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
 done
+if [[ $mode == --kern-render && $reuse == 1 ]]; then
+    echo 'Kern Render needs fresh artifacts' >&2
+    exit 2
+fi
 if (( reuse && selfhost )); then
     echo 'Use --selfhost with fresh artifacts. Remove --reuse.' >&2
     exit 2
@@ -57,8 +62,16 @@ if (( selfhost )); then
 else
     go version
     go build -o "$KERN" ./cmd/kern
-    go test -count=1 ./compiler/target ./compiler/backend/wasm
-    go test -count=1 ./compiler/analysis ./compiler/backend/llvm ./cmd/kern -run '^TestWasm'
+    if [[ $mode != --kern-render ]]; then
+        go test -count=1 ./compiler/target ./compiler/backend/wasm
+        go test -count=1 ./compiler/analysis ./compiler/backend/llvm ./cmd/kern -run '^TestWasm'
+    fi
+fi
+if [[ $mode == --kern-render ]]; then
+    tests/kern-render/check.sh
+    REQUIRE_WEBGPU=1 node tests/web-graphics/direct-photo.browser.mjs
+    if (( selfhost )); then selfhost_web_finish; fi
+    exit 0
 fi
 "$KERN" test tests/web-graphics/writer/main.kern
 # Run the ribbon writer on the host without the demo's wasm32 manifest.
