@@ -48,10 +48,15 @@ model and command log. See [the format](src/checkpoint.kern) and
 [the viewer replay test](src/main_test.kern). The format validates model
 identity and state invariants. Use an external checksum for file integrity.
 
+[Viewer timings](check/TIMING.md) separate simulation, scene encoding,
+CPU upload staging and render submission.
+
 ## Refinement check
 
 The two drivers produced the same table on wasm32 and wasm64 in release
-mode on Apple Silicon. Each column gives the first break tick, number of
+mode on Apple Silicon. On Ubuntu x86-64, both drivers also matched that
+table byte for byte in debug and release on both Wasm widths. All 28
+lab tests passed with both native compilers and the Go interpreter. Each column gives the first break tick, number of
 pieces and peak relative energy residual over 400 ms. A dash means no break.
 
 | Model | 1,600 steps | 3,200 steps |
