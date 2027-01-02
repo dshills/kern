@@ -77,6 +77,7 @@ typedef struct {
     // Kept between requests, because each new machine rebuilds its subtarget
     // tables. A failed request drops it. May be NULL.
     LLVMTargetMachineRef machine;
+    bool optimize_dev;
 } Config;
 
 // What one request leaves to free. The caller frees it after replying, so
@@ -282,11 +283,17 @@ static bool emit(Config *cfg, Unit *unit, const char *output) {
         // Each debug unit includes internal aggregate helpers for the module.
         // Verify all bodies first, then skip codegen for unreachable helpers.
         LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
-        LLVMErrorRef error = LLVMRunPasses(module, "globaldce", machine, options);
+        // Keep function boundaries and the ordinary debug pipeline for
+        // modules carrying source-level debug info. Never enable fast math.
+        const char *passes = "globaldce";
+        if (cfg->optimize_dev && !LLVMGetNamedMetadataNumOperands(module, "llvm.dbg.cu")) {
+            passes = "globaldce,function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg)";
+        }
+        LLVMErrorRef error = LLVMRunPasses(module, passes, machine, options);
         LLVMDisposePassBuilderOptions(options);
         if (error) {
             char *detail = LLVMGetErrorMessage(error);
-            complain("cannot discard unused helpers", detail);
+            complain("cannot run debug passes", detail);
             LLVMDisposeErrorMessage(detail);
         } else if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &unit->object)) {
             complain("cannot emit an object", message);
@@ -666,6 +673,8 @@ int main(int argc, char **argv) {
     }
     Config cfg = {0};
     configure(&cfg, argv[1]);
+    const char *opt = getenv("KERN_LLVM_DEV_OPT");
+    cfg.optimize_dev = opt && strcmp(opt, "1") == 0;
 
     char header[sizeof HEADER - 1];
     size_t got = fread(header, 1, sizeof header, stdin);

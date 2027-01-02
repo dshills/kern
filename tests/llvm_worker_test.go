@@ -74,9 +74,10 @@ type llvmWorker struct {
 	stderr bytes.Buffer
 }
 
-func startLLVMWorker(t *testing.T, path, triple string) *llvmWorker {
+func startLLVMWorker(t *testing.T, path, triple, opt string) *llvmWorker {
 	t.Helper()
 	w := &llvmWorker{t: t, cmd: exec.Command(path, triple)}
+	w.cmd.Env = append(os.Environ(), "KERN_LLVM_DEV_OPT="+opt)
 	w.cmd.Stderr = &w.stderr
 	var err error
 	if w.in, err = w.cmd.StdinPipe(); err != nil {
@@ -132,6 +133,15 @@ func TestLLVMWorkerSession(t *testing.T) {
 	t.Parallel()
 	worker := buildLLVMWorker(t)
 	triple := llvmWorkerTriple(t)
+	for _, opt := range []string{"0", "1"} {
+		t.Run("opt="+opt, func(t *testing.T) {
+			checkLLVMWorkerSession(t, worker, triple, opt)
+		})
+	}
+}
+
+func checkLLVMWorkerSession(t *testing.T, worker, triple, opt string) {
+	t.Helper()
 	dir := t.TempDir()
 	header := "target triple = \"" + triple + "\"\n"
 	write := func(name, text string) string {
@@ -209,7 +219,7 @@ define void @f() { ret void }
 	inputs, want := map[string]string{}, map[string][]byte{}
 	for _, name := range order {
 		inputs[name] = write(name, good[name])
-		w := startLLVMWorker(t, worker, triple)
+		w := startLLVMWorker(t, worker, triple, opt)
 		output := filepath.Join(dir, name+".fresh.o")
 		if reply := w.request(inputs[name], output); reply != '1' {
 			t.Fatalf("%s: reply %q\n%s", name, reply, w.close())
@@ -222,7 +232,7 @@ define void @f() { ret void }
 		want[name] = object
 	}
 
-	w := startLLVMWorker(t, worker, triple)
+	w := startLLVMWorker(t, worker, triple, opt)
 	n := 0
 	compile := func(name string) {
 		t.Helper()

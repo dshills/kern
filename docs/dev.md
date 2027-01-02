@@ -223,6 +223,15 @@ Send `test` on its own line, edit a file and send `test` again. The
 the worker pool is active. Set `LLVM_CONFIG` when building the helper
 if your `llvm-config` is outside the search path.
 
+For CPU-heavy tests, try `KERN_LLVM_DEV_OPT=1` when starting a session
+with the persistent LLVM worker. Restart the session to change modes.
+The worker spends more time compiling each changed unit to reduce execution
+time. Small tests may be slower. Modules with source-level debug information
+keep the usual pipeline. This setting leaves batch and release builds alone.
+Compare both modes on your own edits or use
+`KERN_LLVM_DEV_OPT=1 python3 bench/dev/physics_edits.py dist/bootstrap/kern-dev-jit --rounds 5`
+on Apple silicon after rebuilding the helper with `scripts/setup-dev.sh --jit`.
+
 Enabling the worker normally divides debug code into 16 cache entries
 for 32–191 functions and 32 entries for larger programs. Smaller programs
 keep one entry. The initial build can take longer, but an edit generally
