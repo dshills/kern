@@ -1,3 +1,4 @@
+import {kernModules} from './render/build.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
@@ -9,7 +10,7 @@ import {readAssets} from './assets.mjs';
 import {openScene} from './scene-session.mjs';
 
 const {values:args} = parseArgs({options:{
-  title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'}, 'wildlife-pair':{type:'boolean'},
+  photographic:{type:'boolean'}, title:{type:'string'}, guide:{type:'string'}, cutaway:{type:'boolean'}, 'wildlife-inspect':{type:'boolean'}, 'wildlife-pair':{type:'boolean'},
   serve:{type:'boolean'}, project:{type:'string'}, module:{type:'string'},
   target:{type:'string',default:'wasm32'}, out:{type:'string'},
 }});
@@ -21,7 +22,7 @@ const here = import.meta.dirname;
 const root = resolve(here,'../..');
 if (args['wildlife-pair']) {
   // The pair is two bare modules. It has no page, so page options are mistakes.
-  const extra = ['title','guide','cutaway','wildlife-inspect','serve','module'].find(name => args[name] !== undefined);
+  const extra = ['photographic','title','guide','cutaway','wildlife-inspect','serve','module'].find(name => args[name] !== undefined);
   if (extra) throw Error('--wildlife-pair cannot be combined with --'+extra);
   if (target !== 'wasm32') throw Error('--wildlife-pair requires wasm32');
   if (!args.project || resolve(args.project) !== resolve(here,'wildlife')) throw Error('Use --wildlife-pair with the wildlife project of this checkout only');
@@ -31,7 +32,7 @@ mkdirSync(dest,{recursive:true});
 const template = readFileSync(resolve(here,'stage.html.in'),'utf8');
 const license = readFileSync(resolve(here,'node_modules/three/LICENSE'),'utf8');
 let kern = process.env.KERN;
-if (!kern && !args.module) {
+if (!kern && (!args.module || args.photographic)) {
   kern = resolve(root,'dist/kern-scenes');
   execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:root,stdio:'inherit'});
 }
@@ -58,7 +59,8 @@ async function pack(name,title,guide) {
     const result = await build({
       absWorkingDir:here,entryPoints:['stage.mjs'],bundle:true,write:false,
       minify:true,target:'es2022',format:'iife',
-      define:{WILDLIFE_INSPECT:String(!!inspect), CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
+      plugins:args.photographic ? [kernModules(kern, dest)] : [],
+      define:{PHOTOGRAPHIC:String(!!args.photographic), WILDLIFE_INSPECT:String(!!inspect), CUTAWAY:String(!!args.cutaway), SCENE_TARGET:JSON.stringify(target), SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
         SCENE_MODELS:JSON.stringify(assets.map(({id,data})=>({id,data}))), TESTING:String(test)},
     });
     const page = template.replace('<button id="play"',name==='box'||inspect?'<button hidden id="play"':'<button id="play"')

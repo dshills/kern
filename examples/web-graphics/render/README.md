@@ -6,6 +6,49 @@ parameters, Three.js r188 builds the GPU shaders from TSL, and the existing
 host selects WebGPU or WebGL 2. No external textures or service are required
 beyond the assets already embedded by the Des Moines build.
 
+## Give a scene a photographic camera
+
+From the repository root, build any compact, sunlit `std/scene` project with
+the standard four exports. For example, try the starter with no source changes.
+
+```sh
+npm --prefix examples/web-graphics run scenes -- --photographic --project box --out ../../dist/photo-box
+```
+
+Open `dist/photo-box/scene.html`. The [stage preset](photographic.mjs)
+selects the strongest directional light at setup, fits a filtered shadow map
+to the initial scene bounds, meters the live camera, and applies highlight
+recovery and ACES tone mapping. A scene without a directional light keeps
+its original lighting and still gets automatic sizing. For a whole city,
+moving lights or geometry that travels far outside the initial bounds, use
+the individual modules and a custom shadow rig. Omit the flag for the
+original stage. The [pavilion](../pavilion/README.md) uses this same preset.
+
+### Resolution and exposure in Kern
+
+[std/render](../../../std/render.kern) is allocation-free. A native caller
+can use the same functions as the web adapters. For example, request a
+drawing buffer for a 390 × 844 CSS viewport at 3× device density.
+
+```kern
+import "std/render"
+
+func phone_size() -> render.Size {
+    return render.resolution(390.0f64, 844.0f64, 3.0f64, render.balanced, render.webgpu)
+}
+```
+
+Use `render.exposure_gain(fx, fy, fz, sx, sy, sz)` for a camera forward
+vector and a vector toward the sun, with Y up. Multiply linear color by
+that gain, then by `render.tone_scale(exposed_luminance)` before tone mapping.
+
+The photographic stage, Des Moines, Metropolis and Orbital share the
+[resolution policy](quality/README.md). Append `?quality=performance`,
+`?quality=balanced` (default) or `?quality=cinematic`. A capture uses the
+viewport size independently of device density, subject to texture limits.
+Profiles budget pixels at resize time. They do not measure frame rate.
+Metropolis and Orbital retain their own lighting and exposure.
+
 ## See it in Des Moines
 
 Build with `npm --prefix examples/web-graphics run des-moines` from the
@@ -108,14 +151,14 @@ Try `?render=all&t=41` in Des Moines for the view under the bridge.
 
 ## Camera response
 
-In `volumetric` and `all`, the [optics module](optics/index.mjs) applies
+In `volumetric` and `all`, the [optics module](optics/README.md) applies
 a small exposure correction based on camera pitch and alignment with the
 sun. Pointing into the sun reduces exposure. Looking down at the ground
 raises it. A smooth luminance curve protects bright reflections before
 ACES tone mapping. The adjustment depends on the current pose only, so
 scrubbing the flight never carries over the previous shot's exposure.
 For another scene, pass linear HDR color, the main camera and a direction
-toward the sun to `cameraResponse` before the display transform.
+toward the sun to `automaticResponse` before the display transform.
 
 ## Temporal anti-aliasing
 

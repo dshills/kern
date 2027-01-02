@@ -50,6 +50,10 @@ Add `?render=all` to try [Kern Render](render/README.md), which adds
 procedural finishes, atmospheric scattering, cascaded shadows and local
 lighting probes for downtown glass and masonry.
 
+**[Sun Pavilion](pavilion/README.md)** uses the shared photographic stage
+with no custom JavaScript. Add `--photographic` to a scene build to try
+[automatic resolution, camera exposure and shadows](render/README.md).
+
 ## Run the examples
 
 Use a recent Node with npm, Go, Clang with a WebAssembly backend and

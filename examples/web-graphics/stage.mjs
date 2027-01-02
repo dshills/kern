@@ -9,6 +9,8 @@ if (TESTING && params.has('benchmark')) measure.fixedDelta = 1/60;
 const cutaway = typeof CUTAWAY !== "undefined" && CUTAWAY;
 const inspect = typeof WILDLIFE_INSPECT !== 'undefined' && WILDLIFE_INSPECT;
 const host = mountScene($('stage'), decode(SCENE_BYTES), {
+  // esbuild drops the optional shader and Wasm modules for bare stages.
+  ...(PHOTOGRAPHIC ? require('./render/photographic.mjs').photographic(params) : {}),
   controlExport:inspect ? 'wildlife_pose' : cutaway ? 'flange_cutaway' : undefined,
   models:SCENE_MODELS, target:SCENE_TARGET, mode:params.get('renderer') || 'auto', paused,
   onStatus({backend,target,reason}) {

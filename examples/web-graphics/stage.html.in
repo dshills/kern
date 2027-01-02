@@ -12,11 +12,11 @@ header,footer{padding:22px 4vw;font:500 12px/1.6 ui-monospace,monospace;color:#a
 strong{font:800 25px/1 system-ui;letter-spacing:-.055em;color:white}
 #status,small{color:#8be8cc}
 section{flex:1;position:relative;display:flex;align-items:center;background:radial-gradient(ellipse 47% 70% at 65% 45%,#20323b,transparent)}
-article{width:29%;margin-left:4vw;z-index:1;pointer-events:none}
+article{width:23%;overflow-wrap:anywhere;margin-left:4vw;z-index:1;pointer-events:none}
 small{font:500 12px ui-monospace,monospace;letter-spacing:.09em}
 h1{font-size:clamp(48px,5.8vw,96px);line-height:1.02;letter-spacing:-.065em;margin:20px 0}
 p{max-width:29ch;margin:0 0 30px;color:#adbdc5}
-nav{justify-content:start;pointer-events:auto}
+nav{flex-wrap:wrap;justify-content:start;pointer-events:auto}
 button{font:550 14px system-ui;padding:11px 23px;color:#f2f5ef;background:#142029;border-radius:6px;border:1px solid #394855;cursor:pointer}
 button:first-child{background:#98efd1;color:#112723;border-color:transparent}
 button:hover{filter:brightness(1.2)}
