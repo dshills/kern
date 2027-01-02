@@ -1,0 +1,738 @@
+// Retained scene registry: decodes and validates one KSCN v1 frame at a
+// time, then stores the live records compactly in a caller-owned arena. See
+// specs/web-graphics/PROTOCOL.md and specs/kern-render/SPEC.md R3.
+//
+// A zeroed Registry is an empty session. apply is transactional. Staging
+// reads records where they lie in the input and never writes the arena, so
+// a rejected frame changes nothing but the three diagnostic fields. The
+// arena needs room only for the final live records, not for a second copy.
+//
+// Live records are packed in creation order from byte 16: each entry's
+// record, then its op 6 record if it has one. Creating, removing or resizing
+// a record can move others, so offsets are valid only until the next apply.
+// Indices are valid for the whole session, because removal leaves a tombstone.
+module renderer
+import "std/scene"
+
+const reg_ok: i32 = 0i32
+const reg_bad_range: i32 = -1i32  // frame length, count or trailing bytes
+const reg_bad_magic: i32 = -2i32
+const reg_bad_version: i32 = -3i32
+const reg_bad_record: i32 = -4i32  // record header or record size
+const reg_unknown_op: i32 = -5i32
+const reg_unsupported_op: i32 = -6i32  // valid v1, outside this renderer: 10, 15, 16
+const reg_bad_value: i32 = -7i32  // nonfinite or out-of-domain payload
+const reg_bad_id: i32 = -8i32  // reused ID, or another kind
+const reg_bad_reference: i32 = -9i32  // parent, geometry, material or subject
+const reg_bad_removal: i32 = -10i32  // missing, still referenced, or the camera
+const reg_too_deep: i32 = -11i32
+const reg_bad_singleton: i32 = -12i32  // camera or environment rule
+const reg_id_capacity: i32 = -13i32  // more than 4096 IDs in the session
+const reg_payload_capacity: i32 = -14i32
+const reg_arena_capacity: i32 = -15i32  // registry.required holds the size needed
+const reg_bad_world: i32 = -16i32  // world transform exceeds f32
+
+const reg_max_entries: usize = 4096usize
+const reg_slots: usize = 8192usize
+const reg_arena_start: usize = 16usize
+const reg_max_frame: usize = 16777216usize
+const reg_max_payload: u64 = 67108864u64
+// The least f64 that rounds to an infinite f32.
+const reg_f32_limit: f64 = 340282356779733661637539395458142568448.0f64
+
+struct Entry {
+    id: u32
+    op: u32  // wire opcode, so geometry is 2, 13 or 14
+    live: bool
+    offset: usize  // record header in the arena
+    transform: usize  // op 6 record header in the arena, or 0 for identity
+    matrices: usize  // first instance float in the arena, or 0
+    revision: u32  // changes with the record or its instance matrices
+    // (and with every camera record, even an equal one)
+    transform_revision: u32  // 0 until the first op 6
+    bytes: usize  // size of the record at offset
+    parent: u32  // IDs, 0 where the kind has none
+    geometry: u32
+    material: u32
+    references: u32  // live records that name this one
+}
+
+// The outcome of the frame being staged. Positions are input offsets, with 0
+// meaning unchanged. No record starts there because the frame header does.
+struct RegPending {
+    live: bool
+    op: u32
+    bytes: usize
+    references: u32
+    record: usize
+    transform: usize
+    matrices: usize
+    place: usize  // final arena offsets, set by commit
+    place_transform: usize
+}
+
+struct Registry {
+    count: usize  // entries in use, tombstones included
+    camera: u32  // live camera ID, or 0
+    environment: u32  // live environment ID, or 0
+    used: usize  // end of the live arena bytes
+    payload: u64  // geometry, instance and environment bytes
+    serial: u32  // changes whenever a commit changes anything
+    // Diagnostics of the last apply.
+    error_offset: usize
+    error_id: u32
+    required: usize  // arena bytes the last complete frame needs
+    // Transaction state, private to this file.
+    total: usize
+    staged_camera: u32
+    staged_environment: u32
+    staged_payload: u64
+    entries: [4096]Entry
+    pending: [4096]RegPending
+    slots: [8192]u16  // open addressing by ID, entry index + 1
+}
+
+// The entry index of a live ID, or registry.count.
+func find(registry: view[Registry], id: u32) -> usize {
+    found := reg_lookup(registry, id)
+    if found == 0usize || found > registry.count { return registry.count }
+    if !registry.entries[found - 1usize].live { return registry.count }
+    return found - 1usize
+}
+
+// Validate a complete frame and commit it, or return a negative reg_ code
+// and leave the scene as it was. Pass the same arena every time, 4-byte
+// aligned if its floats are to be viewed in place. input must not overlap it.
+func apply(registry: edit[Registry], arena: edit[]u8, input: view[]u8) -> i32 {
+    registry.error_offset = 0usize
+    registry.error_id = 0u32
+    registry.required = registry.used
+    if len(input) < 16usize || len(input) > reg_max_frame || len(input) % 4usize != 0usize { return reg_bad_range }
+    if load_le[u32](input, 0usize) != 1313035083u32 { return reg_bad_magic }
+    if load_le[u32](input, 4usize) != 1u32 { return reg_fail(registry, reg_bad_version, 4usize, 0u32) }
+    if usize(load_le[u32](input, 8usize)) != len(input) { return reg_fail(registry, reg_bad_range, 8usize, 0u32) }
+    // The arena must be the one earlier frames were stored in.
+    if len(arena) < registry.used { return reg_arena_capacity }
+    records := load_le[u32](input, 12usize)
+    if records > 65535u32 || usize(records) > (len(input) - 16usize) / 16usize {
+        return reg_fail(registry, reg_bad_range, 12usize, 0u32)
+    }
+    if records == 0u32 {
+        if len(input) != 16usize { return reg_fail(registry, reg_bad_range, 16usize, 0u32) }
+        if registry.camera == 0u32 { return reg_fail(registry, reg_bad_singleton, 16usize, 0u32) }
+        return reg_ok
+    }
+    code := reg_stage(registry, arena, input, usize(records))
+    if code != reg_ok {
+        reg_rollback(registry)
+        return code
+    }
+    reg_commit(registry, arena, input)
+    return reg_ok
+}
+
+func reg_fail(registry: edit[Registry], code: i32, offset: usize, id: u32) -> i32 {
+    registry.error_offset = offset
+    registry.error_id = id
+    return code
+}
+
+// Entry index + 1, staged entries and tombstones included, or 0.
+func reg_lookup(registry: view[Registry], id: u32) -> usize {
+    slot := reg_hash(id)
+    while registry.slots[slot] != 0u16 {
+        found := usize(registry.slots[slot])
+        if registry.entries[found - 1usize].id == id { return found }
+        slot = (slot + 1usize) % reg_slots
+    }
+    return 0usize
+}
+
+func reg_hash(id: u32) -> usize { return usize(wrapping_mul(id, 2654435761u32) >> 19u32) }
+
+// At most half the slots are ever used, so probes always end.
+func reg_insert(registry: edit[Registry], id: u32) -> usize {
+    slot := reg_hash(id)
+    while registry.slots[slot] != 0u16 { slot = (slot + 1usize) % reg_slots }
+    i := registry.total
+    registry.slots[slot] = u16(i + 1usize)
+    registry.entries[i] = zero[Entry]()
+    registry.entries[i].id = id
+    registry.pending[i] = zero[RegPending]()
+    registry.total = i + 1usize
+    return i
+}
+
+// Undo insertions newest first, which restores every probe sequence exactly.
+func reg_rollback(registry: edit[Registry]) {
+    while registry.total > registry.count {
+        i := registry.total - 1usize
+        slot := reg_hash(registry.entries[i].id)
+        while usize(registry.slots[slot]) != i + 1usize { slot = (slot + 1usize) % reg_slots }
+        registry.slots[slot] = 0u16
+        registry.entries[i] = zero[Entry]()
+        registry.total = i
+    }
+}
+
+// ---- Record contents ----
+
+// Kern has no safe reinterpretation of bits as a float, so f32 values are
+// rebuilt from two factors of their scale, 2^(field - 150). Both products are
+// exact. Infinities and NaN all become infinity, which fails scene.finite.
+const reg_scale_low: [16]f64 = [1.0f64, 2.0f64, 4.0f64, 8.0f64, 16.0f64, 32.0f64, 64.0f64, 128.0f64, 256.0f64, 512.0f64, 1024.0f64, 2048.0f64, 4096.0f64, 8192.0f64, 16384.0f64, 32768.0f64]
+const reg_scale_high: [16]f64 = [0.000000000000000000000000000000000000000000000700649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625f64, 0.00000000000000000000000000000000000000004591774807899560578002877098524397178979162331140966880893561352650067419745028018951416015625f64, 0.0000000000000000000000000000000000030092655381050560203999655352889489352157838253365440550624043680727481842041015625f64, 0.000000000000000000000000000000197215226305252951352932141320696557418301608777255751192569732666015625f64, 0.00000000000000000000000001292469707114105741986576081359316958696581423282623291015625f64, 0.0000000000000000000008470329472543003390683225006796419620513916015625f64, 0.000000000000000055511151231257827021181583404541015625f64, 0.00000000000363797880709171295166015625f64, 0.0000002384185791015625f64, 0.015625f64, 1024.0f64, 67108864.0f64, 4398046511104.0f64, 288230376151711744.0f64, 18889465931478580854784.0f64, 1237940039285380274899124224.0f64]
+
+func reg_f32(data: view[]u8, at: usize) -> f32 {
+    bits := load_le[u32](data, at)
+    field := usize((bits >> 23u32) & 255u32)
+    fraction := bits & 8388607u32
+    if field != 0usize { fraction = fraction | 8388608u32 } else { field = 1usize }
+    if field == 255usize { fraction = 8388608u32 }
+    x := f64(fraction) * reg_scale_low[field % 16usize] * reg_scale_high[field / 16usize]
+    if (bits >> 31u32) != 0u32 { x = -x }
+    return f32(x)
+}
+
+func reg_finite(input: view[]u8, at: usize) -> bool { return scene.finite(reg_f32(input, at)) }
+
+func reg_vec3(input: view[]u8, at: usize) -> scene.Vec3 {
+    return scene.xyz(reg_f32(input, at), reg_f32(input, at + 4usize), reg_f32(input, at + 8usize))
+}
+
+// Check n floats in wire order. The first nonfinite one is the error.
+func reg_numbers(registry: edit[Registry], input: view[]u8, at: usize, n: usize, id: u32) -> i32 {
+    for i in 0usize..n {
+        if !reg_finite(input, at + 4usize * i) { return reg_fail(registry, reg_bad_value, at + 4usize * i, id) }
+    }
+    return reg_ok
+}
+
+func reg_matrices(registry: edit[Registry], input: view[]u8, at: usize, n: usize, id: u32) -> i32 {
+    for i in 0usize..n {
+        start := at + 64usize * i
+        var m: scene.Matrix = zero()
+        for j in 0usize..16usize { m.values[j] = reg_f32(input, start + 4usize * j) }
+        if !scene.valid_matrix(m) {
+            code := reg_numbers(registry, input, start, 16usize, id)
+            if code != reg_ok { return code }
+            return reg_fail(registry, reg_bad_value, start, id)
+        }
+    }
+    return reg_ok
+}
+
+// Bytes per vertex, or 0 if op is not geometry.
+func reg_stride(op: u32) -> usize {
+    if op == 2u32 { return 24usize }
+    if op == 13u32 { return 32usize }
+    if op == 14u32 { return 48usize }
+    return 0usize
+}
+
+func reg_geometry(registry: edit[Registry], input: view[]u8, start: usize, bytes: usize, op: u32, id: u32) -> i32 {
+    if bytes < 24usize { return reg_fail(registry, reg_bad_record, start, id) }
+    stride := reg_stride(op)
+    vertices := load_le[u32](input, start + 16usize)
+    indices := load_le[u32](input, start + 20usize)
+    if vertices < 3u32 || indices == 0u32 || indices % 3u32 != 0u32 { return reg_fail(registry, reg_bad_value, start, id) }
+    if u64(bytes) != 24u64 + u64(stride) * u64(vertices) + 4u64 * u64(indices) { return reg_fail(registry, reg_bad_record, start, id) }
+    at := start + 24usize
+    for i in 0usize..usize(vertices) {
+        for j in 0usize..stride / 4usize {
+            if !reg_finite(input, at + 4usize * j) { return reg_fail(registry, reg_bad_value, at + 4usize * j, id) }
+        }
+        normal := reg_vec3(input, at + 12usize)
+        if !scene.unit(normal) { return reg_fail(registry, reg_bad_value, at + 12usize, id) }
+        if op == 14u32 {
+            tangent := reg_vec3(input, at + 32usize)
+            if !scene.unit(tangent) || !scene.perpendicular(normal, tangent) { return reg_fail(registry, reg_bad_value, at + 32usize, id) }
+            w := reg_f32(input, at + 44usize)
+            if w != 1.0f32 && w != -1.0f32 { return reg_fail(registry, reg_bad_value, at + 44usize, id) }
+        }
+        at = at + stride
+    }
+    for i in 0usize..usize(indices) {
+        if load_le[u32](input, at) >= vertices { return reg_fail(registry, reg_bad_value, at, id) }
+        at = at + 4usize
+    }
+    return reg_ok
+}
+
+func reg_environment(registry: edit[Registry], input: view[]u8, start: usize, bytes: usize, id: u32) -> i32 {
+    if bytes < 28usize { return reg_fail(registry, reg_bad_record, start, id) }
+    width := load_le[u32](input, start + 16usize)
+    height := load_le[u32](input, start + 20usize)
+    if height == 0u32 || height > 128u32 || width != 2u32 * height { return reg_fail(registry, reg_bad_value, start, id) }
+    if load_le[u32](input, start + 24usize) != 1u32 { return reg_fail(registry, reg_bad_value, start, id) }
+    floats := 3usize * usize(width) * usize(height)
+    if bytes != 28usize + 4usize * floats { return reg_fail(registry, reg_bad_record, start, id) }
+    for i in 0usize..floats {
+        at := start + 28usize + 4usize * i
+        x := reg_f32(input, at)
+        // Also false for NaN.
+        if !(x >= 0.0f32 && x <= 65504.0f32) { return reg_fail(registry, reg_bad_value, at, id) }
+    }
+    return reg_ok
+}
+
+// The exact size of a record with a fixed layout, else 0.
+func reg_fixed_bytes(op: u32) -> usize {
+    if op == 1u32 { return 20usize }
+    if op == 3u32 { return 36usize }
+    if op == 4u32 { return 28usize }
+    if op == 6u32 { return 56usize }
+    if op == 7u32 { return 32usize }
+    if op == 8u32 { return 44usize }
+    if op == 9u32 { return 52usize }
+    if op == 11u32 { return 16usize }
+    return 0usize
+}
+
+// Check one record on its own, without the registry's contents.
+func reg_decode(registry: edit[Registry], input: view[]u8, start: usize, bytes: usize, op: u32, id: u32) -> i32 {
+    if op == 10u32 || op == 15u32 || op == 16u32 { return reg_fail(registry, reg_unsupported_op, start, id) }
+    if op == 0u32 || op > 17u32 { return reg_fail(registry, reg_unknown_op, start, id) }
+    if reg_stride(op) != 0usize { return reg_geometry(registry, input, start, bytes, op, id) }
+    if op == 17u32 { return reg_environment(registry, input, start, bytes, id) }
+    at := start + 16usize
+    if op == 5u32 || op == 12u32 {
+        if op == 5u32 { at = start + 28usize }
+        if start + bytes < at + 4usize { return reg_fail(registry, reg_bad_record, start, id) }
+        n := load_le[u32](input, at)
+        at = at + 4usize
+        if n == 0u32 || n > 65535u32 { return reg_fail(registry, reg_bad_value, start, id) }
+        if start + bytes - at != 64usize * usize(n) { return reg_fail(registry, reg_bad_record, start, id) }
+        return reg_matrices(registry, input, at, usize(n), id)
+    }
+    if bytes != reg_fixed_bytes(op) { return reg_fail(registry, reg_bad_record, start, id) }
+    if op == 1u32 || op == 4u32 || op == 11u32 { return reg_ok }
+    code := reg_numbers(registry, input, at, (bytes - 16usize) / 4usize, id)
+    if code != reg_ok { return code }
+    valid := true
+    if op == 3u32 {
+        valid = scene.color(reg_vec3(input, at)) && scene.fraction(reg_f32(input, at + 12usize)) && scene.fraction(reg_f32(input, at + 16usize))
+    }
+    if op == 6u32 {
+        q := scene.quat(reg_f32(input, at + 12usize), reg_f32(input, at + 16usize), reg_f32(input, at + 20usize), reg_f32(input, at + 24usize))
+        valid = scene.unit_square(scene.rotation_square(q)) && scene.positive(reg_vec3(input, at + 28usize))
+    }
+    if op == 7u32 || op == 8u32 {
+        valid = scene.color(reg_vec3(input, at)) && reg_f32(input, at + 12usize) >= 0.0f32
+        if op == 8u32 && !scene.unit(reg_vec3(input, at + 16usize)) { valid = false }
+    }
+    if op == 9u32 {
+        eye := reg_vec3(input, at)
+        target := reg_vec3(input, at + 12usize)
+        fov := reg_f32(input, at + 24usize)
+        near := reg_f32(input, at + 28usize)
+        far := reg_f32(input, at + 32usize)
+        valid = (eye.x != target.x || eye.z != target.z) && fov > 0.0f32 && fov < 3.1415927f32 && near > 0.0f32 && near < far
+    }
+    if !valid { return reg_fail(registry, reg_bad_value, start, id) }
+    return reg_ok
+}
+
+// ---- Staging ----
+
+func reg_kind(op: u32) -> u32 {
+    if op == 13u32 || op == 14u32 { return 2u32 }
+    return op
+}
+
+func reg_replaceable(kind: u32) -> bool {
+    return kind == 2u32 || kind == 3u32 || kind == 7u32 || kind == 8u32 || kind == 9u32 || kind == 17u32
+}
+
+func reg_payload(op: u32, bytes: usize) -> u64 {
+    if reg_stride(op) != 0usize { return u64(bytes) - 24u64 }
+    if op == 5u32 { return u64(bytes) - 32u64 }
+    if op == 17u32 { return u64(bytes) - 28u64 }
+    return 0u64
+}
+
+// Whether id is live at this record and of this kind.
+func reg_is(registry: view[Registry], id: u32, kind: u32) -> bool {
+    found := reg_lookup(registry, id)
+    if found == 0usize { return false }
+    return registry.pending[found - 1usize].live && reg_kind(registry.pending[found - 1usize].op) == kind
+}
+
+func reg_count_reference(registry: edit[Registry], id: u32, add: bool) {
+    if id == 0u32 { return }
+    i := reg_lookup(registry, id) - 1usize
+    n := registry.pending[i].references
+    if add { registry.pending[i].references = n + 1u32 } else { registry.pending[i].references = n - 1u32 }
+}
+
+func reg_stage(registry: edit[Registry], arena: view[]u8, input: view[]u8, records: usize) -> i32 {
+    registry.total = registry.count
+    registry.staged_camera = registry.camera
+    registry.staged_environment = registry.environment
+    registry.staged_payload = registry.payload
+    for i in 0usize..registry.count {
+        var p: RegPending = zero()
+        p.live = registry.entries[i].live
+        p.op = registry.entries[i].op
+        p.bytes = registry.entries[i].bytes
+        p.references = registry.entries[i].references
+        registry.pending[i] = p
+    }
+    start := 16usize
+    moved := false
+    for i in 0usize..records {
+        if len(input) - start < 16usize { return reg_fail(registry, reg_bad_range, start, 0u32) }
+        op := load_le[u32](input, start)
+        bytes := usize(load_le[u32](input, start + 4usize))
+        id := load_le[u32](input, start + 8usize)
+        if id == 0u32 || load_le[u32](input, start + 12usize) != 0u32 || bytes < 16usize || bytes % 4usize != 0usize || bytes > len(input) - start {
+            return reg_fail(registry, reg_bad_record, start, id)
+        }
+        code := reg_decode(registry, input, start, bytes, op, id)
+        if code != reg_ok { return code }
+        found := reg_lookup(registry, id)
+        if op == 6u32 || op == 11u32 || op == 12u32 {
+            code = reg_change(registry, input, start, op, id, found)
+        } else {
+            code = reg_define(registry, input, start, bytes, op, id, found)
+        }
+        if code != reg_ok { return code }
+        if op == 5u32 || op == 6u32 || op == 12u32 { moved = true }
+        start = start + bytes
+    }
+    if start != len(input) { return reg_fail(registry, reg_bad_range, start, 0u32) }
+    if registry.staged_camera == 0u32 { return reg_fail(registry, reg_bad_singleton, start, 0u32) }
+    if moved {
+        code := reg_validate_worlds(registry, arena, input)
+        if code != reg_ok { return code }
+    }
+    // At most 64 MiB of payload and 4096 small headers, so this fits wasm32.
+    need := reg_arena_start
+    for i in 0usize..registry.total {
+        if registry.pending[i].live {
+            need = need + registry.pending[i].bytes
+            if registry.entries[i].transform != 0usize || registry.pending[i].transform != 0usize { need = need + 56usize }
+        }
+    }
+    registry.required = need
+    if need > len(arena) { return reg_fail(registry, reg_arena_capacity, start, 0u32) }
+    return reg_ok
+}
+
+// Ops 6, 11 and 12 act on an existing subject.
+func reg_change(registry: edit[Registry], input: view[]u8, start: usize, op: u32, id: u32, found: usize) -> i32 {
+    missing := reg_bad_reference
+    if op == 11u32 { missing = reg_bad_removal }
+    if found == 0usize { return reg_fail(registry, missing, start, id) }
+    i := found - 1usize
+    if !registry.pending[i].live { return reg_fail(registry, missing, start, id) }
+    prior := registry.pending[i].op
+    if op == 6u32 {
+        if prior != 1u32 && prior != 4u32 && prior != 5u32 { return reg_fail(registry, reg_bad_reference, start, id) }
+        registry.pending[i].transform = start
+        return reg_ok
+    }
+    if op == 12u32 {
+        // The record sizes agree exactly when the instance counts do.
+        bytes := usize(load_le[u32](input, start + 4usize))
+        if prior != 5u32 || registry.pending[i].bytes != bytes + 12usize { return reg_fail(registry, reg_bad_reference, start, id) }
+        registry.pending[i].matrices = start + 20usize
+        return reg_ok
+    }
+    if registry.pending[i].references != 0u32 || prior == 9u32 { return reg_fail(registry, reg_bad_removal, start, id) }
+    reg_count_reference(registry, registry.entries[i].parent, false)
+    reg_count_reference(registry, registry.entries[i].geometry, false)
+    reg_count_reference(registry, registry.entries[i].material, false)
+    registry.staged_payload = registry.staged_payload - reg_payload(prior, registry.pending[i].bytes)
+    if prior == 17u32 { registry.staged_environment = 0u32 }
+    registry.pending[i] = zero[RegPending]()
+    return reg_ok
+}
+
+func reg_define(registry: edit[Registry], input: view[]u8, start: usize, bytes: usize, op: u32, id: u32, found: usize) -> i32 {
+    prior_payload := 0u64
+    if found != 0usize {
+        kind := reg_kind(op)
+        if !reg_is(registry, id, kind) || !reg_replaceable(kind) { return reg_fail(registry, reg_bad_id, start, id) }
+        prior_payload = reg_payload(registry.pending[found - 1usize].op, registry.pending[found - 1usize].bytes)
+    } else {
+        if registry.total == reg_max_entries { return reg_fail(registry, reg_id_capacity, start, id) }
+    }
+    parent := 0u32
+    shape := 0u32
+    finish := 0u32
+    if op == 1u32 || op == 4u32 || op == 5u32 { parent = load_le[u32](input, start + 16usize) }
+    if op == 4u32 || op == 5u32 {
+        shape = load_le[u32](input, start + 20usize)
+        finish = load_le[u32](input, start + 24usize)
+    }
+    depth := 1u32
+    ancestor := parent
+    while ancestor != 0u32 {
+        if !reg_is(registry, ancestor, 1u32) { return reg_fail(registry, reg_bad_reference, start, id) }
+        depth = depth + 1u32
+        if depth > 64u32 { return reg_fail(registry, reg_too_deep, start, id) }
+        ancestor = registry.entries[reg_lookup(registry, ancestor) - 1usize].parent
+    }
+    if (op == 4u32 || op == 5u32) && (!reg_is(registry, shape, 2u32) || !reg_is(registry, finish, 3u32)) {
+        return reg_fail(registry, reg_bad_reference, start, id)
+    }
+    if op == 9u32 {
+        if registry.staged_camera != 0u32 && registry.staged_camera != id { return reg_fail(registry, reg_bad_singleton, start, id) }
+        registry.staged_camera = id
+    }
+    if op == 17u32 {
+        if registry.staged_environment != 0u32 {
+            // The width follows from the height, so equal sizes mean equal dimensions.
+            if registry.staged_environment != id || registry.pending[found - 1usize].bytes != bytes {
+                return reg_fail(registry, reg_bad_singleton, start, id)
+            }
+        }
+        registry.staged_environment = id
+    }
+    registry.staged_payload = registry.staged_payload + reg_payload(op, bytes) - prior_payload
+    if registry.staged_payload > reg_max_payload { return reg_fail(registry, reg_payload_capacity, start, id) }
+    i := 0usize
+    if found != 0usize {
+        i = found - 1usize
+    } else {
+        i = reg_insert(registry, id)
+        registry.entries[i].parent = parent
+        registry.entries[i].geometry = shape
+        registry.entries[i].material = finish
+        reg_count_reference(registry, parent, true)
+        reg_count_reference(registry, shape, true)
+        reg_count_reference(registry, finish, true)
+    }
+    registry.pending[i].live = true
+    registry.pending[i].op = op
+    registry.pending[i].bytes = bytes
+    registry.pending[i].record = start
+    return reg_ok
+}
+
+// ---- World transforms ----
+
+// Rows 0 to 2 of a column-major affine matrix, three per column.
+struct RegAffine { m: [12]f64 }
+
+func reg_identity() -> RegAffine {
+    return RegAffine { m: [1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64] }
+}
+
+// T * R * S of the op 6 record at `at`, which has already been validated.
+func reg_local(data: view[]u8, at: usize) -> RegAffine {
+    x := f64(reg_f32(data, at + 28usize))
+    y := f64(reg_f32(data, at + 32usize))
+    z := f64(reg_f32(data, at + 36usize))
+    w := f64(reg_f32(data, at + 40usize))
+    a := f64(reg_f32(data, at + 44usize))
+    b := f64(reg_f32(data, at + 48usize))
+    c := f64(reg_f32(data, at + 52usize))
+    k := 2.0f64 / (x * x + y * y + z * z + w * w)
+    return RegAffine {
+        m: [a * (1.0f64 - k * (y * y + z * z)), a * k * (x * y + z * w), a * k * (x * z - y * w), b * k * (x * y - z * w), b * (1.0f64 - k * (x * x + z * z)), b * k * (y * z + x * w), c * k * (x * z + y * w), c * k * (y * z - x * w), c * (1.0f64 - k * (x * x + y * y)), f64(reg_f32(data, at + 16usize)), f64(reg_f32(data, at + 20usize)), f64(reg_f32(data, at + 24usize))],
+    }
+}
+
+func reg_compose(a: RegAffine, b: RegAffine) -> RegAffine {
+    var result: RegAffine = zero()
+    for k in 0usize..4usize {
+        for j in 0usize..3usize {
+            v := a.m[j] * b.m[3usize * k] + a.m[j + 3usize] * b.m[3usize * k + 1usize] + a.m[j + 6usize] * b.m[3usize * k + 2usize]
+            if k == 3usize { v = v + a.m[j + 9usize] }
+            result.m[3usize * k + j] = v
+        }
+    }
+    return result
+}
+
+// Whether every component is finite as an f32. NaN fails both comparisons.
+func reg_fits(a: RegAffine) -> bool {
+    for i in 0usize..12usize {
+        if !(a.m[i] < reg_f32_limit && a.m[i] > -reg_f32_limit) { return false }
+    }
+    return true
+}
+
+// Check every world transform this frame can have changed. Entries are in
+// creation order, so an overflowing group is reported before its children.
+func reg_validate_worlds(registry: edit[Registry], arena: view[]u8, input: view[]u8) -> i32 {
+    for i in 0usize..registry.total {
+        op := registry.pending[i].op
+        if registry.pending[i].live && (op == 1u32 || op == 4u32 || op == 5u32) {
+            var chain: [65]usize = zero()
+            depth := 0usize
+            dirty := registry.pending[i].record != 0usize || registry.pending[i].matrices != 0usize
+            placed := false
+            at := i
+            more := true
+            while more {
+                chain[depth] = at
+                depth = depth + 1usize
+                if registry.pending[at].transform != 0usize { dirty = true }
+                if registry.pending[at].transform != 0usize || registry.entries[at].transform != 0usize { placed = true }
+                parent := registry.entries[at].parent
+                if parent == 0u32 { more = false } else { at = reg_lookup(registry, parent) - 1usize }
+            }
+            if dirty && placed {
+                world := reg_identity()
+                while depth > 0usize {
+                    depth = depth - 1usize
+                    at = chain[depth]
+                    if registry.pending[at].transform != 0usize {
+                        world = reg_compose(world, reg_local(input, registry.pending[at].transform))
+                    } else {
+                        if registry.entries[at].transform != 0usize {
+                            world = reg_compose(world, reg_local(arena, registry.entries[at].transform))
+                        }
+                    }
+                }
+                valid := reg_fits(world)
+                if valid && op == 5u32 {
+                    n := (registry.pending[i].bytes - 32usize) / 64usize
+                    if registry.pending[i].matrices != 0usize {
+                        valid = reg_batch_fits(world, input, registry.pending[i].matrices, n)
+                    } else {
+                        if registry.pending[i].record != 0usize {
+                            valid = reg_batch_fits(world, input, registry.pending[i].record + 32usize, n)
+                        } else {
+                            valid = reg_batch_fits(world, arena, registry.entries[i].matrices, n)
+                        }
+                    }
+                }
+                if !valid { return reg_fail(registry, reg_bad_world, len(input), registry.entries[i].id) }
+            }
+        }
+    }
+    return reg_ok
+}
+
+func reg_batch_fits(world: RegAffine, data: view[]u8, at: usize, n: usize) -> bool {
+    for i in 0usize..n {
+        var m: RegAffine = zero()
+        for k in 0usize..4usize {
+            for j in 0usize..3usize { m.m[3usize * k + j] = f64(reg_f32(data, at + 64usize * i + 16usize * k + 4usize * j)) }
+        }
+        if !reg_fits(reg_compose(world, m)) { return false }
+    }
+    return true
+}
+
+// ---- Commit ----
+
+// All sizes are multiples of four.
+func reg_same(a: view[]u8, at: usize, b: view[]u8, bt: usize, bytes: usize) -> bool {
+    for i in 0usize..bytes / 4usize {
+        if load_le[u32](a, at + 4usize * i) != load_le[u32](b, bt + 4usize * i) { return false }
+    }
+    return true
+}
+
+func reg_copy(arena: edit[]u8, to: usize, input: view[]u8, from: usize, bytes: usize) {
+    for i in 0usize..bytes / 4usize { store_le[u32](arena, to + 4usize * i, load_le[u32](input, from + 4usize * i)) }
+}
+
+// Move bytes within the arena in the one requested direction. The ranges may
+// overlap, since a move down copies forward and a move up copies backward.
+func reg_move(arena: edit[]u8, to: usize, from: usize, bytes: usize, down: bool) {
+    words := bytes / 4usize
+    if down && to < from {
+        for i in 0usize..words { store_le[u32](arena, to + 4usize * i, load_le[u32](arena, from + 4usize * i)) }
+    }
+    if !down && to > from {
+        i := words
+        while i > 0usize {
+            i = i - 1usize
+            store_le[u32](arena, to + 4usize * i, load_le[u32](arena, from + 4usize * i))
+        }
+    }
+}
+
+// Cannot fail. Staging has proved that every final record fits.
+func reg_commit(registry: edit[Registry], arena: edit[]u8, input: view[]u8) {
+    // Forget replacements that change nothing, then assign final places. A
+    // camera record always counts, because even an equal one resets the orbit.
+    changed := false
+    shifted := false
+    cursor := reg_arena_start
+    for i in 0usize..registry.total {
+        e := registry.entries[i]
+        p := registry.pending[i]
+        if p.live {
+            if e.live {
+                if p.record != 0usize && p.op != 9u32 && p.bytes == e.bytes && reg_same(arena, e.offset, input, p.record, p.bytes) { p.record = 0usize }
+                if p.matrices != 0usize && reg_same(arena, e.matrices, input, p.matrices, p.bytes - 32usize) { p.matrices = 0usize }
+                if p.transform != 0usize && e.transform != 0usize && reg_same(arena, e.transform, input, p.transform, 56usize) { p.transform = 0usize }
+            }
+            p.place = cursor
+            cursor = cursor + p.bytes
+            if p.transform != 0usize || e.transform != 0usize {
+                p.place_transform = cursor
+                cursor = cursor + 56usize
+            }
+            if p.record != 0usize || p.matrices != 0usize || p.transform != 0usize { changed = true }
+            if e.live && (p.place != e.offset || (e.transform != 0usize && p.place_transform != e.transform)) { shifted = true }
+            registry.pending[i] = p
+        } else {
+            if e.live || i >= registry.count { changed = true }
+        }
+    }
+    // Surviving blocks keep their order. Move those going down first, in
+    // ascending order, then those going up, in descending order. No move can
+    // then overwrite a block that has not moved yet.
+    if shifted {
+        for i in 0usize..registry.count { reg_shift(registry, arena, i, true) }
+        i := registry.count
+        while i > 0usize {
+            i = i - 1usize
+            reg_shift(registry, arena, i, false)
+        }
+    }
+    for i in 0usize..registry.total {
+        e := registry.entries[i]
+        p := registry.pending[i]
+        if p.live {
+            if p.record != 0usize { reg_copy(arena, p.place, input, p.record, p.bytes) }
+            e.matrices = 0usize
+            if p.op == 5u32 { e.matrices = p.place + 32usize }
+            if p.matrices != 0usize { reg_copy(arena, e.matrices, input, p.matrices, p.bytes - 32usize) }
+            if p.transform != 0usize {
+                reg_copy(arena, p.place_transform, input, p.transform, 56usize)
+                e.transform_revision = wrapping_add(e.transform_revision, 1u32)
+            }
+            if p.record != 0usize || p.matrices != 0usize { e.revision = wrapping_add(e.revision, 1u32) }
+            e.live = true
+            e.op = p.op
+            e.bytes = p.bytes
+            e.references = p.references
+            e.offset = p.place
+            e.transform = p.place_transform
+            registry.entries[i] = e
+        } else {
+            // A tombstone keeps its ID and last opcode.
+            if e.live || i >= registry.count {
+                var gone: Entry = zero()
+                gone.id = e.id
+                gone.op = e.op
+                gone.revision = wrapping_add(e.revision, 1u32)
+                registry.entries[i] = gone
+            }
+        }
+    }
+    registry.count = registry.total
+    registry.camera = registry.staged_camera
+    registry.environment = registry.staged_environment
+    registry.payload = registry.staged_payload
+    registry.used = cursor
+    if changed { registry.serial = wrapping_add(registry.serial, 1u32) }
+}
+
+func reg_shift(registry: view[Registry], arena: edit[]u8, i: usize, down: bool) {
+    e := registry.entries[i]
+    p := registry.pending[i]
+    if !e.live || !p.live { return }
+    if !down && e.transform != 0usize && p.transform == 0usize { reg_move(arena, p.place_transform, e.transform, 56usize, false) }
+    if p.record == 0usize { reg_move(arena, p.place, e.offset, p.bytes, down) }
+    if down && e.transform != 0usize && p.transform == 0usize { reg_move(arena, p.place_transform, e.transform, 56usize, true) }
+}

@@ -1,0 +1,18 @@
+module renderer
+
+extern "C" func registry_bytes() -> u32 { return u32(size_of[Registry]()) }
+
+contract { requires "state owns an aligned zeroed or initialized Registry, arena and input are live for their given lengths, and all three regions are disjoint" }
+func apply_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, input: RawPtr[u8], length: u32) -> i32 {
+    unsafe {
+        with r := ptr_edit(state) {
+            with a := ptr_edit_seq(arena, usize(capacity)) {
+                return apply(r, a, ptr_view_seq(input, usize(length)))
+            }
+        }
+    }
+}
+
+extern "C" func render_apply(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, input: RawPtr[u8], length: u32) -> i32 {
+    return apply_at(state, arena, capacity, input, length)
+}

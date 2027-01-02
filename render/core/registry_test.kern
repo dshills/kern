@@ -1,0 +1,346 @@
+// Tests of registry.kern. Frames are built here word by word, so they do not
+// depend on std/scene's writer agreeing with the decoder.
+module renderer
+
+struct RegFrame { bytes: Vec[u8]; records: u32 }
+
+func rt_new() -> RegFrame {
+    f := RegFrame { bytes: Vec[u8].new(), records: 0u32 }
+    f.bytes.resize(16usize, 0u8)
+    return f
+}
+
+impl RegFrame {
+    func word(edit self, x: u32) {
+        at := self.bytes.len()
+        self.bytes.resize(at + 4usize, 0u8)
+        store_le[u32](self.bytes.as_edit(), at, x)
+    }
+    func words(edit self, xs: view[]u32) { for x in xs { self.word(x) } }
+    func record(edit self, op: u32, id: u32, payload: view[]u32) {
+        header := [op, 16u32 + 4u32 * u32(len(payload)), id, 0u32]
+        self.words(header)
+        self.words(payload)
+        self.records = self.records + 1u32
+    }
+    func bare(edit self, op: u32, id: u32) {
+        var none: [0]u32 = zero()
+        self.record(op, id, none)
+    }
+    func camera(edit self) {
+        p1 := [0u32, rt_one, rt_five, 0u32, 0u32, 0u32, rt_half, rt_half, rt_five]
+        self.record(9u32, 1u32, p1)
+    }
+    func triangle(edit self, id: u32, x: u32) {
+        p2 := [3u32, 3u32, x, 0u32, 0u32, 0u32, 0u32, rt_one, rt_one, 0u32, 0u32, 0u32, 0u32, rt_one, 0u32, rt_one, 0u32, 0u32, 0u32, rt_one, 0u32, 1u32, 2u32]
+        self.record(2u32, id, p2)
+    }
+    func material(edit self, id: u32, red: u32) {
+        p3 := [red, rt_half, rt_half, rt_one, 0u32]
+        self.record(3u32, id, p3)
+    }
+    func move_to(edit self, id: u32, x: u32, scale: u32) {
+        p4 := [x, 0u32, 0u32, 0u32, 0u32, 0u32, rt_one, scale, scale, scale]
+        self.record(6u32, id, p4)
+    }
+    // Writes the header. Returns apply's result.
+    func send(edit self, r: edit[Registry], arena: edit[]u8) -> i32 {
+        size := u32(self.bytes.len())
+        store_le[u32](self.bytes.as_edit(), 0usize, 1313035083u32)
+        store_le[u32](self.bytes.as_edit(), 4usize, 1u32)
+        store_le[u32](self.bytes.as_edit(), 8usize, size)
+        store_le[u32](self.bytes.as_edit(), 12usize, self.records)
+        return apply(r, arena, self.bytes.as_view())
+    }
+}
+
+// f32 bits.
+const rt_half: u32 = 1056964608u32
+const rt_one: u32 = 1065353216u32
+const rt_five: u32 = 1084227584u32
+const rt_huge: u32 = 2123789977u32  // about 1e38
+const rt_infinity: u32 = 2139095040u32
+const rt_nan: u32 = 2143289344u32
+
+// Camera 1, group 2, triangle 3, material 4, mesh 5, batch 6 of one instance.
+func rt_scene(r: edit[Registry], arena: edit[]u8) {
+    f := rt_new()
+    f.camera()
+    p5 := [0u32]
+    f.record(1u32, 2u32, p5)
+    f.triangle(3u32, 0u32)
+    f.material(4u32, rt_one)
+    p6 := [2u32, 3u32, 4u32]
+    f.record(4u32, 5u32, p6)
+    p7 := [2u32, 3u32, 4u32, 1u32, rt_one, 0u32, 0u32, 0u32, 0u32, rt_one, 0u32, 0u32, 0u32, 0u32, rt_one, 0u32, rt_five, 0u32, 0u32, rt_one]
+    f.record(5u32, 6u32, p7)
+    expect(f.send(r, arena) == reg_ok)
+}
+
+func test_f32_bits() {
+    var b: [4]u8 = zero()
+    store_le[u32](b, 0usize, rt_five)
+    expect(reg_f32(b, 0usize) == 5.0f32)
+    store_le[u32](b, 0usize, rt_five | 2147483648u32)
+    expect(reg_f32(b, 0usize) == -5.0f32)
+    store_le[u32](b, 0usize, 1036831949u32)
+    expect(reg_f32(b, 0usize) == 0.1f32)
+    // The least subnormal, doubled 149 times, is one.
+    store_le[u32](b, 0usize, 1u32)
+    x := reg_f32(b, 0usize)
+    for i in 0usize..149usize { x = x * 2.0f32 }
+    expect(x == 1.0f32)
+    store_le[u32](b, 0usize, rt_infinity - 1u32)
+    expect(reg_finite(b, 0usize))
+    store_le[u32](b, 0usize, rt_infinity)
+    expect(!reg_finite(b, 0usize))
+    store_le[u32](b, 0usize, rt_nan)
+    expect(!reg_finite(b, 0usize))
+}
+
+func test_layout_and_lookup() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        expect(r.count == 6usize && r.camera == 1u32 && r.environment == 0u32)
+        expect(r.payload == 148u64)
+        expect(r.entries[0usize].offset == 16usize)
+        cursor := 16usize
+        for i in 0usize..6usize {
+            e := r.entries[i]
+            expect(e.live && e.id == u32(i) + 1u32 && e.offset == cursor && e.transform == 0usize)
+            expect(load_le[u32](arena, e.offset) == e.op && load_le[u32](arena, e.offset + 8usize) == e.id)
+            expect(find(r, e.id) == i && e.revision == 1u32)
+            cursor = cursor + e.bytes
+        }
+        expect(r.used == cursor && r.required == cursor)
+        expect(r.entries[5usize].matrices == r.entries[5usize].offset + 32usize)
+        expect(r.entries[1usize].references == 2u32 && r.entries[2usize].references == 2u32)
+        expect(find(r, 99u32) == r.count && find(r, 0u32) == r.count)
+    }
+}
+
+func test_revisions_follow_their_data() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        serial := r.serial
+        // Byte-identical data is not a change.
+        f := rt_new()
+        f.triangle(3u32, 0u32)
+        f.material(4u32, rt_one)
+        expect(f.send(r, arena) == reg_ok)
+        expect(r.serial == serial && r.entries[2usize].revision == 1u32)
+        // A moved batch keeps its data revision, and its matrices move with it.
+        g := rt_new()
+        g.move_to(5u32, rt_five, rt_one)
+        g.move_to(6u32, rt_one, rt_one)
+        g.material(4u32, 0u32)
+        expect(g.send(r, arena) == reg_ok)
+        e := r.entries[5usize]
+        expect(e.revision == 1u32 && e.transform_revision == 1u32)
+        expect(e.transform == e.offset + e.bytes && load_le[u32](arena, e.transform) == 6u32)
+        expect(load_le[u32](arena, e.matrices + 48usize) == rt_five)
+        expect(r.entries[3usize].revision == 2u32 && r.entries[2usize].revision == 1u32)
+        h := rt_new()
+        p8 := [1u32, rt_one, 0u32, 0u32, 0u32, 0u32, rt_one, 0u32, 0u32, 0u32, 0u32, rt_one, 0u32, rt_half, 0u32, 0u32, rt_one]
+        h.record(12u32, 6u32, p8)
+        expect(h.send(r, arena) == reg_ok)
+        expect(r.entries[5usize].revision == 2u32 && r.entries[5usize].transform_revision == 1u32)
+        expect(load_le[u32](arena, r.entries[5usize].matrices + 48usize) == rt_half)
+        expect(load_le[u32](arena, r.entries[5usize].offset) == 5u32)
+    }
+}
+
+func test_removal_compacts_and_tombstones() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        used := r.used
+        f := rt_new()
+        f.bare(11u32, 5u32)
+        expect(f.send(r, arena) == reg_ok)
+        expect(r.count == 6usize && !r.entries[4usize].live && r.entries[4usize].id == 5u32)
+        expect(find(r, 5u32) == r.count && r.used == used - 28usize)
+        expect(load_le[u32](arena, r.entries[5usize].offset + 8usize) == 6u32)
+        expect(load_le[u32](arena, r.entries[5usize].matrices + 48usize) == rt_five)
+        expect(r.entries[2usize].references == 1u32)
+        // The ID is spent.
+        g := rt_new()
+        p9 := [0u32]
+        g.record(1u32, 5u32, p9)
+        expect(g.send(r, arena) == reg_bad_id && r.error_id == 5u32 && r.error_offset == 16usize)
+        // A referenced record and the camera both stay.
+        h := rt_new()
+        h.bare(11u32, 3u32)
+        expect(h.send(r, arena) == reg_bad_removal)
+        k := rt_new()
+        k.bare(11u32, 1u32)
+        expect(k.send(r, arena) == reg_bad_removal)
+    }
+}
+
+// A frame whose last record fails must leave every stored byte alone.
+func test_late_failure_changes_nothing() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        before := arena
+        serial := r.serial
+        used := r.used
+        f := rt_new()
+        p10 := [2u32]
+        f.record(1u32, 7u32, p10)
+        f.move_to(5u32, rt_five, rt_one)
+        f.triangle(3u32, rt_half)
+        f.bare(11u32, 6u32)
+        p11 := [42u32]
+        f.record(1u32, 8u32, p11)
+        expect(f.send(r, arena) == reg_bad_reference)
+        expect(r.error_id == 8u32 && r.error_offset == 16usize + 20usize + 56usize + 108usize + 16usize)
+        expect(r.count == 6usize && r.serial == serial && r.used == used && r.payload == 148u64)
+        expect(find(r, 6u32) == 5usize && find(r, 7u32) == r.count)
+        expect(r.entries[1usize].references == 2u32)
+        for i in 0usize..1024usize { expect(arena[i] == before[i]) }
+        // The refused IDs were never issued.
+        g := rt_new()
+        p12 := [0u32]
+        g.record(1u32, 8u32, p12)
+        p13 := [8u32]
+        g.record(1u32, 7u32, p13)
+        expect(g.send(r, arena) == reg_ok)
+        expect(find(r, 8u32) == 6usize && find(r, 7u32) == 7usize)
+    }
+}
+
+func test_arena_capacity_is_exact() {
+    owner := Box.new(zero[Registry]())
+    var arena: [72]u8 = zero()
+    var exact: [88]u8 = zero()
+    with r := owner.at() {
+        f := rt_new()
+        f.camera()
+        p14 := [0u32]
+        f.record(1u32, 2u32, p14)
+        expect(f.send(r, arena) == reg_arena_capacity)
+        expect(r.required == 88usize && r.count == 0usize && r.used == 0usize)
+        expect(f.send(r, exact) == reg_ok && r.used == 88usize)
+        // Storage smaller than what is already in use is refused, not read.
+        idle := rt_new()
+        idle.move_to(2u32, rt_one, rt_one)
+        expect(idle.send(r, arena) == reg_arena_capacity)
+    }
+}
+
+func test_rejected_values() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        empty := rt_new()
+        expect(empty.send(r, arena) == reg_bad_singleton)
+        rt_scene(r, arena)
+        expect(empty.send(r, arena) == reg_ok)
+        a := rt_new()
+        a.triangle(3u32, rt_nan)
+        expect(a.send(r, arena) == reg_bad_value && r.error_offset == 40usize && r.error_id == 3u32)
+        b := rt_new()
+        p15 := [0u32, 1u32]
+        b.record(10u32, 9u32, p15)
+        expect(b.send(r, arena) == reg_unsupported_op && r.error_id == 9u32)
+        c := rt_new()
+        c.bare(18u32, 9u32)
+        expect(c.send(r, arena) == reg_unknown_op)
+        d := rt_new()
+        p16 := [rt_one, rt_one, rt_one, rt_infinity]
+        d.record(7u32, 9u32, p16)
+        expect(d.send(r, arena) == reg_bad_value && r.error_offset == 44usize)
+        // Each local scale is finite, but not their product.
+        e := rt_new()
+        e.move_to(2u32, 0u32, rt_huge)
+        e.move_to(5u32, 0u32, rt_huge)
+        expect(e.send(r, arena) == reg_bad_world && r.error_id == 5u32)
+        expect(r.entries[4usize].transform == 0usize)
+        // A count whose byte size wraps 32 bits.
+        g := rt_new()
+        p17 := [4294967295u32, 3u32]
+        g.record(2u32, 9u32, p17)
+        expect(g.send(r, arena) == reg_bad_record)
+    }
+}
+
+func test_environment_keeps_its_size() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    bright := 1198506752u32  // about 51000, far above one
+    with r := owner.at() {
+        f := rt_new()
+        f.camera()
+        p18 := [2u32, 1u32, 1u32, bright, 0u32, 0u32, 0u32, 0u32, rt_one]
+        f.record(17u32, 2u32, p18)
+        expect(f.send(r, arena) == reg_ok && r.environment == 2u32 && r.payload == 24u64)
+        expect(load_le[u32](arena, r.entries[1usize].offset + 28usize) == bright)
+        g := rt_new()
+        p19 := [2u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        g.record(17u32, 3u32, p19)
+        expect(g.send(r, arena) == reg_bad_singleton)
+        h := rt_new()
+        h.bare(11u32, 2u32)
+        p20 := [2u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        h.record(17u32, 3u32, p20)
+        expect(h.send(r, arena) == reg_ok && r.environment == 3u32 && r.payload == 24u64)
+    }
+}
+
+// Stale slots would fill the index after enough refused frames.
+func test_rollback_clears_the_index() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        root := [0u32]
+        missing := [42u32]
+        f := rt_new()
+        for id in 10u32..40u32 { f.record(1u32, id, root) }
+        f.record(1u32, 40u32, missing)
+        expect(f.send(r, arena) == reg_bad_reference)
+        taken := 0usize
+        for i in 0usize..reg_slots { if r.slots[i] != 0u16 { taken = taken + 1usize } }
+        expect(taken == r.count && r.total == r.count)
+    }
+}
+
+func test_depth_limit() {
+    owner := Box.new(zero[Registry]())
+    var arena: [4096]u8 = zero()
+    with r := owner.at() {
+        f := rt_new()
+        f.camera()
+        var parent: [1]u32 = zero()
+        for id in 2u32..66u32 {
+            f.record(1u32, id, parent)
+            parent[0usize] = id
+        }
+        expect(f.send(r, arena) == reg_ok && r.count == 65usize)
+        g := rt_new()
+        g.record(1u32, 66u32, parent)
+        expect(g.send(r, arena) == reg_too_deep && r.error_id == 66u32)
+    }
+}
+
+// The orbit follows the camera's revision, so an equal record must raise it.
+func test_equal_camera_record_is_an_event() {
+    owner := Box.new(zero[Registry]())
+    var arena: [1024]u8 = zero()
+    with r := owner.at() {
+        rt_scene(r, arena)
+        serial := r.serial
+        f := rt_new()
+        f.camera()
+        expect(f.send(r, arena) == reg_ok)
+        expect(r.entries[0usize].revision == 2u32 && r.serial != serial)
+    }
+}
