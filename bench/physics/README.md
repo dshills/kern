@@ -51,9 +51,9 @@ broken) or `all`.
 
 ## Correctness
 
-A separate JavaScript oracle follows the spec. On 41 cases both sides must
+A separate JavaScript oracle follows the spec. On 44 cases both sides must
 match its result code and every bit of its forces and motion, on native and
-wasm32. (Two cases with rescaled lengths use a relative 1e-12.) The cases
+wasm32. Rescaled lengths and extreme forces allow relative error of 1e-12. The cases
 cover every error kind, error order, untouched output after preflight
 errors, guards past the output, and agreement of both sides after late
 errors. Timed batches are checked against the oracle too. This tests those
@@ -73,15 +73,22 @@ compiler, which proves fewer bounds checks. Current counts:
 | --- | ---: | ---: |
 | Allocations, unsafe operations, foreign or indirect calls | 0 | 0 |
 | Forces: runtime bounds checks, Go / self-hosted | 2 / 6 | 2 / 6 |
-| Forces: copy sites, Go / self-hosted | 8 / 8 | 19 / 17 |
+| Forces: copy sites, Go / self-hosted | 9 / 9 | 25 / 24 |
 | Points: runtime bounds checks | 0 | 0 |
 | Points: copy sites | 4 | 5 |
+
+The extreme-value fallback adds one copy site to the control and six
+to the Go library count (seven for self-hosted). These include passing
+the vector to the fallback and normalizing it. The checks for allocations,
+indirect calls and bounds checks are unchanged. The three added cases
+exercise a subnormal diagonal, an overflowing scale and an overflowing
+tension whose individual components still fit.
 
 **The cost queries do not look inside `std`**, so a root that calls
 `fracture.forces_into` reports 0 bounds checks. For this step the runner
 merges the source of `geometry`, `fracture` and `dynamics` into the
 program's own module, and refuses any other import. Geometry was left out
-until after the recorded runs, so their JSON shows 17 and 15 copies for the
+until after the historical runs, so their JSON shows 17 and 15 copies for the
 library's forces. An extra copy planted in `Vec3.subtract` now fails the
 gate with both compilers.
 

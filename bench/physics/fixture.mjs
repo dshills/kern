@@ -108,7 +108,15 @@ export function forces(m) {
     if (square < 1e-30 || bad(square)) { length = Math.hypot(...d); exact = false; }
     if (bad(length)) return fail(KIND.nonfinite, 2, i);
     if (length === 0) return fail(KIND.coincident, 0, i);
-    const k = l.stiffness * (length - l.rest) / length, f = d.map(x => x * k);
+    const tension = l.stiffness * (length - l.rest), k = tension / length;
+    let f = d.map(x => x * k);
+    if (bad(k) || Math.abs(k) < 2 ** -1022 || length < 2 ** -1022) {
+      // Normalize independently of the rounded physical length.
+      const scale = Math.max(...d.map(Math.abs)), unit = d.map(x => x / scale);
+      const norm = Math.hypot(...unit);
+      f = unit.map(x => bad(tension) ? (x / norm * l.stiffness) * (length - l.rest) : x / norm * tension);
+      exact = false;
+    }
     if (f.some(bad)) return fail(KIND.nonfinite, 3, i);
     f.forEach((x, c) => { out[3 * l.a + c] += x; out[3 * l.b + c] -= x; });
   }
@@ -153,6 +161,9 @@ export function cases() {
     'broken link is still checked': make(m => { m.broken[4] = true; m.links[4].rest = -1; }),
     'first error wins': make(m => { link(40, {rest: 0})(m); link(20, {limit: -1})(m); m.p[0][0] = NaN; }),
     coincident: make(m => { m.p[30] = [...m.p[31]]; }), 'length overflow': pair(0, {}, {p: [[-1.7e308, 0, 0], [1.7e308, 0, 0]]}),
+    'subnormal diagonal': pair(0, {stiffness: 8}, {p: [[0, 0, 0], [Number.MIN_VALUE, -Number.MIN_VALUE, 0]]}),
+    'overflowing scale': pair(2 ** -1000, {stiffness: 2 ** 100}),
+    'finite components': pair(0, {stiffness: 2 ** 1023, rest: 4, limit: 0}, {p: [[0, 0, 0], [1, 1, 1]]}),
     'force overflow': pair(1e10, {stiffness: 1e300}),
     'sum overflow': {
       p: [[0, 0, 0], [2, 0, 0], [2, 0, 0]], capacity: 3, broken: [false, false], seconds: 1,

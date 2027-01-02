@@ -47,6 +47,55 @@ func hand_rescaled(x: f64, y: f64, z: f64, square: f64) -> f64 {
     return m * sqrt(u * u + v * v + w * w)
 }
 
+const hand_2_60: f64 = 1152921504606846976.0f64
+const hand_2_300: f64 = hand_2_60 * hand_2_60 * hand_2_60 * hand_2_60 * hand_2_60
+const hand_2_900: f64 = hand_2_300 * hand_2_300 * hand_2_300
+
+// 2^-1022. Results below it have lost digits to underflow.
+const hand_normal: f64 = 1.0f64 / (hand_2_900 * hand_2_60 * hand_2_60 * 4.0f64)
+
+// hand_scaled is (x, y, z) times k.
+func hand_scaled(x: f64, y: f64, z: f64, k: f64) -> V3 { return V3 { x: x * k, y: y * k, z: z * k } }
+
+// hand_extreme is the force when k or the length is outside the quick
+// range. It scales the unit direction if k, the length or the tension
+// lost digits or overflowed. Normal models never come here.
+func hand_extreme(x: f64, y: f64, z: f64, length: f64, k: f64, extension: f64, stiffness: f64) -> V3 {
+    tension := stiffness * extension
+    if extension == 0.0f64 || ((tension >= hand_normal || tension <= -hand_normal) && (k >= hand_normal || k <= -hand_normal) && k - k == 0.0f64 && length >= hand_normal) { return hand_scaled(x, y, z, k) }
+    var u: f64 = 0.0f64
+    var v: f64 = 0.0f64
+    var w: f64 = 0.0f64
+    square := x * x + y * y + z * z
+    if square != square { return hand_scaled(x, y, z, k) }
+    if square >= 0.000000000000000000000000000001f64 && square - square == 0.0f64 {
+        root := sqrt(square)
+        u = x / root
+        v = y / root
+        w = z / root
+    } else {
+        var m: f64 = 0.0f64
+        if x > m { m = x }
+        if -x > m { m = -x }
+        if y > m { m = y }
+        if -y > m { m = -y }
+        if z > m { m = z }
+        if -z > m { m = -z }
+        if m == 0.0f64 || m - m != 0.0f64 { return hand_scaled(x, y, z, k) }
+        a := x / m
+        b := y / m
+        c := z / m
+        root := sqrt(a * a + b * b + c * c)
+        u = a / root
+        v = b / root
+        w = c / root
+    }
+    if tension - tension == 0.0f64 { return hand_scaled(u, v, w, tension) }
+    // The tension can overflow while each component still fits.
+    part := 0.25f64 * stiffness * extension
+    return V3 { x: u * part * 4.0f64, y: v * part * 4.0f64, z: w * part * 4.0f64 }
+}
+
 func hand_forces_into(p: view[]V3, links: view[]Bond, broken: view[]bool, force: edit[]V3) -> Result[(), HandError] {
     if len(broken) != len(links) { return Err(HandShape(HandBroken, len(links), len(broken))) }
     if len(force) < len(p) { return Err(HandShort(HandForce, len(p), len(force))) }
@@ -61,7 +110,7 @@ func hand_forces_into(p: view[]V3, links: view[]Bond, broken: view[]bool, force:
     }
     for i in 0usize..len(p) {
         q := p[i]
-        if q.x - q.x != 0.0f64 || q.y - q.y != 0.0f64 || q.z - q.z != 0.0f64 { return Err(HandNonfinite(HandPosition, i)) }
+        if !((q.x - q.x) + (q.y - q.y) + (q.z - q.z) == 0.0f64) { return Err(HandNonfinite(HandPosition, i)) }
     }
     for i in 0usize..len(p) { force[i] = V3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 } }
     for i in 0usize..len(links) {
@@ -82,11 +131,24 @@ func hand_forces_into(p: view[]V3, links: view[]Bond, broken: view[]bool, force:
         }
         if length - length != 0.0f64 { return Err(HandNonfinite(HandLength, i)) }
         if length == 0.0f64 { return Err(HandCoincident(i)) }
-        k := l.stiffness * (length - l.rest) / length
-        fx := x * k
-        fy := y * k
-        fz := z * k
-        if fx - fx != 0.0f64 || fy - fy != 0.0f64 || fz - fz != 0.0f64 { return Err(HandNonfinite(HandLink, i)) }
+        extension := length - l.rest
+        k := l.stiffness * extension / length
+        var fx: f64 = 0.0f64
+        var fy: f64 = 0.0f64
+        var fz: f64 = 0.0f64
+        // In this range k, the length and the tension are all normal.
+        size := k * k
+        if size >= 1.0f64 / hand_2_900 && size <= hand_2_900 && length >= 1.0f64 / hand_2_300 {
+            fx = x * k
+            fy = y * k
+            fz = z * k
+        } else {
+            e := hand_extreme(x, y, z, length, k, extension, l.stiffness)
+            fx = e.x
+            fy = e.y
+            fz = e.z
+        }
+        if !((fx - fx) + (fy - fy) + (fz - fz) == 0.0f64) { return Err(HandNonfinite(HandLink, i)) }
         g := force[l.a]
         force[l.a] = V3 { x: g.x + fx, y: g.y + fy, z: g.z + fz }
         h := force[l.b]
@@ -94,7 +156,7 @@ func hand_forces_into(p: view[]V3, links: view[]Bond, broken: view[]bool, force:
     }
     for i in 0usize..len(p) {
         f := force[i]
-        if f.x - f.x != 0.0f64 || f.y - f.y != 0.0f64 || f.z - f.z != 0.0f64 { return Err(HandNonfinite(HandNode, i)) }
+        if !((f.x - f.x) + (f.y - f.y) + (f.z - f.z) == 0.0f64) { return Err(HandNonfinite(HandNode, i)) }
     }
     return Ok(())
 }
