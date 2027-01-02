@@ -45,3 +45,20 @@ a zero core limit. Expected traps often took about three seconds per
 process. The workflow changes a piped pattern only on ephemeral GitHub
 runners for the native job. Local runs retain the host crash policy.
 All signal, exit status and diagnostic comparisons still run.
+
+## Time an idea and its rollback
+
+With the [self-hosted JIT launcher](../dev.md#set-up-a-fast-development-session)
+on Apple silicon, run this from the repository root.
+
+```sh
+python3 bench/dev/physics_edits.py dist/bootstrap/kern-dev-jit --rounds 5
+```
+
+The benchmark doubles the panel stiffness in disposable copies of Physics
+Lab, then restores it. The edit should fail the model and detachment
+checks. Restoration must pass. A separate warm session runs the full suite
+after every edit. The benchmark checks that failure names and total test
+counts agree. It times the source write through receipt of the JSON reply,
+excluding rendering and CI. The sessions run sequentially, so small timing
+differences may reflect load or cache state.
