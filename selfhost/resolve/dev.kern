@@ -304,14 +304,20 @@ impl DevSession {
             if !c.action.equals("check") {
                 rt := str.String.new()
                 ok := dev_runtime(cfg, c.action.equals("test"), rt)
-                if ok { dev_part(key, rt.as_view()) }
+                if ok {
+                    dev_part(key, rt.as_view())
+                    // Use this poll's exact bytes for the cache lookup. The
+                    // post-link read still checks for edits during the build.
+                    if !self.interpret { c.runtime_key = replace(rt, str.String.new()) }
+                }
             }
-            if self.seq != 0u64 && (self.watch.equals(key.as_view()) || !self.pending.equals(key.as_view())) {
+            unchanged := self.seq != 0u64 && self.watch.equals(key.as_view())
+            if self.seq != 0u64 && (unchanged || !self.pending.equals(key.as_view())) {
                 // Return the borrowed trees to their original slots before
                 // the quiet poll. The previous check remains authoritative.
                 restore_prior(c.graph)
                 self.last = take(c.graph.prior)
-                if self.watch.equals(key.as_view()) { self.pending.clear(); return Ok(-1i32) }
+                if unchanged { self.pending.clear(); return Ok(-1i32) }
                 self.pending = key
                 return Ok(-2i32)
             }
