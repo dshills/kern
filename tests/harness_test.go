@@ -233,12 +233,22 @@ func checkFilesIn(fs []*source.File, env string) []diag.Diagnostic {
 // The reference must select the same prelude and optimization level
 // as the CLI being tested. Inlining can change the budget verdict.
 func checkFilesAt(fs []*source.File, env, mode string) []diag.Diagnostic {
+	_, ds := checkProgramAt(fs, env, mode)
+	return ds
+}
+
+// checkProgramAt is checkFilesAt that also hands over the checked program
+// when it is clean and no one has lowered it, so that the caller can lower
+// it as the CLI does, without resolving and checking the files again. The
+// program is nil when there are diagnostics or the check itself had to
+// lower it (budgets, freestanding, wasm): lowering is given a program once.
+func checkProgramAt(fs []*source.File, env, mode string) (*resolve.Program, []diag.Diagnostic) {
 	prog := resolve.ResolveFor(fs, mode == "release")
 	if len(prog.Diags) > 0 {
-		return prog.Diags
+		return nil, prog.Diags
 	}
 	if ds := check.Check(prog); len(ds) > 0 {
-		return ds
+		return nil, ds
 	}
 	names := map[string]bool{}
 	for _, f := range fs {
@@ -253,8 +263,14 @@ func checkFilesAt(fs []*source.File, env, mode string) []diag.Diagnostic {
 		}
 	}
 	if !analysis.HasBudgets(own) && env != "freestanding" && env != "wasm" {
-		return nil
+		return prog, nil
 	}
+	return nil, checkLowered(prog, own, fs, env, mode)
+}
+
+// checkLowered is the part of a check that reads the lowered module: the
+// budgets of the program's own files, and what the environment refuses.
+func checkLowered(prog *resolve.Program, own []*ast.File, fs []*source.File, env, mode string) []diag.Diagnostic {
 	if env == "wasm" {
 		if err := analysis.SelectWasmEntry(prog); err != nil {
 			panic(err)
@@ -414,7 +430,7 @@ func TestFixtures(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			f, all := loadFixture(t, path)
 			h := parseHeader(t, f)
-			ds := checkFilesIn(all, h.env)
+			prog, ds := checkProgramAt(all, h.env, "debug")
 			switch h.expect {
 			case "accept", "output", "trap":
 				if h.phase < 1 {
@@ -424,7 +440,7 @@ func TestFixtures(t *testing.T) {
 					t.Fatalf("expected acceptance, got %d diagnostics:\n%s", len(ds), render(ds))
 				}
 				if h.phase <= Phase {
-					execute(t, path, all, h, ahead)
+					executeProgram(t, path, all, prog, h, ahead)
 				}
 			case "reject":
 				if h.phase != -1 {
@@ -585,9 +601,18 @@ func itoa(i int) string {
 // ahead holds the native builds made before the fixture loop, nil for none.
 func execute(t *testing.T, path string, files []*source.File, h header, ahead *aheadBuilds) {
 	t.Helper()
-	prog := resolve.Resolve(files)
-	if ds := check.Check(prog); len(ds) > 0 {
-		t.Fatalf("check: %s", ds[0].Message)
+	executeProgram(t, path, files, nil, h, ahead)
+}
+
+// executeProgram is execute for files already resolved and checked at the
+// debug level: prog is that program, not lowered yet, or nil to make it here.
+func executeProgram(t *testing.T, path string, files []*source.File, prog *resolve.Program, h header, ahead *aheadBuilds) {
+	t.Helper()
+	if prog == nil {
+		prog = resolve.Resolve(files)
+		if ds := check.Check(prog); len(ds) > 0 {
+			t.Fatalf("check: %s", ds[0].Message)
+		}
 	}
 	mod, ds := lower.Lower(prog)
 	if len(ds) > 0 {
