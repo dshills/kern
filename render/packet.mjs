@@ -6,8 +6,10 @@ function check(ok) {
 }
 
 export function decoder(generation) {
-  let cache = new Map(), serial = 0;
-  return (bytes, arena) => {
+  let cache = new Map(), serial = 0, previous;
+  // The owner can attest the arena is unchanged between two plans. Still
+  // compare the actual descriptor bytes before reusing any decoded draws.
+  return (bytes, arena, unchanged=false) => {
     const next = new Map(), ids = new Set();
     let uploaded = 0;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
@@ -43,8 +45,18 @@ export function decoder(generation) {
     const flags=u(24), count=u(144), tail=256+160*count;
     check(flags<8 && count<=4096 && bytes.length===tail+((flags&2)?80:0));
     for(let i=240;i<256;i+=4) check(!u(i));
-    const draws=[], stats={draws:count,instances:0,triangles:0};
-    for(let d=256;d<tail;d+=160) {
+    const words = new Uint32Array(bytes.buffer,bytes.byteOffset+256,count*40);
+    let reuse = unchanged && previous?.words.length===words.length;
+    if(reuse) {
+      for(let i=0;i<words.length;i++) {
+        if(words[i]!==previous.words[i]) { reuse=false; break; }
+      }
+    }
+    const draws=reuse?previous.draws:[], stats=reuse?previous.stats:{draws:count,instances:0,triangles:0};
+    if(reuse) {
+      for(const [key,item] of cache) if(!key.startsWith('e')) next.set(key,item);
+    }
+    for(let d=256;!reuse && d<tail;d+=160) {
       const node={id:u(d),op:u(d+20)?5:4}, id=u(d+4), p=u(d+8), instances=u(d+16);
       check(node.id && id && !ids.has(node.id) && instances && u(d+24) &&
         !u(d+28) && !u(d+152) && !u(d+156));
@@ -88,6 +100,7 @@ export function decoder(generation) {
       check(u(tail+72)<4 && u(tail+76)===2048);
       frame.shadow={matrix:floats(tail,16),depth:floats(tail+64,2),sun:u(tail+72),size:2048,bias:0.5};
     }
+    previous={words,draws,stats};
     cache=next;
     serial++;
     return frame;

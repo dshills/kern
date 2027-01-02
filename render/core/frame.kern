@@ -4,6 +4,8 @@ struct Scratch {
     camera: Camera
     plans: Plan
     bounds: BoundsCache
+    planned_serial: u32
+    planned_bytes: usize
 }
 
 extern "C" func scratch_bytes() -> u32 { return u32(size_of[Scratch]()) }
@@ -19,11 +21,18 @@ func compose(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[
         if available < 336usize { return -1i32 }
         available = available - 80usize
     }
-    with space := packet[:available] {
-        code := plan(r, arena, s.plans, space)
-        if code != 0i32 { return code }
+    // The caller keeps the packet paired with this scratch. Orbit, zoom
+    // and resize only change the camera. Live arena edits bump r.serial.
+    if s.planned_bytes == 0usize || s.planned_serial != r.serial {
+        with space := packet[:available] {
+            code := plan(r, arena, s.plans, space)
+            if code != 0i32 { return code }
+        }
+        s.planned_serial = r.serial
+        s.planned_bytes = 256usize + usize(load_le[u32](packet, 144usize)) * 160usize
     }
-    size := 256u32 + load_le[u32](packet, 144usize) * 160u32
+    if available < s.planned_bytes { return -1i32 }
+    size := u32(s.planned_bytes)
     store_le[u32](packet, 0usize, 826692171u32)
     store_le[u32](packet, 4usize, size)
     store_le[u32](packet, 8usize, generation)
@@ -51,7 +60,7 @@ func compose(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[
     return i32(size)
 }
 
-contract { requires "initialized registry and arena, exclusive scratch and output, valid aligned disjoint ranges of the supplied sizes" }
+contract { requires "initialized registry and arena, exclusive zero-initialized scratch paired with the same unmodified output across calls, valid aligned disjoint ranges of the supplied sizes" }
 func frame_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], buffer: RawPtr[u8], length: u32, width: u32, height: u32, flags: u32, generation: u32, serial: u32, yaw: f32, pitch: f32, zoom: f32, reset: u32) -> i32 {
     unsafe {
         with s := ptr_edit(scratch) {

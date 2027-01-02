@@ -33,3 +33,18 @@ test('bad packets never advance the serial',()=>{
   assert.throws(()=>read(bytes,arena.subarray(0,123)));
   assert.equal(read(bytes,arena).stats.triangles,1);
 });
+
+test('only reuse identical draw descriptors from an unchanged arena',()=>{
+  const read=decoder(1);
+  const {bytes,arena}=triangle();
+  const first=read(bytes,arena);
+  const camera=bytes.slice();
+  new DataView(camera.buffer).setUint32(12,2,true);
+  new DataView(camera.buffer).setFloat32(212,3,true);
+  const second=read(camera,arena,true);
+  assert.equal(second.draws,first.draws);
+  assert.equal(second.eye[0],3);
+  const moved=triangle(1).bytes;
+  new DataView(moved.buffer).setUint32(12,3,true);
+  assert.equal(read(moved,arena,true).draws[0].world[12],1);
+});

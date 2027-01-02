@@ -28,7 +28,7 @@ export function session(scene, renderer, photographic=false) {
   const registry=core.reserve(registrySize+scratchSize+arenaSize+packetBytes+capacity);
   const scratch=registry+registrySize, arena=scratch+scratchSize, packet=arena+arenaSize, staging=packet+packetBytes;
   const retained=core.view(arena,arenaSize,16), incoming=core.view(staging,capacity,16);
-  let tick=0, generation=0, serial=0, read, frame, stopped=false, copied=0;
+  let tick=0, generation=0, serial=0, read, frame, stopped=false, copied=0, unchanged=false;
   function ready() {
     if(stopped) throw Error('Kern Render session retired');
   }
@@ -36,6 +36,7 @@ export function session(scene, renderer, photographic=false) {
     ready();
     if(++generation>0xffffffff) throw Error('Device generation exhausted');
     serial=0;
+    unchanged=false;
     read=decoder(generation);
   }
   restart();
@@ -61,6 +62,7 @@ export function session(scene, renderer, photographic=false) {
         throw Object.assign(Error('Kern registry tick '+tick+', '+failures[-status]+
           ' at byte '+offset+' (ID '+id+')'),{id,offset,status});
       }
+      if(length!==16) unchanged=false;
       tick++;
       stopped=false;
     },
@@ -71,7 +73,8 @@ export function session(scene, renderer, photographic=false) {
       const n=core.call('prepare_frame',registry,arena,arenaSize,scratch,packet,packetBytes,
         width,height,flags,generation,serial+1,yaw,pitch,zoom,+reset);
       if(n<256 || n>packetBytes) throw Error('Frame planning failed ('+n+')');
-      frame=read(core.view(packet,n,16).slice(),retained);
+      frame=read(core.view(packet,n,16).slice(),retained,unchanged);
+      unchanged=true;
       serial++;
       return frame;
     },

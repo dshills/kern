@@ -66,7 +66,7 @@ async function connect(replay=false) {
   active=device;
   active.limit=device.renderer.limit;
   const {canvas,renderer,fallback}=device;
-  if(replay) { scene.restart(); replay=!!scene.tick; };
+  if(replay) { scene.restart(); replay=!!scene.tick; }
   bind(canvas);
   stage.replaceChildren(canvas);
   $('status').textContent='Kern Render / '+renderer.backend.toUpperCase()+' / wasm32';
