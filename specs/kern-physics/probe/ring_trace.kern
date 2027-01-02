@@ -1,0 +1,124 @@
+// Freestanding KPHYSTR1 full-state trace encoder for the original ring probe.
+// Compiled alongside specs/kern-physics/probe/ring.kern without modifying it.
+// Records full committed state (positions, velocities, broken flags, cumulative
+// dissipation `lost`) plus diagnostics (`stored`, `kinetic`, `momentum`) for
+// ticks 0..=steps using the exact start() and step() from ring.kern.
+module ring_probe
+import "std/geometry"
+
+const trace_header_bytes: usize = 64usize
+const trace_version: u32 = 1u32
+const trace_flag_diagnostics: u32 = 1u32
+const trace_max_steps: usize = 16384usize
+// 56 + 48 * 64 + align8(64) = 56 + 3072 + 64 = 3192 bytes per frame
+const trace_ring_frame_bytes: usize = 3192usize
+
+func trace_total_bytes(steps: usize) -> usize {
+    if steps == 0usize || steps > trace_max_steps { return 0usize }
+    return trace_header_bytes + (steps + 1usize) * trace_ring_frame_bytes
+}
+
+contract { requires "base is 8-byte aligned and addresses at least off + 8 writable bytes; off is a multiple of 8" }
+func trace_put_f64(base: RawPtr[u8], off: usize, v: f64) {
+    unsafe {
+        ptr_store(ptr_cast[f64, u8](ptr_offset(base, truncate[isize](off))), v)
+    }
+}
+
+contract { requires "base is 8-byte aligned and addresses at least 64 writable bytes" }
+func trace_write_header(base: RawPtr[u8], steps: usize, dt: f64, strength: f64, seed: u64) {
+    unsafe {
+        with hdr := ptr_edit_seq(base, trace_header_bytes) {
+            // Magic: ASCII "KPHYSTR1"
+            hdr[0usize] = 75u8  // 'K'
+            hdr[1usize] = 80u8  // 'P'
+            hdr[2usize] = 72u8  // 'H'
+            hdr[3usize] = 89u8  // 'Y'
+            hdr[4usize] = 83u8  // 'S'
+            hdr[5usize] = 84u8  // 'T'
+            hdr[6usize] = 82u8  // 'R'
+            hdr[7usize] = 49u8  // '1'
+            store_le[u32](hdr, 8usize, trace_version)
+            store_le[u32](hdr, 12usize, trace_flag_diagnostics)
+            store_le[u32](hdr, 16usize, truncate[u32](count))
+            store_le[u32](hdr, 20usize, truncate[u32](count))
+            store_le[u32](hdr, 24usize, truncate[u32](steps + 1usize))
+            store_le[u32](hdr, 28usize, 0u32)
+            store_le[u64](hdr, 48usize, seed)
+            store_le[u64](hdr, 56usize, u64(trace_ring_frame_bytes))
+        }
+    }
+    trace_put_f64(base, 32usize, dt)
+    trace_put_f64(base, 40usize, strength)
+}
+
+contract { requires "frame_base is 8-byte aligned and addresses at least trace_ring_frame_bytes writable bytes" }
+func trace_write_frame(frame_base: RawPtr[u8], tick: u64, r: view[Ring]) {
+    kinetic := 0.0f64
+    momentum := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    for i in 0usize..count {
+        kinetic = kinetic + 0.5f64 * r.v[i].dot(r.v[i])
+        momentum = momentum.add(r.v[i])
+    }
+
+    unsafe {
+        with raw := ptr_edit_seq(frame_base, trace_ring_frame_bytes) {
+            store_le[u64](raw, 0usize, tick)
+            broken_off := 56usize + 48usize * count
+            for i in 0usize..count {
+                if r.broken[i] {
+                    raw[broken_off + i] = 1u8
+                } else {
+                    raw[broken_off + i] = 0u8
+                }
+            }
+        }
+    }
+
+    trace_put_f64(frame_base, 8usize, r.lost)
+    trace_put_f64(frame_base, 16usize, r.stored)
+    trace_put_f64(frame_base, 24usize, kinetic)
+    trace_put_f64(frame_base, 32usize, momentum.x)
+    trace_put_f64(frame_base, 40usize, momentum.y)
+    trace_put_f64(frame_base, 48usize, momentum.z)
+
+    p_off := 56usize
+    v_off := 56usize + 24usize * count
+    for i in 0usize..count {
+        pi := p_off + 24usize * i
+        trace_put_f64(frame_base, pi, r.p[i].x)
+        trace_put_f64(frame_base, pi + 8usize, r.p[i].y)
+        trace_put_f64(frame_base, pi + 16usize, r.p[i].z)
+
+        vi := v_off + 24usize * i
+        trace_put_f64(frame_base, vi, r.v[i].x)
+        trace_put_f64(frame_base, vi + 8usize, r.v[i].y)
+        trace_put_f64(frame_base, vi + 16usize, r.v[i].z)
+    }
+}
+
+// Runs the untouched ring.kern simulation and writes a complete KPHYSTR1 trace
+// into dst. Returns total bytes written, or 0 if parameters/buffer are invalid.
+contract { requires "dst addresses dst_bytes writable bytes when dst_bytes > 0" }
+func trace_run(dst: RawPtr[u8], dst_bytes: usize, steps: usize, strength: f64, seed: u64) -> usize {
+    needed := trace_total_bytes(steps)
+    if needed == 0usize || dst_bytes < needed { return 0usize }
+    var addr: usize = 0usize
+    unsafe { addr = ptr_addr(dst) }
+    if addr == 0usize || (addr % 8usize) != 0usize { return 0usize }
+
+    var ring: Ring = zero()
+    start(ring, strength, seed)
+    dt := 0.4f64 / f64(steps)
+    trace_write_header(dst, steps, dt, strength, seed)
+
+    for i in 0usize..(steps + 1usize) {
+        if i > 0usize { step(ring, dt) }
+        frame_off := trace_header_bytes + i * trace_ring_frame_bytes
+        unsafe {
+            frame_ptr := ptr_offset(dst, truncate[isize](frame_off))
+            trace_write_frame(frame_ptr, u64(i), ring)
+        }
+    }
+    return needed
+}

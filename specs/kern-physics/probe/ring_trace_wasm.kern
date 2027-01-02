@@ -1,0 +1,16 @@
+// Wasm32 entry point for KPHYSTR1 full-state trace generation.
+// Build together with ring.kern and ring_trace.kern:
+//   kern build --target=wasm32 --opt=release -o ring_trace.wasm \
+//     specs/kern-physics/probe/ring.kern \
+//     specs/kern-physics/probe/ring_trace.kern \
+//     specs/kern-physics/probe/ring_trace_wasm.kern
+// Preserves ring.kern's original 194-double `simulate` export unchanged.
+module ring_probe
+
+extern "C" func trace_bytes_needed(steps: usize) -> usize {
+    return trace_total_bytes(steps)
+}
+
+extern "C" func simulate_trace(dst: RawPtr[u8], dst_bytes: usize, steps: usize, strength: f64, seed: u64) -> usize {
+    return trace_run(dst, dst_bytes, steps, strength, seed)
+}

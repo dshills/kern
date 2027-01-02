@@ -1,0 +1,138 @@
+// Native CLI runner for KPHYSTR1 full-state trace generation.
+// Build together with ring.kern and ring_trace.kern:
+//   kern build --opt=release -o ring_trace_native \
+//     specs/kern-physics/probe/ring.kern \
+//     specs/kern-physics/probe/ring_trace.kern \
+//     specs/kern-physics/probe/ring_trace_native.kern
+//
+// Usage:
+//   ring_trace_native <out_path> <strength> <steps> [seed]
+//   ring_trace_native --batch <out1> <strength1> <steps1> <seed1> [...]
+module ring_probe
+import "std/io"
+import "std/str"
+
+func trace_err(msg: view[]u8) {
+    match io.write_stderr(msg) {
+        Ok(u) => {}
+        Err(e) => {}
+    }
+}
+
+func trace_bytes_eq(a: view[]u8, b: view[]u8) -> bool {
+    if len(a) != len(b) { return false }
+    for i in 0usize..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+contract { requires "none; words is resized to needed / 8 8-byte-aligned u64 elements before taking its raw pointer" }
+func trace_run_one(out_path: view[]u8, strength_arg: view[]u8, steps_arg: view[]u8, seed_arg: view[]u8) -> i32 {
+    var strength: f64 = 0.0f64
+    match str.parse_f64(strength_arg) {
+        Some(v) => { strength = v }
+        None => {
+            trace_err("ring_trace_native: invalid strength\n")
+            return 2i32
+        }
+    }
+    var steps_u64: u64 = 0u64
+    match str.parse_u64(steps_arg) {
+        Some(v) => { steps_u64 = v }
+        None => {
+            trace_err("ring_trace_native: invalid steps\n")
+            return 2i32
+        }
+    }
+    var seed: u64 = 42u64
+    if len(seed_arg) > 0usize {
+        match str.parse_u64(seed_arg) {
+            Some(v) => { seed = v }
+            None => {
+                trace_err("ring_trace_native: invalid seed\n")
+                return 2i32
+            }
+        }
+    }
+    if steps_u64 == 0u64 || steps_u64 > u64(trace_max_steps) {
+        trace_err("ring_trace_native: steps out of range 1..16384\n")
+        return 2i32
+    }
+    steps := usize(steps_u64)
+    needed := trace_total_bytes(steps)
+    if needed == 0usize || (needed % 8usize) != 0usize {
+        trace_err("ring_trace_native: invalid buffer size\n")
+        return 2i32
+    }
+
+    // Vec[u64] guarantees 8-byte alignment for KPHYSTR1 f64 writes.
+    var words: Vec[u64] = Vec[u64].new()
+    words.resize(needed / 8usize, 0u64)
+    var written: usize = 0usize
+    var write_ok: bool = false
+    unsafe {
+        base := ptr_cast[u8, u64](words.ptr_at(0usize))
+        written = trace_run(base, needed, steps, strength, seed)
+        if written == needed {
+            with raw := ptr_view_seq(base, written) {
+                match io.write_file(out_path, raw) {
+                    Ok(u) => { write_ok = true }
+                    Err(e) => { write_ok = false }
+                }
+            }
+        }
+    }
+    if written != needed {
+        trace_err("ring_trace_native: trace_run failed\n")
+        return 1i32
+    }
+    if !write_ok {
+        trace_err("ring_trace_native: failed to write output file\n")
+        return 1i32
+    }
+    return 0i32
+}
+
+func main() -> i32 {
+    args := io.args()
+    n := args.len()
+    if n >= 2usize && trace_bytes_eq(args.get(1usize).as_view(), "--batch") {
+        rem := n - 2usize
+        if rem == 0usize || (rem % 4usize) != 0usize {
+            trace_err("usage: ring_trace_native --batch <out> <strength> <steps> <seed> [...]\n")
+            return 2i32
+        }
+        var idx: usize = 2usize
+        while idx < n {
+            code := trace_run_one(
+                args.get(idx).as_view(),
+                args.get(idx + 1usize).as_view(),
+                args.get(idx + 2usize).as_view(),
+                args.get(idx + 3usize).as_view(),
+            )
+            if code != 0i32 { return code }
+            idx = idx + 4usize
+        }
+        return 0i32
+    }
+    if n != 4usize && n != 5usize {
+        trace_err("usage: ring_trace_native <out_path> <strength> <steps> [seed]\n")
+        return 2i32
+    }
+    var empty: [0]u8 = zero()
+    if n == 4usize {
+        return trace_run_one(
+            args.get(1usize).as_view(),
+            args.get(2usize).as_view(),
+            args.get(3usize).as_view(),
+            empty,
+        )
+    }
+    return trace_run_one(
+        args.get(1usize).as_view(),
+        args.get(2usize).as_view(),
+        args.get(3usize).as_view(),
+        args.get(4usize).as_view(),
+    )
+}
