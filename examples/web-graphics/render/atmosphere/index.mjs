@@ -67,6 +67,7 @@ function table(data) {
  */
 export function applyAtmosphere(view, sky, api, {
   sun = view.get(7),
+  cloudLayer,
   altitude = 300, // Metres above sea level, for the sky only.
   aerosol = 2.5, // Times clean continental air.
   visibility = 14000, // Metres through the haze at street level.
@@ -111,9 +112,11 @@ export function applyAtmosphere(view, sky, api, {
   const radius = direction.sub(light).length().div(0.00465);
   const limb = radius.mul(radius).oneMinus().max(0).sqrt().mul(0.6).add(0.4);
   const disc = smoothstep(0.92, 1.08, radius).oneMinus().mul(limb).mul(38);
-  view.scene.backgroundNode = mix(above.radiance, clouds, cover)
-    .add(above.aureole.mul(cover).mul(0.45))
-    .add(vec3(...sunColor).mul(disc));
+  const solar = vec3(...sunColor).mul(disc);
+  // Retain the panorama's high-frequency sky detail under the moving decks.
+  const background = mix(above.radiance, clouds, cover.mul(cloudLayer ? 0.68 : 1))
+    .add(above.aureole.mul(cover).mul(0.45)).add(solar);
+  view.scene.backgroundNode = cloudLayer ? cloudLayer(direction, light, background) : background;
   view.scene.backgroundIntensity = 1;
 
   // Closed-form optical depth through haze that thins exponentially upward.

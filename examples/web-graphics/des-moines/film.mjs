@@ -1958,7 +1958,7 @@ async function start() {
   const waterline = mirror.target;
   lighting(view, renderer, sky);
   const renderMode = query.get('render') || 'classic';
-  const contacts = configureRender(view, renderer, sky, renderMode, surfaces);
+  const {contacts, scatter} = configureRender(view, renderer, sky, renderMode, surfaces, time);
   // ?cull=0 keeps the renderer's own culling of each whole batch. ?lod=1
   // adapts the detail of the trees that remain, so it needs culling.
   if (query.get('cull') !== '0')
@@ -1985,7 +1985,9 @@ async function start() {
   const occlusion = contacts ? contacts(depth, camera) : classicOcclusion(depth, camera);
   const glare = bloom(color, 0.17, 0.55, 1.02);
   const vignette = screenUV.sub(0.5).dot(screenUV.sub(0.5)).mul(-0.53).add(1.06);
-  const exposed = color.rgb.mul(occlusion).add(glare.rgb).mul(vignette);
+  const surface = color.rgb.mul(occlusion);
+  const radiance = scatter ? scatter(surface, camera, scenePass.getViewZNode()) : surface;
+  const exposed = radiance.add(glare.rgb).mul(vignette);
   const film = exposed.mul(vec3(1.04, 1, 0.935)).add(vec3(0.003, 0.004, 0.007));
   pipeline.outputNode = vec4(film, 1);
   const temporal = query.get('taa') === '1'

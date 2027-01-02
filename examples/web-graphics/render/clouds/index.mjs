@@ -77,7 +77,7 @@ export function cloudSky(api, ray, sunDir, time, skyColor) {
   // Skylight on the shaded side: the sky itself, greyed toward cloud blue.
   const skylight = skyColor.mul(0.55).add(vec3(0.2, 0.25, 0.34).mul(day.mul(0.85).add(0.15)));
   // Where the ray drops below the horizon no deck is drawn.
-  const horizon = smoothstep(0.004, 0.09, view.y);
+  const horizon = smoothstep(0.045, 0.27, view.y);
 
   let color = skyColor;
   // Highest first, so that nearer decks cover farther ones.
@@ -90,14 +90,16 @@ export function cloudSky(api, ray, sunDir, time, skyColor) {
     // Noise is sampled upwind, so the pattern travels with the wind.
     const drift = vec2(windX, windZ).mul(time).div(tile).fract();
     const uv = view.xz.mul(distance).div(tile).sub(drift).add(vec2(index * 0.37, index * 0.61));
-    const weather = texture(map, uv.mul(0.31)).b;
+    // Break up the repeating tile at grazing angles with a slower field.
+    const weather = texture(map, uv.mul(0.31));
+    const warp = weather.ba.sub(0.5).mul(0.14);
     const detail = texture(map, uv.mul(3).add(drift.mul(0.5))).g;
     const cirrus = index === 2;
     const density = (at) => {
-      const sample = texture(map, at);
+      const sample = texture(map, at.add(warp));
       const shape = cirrus ? sample.a : sample.r;
-      return smoothstep(threshold, threshold + soft,
-        shape.add(weather.sub(0.5).mul(0.55)).sub(detail.mul(cirrus ? 0.05 : 0.08)).add(0.035));
+      return smoothstep(threshold - 0.055, threshold + soft + 0.18,
+        shape.add(weather.b.sub(0.5).mul(0.55)).sub(detail.mul(cirrus ? 0.05 : 0.08)).add(0.035));
     };
     const here = density(uv);
     // Steps toward the sun through the deck, longer when the sun is low.
@@ -112,7 +114,7 @@ export function cloudSky(api, ray, sunDir, time, skyColor) {
     // Grazing rays pass through more cloud; far decks dissolve into the sky.
     const path = float(1).div(up.add(0.25)).min(2.5);
     const alpha = here.mul(-extinction).mul(path).exp().oneMinus()
-      .mul(opacity).mul(horizon).mul(distance.div(-140000).exp());
+      .mul(opacity * 0.65).mul(horizon).mul(distance.div(-140000).exp());
     color = mix(color, lit, alpha);
   }
   return color;

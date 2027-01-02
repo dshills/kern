@@ -17,6 +17,11 @@ import {signatures as reflectionTypes} from '../render/reflections/index.mjs';
 import probes from '../render/probes/kern.mod';
 import irradiance from '../render/irradiance/kern.mod';
 import reflections from '../render/reflections/kern.mod';
+import {cloudSky, signatures as cloudTypes} from '../render/clouds/index.mjs';
+import clouds from '../render/clouds/kern.mod';
+import {valleyLight} from '../render/volume/index.mjs';
+import {signatures as volumeTypes} from '../render/volume/policy.mjs';
+import volume from '../render/volume/kern.mod';
 import {Color} from 'three/webgpu';
 
 function illuminate(surfaces) {
@@ -44,22 +49,30 @@ function illuminate(surfaces) {
   surfaces.probes = {cells: grid.nx * grid.nz, hits, ms: performance.now() - start};
 }
 
-const modes = ['classic', 'illumination', 'lighting', 'materials', 'atmosphere', 'all'];
+const modes = ['classic', 'illumination', 'lighting', 'materials', 'atmosphere', 'volumetric', 'all'];
 
-export function configureRender(view, renderer, sky, mode, surfaces) {
+export function configureRender(view, renderer, sky, mode, surfaces, time) {
   if (!modes.includes(mode)) throw Error('Unknown render mode: ' + mode);
   if (mode === 'all' || mode === 'materials') applyMaterials(surfaces, renderLibrary(materials, materialTypes));
   if (mode === 'all' || mode === 'illumination') illuminate(surfaces);
-  if (mode === 'all' || mode === 'atmosphere') {
+  const effects = {};
+  if (mode === 'all' || mode === 'volumetric') {
+    const api = renderLibrary(clouds, cloudTypes);
+    effects.cloudLayer = (ray, sun, skyColor) => cloudSky(api, ray, sun, time, skyColor);
+    effects.scatter = valleyLight(renderLibrary(volume, volumeTypes), surfaces.geometry,
+      view.get(7).position.clone().normalize());
+  }
+  if (effects.cloudLayer || mode === 'atmosphere') {
     applyAtmosphere(view, sky, renderLibrary(atmosphere, {
       atmosphere_sun: ['f64', 'f64', 'f64', 'f64', 'u32'],
       atmosphere_scatter: ['f64', 'f64', 'f64', 'f64', 'f64', 'f64', 'u32', 'u32'],
       atmosphere_haze: ['f64', 'f64', 'u32'],
-    }));
+    }), {cloudLayer: effects.cloudLayer});
   }
   if (mode === 'all' || mode === 'lighting') {
     const api = renderLibrary(lighting, lightTypes);
     applyLighting(view, renderer, api);
-    return (depth, camera) => contactOcclusion(depth, camera, api);
+    effects.contacts = (depth, camera) => contactOcclusion(depth, camera, api);
   }
+  return effects;
 }
