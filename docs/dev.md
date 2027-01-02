@@ -1,5 +1,7 @@
 # The Kern edit loop
 
+For focused compiler tests and CI timing, see [measuring the edit loop](reports/ci-velocity.md).
+
 For a first run, [write a small project](getting-started.md). To connect a
 coding agent, [try the complete edit and repair example](ai-coding.md)
 or jump to the [stdin protocol](#editor-and-agent-requests).

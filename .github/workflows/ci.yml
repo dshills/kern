@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.suite }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,6 +28,7 @@ jobs:
         # apt.llvm.org's repository for the runner's release, and there is
         # none for 26.04, which ubuntu-latest became
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        suite: [packages, fixtures, selfhost, integration-a, integration-b]
     env:
       KERN_REQUIRE_QEMU: "1"
       KERN_REQUIRE_TSAN: "1"
@@ -61,15 +62,28 @@ jobs:
           qemu-system-x86_64 --version
 
       - uses: golangci/golangci-lint-action@v8
+        if: matrix.suite == 'packages'
         with:
           version: v2.16.0
 
       - name: Test
-        # The fixture package runs both compiler implementations and has
-        # exceeded 20 minutes on hosted runners.
-        run: go test ./... -timeout 40m
+        run: |
+          # Expected traps still assert signal, location and stderr. A piped
+          # core_pattern invokes a crash reporter even with a zero core limit.
+          ulimit -c 0
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted && $(cat /proc/sys/kernel/core_pattern) == '|'* ]]; then
+            sudo sysctl -w kernel.core_pattern=core
+          fi
+          python3 scripts/ci-tests.py "${{ matrix.suite }}"
+
+      - name: Check test reporting
+        if: matrix.suite == 'packages'
+        run: |
+          python3 -B scripts/test_timings_test.py
+          python3 -B scripts/ci_tests_test.py
 
       - name: Exercise timetable and capacity CLIs
+        if: matrix.suite == 'packages'
         run: |
           export KERN="$RUNNER_TEMP/kern"
           go build -o "$KERN" ./cmd/kern
@@ -77,6 +91,7 @@ jobs:
           python3 examples/kload/test_kload.py --kern "$KERN"
 
       - name: Test Forge and its incremental scheduler
+        if: matrix.suite == 'packages'
         run: |
           kern="$RUNNER_TEMP/kern"
           (cd tools/forge && "$kern" test --human)
