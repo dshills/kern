@@ -1,6 +1,10 @@
 import {damSpans, mirrorLevel} from './waterline.mjs';
 import {openForest} from './forest.mjs';
 import {configureRender} from './render-modes.mjs';
+import {temporalPipeline} from '../render/temporal/index.mjs';
+import {signatures} from '../render/temporal/policy.mjs';
+import {renderLibrary} from '../render/runtime.mjs';
+import temporalBytes from '../render/temporal/kern.mod';
 import forestBytes from './forest/kern.mod';
 import * as T from 'three/webgpu';
 import {
@@ -1966,6 +1970,7 @@ async function start() {
     return {
       renderMode,
       probes: surfaces.probes,
+      taa: temporal?.stats,
       cull: !!forest,
       lod: !!forest?.lod,
       backend,
@@ -1983,10 +1988,16 @@ async function start() {
   const exposed = color.rgb.mul(occlusion).add(glare.rgb).mul(vignette);
   const film = exposed.mul(vec3(1.04, 1, 0.935)).add(vec3(0.003, 0.004, 0.007));
   pipeline.outputNode = vec4(film, 1);
+  const temporal = query.get('taa') === '1'
+    ? temporalPipeline(renderer, camera, film, scenePass.getViewZNode(), renderLibrary(temporalBytes, signatures))
+    : null;
+  let resetHistory = true;
   const draw = () => {
     waterline.position.y = mirrorLevel(camera.position);
     renderer.info.reset();
-    pipeline.render();
+    if (temporal) temporal.render(state.x, resetHistory);
+    else pipeline.render();
+    resetHistory = false;
   };
   const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
   $('end').textContent = clock(duration);
@@ -2033,7 +2044,8 @@ async function start() {
   document.body.classList.add('ready');
   if (query.has('capture')) {
     window.desMoinesBench = {renderer, view, backend};
-    window.shoot = (t, raw = false) => {
+    window.shoot = (t, raw = false, continued = false) => {
+      resetHistory = !continued;
       step(0, [t, 0]);
       draw();
       return raw ? canvas : canvas.toDataURL('image/jpeg', 0.95).split(',')[1];
@@ -2068,6 +2080,7 @@ async function start() {
     request = requestAnimationFrame(frame);
   }
   function command(pointer, pick) {
+    if (pointer?.[0] >= 0 || pick) resetHistory = true;
     const wasPaused = state.y;
     step(0, pointer, pick);
     if (music) {
