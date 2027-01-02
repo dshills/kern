@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/dshills/kern/compiler/backend/native"
 	"github.com/dshills/kern/compiler/diag"
+	"github.com/dshills/kern/compiler/source"
 )
 
 // TestFixtures builds two executables for every fixture that runs, and the
@@ -114,10 +116,8 @@ func (a *aheadBuilds) take(t *testing.T, path, level string) *aheadBuild {
 // comparesNatively reports whether TestFixtures runs the fixture natively
 // beside the interpreter (execute reaches nativeRun), as far as its header
 // says: an accepted fixture of a phase that executes, hosted, executable
-// by the interpreter and not a deliberate race. One that turns out to have
-// no main function, or diagnostics, costs a build that stops before clang
-// and that no subtest asks for (238 of the 928 builds when this was
-// written, 10 to 20 ms of one processor each).
+// by the interpreter and not a deliberate race. The caller also checks
+// for a possible entry point.
 func comparesNatively(h header) bool {
 	switch h.expect {
 	case "accept", "output", "trap":
@@ -127,11 +127,22 @@ func comparesNatively(h header) bool {
 	return h.phase >= 1 && h.phase <= Phase && h.cfile == "" && !h.native && h.env != "freestanding" && h.tsan != "race"
 }
 
+// A comment containing main can cost a needless build. If the filter ever
+// misses a real entry point, the subtest still builds it on demand.
+func mayHaveMain(files []*source.File) bool {
+	for _, f := range files {
+		if bytes.Contains(f.Bytes, []byte("main")) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildAhead builds, on testJobs workers, the executables nativeRun will
 // ask for: for each fixture `go test` will run (-run and -skip) that
-// comparesNatively, one for each of nativeLevels. It returns when every
-// build has finished. A fixture that cannot be read or has a bad header is
-// left to its subtest, which reports it.
+// comparesNatively and mayHaveMain, one for each of nativeLevels. It
+// returns when every build has finished. Subtests report unreadable
+// fixtures and bad headers.
 //
 // Concurrent builds in one process are safe: native.Build keeps no state
 // between calls but the runtime object cache, which is written for
@@ -157,12 +168,12 @@ func buildAhead(t *testing.T, paths []string) *aheadBuilds {
 		if !filter.selects(t.Name() + "/" + path) {
 			continue
 		}
-		f, _, err := readFixture(path)
+		f, files, err := readFixture(path)
 		if err != nil {
 			continue
 		}
 		h, err := readHeader(f)
-		if err != nil || !comparesNatively(h) {
+		if err != nil || !comparesNatively(h) || !mayHaveMain(files) {
 			continue
 		}
 		for _, level := range nativeLevels(h) {
