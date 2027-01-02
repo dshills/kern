@@ -1295,7 +1295,8 @@ await withBrowser(async (browser, modes) => {
       });
       await page.waitForTimeout(350);
       await page.screenshot({path: new URL('grounds-' + mode + '.png', dir).pathname});
-      const {cull, lod, trees, view: seen, mirror, render} = await page.evaluate(() => window.cityStats());
+      const {cull, lod, trees, view: seen, mirror, render, pierCount} = await page.evaluate(() => window.cityStats());
+      assert.equal(pierCount, 42);
       assert.ok(cull && !lod && trees === count);
       for (const pass of [seen, mirror]) {
         assert.equal(pass.fallbacks, 0);

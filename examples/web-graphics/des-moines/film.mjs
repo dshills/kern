@@ -1,8 +1,9 @@
+import {collectPiers} from '../render/wakes/supports.mjs';
 import {bakeWakes, sampleWakes} from '../render/wakes/index.mjs';
 import {cameraResponse} from '../render/optics/index.mjs';
 import {signatures as weatherTypes, weatherMap, weatheredConcrete} from '../render/weathering/index.mjs';
 import weatherBytes from '../render/weathering/kern.mod';
-import {damSpans, mirrorLevel, poolLevel, pierFootprint} from './waterline.mjs';
+import {damSpans, mirrorLevel, poolLevel, desMoinesPiers, waterAt} from './waterline.mjs';
 import {openForest} from './forest.mjs';
 import {configureRender} from './render-modes.mjs';
 import {temporalPipeline} from '../render/temporal/index.mjs';
@@ -1563,24 +1564,6 @@ function pedestrians(view, grain) {
 
 const crossings = [32, 70, 71, 72, 73, 74, 75, 76, 77];
 
-function bridgePiers(view) {
-  const piers = [];
-  const matrix = new T.Matrix4();
-  for (const id of crossings) {
-    const group = view.get(id);
-    group.updateWorldMatrix(true, true);
-    for (const mesh of group.children) {
-      if (!mesh.isInstancedMesh || mesh.material !== view.get(16) || mesh.geometry !== view.get(1)) continue;
-      for (let i = 0; i < mesh.count; i++) {
-        mesh.getMatrixAt(i, matrix);
-        const pier = pierFootprint(matrix.premultiply(mesh.matrixWorld));
-        if (pier) piers.push(pier);
-      }
-    }
-  }
-  return piers;
-}
-
 function bridgeConcrete(view) {
   const map = weatherMap(renderLibrary(weatherBytes, weatherTypes));
   // Only the concrete batches get runoff. The rest of the city shares
@@ -2008,7 +1991,7 @@ async function start() {
   grand(view, photo, sky, grain, closeup);
   storefronts(view, grain, sky, photo, closeup);
   streetFurniture(view, grain);
-  const wakes = bakeWakes(bridgePiers(view));
+  const wakes = bakeWakes(collectPiers(crossings.map(id => view.get(id)), view.get(1), view.get(16), waterAt, desMoinesPiers));
   bridgeConcrete(view);
   architecture(view, grain, sky);
   pedestrians(view, grain);
@@ -2027,6 +2010,7 @@ async function start() {
     const {frameCalls, drawCalls, triangles} = renderer.info.render;
     return {
       renderMode,
+      pierCount: wakes.pierCount,
       probes: surfaces.probes,
       taa: temporal?.stats,
       cull: !!forest,
