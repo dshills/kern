@@ -13,7 +13,7 @@ mkdirSync(dest,{recursive:true});
 const kern=process.env.KERN || resolve(dest,'kern');
 if(!process.env.KERN) execFileSync('go',['build','-o',kern,'./cmd/kern'],{cwd:resolve(here,'../..')});
 const path=resolve(dest,'scene.wasm');
-execFileSync(kern,['build','--target=wasm32','--opt=release','-o',path],{cwd:here,stdio:'inherit'});
+execFileSync(kern,['build','--target=wasm32','--opt=release','-o',path],{cwd:resolve(here,'src'),stdio:'inherit'});
 const wasm=readFileSync(path);
 const session=openScene(wasm);
 session.step({width:1200,height:800}).commit();

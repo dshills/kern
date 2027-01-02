@@ -1,6 +1,6 @@
 # Springs, fracture and pieces
 
-Three modules cover mass-spring models that can break.
+Try the [Physics Lab](../examples/physics-lab/README.md) to break a ring or split a supported panel. Three modules provide the calculations.
 
 - `std/dynamics` advances velocity with `kick` and position with `drift`.
 - `std/fracture` computes axial spring forces and decides which links break.

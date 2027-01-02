@@ -21,5 +21,5 @@ if [[ -z ${KERN:-} ]]; then
     go build -o "$KERN" ./cmd/kern
 fi
 "$KERN" build --target="$target" --opt="$opt" -o "$out/ref.wasm" specs/kern-physics/probe/{ring,ring_trace,ring_trace_wasm}.kern
-"$KERN" build --target="$target" --opt="$opt" -o "$out/lab.wasm" examples/physics-lab/{step,types,models,check/trace}.kern
+"$KERN" build --target="$target" --opt="$opt" -o "$out/lab.wasm" examples/physics-lab/src/{step,types,models}.kern specs/kern-physics/probe/lab_trace.kern
 node examples/physics-lab/check/compare.mjs "$out/ref.wasm" "$out/lab.wasm" "$target"
