@@ -1,0 +1,190 @@
+//! phase: 6
+//! expect: output fracture_motion
+module t
+import "std/fracture"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/rand"
+
+// The ring of specs/kern-physics/probe, stepped by velocity Verlet with
+// the library and with the probe's own force loop. Every position,
+// velocity, flag and joule must agree exactly.
+const count: usize = 64usize
+const stiffness: f64 = 10000.0f64
+
+struct State {
+    p: [64]geometry.Vec3
+    v: [64]geometry.Vec3
+    f: [64]geometry.Vec3
+    broken: [64]bool
+    lost: f64
+    stored: f64
+}
+
+func origin() -> geometry.Vec3 { return geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+
+func control(s: edit[State], links: view[]fracture.Link) {
+    s.stored = 0.0f64
+    for i in 0usize..count { s.f[i] = origin() }
+    for i in 0usize..count {
+        if s.broken[i] { continue }
+        j := (i + 1usize) % count
+        d := s.p[j].subtract(s.p[i])
+        length := d.length()
+        stretch := length - links[i].rest
+        energy := 0.5f64 * stiffness * stretch * stretch
+        if stretch > links[i].limit * links[i].rest {
+            s.broken[i] = true
+            s.lost = s.lost + energy
+            continue
+        }
+        s.stored = s.stored + energy
+        force := d.scale(stiffness * stretch / length)
+        s.f[i] = s.f[i].add(force)
+        s.f[j] = s.f[j].subtract(force)
+    }
+}
+
+// Damage first, then forces from the survivors. Returns new breaks.
+func library(s: edit[State], links: view[]fracture.Link) -> usize {
+    before := s.broken
+    var breaks: usize = 0usize
+    match fracture.damage_into(s.p, links, before, s.broken) {
+        Ok(n) => breaks = n
+        Err(e) => trap()
+    }
+    match fracture.forces_into(s.p, links, s.broken, s.f) {
+        Ok(u) => { }
+        Err(e) => trap()
+    }
+    s.stored = 0.0f64
+    var seen: usize = 0usize
+    for i in 0usize..count {
+        if before[i] { continue }
+        match fracture.stretch(i, links[i], s.p[links[i].a], s.p[links[i].b]) {
+            Ok(x) => {
+                energy := fracture.elastic_energy(x.extension, links[i].stiffness)
+                if s.broken[i] {
+                    s.lost = s.lost + energy
+                    seen = seen + 1usize
+                } else {
+                    s.stored = s.stored + energy
+                }
+            }
+            Err(e) => trap()
+        }
+    }
+    expect(seen == breaks)
+    return breaks
+}
+
+func kick(s: edit[State], half: f64) {
+    for i in 0usize..count { s.v[i] = s.v[i].add(s.f[i].scale(half)) }
+}
+
+func drift(s: edit[State], dt: f64) {
+    for i in 0usize..count { s.p[i] = s.p[i].add(s.v[i].scale(dt)) }
+}
+
+func ring(strength: f64, steps: usize, want_first: usize, want_pieces: usize) {
+    var a: State = zero()
+    var links: [64]fracture.Link = zero()
+    rng := rand.Rng.seeded(42u64)
+    for i in 0usize..count {
+        angle := linalg.sin_cos(2.0f64 * math.pi * f64(i) / f64(count))
+        a.p[i] = geometry.vec3(angle.cos, angle.sin, 0.0f64)
+        a.v[i] = a.p[i]
+        links[i].limit = strength * (0.04f64 + f64(rng.below(6001u64)) * 0.00001f64)
+    }
+    for i in 0usize..count {
+        j := (i + 1usize) % count
+        links[i].a = i
+        links[i].b = j
+        links[i].stiffness = stiffness
+        links[i].rest = a.p[j].subtract(a.p[i]).length()
+    }
+    var b: State = a
+    dt := 0.4f64 / f64(steps)
+    w := 200.0f64 * linalg.sin_cos(math.pi / f64(count)).sin
+    var broken: usize = 0usize
+    var first: usize = 0usize
+    for tick in 1usize..steps + 1usize {
+        kick(a, 0.5f64 * dt)
+        drift(a, dt)
+        control(a, links)
+        kick(a, 0.5f64 * dt)
+        kick(b, 0.5f64 * dt)
+        drift(b, dt)
+        broken = broken + library(b, links)
+        kick(b, 0.5f64 * dt)
+        if broken > 0usize && first == 0usize { first = tick }
+        var energy: f64 = b.lost + b.stored
+        momentum := origin()
+        for i in 0usize..count {
+            expect(a.p[i] == b.p[i] && a.v[i] == b.v[i] && a.broken[i] == b.broken[i])
+            energy = energy + 0.5f64 * b.v[i].dot(b.v[i])
+            momentum = momentum.add(b.v[i])
+        }
+        expect(a.lost == b.lost && a.stored == b.stored)
+        expect(momentum.length() < 0.0000000001f64)
+        expect(math.abs(energy / 32.0f64 - 1.0f64) < 0.005f64)
+        if broken == 0usize {
+            x := 1.0f64 + linalg.sin_cos(w * f64(tick) * dt).sin / w
+            expect(math.abs(b.p[0usize].x - x) < 0.000003f64)
+        }
+    }
+    expect(first == want_first)
+    expect(math.max(1.0f64, f64(broken)) == f64(want_pieces))
+}
+
+// Peak error of two masses on one spring against its exact motion. A
+// fixed first point is a wall; otherwise both masses move freely.
+func oscillator(fixed: bool, steps: usize) -> f64 {
+    m1 := 1.0f64
+    m2 := 3.0f64
+    k := 100.0f64
+    links := [fracture.Link { a: 0usize, b: 1usize, rest: 1.0f64, stiffness: k, limit: 1.0f64 }]
+    flags := [false]
+    p := [origin(), geometry.vec3(0.0f64, 1.0f64, 0.0f64)]
+    v := [origin(), geometry.vec3(0.0f64, 0.3f64, 0.0f64)]
+    var f: [2]geometry.Vec3 = zero()
+    inverse := 1.0f64 / m2
+    if !fixed { inverse = inverse + 1.0f64 / m1 }
+    w := sqrt(k * inverse)
+    dt := 1.0f64 / f64(steps)
+    var worst: f64 = 0.0f64
+    for tick in 0usize..steps + 1usize {
+        if tick > 0usize {
+            if !fixed { p[0usize] = p[0usize].add(v[0usize].scale(dt)) }
+            p[1usize] = p[1usize].add(v[1usize].scale(dt))
+        }
+        match fracture.forces_into(p, links, flags, f) {
+            Ok(u) => { }
+            Err(e) => trap()
+        }
+        expect(f[0usize] == f[1usize].scale(-1.0f64))
+        // Whole kicks between drifts join two half kicks.
+        part := dt
+        if tick == 0usize { part = 0.5f64 * dt }
+        if !fixed { v[0usize] = v[0usize].add(f[0usize].scale(part / m1)) }
+        v[1usize] = v[1usize].add(f[1usize].scale(part / m2))
+        exact := 1.0f64 + 0.3f64 * linalg.sin_cos(w * f64(tick) * dt).sin / w
+        worst = math.max(worst, math.abs(p[1usize].y - p[0usize].y - exact))
+    }
+    return worst
+}
+
+func main() -> i32 {
+    ring(1.0f64, 400usize, 42usize, 21usize)
+    ring(3.0f64, 400usize, 0usize, 1usize)
+    for fixed in [true, false] {
+        coarse := oscillator(fixed, 100usize)
+        middle := oscillator(fixed, 200usize)
+        fine := oscillator(fixed, 400usize)
+        expect(fine > 0.0000001f64 && coarse >= 3.8f64 * middle && middle >= 3.8f64 * fine)
+    }
+    print_str("fracture motion")
+    println()
+    return 0
+}

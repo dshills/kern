@@ -1,0 +1,21 @@
+// std/dynamics: pure f64 linear kick and drift in three dimensions.
+// Imported with `import "std/dynamics"`; every declaration is exported
+// (spec/types.md §1).
+//
+// Everything here is safe Copy arithmetic on geometry.Vec3: nothing
+// allocates, nothing traps, and nothing needs a host. Units are SI metres
+// and seconds. Arithmetic follows IEEE-754 f64; callers that require finite
+// intermediates or results validate inputs and outputs themselves.
+module dynamics
+
+import "std/geometry"
+
+// kick advances velocity v by acceleration * seconds: v + acceleration * seconds.
+func kick(v: geometry.Vec3, acceleration: geometry.Vec3, seconds: f64) -> geometry.Vec3 {
+    return v.add(acceleration.scale(seconds))
+}
+
+// drift advances position p by velocity * seconds: p + velocity * seconds.
+func drift(p: geometry.Vec3, velocity: geometry.Vec3, seconds: f64) -> geometry.Vec3 {
+    return p.add(velocity.scale(seconds))
+}

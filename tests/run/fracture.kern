@@ -1,0 +1,282 @@
+//! phase: 6
+//! expect: output fracture
+module t
+import "std/fracture"
+import "std/geometry"
+
+func at(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func spring(a: usize, b: usize) -> fracture.Link {
+    return fracture.Link { a: a, b: b, rest: 1.0f64, stiffness: 8.0f64, limit: 0.125f64 }
+}
+
+func power(exponent: usize) -> f64 {
+    var x: f64 = 1.0f64
+    for i in 0usize..exponent { x = x * 2.0f64 }
+    return x
+}
+
+func infinity() -> f64 { return power(1023usize) * 2.0f64 }
+func not_a_number() -> f64 { return infinity() - infinity() }
+
+func valid(nodes: usize, links: view[]fracture.Link) {
+    match fracture.validate(nodes, links) {
+        Ok(u) => { }
+        Err(e) => trap()
+    }
+}
+
+func invalid(nodes: usize, links: view[]fracture.Link, want: fracture.Error) {
+    match fracture.validate(nodes, links) {
+        Ok(u) => trap()
+        Err(e) => expect(e == want)
+    }
+}
+
+func forces(p: view[]geometry.Vec3, links: view[]fracture.Link, broken: view[]bool, force: edit[]geometry.Vec3) {
+    match fracture.forces_into(p, links, broken, force) {
+        Ok(u) => { }
+        Err(e) => trap()
+    }
+}
+
+func damage(p: view[]geometry.Vec3, links: view[]fracture.Link, before: view[]bool, after: edit[]bool) -> usize {
+    match fracture.damage_into(p, links, before, after) {
+        Ok(n) => return n
+        Err(e) => trap()
+    }
+}
+
+func forces_fail(p: view[]geometry.Vec3, links: view[]fracture.Link, broken: view[]bool, force: edit[]geometry.Vec3, want: fracture.Error) {
+    match fracture.forces_into(p, links, broken, force) {
+        Ok(u) => trap()
+        Err(e) => expect(e == want)
+    }
+}
+
+func damage_fail(p: view[]geometry.Vec3, links: view[]fracture.Link, before: view[]bool, after: edit[]bool, want: fracture.Error) {
+    match fracture.damage_into(p, links, before, after) {
+        Ok(n) => trap()
+        Err(e) => expect(e == want)
+    }
+}
+
+// Both passes run the same checks first and leave their output alone.
+func preflight_fail(p: view[]geometry.Vec3, links: view[]fracture.Link, want: fracture.Error) {
+    var flags: [4]bool = zero()
+    var force: [4]geometry.Vec3 = zero()
+    var after: [4]bool = zero()
+    for i in 0usize..4usize {
+        force[i] = at(7.0f64, 8.0f64, 9.0f64)
+        after[i] = true
+    }
+    forces_fail(p, links, flags[0usize:len(links)], force, want)
+    damage_fail(p, links, flags[0usize:len(links)], after, want)
+    for i in 0usize..4usize { expect(force[i] == at(7.0f64, 8.0f64, 9.0f64) && after[i]) }
+}
+
+func scalars() {
+    expect(fracture.extension(1.125f64, 1.0f64) == 0.125f64)
+    expect(fracture.extension(0.5f64, 1.0f64) == -0.5f64)
+    expect(!fracture.breaks(0.125f64, 1.0f64, 0.125f64))
+    expect(!fracture.breaks(-1.0f64, 1.0f64, 0.0f64))
+    expect(!fracture.breaks(0.0f64, 1.0f64, 0.0f64))
+    expect(fracture.axial_force(at(0.0f64, 2.0f64, 0.0f64), 2.0f64, 0.5f64, 8.0f64) == at(0.0f64, 4.0f64, 0.0f64))
+    expect(fracture.elastic_energy(-0.5f64, 8.0f64) == 1.0f64)
+    match fracture.stretch(5usize, spring(0usize, 1usize), at(1.0f64, 1.0f64, 1.0f64), at(4.0f64, 5.0f64, 1.0f64)) {
+        Ok(s) => expect(s.delta == at(3.0f64, 4.0f64, 0.0f64) && s.length == 5.0f64 && s.extension == 4.0f64)
+        Err(e) => trap()
+    }
+    match fracture.stretch(5usize, spring(0usize, 1usize), at(1.0f64, 1.0f64, 1.0f64), at(1.0f64, 1.0f64, 1.0f64)) {
+        Ok(s) => trap()
+        Err(e) => expect(e == fracture.Error.Coincident(5usize))
+    }
+}
+
+func thresholds() {
+    links := [spring(0usize, 1usize)]
+    var p: [2]geometry.Vec3 = zero()
+    var before: [1]bool = zero()
+    var after: [2]bool = zero()
+    after[1usize] = true
+    step := 1.0f64 / power(52usize)
+    for length in [1.125f64 - step, 1.125f64, 0.25f64] {
+        p[1usize] = at(length, 0.0f64, 0.0f64)
+        after[0usize] = true
+        expect(damage(p, links, before, after) == 0usize && !after[0usize] && after[1usize])
+    }
+    p[1usize] = at(1.125f64 + step, 0.0f64, 0.0f64)
+    after[1usize] = false
+    expect(damage(p, links, before, after) == 1usize && after[0usize] && !after[1usize])
+
+    // No healing, and a break is counted once.
+    before[0usize] = true
+    for length in [1.0f64, 9.0f64] {
+        p[1usize] = at(length, 0.0f64, 0.0f64)
+        after[0usize] = false
+        expect(damage(p, links, before, after) == 0usize && after[0usize])
+    }
+}
+
+func batches() {
+    // Nothing, then points without links.
+    var none: [1]geometry.Vec3 = zero()
+    var no_links: [1]fracture.Link = zero()
+    var no_flags: [1]bool = zero()
+    var spare: [1]bool = zero()
+    forces(none[0usize:0usize], no_links[0usize:0usize], no_flags[0usize:0usize], none[1usize:1usize])
+    expect(damage(none[0usize:0usize], no_links[0usize:0usize], no_flags[0usize:0usize], spare[0usize:0usize]) == 0usize)
+
+    p := [at(0.0f64, 0.0f64, 0.0f64), at(1.5f64, 0.0f64, 0.0f64), at(1.5f64, 0.5f64, 0.0f64)]
+    var force: [4]geometry.Vec3 = zero()
+    for i in 0usize..4usize { force[i] = at(not_a_number(), 5.0f64, 5.0f64) }
+    force[3usize] = at(7.0f64, 7.0f64, 7.0f64)
+    forces(p, no_links[0usize:0usize], no_flags[0usize:0usize], force)
+    for i in 0usize..3usize { expect(force[i] == at(0.0f64, 0.0f64, 0.0f64)) }
+
+    // Two parallel links in tension, one drawn backwards, and one in
+    // compression. Old contents must not leak into the sums.
+    links := [spring(0usize, 1usize), spring(1usize, 0usize), spring(1usize, 2usize)]
+    var flags: [3]bool = zero()
+    for i in 0usize..3usize { force[i] = at(not_a_number(), 5.0f64, 5.0f64) }
+    forces(p, links, flags, force)
+    expect(force[0usize] == at(8.0f64, 0.0f64, 0.0f64))
+    expect(force[1usize] == at(-8.0f64, -4.0f64, 0.0f64))
+    expect(force[2usize] == at(0.0f64, 4.0f64, 0.0f64))
+    expect(force[3usize] == at(7.0f64, 7.0f64, 7.0f64))
+
+    // Both parallel links fail together; the compressed one survives.
+    var after: [3]bool = zero()
+    expect(damage(p, links, flags, after) == 2usize)
+    expect(after[0usize] && after[1usize] && !after[2usize])
+    forces(p, links, after, force)
+    expect(force[0usize] == at(0.0f64, 0.0f64, 0.0f64))
+    expect(force[1usize] == at(0.0f64, -4.0f64, 0.0f64))
+
+    // A broken link has no direction, so its ends may meet.
+    meet := [p[0usize], p[0usize], p[0usize]]
+    all := [true, true, true]
+    forces(meet, links, all, force)
+    for i in 0usize..3usize { expect(force[i] == at(0.0f64, 0.0f64, 0.0f64)) }
+    expect(damage(meet, links, all, after) == 0usize && after[0usize] && after[1usize] && after[2usize])
+}
+
+func constants() {
+    good := spring(0usize, 1usize)
+    links := [good, good]
+    valid(2usize, links)
+    invalid(0usize, links, fracture.Error.BadEndpoint(0usize))
+    links[1usize].b = 2usize
+    invalid(2usize, links, fracture.Error.BadEndpoint(1usize))
+    links[1usize] = spring(2usize, 0usize)
+    invalid(2usize, links, fracture.Error.BadEndpoint(1usize))
+    links[1usize] = spring(1usize, 1usize)
+    invalid(2usize, links, fracture.Error.BadEndpoint(1usize))
+    for bad in [-1.0f64, infinity(), not_a_number()] {
+        links[1usize] = good
+        links[1usize].rest = bad
+        invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.RestLength))
+        links[1usize] = good
+        links[1usize].stiffness = bad
+        invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.Stiffness))
+        links[1usize] = good
+        links[1usize].limit = bad
+        invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.StrainLimit))
+    }
+    links[1usize] = good
+    links[1usize].limit = 0.0f64
+    valid(2usize, links)
+    links[1usize].rest = 0.0f64
+    invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.RestLength))
+    links[1usize] = good
+    links[1usize].stiffness = 0.0f64
+    invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.Stiffness))
+    links[1usize] = good
+    links[1usize].rest = power(600usize)
+    links[1usize].limit = power(600usize)
+    invalid(2usize, links, fracture.Error.BadParameter(1usize, fracture.Parameter.BreakExtension))
+}
+
+func preflight() {
+    p := [at(0.0f64, 0.0f64, 0.0f64), at(1.0f64, 0.0f64, 0.0f64), at(0.0f64, 1.0f64, 0.0f64)]
+    links := [spring(0usize, 1usize), spring(1usize, 3usize)]
+    preflight_fail(p, links, fracture.Error.BadEndpoint(1usize))
+    links[1usize] = spring(1usize, 2usize)
+    links[1usize].limit = -1.0f64
+    preflight_fail(p, links, fracture.Error.BadParameter(1usize, fracture.Parameter.StrainLimit))
+    links[1usize].limit = 0.5f64
+    // Every point is checked, linked or not, before any arithmetic.
+    for bad in [infinity(), not_a_number()] {
+        p[2usize] = at(0.0f64, 0.0f64, bad)
+        preflight_fail(p, links[0usize:1usize], fracture.Error.Nonfinite(fracture.Stage.Position, 2usize))
+    }
+
+    flags := [false, false, false]
+    var force: [3]geometry.Vec3 = zero()
+    var after: [3]bool = zero()
+    forces_fail(p, links, flags, force, fracture.Error.BadShape(fracture.Buffer.BrokenFlags, 2usize, 3usize))
+    forces_fail(p, links, flags[0usize:1usize], force, fracture.Error.BadShape(fracture.Buffer.BrokenFlags, 2usize, 1usize))
+    forces_fail(p, links, flags[0usize:2usize], force[0usize:2usize], fracture.Error.ShortOutput(fracture.Buffer.ForceOutput, 3usize, 2usize))
+    damage_fail(p, links, flags, after, fracture.Error.BadShape(fracture.Buffer.BeforeFlags, 2usize, 3usize))
+    damage_fail(p, links, flags[0usize:2usize], after[0usize:1usize], fracture.Error.ShortOutput(fracture.Buffer.AfterFlags, 2usize, 1usize))
+}
+
+// The first link succeeds and a later one fails. The inputs are as they
+// were, so a retry after the repair starts from the same state.
+func late_failures() {
+    p := [at(0.0f64, 0.0f64, 0.0f64), at(1.5f64, 0.0f64, 0.0f64), at(1.5f64, 0.0f64, 0.0f64)]
+    links := [spring(0usize, 1usize), spring(1usize, 2usize)]
+    flags := [false, false]
+    var force: [4]geometry.Vec3 = zero()
+    var after: [3]bool = zero()
+    force[3usize] = at(7.0f64, 7.0f64, 7.0f64)
+    after[2usize] = true
+    forces_fail(p, links, flags, force, fracture.Error.Coincident(1usize))
+    damage_fail(p, links, flags, after, fracture.Error.Coincident(1usize))
+
+    huge := power(1023usize)
+    p[1usize] = at(huge, 0.0f64, 0.0f64)
+    p[2usize] = at(-huge, 0.0f64, 0.0f64)
+    links[0usize].rest = huge
+    forces_fail(p, links, flags, force, fracture.Error.Nonfinite(fracture.Stage.LinkLength, 1usize))
+    damage_fail(p, links, flags, after, fracture.Error.Nonfinite(fracture.Stage.LinkLength, 1usize))
+
+    links[0usize].rest = 1.0f64
+    p[1usize] = at(1.5f64, 0.0f64, 0.0f64)
+    p[2usize] = at(1.5f64, 5.0f64, 0.0f64)
+    links[1usize].stiffness = huge
+    forces_fail(p, links, flags, force, fracture.Error.Nonfinite(fracture.Stage.LinkForce, 1usize))
+    expect(damage(p, links, flags, after) == 2usize)
+
+    // Each force is finite and their sum is not.
+    links = [spring(1usize, 2usize), spring(1usize, 2usize)]
+    p[2usize] = at(1.5f64, 2.0f64, 0.0f64)
+    for i in 0usize..2usize { links[i].stiffness = huge }
+    forces_fail(p, links, flags, force, fracture.Error.Nonfinite(fracture.Stage.NodeForce, 1usize))
+
+    links = [spring(0usize, 1usize), spring(1usize, 2usize)]
+    p[2usize] = at(1.5f64, 1.0f64, 0.0f64)
+    forces(p, links, flags, force)
+    expect(force[0usize] == at(4.0f64, 0.0f64, 0.0f64) && force[1usize] == at(-4.0f64, 0.0f64, 0.0f64))
+    expect(force[2usize] == at(0.0f64, 0.0f64, 0.0f64) && force[3usize] == at(7.0f64, 7.0f64, 7.0f64))
+    expect(damage(p, links, flags, after) == 1usize && after[0usize] && !after[1usize] && after[2usize])
+
+    // The smallest positive separation still has a length. Its square
+    // underflows, and dividing by it can overflow the force.
+    tiny := 1.0f64 / power(1022usize) / power(52usize)
+    p[1usize] = at(tiny, 0.0f64, 0.0f64)
+    forces_fail(p, links[0usize:1usize], flags[0usize:1usize], force, fracture.Error.Nonfinite(fracture.Stage.LinkForce, 0usize))
+    expect(damage(p, links[0usize:1usize], flags[0usize:1usize], after) == 0usize)
+}
+
+func main() -> i32 {
+    scalars()
+    thresholds()
+    batches()
+    constants()
+    preflight()
+    late_failures()
+    print_str("fracture")
+    println()
+    return 0
+}

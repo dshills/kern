@@ -1,0 +1,148 @@
+// std/fracture: axial springs that carry load until stretched too far.
+// Evaluate one link with the scalar functions, or make ordered passes over
+// caller-owned spans. Nothing allocates, reads a clock or needs a host.
+//
+// Units are SI: metres, newtons, N/m for stiffness and joules. A strain
+// limit is a dimensionless ratio of extension to rest length. A link
+// breaks only when its extension exceeds limit * rest. Equality survives,
+// and compression carries load without ever breaking a link.
+//
+// The passes check buffer shapes and sizes, then links, then positions,
+// each in ascending order, before they write. An error from those checks
+// leaves the output untouched. A LinkLength, LinkForce or NodeForce error
+// can leave it partly written, so write to a candidate and publish it only
+// on Ok. Slots beyond the documented prefix are never touched.
+module fracture
+import "std/geometry"
+
+// Link joins points a and b. Links keep their index for the life of a
+// model; a parallel flag records which have broken. Several links may
+// join the same pair of points.
+struct Link {
+    a: usize
+    b: usize
+    rest: f64
+    stiffness: f64
+    limit: f64
+}
+
+// Stretch is a link's checked geometry: delta runs from a to b.
+struct Stretch { delta: geometry.Vec3; length: f64; extension: f64 }
+
+union Buffer { BrokenFlags; BeforeFlags; AfterFlags; ForceOutput }
+
+// BreakExtension is the product limit * rest, which must be finite.
+union Parameter { RestLength; Stiffness; StrainLimit; BreakExtension }
+
+// The id reported with Position and NodeForce is a point's. With
+// LinkLength and LinkForce it is a link's.
+union Stage { Position; LinkLength; LinkForce; NodeForce }
+
+union Error {
+    BadShape(buffer: Buffer, required: usize, actual: usize)
+    ShortOutput(buffer: Buffer, required: usize, actual: usize)
+    BadEndpoint(link: usize)
+    BadParameter(link: usize, parameter: Parameter)
+    Nonfinite(stage: Stage, id: usize)
+    Coincident(link: usize)
+}
+
+// extension is positive in tension and negative in compression.
+func extension(length: f64, rest: f64) -> f64 { return length - rest }
+
+// breaks reports whether an extension is past the tensile limit.
+func breaks(extension: f64, rest: f64, limit: f64) -> bool { return extension > limit * rest }
+
+// axial_force is the force on a, in newtons. The force on b is its
+// negative. delta runs from a to b and length is its nonzero length.
+func axial_force(delta: geometry.Vec3, length: f64, extension: f64, stiffness: f64) -> geometry.Vec3 {
+    return delta.scale(stiffness * extension / length)
+}
+
+// elastic_energy is the energy stored at this extension, and so the
+// energy released if the link breaks there.
+func elastic_energy(extension: f64, stiffness: f64) -> f64 {
+    return 0.5f64 * stiffness * extension * extension
+}
+
+func finite_vector(v: geometry.Vec3) -> bool {
+    return geometry.finite(v.x) && geometry.finite(v.y) && geometry.finite(v.z)
+}
+
+// stretch measures one link between the positions of its two ends. id is
+// used only in an error. It does not validate the link's constants.
+func stretch(id: usize, link: Link, a: geometry.Vec3, b: geometry.Vec3) -> Result[Stretch, Error] {
+    delta := b.subtract(a)
+    length := delta.length()
+    if !geometry.finite(length) { return Err(Nonfinite(LinkLength, id)) }
+    if length == 0.0f64 { return Err(Coincident(id)) }
+    return Ok(Stretch { delta: delta, length: length, extension: extension(length, link.rest) })
+}
+
+// validate checks every link, broken or not, against a count of points.
+// Endpoints must be distinct and in range, rest length and stiffness
+// finite and positive, the strain limit finite and nonnegative.
+func validate(nodes: usize, links: view[]Link) -> Result[(), Error] {
+    for i in 0usize..len(links) {
+        link := links[i]
+        if link.a >= nodes || link.b >= nodes || link.a == link.b { return Err(BadEndpoint(i)) }
+        if !geometry.finite(link.rest) || link.rest <= 0.0f64 { return Err(BadParameter(i, RestLength)) }
+        if !geometry.finite(link.stiffness) || link.stiffness <= 0.0f64 { return Err(BadParameter(i, Stiffness)) }
+        if !geometry.finite(link.limit) || link.limit < 0.0f64 { return Err(BadParameter(i, StrainLimit)) }
+        if !geometry.finite(link.limit * link.rest) { return Err(BadParameter(i, BreakExtension)) }
+    }
+    return Ok(())
+}
+
+func check_inputs(p: view[]geometry.Vec3, links: view[]Link) -> Result[(), Error] {
+    validate(len(p), links)?
+    for i in 0usize..len(p) {
+        if !finite_vector(p[i]) { return Err(Nonfinite(Position, i)) }
+    }
+    return Ok(())
+}
+
+// forces_into overwrites force[0:len(p)] with the sum of the live links'
+// forces, including those on supports. broken has one flag per link. A
+// broken link adds nothing, and its ends may coincide.
+func forces_into(p: view[]geometry.Vec3, links: view[]Link, broken: view[]bool, force: edit[]geometry.Vec3) -> Result[(), Error] {
+    if len(broken) != len(links) { return Err(BadShape(BrokenFlags, len(links), len(broken))) }
+    if len(force) < len(p) { return Err(ShortOutput(ForceOutput, len(p), len(force))) }
+    check_inputs(p, links)?
+    for i in 0usize..len(p) { force[i] = geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+    for i in 0usize..len(links) {
+        if broken[i] { continue }
+        link := links[i]
+        s := stretch(i, link, p[link.a], p[link.b])?
+        f := axial_force(s.delta, s.length, s.extension, link.stiffness)
+        if !finite_vector(f) { return Err(Nonfinite(LinkForce, i)) }
+        force[link.a] = force[link.a].add(f)
+        force[link.b] = force[link.b].subtract(f)
+    }
+    // A sum that overflows stays nonfinite, so one look at the end suffices.
+    for i in 0usize..len(p) {
+        if !finite_vector(force[i]) { return Err(Nonfinite(NodeForce, i)) }
+    }
+    return Ok(())
+}
+
+// damage_into writes after[0:len(links)] and returns how many links broke
+// in this pass. Every decision sees the same positions. before has one
+// flag per link, and a link broken there stays broken.
+func damage_into(p: view[]geometry.Vec3, links: view[]Link, before: view[]bool, after: edit[]bool) -> Result[usize, Error] {
+    if len(before) != len(links) { return Err(BadShape(BeforeFlags, len(links), len(before))) }
+    if len(after) < len(links) { return Err(ShortOutput(AfterFlags, len(links), len(after))) }
+    check_inputs(p, links)?
+    var count: usize = 0usize
+    for i in 0usize..len(links) {
+        after[i] = before[i]
+        if before[i] { continue }
+        link := links[i]
+        s := stretch(i, link, p[link.a], p[link.b])?
+        if breaks(s.extension, link.rest, link.limit) {
+            after[i] = true
+            count = count + 1usize
+        }
+    }
+    return Ok(count)
+}

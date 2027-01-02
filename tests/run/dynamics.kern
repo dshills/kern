@@ -1,0 +1,513 @@
+//! phase: 6
+//! expect: output dynamics
+// std/dynamics: exact scalar kick and drift, IEEE-754 non-finite/extreme
+// behavior, and analytic motion + harmonic oscillator verification using
+// velocity Verlet (free flight, constant acceleration, fixed-end oscillator,
+// and two-mass free oscillator with step-halving convergence >= 3.8x).
+module t
+
+import "std/dynamics"
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+
+func v3(x: f64, y: f64, z: f64) -> geometry.Vec3 { return geometry.vec3(x, y, z) }
+
+func pos_zero(x: f64) -> bool { return x == 0.0f64 && 1.0f64 / x > 0.0f64 }
+
+budget { allocations 0 }
+func test_scalar_exact() {
+    // Exact dyadic 3D kick and drift: component-wise independence and exact arithmetic.
+    p0 := v3(-1.5f64, 2.25f64, 0.75f64)
+    v0 := v3(3.5f64, -4.25f64, 1.125f64)
+    a0 := v3(0.5f64, -2.0f64, 4.5f64)
+    dt := 0.25f64
+
+    k := dynamics.kick(v0, a0, dt)
+    expect(k == v3(3.625f64, -4.75f64, 2.25f64))
+    d := dynamics.drift(p0, v0, dt)
+    expect(d == v3(-0.625f64, 1.1875f64, 1.03125f64))
+
+    // Zero time step leaves finite state unchanged.
+    expect(dynamics.kick(v0, a0, 0.0f64) == v0)
+    expect(dynamics.drift(p0, v0, 0.0f64) == p0)
+
+    // Zero rate leaves finite state unchanged.
+    z := v3(0.0f64, 0.0f64, 0.0f64)
+    expect(dynamics.kick(v0, z, 3.75f64) == v0)
+    expect(dynamics.drift(p0, z, 3.75f64) == p0)
+
+    // Negative time step reverses exact dyadic kick and drift.
+    expect(dynamics.kick(k, a0, -dt) == v0)
+    expect(dynamics.drift(d, v0, -dt) == p0)
+
+    // Non-dyadic values match v.add(a.scale(s)) and p.add(v.scale(s)) bit-for-bit.
+    vn := v3(1.0f64 / 3.0f64, -7.0f64 / 11.0f64, 19.0f64 / 13.0f64)
+    an := v3(-5.0f64 / 7.0f64, 2.0f64 / 9.0f64, -11.0f64 / 17.0f64)
+    sn := 1.0f64 / 60.0f64
+    expect(dynamics.kick(vn, an, sn) == vn.add(an.scale(sn)))
+    expect(dynamics.drift(vn, an, sn) == vn.add(an.scale(sn)))
+}
+
+budget { allocations 0 }
+func test_scalar_ieee754() {
+    inf := 1.0f64 / 0.0f64
+    nan := inf - inf
+
+    // Localized NaN in base vector does not taint other components.
+    k_nan_y := dynamics.kick(v3(1.0f64, nan, -2.0f64), v3(2.0f64, 3.0f64, 4.0f64), 0.5f64)
+    expect(k_nan_y.x == 2.0f64 && math.is_nan(k_nan_y.y) && k_nan_y.z == 0.0f64)
+
+    // NaN in seconds propagates to all three components.
+    d_nan_s := dynamics.drift(v3(1.0f64, 2.0f64, 3.0f64), v3(4.0f64, 5.0f64, 6.0f64), nan)
+    expect(math.is_nan(d_nan_s.x) && math.is_nan(d_nan_s.y) && math.is_nan(d_nan_s.z))
+
+    // Infinities follow IEEE-754: inf * 0 = NaN, inf + (-inf) = NaN, finite + inf = inf.
+    k_inf := dynamics.kick(v3(1.0f64, inf, 2.0f64), v3(inf, -inf, 0.0f64), 1.0f64)
+    expect(k_inf.x == inf && math.is_nan(k_inf.y) && k_inf.z == 2.0f64)
+
+    d_zero_inf := dynamics.drift(v3(1.0f64, 2.0f64, 3.0f64), v3(inf, -inf, 0.0f64), 0.0f64)
+    expect(math.is_nan(d_zero_inf.x) && math.is_nan(d_zero_inf.y) && d_zero_inf.z == 3.0f64)
+
+    // Overflow produces +/-Inf without trapping.
+    p32 := 4294967296.0f64
+    p64 := p32 * p32
+    p128 := p64 * p64
+    p256 := p128 * p128
+    p512 := p256 * p256
+    big := p512 * (p512 * 0.5f64)
+    k_over := dynamics.kick(v3(0.0f64, 0.0f64, 1.0f64), v3(big, -big, 0.0f64), 4.0f64)
+    expect(k_over.x == inf && k_over.y == -inf && k_over.z == 1.0f64)
+
+    // Underflow cleanly vanishes without trapping or disturbing finite state.
+    tiny := 1.0f64 / big
+    d_under := dynamics.drift(v3(1.5f64, -2.5f64, 0.0f64), v3(tiny, -tiny, tiny), tiny)
+    expect(d_under.x == 1.5f64 && d_under.y == -2.5f64 && d_under.z == 0.0f64)
+
+    // Signed zero follows IEEE-754 addition and multiplication rules.
+    k_zero := dynamics.kick(v3(-0.0f64, -0.0f64, 0.0f64), v3(-0.0f64, 0.0f64, -0.0f64), 1.0f64)
+    expect(math.negative_zero(k_zero.x) && pos_zero(k_zero.y) && pos_zero(k_zero.z))
+}
+
+budget { allocations 0 }
+func test_free_flight() {
+    // Exact dyadic free flight over 128 steps.
+    p0 := v3(-3.25f64, 1.5f64, 4.75f64)
+    v0 := v3(1.25f64, -2.5f64, 0.375f64)
+    zero_a := v3(0.0f64, 0.0f64, 0.0f64)
+    h := 0.125f64
+    steps := 128usize
+    p := p0
+    v := v0
+    for i in 0usize..steps {
+        vh := dynamics.kick(v, zero_a, 0.5f64 * h)
+        p = dynamics.drift(p, vh, h)
+        v = dynamics.kick(vh, zero_a, 0.5f64 * h)
+    }
+    total_t := f64(steps) * h
+    expect(p == p0.add(v0.scale(total_t)))
+    expect(v == v0)
+
+    // Non-dyadic 3D free flight: tight position error, exact velocity and kinetic energy.
+    p1_0 := v3(0.3f64, -1.7f64, 2.9f64)
+    v1_0 := v3(-2.1f64, 3.7f64, -0.9f64)
+    h1 := 0.01f64
+    n1 := 250usize
+    p1 := p1_0
+    v1 := v1_0
+    for i in 0usize..n1 {
+        vh := dynamics.kick(v1, zero_a, 0.5f64 * h1)
+        p1 = dynamics.drift(p1, vh, h1)
+        v1 = dynamics.kick(vh, zero_a, 0.5f64 * h1)
+    }
+    t1 := f64(n1) * h1
+    expect(p1.subtract(p1_0.add(v1_0.scale(t1))).length() < 0.000000000001f64)
+    expect(v1 == v1_0)
+}
+
+budget { allocations 0 }
+func test_constant_acceleration() {
+    // Velocity Verlet is algebraically exact for constant acceleration.
+    // Dyadic inputs give exact bit-for-bit agreement with p0 + v0*T + 0.5*a*T^2.
+    p0 := v3(-1.5f64, 2.25f64, 0.5f64)
+    v0 := v3(3.0f64, 4.5f64, -1.25f64)
+    a := v3(0.5f64, -4.0f64, 1.0f64)
+    h := 0.125f64
+    steps := 64usize
+    p := p0
+    v := v0
+    for i in 0usize..steps {
+        vh := dynamics.kick(v, a, 0.5f64 * h)
+        p = dynamics.drift(p, vh, h)
+        v = dynamics.kick(vh, a, 0.5f64 * h)
+    }
+    total_t := f64(steps) * h
+    want_p := p0.add(v0.scale(total_t)).add(a.scale(0.5f64 * total_t * total_t))
+    want_v := v0.add(a.scale(total_t))
+    expect(p == want_p)
+    expect(v == want_v)
+
+    // Reverse N steps with -h recovers exact initial state.
+    for i in 0usize..steps {
+        vh := dynamics.kick(v, a, -0.5f64 * h)
+        p = dynamics.drift(p, vh, -h)
+        v = dynamics.kick(vh, a, -0.5f64 * h)
+    }
+    expect(p == p0)
+    expect(v == v0)
+
+    // SI 3D projectile under gravity g = (0, -9.81, 0) with non-unit mass m = 2.75 kg.
+    g := v3(0.0f64, -9.81f64, 0.0f64)
+    m := 2.75f64
+    gp0 := v3(1.2f64, 3.4f64, -0.7f64)
+    gv0 := v3(5.3f64, 12.7f64, -2.1f64)
+    gh := 0.01f64
+    gn := 400usize
+    gp := gp0
+    gv := gv0
+    e0 := 0.5f64 * m * gv0.dot(gv0) - m * g.dot(gp0)
+    for i in 0usize..gn {
+        vh := dynamics.kick(gv, g, 0.5f64 * gh)
+        gp = dynamics.drift(gp, vh, gh)
+        gv = dynamics.kick(vh, g, 0.5f64 * gh)
+    }
+    gt := f64(gn) * gh
+    want_gp := gp0.add(gv0.scale(gt)).add(g.scale(0.5f64 * gt * gt))
+    want_gv := gv0.add(g.scale(gt))
+    e_end := 0.5f64 * m * gv.dot(gv) - m * g.dot(gp)
+    expect(gp.subtract(want_gp).length() < 0.00000000001f64)
+    expect(gv.subtract(want_gv).length() < 0.00000000001f64)
+    expect(math.abs(e_end - e0) < 0.0000000001f64)
+}
+
+struct OscError {
+    pos: f64
+    vel: f64
+    energy: f64
+    off_axis: f64
+}
+
+// Fixed-end 3D harmonic oscillator: one anchor at origin, one free mass m,
+// axial spring stiffness k along unit axis u, rest length rest_len.
+budget { allocations 0 }
+func run_fixed_oscillator(steps: usize, total_t: f64) -> OscError {
+    m := 2.5f64
+    k := 100.0f64
+    omega := sqrt(k / m)
+    rest_len := 1.5f64
+    u := v3(3.0f64 / 13.0f64, -4.0f64 / 13.0f64, 12.0f64 / 13.0f64)
+    anchor := v3(0.5f64, -1.0f64, 0.25f64)
+    u0 := 0.35f64
+    v0_scalar := -1.2f64
+
+    p := anchor.add(u.scale(rest_len + u0))
+    v := u.scale(v0_scalar)
+    e0 := 0.5f64 * m * v.dot(v) + 0.5f64 * k * u0 * u0
+
+    d0 := p.subtract(anchor)
+    l0 := d0.length()
+    a := d0.scale(-k * (l0 - rest_len) / (l0 * m))
+
+    h := total_t / f64(steps)
+    err := OscError { pos: 0.0f64, vel: 0.0f64, energy: 0.0f64, off_axis: 0.0f64 }
+
+    for step in 1usize..(steps + 1usize) {
+        vh := dynamics.kick(v, a, 0.5f64 * h)
+        p = dynamics.drift(p, vh, h)
+        d := p.subtract(anchor)
+        length := d.length()
+        ext := length - rest_len
+        a = d.scale(-k * ext / (length * m))
+        v = dynamics.kick(vh, a, 0.5f64 * h)
+
+        t := f64(step) * h
+        sc := linalg.sin_cos(omega * t)
+        want_ext := u0 * sc.cos + (v0_scalar / omega) * sc.sin
+        want_vs := -u0 * omega * sc.sin + v0_scalar * sc.cos
+        want_p := anchor.add(u.scale(rest_len + want_ext))
+        want_v := u.scale(want_vs)
+
+        pe := p.subtract(want_p).length()
+        ve := v.subtract(want_v).length()
+        energy := 0.5f64 * m * v.dot(v) + 0.5f64 * k * ext * ext
+        de := math.abs(energy - e0)
+        // Perpendicular component of displacement from anchor must remain zero.
+        perp := d.subtract(u.scale(d.dot(u))).length()
+
+        if pe > err.pos { err.pos = pe }
+        if ve > err.vel { err.vel = ve }
+        if de > err.energy { err.energy = de }
+        if perp > err.off_axis { err.off_axis = perp }
+    }
+    return err
+}
+
+budget { allocations 0 }
+func test_fixed_oscillator() {
+    total_t := 2.5f64
+    e64 := run_fixed_oscillator(64usize, total_t)
+    e128 := run_fixed_oscillator(128usize, total_t)
+    e256 := run_fixed_oscillator(256usize, total_t)
+    e512 := run_fixed_oscillator(512usize, total_t)
+
+    // Smooth trajectory errors fall by at least 3.8x per step halving.
+    expect(e64.pos / e128.pos >= 3.8f64)
+    expect(e128.pos / e256.pos >= 3.8f64)
+    expect(e256.pos / e512.pos >= 3.8f64)
+
+    expect(e64.vel / e128.vel >= 3.8f64)
+    expect(e128.vel / e256.vel >= 3.8f64)
+    expect(e256.vel / e512.vel >= 3.8f64)
+
+    expect(e64.energy / e128.energy >= 3.8f64)
+    expect(e128.energy / e256.energy >= 3.8f64)
+    expect(e256.energy / e512.energy >= 3.8f64)
+
+    expect(e512.pos < 0.0005f64)
+    expect(e512.off_axis < 0.00000000000001f64)
+
+    // Long-run symplectic energy bound (~40 cycles): bounded relative error and no secular drift.
+    e0 := 0.5f64 * 2.5f64 * 1.44f64 + 0.5f64 * 100.0f64 * 0.35f64 * 0.35f64
+    short_symp := run_fixed_oscillator(400usize, 4.0f64)
+    long_symp := run_fixed_oscillator(4000usize, 40.0f64)
+    expect(long_symp.energy / e0 < 0.002f64)
+    expect(long_symp.energy <= short_symp.energy * 1.05f64)
+
+    // Time-reversibility: 256 steps forward then 256 steps backward.
+    m := 2.5f64
+    k := 100.0f64
+    rest_len := 1.5f64
+    u := v3(3.0f64 / 13.0f64, -4.0f64 / 13.0f64, 12.0f64 / 13.0f64)
+    anchor := v3(0.5f64, -1.0f64, 0.25f64)
+    p0 := anchor.add(u.scale(rest_len + 0.35f64))
+    v0 := u.scale(-1.2f64)
+    p := p0
+    v := v0
+    d0 := p.subtract(anchor)
+    a := d0.scale(-k * (d0.length() - rest_len) / (d0.length() * m))
+    h := 2.5f64 / 256.0f64
+    for i in 0usize..256usize {
+        vh := dynamics.kick(v, a, 0.5f64 * h)
+        p = dynamics.drift(p, vh, h)
+        d := p.subtract(anchor)
+        a = d.scale(-k * (d.length() - rest_len) / (d.length() * m))
+        v = dynamics.kick(vh, a, 0.5f64 * h)
+    }
+    for i in 0usize..256usize {
+        vh := dynamics.kick(v, a, -0.5f64 * h)
+        p = dynamics.drift(p, vh, -h)
+        d := p.subtract(anchor)
+        a = d.scale(-k * (d.length() - rest_len) / (d.length() * m))
+        v = dynamics.kick(vh, a, -0.5f64 * h)
+    }
+    expect(p.subtract(p0).length() < 0.000000000001f64)
+    expect(v.subtract(v0).length() < 0.000000000001f64)
+}
+
+struct TwoMassError {
+    pos1: f64
+    pos2: f64
+    vel1: f64
+    vel2: f64
+    energy: f64
+    momentum: f64
+    cm_pos: f64
+    force_sum: f64
+}
+
+// Two free masses m1 != m2 connected by an axial spring with stiffness k and
+// rest length rest_len. Analytic frequency is omega = sqrt(k * (1/m1 + 1/m2)),
+// superimposed on constant center-of-mass translation.
+budget { allocations 0 }
+func run_two_mass_oscillator(steps: usize, total_t: f64) -> TwoMassError {
+    m1 := 1.5f64
+    m2 := 3.5f64
+    total_m := m1 + m2
+    k := 42.0f64
+    omega := sqrt(k * (1.0f64 / m1 + 1.0f64 / m2))
+    rest_len := 2.0f64
+    u := v3(2.0f64 / 3.0f64, 1.0f64 / 3.0f64, -2.0f64 / 3.0f64)
+
+    cm0 := v3(-0.4f64, 1.2f64, 0.8f64)
+    v_cm := v3(0.7f64, -1.1f64, 0.4f64)
+    e0_ext := 0.25f64
+    v_rel0 := 0.9f64
+
+    p1 := cm0.subtract(u.scale((m2 / total_m) * (rest_len + e0_ext)))
+    p2 := cm0.add(u.scale((m1 / total_m) * (rest_len + e0_ext)))
+    v1 := v_cm.subtract(u.scale((m2 / total_m) * v_rel0))
+    v2 := v_cm.add(u.scale((m1 / total_m) * v_rel0))
+
+    mom0 := v1.scale(m1).add(v2.scale(m2))
+    energy0 := 0.5f64 * m1 * v1.dot(v1) + 0.5f64 * m2 * v2.dot(v2) + 0.5f64 * k * e0_ext * e0_ext
+
+    d0 := p2.subtract(p1)
+    l0 := d0.length()
+    f1 := d0.scale(k * (l0 - rest_len) / l0)
+    f2 := f1.scale(-1.0f64)
+    a1 := f1.over(m1)
+    a2 := f2.over(m2)
+
+    h := total_t / f64(steps)
+    err := TwoMassError {
+        pos1: 0.0f64,
+        pos2: 0.0f64,
+        vel1: 0.0f64,
+        vel2: 0.0f64,
+        energy: 0.0f64,
+        momentum: 0.0f64,
+        cm_pos: 0.0f64,
+        force_sum: 0.0f64,
+    }
+
+    for step in 1usize..(steps + 1usize) {
+        v1h := dynamics.kick(v1, a1, 0.5f64 * h)
+        v2h := dynamics.kick(v2, a2, 0.5f64 * h)
+        p1 = dynamics.drift(p1, v1h, h)
+        p2 = dynamics.drift(p2, v2h, h)
+
+        d := p2.subtract(p1)
+        length := d.length()
+        ext := length - rest_len
+        f1 = d.scale(k * ext / length)
+        f2 = f1.scale(-1.0f64)
+        fsum := f1.add(f2).length()
+        a1 = f1.over(m1)
+        a2 = f2.over(m2)
+
+        v1 = dynamics.kick(v1h, a1, 0.5f64 * h)
+        v2 = dynamics.kick(v2h, a2, 0.5f64 * h)
+
+        t := f64(step) * h
+        sc := linalg.sin_cos(omega * t)
+        want_ext := e0_ext * sc.cos + (v_rel0 / omega) * sc.sin
+        want_vrel := -e0_ext * omega * sc.sin + v_rel0 * sc.cos
+        want_cm := cm0.add(v_cm.scale(t))
+        want_p1 := want_cm.subtract(u.scale((m2 / total_m) * (rest_len + want_ext)))
+        want_p2 := want_cm.add(u.scale((m1 / total_m) * (rest_len + want_ext)))
+        want_v1 := v_cm.subtract(u.scale((m2 / total_m) * want_vrel))
+        want_v2 := v_cm.add(u.scale((m1 / total_m) * want_vrel))
+
+        pe1 := p1.subtract(want_p1).length()
+        pe2 := p2.subtract(want_p2).length()
+        ve1 := v1.subtract(want_v1).length()
+        ve2 := v2.subtract(want_v2).length()
+
+        mom := v1.scale(m1).add(v2.scale(m2))
+        me := mom.subtract(mom0).length()
+        cm := p1.scale(m1).add(p2.scale(m2)).over(total_m)
+        cme := cm.subtract(want_cm).length()
+        energy := 0.5f64 * m1 * v1.dot(v1) + 0.5f64 * m2 * v2.dot(v2) + 0.5f64 * k * ext * ext
+        de := math.abs(energy - energy0)
+
+        if pe1 > err.pos1 { err.pos1 = pe1 }
+        if pe2 > err.pos2 { err.pos2 = pe2 }
+        if ve1 > err.vel1 { err.vel1 = ve1 }
+        if ve2 > err.vel2 { err.vel2 = ve2 }
+        if de > err.energy { err.energy = de }
+        if me > err.momentum { err.momentum = me }
+        if cme > err.cm_pos { err.cm_pos = cme }
+        if fsum > err.force_sum { err.force_sum = fsum }
+    }
+    return err
+}
+
+budget { allocations 0 }
+func test_two_mass_oscillator() {
+    total_t := 2.5f64
+    e64 := run_two_mass_oscillator(64usize, total_t)
+    e128 := run_two_mass_oscillator(128usize, total_t)
+    e256 := run_two_mass_oscillator(256usize, total_t)
+    e512 := run_two_mass_oscillator(512usize, total_t)
+
+    // Both masses converge at second order (>= 3.8x error drop per step halving).
+    expect(e64.pos1 / e128.pos1 >= 3.8f64)
+    expect(e128.pos1 / e256.pos1 >= 3.8f64)
+    expect(e256.pos1 / e512.pos1 >= 3.8f64)
+
+    expect(e64.pos2 / e128.pos2 >= 3.8f64)
+    expect(e128.pos2 / e256.pos2 >= 3.8f64)
+    expect(e256.pos2 / e512.pos2 >= 3.8f64)
+
+    expect(e64.vel1 / e128.vel1 >= 3.8f64)
+    expect(e128.vel1 / e256.vel1 >= 3.8f64)
+    expect(e256.vel1 / e512.vel1 >= 3.8f64)
+
+    expect(e64.vel2 / e128.vel2 >= 3.8f64)
+    expect(e128.vel2 / e256.vel2 >= 3.8f64)
+    expect(e256.vel2 / e512.vel2 >= 3.8f64)
+
+    expect(e64.energy / e128.energy >= 3.8f64)
+    expect(e128.energy / e256.energy >= 3.8f64)
+    expect(e256.energy / e512.energy >= 3.8f64)
+
+    // Equal and opposite internal forces conserve total momentum and CM trajectory.
+    expect(e512.force_sum == 0.0f64)
+    expect(e512.momentum < 0.000000000001f64)
+    expect(e512.cm_pos < 0.000000000001f64)
+    expect(e512.pos1 < 0.0005f64)
+    expect(e512.pos2 < 0.0005f64)
+
+    // Time-reversibility for two free masses: 256 steps forward then 256 steps backward.
+    m1 := 1.5f64
+    m2 := 3.5f64
+    total_m := m1 + m2
+    k := 42.0f64
+    rest_len := 2.0f64
+    u := v3(2.0f64 / 3.0f64, 1.0f64 / 3.0f64, -2.0f64 / 3.0f64)
+    cm0 := v3(-0.4f64, 1.2f64, 0.8f64)
+    v_cm := v3(0.7f64, -1.1f64, 0.4f64)
+    p1_0 := cm0.subtract(u.scale((m2 / total_m) * (rest_len + 0.25f64)))
+    p2_0 := cm0.add(u.scale((m1 / total_m) * (rest_len + 0.25f64)))
+    v1_0 := v_cm.subtract(u.scale((m2 / total_m) * 0.9f64))
+    v2_0 := v_cm.add(u.scale((m1 / total_m) * 0.9f64))
+    p1 := p1_0
+    p2 := p2_0
+    v1 := v1_0
+    v2 := v2_0
+    d0 := p2.subtract(p1)
+    f1 := d0.scale(k * (d0.length() - rest_len) / d0.length())
+    a1 := f1.over(m1)
+    a2 := f1.scale(-1.0f64).over(m2)
+    h := 2.5f64 / 256.0f64
+    for i in 0usize..256usize {
+        v1h := dynamics.kick(v1, a1, 0.5f64 * h)
+        v2h := dynamics.kick(v2, a2, 0.5f64 * h)
+        p1 = dynamics.drift(p1, v1h, h)
+        p2 = dynamics.drift(p2, v2h, h)
+        d := p2.subtract(p1)
+        f1 = d.scale(k * (d.length() - rest_len) / d.length())
+        a1 = f1.over(m1)
+        a2 = f1.scale(-1.0f64).over(m2)
+        v1 = dynamics.kick(v1h, a1, 0.5f64 * h)
+        v2 = dynamics.kick(v2h, a2, 0.5f64 * h)
+    }
+    for i in 0usize..256usize {
+        v1h := dynamics.kick(v1, a1, -0.5f64 * h)
+        v2h := dynamics.kick(v2, a2, -0.5f64 * h)
+        p1 = dynamics.drift(p1, v1h, -h)
+        p2 = dynamics.drift(p2, v2h, -h)
+        d := p2.subtract(p1)
+        f1 = d.scale(k * (d.length() - rest_len) / d.length())
+        a1 = f1.over(m1)
+        a2 = f1.scale(-1.0f64).over(m2)
+        v1 = dynamics.kick(v1h, a1, -0.5f64 * h)
+        v2 = dynamics.kick(v2h, a2, -0.5f64 * h)
+    }
+    expect(p1.subtract(p1_0).length() < 0.000000000001f64)
+    expect(p2.subtract(p2_0).length() < 0.000000000001f64)
+    expect(v1.subtract(v1_0).length() < 0.000000000001f64)
+    expect(v2.subtract(v2_0).length() < 0.000000000001f64)
+}
+
+func main() -> i32 {
+    test_scalar_exact()
+    test_scalar_ieee754()
+    test_free_flight()
+    test_constant_acceleration()
+    test_fixed_oscillator()
+    test_two_mass_oscillator()
+    print_str("dynamics ok")
+    println()
+    return 0i32
+}
