@@ -1,16 +1,16 @@
-"""Run python3 scripts/benchmark-charts.py after updating the README measurement tables."""
+"""Run python3 scripts/benchmark-charts.py after updating the tables in docs/benchmarks.md."""
 from html import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-README = (ROOT / "README.md").read_text()
+MEASUREMENTS = (ROOT / "docs/benchmarks.md").read_text()
 MARK = (ROOT / "docs/brand/kern-mark-dark.svg").read_text().split("</title>")[1].split("</svg>")[0]
 WHITE, MUTED, CYAN = "#f6f8ff", "#b3bfdf", "#57f4ed"
 INK = "#090e20"
 
 
 def table(heading):
-    block = README.split(f"### {heading}\n", 1)[1].split("</details>", 1)[0]
+    block = MEASUREMENTS.split(f"### {heading}\n", 1)[1].split("</details>", 1)[0]
     rows = [[v.strip().strip("*") for v in line.split("|")[1:-1]]
             for line in block.splitlines() if line.startswith("| ")]
     return rows[0], rows[2:]

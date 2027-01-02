@@ -1,6 +1,6 @@
 # Kern checking its own source
 
-[README](../../README.md#comparing-the-compilers) · [Build the compiler](../self-hosting.md) · [Earlier edit studies](dev.md)
+[Compiler comparisons](../benchmarks.md#comparing-the-compilers) · [Build the compiler](../self-hosting.md) · [Earlier edit studies](dev.md)
 
 On 31 December 2026, we changed one number in Kern's own development
 loop. The self-hosted compiler checked the edit in **18.72 ms** with a

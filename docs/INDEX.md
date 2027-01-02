@@ -6,6 +6,7 @@ compiler for the evidence you need to review a change.
 
 | I want to… | Start here | Next step |
 | --- | --- | --- |
+| Explore projects | [Graphics, physics and systems tools](showcase.md) | [Compare builds and runtime](benchmarks.md) |
 | Choose a compiler | [Install a native kit or build from source](getting-started.md) | [Check what was tested on each host](reports/selfhost-correctness.md#native-release-candidate-assessment) |
 | Write my first program | [Create a project, write a test and follow a destructor](getting-started.md) | [Example catalog](../examples/README.md) |
 | Give an agent useful feedback | [Run a failing edit and repair it](ai-coding.md) | [Request schema](../tools/agent-api/schema.md) and [JSON Schema](../tools/agent-api/schema.json) |
