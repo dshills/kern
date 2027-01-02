@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dshills/kern/compiler/analysis"
@@ -102,6 +105,74 @@ func corpusUnits(t *testing.T) [][]string {
 	return units
 }
 
+// inventoryWorkers bounds the units compiled at once. Each holds a whole
+// program's IR, and other test packages run beside this one.
+const inventoryWorkers = 3
+
+// unitInventory is one program's hosted-only entries: target, then library
+// function. It is nil for a unit that does not compile on its own.
+type unitInventory map[string]map[string][]string
+
+// inventoryUnit compiles one unit from its sources. It runs on a worker
+// goroutine, so it returns its failure rather than calling t.Fatal.
+func inventoryUnit(cwd string, u, targets []string) (unitInventory, error) {
+	pr := project.Load(cwd, u)
+	if len(pr.Diags) > 0 {
+		return nil, nil
+	}
+	prog := resolve.Resolve(pr.Files)
+	if len(prog.Diags) > 0 || len(check.Check(prog)) > 0 {
+		return nil, nil
+	}
+	mod, ds := lower.Lower(prog)
+	if len(ds) > 0 || opt.Run(mod, opt.OptionsFor("debug")) != nil {
+		return nil, nil
+	}
+	out := unitInventory{}
+	for _, tr := range targets {
+		res, err := analysis.HostedOnly(mod, tr)
+		if err != nil {
+			return nil, fmt.Errorf("%v %s: %v", u, tr, err)
+		}
+		out[tr] = res.Library
+	}
+	return out, nil
+}
+
+// mapOrdered calls f for 0..n-1 on at most workers goroutines and returns
+// the results in index order. On failure it gives the error a serial loop
+// would: indices are claimed in order and a claimed one always finishes,
+// so every index below a failing one has run. No new index is claimed
+// after a failure.
+func mapOrdered[T any](n, workers int, f func(int) (T, error)) ([]T, error) {
+	out, errs := make([]T, n), make([]error, n)
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for range min(max(workers, 1), n) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				if out[i], errs[i] = f(i); errs[i] != nil {
+					failed.Store(true)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // inventory is the hosted-only entries each library function the corpus
 // compiles reaches, per target, rendered as the report's list.
 func inventory(t *testing.T) string {
@@ -110,30 +181,23 @@ func inventory(t *testing.T) string {
 	targets := []string{"aarch64-unknown-none-elf", "x86_64-unknown-none-elf"}
 	per := map[string]map[string][]string{}
 	units := corpusUnits(t)
+	results, err := mapOrdered(len(units), min(inventoryWorkers, runtime.GOMAXPROCS(0)), func(i int) (unitInventory, error) {
+		return inventoryUnit(cwd, units[i], targets)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	lowered := 0
-	for _, u := range units {
-		pr := project.Load(cwd, u)
-		if len(pr.Diags) > 0 {
-			continue
-		}
-		prog := resolve.Resolve(pr.Files)
-		if len(prog.Diags) > 0 || len(check.Check(prog)) > 0 {
-			continue
-		}
-		mod, ds := lower.Lower(prog)
-		if len(ds) > 0 || opt.Run(mod, opt.OptionsFor("debug")) != nil {
+	for _, r := range results {
+		if r == nil {
 			continue
 		}
 		lowered++
 		for _, tr := range targets {
-			res, err := analysis.HostedOnly(mod, tr)
-			if err != nil {
-				t.Fatalf("%v %s: %v", u, tr, err)
-			}
 			if per[tr] == nil {
 				per[tr] = map[string][]string{}
 			}
-			for f, es := range res.Library {
+			for f, es := range r[tr] {
 				per[tr][f] = mergeSorted(per[tr][f], es)
 			}
 		}
@@ -203,5 +267,40 @@ func TestHostedOnlyInventory(t *testing.T) {
 	s = s[:i+len(inventoryBegin)+1] + got + s[j:]
 	if err := os.WriteFile(inventoryReport, []byte(s), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMapOrdered(t *testing.T) {
+	got, err := mapOrdered(100, 3, func(i int) (int, error) { return i * i, nil })
+	if err != nil || len(got) != 100 {
+		t.Fatalf("got %d results, error %v", len(got), err)
+	}
+	for i, v := range got {
+		if v != i*i {
+			t.Fatalf("result %d is %d", i, v)
+		}
+	}
+
+	// Index 1 fails only after index 2 has: the lower one is still the
+	// error reported, and the rest of the work is abandoned.
+	laterFailed := make(chan struct{})
+	var calls atomic.Int64
+	_, err = mapOrdered(1000, 2, func(i int) (int, error) {
+		calls.Add(1)
+		switch i {
+		case 1:
+			<-laterFailed
+			return 0, fmt.Errorf("unit 1")
+		case 2:
+			defer close(laterFailed)
+			return 0, fmt.Errorf("unit 2")
+		}
+		return i, nil
+	})
+	if err == nil || err.Error() != "unit 1" {
+		t.Fatalf("got error %v, want unit 1", err)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("%d calls after a failure at index 2, want 3", n)
 	}
 }
