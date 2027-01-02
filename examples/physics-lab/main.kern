@@ -1,0 +1,100 @@
+module lab
+import "std/geometry"
+import "std/math"
+import "std/scene"
+
+// Ten f64 slots at the start of wasm32 scene state. The standalone host
+// writes a single requested action, then reads the committed measurements.
+// A generic KSCN host leaves the action at zero.
+struct LabView {
+    display: [10]f64
+    sim: Simulation
+    drawing: DrawState
+    mode: usize
+    clock: f64
+    initial: f64
+}
+
+func restart(app: edit[LabView], mode: usize) -> Result[(), scene.Error] {
+    app.mode = mode
+    app.clock = 0.0f64
+    if mode < 4usize {
+        ring(app.sim, f64(mode), 1600usize)
+    } else {
+        panel(app.sim, 4.0f64 * f64(mode - 3usize), 1600usize)
+    }
+    match groups(app.sim, 0usize) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(u) => {}
+    }
+    app.initial = accounted(app.sim)
+    return Ok(())
+}
+
+func interact(s: edit[Simulation], frame: view[scene.Frame]) {
+    if s.count >= 64usize || s.tick >= 1600u64 { return }
+    match picked_node(frame, s) {
+        None => {}
+        Some(i) => {
+            if s.fixed[i] { return }
+            // On rewind, a new input replaces the future branch.
+            var at: usize = s.cursor
+            while at < s.count && s.commands[at].tick == s.tick { at = at + 1usize }
+            s.commands[at] = Command { tick: s.tick, sequence: at, node: i,
+                impulse: true, value: geometry.vec3(0.0f64, 1.5f64, 1.0f64) }
+            s.count = at + 1usize
+        }
+    }
+}
+
+func present(w: edit[scene.Writer], frame: view[scene.Frame], app: edit[LabView]) -> Result[(), scene.Error] {
+    code := app.display[0usize]
+    app.display[0usize] = 0.0f64
+    if !math.is_finite(code) || code < 0.0f64 || code > 2600.0f64 { return Err(scene.Error.Application) }
+    action := usize(code)
+    var reset: bool = frame.setup || (action >= 1usize && action <= 5usize)
+    if reset {
+        var choice: usize = 1usize
+        if action >= 1usize && action <= 5usize { choice = action }
+        restart(app, choice)?
+    } else if action >= 1000usize {
+        goal := action - 1000usize
+        if u64(goal) < app.sim.tick {
+            commands := app.sim.commands
+            count := app.sim.count
+            mode := app.mode
+            restart(app, mode)?
+            app.sim.commands = commands
+            app.sim.count = count
+        }
+        app.clock = f64(goal)
+    } else if action == 6usize {
+        app.clock = math.min(1600.0f64, f64(app.sim.tick) + 1.0f64)
+    } else if frame.delta > 0.0f32 {
+        // Eight seconds of playback show 400 ms of physical motion.
+        app.clock = math.min(1600.0f64, app.clock + f64(frame.delta)*200.0f64)
+    }
+    if !reset { interact(app.sim, frame) }
+    var cap: usize = 32usize
+    if action >= 1000usize { cap = 1600usize }
+    match advance_to(app.sim, u64(app.clock), cap) {
+        Err(e) => return Err(scene.Error.Application)
+        Ok(debt) => { app.display[8usize] = f64(debt) }
+    }
+    app.display[1usize] = f64(app.sim.tick)
+    app.display[2usize] = f64(app.sim.first_break)
+    app.display[3usize] = f64(app.sim.components)
+    app.display[4usize] = app.sim.detached
+    app.display[5usize] = accounted(app.sim) - app.initial - app.sim.work
+    app.display[6usize] = f64(app.mode)
+    app.display[7usize] = app.sim.largest
+    app.display[9usize] = f64(app.sim.count)
+    return draw_frame(app.sim, app.drawing, w, 1.0f64, reset)
+}
+
+extern "C" func scene_version() -> u32 { return 1u32 }
+extern "C" func scene_state_bytes() -> u32 { return u32(size_of[LabView]()) }
+extern "C" func scene_output_bytes() -> u32 { return draw_output_bytes }
+extern "C" func scene_step(state: RawPtr[u8], input: RawPtr[u8], output: RawPtr[u8], capacity: u32) -> i32 {
+    return scene.step(state, input, output, capacity, present)
+}

@@ -116,3 +116,7 @@ Start with the [lexer](selfhost/) and [parser](selfhost_parser/). The
 [sum loop](selfhost_ir/main.kern) is small enough to follow through
 `emit-ir`. Then [rebuild the compiler](../docs/self-hosting.md) and use it
 to compile the same AWK interpreter.
+
+## Physics Lab
+
+[Break a ring or split a panel](physics-lab/README.md) and replay the same impulses headlessly.

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fracture · Kern Physics Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10161b;color:#edf3f4;font:15px/1.45 system-ui}
+header,footer,.row{display:flex;justify-content:space-between;gap:12px;align-items:center}
+header,footer{padding:18px 4vw;border-bottom:1px solid #29343a}
+header{font-weight:650}small,output,footer,b{font:13px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+small,output,a{color:#8fe3cb}main{display:grid;grid-template-columns:minmax(290px,340px) 1fr;min-height:calc(100svh - 124px)}
+aside{padding:32px;border-right:1px solid #29343a;align-self:center}
+h1{font-size:46px;letter-spacing:-.055em;margin:4px 0 12px;line-height:1.1}
+p,footer,dt{color:#a7bac4}fieldset{padding:0;border:0;margin:22px 0 0}
+select,button{font:inherit;background:#202d34;color:inherit;border:1px solid #364952;border-radius:7px;padding:10px;cursor:pointer}
+button{flex:1}button:first-child{background:#94e3cd;color:#0a2724;font-weight:650}
+select,input{width:100%;margin:8px 0 16px;accent-color:#94e3cd}
+dl{margin:24px 0 0}dl div{border-top:1px solid #29343a;display:flex;justify-content:space-between;padding:9px 0}dd{margin:0;font:14px ui-monospace,monospace}
+#stage{position:relative;min-height:360px;background:radial-gradient(ellipse at center,#24323c,#10161b 72%)}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+footer{border-top:1px solid #29343a;border-bottom:none}#error{color:#ffad93}a{text-decoration:none}
+@media(max-width:740px){main{display:flex;flex-direction:column-reverse}#stage{height:46svh;min-height:240px}
+aside{width:100%;padding:16px 6vw}h1{font-size:32px}p{margin:6px 0}fieldset{margin:12px 0}header,footer{padding:12px 5vw}dl{margin:12px 0}}
+</style>
+<header>Kern Physics Lab <small id="status">Loading…</small></header>
+<main>
+<aside>
+<small>01 / AXIAL LINKS</small><h1>Fracture</h1>
+<p>Pick a free point to apply an impulse. Drag to orbit, scroll to zoom. Each color tracks a connected group.</p>
+<fieldset id="controls" disabled>
+<label for="mode">Experiment</label>
+<select id="mode">
+<option value="1">Ring · 1× strength</option><option value="2">Ring · 2× strength</option><option value="3">Ring · 3× strength</option>
+<option value="4">Panel · 4 N·s per point</option><option value="5">Panel · 8 N·s per point</option>
+</select>
+<div class="row"><output id="time"></output><b id="tick"></b></div>
+<input aria-label="Simulation tick" id="timeline" type="range" min="0" max="1600" value="0">
+<div class="row"><button id="play">Pause</button><button id="step">Step</button><button id="reset">Reset</button></div>
+</fieldset>
+<dl>
+<div><dt>First break</dt><dd id="first"></dd></div>
+<div><dt>Groups</dt><dd id="pieces"></dd></div>
+<div><dt>Largest group</dt><dd id="largest"></dd></div>
+<div><dt>Unanchored</dt><dd id="free"></dd></div>
+<div><dt>Energy residual</dt><dd id="energy"></dd></div>
+</dl>
+<small id="debt"></small><div id="error" role="alert"></div>
+</aside>
+<div id="stage"></div>
+</main>
+<footer><span>Δt 0.25 ms · 1/20 speed</span><a href="https://kernlang.org">Made with Kern ↗</a></footer>
+<script>/*bundle*/</script>
+</html>

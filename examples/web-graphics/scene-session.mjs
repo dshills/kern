@@ -66,6 +66,9 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
     // A later memory.grow would invalidate the scene's views.
     extension = createExtension?.(library, {target});
     state = library.reserve(aligned + inputSize + capacity);
+    // Optional app-defined controls live inside the scene's own state.
+    // Bind only after all reservations, never during a memory growth.
+    extension?.bindState?.(library.view(state, size, 16));
     input = state + offset(aligned);
     output = state + offset(aligned + inputSize);
     // Freshly grown pages are zero-initialized, including application state.
@@ -121,7 +124,7 @@ export function openScene(bytes, {target = 'wasm32', assets = [], profile, seed 
         const reason = ['insufficient capacity', 'invalid input', 'application error'][-length - 1];
         throw Error('scene_step returned ' + length + (reason ? ' (' + reason + ')' : ''));
       }
-      const nextSummary = orb ? telemetry(data) : met ? decodeSummary(data, command, summary) : undefined;
+      const nextSummary = orb ? telemetry(data) : met ? decodeSummary(data, command, summary) : extension?.readSummary?.();
       const staged = registry.stage(data.subarray(prefix, length));
       if (typeof TESTING !== 'undefined' && TESTING && timing) timing.validation = performance.now()-timing.validation;
       // PAL1 preparation must finish before a commit can be offered. Any

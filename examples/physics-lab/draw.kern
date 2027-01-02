@@ -1,0 +1,499 @@
+// Optional Physics Lab 3D scene encoder for std/scene protocol v1.
+//
+// Builds persistent 64-slot instanced batches (compatible with both the shared
+// Three.js host and Kern Render):
+//   - 8 component-colored free node batches (spheres)
+//   - 1 fixed support node batch (brass spheres) + 1 support anchor marker batch
+//   - 8 component-colored surviving link batches (cylindrical rods)
+//
+// Instance slot i in any node/support batch always maps to simulation node i,
+// and slot i in any link batch always maps to simulation link i. Inactive,
+// broken, or out-of-range slots are parked at a tiny positive scale inside the
+// first active node so batches remain persistent across fractures and resets
+// with zero ID churn and zero stale fragments.
+module lab
+
+import "std/geometry"
+import "std/icosphere"
+import "std/linalg"
+import "std/math"
+import "std/refine"
+import "std/scene"
+
+const draw_max_slots: usize = 64usize
+const draw_palette_count: usize = 8usize
+const draw_batch_count: usize = 18usize
+
+// Exact scene protocol v1 byte budgets (excluding/including the 16-byte header).
+// Setup: 3 geometries (10,296) + 18 materials (648) + 3 lights (120) +
+// camera (52) + 18 x 64-instance batches (74,304) = 85,420 record bytes.
+const draw_setup_record_bytes: u32 = 85420u32
+const draw_setup_records: u32 = 43u32
+const draw_update_batch_bytes: u32 = 4116u32
+const draw_camera_record_bytes: u32 = 52u32
+
+// Minimum output buffer capacity the host should advertise from scene_output_bytes().
+// Covers the 85,436-byte setup frame (including 16-byte KSCN header) with headroom.
+const draw_output_bytes: u32 = 86016u32
+
+// Scene resource and node IDs (single nonzero u32 namespace).
+const draw_geom_node: u32 = 1u32
+const draw_geom_link: u32 = 2u32
+const draw_geom_support: u32 = 3u32
+
+const draw_mat_node_base: u32 = 10u32  // 10..17: 8 component node finishes
+const draw_mat_support_node: u32 = 18u32  // fixed support node finish
+const draw_mat_support_marker: u32 = 19u32  // fixed support anchor flange finish
+const draw_mat_link_base: u32 = 20u32  // 20..27: 8 component link finishes
+
+const draw_light_ambient: u32 = 30u32
+const draw_light_key: u32 = 31u32
+const draw_light_fill: u32 = 32u32
+const draw_cam_id: u32 = 33u32
+
+const draw_batch_node_base: u32 = 40u32  // 40..47: component node batches (bits 0..7)
+const draw_batch_support_node: u32 = 48u32  // fixed support nodes (bit 8)
+const draw_batch_support_marker: u32 = 49u32  // fixed support anchor markers (bit 9)
+const draw_batch_link_base: u32 = 50u32  // 50..57: component link batches (bits 10..17)
+
+const draw_park_scale: f32 = 0.0001f32
+const draw_min_link_len: f64 = 0.00001f64
+const draw_cyl_segments: usize = 12usize
+
+// Zero-initialized, pointer-free Copy state owned by the viewer's App struct.
+struct DrawState {
+    initialized: bool
+    occupied: u32
+}
+
+struct DrawScale {
+    node_radius: f32
+    link_radius: f64
+}
+
+// Returns the exact KSCN frame byte length (including the 16-byte header) that
+// the next draw_frame call with these arguments will emit.
+func draw_frame_bytes(s: view[Simulation], state: view[DrawState], alpha: f64, reframe: bool) -> u32 {
+    if !state.initialized { return 16u32 + draw_setup_record_bytes }
+    next_occupied := draw_compute_occupied(s, alpha)
+    var dirty_mask: u32 = state.occupied | next_occupied
+    if reframe { dirty_mask = 262143u32 }
+    var bytes: u32 = 16u32 + draw_popcount18(dirty_mask) * draw_update_batch_bytes
+    if reframe { bytes = bytes + draw_camera_record_bytes }
+    return bytes
+}
+
+// Primary entry point for committed-tick rendering (alpha = 1.0, no camera reframe).
+func draw(s: view[Simulation], state: edit[DrawState], writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    return draw_frame(s, state, writer, 1.0f64, false)
+}
+
+// Encodes the current simulation view into writer.
+//   - On first call (!state.initialized), defines persistent geometries,
+//     materials, lighting, camera and all 18 fixed-size instanced batches.
+//   - On subsequent calls, updates only batches that have visible instances
+//     now or had visible instances on the previous frame (or all batches when
+//     reframe is true, e.g., after switching models or resetting).
+//   - alpha in [0, 1] linearly interpolates node positions between the previous
+//     and active banks when s.tick > 0; damage and component colors always match
+//     the active bank.
+//   - Validates inputs before emitting any record and leaves state untouched on
+//     any scene.Error (including Capacity).
+func draw_frame(s: view[Simulation], state: edit[DrawState], writer: edit[scene.Writer], alpha: f64, reframe: bool) -> Result[(), scene.Error] {
+    draw_preflight(s, alpha)?
+    next_occupied := draw_compute_occupied(s, alpha)
+
+    if !state.initialized {
+        draw_emit_sphere(writer)?
+        draw_emit_cylinder(writer)?
+        writer.box(scene.geometry(draw_geom_support), 1.0f32, 1.0f32, 1.0f32)?
+        draw_emit_materials(writer)?
+        draw_emit_lights(writer)?
+        draw_emit_camera(s, alpha, writer)?
+        draw_emit_all_batches(s, alpha, writer, true, 262143u32)?
+        state.initialized = true
+        state.occupied = next_occupied
+        return Ok(())
+    }
+
+    var dirty_mask: u32 = state.occupied | next_occupied
+    if reframe { dirty_mask = 262143u32 }
+
+    if reframe { draw_emit_camera(s, alpha, writer)? }
+    draw_emit_all_batches(s, alpha, writer, false, dirty_mask)?
+    state.occupied = next_occupied
+    return Ok(())
+}
+
+// Maps a scene.Frame pick to a live simulation node index (0..s.nodes).
+// Rejects non-node picks and parked slots so hidden instances can never fire.
+func picked_node(frame: view[scene.Frame], s: view[Simulation]) -> Option[usize] {
+    if !frame.pick || s.nodes > draw_max_slots { return None }
+    if frame.pick_instance >= u32(s.nodes) { return None }
+    idx := usize(frame.pick_instance)
+    if s.fixed[idx] {
+        if frame.pick_node == draw_batch_support_node || frame.pick_node == draw_batch_support_marker {
+            return Some(idx)
+        }
+        return None
+    }
+    expected := draw_batch_node_base + u32(draw_component_bucket(s, idx))
+    if frame.pick_node == expected { return Some(idx) }
+    return None
+}
+
+// Maps a scene.Frame pick to a live surviving link index (0..s.links).
+func picked_link(frame: view[scene.Frame], s: view[Simulation]) -> Option[usize] {
+    if !frame.pick || s.nodes > draw_max_slots || s.links > draw_max_slots || s.active > 1usize { return None }
+    if frame.pick_instance >= u32(s.links) { return None }
+    idx := usize(frame.pick_instance)
+    if s.banks[s.active].broken[idx] { return None }
+    a := s.bonds[idx].a
+    if a >= s.nodes { return None }
+    expected := draw_batch_link_base + u32(draw_component_bucket(s, a))
+    if frame.pick_node == expected { return Some(idx) }
+    return None
+}
+
+func draw_popcount18(mask: u32) -> u32 {
+    var count: u32 = 0u32
+    for b in 0usize..draw_batch_count {
+        if (mask & (1u32 << u32(b))) != 0u32 { count = count + 1u32 }
+    }
+    return count
+}
+
+func draw_component_bucket(s: view[Simulation], node: usize) -> usize {
+    lbl := s.labels[node]
+    if lbl >= s.nodes { return 0usize }
+    return lbl % draw_palette_count
+}
+
+func draw_node_pos(s: view[Simulation], node: usize, alpha: f64) -> geometry.Vec3 {
+    curr := s.banks[s.active].p[node]
+    if s.tick == 0u64 || alpha == 1.0f64 { return curr }
+    prev := s.banks[1usize - s.active].p[node]
+    return geometry.vec3(math.lerp(prev.x, curr.x, alpha), math.lerp(prev.y, curr.y, alpha), math.lerp(prev.z, curr.z, alpha))
+}
+
+func draw_narrow_vec3(v: geometry.Vec3) -> scene.Vec3 {
+    return scene.xyz(f32(v.x), f32(v.y), f32(v.z))
+}
+
+func draw_finite_vec3(v: geometry.Vec3) -> bool {
+    if !math.is_finite(v.x) || !math.is_finite(v.y) || !math.is_finite(v.z) { return false }
+    return scene.finite3(draw_narrow_vec3(v))
+}
+
+func draw_preflight(s: view[Simulation], alpha: f64) -> Result[(), scene.Error] {
+    if s.nodes > draw_max_slots || s.links > draw_max_slots || s.active > 1usize { return Err(scene.Error.Invalid) }
+    if !math.is_finite(alpha) || alpha < 0.0f64 || alpha > 1.0f64 { return Err(scene.Error.Invalid) }
+    for i in 0usize..s.nodes {
+        p := draw_node_pos(s, i, alpha)
+        if !draw_finite_vec3(p) { return Err(scene.Error.Invalid) }
+    }
+    for i in 0usize..s.links {
+        if s.banks[s.active].broken[i] { continue }
+        bond := s.bonds[i]
+        if bond.a >= s.nodes || bond.b >= s.nodes || bond.a == bond.b { return Err(scene.Error.Invalid) }
+        pa := draw_node_pos(s, bond.a, alpha)
+        pb := draw_node_pos(s, bond.b, alpha)
+        d := pb.subtract(pa).length()
+        if !math.is_finite(d) || !scene.finite(f32(d)) { return Err(scene.Error.Invalid) }
+        mid := pa.add(pb).scale(0.5f64)
+        if !draw_finite_vec3(mid) { return Err(scene.Error.Invalid) }
+    }
+    return Ok(())
+}
+
+func draw_compute_occupied(s: view[Simulation], alpha: f64) -> u32 {
+    var mask: u32 = 0u32
+    for i in 0usize..s.nodes {
+        if s.fixed[i] {
+            mask = mask | (1u32 << 8u32) | (1u32 << 9u32)
+        } else {
+            bucket := draw_component_bucket(s, i)
+            mask = mask | (1u32 << u32(bucket))
+        }
+    }
+    for i in 0usize..s.links {
+        if s.banks[s.active].broken[i] { continue }
+        bond := s.bonds[i]
+        pa := draw_node_pos(s, bond.a, alpha)
+        pb := draw_node_pos(s, bond.b, alpha)
+        if pb.subtract(pa).length() < draw_min_link_len { continue }
+        bucket := draw_component_bucket(s, bond.a)
+        mask = mask | (1u32 << u32(10usize + bucket))
+    }
+    return mask
+}
+
+// Characteristic node and rod radii derived from immutable link rest lengths so
+// both the 64-node unit ring (~0.098 m spacing) and 4x3 panel (1.0 m spacing)
+// read clearly without geometry re-uploads.
+func draw_radii(s: view[Simulation]) -> DrawScale {
+    var min_rest: f64 = 0.0f64
+    for i in 0usize..s.links {
+        r := s.bonds[i].rest
+        if math.is_finite(r) && r > 0.0f64 {
+            if min_rest == 0.0f64 || r < min_rest { min_rest = r }
+        }
+    }
+    var r_node: f64 = 0.08f64
+    if min_rest > 0.0f64 {
+        r_node = math.clamp(0.32f64 * min_rest, 0.028f64, 0.12f64)
+    }
+    return DrawScale {
+        node_radius: f32(r_node),
+        link_radius: 0.36f64 * r_node,
+    }
+}
+
+func draw_park_point(s: view[Simulation], alpha: f64) -> scene.Vec3 {
+    if s.nodes > 0usize { return draw_narrow_vec3(draw_node_pos(s, 0usize, alpha)) }
+    return scene.xyz(0.0f32, 0.0f32, 0.0f32)
+}
+
+func draw_scale_matrix(p: scene.Vec3, sx: f32, sy: f32, sz: f32) -> scene.Matrix {
+    return scene.Matrix {
+        values: [sx, 0.0f32, 0.0f32, 0.0f32, 0.0f32, sy, 0.0f32, 0.0f32, 0.0f32, 0.0f32, sz, 0.0f32, p.x, p.y, p.z, 1.0f32],
+    }
+}
+
+func draw_park_matrix(p: scene.Vec3) -> scene.Matrix {
+    return draw_scale_matrix(p, draw_park_scale, draw_park_scale, draw_park_scale)
+}
+
+// Column-major affine transform orienting a unit +Y cylinder (radius 1, height 1)
+// from a to b with radius r. Basis is built in f64 so the narrowed f32 columns
+// stay strictly orthonormal and right-handed for every 3D direction.
+func draw_rod_matrix(a: geometry.Vec3, b: geometry.Vec3, r: f64, park: scene.Vec3) -> scene.Matrix {
+    delta := b.subtract(a)
+    dist := delta.length()
+    if !math.is_finite(dist) || dist < draw_min_link_len { return draw_park_matrix(park) }
+    uy := delta.over(dist)
+    var ref: geometry.Vec3 = geometry.vec3(0.0f64, 1.0f64, 0.0f64)
+    if math.abs(uy.y) >= 0.9f64 { ref = geometry.vec3(1.0f64, 0.0f64, 0.0f64) }
+    ux_raw := ref.cross(uy)
+    ux_len := ux_raw.length()
+    if !math.is_finite(ux_len) || ux_len == 0.0f64 { return draw_park_matrix(park) }
+    ux := ux_raw.over(ux_len)
+    uz_raw := ux.cross(uy)
+    uz_len := uz_raw.length()
+    if !math.is_finite(uz_len) || uz_len == 0.0f64 { return draw_park_matrix(park) }
+    uz := uz_raw.over(uz_len)
+    mid := a.add(b).scale(0.5f64)
+    return scene.Matrix {
+        values: [f32(ux.x * r), f32(ux.y * r), f32(ux.z * r), 0.0f32, f32(uy.x * dist), f32(uy.y * dist), f32(uy.z * dist), 0.0f32, f32(uz.x * r), f32(uz.y * r), f32(uz.z * r), 0.0f32, f32(mid.x), f32(mid.y), f32(mid.z), 1.0f32],
+    }
+}
+
+// Level-2 unit icosphere: 162 vertices, 320 triangles, pole-free outward normals.
+func draw_emit_sphere(writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [162]scene.Vertex = zero()
+    var inds: [960]u32 = zero()
+    var coarse: [42]scene.Vertex = zero()
+    var coarse_inds: [240]u32 = zero()
+    var work: [240]refine.Side = zero()
+    match icosphere.build(2u32, 1.0f32, verts, inds, coarse, coarse_inds, work) {
+        Ok(sz) => return writer.indexed(scene.geometry(draw_geom_node), verts, inds)
+        Err(e) => return Err(scene.Error.Invalid)
+    }
+}
+
+// Closed unit cylinder along +Y (y in [-0.5, +0.5], radius 1.0), 12 radial
+// segments, sharp cap normals, CCW outward winding.
+func draw_emit_cylinder(writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var verts: [50]scene.Vertex = zero()
+    var inds: [144]u32 = zero()
+    step := 2.0f64 * math.pi / f64(draw_cyl_segments)
+    up := scene.xyz(0.0f32, 1.0f32, 0.0f32)
+    down := scene.xyz(0.0f32, -1.0f32, 0.0f32)
+    for i in 0usize..draw_cyl_segments {
+        sc := linalg.sin_cos(f64(i) * step)
+        x := f32(sc.cos)
+        z := f32(sc.sin)
+        outward := scene.xyz(x, 0.0f32, z)
+        verts[i] = scene.vertex(scene.xyz(x, -0.5f32, z), outward)
+        verts[12usize + i] = scene.vertex(scene.xyz(x, 0.5f32, z), outward)
+        verts[24usize + i] = scene.vertex(scene.xyz(x, 0.5f32, z), up)
+        verts[36usize + i] = scene.vertex(scene.xyz(x, -0.5f32, z), down)
+    }
+    verts[48usize] = scene.vertex(scene.xyz(0.0f32, 0.5f32, 0.0f32), up)
+    verts[49usize] = scene.vertex(scene.xyz(0.0f32, -0.5f32, 0.0f32), down)
+    for i in 0usize..draw_cyl_segments {
+        next := (i + 1usize) % draw_cyl_segments
+        b0 := u32(i)
+        t0 := u32(12usize + i)
+        b1 := u32(next)
+        t1 := u32(12usize + next)
+        at := i * 12usize
+        // Side quad (CCW seen from outside).
+        inds[at] = b0
+        inds[at + 1usize] = t0
+        inds[at + 2usize] = t1
+        inds[at + 3usize] = b0
+        inds[at + 4usize] = t1
+        inds[at + 5usize] = b1
+        // Top cap (+Y outward).
+        inds[at + 6usize] = 48u32
+        inds[at + 7usize] = u32(24usize + next)
+        inds[at + 8usize] = u32(24usize + i)
+        // Bottom cap (-Y outward).
+        inds[at + 9usize] = 49u32
+        inds[at + 10usize] = u32(36usize + i)
+        inds[at + 11usize] = u32(36usize + next)
+    }
+    return writer.indexed(scene.geometry(draw_geom_link), verts, inds)
+}
+
+// High-contrast 8-color linear-RGB palette for connected components.
+// Bucket 0 (teal) and bucket 2 (amber-orange) give strong separation for the
+// two-piece panel split (labels 0 and 2) as well as multi-fragment rings.
+func draw_palette_rgb(bucket: usize) -> scene.Vec3 {
+    if bucket == 0usize { return scene.rgb(0.04f32, 0.46f32, 0.58f32) }
+    if bucket == 1usize { return scene.rgb(0.82f32, 0.18f32, 0.12f32) }
+    if bucket == 2usize { return scene.rgb(0.88f32, 0.42f32, 0.05f32) }
+    if bucket == 3usize { return scene.rgb(0.08f32, 0.58f32, 0.24f32) }
+    if bucket == 4usize { return scene.rgb(0.32f32, 0.20f32, 0.80f32) }
+    if bucket == 5usize { return scene.rgb(0.82f32, 0.68f32, 0.06f32) }
+    if bucket == 6usize { return scene.rgb(0.76f32, 0.12f32, 0.46f32) }
+    return scene.rgb(0.18f32, 0.56f32, 0.88f32)
+}
+
+func draw_emit_materials(writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    for b in 0usize..draw_palette_count {
+        tint := draw_palette_rgb(b)
+        writer.standard(scene.material(draw_mat_node_base + u32(b)), tint, 0.28f32, 0.18f32)?
+        link_tint := scene.rgb(tint.x * 0.78f32, tint.y * 0.78f32, tint.z * 0.78f32)
+        writer.standard(scene.material(draw_mat_link_base + u32(b)), link_tint, 0.34f32, 0.48f32)?
+    }
+    // Supports: machined brass node sphere seated inside a dark gunmetal anchor flange.
+    writer.standard(scene.material(draw_mat_support_node), scene.rgb(0.88f32, 0.68f32, 0.28f32), 0.25f32, 0.78f32)?
+    writer.standard(scene.material(draw_mat_support_marker), scene.rgb(0.08f32, 0.09f32, 0.11f32), 0.40f32, 0.82f32)?
+    return Ok(())
+}
+
+func draw_emit_lights(writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    writer.ambient(scene.node(draw_light_ambient), scene.white(), 0.85f32)?
+    writer.directional(scene.node(draw_light_key), scene.rgb(1.0f32, 0.96f32, 0.90f32), 2.6f32, scene.xyz(0.45f32, -0.68f32, -0.578878f32))?
+    writer.directional(scene.node(draw_light_fill), scene.rgb(0.72f32, 0.86f32, 1.0f32), 1.4f32, scene.xyz(-0.6f32, 0.48f32, -0.64f32))?
+    return Ok(())
+}
+
+func draw_emit_camera(s: view[Simulation], alpha: f64, writer: edit[scene.Writer]) -> Result[(), scene.Error] {
+    var cx: f64 = 0.0f64
+    var cy: f64 = 0.0f64
+    var cz: f64 = 0.0f64
+    var radius: f64 = 1.0f64
+    if s.nodes > 0usize {
+        p0 := draw_node_pos(s, 0usize, alpha)
+        var min_x: f64 = p0.x
+        var max_x: f64 = p0.x
+        var min_y: f64 = p0.y
+        var max_y: f64 = p0.y
+        var min_z: f64 = p0.z
+        var max_z: f64 = p0.z
+        for i in 1usize..s.nodes {
+            p := draw_node_pos(s, i, alpha)
+            min_x = math.min(min_x, p.x)
+            max_x = math.max(max_x, p.x)
+            min_y = math.min(min_y, p.y)
+            max_y = math.max(max_y, p.y)
+            min_z = math.min(min_z, p.z)
+            max_z = math.max(max_z, p.z)
+        }
+        cx = 0.5f64 * (min_x + max_x)
+        cy = 0.5f64 * (min_y + max_y)
+        cz = 0.5f64 * (min_z + max_z)
+        ex := 0.5f64 * (max_x - min_x)
+        ey := 0.5f64 * (max_y - min_y)
+        ez := 0.5f64 * (max_z - min_z)
+        radius = math.max(0.5f64, math.max(ex, math.max(ey, ez)))
+    }
+    // Reserve room for the 400 ms trajectory without moving the camera
+    // as damage accumulates. The panel travels toward +X after release.
+    if s.nodes == panel_cols * panel_rows { cx = cx + 0.55f64 }
+    dist := math.max(2.2f64, math.max(4.4f64 * radius, 0.01f64 * math.abs(cz)))
+    target := scene.xyz(f32(cx), f32(cy), f32(cz))
+    var eye_z: f32 = f32(cz + dist)
+    if eye_z == target.z { eye_z = target.z + 1.0f32 }
+    eye := scene.xyz(f32(cx + 0.08f64 * dist), f32(cy + 0.14f64 * dist), eye_z)
+    near := f32(math.max(0.01f64, dist * 0.01f64))
+    far := f32(math.max(100.0f64, dist * 40.0f64))
+    return writer.camera(scene.node(draw_cam_id), eye, target, 0.72f32, near, far)
+}
+
+func draw_emit_batch(writer: edit[scene.Writer], id: u32, geom: u32, mat: u32, mats: view[]scene.Matrix, create: bool) -> Result[(), scene.Error] {
+    if create {
+        return writer.instances(scene.node(id), scene.root(), scene.geometry(geom), scene.material(mat), mats)
+    }
+    return writer.instance_transforms(scene.node(id), mats)
+}
+
+func draw_emit_all_batches(s: view[Simulation], alpha: f64, writer: edit[scene.Writer], create: bool, dirty_mask: u32) -> Result[(), scene.Error] {
+    scale := draw_radii(s)
+    park := draw_park_point(s, alpha)
+    park_mat := draw_park_matrix(park)
+    var mats: [64]scene.Matrix = zero()
+
+    // 8 component node batches (bits 0..7).
+    for b in 0usize..draw_palette_count {
+        if (dirty_mask & (1u32 << u32(b))) == 0u32 { continue }
+        for i in 0usize..draw_max_slots {
+            if i < s.nodes && !s.fixed[i] && draw_component_bucket(s, i) == b {
+                p := draw_narrow_vec3(draw_node_pos(s, i, alpha))
+                mats[i] = draw_scale_matrix(p, scale.node_radius, scale.node_radius, scale.node_radius)
+            } else {
+                mats[i] = park_mat
+            }
+        }
+        draw_emit_batch(writer, draw_batch_node_base + u32(b), draw_geom_node, draw_mat_node_base + u32(b), mats, create)?
+    }
+
+    // Fixed support node spheres (bit 8).
+    if (dirty_mask & (1u32 << 8u32)) != 0u32 {
+        r := scale.node_radius * 1.08f32
+        for i in 0usize..draw_max_slots {
+            if i < s.nodes && s.fixed[i] {
+                p := draw_narrow_vec3(draw_node_pos(s, i, alpha))
+                mats[i] = draw_scale_matrix(p, r, r, r)
+            } else {
+                mats[i] = park_mat
+            }
+        }
+        draw_emit_batch(writer, draw_batch_support_node, draw_geom_node, draw_mat_support_node, mats, create)?
+    }
+
+    // Fixed support anchor flanges (bit 9).
+    if (dirty_mask & (1u32 << 9u32)) != 0u32 {
+        w := scale.node_radius * 2.3f32
+        d := scale.node_radius * 0.9f32
+        for i in 0usize..draw_max_slots {
+            if i < s.nodes && s.fixed[i] {
+                p := draw_narrow_vec3(draw_node_pos(s, i, alpha))
+                mats[i] = draw_scale_matrix(p, w, w, d)
+            } else {
+                mats[i] = park_mat
+            }
+        }
+        draw_emit_batch(writer, draw_batch_support_marker, draw_geom_support, draw_mat_support_marker, mats, create)?
+    }
+
+    // 8 component surviving link batches (bits 10..17).
+    for b in 0usize..draw_palette_count {
+        if (dirty_mask & (1u32 << u32(10usize + b))) == 0u32 { continue }
+        for i in 0usize..draw_max_slots {
+            if i < s.links && !s.banks[s.active].broken[i] && draw_component_bucket(s, s.bonds[i].a) == b {
+                pa := draw_node_pos(s, s.bonds[i].a, alpha)
+                pb := draw_node_pos(s, s.bonds[i].b, alpha)
+                mats[i] = draw_rod_matrix(pa, pb, scale.link_radius, park)
+            } else {
+                mats[i] = park_mat
+            }
+        }
+        draw_emit_batch(writer, draw_batch_link_base + u32(b), draw_geom_link, draw_mat_link_base + u32(b), mats, create)?
+    }
+
+    return Ok(())
+}

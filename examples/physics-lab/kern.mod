@@ -1,4 +1,4 @@
 {
-  "entry": ["types.kern", "step.kern", "models.kern", "checkpoint.kern", "playback.kern", "check/trace.kern"],
-  "caps": {"lab": ["ffi", "unsafe"]}
+  "entry": ["main.kern", "types.kern", "step.kern", "models.kern", "playback.kern", "draw.kern"],
+  "caps": {"lab": ["ffi", "unsafe"], "scene": ["unsafe"]}
 }

@@ -1,0 +1,45 @@
+module lab
+import "std/scene"
+
+// Replay only the commands captured by the viewer, without its clock,
+// camera or drawing state. Compare every serialized field at common ticks.
+func test_pick_replay_headless() {
+    var app: LabView = zero()
+    match restart(app, 1usize) {
+        Err(e) => { expect(false); return }
+        Ok(u) => {}
+    }
+    initial := app.sim.banks[app.sim.active]
+    var frame: scene.Frame = zero()
+    frame.pick = true
+    frame.pick_node = 40u32
+    for i in 0usize..2usize {
+        frame.pick_instance = u32(i)
+        interact(app.sim, frame)
+    }
+    expect(app.sim.count == 2usize)
+    var replay: Simulation = zero()
+    ring(replay, 1.0f64, 1600usize)
+    replay.commands = app.sim.commands
+    replay.count = app.sim.count
+    var a: [14000]u8 = zero()
+    var b: [14000]u8 = zero()
+    for i in 1usize..5usize {
+        goal := u64(i * 400usize)
+        while app.sim.tick < goal {
+            match advance_to(app.sim, goal, 32usize) {
+                Err(e) => { expect(false); return }
+                Ok(u) => {}
+            }
+        }
+        while replay.tick < goal {
+            match step(replay) {
+                Err(e) => { expect(false); return }
+                Ok(u) => {}
+            }
+        }
+        n := checkpoint_saved(app.sim, initial, a)
+        expect(n > 0usize && n == checkpoint_saved(replay, initial, b))
+        for j in 0usize..n { expect(a[j] == b[j]) }
+    }
+}
