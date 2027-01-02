@@ -58,6 +58,29 @@ run time. The self-hosted compiler was rebuilt from archived `b4722b85`
 and read the same library through `KERN_ROOT`. Both runs used release
 optimization. The earlier baseline below remains for comparison.
 
+### Linux x86-64
+
+Two runs on Ubuntu 24.04.4, Ryzen 7 9800X3D, Clang 18.1.3 and Node
+26.15.1 used the exact source tree at `37c47239`. Both drivers passed
+the same 44 cases. On live links the native force overhead reproduces
+with **both** compilers here. The Go driver generates the larger gap.
+Use wall time across targets because the native Linux counter adapter
+has no thread CPU reading. These are median paired ratios for intact
+models, followed by the repeat. Each run includes 100 pairs per case.
+
+| Target | Model | Go driver | Self-hosted |
+| --- | --- | ---: | ---: |
+| native | ring64 | 1.219, 1.219 | 1.111, 1.114 |
+| wasm32 | ring64 | 1.000, 1.000 | 1.063, 1.060 |
+| native | grid4096 | 1.229, 1.229 | 1.123, 1.121 |
+| wasm32 | grid4096 | 1.002, 1.001 | 1.068, 1.067 |
+| native | grid65536 | 1.227, 1.228 | 1.125, 1.125 |
+| wasm32 | grid65536 | 1.002, 1.002 | 1.120, 1.122 |
+
+See the raw [Go run](linux-go.json), [Go repeat](repeat-go.json),
+[self-hosted run](linux-self.json) and [self-hosted repeat](repeat-self.json)
+for all damage patterns, point integration, quartiles and host load.
+
 ## Run it
 
 From the repository root, with Clang and Node (tested with 22.23.4; it needs
@@ -260,4 +283,4 @@ traced either.
 
 - `damage_into`, components, the ordinary and instrumented steps, events.
 - A reproducible stack-check ablation.
-- A quiet host, Linux, wasm64, browsers, and measured (not static) stack use.
+- A controlled idle host, wasm64, browsers, and measured (not static) stack use.
