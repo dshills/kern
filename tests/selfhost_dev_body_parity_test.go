@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -74,6 +75,43 @@ func bodyParity(t *testing.T, label string, r devReply, clean func(int, any, ...
 		t.Fatalf("%s: warm failures %+v, clean %+v", label, got, want)
 	}
 	return status
+}
+
+type cleanReply struct {
+	result      json.RawMessage
+	diagnostics []diag.Diagnostic
+}
+
+// Run a fresh process once per distinct project. The key holds every source
+// written through the returned function, the arguments and the expected
+// status, so any difference runs the compiler again. Dev requests are never
+// reused: each one is still compared with a fresh process's reply.
+func reuseClean(t *testing.T, seen map[string]cleanReply, write func(string, string), clean func(int, any, ...string) []diag.Diagnostic) (func(string, string), func(int, any, ...string) []diag.Diagnostic) {
+	sources := map[string]string{}
+	return func(name, src string) {
+			t.Helper()
+			write(name, src)
+			sources[name] = src
+		}, func(status int, target any, args ...string) []diag.Diagnostic {
+			t.Helper()
+			// fmt prints maps in key order.
+			key := fmt.Sprintf("%d %t %q %q", status, target == nil, args, sources)
+			reply, ok := seen[key]
+			if !ok {
+				if target == nil {
+					reply.diagnostics = clean(status, nil, args...)
+				} else {
+					reply.diagnostics = clean(status, &reply.result, args...)
+				}
+				seen[key] = reply
+			}
+			if target != nil {
+				if err := json.Unmarshal(reply.result, target); err != nil {
+					t.Fatalf("%q: invalid result %v %.400s", args, err, reply.result)
+				}
+			}
+			return reply.diagnostics
+		}
 }
 
 // Each entry holds alternative bodies for one file. Everything outside the
@@ -247,9 +285,10 @@ type bodyParitySession struct {
 	args  []string
 }
 
-func newBodyParitySession(t *testing.T) *bodyParitySession {
+func newBodyParitySession(t *testing.T, seen map[string]cleanReply) *bodyParitySession {
 	t.Helper()
 	dir, write, clean := selfhostJSONProject(t)
+	write, clean = reuseClean(t, seen, write, clean)
 	if err := os.Mkdir(filepath.Join(dir, "lib"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -286,9 +325,11 @@ func (s *bodyParitySession) expect(label string, status int) {
 // Visit every alternative alone. A failed edit is repaired in the same
 // step as another file's edit, so the session never sees them apart.
 func TestSelfhostDevBodyParity(t *testing.T) {
+	// Every subtest starts from the same sources and returns to them.
+	seen := map[string]cleanReply{}
 	for i, f := range bodyParityFiles {
 		t.Run(f.name, func(t *testing.T) {
-			s := newBodyParitySession(t)
+			s := newBodyParitySession(t, seen)
 			for j, body := range f.good[1:] {
 				s.put(i, body)
 				s.expect(fmt.Sprintf("good %d", j+1), 1)
@@ -312,6 +353,7 @@ func TestSelfhostDevBodyParity(t *testing.T) {
 // the same while the untouched file between them gets other declaration IDs.
 func TestSelfhostDevBodyMovedLocal(t *testing.T) {
 	dir, write, clean := selfhostJSONProject(t)
+	write, clean = reuseClean(t, map[string]cleanReply{}, write, clean)
 	edit := func(first, last string) {
 		write("a.kern", "module app\nfunc first() -> u64 { "+first+" }\n")
 		write("z_test.kern", "module app\nfunc last() -> u64 { "+last+" }\n"+
@@ -343,7 +385,7 @@ func numbers() -> Vec[u8] {
 }
 
 func TestSelfhostDevBodyParityWalk(t *testing.T) {
-	s := newBodyParitySession(t)
+	s := newBodyParitySession(t, map[string]cleanReply{})
 	// Edit several files per step and interleave requests that replace or
 	// bypass the snapshot. Keep the seed fixed so a failure can be replayed.
 	rng := rand.New(rand.NewSource(20270101))
