@@ -1,0 +1,104 @@
+// Research probe. 64 one-kilogram masses on a unit circle, joined by
+// axial springs. The motion is planar. A uniform outward kick starts it.
+module ring_probe
+import "std/geometry"
+import "std/linalg"
+import "std/math"
+import "std/rand"
+
+const count: usize = 64usize
+const stiffness: f64 = 10000.0f64
+struct Ring {
+    p: [64]geometry.Vec3
+    v: [64]geometry.Vec3
+    a: [64]geometry.Vec3
+    rest: [64]f64
+    limit: [64]f64
+    broken: [64]bool
+    lost: f64
+    stored: f64
+}
+
+func start(r: edit[Ring], strength: f64, seed: u64) {
+    rng := rand.Rng.seeded(seed)
+    for i in 0usize..count {
+        angle := linalg.sin_cos(2.0f64 * math.pi * f64(i) / f64(count))
+        r.p[i] = geometry.vec3(angle.cos, angle.sin, 0.0f64)
+        r.v[i] = r.p[i]
+        r.limit[i] = strength * (0.04f64 + f64(rng.below(6001u64)) * 0.00001f64)
+    }
+    for i in 0usize..count {
+        j := (i + 1usize) % count
+        r.rest[i] = r.p[j].subtract(r.p[i]).length()
+    }
+}
+
+// Resolve failures at the new positions before the second half kick.
+// All links see the same positions. A removed link dissipates its energy.
+func forces(r: edit[Ring]) {
+    r.stored = 0.0f64
+    for i in 0usize..count { r.a[i] = geometry.vec3(0.0f64, 0.0f64, 0.0f64) }
+    for i in 0usize..count {
+        if r.broken[i] { continue }
+        j := (i + 1usize) % count
+        d := r.p[j].subtract(r.p[i])
+        length := d.length()
+        stretch := length - r.rest[i]
+        energy := 0.5f64 * stiffness * stretch * stretch
+        if stretch > r.limit[i] * r.rest[i] {
+            r.broken[i] = true
+            r.lost = r.lost + energy
+            continue
+        }
+        r.stored = r.stored + energy
+        if length == 0.0f64 { trap_kind(explicit) }
+        force := d.scale(stiffness * stretch / length)
+        r.a[i] = r.a[i].add(force)
+        r.a[j] = r.a[j].subtract(force)
+    }
+}
+
+func step(r: edit[Ring], dt: f64) {
+    for i in 0usize..count {
+        r.v[i] = r.v[i].add(r.a[i].scale(0.5f64 * dt))
+        r.p[i] = r.p[i].add(r.v[i].scale(dt))
+    }
+    forces(r)
+    for i in 0usize..count { r.v[i] = r.v[i].add(r.a[i].scale(0.5f64 * dt)) }
+}
+
+// Store x, y and the state of each outgoing link, then the energy
+// including broken springs and the magnitude of total momentum.
+func record(r: view[Ring], frame: edit[]f64) {
+    energy := r.lost + r.stored
+    momentum := geometry.vec3(0.0f64, 0.0f64, 0.0f64)
+    for i in 0usize..count {
+        frame[3usize*i] = r.p[i].x
+        frame[3usize*i+1usize] = r.p[i].y
+        frame[3usize*i+2usize] = 0.0f64
+        if r.broken[i] { frame[3usize*i+2usize] = 1.0f64 }
+        energy = energy + 0.5f64 * r.v[i].dot(r.v[i])
+        momentum = momentum.add(r.v[i])
+    }
+    frame[192usize] = energy
+    frame[193usize] = momentum.length()
+}
+
+contract { requires "dst addresses (steps + 1) * 194 writable, aligned doubles, steps in 1 through 16384" }
+func run(dst: RawPtr[f64], steps: usize, strength: f64, seed: u64) {
+    var ring: Ring = zero()
+    start(ring, strength, seed)
+    dt := 0.4f64 / f64(steps)
+    unsafe {
+        with output := ptr_edit_seq(dst, (steps + 1usize) * 194usize) {
+            for i in 0usize..(steps + 1usize) {
+                if i > 0usize { step(ring, dt) }
+                record(ring, output[i*194usize:(i+1usize)*194usize])
+            }
+        }
+    }
+}
+
+extern "C" func simulate(dst: RawPtr[f64], steps: usize, strength: f64, seed: u64) {
+    if steps > 0usize && steps <= 16384usize { run(dst, steps, strength, seed) }
+}
