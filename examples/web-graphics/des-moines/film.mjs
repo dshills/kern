@@ -1,7 +1,8 @@
+import {bakeWakes, sampleWakes} from '../render/wakes/index.mjs';
 import {cameraResponse} from '../render/optics/index.mjs';
 import {signatures as weatherTypes, weatherMap, weatheredConcrete} from '../render/weathering/index.mjs';
 import weatherBytes from '../render/weathering/kern.mod';
-import {damSpans, mirrorLevel, poolLevel} from './waterline.mjs';
+import {damSpans, mirrorLevel, poolLevel, pierFootprint} from './waterline.mjs';
 import {openForest} from './forest.mjs';
 import {configureRender} from './render-modes.mjs';
 import {temporalPipeline} from '../render/temporal/index.mjs';
@@ -1562,6 +1563,24 @@ function pedestrians(view, grain) {
 
 const crossings = [32, 70, 71, 72, 73, 74, 75, 76, 77];
 
+function bridgePiers(view) {
+  const piers = [];
+  const matrix = new T.Matrix4();
+  for (const id of crossings) {
+    const group = view.get(id);
+    group.updateWorldMatrix(true, true);
+    for (const mesh of group.children) {
+      if (!mesh.isInstancedMesh || mesh.material !== view.get(16) || mesh.geometry !== view.get(1)) continue;
+      for (let i = 0; i < mesh.count; i++) {
+        mesh.getMatrixAt(i, matrix);
+        const pier = pierFootprint(matrix.premultiply(mesh.matrixWorld));
+        if (pier) piers.push(pier);
+      }
+    }
+  }
+  return piers;
+}
+
 function bridgeConcrete(view) {
   const map = weatherMap(renderLibrary(weatherBytes, weatherTypes));
   // Only the concrete batches get runoff. The rest of the city shares
@@ -1752,7 +1771,7 @@ function architecture(view, grain, sky) {
   }
 }
 
-function river(view, grain) {
+function river(view, grain, wakes) {
   const mirror = reflector({resolutionScale: 0.77, bounces: false});
   mirror.target.rotation.x = -Math.PI / 2;
   view.scene.add(mirror.target);
@@ -1761,8 +1780,12 @@ function river(view, grain) {
   const wind = texture(grain, p.mul(vec2(0.0012, 0.0032)).add(drift)).rg.sub(0.5);
   const ripple = texture(grain, p.mul(vec2(0.007, 0.021)).sub(drift.mul(1.4))).rg.sub(0.5);
   const chop = texture(grain, p.mul(vec2(0.016, 0.068)).add(drift.mul(4.6))).rg.sub(0.5);
+  const wake = sampleWakes(wakes, p, time, grain);
   const waves = wind.add(ripple.mul(0.83)).add(chop.mul(0.33));
-  mirror.uvNode = screenUV.flipX().add(waves.mul(vec2(0.011, 0.075)));
+  // The mirror displacement is in screen UV, while glints use physical
+  // slopes. Keep the same disturbance in both and break up the foam.
+  const disturbed = waves.add(wake.slope.mul(vec2(0.42 / 0.146, 0.42 / 0.131)));
+  mirror.uvNode = screenUV.flipX().add(disturbed.mul(vec2(0.011, 0.075)));
   const water = new T.MeshBasicNodeMaterial();
   const cos = world.sub(cameraPosition).normalize().y.abs();
   const fresnel = cos.oneMinus().pow(3).mul(0.64).add(0.18);
@@ -1778,15 +1801,20 @@ function river(view, grain) {
     .mul(smoothstep(173, 181, p.x).oneMinus());
   const viewDir = cameraPosition.sub(world).normalize();
   const half = viewDir.add(vec3(...view.get(7).position.toArray())).normalize();
-  const slope = vec3(waves.x.mul(0.146), 1, waves.y.mul(0.131)).normalize();
+  const slope = vec3(disturbed.x.mul(0.146), 1, disturbed.y.mul(0.131)).normalize();
   const sun = slope.dot(half).clamp();
   const caustic = sun.pow(3620).mul(14).add(sun.pow(195).mul(0.33));
   const churn = texture(grain, p.mul(0.0044).add(drift.mul(1.76))).r;
-  water.colorNode = body
+  const reflectedWater = body
     .mul(churn.mul(0.19).add(0.78))
     .add(mirror.rgb.mul(fresnel.mul(0.76)))
     .add(foam.mul(churn.add(0.52)).mul(vec3(1, 1.08, 1.11)))
     .add(vec3(1, 0.675, 0.371).mul(caustic));
+  // Sparse bubbles catch the light on breaking crests. Leave troughs
+  // reflective even within the wake, particularly near the camera.
+  const bubbles = smoothstep(0.02, 0.33, chop.x.add(ripple.y.mul(0.65)));
+  const froth = wake.foam.mul(wake.foam).mul(bubbles.mul(0.5).add(0.065));
+  water.colorNode = mix(reflectedWater, vec3(0.48, 0.55, 0.54), froth);
   view.get(6).material = view.get(92).material = water;
   const surge = new T.MeshStandardNodeMaterial();
   const run = texture(grain, vec2(p.x.mul(0.006), crest.sub(time.mul(2.5)).mul(0.003))).r;
@@ -1980,10 +2008,11 @@ async function start() {
   grand(view, photo, sky, grain, closeup);
   storefronts(view, grain, sky, photo, closeup);
   streetFurniture(view, grain);
+  const wakes = bakeWakes(bridgePiers(view));
   bridgeConcrete(view);
   architecture(view, grain, sky);
   pedestrians(view, grain);
-  const mirror = river(view, grain);
+  const mirror = river(view, grain, wakes);
   const waterline = mirror.target;
   lighting(view, renderer, sky);
   const renderMode = query.get('render') || 'classic';

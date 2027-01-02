@@ -92,6 +92,20 @@ move. The pass uses the main view's depth, so reflected scenery gets mist
 along the camera-to-water segment only. Other cities need their own bank
 profile and matching world bounds for the two maps.
 
+## Pier wakes
+
+Call `bakeWakes(piers)` from `wakes/index.mjs` once after placing the bridge.
+Each footprint supplies world-space `x`, `z`, `width` and `length` in metres
+and optional Three.js Y rotation `yaw` in radians. The model assumes a
+uniform current toward +Z. Rebuild the map if the supports move and call
+`dispose()` on the old bake.
+
+In the water material, `sampleWakes(bake, positionWorld.xz, time, grain)`
+uses a repeating noise texture and time in seconds. Apply its two-component
+`slope` to both reflections and glints, then mix in `foam` at wave crests.
+The packed map keeps shader work independent of the number of piers.
+Try `?render=all&t=41` in Des Moines for the view under the bridge.
+
 ## Camera response
 
 In `volumetric` and `all`, the [optics module](optics/index.mjs) applies
