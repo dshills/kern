@@ -1,0 +1,321 @@
+// Draw planner: world transforms, lights and the draw list of a committed
+// registry, written as the planner's part of a frame packet. The arithmetic is
+// that of examples/web-graphics/direct/scene.mjs. Nothing is culled here, so
+// the number of draws depends only on the scene.
+//
+// Packet fields written here, little endian, at byte offsets:
+//     32  ambient, 3 f32              44  directions to the suns, 4 x 3 f32
+//     92  sun colors, 4 x 3 f32      140  environment record offset or 0
+//    144  draw count                 256  draws, 160 bytes each
+// Other bytes below 256 belong to the caller. A draw is:
+//      0  node ID          4  geometry ID       8  geometry record offset
+//     12  geometry revision                    16  instance count
+//     20  matrices offset or 0                 24  node revision     28  zero
+//     32  world, 16 f32   96  normal matrix, 9 f32      132  albedo, 3 f32
+//    144  metalness, f32 148  roughness, f32            152  zeros
+module renderer
+import "std/math"
+
+const pl_capacity: i32 = -1i32  // The packet does not fit in output.
+const pl_invalid: i32 = -2i32  // The registry and arena disagree.
+const pl_unsupported: i32 = -3i32  // A live record needs another renderer.
+const pl_suns: i32 = -4i32  // More than pl_max_suns directional lights.
+
+const pl_max_suns: usize = 4usize
+const pl_entries: usize = 4096usize
+const pl_root: usize = 4096usize  // Stands for the parent of a top-level node.
+const pl_draws_at: usize = 256usize
+const pl_draw_bytes: usize = 160usize
+const pl_pi: f64 = 3.141592653589793f64
+const pl_f32_max: f64 = 340282346638528859811704183484516925440.0f64
+
+// World matrices, column major, by registry index. Too large for a small
+// stack. Keep it in caller-owned storage.
+struct Plan { worlds: [4096][16]f32 }
+
+// What one mesh draws, as registry indices. A scene repeats parents, shapes
+// and finishes, so the previous node's answers are tried before a search.
+struct PlDraw { parent: usize; geometry: usize; material: usize; instances: u32 }
+
+// 2 to the power k, exactly, for k in -149..=149.
+func pl_power(k: i32) -> f64 {
+    n := k
+    square := 2.0f64
+    if k < 0i32 {
+        n = -k
+        square = 0.5f64
+    }
+    p := 1.0f64
+    while n > 0i32 {
+        if n % 2i32 == 1i32 { p = p * square }
+        square = square * square
+        n = n / 2i32
+    }
+    return p
+}
+
+// The value of finite f32 bits. Every f32 is exact in f64. Infinities and NaN
+// decode to values beyond pl_f32_max, which pl_fits rejects.
+func pl_value(bits: u32) -> f64 {
+    return f64(reg_float(bits))
+}
+
+func pl_fits(x: f64) -> bool { return math.abs(x) <= pl_f32_max }
+
+// The f32 bits of x rounded to f32, for x that pl_fits.
+func pl_bits(x: f64) -> u32 {
+    a := math.abs(f64(f32(x)))
+    sign := 0u32
+    if x < 0.0f64 || (x == 0.0f64 && 1.0f64 / x < 0.0f64) { sign = 2147483648u32 }
+    if a < pl_power(-126i32) { return sign | u32(a * pl_power(149i32)) }
+    e := 127i32
+    step := 64i32
+    while step > 0i32 {
+        if a >= pl_power(step) {
+            a = a * pl_power(-step)
+            e = e + step
+        } else if a < pl_power(1i32 - step) {
+            a = a * pl_power(step)
+            e = e - step
+        }
+        step = step / 2i32
+    }
+    return sign | (u32(e) << 23u32) | (u32(a * 8388608.0f64) - 8388608u32)
+}
+
+func pl_f32(bytes: view[]u8, at: usize) -> f64 { return pl_value(load_le[u32](bytes, at)) }
+
+// Whether an aligned range of size bytes lies inside a region of total bytes.
+func pl_inside(total: usize, at: usize, size: usize) -> bool {
+    return at % 4usize == 0usize && size <= total && at <= total - size
+}
+
+// The index of a live ID, or registry.count. hint is a likely index.
+func pl_find(registry: view[Registry], id: u32, hint: usize) -> usize {
+    at := hint
+    if hint >= registry.count || hint >= pl_entries || registry.entries[hint].id != id {
+        at = find(registry, id)
+    }
+    if at >= registry.count || at >= pl_entries || !registry.entries[at].live { return registry.count }
+    return at
+}
+
+// The index of the group that holds the node at index i, or pl_root. Parents
+// precede children, so a later or missing parent gives registry.count.
+func pl_parent(registry: view[Registry], arena: view[]u8, i: usize, hint: usize) -> usize {
+    id := load_le[u32](arena, registry.entries[i].offset + 16usize)
+    if id == 0u32 { return pl_root }
+    at := pl_find(registry, id, hint)
+    if at >= i || registry.entries[at].op != 1u32 { return registry.count }
+    return at
+}
+
+// Resolves the mesh at index i. draw holds the previous mesh's answer.
+func pl_resolve(registry: view[Registry], arena: view[]u8, i: usize, draw: edit[PlDraw]) -> i32 {
+    e := registry.entries[i]
+    g := pl_find(registry, load_le[u32](arena, e.offset + 20usize), draw.geometry)
+    m := pl_find(registry, load_le[u32](arena, e.offset + 24usize), draw.material)
+    if g >= registry.count || m >= registry.count { return pl_invalid }
+    shape := registry.entries[g].op
+    if shape != 2u32 && shape != 13u32 && shape != 14u32 { return pl_invalid }
+    if registry.entries[m].op != 3u32 { return pl_invalid }
+    if !pl_inside(len(arena), registry.entries[g].offset, 24usize) { return pl_invalid }
+    if !pl_inside(len(arena), registry.entries[m].offset, 36usize) { return pl_invalid }
+    for k in 0usize..5usize {
+        if !pl_fits(pl_f32(arena, registry.entries[m].offset + 16usize + 4usize * k)) { return pl_invalid }
+    }
+    n := 1u32
+    if e.op == 5u32 {
+        n = load_le[u32](arena, e.offset + 28usize)
+        if n == 0u32 || n > 65535u32 || e.matrices == 0usize { return pl_invalid }
+        if !pl_inside(len(arena), e.matrices, usize(n) * 64usize) { return pl_invalid }
+    }
+    draw.geometry = g
+    draw.material = m
+    draw.instances = n
+    return 0i32
+}
+
+// The matrix of an op 6 record: translation, xyzw rotation, then scale.
+func pl_local(arena: view[]u8, at: usize) -> [16]f64 {
+    var v: [10]f64 = zero()
+    for k in 0usize..10usize { v[k] = pl_f32(arena, at + 16usize + 4usize * k) }
+    size := sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5] + v[6] * v[6])
+    x := v[3] / size
+    y := v[4] / size
+    z := v[5] / size
+    w := v[6] / size
+    a := v[7]
+    b := v[8]
+    c := v[9]
+    return [a * (1.0f64 - 2.0f64 * (y * y + z * z)), a * 2.0f64 * (x * y + z * w), a * 2.0f64 * (x * z - y * w), 0.0f64, b * 2.0f64 * (x * y - z * w), b * (1.0f64 - 2.0f64 * (x * x + z * z)), b * 2.0f64 * (y * z + x * w), 0.0f64, c * 2.0f64 * (x * z + y * w), c * 2.0f64 * (y * z - x * w), c * (1.0f64 - 2.0f64 * (x * x + y * y)), 0.0f64, v[0], v[1], v[2], 1.0f64]
+}
+
+// Stores parent times local as the world matrix at index i. False when the
+// result is not finite in f32.
+func pl_world(arena: view[]u8, transform: usize, parent: usize, i: usize, scratch: edit[Plan]) -> bool {
+    var p: [16]f64 = zero()
+    for k in 0usize..16usize {
+        if parent < pl_entries {
+            p[k] = f64(scratch.worlds[parent][k])
+        } else if k % 5usize == 0usize {
+            p[k] = 1.0f64
+        }
+    }
+    var m: [16]f64 = p
+    if transform != 0usize {
+        t := pl_local(arena, transform)
+        for column in 0usize..4usize {
+            c := 4usize * column
+            for r in 0usize..4usize {
+                m[c + r] = p[r] * t[c] + p[r + 4usize] * t[c + 1usize] + p[r + 8usize] * t[c + 2usize] + p[r + 12usize] * t[c + 3usize]
+            }
+        }
+    }
+    for k in 0usize..16usize {
+        if !pl_fits(m[k]) { return false }
+        scratch.worlds[i][k] = f32(m[k])
+    }
+    return true
+}
+
+// The inverse transpose up to a positive factor, for positive scales. All
+// zeros when the matrix is singular.
+func pl_normals(m: view[[16]f32]) -> [9]f64 {
+    var n: [9]f64 = zero()
+    largest := 0.0f64
+    for column in 0usize..3usize {
+        a := 4usize * ((column + 1usize) % 3usize)
+        b := 4usize * ((column + 2usize) % 3usize)
+        for r in 0usize..3usize {
+            s := (r + 1usize) % 3usize
+            t := (r + 2usize) % 3usize
+            x := f64(m[a + s]) * f64(m[b + t]) - f64(m[a + t]) * f64(m[b + s])
+            n[3usize * column + r] = x
+            largest = math.max(largest, math.abs(x))
+        }
+    }
+    if largest > 0.0f64 {
+        for k in 0usize..9usize { n[k] = n[k] / largest }
+    }
+    return n
+}
+
+// The bytes of a record that the first pass reads, or 0 for one it skips.
+// An unsupported operation gives 1.
+func pl_need(op: u32) -> usize {
+    if op == 1u32 { return 20usize }
+    if op == 4u32 || op == 17u32 { return 28usize }
+    if op == 5u32 || op == 7u32 { return 32usize }
+    if op == 8u32 { return 44usize }
+    if op == 2u32 || op == 3u32 || op == 9u32 || op == 13u32 || op == 14u32 { return 0usize }
+    return 1usize
+}
+
+// Plans every live mesh in creation order. Returns 0, or a negative error
+// that leaves output untouched. Bytes after the last draw are not written.
+func plan(registry: view[Registry], arena: view[]u8, scratch: edit[Plan], output: edit[]u8) -> i32 {
+    if registry.count > pl_entries || u64(len(arena)) > 4294967295u64 { return pl_invalid }
+    var ambient: [3]f64 = zero()
+    var to_sun: [12]f64 = zero()
+    var sun: [12]f64 = zero()
+    var draw: PlDraw = zero()
+    suns := 0usize
+    count := 0usize
+    environment := 0usize
+
+    // Validate and accumulate everything before the first write to output.
+    for i in 0usize..registry.count {
+        e := registry.entries[i]
+        if !e.live { continue }
+        need := pl_need(e.op)
+        if need == 0usize { continue }
+        if need == 1usize { return pl_unsupported }
+        if !pl_inside(len(arena), e.offset, need) { return pl_invalid }
+
+        if e.op == 17u32 {
+            // Offset 0 means no environment, so a record there is unusable.
+            if environment != 0usize || e.offset == 0usize { return pl_invalid }
+            environment = e.offset
+            continue
+        }
+        if e.op == 7u32 || e.op == 8u32 {
+            if e.op == 8u32 && suns == pl_max_suns { return pl_suns }
+            // Intensities are irradiance. A diffuse surface returns 1/pi of it.
+            intensity := pl_f32(arena, e.offset + 28usize)
+            for k in 0usize..3usize {
+                light := pl_f32(arena, e.offset + 16usize + 4usize * k) * intensity / pl_pi
+                if e.op == 7u32 {
+                    ambient[k] = ambient[k] + light
+                    if !pl_fits(ambient[k]) { return pl_invalid }
+                } else {
+                    toward := -pl_f32(arena, e.offset + 32usize + 4usize * k)
+                    if !pl_fits(light) || !pl_fits(toward) { return pl_invalid }
+                    sun[3usize * suns + k] = light
+                    to_sun[3usize * suns + k] = toward
+                }
+            }
+            if e.op == 8u32 { suns = suns + 1usize }
+            continue
+        }
+
+        draw.parent = pl_parent(registry, arena, i, draw.parent)
+        if draw.parent != pl_root && draw.parent >= i { return pl_invalid }
+        if e.transform != 0usize && !pl_inside(len(arena), e.transform, 56usize) { return pl_invalid }
+        if !pl_world(arena, e.transform, draw.parent, i, scratch) { return pl_invalid }
+        if e.op == 1u32 { continue }
+        code := pl_resolve(registry, arena, i, draw)
+        if code != 0i32 { return code }
+        normal := pl_normals(scratch.worlds[i])
+        regular := false
+        for k in 0usize..9usize {
+            if normal[k] != 0.0f64 { regular = true }
+        }
+        if !regular { return pl_invalid }
+        count = count + 1usize
+    }
+    if len(output) < pl_draws_at + count * pl_draw_bytes { return pl_capacity }
+
+    for k in 0usize..3usize { store_le[u32](output, 32usize + 4usize * k, pl_bits(ambient[k])) }
+    for k in 0usize..12usize {
+        store_le[u32](output, 44usize + 4usize * k, pl_bits(to_sun[k]))
+        store_le[u32](output, 92usize + 4usize * k, pl_bits(sun[k]))
+    }
+    store_le[u32](output, 140usize, u32(environment))
+    store_le[u32](output, 144usize, u32(count))
+
+    at := pl_draws_at
+    for i in 0usize..registry.count {
+        e := registry.entries[i]
+        if !e.live || (e.op != 4u32 && e.op != 5u32) { continue }
+        code := pl_resolve(registry, arena, i, draw)
+        if code != 0i32 { return code }  // The first pass has ruled this out.
+        shape := registry.entries[draw.geometry]
+        finish := registry.entries[draw.material].offset
+        matrices := 0usize
+        if e.op == 5u32 { matrices = e.matrices }
+        store_le[u32](output, at, e.id)
+        store_le[u32](output, at + 4usize, shape.id)
+        store_le[u32](output, at + 8usize, u32(shape.offset))
+        store_le[u32](output, at + 12usize, shape.revision)
+        store_le[u32](output, at + 16usize, draw.instances)
+        store_le[u32](output, at + 20usize, u32(matrices))
+        store_le[u32](output, at + 24usize, e.revision)
+        store_le[u32](output, at + 28usize, 0u32)
+        for k in 0usize..16usize {
+            store_le[u32](output, at + 32usize + 4usize * k, pl_bits(f64(scratch.worlds[i][k])))
+        }
+        normal := pl_normals(scratch.worlds[i])
+        for k in 0usize..9usize { store_le[u32](output, at + 96usize + 4usize * k, pl_bits(normal[k])) }
+        for k in 0usize..3usize {
+            store_le[u32](output, at + 132usize + 4usize * k, load_le[u32](arena, finish + 16usize + 4usize * k))
+        }
+        // Op 3 stores roughness first. The packet stores metalness first.
+        store_le[u32](output, at + 144usize, load_le[u32](arena, finish + 32usize))
+        store_le[u32](output, at + 148usize, load_le[u32](arena, finish + 28usize))
+        store_le[u32](output, at + 152usize, 0u32)
+        store_le[u32](output, at + 156usize, 0u32)
+        at = at + pl_draw_bytes
+    }
+    return 0i32
+}

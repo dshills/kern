@@ -1,0 +1,232 @@
+// Tests of camera.kern. They use only the agreed Registry, Entry and Plan.
+module renderer
+import "std/math"
+
+// A scene under construction: raw records from byte 16 of an arena, and the
+// world matrices the planner would have written.
+struct CamScene { registry: Registry; plan: Plan; camera: Camera; arena: [2048]u8; used: usize }
+
+func cam_scene() -> CamScene {
+    var s: CamScene = zero()
+    s.used = 16usize
+    return s
+}
+
+// The f32 bits of x, for zero or a value that a normal f32 holds exactly.
+func cam_bits(x: f64) -> u32 {
+    if x == 0.0f64 { return 0u32 }
+    var a: f64 = math.abs(x)
+    var e: u32 = 127u32
+    while a >= 2.0f64 {
+        a = a / 2.0f64
+        e = e + 1u32
+    }
+    while a < 1.0f64 {
+        a = a * 2.0f64
+        e = e - 1u32
+    }
+    var bits: u32 = (e << 23u32) + u32((a - 1.0f64) * 8388608.0f64)
+    if x < 0.0f64 { bits = bits + 2147483648u32 }
+    return bits
+}
+
+func cam_put(s: edit[CamScene], x: u32) {
+    store_le[u32](s.arena, s.used, x)
+    s.used = s.used + 4usize
+}
+func cam_puts(s: edit[CamScene], xs: view[]f64) {
+    for i in 0usize..len(xs) { cam_put(s, cam_bits(xs[i])) }
+}
+
+// Starts a record with its own registry entry and returns the entry's index.
+func cam_define(s: edit[CamScene], op: u32, id: u32, bytes: u32) -> usize {
+    i := reg_insert(s.registry, id)
+    s.registry.entries[i].op = op
+    s.registry.entries[i].live = true
+    s.registry.entries[i].offset = s.used
+    s.registry.entries[i].revision = 1u32
+    s.registry.count = i + 1usize
+    for k in 0usize..4usize { s.plan.worlds[i][5usize * k] = 1.0f32 }
+    for word in [op, bytes, id, 0u32] { cam_put(s, word) }
+    return i
+}
+
+// 90 degrees of view from (0, 0, 5) toward the origin.
+func cam_lens(s: edit[CamScene]) -> usize {
+    i := cam_define(s, 9u32, 1u32, 52u32)
+    pose := [0.0f64, 0.0f64, 5.0f64, 0.0f64, 0.0f64, 0.0f64]
+    cam_puts(s, pose)
+    cam_put(s, 1070141403u32)  // pi / 2
+    planes := [0.125f64, 256.0f64]
+    cam_puts(s, planes)
+    return i
+}
+
+// A unit square facing +Z, or -Z with its winding reversed. op sets the stride.
+func cam_square(s: edit[CamScene], op: u32, id: u32, back: bool) {
+    words := (cam_stride(op) - 24usize) / 4usize
+    cam_define(s, op, id, 24u32 + 4u32 * u32(cam_stride(op)) + 24u32)
+    cam_put(s, 4u32)
+    cam_put(s, 6u32)
+    for corner in [[-0.5f64, -0.5f64], [0.5f64, -0.5f64], [0.5f64, 0.5f64], [-0.5f64, 0.5f64]] {
+        vertex := [corner[0usize], corner[1usize], 0.0f64, 0.0f64, 0.0f64, 1.0f64]
+        cam_puts(s, vertex)
+        for k in 0usize..words { cam_put(s, 0u32) }
+    }
+    var order: [6]u32 = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    if back { order = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] }
+    for index in order { cam_put(s, index) }
+}
+
+func cam_mesh(s: edit[CamScene], id: u32, geometry: u32) -> usize {
+    i := cam_define(s, 4u32, id, 28u32)
+    for word in [0u32, geometry, 3u32] { cam_put(s, word) }
+    return i
+}
+
+// Instances one unit apart along x, from x = first.
+func cam_batch(s: edit[CamScene], id: u32, geometry: u32, count: u32, first: f64) -> usize {
+    i := cam_define(s, 5u32, id, 32u32 + 64u32 * count)
+    for word in [0u32, geometry, 3u32, count] { cam_put(s, word) }
+    s.registry.entries[i].matrices = s.used
+    for n in 0u32..count {
+        axes := [1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64]
+        cam_puts(s, axes)
+        rest := [0.0f64, 0.0f64, 1.0f64, 0.0f64, first + f64(n), 0.0f64, 0.0f64, 1.0f64]
+        cam_puts(s, rest)
+    }
+    return i
+}
+
+func cam_step(s: edit[CamScene], yaw: f32, pitch: f32, zoom: f32, reset: bool) -> [16]f32 {
+    return project_camera(s.camera, s.registry, s.arena, 200u32, 100u32, false, yaw, pitch, zoom, reset)
+}
+func cam_still(s: edit[CamScene]) -> [16]f32 { return cam_step(s, 0.0f32, 0.0f32, 1.0f32, false) }
+
+func cam_expect(s: view[CamScene], x: f32, y: f32, id: u32, instance: u32) {
+    hit := pick_camera(s.camera, s.registry, s.arena, s.plan, x, y)
+    expect(hit.id == id)
+    expect(hit.instance == instance)
+}
+func cam_eye(s: view[CamScene], x: f64, y: f64, z: f64) {
+    want := [x, y, z]
+    for i in 0usize..3usize { expect(math.abs(f64(s.camera.eye[i]) - want[i]) < 0.00001f64) }
+}
+func cam_matches(m: view[[16]f32], want: view[[16]f64]) {
+    for i in 0usize..16usize { expect(math.abs(f64(m[i]) - want[i]) < 0.000001f64) }
+}
+
+func test_cam_numbers_are_exact() {
+    expect(pl_value(0u32) == 0.0f64)
+    expect(1.0f64 / pl_value(2147483648u32) < 0.0f64)
+    expect(pl_value(1065353216u32) == 1.0f64)
+    expect(pl_value(3212836864u32) == -1.0f64)
+    expect(pl_value(1036831949u32) == f64(0.1f32))
+    expect(pl_value(2139095039u32) == 340282346638528859811704183484516925440.0f64)
+    // The smallest subnormal is 2^-149, and the smallest normal 2^23 of them.
+    var tiny: f64 = 1.0f64
+    for i in 0usize..149usize { tiny = tiny / 2.0f64 }
+    expect(pl_value(1u32) == tiny)
+    expect(pl_value(8388608u32) == tiny * 8388608.0f64)
+    expect(!math.is_finite(pl_value(2139095040u32)))
+}
+
+func test_cam_projection_and_near_planes() {
+    var s: CamScene = cam_scene()
+    cam_lens(s)
+    span := 0.125f64 - 256.0f64
+    k := 256.0f64 / span
+    webgpu := [0.5f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, k, -1.0f64, 0.0f64, 0.0f64, -5.0f64 * k + 0.125f64 * k, 5.0f64]
+    flat := cam_still(s)
+    cam_matches(flat, webgpu)
+    g := 256.125f64 / span
+    gl := project_camera(s.camera, s.registry, s.arena, 200u32, 100u32, true, 0.0f32, 0.0f32, 1.0f32, false)
+    webgl := [0.5f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, g, -1.0f64, 0.0f64, 0.0f64, -5.0f64 * g + 0.25f64 * k, 5.0f64]
+    cam_matches(gl, webgl)
+}
+
+func test_cam_orbit_zoom_and_reset() {
+    var s: CamScene = cam_scene()
+    lens := cam_lens(s)
+    cam_step(s, 1.0f32, 1.0f32, 3.0f32, false)  // dropped: the record is new
+    expect(s.camera.eye == [0.0f32, 0.0f32, 5.0f32])
+    quarter := f32(math.pi / 2.0f64)
+    cam_step(s, quarter, 0.0f32, 1.0f32, false)
+    cam_eye(s, 5.0f64, 0.0f64, 0.0f64)
+    cam_step(s, 0.0f32, 0.0f32, 2.0f32, false)
+    cam_eye(s, 10.0f64, 0.0f64, 0.0f64)
+    cam_step(s, 0.0f32, -quarter / 3.0f32, 1.0f32, false)  // up 30 degrees
+    cam_eye(s, 10.0f64 * sqrt(0.75f64), 5.0f64, 0.0f64)
+    cam_step(s, 0.0f32, 0.0f32, 0.0f32 / 0.0f32, false)
+    cam_eye(s, 10.0f64 * sqrt(0.75f64), 5.0f64, 0.0f64)
+    cam_step(s, 0.0f32, -9.0f32, 1.0f32, false)  // stops short of the pole
+    expect(s.camera.ready && s.camera.position[1usize] < 10.0f64 && s.camera.position[0usize] > 0.0f64)
+    cam_step(s, 1.0f32, 1.0f32, 3.0f32, true)
+    expect(s.camera.eye == [0.0f32, 0.0f32, 5.0f32])
+    cam_step(s, quarter, 0.0f32, 1.0f32, false)
+    s.registry.entries[lens].revision = 2u32  // the same values, sent again
+    cam_still(s)
+    expect(s.camera.eye == [0.0f32, 0.0f32, 5.0f32])
+}
+
+func test_cam_pick_depth_faces_and_ties() {
+    var s: CamScene = cam_scene()
+    cam_lens(s)
+    cam_square(s, 2u32, 2u32, false)
+    cam_square(s, 13u32, 4u32, true)
+    cam_square(s, 14u32, 5u32, false)
+    far := cam_mesh(s, 20u32, 2u32)
+    cam_still(s)
+    cam_expect(s, 0.0f32, 0.0f32, 20u32, cam_none)
+    cam_expect(s, 0.04f32, 0.08f32, 20u32, cam_none)  // twice as wide as high
+    cam_expect(s, 0.08f32, 0.04f32, 0u32, cam_none)
+    cam_batch(s, 12u32, 5u32, 3u32, 0.0f64)
+    cam_mesh(s, 10u32, 2u32)
+    cam_expect(s, 0.0f32, 0.0f32, 10u32, cam_none)  // neither first nor last
+    cam_expect(s, 0.1f32, 0.0f32, 12u32, 1u32)
+    cam_expect(s, 0.2f32, 0.0f32, 12u32, 2u32)
+    back := cam_mesh(s, 30u32, 4u32)
+    s.plan.worlds[back][14usize] = 1.0f32
+    cam_expect(s, 0.0f32, 0.0f32, 10u32, cam_none)  // through a back face
+    s.plan.worlds[far][14usize] = 2.0f32
+    cam_expect(s, 0.0f32, 0.0f32, 20u32, cam_none)
+    s.registry.entries[far].live = false
+    cam_expect(s, 0.0f32, 0.0f32, 10u32, cam_none)
+    // The pick follows the view: from the side every square is edge on.
+    cam_step(s, f32(math.pi / 2.0f64), 0.0f32, 1.0f32, false)
+    cam_expect(s, 0.3f32, 0.3f32, 0u32, cam_none)
+}
+
+func test_cam_pick_keeps_both_clip_planes() {
+    var s: CamScene = cam_scene()
+    cam_lens(s)
+    cam_square(s, 2u32, 2u32, false)
+    i := cam_mesh(s, 7u32, 2u32)
+    s.plan.worlds[i][0usize] = 1000.0f32
+    s.plan.worlds[i][5usize] = 1000.0f32
+    cam_still(s)
+    for z in [4.875f32, -251.0f32] {  // exactly on the near and far planes
+        s.plan.worlds[i][14usize] = z
+        cam_expect(s, 0.3f32, 0.2f32, 7u32, cam_none)
+    }
+    for z in [4.876f32, -251.001f32] {
+        s.plan.worlds[i][14usize] = z
+        cam_expect(s, 0.3f32, 0.2f32, 0u32, cam_none)
+    }
+}
+
+func test_cam_without_a_view_misses() {
+    var s: CamScene = cam_scene()
+    cam_square(s, 2u32, 2u32, false)
+    cam_mesh(s, 7u32, 2u32)
+    var none: [16]f32 = zero()
+    expect(cam_still(s) == none)
+    cam_expect(s, 0.0f32, 0.0f32, 0u32, cam_none)
+    cam_lens(s)
+    expect(project_camera(s.camera, s.registry, s.arena, 0u32, 9u32, false, 0.0f32, 0.0f32, 1.0f32, false) == none)
+    cam_expect(s, 0.0f32, 0.0f32, 0u32, cam_none)
+    cam_still(s)
+    cam_expect(s, 0.0f32, 0.0f32, 7u32, cam_none)
+    cam_expect(s, 1.5f32, 0.0f32, 0u32, cam_none)
+    cam_expect(s, 0.0f32 / 0.0f32, 0.0f32, 0u32, cam_none)
+}

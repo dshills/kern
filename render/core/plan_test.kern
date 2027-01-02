@@ -1,0 +1,198 @@
+// Tests of plan.kern. They use only the agreed Registry and Entry fields.
+module renderer
+import "std/math"
+
+// A scene under construction: raw records from byte 16 of an arena.
+struct PlScene { registry: Registry; arena: [1024]u8; used: usize }
+
+func pl_scene() -> PlScene {
+    var s: PlScene = zero()
+    s.used = 16usize
+    return s
+}
+
+func pl_word(s: edit[PlScene], x: u32) {
+    store_le[u32](s.arena, s.used, x)
+    s.used = s.used + 4usize
+}
+
+func pl_numbers(s: edit[PlScene], xs: view[]f64) {
+    for i in 0usize..len(xs) { pl_word(s, pl_bits(xs[i])) }
+}
+
+func pl_header(s: edit[PlScene], op: u32, id: u32, bytes: u32) -> usize {
+    at := s.used
+    pl_word(s, op)
+    pl_word(s, bytes)
+    pl_word(s, id)
+    pl_word(s, 0u32)
+    return at
+}
+
+// Starts a record with its own registry entry and returns the entry's index.
+func pl_define(s: edit[PlScene], op: u32, id: u32, bytes: u32) -> usize {
+    at := pl_header(s, op, id, bytes)
+    i := reg_insert(s.registry, id)
+    s.registry.entries[i].op = op
+    s.registry.entries[i].live = true
+    s.registry.entries[i].offset = at
+    s.registry.entries[i].revision = 100u32 + id
+    s.registry.count = i + 1usize
+    return i
+}
+
+func pl_group(s: edit[PlScene], id: u32, parent: u32) -> usize {
+    i := pl_define(s, 1u32, id, 20u32)
+    pl_word(s, parent)
+    return i
+}
+
+func pl_mesh(s: edit[PlScene], id: u32, parent: u32) -> usize {
+    i := pl_define(s, 4u32, id, 28u32)
+    pl_word(s, parent)
+    pl_word(s, 1u32)
+    pl_word(s, 2u32)
+    return i
+}
+
+func pl_place(s: edit[PlScene], i: usize, trs: view[]f64) {
+    id := s.registry.entries[i].id
+    at := pl_header(s, 6u32, id, 56u32)
+    s.registry.entries[i].transform = at
+    pl_numbers(s, trs)
+}
+
+func pl_light(s: edit[PlScene], op: u32, id: u32) {
+    bytes := 32u32
+    if op == 8u32 { bytes = 44u32 }
+    i := pl_define(s, op, id, bytes)
+    color := [1.0f64, 0.5f64, 0.0f64, 2.0f64]
+    pl_numbers(s, color)
+    down := [0.0f64, -1.0f64, 0.0f64]
+    if op == 8u32 { pl_numbers(s, down) }
+}
+
+// Geometry 1, whose header is all the planner reads, and material 2.
+func pl_assets(s: edit[PlScene]) {
+    g := pl_define(s, 2u32, 1u32, 24u32)
+    pl_word(s, 3u32)
+    pl_word(s, 3u32)
+    m := pl_define(s, 3u32, 2u32, 36u32)
+    finish := [0.25f64, 0.5f64, 0.75f64, 0.125f64, 1.0f64]
+    pl_numbers(s, finish)
+}
+
+func pl_same(output: view[]u8, at: usize, want: u32) { expect(load_le[u32](output, at) == want) }
+
+func pl_near(output: view[]u8, at: usize, want: f64) {
+    expect(math.abs(pl_f32(output, at) - want) < 0.000001f64)
+}
+
+func test_pl_codec_is_exact() {
+    bits := [0u32, 2147483648u32, 1u32, 8388607u32, 8388608u32, 1065353216u32, 1065353217u32, 1056964608u32, 3221225472u32, 1078530011u32, 2139095039u32, 4286578687u32, 2155872255u32]
+    for i in 0usize..13usize { expect(pl_bits(pl_value(bits[i])) == bits[i]) }
+    expect(pl_value(1065353216u32) == 1.0f64 && pl_value(3221225472u32) == -2.0f64)
+    expect(pl_bits(pl_pi) == 1078530011u32)
+    expect(!pl_fits(pl_value(2139095040u32)) && !pl_fits(pl_value(4290772992u32)))
+}
+
+func test_pl_hierarchy_instances_and_lights() {
+    var s: PlScene = pl_scene()
+    pl_assets(s)
+    pl_light(s, 7u32, 3u32)
+    pl_light(s, 7u32, 4u32)
+    pl_light(s, 8u32, 5u32)
+    // A quarter turn about +Y, then a mesh with a nonuniform scale inside it.
+    g := pl_group(s, 6u32, 0u32)
+    half := 0.7071067811865476f64
+    turn := [10.0f64, 0.0f64, 0.0f64, 0.0f64, half, 0.0f64, half, 1.0f64, 1.0f64, 1.0f64]
+    pl_place(s, g, turn)
+    m := pl_mesh(s, 7u32, 6u32)
+    stretch := [1.0f64, 2.0f64, 3.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 2.0f64, 1.0f64, 4.0f64]
+    pl_place(s, m, stretch)
+    dead := pl_mesh(s, 8u32, 0u32)
+    s.registry.entries[dead].live = false
+    n := pl_define(s, 5u32, 9u32, 160u32)
+    pl_word(s, 0u32)
+    pl_word(s, 1u32)
+    pl_word(s, 2u32)
+    pl_word(s, 2u32)
+    s.registry.entries[n].matrices = s.used
+    s.used = s.used + 128usize
+    environment := pl_define(s, 17u32, 10u32, 40u32)
+    s.used = s.used + 24usize
+
+    var work: Plan = zero()
+    var output: [640]u8 = zero()
+    for i in 0usize..640usize { output[i] = 171u8 }
+    expect(plan(s.registry, s.arena, work, output) == 0i32)
+
+    // The caller's header bytes and those after the last draw stay as they were.
+    for i in 0usize..32usize { expect(output[i] == 171u8) }
+    for i in 148usize..256usize { expect(output[i] == 171u8) }
+    for i in 576usize..640usize { expect(output[i] == 171u8) }
+    pl_near(output, 32usize, 4.0f64 / pl_pi)
+    pl_near(output, 36usize, 2.0f64 / pl_pi)
+    pl_same(output, 40usize, 0u32)
+    pl_near(output, 48usize, 1.0f64)
+    pl_near(output, 92usize, 2.0f64 / pl_pi)
+    for at in 14usize..23usize { pl_same(output, 4usize * at, 0u32) }
+    pl_same(output, 140usize, u32(s.registry.entries[environment].offset))
+    pl_same(output, 144usize, 2u32)
+
+    head := [7u32, 1u32, 16u32, 101u32, 1u32, 0u32, 107u32, 0u32]
+    for i in 0usize..8usize { pl_same(output, 256usize + 4usize * i, head[i]) }
+    // x goes to -z and z to x. Normals scale by the reciprocals, over the largest.
+    world := [0.0f64, 0.0f64, -2.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 4.0f64, 0.0f64, 0.0f64, 0.0f64, 13.0f64, 2.0f64, -1.0f64, 1.0f64]
+    for i in 0usize..16usize { pl_near(output, 288usize + 4usize * i, world[i]) }
+    normal := [0.0f64, 0.0f64, -0.5f64, 0.0f64, 1.0f64, 0.0f64, 0.25f64, 0.0f64, 0.0f64]
+    for i in 0usize..9usize { pl_near(output, 352usize + 4usize * i, normal[i]) }
+    finish := [0.25f64, 0.5f64, 0.75f64, 1.0f64, 0.125f64, 0.0f64, 0.0f64]
+    for i in 0usize..7usize { pl_near(output, 388usize + 4usize * i, finish[i]) }
+
+    pl_same(output, 416usize, 9u32)
+    pl_same(output, 432usize, 2u32)
+    pl_same(output, 436usize, u32(s.registry.entries[n].matrices))
+    for i in 0usize..16usize {
+        want := 0.0f64
+        if i % 5usize == 0usize { want = 1.0f64 }
+        pl_near(output, 448usize + 4usize * i, want)
+    }
+}
+
+// Plans s, which must fail with code and leave the output as it was.
+func pl_rejects(s: view[PlScene], size: usize, code: i32) {
+    var work: Plan = zero()
+    var output: [416]u8 = zero()
+    expect(plan(s.registry, s.arena, work, output[0usize:size]) == code)
+    for i in 0usize..416usize { expect(output[i] == 0u8) }
+}
+
+func test_pl_failures_write_nothing() {
+    var s: PlScene = pl_scene()
+    pl_assets(s)
+    pl_light(s, 7u32, 3u32)
+    m := pl_mesh(s, 4u32, 0u32)
+    pl_rejects(s, 415usize, pl_capacity)
+    pl_rejects(s, 0usize, pl_capacity)
+    at := s.registry.entries[m].offset
+    s.registry.entries[m].offset = 1000usize
+    pl_rejects(s, 416usize, pl_invalid)
+    s.registry.entries[m].offset = at
+    store_le[u32](s.arena, at + 16usize, 4u32)  // Its own parent.
+    pl_rejects(s, 416usize, pl_invalid)
+    store_le[u32](s.arena, at + 16usize, 0u32)
+    store_le[u32](s.arena, at + 20usize, 2u32)  // A material as geometry.
+    pl_rejects(s, 416usize, pl_invalid)
+    store_le[u32](s.arena, at + 20usize, 1u32)
+    s.registry.entries[1usize].live = false
+    pl_rejects(s, 416usize, pl_invalid)
+    s.registry.entries[1usize].live = true
+    s.registry.entries[1usize].op = 16u32
+    pl_rejects(s, 416usize, pl_unsupported)
+    s.registry.entries[1usize].op = 3u32
+    for id in 5u32..9u32 { pl_light(s, 8u32, id) }
+    pl_rejects(s, 415usize, pl_capacity)  // Four suns are fine.
+    pl_light(s, 8u32, 9u32)
+    pl_rejects(s, 416usize, pl_suns)
+}

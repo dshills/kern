@@ -1,0 +1,408 @@
+// Camera projection, orbit and ray picks over the retained scene. Follows
+// orbit.mjs, frame.mjs and pick.mjs in examples/web-graphics/direct: inclusive
+// clip planes, front faces only, then the nearest hit, the lowest ID and the
+// lowest instance. Arithmetic is f64. Nothing here allocates.
+module renderer
+import "std/linalg"
+import "std/math"
+
+const cam_none: u32 = 4294967295u32  // the instance of a miss or an ordinary mesh
+const cam_pole: f64 = 0.000001f64  // radians kept between the eye and the vertical axis
+// An eye on its target has no direction, and the scene input must fit in f32.
+const cam_nearest: f64 = 0.000001f64
+const cam_farthest: f64 = 1000000000000000000000000000000.0f64
+const cam_two_24: f64 = 16777216.0f64
+const cam_two_52: f64 = 4503599627370496.0f64
+const cam_infinity: f64 = 1.0f64 / 0.0f64
+
+// A zeroed Camera is ready for project_camera. eye and target are what the
+// application and the packet read. position is the same eye before rounding,
+// so that a long drag does not drift.
+struct Camera {
+    eye: [3]f32
+    target: [3]f32
+    position: [3]f64
+    home: [3]f64
+    fov: f64
+    near: f64
+    far: f64
+    aspect: f64
+    id: u32
+    revision: u32
+    ready: bool
+}
+
+// A miss has id 0. Only an instanced mesh has an instance below 0xffffffff.
+struct Hit { id: u32; instance: u32 }
+
+// The ray in the world, with its limits along the camera axis.
+struct CamRay {
+    eye: [3]f64
+    toward: [3]f64
+    cosine: f64
+    near: f64
+    far: f64
+    moved: f64
+    from: f64
+    to: f64
+}
+
+// The ray in the space of one object.
+struct CamLocal { origin: [3]f64; direction: [3]f64 }
+struct CamBox { low: [3]f64; high: [3]f64 }
+
+func cam_word(arena: view[]u8, at: usize) -> u32 { return load_le[u32](arena, at) }
+func cam_number(arena: view[]u8, at: usize) -> f64 { return f64(reg_f32(arena, at)) }
+func cam_vector(arena: view[]u8, at: usize) -> [3]f64 {
+    return [cam_number(arena, at), cam_number(arena, at + 4usize), cam_number(arena, at + 8usize)]
+}
+
+func cam_dot(a: [3]f64, b: [3]f64) -> f64 {
+    return a[0usize] * b[0usize] + a[1usize] * b[1usize] + a[2usize] * b[2usize]
+}
+func cam_cross(a: [3]f64, b: [3]f64) -> [3]f64 {
+    return [a[1usize] * b[2usize] - a[2usize] * b[1usize], a[2usize] * b[0usize] - a[0usize] * b[2usize], a[0usize] * b[1usize] - a[1usize] * b[0usize]]
+}
+func cam_minus(a: [3]f64, b: [3]f64) -> [3]f64 {
+    return [a[0usize] - b[0usize], a[1usize] - b[1usize], a[2usize] - b[2usize]]
+}
+func cam_unit(v: [3]f64) -> [3]f64 {
+    var length: f64 = sqrt(cam_dot(v, v))
+    if length == 0.0f64 { length = 1.0f64 }
+    return [v[0usize] / length, v[1usize] / length, v[2usize] / length]
+}
+func cam_narrow(v: [3]f64) -> [3]f32 { return [f32(v[0usize]), f32(v[1usize]), f32(v[2usize])] }
+func cam_wide(v: [3]f32) -> [3]f64 { return [f64(v[0usize]), f64(v[1usize]), f64(v[2usize])] }
+
+// Turns an eye around its target and scales the distance between them. Theta
+// grows around +Y, phi grows from the pole above the target. Returns the same
+// eye if nothing moves, so that an untouched camera stays exact.
+func cam_orbit(eye: [3]f64, target: [3]f64, theta: f64, phi: f64, scale: f64) -> [3]f64 {
+    d := cam_minus(eye, target)
+    distance := sqrt(cam_dot(d, d))
+    polar := linalg.atan2_f64(sqrt(d[0usize] * d[0usize] + d[2usize] * d[2usize]), d[1usize])
+    radius := math.clamp(distance * scale, cam_nearest, cam_farthest)
+    tilt := math.clamp(polar + phi, cam_pole, math.pi - cam_pole)
+    if theta == 0.0f64 && radius == distance && tilt == polar { return eye }
+    turn := linalg.sin_cos(linalg.atan2_f64(d[0usize], d[2usize]) + theta)
+    lean := linalg.sin_cos(tilt)
+    across := radius * lean.sin
+    return [target[0usize] + across * turn.sin, target[1usize] + radius * lean.cos, target[2usize] + across * turn.cos]
+}
+
+// The index of the live op 9 record, or registry.count.
+func cam_find(registry: view[Registry]) -> usize {
+    for i in 0usize..registry.count {
+        if registry.entries[i].live && registry.entries[i].op == 9u32 { return i }
+    }
+    return registry.count
+}
+
+// Moves the orbit by this frame's input and returns the column-major
+// view-projection matrix. yaw and pitch are radians added to orbit.mjs's
+// theta and phi: positive yaw turns the eye around +Y, positive pitch lowers
+// it. zoom multiplies the distance. Nonfinite input counts as no input.
+//
+// reset returns to the scene's camera. So does a new revision of the camera
+// record, even with unchanged values. Both drop the input they arrive with,
+// which was aimed at the view they replace.
+//
+// Without a camera or a viewport, or if the matrix exceeds f32, the matrix is
+// all zeros and picks miss.
+func project_camera(camera: edit[Camera], registry: view[Registry], arena: view[]u8, width: u32, height: u32, gl: bool, yaw: f32, pitch: f32, zoom: f32, reset: bool) -> [16]f32 {
+    var matrix: [16]f32 = zero()
+    camera.ready = false
+    at := cam_find(registry)
+    if at >= registry.count { return matrix }
+    entry := registry.entries[at]
+    if camera.id != entry.id || camera.revision != entry.revision {
+        target := cam_vector(arena, entry.offset + 28usize)
+        camera.target = cam_narrow(target)
+        camera.home = cam_orbit(cam_vector(arena, entry.offset + 16usize), target, 0.0f64, 0.0f64, 1.0f64)
+        camera.position = camera.home
+        camera.fov = cam_number(arena, entry.offset + 40usize)
+        camera.near = cam_number(arena, entry.offset + 44usize)
+        camera.far = cam_number(arena, entry.offset + 48usize)
+        camera.id = entry.id
+        camera.revision = entry.revision
+    } else if reset {
+        camera.position = camera.home
+    } else {
+        var theta: f64 = f64(yaw)
+        var phi: f64 = f64(pitch)
+        var scale: f64 = f64(zoom)
+        if !math.is_finite(theta) { theta = 0.0f64 }
+        if !math.is_finite(phi) { phi = 0.0f64 }
+        if !math.is_finite(scale) { scale = 1.0f64 }
+        camera.position = cam_orbit(camera.position, cam_wide(camera.target), theta, phi, scale)
+    }
+    eye := camera.position
+    camera.eye = cam_narrow(eye)
+    if width == 0u32 || height == 0u32 { return matrix }
+    camera.aspect = f64(width) / f64(height)
+
+    z := cam_unit(cam_minus(eye, cam_wide(camera.target)))
+    x := cam_unit([z[2usize], 0.0f64, -z[0usize]])
+    y := cam_cross(z, x)
+    half := linalg.sin_cos(camera.fov / 2.0f64)
+    up := half.cos / half.sin
+    across := up / camera.aspect
+    // WebGL clips depth to [-1, 1] and WebGPU to [0, 1].
+    var lift: f64 = 0.0f64
+    var twice: f64 = 1.0f64
+    if gl {
+        lift = camera.near
+        twice = 2.0f64
+    }
+    span := camera.near - camera.far
+    depth := (camera.far + lift) / span
+    shift := twice * camera.near * camera.far / span
+    // Rows of the view matrix, and the projection applied to each column.
+    offset := [-cam_dot(x, eye), -cam_dot(y, eye), -cam_dot(z, eye)]
+    for c in 0usize..4usize {
+        var column: [3]f64 = offset
+        var w: f64 = 1.0f64
+        if c < 3usize {
+            column = [x[c], y[c], z[c]]
+            w = 0.0f64
+        }
+        matrix[4usize * c] = f32(across * column[0usize])
+        matrix[4usize * c + 1usize] = f32(up * column[1usize])
+        matrix[4usize * c + 2usize] = f32(depth * column[2usize] + shift * w)
+        matrix[4usize * c + 3usize] = f32(-column[2usize])
+    }
+    for value in matrix {
+        if !math.is_finite_f32(value) { return zero() }
+    }
+    camera.ready = true
+    return matrix
+}
+
+func cam_ray(camera: view[Camera], x: f64, y: f64) -> CamRay {
+    eye := camera.position
+    back := cam_unit(cam_minus(eye, cam_wide(camera.target)))
+    right := cam_unit([back[2usize], 0.0f64, -back[0usize]])
+    up := cam_cross(back, right)
+    half := linalg.sin_cos(camera.fov / 2.0f64)
+    h := half.sin / half.cos
+    dx := x * h * camera.aspect
+    dy := y * h
+    var toward: [3]f64 = zero()
+    for i in 0usize..3usize { toward[i] = right[i] * dx + up[i] * dy - back[i] }
+    toward = cam_unit(toward)
+    // Clip planes measure axial depth, hits measure distance along the ray.
+    cosine := -cam_dot(toward, back)
+    // These limits are a little loose, since rounding them would lose hits
+    // exactly on a plane. Keep them strict when a single f32 step at the plane
+    // is comparable to the error from subtracting the eye position.
+    moved := sqrt(cam_dot(eye, eye))
+    floor := 8.0f64 * moved / cam_two_52
+    var from: f64 = camera.near / cosine
+    var to: f64 = camera.far / cosine
+    if floor < camera.near / (2.0f64 * cam_two_24) { from = camera.near * (1.0f64 - 1.0f64 / cam_two_24) / cosine }
+    if floor < camera.far / (2.0f64 * cam_two_24) { to = camera.far * (1.0f64 + 1.0f64 / cam_two_24) / cosine }
+    return CamRay {
+        eye: eye,
+        toward: toward,
+        cosine: cosine,
+        near: camera.near,
+        far: camera.far,
+        moved: moved,
+        from: from,
+        to: to,
+    }
+}
+
+// Forgive the f64 roundoff of a hit, but no more than half an f32 step.
+func cam_clipped(ray: view[CamRay], distance: f64) -> bool {
+    if !(distance >= ray.from && distance <= ray.to) { return true }
+    depth := distance * ray.cosine
+    roundoff := 8.0f64 * (ray.moved + distance) / cam_two_52
+    return ray.near - depth > math.min(roundoff, ray.near / (2.0f64 * cam_two_24)) || depth - ray.far > math.min(roundoff, ray.far / (2.0f64 * cam_two_24))
+}
+
+// Moves the ray into the space of an affine matrix. None if it is singular.
+func cam_local(m: view[[16]f64], ray: view[CamRay]) -> Option[CamLocal] {
+    a := [m[0usize], m[1usize], m[2usize]]
+    b := [m[4usize], m[5usize], m[6usize]]
+    c := [m[8usize], m[9usize], m[10usize]]
+    // The rows of the inverse, times the determinant.
+    bc := cam_cross(b, c)
+    ca := cam_cross(c, a)
+    ab := cam_cross(a, b)
+    det := cam_dot(a, bc)
+    if det == 0.0f64 { return None }
+    away := cam_minus(ray.eye, [m[12usize], m[13usize], m[14usize]])
+    origin := [cam_dot(bc, away) / det, cam_dot(ca, away) / det, cam_dot(ab, away) / det]
+    d := [cam_dot(bc, ray.toward) / det, cam_dot(ca, ray.toward) / det, cam_dot(ab, ray.toward) / det]
+    if !(cam_dot(d, d) > 0.0f64) { return None }
+    return Some(CamLocal { origin: origin, direction: cam_unit(d) })
+}
+
+func cam_meets(box: view[CamBox], ray: view[CamLocal]) -> bool {
+    var enter: f64 = 0.0f64
+    var leave: f64 = cam_infinity
+    for k in 0usize..3usize {
+        scale := 1.0f64 / ray.direction[k]
+        a := (box.low[k] - ray.origin[k]) * scale
+        b := (box.high[k] - ray.origin[k]) * scale
+        var first: f64 = a
+        var last: f64 = b
+        if scale < 0.0f64 {
+            first = b
+            last = a
+        }
+        // A ray within a face gives NaN, which must not narrow the interval.
+        if first > enter { enter = first }
+        if last < leave { leave = last }
+    }
+    return enter <= leave
+}
+
+// The bytes from one vertex to the next.
+func cam_stride(op: u32) -> usize {
+    if op == 14u32 { return 48usize }
+    if op == 13u32 { return 32usize }
+    return 24usize
+}
+
+func cam_bounds(arena: view[]u8, geometry: usize, stride: usize) -> CamBox {
+    var box: CamBox = CamBox {
+        low: [cam_infinity, cam_infinity, cam_infinity],
+        high: [-cam_infinity, -cam_infinity, -cam_infinity],
+    }
+    count := usize(cam_word(arena, geometry + 16usize))
+    for i in 0usize..count {
+        p := cam_vector(arena, geometry + 24usize + i * stride)
+        for k in 0usize..3usize {
+            if p[k] < box.low[k] { box.low[k] = p[k] }
+            if p[k] > box.high[k] { box.high[k] = p[k] }
+        }
+    }
+    return box
+}
+
+// The distance to the nearest visible front face, or infinity. This is the
+// watertight test of Woop, Benthin and Wald (JCGT 2013): adjacent triangles
+// evaluate a shared edge identically, so no ray slips between them.
+func cam_face(arena: view[]u8, geometry: usize, stride: usize, box: view[CamBox], m: view[[16]f64], ray: view[CamRay]) -> f64 {
+    var nearest: f64 = cam_infinity
+    var l: CamLocal = zero()
+    match cam_local(m, ray) {
+        Some(found) => { l = found }
+        None => { return nearest }
+    }
+    if !cam_meets(box, l) { return nearest }
+    // Shear along the longest axis of the ray. A swap preserves the winding.
+    lx := math.abs(l.direction[0usize])
+    ly := math.abs(l.direction[1usize])
+    lz := math.abs(l.direction[2usize])
+    var kz: usize = 2usize
+    if lx >= ly && lx >= lz {
+        kz = 0usize
+    } else if ly >= lz {
+        kz = 1usize
+    }
+    var kx: usize = (kz + 1usize) % 3usize
+    var ky: usize = (kz + 2usize) % 3usize
+    if l.direction[kz] < 0.0f64 {
+        swap := kx
+        kx = ky
+        ky = swap
+    }
+    sx := l.direction[kx] / l.direction[kz]
+    sy := l.direction[ky] / l.direction[kz]
+    sz := 1.0f64 / l.direction[kz]
+    vertices := geometry + 24usize
+    indices := vertices + usize(cam_word(arena, geometry + 16usize)) * stride
+    triangles := usize(cam_word(arena, geometry + 20usize)) / 3usize
+    for i in 0usize..triangles {
+        corner := indices + 12usize * i
+        a := cam_minus(cam_vector(arena, vertices + usize(cam_word(arena, corner)) * stride), l.origin)
+        b := cam_minus(cam_vector(arena, vertices + usize(cam_word(arena, corner + 4usize)) * stride), l.origin)
+        c := cam_minus(cam_vector(arena, vertices + usize(cam_word(arena, corner + 8usize)) * stride), l.origin)
+        ax := a[kx] - sx * a[kz]
+        ay := a[ky] - sy * a[kz]
+        bx := b[kx] - sx * b[kz]
+        by := b[ky] - sy * b[kz]
+        cx := c[kx] - sx * c[kz]
+        cy := c[ky] - sy * c[kz]
+        u := cx * by - cy * bx
+        v := ax * cy - ay * cx
+        w := bx * ay - by * ax
+        if u < 0.0f64 || v < 0.0f64 || w < 0.0f64 { continue }
+        det := u + v + w
+        if det == 0.0f64 { continue }
+        t := sz * (u * a[kz] + v * b[kz] + w * c[kz]) / det
+        if !(t >= 0.0f64) { continue }
+        // Nonuniform scales change lengths, so measure the hit in the world.
+        x := l.origin[0usize] + l.direction[0usize] * t
+        y := l.origin[1usize] + l.direction[1usize] * t
+        z := l.origin[2usize] + l.direction[2usize] * t
+        var d: [3]f64 = zero()
+        for k in 0usize..3usize { d[k] = m[k] * x + m[k + 4usize] * y + m[k + 8usize] * z + m[k + 12usize] - ray.eye[k] }
+        distance := sqrt(cam_dot(d, d))
+        if distance < nearest && !cam_clipped(ray, distance) { nearest = distance }
+    }
+    return nearest
+}
+
+// The world matrix of a node, times the instance matrix at an arena offset.
+// Offset 0 means the node has no instances.
+func cam_place(world: view[[16]f32], arena: view[]u8, at: usize) -> [16]f64 {
+    var matrix: [16]f64 = zero()
+    if at == 0usize {
+        for i in 0usize..16usize { matrix[i] = f64(world[i]) }
+        return matrix
+    }
+    for c in 0usize..4usize {
+        column := at + 16usize * c
+        v := cam_vector(arena, column)
+        w := cam_number(arena, column + 12usize)
+        for r in 0usize..4usize {
+            matrix[4usize * c + r] = f64(world[r]) * v[0usize] + f64(world[r + 4usize]) * v[1usize] + f64(world[r + 8usize]) * v[2usize] + f64(world[r + 12usize]) * w
+        }
+    }
+    return matrix
+}
+
+// x and y are normalized device coordinates with y up. The camera, registry,
+// arena and worlds must all be those of the frame on screen. Dead entries and
+// entries that are not meshes are passed over.
+func pick_camera(camera: view[Camera], registry: view[Registry], arena: view[]u8, scratch: view[Plan], x: f32, y: f32) -> Hit {
+    var result: Hit = Hit { id: 0u32, instance: cam_none }
+    if !camera.ready || !(math.abs_f32(x) <= 1.0f32 && math.abs_f32(y) <= 1.0f32) { return result }
+    ray := cam_ray(camera, f64(x), f64(y))
+    var nearest: f64 = cam_infinity
+    // Neighbours in the scene often share a mesh, so keep the last bounds.
+    var known: usize = registry.count
+    var box: CamBox = zero()
+    for i in 0usize..registry.count {
+        entry := registry.entries[i]
+        if !entry.live || (entry.op != 4u32 && entry.op != 5u32) { continue }
+        shape := find(registry, cam_word(arena, entry.offset + 20usize))
+        if shape >= registry.count { continue }
+        geometry := registry.entries[shape].offset
+        stride := cam_stride(registry.entries[shape].op)
+        if shape != known {
+            box = cam_bounds(arena, geometry, stride)
+            known = shape
+        }
+        var count: usize = 1usize
+        if entry.op == 5u32 { count = usize(cam_word(arena, entry.offset + 28usize)) }
+        for n in 0usize..count {
+            var at: usize = 0usize
+            if entry.op == 5u32 { at = entry.matrices + 64usize * n }
+            m := cam_place(scratch.worlds[i], arena, at)
+            distance := cam_face(arena, geometry, stride, box, m, ray)
+            // Instances ascend, so an equal distance never replaces a lower one.
+            if distance < nearest || (distance == nearest && distance < cam_infinity && entry.id < result.id) {
+                nearest = distance
+                result.id = entry.id
+                result.instance = cam_none
+                if entry.op == 5u32 { result.instance = u32(n) }
+            }
+        }
+    }
+    return result
+}

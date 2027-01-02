@@ -1,0 +1,68 @@
+module renderer
+
+struct Scratch {
+    camera: Camera
+    plans: Plan
+}
+
+extern "C" func scratch_bytes() -> u32 { return u32(size_of[Scratch]()) }
+
+func compose(r: view[Registry], arena: view[]u8, s: edit[Scratch], packet: edit[]u8, width: u32, height: u32, flags: u32, generation: u32, serial: u32, yaw: f32, pitch: f32, zoom: f32, reset: u32) -> i32 {
+    if width == 0u32 || height == 0u32 || generation == 0u32 || serial == 0u32 || (flags & 4294967290u32) != 0u32 { return -5i32 }
+    if len(packet) < 256usize { return -1i32 }
+    camera := s.camera
+    matrix := project_camera(camera, r, arena, width, height, (flags & 4u32) != 0u32, yaw, pitch, zoom, reset != 0u32)
+    if !camera.ready { return -6i32 }
+    status := plan(r, arena, s.plans, packet)
+    if status != 0i32 { return status }
+    size := 256u32 + load_le[u32](packet, 144usize) * 160u32
+    store_le[u32](packet, 0usize, 826692171u32)
+    store_le[u32](packet, 4usize, size)
+    store_le[u32](packet, 8usize, generation)
+    store_le[u32](packet, 12usize, serial)
+    store_le[u32](packet, 16usize, width)
+    store_le[u32](packet, 20usize, height)
+    store_le[u32](packet, 24usize, flags)
+    store_le[u32](packet, 28usize, pl_bits(1.0f64))
+    for i in 0usize..16usize { store_le[u32](packet, 148usize + 4usize*i, pl_bits(f64(matrix[i]))) }
+    for i in 0usize..3usize {
+        store_le[u32](packet, 212usize + 4usize*i, pl_bits(f64(camera.eye[i])))
+        store_le[u32](packet, 224usize + 4usize*i, pl_bits(f64(camera.target[i])))
+    }
+    for i in 0usize..5usize { store_le[u32](packet, 236usize + 4usize*i, 0u32) }
+    env := usize(load_le[u32](packet, 140usize))
+    if env != 0usize {
+        at := find(r, load_le[u32](arena, env + 8usize))
+        store_le[u32](packet, 236usize, r.entries[at].revision)
+    }
+    s.camera = camera
+    return i32(size)
+}
+
+contract { requires "initialized registry and arena, exclusive scratch and output, valid aligned disjoint ranges of the supplied sizes" }
+func frame_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], buffer: RawPtr[u8], length: u32, width: u32, height: u32, flags: u32, generation: u32, serial: u32, yaw: f32, pitch: f32, zoom: f32, reset: u32) -> i32 {
+    unsafe {
+        with s := ptr_edit(scratch) {
+            with packet := ptr_edit_seq(buffer, usize(length)) {
+                return compose(ptr_view(state), ptr_view_seq(arena, usize(capacity)), s, packet, width, height, flags, generation, serial, yaw, pitch, zoom, reset)
+            }
+        }
+    }
+}
+
+extern "C" func prepare_frame(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], buffer: RawPtr[u8], length: u32, width: u32, height: u32, flags: u32, generation: u32, serial: u32, yaw: f32, pitch: f32, zoom: f32, reset: u32) -> i32 {
+    return frame_at(state, arena, capacity, scratch, buffer, length, width, height, flags, generation, serial, yaw, pitch, zoom, reset)
+}
+
+contract { requires "aligned registry, arena and scratch remain unchanged since a successful prepare_frame" }
+func pick_at(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], x: f32, y: f32) -> u64 {
+    unsafe {
+        s := ptr_view(scratch)
+        hit := pick_camera(s.camera, ptr_view(state), ptr_view_seq(arena, usize(capacity)), s.plans, x, y)
+        return (u64(hit.instance) << 32u32) | u64(hit.id)
+    }
+}
+
+extern "C" func render_pick(state: RawPtr[Registry], arena: RawPtr[u8], capacity: u32, scratch: RawPtr[Scratch], x: f32, y: f32) -> u64 {
+    return pick_at(state, arena, capacity, scratch, x, y)
+}
