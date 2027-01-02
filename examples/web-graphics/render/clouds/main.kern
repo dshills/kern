@@ -1,0 +1,131 @@
+// Layered cloud policy: three decks over a curved Earth and the seamless
+// noise they share. Layers 0, 1, 2 are cumulus, altocumulus and cirrus.
+// Every export is pure and takes numbers only. Lengths are metres.
+module clouds
+import "std/math"
+
+const size: u32 = 256u32
+
+func hash(x: u32, y: u32, seed: u32) -> f64 {
+    h := wrapping_add(wrapping_mul(x, 374761393u32), wrapping_mul(y, 668265263u32))
+    h = wrapping_add(h, wrapping_mul(seed, 2246822519u32))
+    h = wrapping_mul(h ^ (h >> 13u32), 1274126177u32)
+    h = h ^ (h >> 16u32)
+    return f64(h % 65536u32) / 65535.0f64
+}
+
+func ease(t: f64) -> f64 { return t * t * (3.0f64 - 2.0f64 * t) }
+
+// Value noise on a lattice of fx by fy cells that wraps at the texture edge.
+func value(u: f64, v: f64, fx: u32, fy: u32, seed: u32) -> f64 {
+    x := u * f64(fx)
+    y := v * f64(fy)
+    i := u32(math.floor(x))
+    j := u32(math.floor(y))
+    a := ease(x - f64(i))
+    b := ease(y - f64(j))
+    i0 := i % fx
+    j0 := j % fy
+    i1 := (i + 1u32) % fx
+    j1 := (j + 1u32) % fy
+    low := math.lerp(hash(i0, j0, seed), hash(i1, j0, seed), a)
+    high := math.lerp(hash(i0, j1, seed), hash(i1, j1, seed), a)
+    return math.lerp(low, high, b)
+}
+
+func fractal(u: f64, v: f64, fx: u32, fy: u32, octaves: u32, seed: u32, billow: bool) -> f64 {
+    sum := 0.0f64
+    total := 0.0f64
+    gain := 1.0f64
+    sx := fx
+    sy := fy
+    for octave in 0u32..octaves {
+        n := value(u, v, sx, sy, seed + octave)
+        if billow { n = math.abs(2.0f64 * n - 1.0f64) }
+        sum = sum + gain * n
+        total = total + gain
+        gain = gain * 0.52f64
+        sx = sx * 2u32
+        sy = sy * 2u32
+    }
+    return sum / total
+}
+
+extern "C" func cloud_noise_size() -> u32 { return size }
+
+// A texel of the tiling noise. Channel 0 shapes cumulus, 1 erodes edges,
+// 2 is the weather that clears gaps and 3 is drawn-out cirrus.
+extern "C" func cloud_noise(x: u32, y: u32, channel: u32) -> f64 {
+    u := f64(x % size) / f64(size)
+    v := f64(y % size) / f64(size)
+    n := 0.0f64
+    if channel == 0u32 {
+        // Inverted creases make round heads; the stretch separates them.
+        heads := 1.0f64 - fractal(u, v, 8u32, 8u32, 3u32, 23u32, true)
+        body := fractal(u, v, 4u32, 4u32, 4u32, 11u32, false)
+        n = 0.5f64 + (0.65f64 * body + 0.35f64 * heads - 0.56f64) * 1.9f64
+    } else if channel == 1u32 {
+        n = fractal(u, v, 16u32, 16u32, 4u32, 37u32, true) * 1.6f64
+    } else if channel == 2u32 {
+        n = fractal(u, v, 3u32, 3u32, 3u32, 53u32, false)
+    } else {
+        warp := fractal(u, v, 4u32, 4u32, 3u32, 71u32, false) * 0.16f64
+        n = fractal(u + warp, v + warp, 3u32, 24u32, 4u32, 89u32, false)
+    }
+    return math.clamp(n, 0.0f64, 1.0f64)
+}
+
+// Property: 0 altitude, 1 thickness, 2 noise tile, 3 density threshold,
+// 4 edge softness, 5 extinction, 6 greatest opacity, 7 wind x and 8 wind z
+// in metres a second.
+extern "C" func cloud_layer(layer: u32, property: u32) -> f64 {
+    if layer == 0u32 {
+        if property == 0u32 { return 1700.0f64 }
+        if property == 1u32 { return 650.0f64 }
+        if property == 2u32 { return 10000.0f64 }
+        if property == 3u32 { return 0.565f64 }
+        if property == 4u32 { return 0.11f64 }
+        if property == 5u32 { return 3.2f64 }
+        if property == 6u32 { return 0.94f64 }
+        if property == 7u32 { return 11.0f64 }
+        return 4.0f64
+    }
+    if layer == 1u32 {
+        if property == 0u32 { return 4200.0f64 }
+        if property == 1u32 { return 300.0f64 }
+        if property == 2u32 { return 8500.0f64 }
+        if property == 3u32 { return 0.595f64 }
+        if property == 4u32 { return 0.16f64 }
+        if property == 5u32 { return 1.6f64 }
+        if property == 6u32 { return 0.62f64 }
+        if property == 7u32 { return 17.0f64 }
+        return 3.0f64
+    }
+    if property == 0u32 { return 8500.0f64 }
+    if property == 1u32 { return 200.0f64 }
+    if property == 2u32 { return 38000.0f64 }
+    if property == 3u32 { return 0.5f64 }
+    if property == 4u32 { return 0.32f64 }
+    if property == 5u32 { return 0.7f64 }
+    if property == 6u32 { return 0.48f64 }
+    if property == 7u32 { return 28.0f64 }
+    return -6.0f64
+}
+
+// Sunlight at cloud height for a sun of upward cosine sun_y: white when
+// high, amber when low and gone once set. Channels are red, green, blue.
+extern "C" func cloud_sunlight(sun_y: f64, channel: u32) -> f64 {
+    day := ease(math.clamp((sun_y + 0.06f64) / 0.14f64, 0.0f64, 1.0f64))
+    high := ease(math.clamp(sun_y / 0.55f64, 0.0f64, 1.0f64))
+    low := 1.08f64
+    noon := 1.0f64
+    if channel == 1u32 {
+        low = 0.68f64
+        noon = 0.96f64
+    }
+    if channel == 2u32 {
+        low = 0.40f64
+        noon = 0.9f64
+    }
+    return day * math.lerp(low, noon, high)
+}

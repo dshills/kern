@@ -1,0 +1,58 @@
+// Density policy for volumetric light over Des Moines: haze that thins with
+// altitude, and extra mist over the river. Coordinates are metres east (x) and
+// south (z) as in ../../des-moines/main.kern. Every export is pure.
+module volume
+import "std/math"
+
+// The promenade walls of bankLine in ../../des-moines/main.kern: east
+// coordinates every 50 m from z = -750. The last span continues south.
+func bank(side: u32, index: usize) -> f64 {
+    west := [122.0f64, 101.0f64, 81.0f64, 65.0f64, 58.0f64, 60.0f64, 60.0f64, 72.0f64, 83.0f64, 98.0f64, 106.0f64, 115.0f64, 127.0f64, 140.0f64, 150.0f64, 159.0f64, 173.0f64, 190.0f64, 205.0f64, 218.0f64, 231.0f64, 243.0f64, 256.0f64, 269.0f64, 282.0f64, 295.0f64, 308.0f64]
+    east := [257.0f64, 237.0f64, 220.0f64, 203.0f64, 185.0f64, 183.0f64, 184.0f64, 191.0f64, 203.0f64, 216.0f64, 229.0f64, 242.0f64, 251.0f64, 263.0f64, 278.0f64, 292.0f64, 309.0f64, 328.0f64, 341.0f64, 355.0f64, 368.0f64, 381.0f64, 394.0f64, 406.0f64, 419.0f64, 432.0f64, 453.0f64]
+    if side == 0u32 { return west[index] }
+    return east[index]
+}
+
+// 0 at and below a, 1 at and above b, with level ends.
+func smooth(a: f64, b: f64, v: f64) -> f64 {
+    t := math.clamp((v - a) / (b - a), 0.0f64, 1.0f64)
+    return t * t * (3.0f64 - 2.0f64 * t)
+}
+
+// A level-ended wave of period 1 in [0, 1], for t >= 0.
+func drift(t: f64) -> f64 {
+    u := t - f64(u32(t))
+    return smooth(0.0f64, 1.0f64, math.abs(2.0f64 * u - 1.0f64))
+}
+
+// Normalized extra mist, 0 to 1. It fills the channel, spills about 90 m over
+// the banks, gathers in patches and thickens at the Center Street Dam. It
+// fades out before z = -640 and 640, so a clamped lookup stays clear.
+extern "C" func volume_river_density(x: f64, z: f64) -> f64 {
+    if !(x >= -1536.0f64 && x <= 512.0f64) { return 0.0f64 }
+    if !(z > -640.0f64 && z < 640.0f64) { return 0.0f64 }
+    k := (z + 750.0f64) / 50.0f64
+    i := usize(k)
+    if i > 25usize { i = 25usize }
+    u := k - f64(i)
+    west := bank(0u32, i) + (bank(0u32, i + 1usize) - bank(0u32, i)) * u
+    east := bank(1u32, i) + (bank(1u32, i + 1usize) - bank(1u32, i)) * u
+    // East-west distance outside the walls. The river runs within 20 degrees
+    // of north, so this is close to the perpendicular distance.
+    outside := math.max(0.0f64, math.max(west - x, x - east))
+    across := 1.0f64 - smooth(0.0f64, 90.0f64, outside)
+    patch := 0.62f64 + 0.23f64 * drift((z + 640.0f64) / 310.0f64 + (x + 1536.0f64) / 830.0f64)
+    spray := 0.15f64 * (1.0f64 - smooth(20.0f64, 110.0f64, math.abs(z + 450.0f64)))
+    ends := smooth(0.0f64, 64.0f64, 640.0f64 - math.abs(z))
+    return math.clamp(across * (patch + spray) * ends, 0.0f64, 1.0f64)
+}
+
+// Scale height in metres above river datum: density ~ exp(-y / falloff).
+extern "C" func volume_falloff() -> f64 { return 48.0f64 }
+
+// Extinction per metre of the haze at river datum.
+extern "C" func volume_extinction() -> f64 { return 0.00022f64 }
+
+// Extra mist over the river, as a multiple of the haze:
+// extinction * exp(-y / falloff) * (1 + river_gain * density).
+extern "C" func volume_river_gain() -> f64 { return 3.0f64 }
