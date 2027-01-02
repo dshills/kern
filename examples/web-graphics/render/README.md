@@ -1,7 +1,7 @@
 # Kern Render
 
-Three independent Kern libraries drive surface finishes, atmospheric scattering
-and directional shadows. Each compiles to wasm32. Kern computes the data and
+Kern libraries drive surface finishes, atmospheric scattering, directional
+shadows and local illumination. Each compiles to wasm32. Kern computes the data and
 parameters, Three.js r188 builds the GPU shaders from TSL, and the existing
 host selects WebGPU or WebGL 2. No external textures or service are required
 beyond the assets already embedded by the Des Moines build.
@@ -16,6 +16,7 @@ repository root. Open `dist/des-moines/index.html` and append a query.
 | `?render=materials&t=23` | The masonry, glass and metal on 801 Grand |
 | `?render=atmosphere&t=4` | Color and contrast from the foreground to the skyline |
 | `?render=lighting&t=16.5` | Ground contact and shadow edges on Grand Avenue |
+| `?render=illumination&t=16.5` | Local reflections and indirect light on the street |
 | `?render=all&t=43` | Combined effects and the reflected view |
 | `?render=classic` | Original rendering, still the default |
 
@@ -29,7 +30,7 @@ Register `kernModules(kern, outputDirectory)` from [build.mjs](build.mjs) in
 esbuild's plugins. Use an absolute compiler path and an existing output
 directory. Each imported project writes a wasm file named for its directory,
 so use distinct directory names. The bundle embeds the bytes. See the
-[Des Moines adapter](../des-moines/render-modes.mjs) for the three calls.
+[Des Moines adapter](../des-moines/render-modes.mjs) for the complete setup.
 
 ```js
 import bytes from '../render/materials/kern.mod';
@@ -61,6 +62,33 @@ const finish = surface(maps, kind, uvMetres, tangentWorld, bitangentWorld);
   main camera share each frame's maps. This relies on r188's CSM and shadow
   node internals. Recheck the reflection and layer tests before upgrading
   Three.js. Multiply linear color by the contact occlusion scalar before bloom.
+
+## Local illumination
+
+The [Des Moines adapter](../des-moines/render-modes.mjs) rasterizes the
+highest surveyed roof at each of 160 × 96 locations, 12 metres apart.
+It matches roof corners to the wall palette using survey coordinates.
+The resulting field is a row-major array of tuples with linear colors
+`[roof elevation in metres, red, green, blue]`, with zero height for empty
+space. Supply your own field to [bakeVolume](illumination/index.mjs) for
+another static city. The first sample sits at `(x0, z0)`.
+
+- [Probes](probes/main.kern) trace eight horizontal directions per location.
+- [Irradiance](irradiance/main.kern) integrates sky visibility and one
+  diffuse wall bounce for vertical surfaces. The adapter fades this out
+  above the street and preserves direct sunlight.
+- [Reflections](reflections/main.kern) estimate the color of a facing wall
+  under the evening sun, including a two-direction test for shade.
+  The shader projects the reflection ray to the sampled distance and
+  blends back to the existing view when the ray clears the roof.
+
+One RGBA8 3D texture (about 1.05 MiB) holds both bands. Hardware filtering
+blends adjacent locations and angles. The extra slice in each band repeats
+the first direction across the seam. The building material owns the texture
+and releases it on disposal. Rebuild for changes to the buildings or sun.
+The reflection model uses fixed Des Moines sunset parameters. The grid
+cannot resolve narrow alleys, moving vehicles, interior detail or multiple
+bounces. Outside downtown the original lighting takes over.
 
 ## Verify
 

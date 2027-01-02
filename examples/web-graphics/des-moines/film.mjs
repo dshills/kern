@@ -916,7 +916,7 @@ function city(view, ortho, infrared, grain, sky, facades, closeup, photo, ground
   const order = varying(referenceAttribute('instanceMatrix', 'mat4').element(0).w, 'vTreeIndex');
   return {
     trees: {bark, crown: pigmented(crown.clone(), order.setInterpolation('flat'))},
-    surfaces: {buildings: mat, copper, glass: gloss},
+    surfaces: {buildings: mat, copper, glass: gloss, geometry: buildings.geometry, colors},
   };
 }
 
@@ -1965,6 +1965,7 @@ async function start() {
     const {frameCalls, drawCalls, triangles} = renderer.info.render;
     return {
       renderMode,
+      probes: surfaces.probes,
       cull: !!forest,
       lod: !!forest?.lod,
       backend,

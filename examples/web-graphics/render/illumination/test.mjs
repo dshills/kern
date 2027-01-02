@@ -36,3 +36,23 @@ test('probe volume separates cells and wraps azimuth within each band', () => {
     assert.deepEqual(bytes.slice(offset, offset + 8), bytes.slice(offset + 64, offset + 72));
   }
 });
+
+test('survey roof field covers the downtown towers and leaves open space between buildings', async () => {
+  const {readFileSync} = await import('node:fs');
+  const {gunzipSync} = await import('node:zlib');
+  const {BufferAttribute, InterleavedBuffer, InterleavedBufferAttribute} = await import('three/webgpu');
+  const raw = gunzipSync(readFileSync(new URL('../../des-moines/survey.gz', import.meta.url)));
+  const start = 8 + raw.readUInt32LE(0) * 6 + raw.readUInt32LE(4) * 4;
+  const vertices = raw.readUInt32LE(start), indices = raw.readUInt32LE(start + 4);
+  const at = raw.byteOffset + start + 8;
+  const data = Float32Array.from(new Int16Array(raw.buffer, at, vertices * 6), x => x / 10);
+  const geometry = new BufferGeometry();
+  geometry.setAttribute('position', new InterleavedBufferAttribute(new InterleavedBuffer(data, 6), 3, 0));
+  geometry.setIndex(new BufferAttribute(new Uint32Array(raw.buffer, at + vertices * 12, indices), 1));
+  const grid = {nx: 160, nz: 96, step: 12, x0: -1536, z0: -624};
+  const field = roofField(grid, geometry, () => [1, 1, 1]);
+  const heights = field.filter((_, i) => i % 4 === 0);
+  assert.ok(Math.max(...heights) > 120);
+  assert.ok(heights.filter(h => h > 0).length > 1000);
+  assert.ok(heights.filter(h => h === 0).length > 1000);
+});
