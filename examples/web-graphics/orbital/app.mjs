@@ -1,3 +1,4 @@
+import {displayPolicy} from '../render/display.mjs';
 import {mountScene,decode} from '../scene-host.mjs';
 import {finishes} from './materials.mjs';
 import {plot} from './plot.mjs';
@@ -87,10 +88,12 @@ function controls(){
   return {cmd:commands.shift()||0,jet};
 }
 
+const params = new URLSearchParams(location.search);
 const host=mountScene($('space'),decode(SCENE_BYTES),{
+  display: displayPolicy(params),
   createExtension:openProjector,
   profile:'ORB1',target:SCENE_TARGET,orbit:{enabled:false},
-  mode:new URLSearchParams(location.search).get('renderer')||'auto',
+  mode:params.get('renderer')||'auto',
   onStatus({backend}){text('backend',backend+' · '+SCENE_TARGET)},
   configureRenderer(r){r.shadowMap.enabled=true},
   measure: TESTING ? window.orbitalMeasure : null,

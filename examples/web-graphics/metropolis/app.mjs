@@ -1,3 +1,4 @@
+import {displayPolicy} from '../render/display.mjs';
 import {paint} from './materials.mjs';
 import {mountScene,decode} from '../scene-host.mjs';
 import {createCulling} from './culling.mjs';
@@ -120,6 +121,7 @@ function reset() {
   sent.length = timings.length = 0;
   paused = matchMedia('(prefers-reduced-motion: reduce)').matches || params.get('paused')==='1';
   host = mountScene($('city'),wasm,{
+    display: displayPolicy(params),
     target:SCENE_TARGET,profile:'MET1',mode:params.get('renderer')||'auto',seed,paused,measure,
     orbit:{minDistance:13,maxDistance:1650,maxPolarAngle:1.47,enablePan:true},
     onView(view) {

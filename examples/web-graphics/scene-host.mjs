@@ -14,11 +14,11 @@ export function mountScene(element, bytes, {
   models = [], target = 'wasm32', mode = 'auto', paused = false,
   onStatus = () => {}, onPick = () => {}, onError = console.error,
   profile, seed = 42, onSummary = () => {}, onView = () => {}, orbit = {},
-  measure = null, controlExport, createExtension, readControls, configureRenderer,
+  measure = null, controlExport, createExtension, readControls, configureRenderer, display, createPipeline,
 } = {}) {
   const assets = new Map(), view = createSceneView(assets);
   const {scene, camera} = view;
-  let session, limit, renderer, controls, events, backend, epoch = 0;
+  let session, limit, renderer, pipeline, controls, events, backend, epoch = 0;
   let disposed = false, stopped = false, recovering = false, pending, last, size, resized = true;
   let control, pointer, pick, start, changed = true, frameCount = 0, lastBytes = 0;
   const commands = [];
@@ -64,6 +64,8 @@ export function mountScene(element, bytes, {
   }
   function detach() {
     disconnect();
+    pipeline?.dispose();
+    pipeline = undefined;
     const old = renderer;
     renderer = undefined;
     if (old) {
@@ -106,10 +108,16 @@ export function mountScene(element, bytes, {
       renderer._animation?.stop?.();
       return false;
     }
-    const ratio = Math.min(2,devicePixelRatio,limit/w,limit/h);
+    const ratio = display ? devicePixelRatio : Math.min(2,devicePixelRatio,limit/w,limit/h);
     if (!size || size.w !== w || size.h !== h || size.ratio !== ratio) {
-      renderer.setPixelRatio(ratio);
-      renderer.setSize(w,h,false);
+      if (display) {
+        const pixels = display(w,h,ratio,backend,limit);
+        renderer.setPixelRatio(1);
+        renderer.setSize(pixels.width,pixels.height,false);
+      } else {
+        renderer.setPixelRatio(ratio);
+        renderer.setSize(w,h,false);
+      }
       const {width,height} = renderer.domElement;
       camera.aspect = width/height;
       camera.zoom = Math.min(1,camera.aspect);
@@ -164,7 +172,10 @@ export function mountScene(element, bytes, {
     }
     if (typeof TESTING !== 'undefined' && TESTING && timing) submit = performance.now();
     if (changed || restore) {
-      renderer.render(scene,camera);
+      if (createPipeline) {
+        pipeline ??= createPipeline(renderer, scene, camera);
+        pipeline.render();
+      } else renderer.render(scene,camera);
       frameCount++;
       changed = false;
     }

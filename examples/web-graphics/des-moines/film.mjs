@@ -1,6 +1,7 @@
+import {displayPolicy} from '../render/display.mjs';
 import {collectPiers} from '../render/wakes/supports.mjs';
 import {bakeWakes, sampleWakes} from '../render/wakes/index.mjs';
-import {cameraResponse} from '../render/optics/index.mjs';
+import {automaticResponse} from '../render/optics/automatic.mjs';
 import {signatures as weatherTypes, weatherMap, weatheredConcrete} from '../render/weathering/index.mjs';
 import weatherBytes from '../render/weathering/kern.mod';
 import {damSpans, mirrorLevel, poolLevel, desMoinesPiers, waterAt} from './waterline.mjs';
@@ -1940,12 +1941,11 @@ async function start() {
   let width,
     height,
     forest = null;
+  const display = displayPolicy(query);
+  const limit = renderer.backend.device?.limits?.maxTextureDimension2D ??
+    renderer.getContext().getParameter(renderer.getContext().MAX_RENDERBUFFER_SIZE);
   function resize() {
-    const ratio = query.has('capture')
-      ? 1
-      : Math.min(devicePixelRatio, 2048 / innerWidth, 1440 / innerHeight);
-    width = Math.round(innerWidth * ratio);
-    height = Math.round(innerHeight * ratio);
+    ({width, height} = display(innerWidth, innerHeight, devicePixelRatio, backend, limit));
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
   }
@@ -2031,7 +2031,7 @@ async function start() {
   const radiance = scatter ? scatter(surface, camera, scenePass.getViewZNode()) : surface;
   // Meter the flight camera, never the mirror or fullscreen quad.
   const combined = radiance.add(glare.rgb.mul(scatter ? 0.65 : 1));
-  const response = scatter ? cameraResponse(combined, camera, view.get(7).position.clone().normalize()) : combined;
+  const response = scatter ? automaticResponse(combined, camera, view.get(7).position.clone().normalize()) : combined;
   const exposed = response.mul(vignette);
   const film = exposed.mul(vec3(1.04, 1, 0.935)).add(vec3(0.003, 0.004, 0.007));
   pipeline.outputNode = vec4(film, 1);

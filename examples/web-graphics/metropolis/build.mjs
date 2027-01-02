@@ -1,3 +1,4 @@
+import {kernModules} from '../render/build.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
@@ -40,6 +41,7 @@ record(moduleName,wasm);
 record(cullName,cullWasm);
 for (const test of [false,true]) {
   const result = await build({
+    plugins:[kernModules(kern, dest)],
     absWorkingDir:here,entryPoints:['app.mjs'],bundle:true,write:false,
     minify:true,target:'es2022',format:'iife',
     define:{SCENE_TARGET:JSON.stringify(target),SCENE_BYTES:JSON.stringify(wasm.toString('base64')),
